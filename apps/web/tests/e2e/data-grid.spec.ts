@@ -19,11 +19,19 @@ for (const theme of ['light', 'dark']) {
         ({ theme, phase }) => {
           localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
           const fetch = window.fetch.bind(window)
+          let tokenListUnavailable = phase === 'error'
+          window.addEventListener(
+            'qa:restore-token-list',
+            () => {
+              tokenListUnavailable = false
+            },
+            { once: true },
+          )
           window.fetch = (input, init) => {
             const url = input instanceof Request ? input.url : String(input)
             if (new URL(url, location.origin).pathname === '/v1/iam/tokens') {
               if (phase === 'loading') return new Promise<Response>(() => {})
-              if (phase === 'error') return Promise.reject(new TypeError('Network unavailable'))
+              if (tokenListUnavailable) return Promise.reject(new TypeError('Network unavailable'))
             }
             return fetch(input, init)
           }
@@ -35,12 +43,20 @@ for (const theme of ['light', 'dark']) {
         tokens: phase === 'empty' ? [] : tokens,
       })
       if (phase === 'no-match') await page.getByRole('searchbox').fill('no-matching-token')
-      const boundary = page.locator('.data-grid .state-card')
-      await expect(boundary).toBeVisible({ timeout: 15_000 })
-      await expectInsideViewport(boundary, 390)
-      await expectInsideViewport(boundary.locator('strong'), 390)
+      const state =
+        phase === 'error'
+          ? page.locator('.data-grid__state').filter({ has: page.getByRole('alert') })
+          : page.locator('.data-grid__state[role="status"]')
+      await expect(state).toBeVisible({ timeout: 15_000 })
+      await expectInsideViewport(state, 390)
+      await expectInsideViewport(
+        phase === 'error'
+          ? state.getByRole('heading', { name: 'This view could not be loaded', exact: true })
+          : state.locator('strong'),
+        390,
+      )
       if (phase === 'error') {
-        const retry = boundary.getByRole('button', { name: /Try again/i })
+        const retry = state.getByRole('button', { name: 'Try again' })
         await expectInsideViewport(retry, 390)
         await retry.focus()
         await expect(retry).toBeFocused()
@@ -51,6 +67,19 @@ for (const theme of ['light', 'dark']) {
       await expect(page.getByRole('columnheader').first()).toBeVisible()
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
       await page.screenshot({ path: testInfo.outputPath(`${phase}-${theme}-390.png`) })
+      if (phase === 'error') {
+        await page.evaluate(() => window.dispatchEvent(new Event('qa:restore-token-list')))
+        const read = page.waitForRequest(
+          (request) =>
+            request.method() === 'GET' && new URL(request.url()).pathname === '/v1/iam/tokens',
+        )
+        await page.keyboard.press('Enter')
+        await read
+        await expect(state).toBeHidden()
+        await expect(
+          page.getByRole('table').getByText('Row token 00', { exact: true }),
+        ).toBeVisible()
+      }
     })
   }
 }

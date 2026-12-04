@@ -117,10 +117,7 @@ impl ContentStorageService {
         storage_key: &str,
     ) -> Result<Pin<Box<dyn AsyncRead + Send>>, ContentServiceError> {
         validate_graph_topology_key(workspace_id, library_id, storage_key)?;
-        match &self.backend {
-            ContentStorageBackend::Filesystem(provider) => provider.read_stream(storage_key).await,
-            ContentStorageBackend::S3(provider) => provider.read_stream(storage_key).await,
-        }
+        self.read_source_stream(storage_key).await
     }
 
     pub(crate) async fn delete_graph_topology_artifact(
@@ -417,18 +414,14 @@ impl ContentStorageService {
         }
     }
 
-    pub async fn resolve_download_redirect_url(
+    pub(crate) async fn read_source_stream(
         &self,
         storage_key: &str,
-        content_disposition: &str,
-        content_type: &str,
-    ) -> Result<Option<String>, ContentServiceError> {
+    ) -> Result<Pin<Box<dyn AsyncRead + Send>>, ContentServiceError> {
+        validate_raw_storage_key(storage_key)?;
         match &self.backend {
-            ContentStorageBackend::Filesystem(_) => Ok(None),
-            ContentStorageBackend::S3(provider) => provider
-                .presign_download(storage_key, content_disposition, content_type)
-                .await
-                .map(Some),
+            ContentStorageBackend::Filesystem(provider) => provider.read_stream(storage_key).await,
+            ContentStorageBackend::S3(provider) => provider.read_stream(storage_key).await,
         }
     }
 

@@ -16,6 +16,7 @@ pub(crate) mod result_cache;
 pub mod search;
 pub mod service;
 pub(crate) mod support;
+pub(crate) mod telemetry;
 pub(crate) mod text_match;
 pub(crate) mod turn_admission;
 pub(crate) mod turn_spans;
@@ -23,3 +24,17 @@ pub(crate) mod vector_dimensions;
 
 #[cfg(test)]
 mod revision_hydration_tests;
+
+pub(crate) async fn run_query_work_until_cancelled<F: std::future::Future>(
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+    work: F,
+) -> Option<F::Output> {
+    let Some(cancellation) = cancellation else {
+        return Some(work.await);
+    };
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => None,
+        output = work => Some(output),
+    }
+}

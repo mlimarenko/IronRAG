@@ -16,6 +16,7 @@ fn ir(scope: QueryScope) -> crate::domains::query_ir::QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }

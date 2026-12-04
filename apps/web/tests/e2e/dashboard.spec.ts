@@ -1,13 +1,17 @@
 import { expect, test } from '@playwright/test'
 
 import opsLibraryDashboard from '../../src/shared/api/mocks/fixtures/ops-library-dashboard'
-import { openMockedApp, watchBrowserIssues } from './mock-app'
+import { loadDocumentGrid, openMockedApp, watchBrowserIssues } from './mock-app'
 
 // Independent page fixtures must not share one browser deadline or mock state.
 for (const locale of ['en', 'ru']) {
   for (const theme of ['light', 'dark']) {
     for (const width of [1440, 390]) {
-      for (const bucket of ['vectorgap', 'graphgap', 'graphready'] as const) {
+      for (const [bucket, indexing] of [
+        ['vectorgap', 'vector_gap'],
+        ['graphgap', 'graph_gap'],
+        ['graphready', 'graph_ready'],
+      ] as const) {
         for (const empty of [true, false]) {
           test(`indexing notices keep explanation and action readable for ${bucket} ${empty ? 'empty' : 'populated'} in ${locale} ${theme} at ${width}px`, async ({
             page,
@@ -32,24 +36,34 @@ for (const locale of ['en', 'ru']) {
               },
               { locale, theme },
             )
-            await openMockedApp(page, `/documents?status=${bucket}`, {
-              authenticated: true,
-              documents: {
-                ...(empty ? { items: [] } : {}),
-                document: {
-                  id: 'notice-document',
-                  fileName: 'notice.md',
-                  body: 'notice fixture',
-                  status: 'ready',
-                  readiness: bucket === 'graphgap' ? 'graph_sparse' : 'graph_ready',
-                  vectorGap: bucket === 'vectorgap',
-                },
-                revisions: [],
-              },
-            })
+            await loadDocumentGrid(
+              page,
+              `/documents?status=${bucket}`,
+              (path) =>
+                openMockedApp(page, path, {
+                  authenticated: true,
+                  documents: {
+                    ...(empty ? { items: [] } : {}),
+                    document: {
+                      id: 'notice-document',
+                      fileName: 'notice.md',
+                      body: 'notice fixture',
+                      status: 'ready',
+                      readiness: bucket === 'graphgap' ? 'graph_sparse' : 'graph_ready',
+                      vectorGap: bucket === 'vectorgap',
+                    },
+                    revisions: [],
+                  },
+                }),
+              indexing,
+            )
             await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
             const notice = page.getByRole('note')
             await expect(notice).toBeVisible()
+            if (empty) {
+              await expect(page.getByRole('table')).toHaveAttribute('aria-busy', 'false')
+              await expect(page.locator('.data-grid__state[role="status"]')).toBeVisible()
+            }
             await expect(page.locator('tbody tr[data-row-id]')).toHaveCount(empty ? 0 : 1)
             const body = notice.locator('.documents-filter-notice__body')
             await expect(body).toBeVisible()
@@ -237,8 +251,9 @@ test('boots an authenticated shell and navigates without browser or API errors',
 
   await primaryNavigation.getByRole('link', { name: 'Assistant' }).click()
   await expect(page).toHaveURL(/\/assistant(?:\?|$)/u)
+  await expect(page.getByRole('heading', { name: 'Assistant', exact: true })).toBeVisible()
   await expect(
-    page.getByRole('heading', { name: 'Start with the knowledge you already have' }),
+    page.getByRole('textbox', { name: 'Ask a question about this library…', exact: true }),
   ).toBeVisible()
   await issues.assertClean()
 })

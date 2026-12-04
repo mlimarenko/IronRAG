@@ -497,7 +497,7 @@ describe('AiAdmin scoped accounts', () => {
 
     renderPage('accounts')
 
-    expect(document.querySelector('.aicfg-loading-state')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Loading')
     expect(screen.queryByText(libraryAccount.label)).not.toBeInTheDocument()
   })
 

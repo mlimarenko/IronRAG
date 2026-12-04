@@ -1,89 +1,36 @@
 .assistant-layout {
   height: 100%;
   display: grid;
-  grid-template-columns: 246px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   /* Without an explicit row the implicit auto row grows to the chat surface's
-     min-content height; on a short screen that pushes the history out of the
+     min-content height; on a short screen that pushes the composer out of the
      viewport instead of letting the message list take the leftover space. */
   grid-template-rows: minmax(0, 1fr);
   background: var(--surface);
 }
-/* The debug column is a stored width the operator drags; `auto` is the resize
-   handle between it and the conversation. */
-.assistant-layout.has-debug {
-  grid-template-columns: 246px minmax(0, 1fr) auto var(--assistant-debug-width, 330px);
-}
-.assistant-layout.is-rail-collapsed {
-  grid-template-columns: 58px minmax(0, 1fr);
-}
-.assistant-layout.is-rail-collapsed.has-debug {
-  grid-template-columns: 58px minmax(0, 1fr) auto var(--assistant-debug-width, 330px);
-}
-.panel-resizer {
-  width: 7px;
-  cursor: col-resize;
-  background: transparent;
-  border: 0;
-  padding: 0;
-  touch-action: none;
-}
-.panel-resizer::after {
-  content: '';
-  display: block;
-  width: 1px;
-  height: 100%;
-  margin: 0 auto;
-  background: var(--border);
-  transition: background 120ms ease;
-}
-.panel-resizer:hover::after,
-.panel-resizer:focus-visible::after {
-  width: 3px;
-  background: var(--accent);
-}
-.panel-resizer:focus-visible {
-  outline: none;
-}
 .session-rail {
   min-width: 0;
-  padding: 14px 12px;
-  background: var(--surface-2);
-  border-right: 1px solid var(--border);
-  overflow-y: auto;
-}
-.session-rail--collapsed {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 7px;
-  padding: 12px 5px;
-}
-.session-rail__heading {
-  height: 36px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.session-rail__heading strong {
-  font-size: 0.75rem;
-}
-.session-rail > .button--primary {
-  width: 100%;
-  margin: 4px 0 12px;
+  gap: 6px;
 }
 .session-search {
-  margin-bottom: 16px;
+  margin-bottom: 4px;
 }
 .session-search .input {
-  min-height: 34px;
+  min-height: 36px;
   background: var(--surface);
 }
+.session-rail__hint {
+  display: block;
+  margin: 0 2px 4px;
+}
 .session-group {
-  margin: 14px 0;
+  margin: 10px 0;
 }
 .session-group > span {
   display: block;
-  margin: 0 8px 5px;
+  margin: 0 6px 4px;
   color: var(--muted);
   text-transform: none;
   letter-spacing: normal;
@@ -91,12 +38,12 @@
 }
 .session-row {
   width: 100%;
-  min-height: 62px;
+  min-height: 52px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 4px;
-  padding: 4px;
+  gap: 2px;
+  padding: 2px;
   border-radius: 8px;
 }
 .session-row:hover,
@@ -105,11 +52,11 @@
 }
 .session-row__select {
   min-width: 0;
-  min-height: 54px;
+  min-height: 48px;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  padding: 4px;
+  padding: 4px 6px;
   border: 0;
   background: transparent;
   color: var(--text);
@@ -145,68 +92,85 @@
 .session-row:focus-within .session-actions {
   opacity: 1;
 }
+/* Nothing hovers on a touchscreen, so there the row actions simply stay. */
+@media (hover: none) {
+  .session-actions {
+    opacity: 1;
+  }
+}
 .chat-surface {
+  --chat-column: 46rem;
   min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: 52px minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   background: var(--surface);
 }
-.chat-header {
-  display: flex;
+.chat-toolbar {
+  min-height: 48px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: 'history title actions';
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 0 20px;
+  gap: 14px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
-.chat-header__title {
+.chat-toolbar__history {
+  grid-area: history;
+  justify-self: start;
+}
+.chat-toolbar__title {
+  grid-area: title;
   min-width: 0;
-}
-.chat-header__actions {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-}
-.chat-header__title strong {
-  display: block;
+  margin: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 0.875rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
 }
-.mobile-session-trigger {
-  display: none;
+.chat-toolbar__actions {
+  grid-area: actions;
+  align-items: center;
+}
+.chat-toolbar .button {
+  flex: none;
+}
+.chat-toolbar .button--ghost:not(:disabled) {
+  color: var(--muted);
+}
+.chat-toolbar .button--ghost:not(:disabled):hover {
+  color: var(--text);
 }
 .message-list {
   overflow-y: auto;
-  padding: 24px max(22px, calc((100% - 800px) / 2));
-  scroll-behavior: smooth;
+  overscroll-behavior: contain;
+  padding: 18px max(16px, calc((100% - var(--chat-column)) / 2)) 8px;
 }
 .message {
-  margin: 0 0 28px;
+  margin: 0 0 22px;
+}
+.message:last-child {
+  margin-bottom: 0;
 }
 .message-meta {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 7px;
+  margin-bottom: 4px;
 }
+/* A concise sender label: the assistant and the reader, not an avatar. */
 .message-meta > span:first-child {
-  width: 27px;
-  height: 27px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: var(--sidebar);
-  color: var(--sidebar-text);
+  color: var(--muted);
   font-size: 0.75rem;
-  font-weight: 800;
+  font-weight: 600;
+  letter-spacing: 0.01em;
 }
 .message--user .message-meta > span:first-child {
-  background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--text);
 }
 /* Pushed to the far end of the meta row and revealed on hover. Focus reveals
    it as well, or it would be a control a keyboard could reach but never see. */
@@ -230,19 +194,17 @@
   font-size: 0.75rem;
 }
 .message-body {
-  margin-left: 35px;
   min-width: 0;
-  max-width: 760px;
-  padding: 8px 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius);
-  background: var(--surface);
-  font-size: 0.875rem;
-  line-height: 1.7;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 0.9375rem;
+  line-height: 1.65;
   overflow-wrap: anywhere;
 }
 .message--user .message-body {
-  padding: 10px 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
   background: var(--surface-2);
 }
 .message-body p {
@@ -290,7 +252,7 @@
   border-collapse: collapse;
 }
 .message-actions {
-  margin: 6px 0 0 35px;
+  margin: 8px 0 0;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -300,26 +262,43 @@
   color: var(--muted);
   font-size: 0.75rem;
 }
-.message--assistant.is-working .message-body {
-  border-color: color-mix(in srgb, var(--processing) 55%, var(--border));
+/* The lead projects a failed turn into one inline alert; it stays quiet
+   enough not to shout across the transcript. */
+.message-failure {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 5px 10px;
+  border-inline-start: 2px solid var(--warning);
+  color: var(--text);
+  font-size: 0.875rem;
 }
-.message--assistant.is-error .message-body {
-  border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
+.message-failure p {
+  margin: 0;
+}
+.message-failure .button {
+  justify-self: start;
 }
 .activity-feed {
-  display: grid;
-  gap: 5px;
+  color: var(--muted);
+  font-size: 0.8125rem;
 }
+/* One composed progress row — spinner, current stage, elapsed — instead of a
+   growing list of tool events. */
 .activity-feed > div {
-  min-height: 27px;
+  min-height: 24px;
   display: flex;
   align-items: center;
   gap: 8px;
-  color: var(--muted);
-  font-size: 0.75rem;
 }
-.activity-feed > div:last-child {
+.activity-feed svg {
+  flex: none;
   color: var(--processing);
+}
+.activity-feed [role='status'] {
+  color: var(--text);
 }
 .verification-warnings {
   margin-top: 12px;
@@ -331,9 +310,6 @@
 .verification-warnings p {
   margin: 3px 0;
   font-size: 0.75rem;
-}
-.verification-warnings .message-retry {
-  margin-top: 8px;
 }
 .clarification {
   margin-top: 12px;
@@ -355,61 +331,35 @@
   cursor: pointer;
   font-size: 0.8125rem;
 }
-.assistant-empty {
+.chat-empty {
   min-height: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-}
-.assistant-empty > span {
-  width: 36px;
-  height: 36px;
   display: grid;
   place-items: center;
-  border-radius: var(--radius);
-  color: var(--muted);
-  background: var(--surface-2);
 }
-.assistant-empty h2 {
-  margin: 12px 0 4px;
-  font-size: 1.125rem;
-  letter-spacing: -0.03em;
+/* The shared empty state keeps its message but drops the card chrome: an empty
+   transcript is a quiet starting line, not a panel in the conversation. */
+.chat-empty .state-card {
+  width: 100%;
+  min-height: 0;
+  padding: 28px 20px;
+  border: 0;
+  background: transparent;
 }
-.assistant-empty p {
-  max-width: 480px;
-  margin: 0;
-  color: var(--muted);
-}
-.assistant-empty > div {
-  width: min(600px, 100%);
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-  margin-top: 16px;
-}
-.assistant-empty button {
-  min-height: 44px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+.chat-composer {
+  padding: 10px max(16px, calc((100% - var(--chat-column)) / 2)) 14px;
   background: var(--surface);
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
 }
-.assistant-empty button:hover {
-  border-color: var(--accent);
+.chat-composer .field-error {
+  margin: 0 0 6px;
 }
 .composer {
-  width: min(850px, calc(100% - 36px));
-  margin: 0 auto 20px;
+  width: 100%;
+  margin: 0;
   display: grid;
-  grid-template-columns: 1fr 40px;
+  grid-template-columns: minmax(0, 1fr) 40px;
   gap: 8px;
-  padding: 9px 9px 5px 14px;
-  border: 1px solid var(--border-strong);
+  padding: 8px 8px 6px 12px;
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-lg);
   background: var(--surface);
 }
@@ -417,11 +367,11 @@
   border-color: var(--accent);
 }
 .composer textarea {
-  min-height: 46px;
-  /* A long draft scrolls inside the field before it can push the history or
+  min-height: 44px;
+  /* A long draft scrolls inside the field before it can push the transcript or
      the send button off a short screen. `lh` keeps the tall-screen limit tied
      to the actual text instead of a fixed pixel count. */
-  max-height: min(14lh, 30dvh);
+  max-height: min(12lh, 28dvh);
   overflow-y: auto;
   resize: none;
   border: 0;
@@ -429,30 +379,17 @@
   background: transparent;
   color: var(--text);
   font-size: 0.875rem;
-}
-.composer > span {
-  grid-column: 1 / -1;
-  color: var(--muted);
-  font-size: 0.75rem;
+  line-height: 1.5;
 }
 .debug-panel {
   min-width: 0;
-  padding: 12px;
-  border-left: 1px solid var(--border);
-  background: var(--surface);
-  overflow-y: auto;
 }
-.debug-panel > header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 10px;
-}
-.debug-panel header > div {
+.debug-panel__ref {
   display: flex;
   flex-direction: column;
+  margin-bottom: 12px;
 }
-.debug-panel header span {
+.debug-panel__ref span {
   color: var(--muted);
   font-family: var(--font-medeo-mono);
   font-size: 0.75rem;
@@ -592,22 +529,24 @@
 }
 .evidence-summary {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 6px;
+  margin: 0;
 }
 .evidence-summary > div {
   padding: 9px;
   border-radius: 8px;
   background: var(--surface-2);
-  display: flex;
-  flex-direction: column;
+  overflow-wrap: anywhere;
 }
-.evidence-summary span {
+.evidence-summary dt {
   color: var(--muted);
   font-size: 0.75rem;
 }
-.evidence-summary strong {
+.evidence-summary dd {
+  margin: 0;
   font-size: 1.125rem;
+  font-weight: 600;
 }
 .evidence-list {
   margin-top: 14px;
@@ -618,10 +557,6 @@
   gap: 9px;
   padding: 12px 0;
   border-bottom: 1px solid var(--border);
-}
-.evidence-path {
-  color: var(--muted);
-  font-size: 0.8125rem;
 }
 .evidence-rank {
   width: 25px;
@@ -638,29 +573,46 @@
   gap: 4px;
 }
 .evidence-list strong {
-  font-size: 0.75rem;
+  font-size: 0.9375rem;
 }
 .evidence-list p {
   margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+.evidence-list p.evidence-path {
   color: var(--muted);
-  font-size: 0.75rem;
-  line-height: 1.45;
+  font-size: 0.8125rem;
 }
 .evidence-list article > span {
   font-size: 0.75rem;
   color: var(--muted);
 }
-.evidence-list article > button,
-.evidence-list article > a {
+.semantic-quotes .button,
+.evidence-list article > :is(button, a) {
+  min-block-size: 44px;
+}
+.evidence-list article > :is(button, a) {
   grid-column: 2 / -1;
-  display: flex;
+  justify-self: start;
+  display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
+  max-inline-size: 100%;
+  padding: 0 8px;
   border: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--processing);
   cursor: pointer;
-  font-size: 0.75rem;
+  font-size: 0.875rem;
+  text-align: start;
+}
+.evidence-list article > :is(button, a):hover {
+  background: var(--surface-2);
+}
+.evidence-list article > :is(button, a) svg {
+  flex: none;
 }
 .evidence-show-more {
   width: 100%;
@@ -676,83 +628,35 @@
   text-align: center;
 }
 
-@media (max-width: 1200px) {
-  .assistant-layout.has-debug,
-  .assistant-layout.is-rail-collapsed.has-debug {
-    grid-template-columns: 246px minmax(0, 1fr);
-  }
-  .assistant-layout.is-rail-collapsed.has-debug {
-    grid-template-columns: 58px minmax(0, 1fr);
-  }
-  /* The panel floats over the conversation here rather than taking a column,
-     so there is no boundary to drag. */
-  .panel-resizer {
-    display: none;
-  }
-  .debug-panel {
-    position: fixed;
-    z-index: 30;
-    right: 0;
-    top: var(--topbar-height);
-    bottom: 0;
-    width: 340px;
-    box-shadow: var(--shadow-md);
-  }
-}
 @media (max-width: 767px) {
-  .assistant-layout,
-  .assistant-layout.has-debug,
-  .assistant-layout.is-rail-collapsed,
-  .assistant-layout.is-rail-collapsed.has-debug {
-    grid-template-columns: 1fr;
+  .chat-toolbar {
+    grid-template-columns: max-content minmax(0, 1fr);
+    grid-template-areas: 'title title' 'history actions';
+    padding: 8px 14px 2px;
+    gap: 2px 6px;
   }
-  .session-rail {
-    display: none;
+  .chat-toolbar .button {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+    max-inline-size: 100%;
   }
-  .session-rail--embedded {
-    display: block;
-    padding: 0;
-    border: 0;
-    overflow: visible;
-    background: var(--surface);
-  }
-  .session-actions {
-    opacity: 1;
-  }
-  .mobile-session-trigger {
-    display: inline-flex;
-  }
-  .desktop-session-trigger {
-    display: none;
-  }
-  .chat-surface {
-    grid-column: 1;
-  }
-  .chat-header {
-    padding-inline: 12px;
+  .chat-toolbar .button--sm {
+    padding-inline: 6px;
   }
   .message-list {
-    padding: 22px 13px;
+    padding: 16px 14px 6px;
   }
-  .message-body {
-    margin-left: 0;
+  .message--user .message-body {
+    padding: 9px 12px;
   }
-  .message-actions {
-    margin-left: 0;
+  .chat-composer {
+    padding: 8px 14px 10px;
   }
-  .assistant-empty > div {
-    grid-template-columns: 1fr;
-  }
-  .composer {
-    width: calc(100% - 20px);
-    margin-bottom: 10px;
-  }
-  .debug-panel {
-    top: 0;
-    width: min(360px, 94vw);
+  .chat-empty .state-card {
+    padding: 22px 12px;
   }
   .evidence-summary {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 

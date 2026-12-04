@@ -73,6 +73,25 @@ Tool text is self-sufficient: `content[].text` carries the full result payload (
 
 Response shape: tool text contains the answer. The default `compact` structured output carries bounded references, warnings, typed verifier/readiness/completion state, repair policy, and trace identifiers without duplicating the diagnostic execution object. Request `responseProfile: "full"` only when an operational client needs `executionDetail` with chunk, prepared-segment, technical-fact, graph-entity, graph-relation, runtime, request, and response fields. Top-level `runtimeExecutionId`, `executionId`, and `conversationId` remain shortcuts for trace lookup in both profiles. The built-in UI assistant is itself a tool-using agent over this MCP answer surface: it may call `grounded_answer`, inspect raw search/read tools, or answer directly when no library lookup is needed. External MCP clients get the same tool vocabulary, schemas, and grounded-answer result contract.
 
+If the connection drops before `grounded_answer` returns a result, the call may
+still finish on the server. Without a query `executionId`, report the outcome as
+unknown. Do not resubmit the question as a new call or as a repair.
+`GET /v1/mcp` does not replay the result. The JSON-RPC request ID and
+`Mcp-Session-Id` are not query execution IDs.
+
+On a server configured to require a financial scope, a completed answer that
+allows repair returns an offer in `result._meta["piping.space/grounded-repair"]`
+with `token` and `expiresAt`. Copy the token string into
+`params._meta["piping.space/grounded-repair"]` on the one allowed
+`sequenceAttempt: 1` call. Use the same authenticated session, library, question,
+and ordered conversation turns. The offer expires after three minutes or at
+the grant cutoff, whichever is earlier. Never log or forward the token to a
+model. No offer means no follow-up is authorized, including after an unknown
+transport outcome or a timeout. An attempt-0 result that would otherwise allow
+repair reports `sequenceBudget.outcome: "repair_unavailable"` if there is no
+offer. The follow-up spends the offer even if it reuses a cached answer or fails
+after admission.
+
 When a semantic report exists, `full` retains it at `executionDetail.semanticVerification`.
 It binds the exact question, checked candidate and authorized evidence manifest.
 `visibleAnswerSha256` identifies the final displayed body; when it differs from

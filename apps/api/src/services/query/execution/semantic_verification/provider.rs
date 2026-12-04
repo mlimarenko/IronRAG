@@ -36,7 +36,7 @@ use super::{
     SemanticOutputStatus, StructuredSemanticOutput, response_json_schema,
 };
 
-pub(crate) const SEMANTIC_PROVIDER_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const SEMANTIC_PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REQUEST_UTF8_BYTES: usize = 96_000;
 
 #[cfg(test)]

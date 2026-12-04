@@ -339,6 +339,7 @@ pub(super) fn replayed_tool_execution_outcome(
         grounded_answer_completed: payload.grounded_answer_completed,
         grounded_answer_needs_follow_up: payload.grounded_answer_needs_follow_up,
         grounded_answer_repair_reason: payload.grounded_answer_repair_reason,
+        grounded_answer_repair_exhausted: false,
         grounded_answer_language: payload.grounded_answer_language,
         grounded_answer_clarification_required: payload.grounded_answer_clarification_required,
         is_error: false,
@@ -404,14 +405,16 @@ pub(super) async fn execute_one_tool_call(
         state: input.state,
         request_id: input.request_id,
         surface_kind: RuntimeSurfaceKind::Ui,
+        ui_query_parent: Some(input.execution_context),
         // The agent loop runs inside a UI turn, not on an MCP session, so no
         // session-derived caller identity exists to publish.
-        caller_context: None,
+        mcp: None,
     };
     let Some(result) = Box::pin(tools::call_named_tool(&call.name, context, &arguments)).await
     else {
         return tool_execution_error(format!("unsupported MCP answer tool '{}'", call.name));
     };
+    let result = result.result;
 
     let result_text = tool_result_answer_text(&call.name, &result.content);
     let child_query_execution_ids =
@@ -428,6 +431,7 @@ pub(super) async fn execute_one_tool_call(
     let grounded_answer_outcome = grounded_answer_typed_outcome(&call.name, &result);
     let grounded_answer_repair_reason =
         grounded_answer_repair_reason(&call.name, input.user_question, &result);
+    let grounded_answer_repair_exhausted = grounded_answer_repair_exhausted(&call.name, &result);
     let grounded_answer_ready =
         grounded_answer_ready_for_question(&call.name, input.user_question, &result);
     let grounded_answer_completed = grounded_answer_completed(&call.name, &result);
@@ -457,6 +461,7 @@ pub(super) async fn execute_one_tool_call(
         grounded_answer_completed,
         grounded_answer_needs_follow_up,
         grounded_answer_repair_reason,
+        grounded_answer_repair_exhausted,
         grounded_answer_language,
         grounded_answer_clarification_required,
         is_error,

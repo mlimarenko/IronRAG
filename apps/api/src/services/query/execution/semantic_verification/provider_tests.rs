@@ -59,7 +59,7 @@ fn complete_response(prepared: &PreparedSemanticVerification) -> ChatResponse {
             "units":[{"unitId":prepared.units()[0].unit_id, "support":"supported",
                 "assertsDocumentAbsence":false, "evidence":[{
                     "passageId":prepared.passages()[0].handle
-                }]}],
+                 }], "mustPreservePassages":[]}],
             "completeness":"complete", "missingCaveats":[],
             "responseClassification":"factual_answer"
         })

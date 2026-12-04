@@ -5,28 +5,38 @@ use super::*;
 fn retryable_tool_failure_recovered_from_agent_tool_timeout() {
     let result_json = tool_result_json("agent_tool_timeout", true);
 
-    let failure = retryable_tool_failure_from_result_json(Some(&result_json))
-        .expect("agent tool timeout must classify as retryable");
+    let failure =
+        tool_failure_classification_from_result_json(GROUNDED_ANSWER_TOOL_NAME, Some(&result_json))
+            .expect("agent tool timeout must classify as retryable");
 
     assert_eq!(failure.kind, "agent_tool_timeout");
+    assert_eq!(static_retryable_tool_error_kind(failure.kind), Some("agent_tool_timeout"));
 }
 
 #[test]
 fn retryable_tool_failure_recovered_from_known_transient_error_kind() {
     let result_json = tool_result_json("document_projection_converging", true);
 
-    let failure = retryable_tool_failure_from_result_json(Some(&result_json))
-        .expect("known transient errorKind must classify as retryable");
+    let failure =
+        tool_failure_classification_from_result_json(GROUNDED_ANSWER_TOOL_NAME, Some(&result_json))
+            .expect("known transient errorKind must classify as retryable");
 
     assert_eq!(failure.kind, "document_projection_converging");
     assert_eq!(failure.message, "document projection is still updating; retry shortly");
+    assert_eq!(
+        static_retryable_tool_error_kind(failure.kind),
+        Some("document_projection_converging")
+    );
 }
 
 #[test]
 fn retryable_tool_failure_ignores_non_retryable_error_kind() {
     let result_json = tool_result_json("query_execution_failed", false);
 
-    assert!(retryable_tool_failure_from_result_json(Some(&result_json)).is_none());
+    assert!(
+        tool_failure_classification_from_result_json(GROUNDED_ANSWER_TOOL_NAME, Some(&result_json))
+            .is_none()
+    );
 }
 
 #[test]
@@ -37,7 +47,10 @@ fn retryable_tool_failure_ignores_unknown_error_kind_even_if_marked_retryable() 
     // string as if it were a stable, known kind.
     let result_json = tool_result_json("some_future_kind", true);
 
-    assert!(retryable_tool_failure_from_result_json(Some(&result_json)).is_none());
+    assert!(
+        tool_failure_classification_from_result_json(GROUNDED_ANSWER_TOOL_NAME, Some(&result_json))
+            .is_none()
+    );
 }
 
 #[test]
@@ -51,12 +64,57 @@ fn retryable_tool_failure_ignores_success_outcomes() {
         is_error: false,
     });
 
-    assert!(retryable_tool_failure_from_result_json(Some(&result_json)).is_none());
+    assert!(
+        tool_failure_classification_from_result_json(GROUNDED_ANSWER_TOOL_NAME, Some(&result_json))
+            .is_none()
+    );
+}
+
+#[test]
+fn terminal_financial_failure_recovered_from_trusted_grounded_answer_outcome() {
+    for kind in ["query_provider_admission_refused", "query_provider_allowance_exhausted"] {
+        let result_json = tool_result_json(kind, false);
+
+        let failure = tool_failure_classification_from_result_json(
+            GROUNDED_ANSWER_TOOL_NAME,
+            Some(&result_json),
+        )
+        .unwrap_or_else(|| panic!("{kind} must classify as a terminal financial failure"));
+
+        assert_eq!(failure.kind, kind);
+        assert_eq!(
+            static_retryable_tool_error_kind(failure.kind),
+            None,
+            "{kind} must stay non-retryable"
+        );
+        assert_eq!(static_terminal_tool_error_kind(failure.kind), Some(kind));
+    }
+}
+
+#[test]
+fn terminal_financial_failure_is_ignored_from_a_foreign_tool() {
+    let result_json = tool_result_json("query_provider_admission_refused", false);
+
+    assert!(
+        tool_failure_classification_from_result_json("read_document", Some(&result_json)).is_none(),
+        "only the built-in grounded_answer outcome may authorize a financial classification"
+    );
+}
+
+#[test]
+fn terminal_financial_failure_is_ignored_when_marked_retryable() {
+    let result_json = tool_result_json("query_provider_admission_refused", true);
+
+    assert!(
+        tool_failure_classification_from_result_json(GROUNDED_ANSWER_TOOL_NAME, Some(&result_json))
+            .is_none(),
+        "a refusal marked retryable contradicts the terminal contract and must not be trusted"
+    );
 }
 
 #[test]
 fn terminal_agent_loop_error_preserves_retryable_tool_failure_for_tool_error_stop() {
-    let failure = RetryableToolFailure {
+    let failure = ToolFailureClassification {
         kind: "document_projection_converging",
         message: "document projection is still updating; retry shortly".to_string(),
     };
@@ -83,6 +141,34 @@ fn terminal_agent_loop_error_preserves_retryable_tool_failure_for_tool_error_sto
 }
 
 #[test]
+fn terminal_agent_loop_error_preserves_terminal_financial_failure() {
+    let failure = ToolFailureClassification {
+        kind: "query_provider_admission_refused",
+        message: "query provider admission was refused".to_string(),
+    };
+
+    let error = terminal_agent_loop_error(
+        AgentStopReason::ToolError,
+        agent_loop_stop_message(AgentStopReason::ToolError).to_string(),
+        Some(&failure),
+        None,
+    );
+
+    let QueryServiceError::Internal(inner) = error else {
+        panic!("expected an Internal error carrying the preserved ApiError classification");
+    };
+    let api_error =
+        inner.downcast_ref::<ApiError>().expect("preserved error must downcast to ApiError");
+    assert!(
+        matches!(
+            api_error,
+            ApiError::ServiceUnavailable { kind: "query_provider_admission_refused", .. }
+        ),
+        "expected the terminal financial failure, got {api_error:?}"
+    );
+}
+
+#[test]
 fn terminal_agent_loop_error_stays_generic_internal_without_a_classified_tool_failure() {
     let error = terminal_agent_loop_error(
         AgentStopReason::IterationCap,
@@ -99,7 +185,7 @@ fn terminal_agent_loop_error_stays_generic_internal_without_a_classified_tool_fa
 
 #[test]
 fn terminal_agent_loop_error_still_prefers_deadline_and_provider_error_variants() {
-    let failure = RetryableToolFailure {
+    let failure = ToolFailureClassification {
         kind: "document_projection_converging",
         message: "irrelevant".to_string(),
     };

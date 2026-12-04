@@ -19,6 +19,7 @@
 mod args;
 mod payload;
 mod preserve_spans;
+mod repair;
 mod semantic_projection;
 
 use args::*;
@@ -28,14 +29,17 @@ pub(crate) use preserve_spans::*;
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::{
     domains::{
+        agent_runtime::RuntimeSurfaceKind,
         query::{
             DEFAULT_TOP_K, MAX_TOP_K, QueryTurnKind, resolve_contextual_grounded_answer_top_k,
         },
         query_ir::{QueryIR, QueryLanguage, literal_text_is_identifier_shaped},
     },
+    infra::repositories::ai_repository::{FinancialDispatchMode, RequiredFinancialScope},
     interfaces::http::{authorization::POLICY_QUERY_RUN, router_support::ApiError},
     mcp_types::{
         MCP_COMPACT_DEFAULT_REFERENCES, MCP_COMPACT_MAX_REFERENCES,
@@ -49,9 +53,11 @@ use crate::{
                 AnswerCompletionAssessment, AnswerCompletionContract,
                 GroundedAnswerCompletionEnvelope, GroundedSequenceBudget,
             },
+            provider_billing::QueryProviderExecutionContext,
             service::{
                 CreateConversationCommand, ExecuteConversationTurnCommand,
-                ExternalConversationTurn, QUERY_CONVERSATION_TITLE_LIMIT, QueryTurnExecutionResult,
+                ExternalConversationTurn, GroundedAnswerOrigin, QUERY_CONVERSATION_TITLE_LIMIT,
+                QueryTurnExecutionResult,
             },
         },
     },
@@ -59,7 +65,8 @@ use crate::{
 };
 
 use super::super::{
-    McpToolDescriptor, McpToolResult, ok_tool_result, resync_tool_result_text, tool_error_result,
+    McpToolCallOutput, McpToolDescriptor, McpToolResult, ok_tool_result, resync_tool_result_text,
+    tool_error_result,
 };
 use super::ToolCallContext;
 
@@ -70,20 +77,63 @@ const MCP_GROUNDED_MAX_CONVERSATION_TURN_CHARS: usize = 1_200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GroundedAnswerConversationRouting {
-    runtime_surface: crate::domains::agent_runtime::RuntimeSurfaceKind,
+    runtime_surface: RuntimeSurfaceKind,
     storage_surface: &'static str,
 }
 
 const fn grounded_answer_conversation_routing(
-    runtime_surface: crate::domains::agent_runtime::RuntimeSurfaceKind,
+    runtime_surface: RuntimeSurfaceKind,
 ) -> GroundedAnswerConversationRouting {
     GroundedAnswerConversationRouting {
         runtime_surface,
         // `query_conversation.request_surface = 'ui'` is reserved for chats
         // visible in the assistant session list. Tool-created child state is
         // transient even when the in-process UI agent initiated the call.
-        storage_surface: crate::domains::agent_runtime::RuntimeSurfaceKind::Mcp.as_str(),
+        storage_surface: RuntimeSurfaceKind::Mcp.as_str(),
     }
+}
+
+fn grounded_runtime_parent(
+    surface: RuntimeSurfaceKind,
+    parent: Option<QueryProviderExecutionContext>,
+    workspace_id: Uuid,
+    library_id: Uuid,
+) -> Result<Option<Uuid>, ApiError> {
+    match (surface, parent) {
+        (RuntimeSurfaceKind::Ui, Some(parent))
+            if parent.workspace_id == workspace_id && parent.library_id == library_id =>
+        {
+            Ok(Some(parent.runtime_execution_id))
+        }
+        (RuntimeSurfaceKind::Mcp, None) => Ok(None),
+        _ => Err(ApiError::Conflict(
+            "grounded answer runtime parent does not match the tool scope".to_owned(),
+        )),
+    }
+}
+
+async fn grounded_origin<'a>(
+    context: ToolCallContext<'a>,
+    request: &PreparedGroundedAnswerRequest,
+    required_scope: Option<&'a RequiredFinancialScope>,
+    workspace_id: Uuid,
+    library_id: Uuid,
+) -> Result<(Option<repair::GuardedRepair<'a>>, GroundedAnswerOrigin), ApiError> {
+    let parent = grounded_runtime_parent(
+        context.surface_kind,
+        context.ui_query_parent,
+        workspace_id,
+        library_id,
+    )?;
+    let Some(scope) = required_scope else {
+        return Ok((
+            None,
+            parent.map_or(GroundedAnswerOrigin::Primary, GroundedAnswerOrigin::UiChild),
+        ));
+    };
+    let repair = repair::GuardedRepair::new(context, scope, workspace_id, library_id, request)?;
+    let origin = repair.authorize(request.sequence_attempt).await?;
+    Ok((Some(repair), origin))
 }
 
 pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
@@ -114,7 +164,7 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
                     "minimum": 0,
                     "maximum": 1,
                     "default": 0,
-                    "description": "Zero for the initial call; one for its single repair or transient retry. This is caller protocol state, not an admission limit."
+                    "description": "Zero for the initial call; one for the follow-up only if sequenceBudget permits it. A server requiring a financial scope also requires a repair offer in MCP transport metadata."
                 },
                 "conversationTurns": {
                     "type": "array",
@@ -167,27 +217,71 @@ pub(crate) async fn call_tool(
     name: &str,
     context: ToolCallContext<'_>,
     arguments: &Value,
-) -> Option<McpToolResult> {
+) -> Option<McpToolCallOutput> {
     if name != "grounded_answer" {
         return None;
     }
     Some(Box::pin(grounded_answer(context, arguments)).await)
 }
 
-async fn grounded_answer(context: ToolCallContext<'_>, arguments: &Value) -> McpToolResult {
+async fn grounded_answer(context: ToolCallContext<'_>, arguments: &Value) -> McpToolCallOutput {
     let request = match prepare_grounded_answer_request(arguments) {
         Ok(request) => request,
-        Err(error) => return apply_grounded_answer_sequence_budget(tool_error_result(error), 0),
+        Err(error) => {
+            return apply_grounded_answer_sequence_budget(tool_error_result(error), 0, false)
+                .into();
+        }
     };
     let attempt = request.sequence_attempt;
-    let result = execute_grounded_answer(context, request).await;
-    apply_grounded_answer_sequence_budget(result, attempt)
+    let required_scope = if context.surface_kind == RuntimeSurfaceKind::Mcp {
+        match context.state.settings.financial_dispatch() {
+            Ok(FinancialDispatchMode::Guarded(scope)) => Some(scope),
+            Ok(FinancialDispatchMode::Unconfigured | FinancialDispatchMode::Ordinary) => None,
+            Err(_) => {
+                return apply_grounded_answer_sequence_budget(
+                    tool_error_result(ApiError::Internal),
+                    attempt,
+                    false,
+                )
+                .into();
+            }
+        }
+    } else {
+        None
+    };
+    if required_scope.is_none()
+        && context.mcp.is_some_and(|transport| transport.repair_token.is_some())
+    {
+        return apply_grounded_answer_sequence_budget(
+            tool_error_result(ApiError::invalid_mcp_tool_call(
+                "grounded answer repair metadata is not accepted on this surface",
+            )),
+            attempt,
+            false,
+        )
+        .into();
+    }
+    let mut observation = crate::services::query::telemetry::StageObservation::grounded_call(
+        context.surface_kind,
+        attempt,
+    );
+    let McpToolCallOutput { result, meta } =
+        crate::services::query::telemetry::with_grounded_attempt(
+            attempt,
+            execute_grounded_answer(context, request, required_scope.as_ref()),
+        )
+        .await;
+    observation.complete(!result.is_error);
+    let allow_follow_up = required_scope.is_none() || meta.is_some();
+    let result = apply_grounded_answer_sequence_budget(result, attempt, allow_follow_up);
+    McpToolCallOutput { result, meta }
 }
 
 async fn execute_grounded_answer(
     context: ToolCallContext<'_>,
     request: PreparedGroundedAnswerRequest,
-) -> McpToolResult {
+    required_scope: Option<&RequiredFinancialScope>,
+) -> McpToolCallOutput {
     let routing = grounded_answer_conversation_routing(context.surface_kind);
 
     // Scope check: the same POLICY_QUERY_RUN the UI handler uses for
@@ -214,8 +308,15 @@ async fn execute_grounded_answer(
     };
     let library = match library_result {
         Ok(library) => library,
-        Err(error) => return tool_error_result(error),
+        Err(error) => return tool_error_result(error).into(),
     };
+    let (guarded_repair, origin) =
+        match grounded_origin(context, &request, required_scope, library.workspace_id, library.id)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => return tool_error_result(error).into(),
+        };
 
     // Transient execution state: `execute_grounded_answer_turn` is
     // conversation-scoped because the grounded-answer pipeline consumes
@@ -240,7 +341,7 @@ async fn execute_grounded_answer(
         .await
     {
         Ok(conversation) => conversation,
-        Err(error) => return tool_error_result(error),
+        Err(error) => return tool_error_result(error).into(),
     };
 
     let outcome = match Box::pin(
@@ -255,6 +356,8 @@ async fn execute_grounded_answer(
                 top_k: request.top_k,
                 include_debug: request.include_debug,
             },
+            origin,
+            context.mcp.map(|call| call.cancellation),
         ),
     )
     .await
@@ -268,30 +371,48 @@ async fn execute_grounded_answer(
                 &error,
             );
             enforce_transient_conversation_retention(&context, library.id, conversation.id).await;
-            return tool_error_result(sanitize_grounded_answer_execution_error(error));
+            return tool_error_result(sanitize_grounded_answer_execution_error(error)).into();
         }
     };
 
     append_grounded_answer_audit(&context, routing, &outcome).await;
     enforce_transient_conversation_retention(&context, library.id, conversation.id).await;
-    grounded_answer_result(
+    let offer_root = guarded_repair
+        .as_ref()
+        .filter(|_| request.sequence_attempt == 0)
+        .and_then(|repair| repair.completed_root(&outcome));
+    let result = grounded_answer_result(
         outcome,
         context.request_id,
         request.response_profile,
         request.compact_reference_limit,
-    )
+    );
+    let meta = if let (Some(repair), Some(root)) = (guarded_repair, offer_root) {
+        repair.offer_metadata(root, &result).await
+    } else {
+        None
+    };
+    McpToolCallOutput { result, meta }
 }
 
-fn apply_grounded_answer_sequence_budget(mut result: McpToolResult, attempt: u8) -> McpToolResult {
+fn apply_grounded_answer_sequence_budget(
+    mut result: McpToolResult,
+    attempt: u8,
+    allow_follow_up: bool,
+) -> McpToolResult {
     let previous_content = result.structured_content.clone();
     let content = &mut result.structured_content;
     let budget = if result.is_error {
         let retryable = content.get("retryable").and_then(Value::as_bool) == Some(true);
-        let budget = GroundedSequenceBudget::failure(attempt, retryable);
+        let budget = GroundedSequenceBudget::failure(attempt, retryable && allow_follow_up);
         if budget.remaining_calls == 0 {
             content["retryable"] = json!(false);
             if retryable {
-                let message = "Grounded answer temporarily unavailable; the sequence retry budget is exhausted.";
+                let message = if allow_follow_up {
+                    "Grounded answer temporarily unavailable; the sequence retry budget is exhausted."
+                } else {
+                    "Grounded answer temporarily unavailable; no further call is authorized."
+                };
                 content["message"] = json!(message);
                 for block in &mut result.content {
                     block.text = message.to_string();
@@ -305,7 +426,7 @@ fn apply_grounded_answer_sequence_budget(mut result: McpToolResult, attempt: u8)
         budget
     } else if let Ok(envelope) = GroundedAnswerCompletionEnvelope::from_structured_content(content)
     {
-        let envelope = envelope.with_attempt(attempt);
+        let envelope = envelope.with_attempt(attempt, allow_follow_up);
         content["repairPolicy"] = json!(&envelope.repair_policy);
         content["readiness"] = json!(&envelope.readiness);
         envelope.sequence_budget

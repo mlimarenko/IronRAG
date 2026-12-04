@@ -10,6 +10,7 @@ import { humanizeToken, technicalFactKindLabel } from '@/shared/lib/enumLabels'
 import { Badge, Button, Drawer, ScreenState } from '@/shared/ui'
 import type { EvidenceBundle } from '@/shared/types'
 import { SemanticVerificationDetails } from './SemanticVerificationDetails'
+import { downloadSourceRevision, hasSourceRevision } from './sourceRevision'
 
 type EvidenceDrawerProps = Readonly<{
   evidence: EvidenceBundle | null
@@ -20,6 +21,7 @@ type EvidenceDrawerProps = Readonly<{
 type EvidenceItem = {
   detail?: string
   documentId?: string
+  revisionId?: string
   entityType?: string
   href?: string
   id: string
@@ -51,9 +53,10 @@ function evidenceItems(evidence: AssistantEvidenceView, t: TFunction): EvidenceI
     const href = reference.sourceAccess?.href ?? reference.sourceUri
     return {
       ...(reference.excerpt ? { detail: reference.excerpt } : {}),
-      documentId: reference.documentId,
+      ...(reference.documentId ? { documentId: reference.documentId } : {}),
+      ...(reference.revisionId ? { revisionId: reference.revisionId } : {}),
       ...(href ? { href } : {}),
-      id: `segment-${reference.documentId}-${reference.segmentOrdinal}`,
+      id: `segment-${reference.segmentId}-${reference.segmentOrdinal}`,
       rank: reference.segmentOrdinal,
       score: reference.relevance,
       ...(reference.sourceAccess ? { sourceKind: reference.sourceAccess.kind } : {}),
@@ -67,6 +70,7 @@ function evidenceItems(evidence: AssistantEvidenceView, t: TFunction): EvidenceI
     // headings above it, and a way into the document are what make it a source.
     ...(reference.excerpt ? { detail: reference.excerpt } : {}),
     ...(reference.documentId ? { documentId: reference.documentId } : {}),
+    ...(reference.revisionId ? { revisionId: reference.revisionId } : {}),
     id: `chunk-${reference.chunkId}`,
     rank: reference.rank,
     score: reference.score,
@@ -119,6 +123,10 @@ export function EvidenceDrawer({ evidence, open, onOpenChange }: EvidenceDrawerP
   const items = useMemo(() => (view ? evidenceItems(view, t) : []), [t, view])
   const total = Math.max(view?.referenceSummary?.totalCount ?? 0, items.length)
   const visibleItems = items.slice(0, visibleCount)
+  const reportOnly = items.length === 0 && Boolean(view?.semanticVerification)
+  const title = reportOnly
+    ? t('assistant.semantic.title')
+    : `${t('assistant.sources')} · ${items.length}`
 
   const counts = view
     ? {
@@ -131,19 +139,23 @@ export function EvidenceDrawer({ evidence, open, onOpenChange }: EvidenceDrawerP
     : { chunk: 0, segment: 0, fact: 0, entity: 0, relation: 0 }
 
   return (
-    <Drawer open={open} onOpenChange={onOpenChange} title={`${t('assistant.sources')} · ${total}`}>
+    <Drawer open={open} onOpenChange={onOpenChange} title={title}>
       {view?.semanticVerification ? (
-        <SemanticVerificationDetails report={view.semanticVerification} />
+        <SemanticVerificationDetails
+          report={view.semanticVerification}
+          segments={view.segmentRefs}
+          showTitle={!reportOnly}
+        />
       ) : null}
       {items.length > 0 && (
-        <div className="evidence-summary max-md:grid-cols-1!">
+        <dl className="evidence-summary">
           {(Object.keys(counts) as Array<keyof typeof counts>).map((type) => (
             <div key={type}>
-              <span>{t(`assistant.evidenceTypes.${type}`)}</span>
-              <strong>{counts[type]}</strong>
+              <dt>{t(`assistant.evidenceTypes.${type}`)}</dt>
+              <dd>{counts[type]}</dd>
             </div>
           ))}
-        </div>
+        </dl>
       )}
 
       {view?.runtimeSummary?.stages.length ? (
@@ -162,87 +174,98 @@ export function EvidenceDrawer({ evidence, open, onOpenChange }: EvidenceDrawerP
         </div>
       ) : null}
 
-      <ScreenState
-        scenario={items.length === 0 ? 'empty' : 'ready'}
-        emptyText={t('common.empty')}
-        emptyHint={t('assistant.noEvidenceDesc')}
-      >
-        <>
-          <div className="evidence-list">
-            {visibleItems.map((item) => (
-              <article key={item.id}>
-                <div className="evidence-rank">{item.rank}</div>
-                <div>
-                  <Badge>{t(`assistant.evidenceTypes.${item.type}`)}</Badge>
-                  <strong>{item.title}</strong>
-                  {item.sectionPath && <p className="evidence-path">{item.sectionPath}</p>}
-                  {item.detail && <p>{item.detail}</p>}
-                  {item.entityType && (
-                    <p>
-                      {t(`graph.nodeTypes.${item.entityType}`, {
-                        defaultValue: humanizeToken(item.entityType),
-                      })}
-                    </p>
-                  )}
-                </div>
-                {/* Only a normalised relevance is shown. The raw ranking score
+      {!reportOnly && (
+        <ScreenState
+          scenario={items.length === 0 ? 'empty' : 'ready'}
+          emptyText={t('common.empty')}
+          emptyHint={t('assistant.noEvidenceDesc')}
+        >
+          <>
+            <div className="evidence-list">
+              {visibleItems.map((item) => (
+                <article key={item.id}>
+                  <div className="evidence-rank">{item.rank}</div>
+                  <div>
+                    <Badge>{t(`assistant.evidenceTypes.${item.type}`)}</Badge>
+                    <strong>{item.title}</strong>
+                    {item.sectionPath && <p className="evidence-path">{item.sectionPath}</p>}
+                    {item.detail && <p>{item.detail}</p>}
+                    {item.entityType && (
+                      <p>
+                        {t(`graph.nodeTypes.${item.entityType}`, {
+                          defaultValue: humanizeToken(item.entityType),
+                        })}
+                      </p>
+                    )}
+                  </div>
+                  {/* Only a normalised relevance is shown. The raw ranking score
                     runs into the millions — it orders the list correctly and
                     means nothing on its own, and printing it beside every row
                     read as a number the reader was supposed to judge. */}
-                {item.score <= 1 && <span>{relevanceLabel(item.score, locale)}</span>}
-                {item.documentId && !item.href && (
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/documents?documentId=${item.documentId}`)}
-                  >
-                    <FileText size={13} />
-                    {t('assistant.openSourceDocument')}
-                  </button>
-                )}
-                {item.nodeId && (
-                  <button type="button" onClick={() => navigate(`/graph?nodeId=${item.nodeId}`)}>
-                    <Network size={13} />
-                    {t('assistant.openGraph')}
-                  </button>
-                )}
-                {item.href && (
-                  <a
-                    href={item.href}
-                    target={item.href.startsWith('http') ? '_blank' : undefined}
-                    rel={item.href.startsWith('http') ? 'noreferrer' : undefined}
-                  >
-                    <ExternalLink size={13} />
-                    {item.sourceKind === 'stored_document'
-                      ? t('assistant.openSourceDocument')
-                      : t('assistant.openSourceLink')}
-                  </a>
-                )}
-              </article>
-            ))}
-          </div>
-          {visibleCount < items.length && (
-            <Button
-              className="evidence-show-more"
-              variant="ghost"
-              onClick={() =>
-                setVisibility({
-                  evidence,
-                  open,
-                  count: visibleCount + REFERENCES_PAGE_SIZE,
-                })
-              }
-            >
-              {t('assistant.showMore')}
-            </Button>
-          )}
-          <p className="evidence-truncated">
-            {t('assistant.sourcesShown', {
-              shown: Math.min(visibleItems.length, total),
-              total,
-            })}
-          </p>
-        </>
-      </ScreenState>
+                  {item.score <= 1 && <span>{relevanceLabel(item.score, locale)}</span>}
+                  {!item.href &&
+                    item.documentId &&
+                    item.revisionId &&
+                    hasSourceRevision(item.documentId, item.revisionId) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void downloadSourceRevision(
+                            item.documentId,
+                            item.revisionId,
+                            t('documents.revisionDownloadFailed'),
+                          )
+                        }
+                      >
+                        <FileText size={13} />
+                        {t('assistant.semantic.downloadRevision')}
+                      </button>
+                    )}
+                  {item.nodeId && (
+                    <button type="button" onClick={() => navigate(`/graph?nodeId=${item.nodeId}`)}>
+                      <Network size={13} />
+                      {t('assistant.openGraph')}
+                    </button>
+                  )}
+                  {item.href && (
+                    <a
+                      href={item.href}
+                      target={item.href.startsWith('http') ? '_blank' : undefined}
+                      rel={item.href.startsWith('http') ? 'noreferrer' : undefined}
+                    >
+                      <ExternalLink size={13} />
+                      {item.sourceKind === 'stored_document'
+                        ? t('assistant.openSourceDocument')
+                        : t('assistant.openSourceLink')}
+                    </a>
+                  )}
+                </article>
+              ))}
+            </div>
+            {visibleCount < items.length && (
+              <Button
+                className="evidence-show-more"
+                variant="ghost"
+                onClick={() =>
+                  setVisibility({
+                    evidence,
+                    open,
+                    count: visibleCount + REFERENCES_PAGE_SIZE,
+                  })
+                }
+              >
+                {t('assistant.showMore')}
+              </Button>
+            )}
+            <p className="evidence-truncated">
+              {t('assistant.sourcesShown', {
+                shown: Math.min(visibleItems.length, total),
+                total,
+              })}
+            </p>
+          </>
+        </ScreenState>
+      )}
     </Drawer>
   )
 }

@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { ChooseLibraryButton } from '@/app/ChooseLibraryButton'
 import { useCan } from '@/shared/auth/useCan'
 import { useApp } from '@/shared/contexts/app-context'
+import { uploadStateLabel } from '@/shared/lib/enumLabels'
 import { Badge, Button, PageHeader, Panel, ScreenState, Tabs } from '@/shared/ui'
 import type { Library, Locale, Workspace } from '@/shared/types'
 
@@ -163,7 +164,6 @@ function DocumentsLibraryPage({
     statusBucket: url.statusBucket,
     totalCount: documents.totalCount,
     loadedCount: documents.items.length,
-    pendingUploadCount: uploads.pendingUploads.length,
   })
 
   return (
@@ -206,6 +206,28 @@ function DocumentsLibraryPage({
           </Button>
         </div>
       )}
+      {/*
+        The visible upload queue is the only status owner and lives here, on
+        the page, so it exists before the first file of an empty library and
+        survives the ScreenState/tab switch. `role="status"` implies atomic
+        announcements; the explicit `aria-atomic="false"` keeps one replaced
+        row (name, state, actionable guidance) as the announcement instead of
+        re-reading the queue. Row keys include the state for the same reason: a
+        state change swaps that row's node.
+      */}
+      <div className="upload-file-list" role="status" aria-live="polite" aria-atomic="false">
+        {uploads.pendingUploads.map((upload) => (
+          <div key={`${upload.id}:${upload.state}`}>
+            <span>
+              <strong>{upload.name}</strong>
+              {upload.errorAction && <small>{upload.errorAction}</small>}
+            </span>
+            <Badge tone={upload.state === 'error' ? 'failed' : 'processing'}>
+              {uploadStateLabel(upload.state, t)}
+            </Badge>
+          </div>
+        ))}
+      </div>
       <Tabs
         id="documents"
         label={t('nav.documents')}
@@ -249,7 +271,6 @@ function DocumentsLibraryPage({
                 list={list}
                 locale={locale}
                 showDetailColumns={tableState.showDetailColumns}
-                uploads={uploads}
                 url={url}
               />
             </div>

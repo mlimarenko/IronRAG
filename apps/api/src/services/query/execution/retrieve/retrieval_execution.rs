@@ -3,12 +3,13 @@ use super::{
     DocumentChunkRetrievalOutcome, FOCUS_BROADEN_MIN_CHUNKS, FinalChunkShapingRequest, HashSet,
     InitialCompanionRequest, LatestVersionDocument, MAX_CHUNKS_PER_DOCUMENT, MergedCompanionChunks,
     PostMergeCompanionRequest, PrimaryRetrievalRequest, QUERY_IR_FOCUS_CHUNK_CAP,
-    RetrievalExecutionRequest, RuntimeChunkScoreKind, RuntimeMatchedChunk, Uuid,
-    apply_final_chunk_shaping, build_lexical_queries, diversify_chunks_by_document,
-    execute_primary_retrieval, load_initial_companion_chunks, load_post_merge_companion_chunks,
-    merge_chunks, merge_initial_companion_chunks, query_ir_focus_chunk_score,
-    query_ir_lexical_focus_queries, question_asks_table_aggregation, record_stage_elapsed,
-    requested_initial_table_row_count, reuse_or_execute_primary, should_broaden_focus, timed_stage,
+    RetrievalCandidateTrace, RetrievalExecutionRequest, RetrievalTraceLane, RetrievalTraceStage,
+    RuntimeChunkScoreKind, RuntimeMatchedChunk, Uuid, apply_final_chunk_shaping,
+    build_lexical_queries, diversify_chunks_by_document, execute_primary_retrieval,
+    load_initial_companion_chunks, load_post_merge_companion_chunks, merge_chunks,
+    merge_initial_companion_chunks, query_ir_focus_chunk_score, query_ir_lexical_focus_queries,
+    question_asks_table_aggregation, record_stage_elapsed, requested_initial_table_row_count,
+    reuse_or_execute_primary, should_broaden_focus, timed_stage,
 };
 
 pub(super) async fn retrieve_document_chunks_with_targets(
@@ -26,6 +27,7 @@ pub(super) async fn retrieve_document_chunks_with_targets(
         vector_search_context,
         document_index,
         query_ir,
+        include_debug,
         allow_broaden,
         text_search_config,
         reusable_primary,
@@ -77,6 +79,35 @@ pub(super) async fn retrieve_document_chunks_with_targets(
         log_primary_retrieval_reuse(&lane_outcome);
     }
     log_chunk_fanout(&lane_outcome);
+    let mut candidate_trace = RetrievalCandidateTrace::default();
+    if include_debug {
+        if lane_outcome.vector_measured {
+            candidate_trace.record_stage(
+                RetrievalTraceStage::BeforeFusion,
+                RetrievalTraceLane::Vector,
+                &lane_outcome.vector_hits,
+                document_index,
+            );
+        } else {
+            candidate_trace.record_unavailable_lane(
+                RetrievalTraceStage::BeforeFusion,
+                RetrievalTraceLane::Vector,
+            );
+        }
+        if lane_outcome.lexical_measured {
+            candidate_trace.record_stage(
+                RetrievalTraceStage::BeforeFusion,
+                RetrievalTraceLane::Lexical,
+                &lane_outcome.lexical_hits,
+                document_index,
+            );
+        } else {
+            candidate_trace.record_unavailable_lane(
+                RetrievalTraceStage::BeforeFusion,
+                RetrievalTraceLane::Lexical,
+            );
+        }
+    }
     let degradations = lane_outcome.degradations.clone();
     let reusable_primary = lane_outcome.clone();
     let mut chunks = merge_chunks(
@@ -156,7 +187,12 @@ pub(super) async fn retrieve_document_chunks_with_targets(
         MAX_CHUNKS_PER_DOCUMENT.max(DOCUMENT_IDENTITY_CHUNKS_PER_DOCUMENT)
     };
     let diversify_retain_started = std::time::Instant::now();
-    chunks = diversify_chunks_by_document(chunks, max_chunks_per_document, &protected_document_ids);
+    chunks = diversify_chunks_by_document(
+        chunks,
+        max_chunks_per_document,
+        &protected_document_ids,
+        query_ir,
+    );
     retain_scoped_documents(
         &mut chunks,
         &targeted_document_ids,
@@ -205,6 +241,7 @@ pub(super) async fn retrieve_document_chunks_with_targets(
             vector_search_context,
             document_index,
             query_ir,
+            include_debug,
             allow_broaden: false,
             text_search_config,
             reusable_primary: Some(reusable_primary),
@@ -212,7 +249,7 @@ pub(super) async fn retrieve_document_chunks_with_targets(
         .await;
     }
 
-    Ok(DocumentChunkRetrievalOutcome { chunks, degradations })
+    Ok(DocumentChunkRetrievalOutcome { chunks, degradations, candidate_trace })
 }
 
 /// Logs the reuse of a cached primary retrieval result for a focus-broaden replan.

@@ -67,7 +67,8 @@
 
 .graph-layout-picker select {
   width: 128px;
-  padding: 6px 28px 6px 9px;
+  padding-block: 6px;
+  padding-inline-start: 9px;
 }
 
 .graph-toolbar > .button:first-of-type {

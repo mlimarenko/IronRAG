@@ -110,6 +110,16 @@ pub struct SemanticEvidenceLink {
     pub quote: String,
 }
 
+/// Server-resolved passage coordinates, independent of the current answer units.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SemanticPassageRef {
+    /// Opaque identity of an entry in the checked source manifest.
+    pub source_id: String,
+    /// Exact half-open UTF-8 range in that entry.
+    pub span: SemanticByteSpan,
+}
+
 /// One verdict covers every assertion in the corresponding server-defined block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -310,6 +320,10 @@ pub struct SemanticVerificationReport {
     /// completed, failed or ordinary not-run report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparation_limit: Option<SemanticPreparationLimit>,
+    /// Internal delivery requirements kept separately from the public report.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub required_verbatim: Vec<SemanticPassageRef>,
     /// Semantic or operational result.
     pub outcome: SemanticVerificationOutcome,
 }
@@ -368,6 +382,7 @@ mod tests {
             sources: vec![],
             elapsed_ms: 7,
             provider_call_id: None,
+            required_verbatim: Vec::new(),
             preparation_limit: None,
             outcome: SemanticVerificationOutcome::Completed { assessment },
         };
@@ -399,6 +414,7 @@ mod tests {
             sources: vec![],
             elapsed_ms: 3,
             provider_call_id: None,
+            required_verbatim: Vec::new(),
             preparation_limit: Some(SemanticPreparationLimit {
                 bound: SemanticPreparationBound::EvidenceUtf8Bytes,
                 actual: 22_001,

@@ -44,30 +44,21 @@ impl ReleaseMonitorService {
         Self { repository, check_interval_hours, cache: Arc::default() }
     }
 
+    /// The caller supplies the canonical build identity; only incoming release
+    /// tags need prefix normalization.
     pub async fn get_release_update(&self, current_version: &str) -> ReleaseUpdateSnapshot {
-        let normalized_current_version = normalize_version_label(current_version);
-
-        if let Some(snapshot) = self.read_fresh_snapshot(normalized_current_version.as_str()).await
-        {
+        if let Some(snapshot) = self.read_fresh_snapshot(current_version).await {
             return snapshot;
         }
 
-        match fetch_release_update(normalized_current_version.as_str(), self.repository.as_str())
-            .await
-        {
+        match fetch_release_update(current_version, self.repository.as_str()).await {
             Ok(snapshot) => {
                 *self.cache.write().await = Some(snapshot.clone());
                 snapshot
             }
-            Err(_) => self
-                .read_cached_snapshot(normalized_current_version.as_str())
-                .await
-                .unwrap_or_else(|| {
-                    unknown_release_update(
-                        normalized_current_version.as_str(),
-                        self.repository.as_str(),
-                    )
-                }),
+            Err(_) => self.read_cached_snapshot(current_version).await.unwrap_or_else(|| {
+                unknown_release_update(current_version, self.repository.as_str())
+            }),
         }
     }
 
@@ -95,7 +86,7 @@ async fn fetch_release_update(
     current_version: &str,
     repository: &str,
 ) -> Result<ReleaseUpdateSnapshot, reqwest::Error> {
-    let Some(current) = parse_release_version(current_version) else {
+    let Some(current) = parse_stable_version(current_version) else {
         return Ok(unknown_release_update(current_version, repository));
     };
     let repository_url = release_repository_url(repository);
@@ -122,7 +113,7 @@ async fn fetch_release_update(
     let Some(latest) = latest else {
         return Ok(ReleaseUpdateSnapshot {
             status: ReleaseUpdateStatus::Unknown,
-            current_version: current.to_string(),
+            current_version: current_version.to_string(),
             latest_version: None,
             release_url: None,
             repository_url,
@@ -139,7 +130,7 @@ async fn fetch_release_update(
         } else {
             ReleaseUpdateStatus::UpToDate
         },
-        current_version: current.to_string(),
+        current_version: current_version.to_string(),
         latest_version: Some(latest_version.clone()),
         release_url: Some(format!("{repository_url}/releases/tag/v{latest_version}")),
         repository_url,
@@ -150,7 +141,7 @@ async fn fetch_release_update(
 fn unknown_release_update(current_version: &str, repository: &str) -> ReleaseUpdateSnapshot {
     ReleaseUpdateSnapshot {
         status: ReleaseUpdateStatus::Unknown,
-        current_version: normalize_version_label(current_version),
+        current_version: current_version.to_string(),
         latest_version: None,
         release_url: None,
         repository_url: release_repository_url(repository),
@@ -171,26 +162,31 @@ fn select_latest_release_version<'a>(tags: impl Iterator<Item = &'a str>) -> Opt
 }
 
 fn parse_release_version(value: &str) -> Option<Version> {
-    let normalized = normalize_version_label(value);
-    let version = Version::parse(&normalized).ok()?;
-    if version.pre.is_empty() && version.build.is_empty() { Some(version) } else { None }
+    parse_stable_version(value.trim().trim_start_matches('v'))
 }
 
-fn normalize_version_label(value: &str) -> String {
-    value.trim().trim_start_matches('v').to_string()
+fn parse_stable_version(value: &str) -> Option<Version> {
+    let version = Version::parse(value).ok()?;
+    if version.pre.is_empty() && version.build.is_empty() { Some(version) } else { None }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_version_label, parse_release_version, release_repository_url,
-        release_tags_api_url, select_latest_release_version,
+        ReleaseMonitorService, ReleaseUpdateStatus, parse_release_version, parse_stable_version,
+        release_repository_url, release_tags_api_url, select_latest_release_version,
     };
+    use crate::shared::release_identity::ReleaseIdentity;
 
-    #[test]
-    fn normalizes_optional_v_prefix() {
-        assert_eq!(normalize_version_label("v0.1.2"), "0.1.2");
-        assert_eq!(normalize_version_label("0.1.2"), "0.1.2");
+    #[tokio::test]
+    async fn release_update_preserves_the_canonical_opaque_build_label() {
+        let current = ReleaseIdentity::resolve(Some("vision-build")).reported_version();
+        let monitor = ReleaseMonitorService::new("example/project".into(), 1);
+        let snapshot = monitor.get_release_update(current).await;
+        assert_eq!(snapshot.current_version, current);
+        assert_eq!(snapshot.status, ReleaseUpdateStatus::Unknown);
+        assert_eq!(snapshot.latest_version, None);
+        assert_eq!(snapshot.release_url, None);
     }
 
     #[test]
@@ -199,6 +195,9 @@ mod tests {
         assert!(parse_release_version("0.1.2").is_some());
         assert!(parse_release_version("release-0.1.2").is_none());
         assert!(parse_release_version("v0.1.2-rc.1").is_none());
+        assert!(parse_stable_version("0.1.2").is_some());
+        assert!(parse_stable_version("v0.1.2").is_none());
+        assert!(parse_stable_version("vv0.1.2").is_none());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::{
-    io::{self, SeekFrom, Write},
+    io::{self, BufWriter, SeekFrom, Write},
     pin::Pin,
     task::{Context as TaskContext, Poll},
     time::Duration,
@@ -91,10 +91,16 @@ pub(crate) async fn build_artifact(
     let render_claim = claim.clone();
     let renderer = tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
         let file = tempfile::tempfile().context("create topology render spool")?;
-        let mut writer =
+        // serde_json writes individual tokens; buffer them above the lease-checked file.
+        let sink =
             CancelWriter { inner: file, cancellation: render_cancellation, claim: render_claim };
+        let mut writer = BufWriter::with_capacity(64 * 1024, sink);
         render_ndjson_into(&mut writer, &topology, &identity, preparation_id)?;
-        Ok(writer.inner)
+        let sink = writer
+            .into_inner()
+            .map_err(|error| error.into_error())
+            .context("flush topology render spool")?;
+        Ok(sink.inner)
     });
     let file = join_renderer(renderer, &cancellation).await?;
     if cancellation.is_cancelled() || !claim.output_is_permitted() {

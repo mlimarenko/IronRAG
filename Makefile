@@ -35,6 +35,10 @@ IRONRAG_BENCHMARK_LIBRARY_NAME ?= Grounded Benchmark Seed
 IRONRAG_BENCHMARK_BASELINE_DIR ?=
 IRONRAG_BENCHMARK_CANDIDATE_DIR ?=
 IRONRAG_BENCHMARK_MAX_LATENCY_REGRESSION_PERCENT ?= 10
+IRONRAG_BENCHMARK_VISIBLE_SUITE ?=
+IRONRAG_BENCHMARK_VISIBLE_MANIFEST ?=
+IRONRAG_BENCHMARK_VISIBLE_RECEIPTS ?=
+IRONRAG_BENCHMARK_VISIBLE_OUTPUT ?=
 BACKEND_CARGO_TARGET_DIR ?= $(CURDIR)/.cargo-target/api
 BACKEND_NATIVE_TEST_ENV = IRONRAG_XBERG_EXTRACT_BIN="$(abspath $(BACKEND_CARGO_TARGET_DIR))/debug/ironrag-extract"
 BACKEND_LIB_TEST_FILTER ?=
@@ -107,6 +111,7 @@ GITLEAKS_LOG_OPTS ?=
 	benchmark-golden-seed \
 	benchmark-contract-test \
 	benchmark-regression \
+	benchmark-visible-compare \
 	docker-local-build \
 	docker-local-rebuild \
 	docker-local-redeploy \
@@ -216,26 +221,26 @@ backend-doc:
 BACKEND_FAST_TEST_COUNT ?= 44
 
 BACKEND_INTEGRATION_SUITES ?= ai_catalog_repository:3 ai_catalog_service:6 ai_config_generation_fencing:4 \
-  atomic_admission:34 audit_events:17 billing_rollups:26 \
-  bootstrap_stack:7 cancellation_class:9 canonical_read_visibility:7 \
+  atomic_admission:34 audit_events:17 billing_rollups:26 billing_rollups::guarded_query_cap:2 \
+  bootstrap_stack:7 cancellation_class:9 canonical_read_visibility:8 \
   catalog_repository:16 content_document_graph_coverage:8 content_lifecycle:23 \
   content_repository:23 content_revision_lineage:1 credential_encryption:1 \
   document_external_key_reclaim:4 extract_graph:1 extract_repository:1 \
   governance_auth:13 graph_atomicity_fencing:16 graph_projection_repository:3 \
   graph_rebuild_guard_lifecycle:3 graph_reextract_repository:25 graph_snapshot_fencing:7 \
-  graph_summary_executor_fencing:5 graph_visibility_race:2 topology_preparation:9 greenfield_bootstrap:36 \
+  graph_summary_executor_fencing:5 graph_visibility_race:2 topology_preparation:10 greenfield_bootstrap:36 \
   greenfield_bootstrap::billing_document_read:3 greenfield_bootstrap::billing_knowledge_search:3 \
   greenfield_bootstrap::user_preference:1 greenfield_bootstrap::vision_recognition:2 \
   greenfield_bootstrap::xberg_recognition:1 iam_preferences:1 iam_user_repository:2 \
   incremental_graph_reconcile:2 \
-  ingest_attempts:6 ingest_cancellation:2 ingest_execute_response:2 ingest_preparation_fencing:4 \
+  ingest_attempts:6 ingest_cancellation:2 ingest_execute_response:3 ingest_preparation_fencing:4 \
   ingest_publication:23 ingest_repository:19 ingest_unit_fencing:1 \
   knowledge_lifecycle:21 knowledge_revision_states:1 knowledge_search:28 \
   knowledge_search::embedding_accounting:15 knowledge_search::lexical_intent:1 login_rate_limit:3 \
   mcp_knowledge:3 mcp_memory_contracts:6 mcp_memory_permissions:6 \
   mcp_memory_reads:10 mcp_memory_reads::image_accounting:4 mcp_memory_search:11 \
   mcp_public_writers:3 oidc_sso:9 ops_state:6 \
-  provider_batch_resolution:1 query_grounding:24 revision_prefix_fetch:1 \
+  provider_batch_resolution:1 query_grounding:30 revision_prefix_fetch:1 \
   runtime_graph_extraction_repository:8 runtime_graph_node_hints:1 runtime_orphan_reconcile:18 \
   snapshot_transfer:30 stranded_fan_out_repair:9 structured_block_repository:1 \
   terminal_graph_state_repair:6 text_publication_schema:1 web_ingest_recursive_crawl:5 web_ingest_repository:8 \
@@ -737,6 +742,20 @@ benchmark-regression:
 		"$(IRONRAG_BENCHMARK_BASELINE_DIR)" \
 		"$(IRONRAG_BENCHMARK_CANDIDATE_DIR)" \
 		--max-latency-regression-percent "$(IRONRAG_BENCHMARK_MAX_LATENCY_REGRESSION_PERCENT)"
+
+benchmark-visible-compare:
+	@test -n "$(IRONRAG_BENCHMARK_VISIBLE_SUITE)" || (echo "IRONRAG_BENCHMARK_VISIBLE_SUITE is required" && exit 1)
+	@test -n "$(IRONRAG_BENCHMARK_VISIBLE_MANIFEST)" || (echo "IRONRAG_BENCHMARK_VISIBLE_MANIFEST is required" && exit 1)
+	@test -n "$(IRONRAG_BENCHMARK_VISIBLE_RECEIPTS)" || (echo "IRONRAG_BENCHMARK_VISIBLE_RECEIPTS is required" && exit 1)
+	@test -n "$(IRONRAG_BENCHMARK_VISIBLE_OUTPUT)" || (echo "IRONRAG_BENCHMARK_VISIBLE_OUTPUT is required" && exit 1)
+	python3 apps/api/benchmarks/grounded_query/visible_surface_comparison.py \
+		--suite "$(IRONRAG_BENCHMARK_VISIBLE_SUITE)" \
+		--manifest "$(IRONRAG_BENCHMARK_VISIBLE_MANIFEST)" \
+		--receipts "$(IRONRAG_BENCHMARK_VISIBLE_RECEIPTS)" \
+		--output "$(IRONRAG_BENCHMARK_VISIBLE_OUTPUT)" \
+		$(if $(IRONRAG_BENCHMARK_VISIBLE_PERFORMANCE_PLAN),--performance-plan "$(IRONRAG_BENCHMARK_VISIBLE_PERFORMANCE_PLAN)") \
+		$(if $(IRONRAG_BENCHMARK_VISIBLE_BASELINE_MANIFEST),--baseline-manifest "$(IRONRAG_BENCHMARK_VISIBLE_BASELINE_MANIFEST)") \
+		$(if $(IRONRAG_BENCHMARK_VISIBLE_BASELINE_RECEIPTS),--baseline-receipts "$(IRONRAG_BENCHMARK_VISIBLE_BASELINE_RECEIPTS)")
 
 docker-local-build:
 	$(LOCAL_IMAGE_ENV) $(DOCKER_COMPOSE) -f $(DOCKER_COMPOSE_FILE) build $(LOCAL_DOCKER_BUILD_SERVICES)

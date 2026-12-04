@@ -15,11 +15,6 @@ export type Preferences = {
   activeLibraryId: string
   sidebarCollapsed: boolean
   setSidebarCollapsed: (value: boolean) => void
-  sessionRailCollapsed: boolean
-  setSessionRailCollapsed: (value: boolean) => void
-  /** Width of the assistant's debug panel, in pixels. */
-  assistantDebugWidth: number
-  setAssistantDebugWidth: (value: number) => void
   devMode: boolean
   setDevMode: (value: boolean) => void
   scenario: DemoScenario

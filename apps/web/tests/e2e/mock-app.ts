@@ -1,4 +1,4 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, type Page, type Request } from '@playwright/test'
 
 import type { BrowserMockConfig } from '../../src/shared/api/mocks/e2e'
 
@@ -57,5 +57,60 @@ export async function openMockedApp(page: Page, path: string, config: BrowserMoc
 
   const separator = path.includes('?') ? '&' : '?'
   await page.goto(`${path}${separator}mocks=1`)
-  await expect.poll(() => page.evaluate(() => window.__IRONRAG_MSW_READY__)).toBe(true)
+  // Bootstrap uses the test deadline, not the shorter DOM assertion budget.
+  const ready = await page.waitForFunction(() => window.__IRONRAG_MSW_READY__ === true)
+  await ready.dispose()
+}
+
+export async function selectAssistantConversation(page: Page, title: string) {
+  await page.getByRole('button', { name: 'History', exact: true }).click()
+  const history = page.getByRole('dialog', { name: 'History', exact: true })
+  await history.getByRole('button', { name: title, exact: true }).click()
+  await expect(history).toBeHidden()
+}
+
+export async function waitForRouteData(
+  page: Page,
+  navigate: () => Promise<unknown>,
+  matches: (url: URL) => boolean,
+) {
+  let navigated = false
+  const requests = new Set<Request>()
+  const trackRequest = (request: Request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigated = true
+    if (navigated) requests.add(request)
+  }
+  page.on('request', trackRequest)
+  const response = page.waitForResponse((response) => {
+    const request = response.request()
+    return (
+      requests.has(request) &&
+      request.method() === 'GET' &&
+      response.ok() &&
+      matches(new URL(response.url()))
+    )
+  })
+  try {
+    const [, ready] = await Promise.all([navigate(), response])
+    return new URL(ready.url())
+  } finally {
+    page.off('request', trackRequest)
+  }
+}
+
+export async function loadDocumentGrid(
+  page: Page,
+  path: string,
+  navigate: (path: string) => Promise<unknown>,
+  indexing: string | null = null,
+) {
+  const pageSize = new URL(path, 'http://localhost').searchParams.get('pageSize') ?? '50'
+  return waitForRouteData(
+    page,
+    () => navigate(path),
+    (url) =>
+      /^\/v1\/content\/libraries\/[^/]+\/documents$/.test(url.pathname) &&
+      url.searchParams.get('limit') === pageSize &&
+      url.searchParams.get('indexing') === indexing,
+  )
 }

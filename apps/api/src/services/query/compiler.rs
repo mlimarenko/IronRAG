@@ -49,12 +49,15 @@ use crate::{
     domains::{
         ai::AiBindingPurpose,
         query_ir::{
-            ClarificationReason, LiteralKind, LiteralSpan, QUERY_IR_SCHEMA_VERSION, QueryAct,
-            QueryIR, QueryLanguage, QueryScope, VerificationLevel, query_ir_json_schema,
+            ClarificationReason, EvidenceNeed, LiteralKind, LiteralSpan, QUERY_IR_SCHEMA_VERSION,
+            QueryAct, QueryIR, QueryLanguage, QueryScope, VerificationLevel, query_ir_json_schema,
         },
     },
     infra::repositories::query_ir_cache_repository::{get_query_ir_cache, upsert_query_ir_cache},
-    integrations::llm::{ChatResponse, LlmGateway, build_structured_chat_request},
+    integrations::{
+        llm::{ChatResponse, LlmGateway, build_structured_chat_request},
+        retry::{ProviderCallError, RetryDecision, wait_for_bounded_retry_after},
+    },
     interfaces::http::router_support::ApiError,
     services::{
         ai_catalog_service::ResolvedRuntimeBinding,
@@ -62,6 +65,17 @@ use crate::{
         query::provider_billing::QueryProviderExecutionContext,
     },
 };
+
+struct CompileAttemptError {
+    error: ApiError,
+    retry: RetryDecision,
+}
+
+impl From<ApiError> for CompileAttemptError {
+    fn from(error: ApiError) -> Self {
+        Self { error, retry: RetryDecision::Retry }
+    }
+}
 
 /// Hot-tier TTL. Chosen so even low-traffic libraries see regular warm
 /// reads without pinning stale IR past a day.
@@ -173,29 +187,19 @@ impl QueryCompilerService {
         binding: &ResolvedRuntimeBinding,
         command: &CompileQueryCommand,
     ) -> Result<CompileQueryOutcome, ApiError> {
-        let mut attempt = 0;
-        loop {
-            match self.run_single_compile_attempt(state, binding, command).await {
-                Ok(outcome) => return Ok(outcome),
-                Err(error) => {
-                    if !retry_compile_attempt(binding, attempt, &error) {
-                        return Err(error);
-                    }
-                    attempt += 1;
-                }
-            }
-        }
+        run_compile_attempts(binding, || self.run_single_compile_attempt(state, binding, command))
+            .await
     }
 
     /// Reserve, call the provider, account the paid response, then
-    /// parse/validate it. A transport-level provider failure is already
-    /// retried by the gateway; retrying it here would double that.
+    /// parse/validate it. The outer loop settles this reservation before it can
+    /// open another attempt, so a retried compile is a second paid call.
     async fn run_single_compile_attempt(
         &self,
         state: &AppState,
         binding: &ResolvedRuntimeBinding,
         command: &CompileQueryCommand,
-    ) -> Result<CompileQueryOutcome, ApiError> {
+    ) -> Result<CompileQueryOutcome, CompileAttemptError> {
         let mut provider_call = ProviderCallReservation::reserve(
             state,
             command.execution_context,
@@ -225,6 +229,7 @@ impl QueryCompilerService {
         // call.
         provider_call.complete(&response.usage_json).await?;
         self.compile_response(binding, &command.question, &command.history, response)
+            .map_err(Into::into)
     }
 
     /// Testable variant that takes an explicit cache handle and gateway.
@@ -276,12 +281,15 @@ impl QueryCompilerService {
     ) -> Result<CompileQueryOutcome, ApiError> {
         let mut attempt = 0;
         loop {
-            let response =
-                self.request_compile_response(gateway, binding, question, history).await?;
+            let response = self
+                .request_compile_response(gateway, binding, question, history)
+                .await
+                .map_err(|error| error.error)?;
             match self.compile_response(binding, question, history, response) {
                 Ok(outcome) => return Ok(outcome),
                 Err(error) => {
-                    if !retry_compile_attempt(binding, attempt, &error) {
+                    if !retry_compile_attempt(binding, attempt, &error, RetryDecision::Retry).await
+                    {
                         return Err(error);
                     }
                     attempt += 1;
@@ -296,7 +304,7 @@ impl QueryCompilerService {
         binding: &ResolvedRuntimeBinding,
         question: &str,
         history: &[CompileHistoryTurn],
-    ) -> Result<ChatResponse, ApiError> {
+    ) -> Result<ChatResponse, CompileAttemptError> {
         let schema = query_ir_json_schema();
         let response_format = json!({
             "type": "json_schema",
@@ -321,16 +329,24 @@ impl QueryCompilerService {
         let response = match gateway.generate(request).await {
             Ok(value) => value,
             Err(error) => {
+                let retry = error
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<ProviderCallError>())
+                    .find_map(ProviderCallError::http_retry_decision)
+                    .unwrap_or(RetryDecision::Retry);
                 tracing::error!(
                     provider = %binding.provider_kind,
                     model = %binding.model_name,
                     ?error,
                     "query compile provider call failed"
                 );
-                return Err(ApiError::ProviderFailure(format!(
-                    "QueryCompile provider call failed for provider `{}` model `{}`",
-                    binding.provider_kind, binding.model_name
-                )));
+                return Err(CompileAttemptError {
+                    error: ApiError::ProviderFailure(format!(
+                        "QueryCompile provider call failed for provider `{}` model `{}`",
+                        binding.provider_kind, binding.model_name
+                    )),
+                    retry,
+                });
             }
         };
         Ok(response)
@@ -364,6 +380,28 @@ impl QueryCompilerService {
             usage_json: response.usage_json,
             served_from_cache: false,
         })
+    }
+}
+
+async fn run_compile_attempts<T, F, Fut>(
+    binding: &ResolvedRuntimeBinding,
+    mut run: F,
+) -> Result<T, ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, CompileAttemptError>>,
+{
+    let mut attempt = 0;
+    loop {
+        match run().await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => {
+                if !retry_compile_attempt(binding, attempt, &error.error, error.retry).await {
+                    return Err(error.error);
+                }
+                attempt += 1;
+            }
+        }
     }
 }
 
@@ -507,8 +545,20 @@ const COMPILE_IR_RETRY_LIMIT: u32 = 1;
 /// Whether a failed compile attempt should be retried, and the one line of
 /// evidence that says why. Kept separate from the two call sites so the policy
 /// cannot drift between the billed production path and the gateway path.
-fn retry_compile_attempt(binding: &ResolvedRuntimeBinding, attempt: u32, error: &ApiError) -> bool {
-    let retrying = attempt < COMPILE_IR_RETRY_LIMIT;
+async fn retry_compile_attempt(
+    binding: &ResolvedRuntimeBinding,
+    attempt: u32,
+    error: &ApiError,
+    decision: RetryDecision,
+) -> bool {
+    let retrying = attempt < COMPILE_IR_RETRY_LIMIT
+        && match decision {
+            RetryDecision::Abort => false,
+            RetryDecision::RetryAfter(delay) => {
+                wait_for_bounded_retry_after(delay, attempt + 1, COMPILE_IR_RETRY_LIMIT + 1).await
+            }
+            RetryDecision::Retry | RetryDecision::RetryOnce => true,
+        };
     tracing::warn!(
         target: "ironrag::query_compile",
         provider = %binding.provider_kind,
@@ -517,7 +567,7 @@ fn retry_compile_attempt(binding: &ResolvedRuntimeBinding, attempt: u32, error: 
         max_attempts = COMPILE_IR_RETRY_LIMIT + 1,
         retrying,
         %error,
-        "query compile produced an unusable QueryIR"
+        "query compile attempt failed"
     );
     retrying
 }

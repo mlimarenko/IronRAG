@@ -1,8 +1,8 @@
-import { AlertTriangle, Check, Inbox, LoaderCircle, SearchX, type LucideIcon } from 'lucide-react'
+import { Check, Inbox, SearchX, type LucideIcon } from 'lucide-react'
 import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { Button } from '@/shared/ui'
+import { ErrorState, LoadingState } from '@/shared/ui'
 import { GridColumnMenu } from './GridColumnMenu'
 import { GridPagination } from './GridPagination'
 import { GridToolbar } from './GridToolbar'
@@ -39,7 +39,7 @@ interface FacetQuery {
   onLoadMore: ((columnId: string) => void) | undefined
 }
 
-type GridStateKind = 'empty' | 'noMatch' | 'loading' | 'error'
+type GridEmptyKind = 'empty' | 'noMatch'
 
 type GridPhase = 'error' | 'pending' | 'ready'
 
@@ -48,12 +48,7 @@ type GridResolved<Row> =
   | { kind: 'remote'; rows: Row[]; total: number | null; pageCount: number; facets: GridFacets }
   | ({ kind: 'local' } & ResolvedGridData<Row>)
 
-const GRID_STATE_ICONS: Record<GridStateKind, LucideIcon> = {
-  empty: Inbox,
-  noMatch: SearchX,
-  loading: LoaderCircle,
-  error: AlertTriangle,
-}
+const GRID_EMPTY_ICONS: Record<GridEmptyKind, LucideIcon> = { empty: Inbox, noMatch: SearchX }
 
 function gridPhase(errorText: string | undefined, pending: boolean): GridPhase {
   if (errorText !== undefined) return 'error'
@@ -248,26 +243,13 @@ function GridBodyRow<Row>({
   )
 }
 
-function GridStateNotice({
-  kind,
-  text,
-  action,
-}: Readonly<{
-  kind: GridStateKind
-  text: string
-  action?: ReactNode
-}>) {
-  const Icon = GRID_STATE_ICONS[kind]
-  const role = kind === 'error' ? 'alert' : 'status'
+function GridEmptyNotice({ kind, text }: Readonly<{ kind: GridEmptyKind; text: string }>) {
+  const Icon = GRID_EMPTY_ICONS[kind]
   return (
-    <div
-      className={`data-grid__state state-card state-card--stacked ${kind === 'error' ? 'state-card--error' : ''}`}
-      role={role}
-    >
-      <Icon className={kind === 'loading' ? 'spin' : undefined} size={26} aria-hidden="true" />
+    <div className="data-grid__state state-card state-card--stacked" role="status">
+      <Icon size={26} aria-hidden="true" />
       <div>
         <strong>{text}</strong>
-        {action}
       </div>
     </div>
   )
@@ -414,7 +396,7 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
         />
       )}
       <div className="data-grid__surface">
-        <div className="data-grid__scroll">
+        <div className="data-grid__scroll" role="region" aria-label={ariaLabel} tabIndex={0}>
           <table className="data-grid__table" aria-label={ariaLabel} aria-busy={pending}>
             <thead>
               <tr>
@@ -467,26 +449,19 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
           </table>
         </div>
         {phase === 'error' && (
-          <GridStateNotice
-            kind="error"
-            text={t('common.error')}
-            action={
-              <>
-                <p>{errorText}</p>
-                {onRetry && (
-                  <Button size="sm" onClick={onRetry}>
-                    {t('common.tryAgain')}
-                  </Button>
-                )}
-              </>
-            }
+          <ErrorState
+            title={t('common.error')}
+            description={errorText}
+            onRetry={onRetry}
+            retrying={pending}
+            className="data-grid__state"
           />
         )}
         {phase === 'pending' && pageRows.length === 0 && (
-          <GridStateNotice kind="loading" text={t('common.loading')} />
+          <LoadingState className="data-grid__state state-card--stacked" />
         )}
         {phase === 'ready' && pageRows.length === 0 && (
-          <GridStateNotice
+          <GridEmptyNotice
             kind={trulyEmpty ? 'empty' : 'noMatch'}
             text={trulyEmpty ? emptyText : noMatchText}
           />

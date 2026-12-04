@@ -216,38 +216,69 @@ where
                 let (decision, used) =
                     apply_single_retry_budget((policy.classify)(&error), once_retry_used);
                 once_retry_used = used;
-                if matches!(decision, RetryDecision::Abort)
-                    || SINGLE_PROVIDER_ATTEMPT.try_with(|_| ()).is_ok()
-                {
-                    return Err(error);
-                }
-                let deadline = current_provider_retry_deadline();
-                if attempt >= max_attempts {
+                if matches!(decision, RetryDecision::Abort) || attempt >= max_attempts {
                     return Err(error);
                 }
                 let delay = retry_delay_for_decision(&policy, attempt, decision);
-                if deadline.is_some_and(|deadline| {
-                    delay >= deadline.saturating_duration_since(tokio::time::Instant::now())
-                }) {
+                let retry_after_honored = matches!(decision, RetryDecision::RetryAfter(_));
+                if !wait_for_provider_retry(
+                    current_provider_retry_deadline(),
+                    delay,
+                    attempt,
+                    max_attempts,
+                    retry_after_honored,
+                )
+                .await
+                {
                     return Err(error);
                 }
-                let retry_after_honored = matches!(decision, RetryDecision::RetryAfter(_));
-
-                let span = tracing::info_span!(
-                    "provider.retry_wait",
-                    attempt,
-                    next_attempt = attempt.saturating_add(1),
-                    max_attempts,
-                    deadline_bound = deadline.is_some(),
-                    delay_ms = duration_millis(delay),
-                    retry_after_honored,
-                );
-                tokio::time::sleep(delay).instrument(span).await;
-                record_provider_retry();
                 attempt = attempt.saturating_add(1);
             }
         }
     }
+}
+
+/// A separate paid reservation must not turn a terminal gateway result into an
+/// unbounded timer. Only an enclosing provider execution grants that time.
+pub(crate) async fn wait_for_bounded_retry_after(
+    delay: Duration,
+    attempt: u32,
+    max_attempts: u32,
+) -> bool {
+    let Some(deadline) = current_provider_retry_deadline() else {
+        return false;
+    };
+    wait_for_provider_retry(Some(deadline), delay, attempt, max_attempts, true).await
+}
+
+async fn wait_for_provider_retry(
+    deadline: Option<tokio::time::Instant>,
+    delay: Duration,
+    attempt: u32,
+    max_attempts: u32,
+    retry_after_honored: bool,
+) -> bool {
+    if SINGLE_PROVIDER_ATTEMPT.try_with(|_| ()).is_ok()
+        || deadline
+            .is_some_and(|end| delay >= end.saturating_duration_since(tokio::time::Instant::now()))
+    {
+        return false;
+    }
+    let span = tracing::info_span!(
+        "provider.retry_wait",
+        attempt,
+        next_attempt = attempt.saturating_add(1),
+        max_attempts,
+        deadline_bound = deadline.is_some(),
+        delay_ms = duration_millis(delay),
+        retry_after_honored,
+    );
+    tokio::time::sleep(delay).instrument(span).await;
+    if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+        return false;
+    }
+    record_provider_retry();
+    true
 }
 
 fn apply_single_retry_budget(decision: RetryDecision, used: bool) -> (RetryDecision, bool) {

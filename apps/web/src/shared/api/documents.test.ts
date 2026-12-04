@@ -6,7 +6,7 @@ import { SnapshotImportTimeoutError, documentsApi, librarySnapshotApi } from './
 import { Content } from './generated'
 import { client } from './generated/client.gen'
 import {
-  markSessionSignedIn,
+  syncSessionIdentity,
   markSessionSignedOut,
   subscribeToSessionExpired,
 } from './sessionLifecycle'
@@ -26,9 +26,13 @@ describe('documentsApi', () => {
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(unauthorized())
       const expired = vi.fn()
       const unsubscribe = subscribeToSessionExpired(expired)
-      markSessionSignedIn()
+      syncSessionIdentity('principal-1')
       try {
         await expect(documentsApi.getSourceText(sourceHref)).rejects.toMatchObject({ status: 401 })
+        // A 401 starts an identity confirmation. This mock refuses every
+        // request, the confirmation included, so the identity cannot be
+        // established and the session ends once that answer lands.
+        await new Promise((resolve) => setTimeout(resolve, 0))
         return expired.mock.calls.length
       } finally {
         unsubscribe()
@@ -75,6 +79,18 @@ describe('documentsApi', () => {
         'http://localhost/v1/content/documents/doc-1/source?revisionId=revision-1',
       )
     }
+  })
+
+  it('passes a no-redirect policy for exact source downloads without changing the default', async () => {
+    client.setConfig({ baseUrl: 'http://localhost' })
+    const requests: Request[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      requests.push(input instanceof Request ? input : new Request(input, init))
+      return new Response('source')
+    })
+    await documentsApi.getSourceBlob('doc-1', 'revision-1', { redirect: 'error' })
+    await documentsApi.getSourceBlob('doc-1')
+    expect(requests.map((request) => request.redirect)).toEqual(['error', 'follow'])
   })
 
   it('patches document hints through the generated metadata operation', async () => {
@@ -184,6 +200,43 @@ describe('documentsApi', () => {
     expect(uploadedFile).toBeInstanceOf(File)
     expect((uploadedFile as File).name).toBe(file.name)
   })
+
+  it.each([
+    { operation: 'upload' as const, status: 422, code: 'unsupported_upload_type' },
+    {
+      operation: 'upload' as const,
+      status: 409,
+      code: 'duplicate_content',
+      existingDocumentId: 'existing-document',
+    },
+    { operation: 'replace' as const, status: 422, code: 'unsupported_upload_type' },
+    { operation: 'replace' as const, status: 403, code: 'forbidden' },
+  ])(
+    '$operation retains the typed problem ($status $code)',
+    async ({ operation, status, code, existingDocumentId }) => {
+      client.setConfig({ baseUrl: 'http://localhost' })
+      const problem = { status, code, detail: 'Synthetic file refusal', existingDocumentId }
+      const send = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify(problem), {
+          status,
+          headers: { 'Content-Type': 'application/problem+json' },
+        }),
+      )
+
+      await expect(
+        documentsApi[operation]('synthetic-id', new File(['content'], 'file.txt')),
+      ).rejects.toMatchObject({
+        name: 'ApiError',
+        status,
+        code,
+        body: {
+          detail: problem.detail,
+          ...(existingDocumentId ? { existingDocumentId } : {}),
+        },
+      })
+      expect(send).toHaveBeenCalledTimes(1)
+    },
+  )
 
   it('preserves an explicit empty ID constraint while forwarding populated supported filters', async () => {
     const listMock = vi.spyOn(Content, 'listContentDocuments').mockResolvedValue({

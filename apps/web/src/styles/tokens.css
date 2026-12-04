@@ -10,10 +10,12 @@
   --faint: #627086;
   --border: #e0e6ef;
   --border-strong: #c6d0df;
+  --control-border: #788599;
   --sidebar: #ffffff;
   --sidebar-2: var(--surface-2);
   --sidebar-text: var(--text);
   --accent: #315bcb;
+  --focus: var(--accent);
   --accent-foreground: #ffffff;
   --accent-hover: #2549ad;
   --accent-soft: #eaf0ff;
@@ -40,6 +42,20 @@
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.12);
   --sidebar-width: 224px;
   --topbar-height: 48px;
+  --pui-bg: var(--bg);
+  --pui-surface: var(--surface);
+  --pui-fg: var(--text);
+  --pui-muted: var(--muted);
+  --pui-border: var(--control-border);
+  --pui-subtle-border: var(--border);
+  --pui-soft: var(--surface-2);
+  --pui-highlight: var(--surface-3);
+  --pui-focus: var(--focus);
+  --pui-accent: var(--accent);
+  --pui-accent-fg: var(--accent-foreground);
+  --pui-accent-hover: var(--accent-hover);
+  --pui-danger: var(--failed);
+  --pui-success: var(--ready);
   color-scheme: light;
   font-family: var(--font-medeo-sans);
   color: var(--text);
@@ -57,6 +73,7 @@
   --faint: #a7b5c9;
   --border: #334156;
   --border-strong: #4e617c;
+  --control-border: #6d809d;
   --sidebar: #1a2230;
   --sidebar-2: var(--surface-2);
   --accent: #8fb2ff;
@@ -101,29 +118,28 @@ body {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-button,
-input,
-select,
-textarea {
-  font: inherit;
-}
-button,
-a {
-  -webkit-tap-highlight-color: transparent;
-}
-button {
-  color: inherit;
-}
-a {
-  color: inherit;
-  text-decoration: none;
+@layer base {
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+  button,
+  a {
+    -webkit-tap-highlight-color: transparent;
+    color: inherit;
+  }
+  a {
+    text-decoration: none;
+  }
 }
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 ::selection {

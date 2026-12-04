@@ -292,10 +292,9 @@ describe('isLibraryEmpty', () => {
     statusBucket: 'all' as const,
     totalCount: 0,
     loadedCount: 0,
-    pendingUploadCount: 0,
   }
 
-  it('is empty only when nothing is loading, failing, filtered or queued', () => {
+  it('is empty only when nothing is loading, failing or filtered', () => {
     expect(isLibraryEmpty(signals)).toBe(true)
   })
 
@@ -310,10 +309,6 @@ describe('isLibraryEmpty', () => {
   it('is not empty when a search or a status bucket narrowed the list to zero', () => {
     expect(isLibraryEmpty({ ...signals, searchQuery: 'alpha' })).toBe(false)
     expect(isLibraryEmpty({ ...signals, statusBucket: 'failed' })).toBe(false)
-  })
-
-  it('is not empty while an upload is still queued', () => {
-    expect(isLibraryEmpty({ ...signals, pendingUploadCount: 1 })).toBe(false)
   })
 
   it('is not empty when rows exist, even before the server total arrives', () => {

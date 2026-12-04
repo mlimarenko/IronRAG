@@ -139,6 +139,7 @@ impl From<QueryServiceError> for GraphServiceError {
             }
             QueryServiceError::Cancelled => Self::Cancelled,
             QueryServiceError::DeadlineExceeded => Self::Cancelled,
+            QueryServiceError::AnswerUnverified => Self::Internal(anyhow::Error::new(error)),
             QueryServiceError::Repository(error) => Self::Repository(error),
             QueryServiceError::Internal(error) => Self::Internal(error),
         }

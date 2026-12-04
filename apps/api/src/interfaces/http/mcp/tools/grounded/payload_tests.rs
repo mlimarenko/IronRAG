@@ -201,6 +201,7 @@ fn completed_report(
         elapsed_ms: 3,
         provider_call_id: None,
         preparation_limit: None,
+        required_verbatim: Vec::new(),
         outcome: SemanticVerificationOutcome::Completed {
             assessment: SemanticAssessment {
                 claim_support: SemanticClaimSupport::Supported,
@@ -224,6 +225,7 @@ fn not_run_report(reason: SemanticNotRunReason) -> SemanticVerificationReport {
         sources: Vec::new(),
         elapsed_ms: 0,
         provider_call_id: None,
+        required_verbatim: Vec::new(),
         preparation_limit: (reason == SemanticNotRunReason::InputLimitExceeded).then_some(
             SemanticPreparationLimit {
                 bound: SemanticPreparationBound::SourceEntries,

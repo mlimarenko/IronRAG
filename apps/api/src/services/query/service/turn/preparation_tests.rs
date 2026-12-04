@@ -24,6 +24,7 @@ fn release_inventory_query_ir() -> QueryIR {
             count: Some(5),
             filter: SourceSliceFilter::ReleaseMarker,
         }),
+        evidence_need: Default::default(),
         retrieval_query: Some("latest 5 Alpha Suite releases".to_string()),
         confidence: 0.96,
     }

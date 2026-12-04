@@ -1,15 +1,10 @@
 import type { SetStateAction } from 'react'
-import type { AssistantMessage, EvidenceBundle } from '@/shared/types'
+import type { AssistantMessage } from '@/shared/types'
 import type { AssistantTurnExecutionResponse } from '@/shared/api/query'
 import { mapAssistantTurnToEvidence } from '@/features/assistant/model/assistantAdapter'
 import type { AssistantEvidenceView } from '@/features/assistant/model/assistantAdapter'
 
 export const EMPTY_MESSAGES: AssistantMessage[] = []
-
-export type RetryableAssistantTurn = {
-  question: string
-  diagnosis: string
-}
 
 export function resolveStateAction<T>(action: SetStateAction<T>, previous: T): T {
   return typeof action === 'function' ? (action as (previousValue: T) => T)(previous) : action
@@ -30,6 +25,7 @@ export function createPendingAssistantMessage(now: number): AssistantMessage {
     role: 'assistant',
     content: '',
     timestamp: new Date(now).toISOString(),
+    pending: true,
   }
 }
 
@@ -42,12 +38,19 @@ export const ASSISTANT_IN_PROGRESS_LIMIT_MS = 195_000
  * turn with an empty body is an outcome, not a spinner.
  */
 export function isInProgressAssistantTurn(message: AssistantMessage): boolean {
-  if (message.role !== 'assistant') return false
-  if (message.content.trim().length > 0) return false
-  if (typeof message.elapsedMs === 'number') {
-    return message.elapsedMs < ASSISTANT_IN_PROGRESS_LIMIT_MS
-  }
-  return message.executionId == null
+  return message.pending === true && (message.elapsedMs ?? 0) < ASSISTANT_IN_PROGRESS_LIMIT_MS
+}
+
+export function matchesPendingAssistantMessage(
+  message: AssistantMessage,
+  pendingMessageId: string,
+  executionId?: string | null,
+): boolean {
+  return (
+    message.pending === true &&
+    (message.id === pendingMessageId ||
+      (executionId != null && message.executionId === executionId))
+  )
 }
 
 export function sessionMessagesHydrationKey(
@@ -64,6 +67,9 @@ export function sessionMessagesHydrationKey(
           message.executionId ?? '',
           message.timestamp,
           message.content,
+          message.failureCode ?? '',
+          message.outcomeUnconfirmed === true ? '1' : '0',
+          message.pending === true ? '1' : '0',
           isInProgressAssistantTurn(message) ? '1' : '0',
         ].join('\u001f'),
       )
@@ -121,13 +127,8 @@ export function applyTurnResultToMessages(
   const answerTimestamp = result.runtimeSummary?.completedAt ?? result.responseTurn?.createdAt
 
   const executionId = result.execution?.id
-  const pendingIndex = messages.findIndex(
-    (message) =>
-      message.id === pendingId ||
-      (executionId &&
-        message.role === 'assistant' &&
-        !message.content &&
-        message.executionId === executionId),
+  const pendingIndex = messages.findIndex((message) =>
+    matchesPendingAssistantMessage(message, pendingId, executionId),
   )
   const userIndex = messages.findIndex(
     (message) =>
@@ -154,33 +155,15 @@ export function applyTurnResultToMessages(
   })
 }
 
-/**
- * Total distinct evidence sources backing a message — used to drive the
- * "See all N sources" affordance when the inline chip list is capped. Counts
- * distinct source documents from segment refs plus entity references.
- */
-export function countDistinctSources(message: AssistantMessage): number {
-  const evidence = message.evidence
+// The drawer has one row per returned reference. The server total also counts omitted rows.
+export function countAvailableEvidenceRecords(message: AssistantMessage): number {
+  const evidence = message.evidence as AssistantEvidenceView | undefined
   if (!evidence) return 0
-  const evidenceView = evidence as AssistantEvidenceView
-  if (evidenceView.referenceSummary) {
-    return evidenceView.referenceSummary.totalCount
-  }
-  const documents = new Set<string>()
-  for (const ref of evidence.segmentRefs) {
-    documents.add(ref.documentId || ref.documentName)
-  }
-  return documents.size + evidence.entityRefs.length + (evidenceView.chunkRefs?.length ?? 0)
-}
-
-export function latestEvidenceFromMessages(
-  messages: AssistantMessage[],
-): EvidenceBundle | undefined {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i]
-    if (message?.role === 'assistant' && message.evidence) {
-      return message.evidence
-    }
-  }
-  return undefined
+  return (
+    (evidence.chunkRefs?.length ?? 0) +
+    evidence.segmentRefs.length +
+    evidence.factRefs.length +
+    evidence.entityRefs.length +
+    evidence.relationRefs.length
+  )
 }

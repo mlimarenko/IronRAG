@@ -1,7 +1,4 @@
-//! PostgreSQL integration coverage for graph re-extract sweep eligibility.
-//!
-//! Run with:
-//! `cargo test -p ironrag-backend --test it -- --ignored graph_reextract_repository::`
+//! PostgreSQL integration tests for graph rebuilds and re-extract queue eligibility.
 
 use crate::temp_postgres_database;
 
@@ -682,10 +679,7 @@ async fn bounded_memory_rebuild(record_count: i32, large_graph_payload: bool) ->
     result?;
     cleanup
 }
-/// The extraction-contract stamp the fixtures write into completed-stage
-/// details and pass back to the repository boundary. Any self-consistent value
-/// exercises the contract gap; it mirrors the production literal so a failure
-/// reads like real data.
+// The completed-stage stamp and the sweep's expected stamp must match.
 const GRAPH_EXTRACTION_CONTRACT_VERSION: &str = "graph_extract_contract_3_stable_request_context";
 
 struct GraphReextractFixture {
@@ -695,9 +689,9 @@ struct GraphReextractFixture {
     workspace_id: Uuid,
     library_id: Uuid,
     runtime_execution_id: Uuid,
+    _content_storage_root: tempfile::TempDir,
 }
 
-/// One graph re-extract job's queue policy on an exact document revision.
 struct GraphJobPolicySeed<'a> {
     document_id: Uuid,
     revision_id: Uuid,
@@ -707,7 +701,6 @@ struct GraphJobPolicySeed<'a> {
     dedupe_key: String,
 }
 
-/// Extraction-version stamp carried by the completed-graph fixtures.
 struct GraphCompletionStamp<'a> {
     extraction_version: &'a str,
     extraction_contract_version: Option<&'a str>,
@@ -718,6 +711,8 @@ impl GraphReextractFixture {
     async fn create() -> Result<Self> {
         let database_url = std::env::var("IRONRAG_DATABASE_URL")
             .context("IRONRAG_DATABASE_URL must be configured")?;
+        let content_storage_root =
+            tempfile::tempdir().context("failed to create graph re-extract storage root")?;
         let database = TempPostgresDatabase::create(&database_url, "graph_reextract").await?;
         let pool = PgPoolOptions::new()
             .max_connections(4)
@@ -730,6 +725,7 @@ impl GraphReextractFixture {
             .context("failed to apply graph re-extract migrations")?;
         let mut settings = Settings::from_env().context("load graph re-extract settings")?;
         settings.database_url = database.database_url.clone();
+        settings.content_storage_root = content_storage_root.path().to_string_lossy().into_owned();
         settings.credential_master_key =
             Some("KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=".to_string());
         let redis = redis::Client::open(settings.redis_url.clone())
@@ -787,6 +783,7 @@ impl GraphReextractFixture {
             workspace_id: workspace.id,
             library_id: library.id,
             runtime_execution_id,
+            _content_storage_root: content_storage_root,
         })
     }
 

@@ -171,6 +171,7 @@ pub(crate) fn verification_warning_blocks_factual_readiness(code: &str) -> bool 
             | "semantic_false_refusal"
             | "semantic_nonfactual_response"
             | "semantic_operational_failure"
+            | "semantic_evidence_need_unverified"
             | "unsupported_literal"
             | "unsupported_\u{63}anonical_claim"
             | "no_\u{63}anonical_evidence"
@@ -180,6 +181,7 @@ pub(crate) fn verification_warning_blocks_factual_readiness(code: &str) -> bool 
             | "partial_coverage"
             | "enumeration_coverage_partial"
             | "intent_mismatch"
+            | "evidence_need_unmet"
             | "variant_coverage_incomplete"
             | "empty_answer"
             | EXACT_WORDING_OMITTED

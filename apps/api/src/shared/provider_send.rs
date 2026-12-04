@@ -5,8 +5,9 @@
 //! `billing_provider_call` row, created by the durable admission owner in the
 //! same transaction that debits the financial counter. This module carries the
 //! two facts the send boundary cannot derive on its own — where the send belongs
-//! (the attribution) and which row the reply belongs to (the current row) — and
-//! nothing else. It holds no secret and performs no I/O.
+//! (the attribution) and which row the reply belongs to (the current row).
+//! Query timing observes this scope without changing admission or settlement.
+//! It holds no credential, prompt or provider response.
 
 use std::{
     future::Future,
@@ -179,7 +180,17 @@ pub async fn with_provider_send<F, T>(scope: ProviderSendScope, future: F) -> T
 where
     F: Future<Output = T>,
 {
-    PROVIDER_SEND_SCOPE.scope(scope, future).await
+    let mut observation =
+        crate::services::query::telemetry::StageObservation::provider_call(&scope);
+    PROVIDER_SEND_SCOPE
+        .scope(scope, async move {
+            let result = future.await;
+            if let Some(observation) = observation.as_mut() {
+                observation.returned();
+            }
+            result
+        })
+        .await
 }
 
 #[must_use]

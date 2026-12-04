@@ -511,6 +511,16 @@ async fn targeted_admission_requires_every_source_and_scopes_incident_edges() ->
         let mut actual_nodes = nodes.iter().map(|node| node.id).collect::<Vec<_>>();
         actual_nodes.sort_unstable();
         assert_eq!(actual_nodes, expected_nodes);
+        let chosen = expected_entities[0];
+        for (ids, expected) in [
+            (vec![], vec![document_id]),
+            (vec![chosen, chosen], vec![document_id, chosen]),
+        ] {
+            let display = repositories::list_runtime_graph_topology_nodes_by_ids_or_document_type(
+                &pool, fixture.library.id, 1, &ids,
+            ).await?;
+            assert_eq!(display.into_iter().map(|node| node.id).collect::<Vec<_>>(), expected);
+        }
         let edges = repositories::list_admitted_runtime_graph_edges_by_ids(
             &pool, fixture.library.id, 1, &requested_edges,
         ).await?;

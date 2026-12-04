@@ -38,9 +38,9 @@ use super::technical_literals::{
 };
 use super::tuning::{DOCUMENT_IDENTITY_SCORE_FLOOR, FOCUS_BROADEN_MIN_CHUNKS};
 use super::types::{
-    QueryGraphIndex, RetrievalBundle, RuntimeChunkScoreKind, RuntimeMatchedChunk,
-    RuntimeMatchedEntity, RuntimeMatchedRelationship, RuntimeVectorSearchContext,
-    SelectedGraphContextLine,
+    QueryGraphIndex, RetrievalBundle, RetrievalCandidateTrace, RetrievalTraceLane,
+    RetrievalTraceStage, RuntimeChunkScoreKind, RuntimeMatchedChunk, RuntimeMatchedEntity,
+    RuntimeMatchedRelationship, RuntimeVectorSearchContext, SelectedGraphContextLine,
 };
 use super::{
     GraphTargetEntityCoverageField, GraphTargetEntityCoverageFieldKind, GraphTargetEntityProfile,
@@ -58,8 +58,8 @@ use crate::{
         content::{attachment_parent_page_id, source_page_id},
         query::RuntimeQueryMode,
         query_ir::{
-            EntityMention, EntityRole, LiteralKind, QueryAct, QueryIR, QueryScope, QueryTargetKind,
-            TemporalConstraint, literal_kind_has_exact_technical_shape,
+            EntityMention, EntityRole, EvidenceNeed, LiteralKind, QueryAct, QueryIR, QueryScope,
+            QueryTargetKind, TemporalConstraint, literal_kind_has_exact_technical_shape,
         },
     },
     infra::{
@@ -308,7 +308,8 @@ use query_builders::{
     MAX_CHUNKS_PER_DOCUMENT, MAX_CONCURRENT_LEXICAL_QUERIES, diversify_chunks_by_document,
 };
 pub(crate) use query_builders::{
-    build_graph_evidence_text_queries, build_lexical_queries, graph_evidence_db_text_queries,
+    build_graph_evidence_text_queries, build_lexical_queries, explicit_calendar_dates,
+    graph_evidence_db_text_queries, text_satisfies_evidence_need,
 };
 use query_focus::{adjacent_query_ir_focus_compounds, is_usable_query_ir_focus};
 pub(crate) use query_focus::{

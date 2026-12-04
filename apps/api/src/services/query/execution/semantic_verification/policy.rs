@@ -24,6 +24,7 @@ pub(crate) fn apply_semantic_report(
                     "semantic_not_run"
                         | "semantic_verification_not_run"
                         | "semantic_verification_partial"
+                        | "semantic_evidence_need_unverified"
                 )
             });
             let (state, warning) = assessment_state(assessment);
@@ -57,6 +58,11 @@ fn assessment_state(
         }
         Support::Mixed => (State::PartiallySupported, Some("semantic_mixed_support")),
         Support::NoFactualClaims => (State::NotRun, Some("semantic_nonfactual_response")),
+        Support::Supported
+            if assessment.response_classification == Response::CorrectSourceBoundedAbstention =>
+        {
+            (State::NotRun, Some("semantic_nonfactual_response"))
+        }
         Support::Supported if assessment.completeness == Completeness::MissingEssentialCaveats => {
             (State::PartiallySupported, Some("semantic_missing_caveat"))
         }
@@ -125,6 +131,39 @@ pub(crate) fn is_bounded_abstention(report: &SemanticVerificationReport) -> bool
 
 pub(crate) fn bind_visible_answer(report: &mut SemanticVerificationReport, visible: &str) {
     report.visible_answer_sha256 = Some(super::preparation::sha256(visible.as_bytes()));
+}
+
+pub(crate) fn append_required_verbatim_warning(
+    verification: &mut RuntimeAnswerVerification,
+    answer: &str,
+) {
+    let Some(report) = &mut verification.semantic_verification else {
+        return;
+    };
+    let message = match super::validate_verbatim_passages(
+        &report.sources,
+        &report.required_verbatim,
+    ) {
+        Ok(required) if required.iter().all(|&span| answer.contains(span)) => return,
+        Ok(_) => "The answer omitted a required verbatim source passage.",
+        Err(_) => {
+            // An invalid set cannot be exported or retained as checked provenance.
+            report.required_verbatim.clear();
+            "The required verbatim passages exceeded their budget or no longer matched the evidence."
+        }
+    };
+    let code = super::super::answer_pipeline::EXACT_WORDING_OMITTED;
+    if !verification.warnings.iter().any(|warning| warning.code == code) {
+        verification.warnings.push(QueryVerificationWarning {
+            code: code.into(),
+            message: message.into(),
+            related_segment_id: None,
+            related_fact_id: None,
+        });
+    }
+    if verification.state == State::Verified {
+        verification.state = State::PartiallySupported;
+    }
 }
 
 pub(crate) fn nonfactual_report(question: &str, answer: &str) -> SemanticVerificationReport {

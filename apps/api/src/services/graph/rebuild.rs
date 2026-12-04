@@ -248,15 +248,15 @@ async fn rebuild_library_graph_in_transaction(
         Err(failure) => return Ok(RebuildTransactionOutcome::CoverageRejected(failure)),
     };
 
-    let merged_counts = repositories::count_admitted_runtime_graph_projection_with_executor(
+    let has_merged_graph = repositories::admitted_runtime_graph_exists_with_connection(
         &mut *connection,
         library_id,
         projection_version,
     )
     .await
-    .context("failed to count rebuilt graph nodes and edges")?;
+    .context("failed to check rebuilt graph nodes and edges")?;
 
-    if merged_counts.node_count == 0 && merged_counts.edge_count == 0 {
+    if !has_merged_graph {
         if let Some(error) = empty_rebuild_conflict(
             library_id,
             snapshot.as_ref(),

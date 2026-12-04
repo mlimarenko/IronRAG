@@ -71,6 +71,7 @@ fn synthesis_ir() -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }
@@ -91,7 +92,10 @@ fn evidence_chunk(text: &str) -> RuntimeMatchedChunk {
     }
 }
 
-fn verification_stage(answer: String, prompt_context: String) -> AnswerVerificationStage {
+pub(super) fn verification_stage(
+    answer: String,
+    prompt_context: String,
+) -> AnswerVerificationStage {
     AnswerVerificationStage {
         generation: AnswerGenerationStage {
             intent_profile: QueryIntentProfile::default(),

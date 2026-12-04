@@ -34,6 +34,7 @@ pub(crate) fn provider_free_fallback_query_ir(question: &str) -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: EvidenceNeed::None,
         retrieval_query: (!retrieval_query.is_empty()).then(|| retrieval_query.to_string()),
         confidence: PROVIDER_FREE_FALLBACK_CONFIDENCE,
     }
@@ -226,6 +227,12 @@ exist. A broad `configure_how`, `describe`, or `enumerate` request remains answe
 available evidence and explain the evidence-derived variants in the answer. Request clarification \
 only when the user must choose one mutually exclusive interpretation before any useful grounded \
 answer can be produced.\n\
+13. `evidence_need` is a retrieval and verification hint, never a fact. Set it only when the \
+question asks whether something is current or still ongoing (`current_state`), whether it is \
+complete or finished (`completion`), which specific version applies (`version`), or for a fact \
+tied to an explicit date (`date`). Otherwise set `none`. It never asserts a value: keep the \
+actual dates and versions in `temporal_constraints` / `literal_constraints` and leave status \
+wording out of the IR.\n\
 \n\
 Output nothing but the JSON object described by the schema.";
 

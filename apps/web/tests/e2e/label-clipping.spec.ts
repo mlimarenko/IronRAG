@@ -123,7 +123,7 @@ test('MCP header wrapping preserves loading and error card spacing', async ({ pa
   await page.setContent(`<!doctype html><style>${componentsCss}\n${adminCss}</style>
     <section class="system-prompt">
       <div class="system-prompt-header"><span>System prompt</span></div>
-      <div class="state-card aicfg-loading-state"><strong>Loading</strong></div>
+      <div class="state-card" role="status"><div><strong>Loading</strong></div></div>
       <div class="state-card state-card--error"><div><strong>Unavailable</strong></div></div>
     </section>`)
   for (const width of [1280, 390]) {

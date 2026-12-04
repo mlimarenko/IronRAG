@@ -3,10 +3,10 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
-use tokio::{sync::broadcast, time};
+use tokio::{sync::broadcast, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 
-use crate::{app::state::AppState, infra::repositories};
+use crate::{app::state::AppState, domains::deployment::ServiceRole, infra::repositories};
 
 use super::{
     graph_stream::artifact,
@@ -17,6 +17,18 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// An operational attempt limit, not an HTTP timeout or graph-size limit.
 pub const MAX_ATTEMPT_DURATION: Duration = Duration::from_secs(60 * 60);
+
+#[must_use]
+pub fn spawn_topology_preparation_worker(
+    state: AppState,
+    role: ServiceRole,
+    shutdown: broadcast::Receiver<()>,
+) -> Option<JoinHandle<()>> {
+    if !role.runs_topology_preparation(state.settings.worker_replicas) {
+        return None;
+    }
+    Some(tokio::spawn(run_topology_preparation_worker(Arc::new(state), shutdown)))
+}
 
 pub async fn run_topology_preparation_worker(
     state: Arc<AppState>,

@@ -233,6 +233,7 @@ fn semantic_report_with_claim(
         elapsed_ms: 1,
         provider_call_id: None,
         preparation_limit: None,
+        required_verbatim: Vec::new(),
         outcome: SemanticVerificationOutcome::Completed {
             assessment: SemanticAssessment {
                 claim_support: SemanticClaimSupport::Supported,
@@ -270,6 +271,7 @@ fn semantic_report_not_run()
         sources: Vec::new(),
         elapsed_ms: 0,
         provider_call_id: None,
+        required_verbatim: Vec::new(),
         preparation_limit: Some(SemanticPreparationLimit {
             bound: SemanticPreparationBound::SourceEntries,
             actual: 49,
@@ -380,14 +382,15 @@ fn pending_session_execution_maps_to_empty_assistant_message() {
 }
 
 #[test]
-fn unanswered_terminal_execution_maps_to_visible_assistant_error() {
+fn repair_exhausted_stream_and_history_have_the_same_safe_failure() {
     let request_turn_id = Uuid::new_v4();
     let mut execution = query_execution_with_state(
         crate::domains::agent_runtime::RuntimeLifecycleState::Failed,
         Some(request_turn_id),
         None,
     );
-    execution.failure_code = Some("llm_timeout".to_string());
+    let error = ApiError::QueryAnswerUnverified;
+    execution.failure_code = Some(error.kind().to_string());
 
     assert!(is_unanswered_terminal_session_execution(&execution));
     assert!(!is_pending_session_execution(&execution));
@@ -395,9 +398,14 @@ fn unanswered_terminal_execution_maps_to_visible_assistant_error() {
     let message = map_unanswered_terminal_execution_to_message(&execution);
     assert_eq!(message.id, execution.id);
     assert_eq!(message.role, ironrag_contracts::assistant::AssistantTurnRole::Assistant);
-    assert_eq!(message.content, "llm_timeout");
+    let event = AssistantTurnStreamEvent::Failed { code: error.kind(), message: error.to_string() };
+    let encoded = serde_json::to_value(event).expect("event serializes");
+    assert_eq!(encoded["type"], "failed");
+    assert_eq!(encoded["code"], "query_answer_unverified");
+    assert_eq!(message.content, error.kind());
     assert_eq!(message.execution_id, Some(execution.id));
     assert!(message.elapsed_ms.is_none());
+    assert!(message.evidence.is_none());
 }
 
 #[test]

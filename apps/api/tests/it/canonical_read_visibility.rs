@@ -1,8 +1,14 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use anyhow::{Context, Result};
 use axum::{
-    body::Body,
+    Router,
+    body::{Body, Bytes},
     extract::{Path, Query, State},
-    http::{Request, StatusCode},
+    http::{Method, Request, StatusCode, header},
     response::IntoResponse,
 };
 use ironrag_backend::{
@@ -24,9 +30,11 @@ use ironrag_backend::{
             handle_diagnostics_jsonrpc,
         },
     },
+    services::content::storage::ContentStorageService,
 };
 use ironrag_contracts::documents::{CreateVisibilityIntentRequest, ReplacementIdentity};
 use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use crate::content_lifecycle_support::ContentLifecycleFixture;
@@ -508,6 +516,7 @@ async fn source_download_preserves_byte_identity_and_refuses_missing_originals()
             ("pdf-null", "upload", "application/pdf", false, false),
             ("upload-text-missing", "upload", "text/plain", true, false),
             ("edit-text-missing", "edit", "text/plain", true, true),
+            ("invalid-storage-key", "upload", "application/pdf", false, false),
             ("storage-error", "upload", "application/pdf", false, false),
         ] {
             let bytes = b"%PDF-test-original";
@@ -525,8 +534,14 @@ async fn source_download_preserves_byte_identity_and_refuses_missing_originals()
                 revision.storage_key = None;
                 revision.replacement.checksum =
                     format!("sha256:{}", hex::encode(Sha256::digest(b"never stored")));
-            } else if key == "storage-error" {
+            } else if key == "invalid-storage-key" {
                 revision.storage_key = Some(".".to_owned());
+            } else if key == "storage-error" {
+                // Child of the persisted regular file, so validation passes and
+                // the open fails with NotADirectory: this case must arrive at
+                // the filesystem error branch, not the relative-path guard.
+                let persisted = revision.storage_key.clone().context("persisted source key")?;
+                revision.storage_key = Some(format!("{persisted}/original.pdf"));
             }
             if source_kind == "edit" {
                 // Changing an upload's kind after admission would leave its
@@ -593,24 +608,222 @@ async fn source_download_preserves_byte_identity_and_refuses_missing_originals()
                     axum::body::to_bytes(response.into_body(), 1024).await?.as_ref(),
                     expected_text.as_bytes()
                 );
-            } else if key == "storage-error" {
-                assert_eq!(
-                    response
-                        .expect_err("storage error must not become a fallback")
-                        .into_response()
-                        .status(),
-                    StatusCode::INTERNAL_SERVER_ERROR
-                );
             } else {
+                let expected_status = match key {
+                    "invalid-storage-key" => StatusCode::BAD_REQUEST,
+                    "storage-error" => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::NOT_FOUND,
+                };
                 assert_eq!(
                     response
-                        .expect_err("missing original must be refused")
+                        .expect_err("unavailable original must not become a fallback")
                         .into_response()
                         .status(),
-                    StatusCode::NOT_FOUND
+                    expected_status,
+                    "case {key}"
                 );
             }
         }
+        Ok(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+/// Serves exactly one pinned object over loopback so a source download can be
+/// observed end to end without an object-storage service or operator settings.
+struct LoopbackS3Source {
+    endpoint: String,
+    bucket: String,
+    accesses: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LoopbackS3Source {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl LoopbackS3Source {
+    async fn spawn(bucket: &str, storage_key: &str, bytes: &[u8]) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("failed to bind loopback S3 source stub")?;
+        let address = listener
+            .local_addr()
+            .context("failed to read loopback S3 source stub address")?;
+        let expected_path = format!("/{bucket}/{storage_key}");
+        let payload = Bytes::copy_from_slice(bytes);
+        let accesses = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback({
+            let accesses = Arc::clone(&accesses);
+            move |request: Request<Body>| {
+                accesses.fetch_add(1, Ordering::SeqCst);
+                let response = if request.method() == Method::GET
+                    && request.uri().path() == expected_path
+                    && !request.headers().contains_key(header::RANGE)
+                {
+                    ([(header::CONTENT_TYPE, "application/octet-stream")], payload.clone())
+                        .into_response()
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                };
+                async move { response }
+            }
+        });
+        let task = tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::warn!(%error, "loopback S3 source stub stopped");
+            }
+        });
+        Ok(Self {
+            endpoint: format!("http://127.0.0.1:{}", address.port()),
+            bucket: bucket.to_owned(),
+            accesses,
+            task,
+        })
+    }
+
+    fn accesses(&self) -> usize {
+        self.accesses.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres and redis services"]
+async fn s3_pinned_source_streams_same_origin() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = Box::pin(async {
+        let bytes: &[u8] = b"%PDF-1.7\nIRG-456 pinned revision source\n";
+        let admission = request(&fixture, "s3-pinned", bytes).await?;
+        let bundle = admission_repository::admit_content_with_failpoint(
+            &fixture.state.persistence.postgres,
+            &admission,
+            None,
+        )
+        .await?
+        .into_bundle();
+        let storage_key = bundle
+            .revision
+            .as_ref()
+            .context("admitted revision")?
+            .storage_key
+            .clone()
+            .context("admitted revision storage key")?;
+        let revision_id = publish(&fixture, &bundle, "IRG-456 pinned revision source").await?;
+        let document_id = bundle.document.id;
+        let auth = auth(&fixture).await?;
+
+        let stub =
+            LoopbackS3Source::spawn("canonical-read-visibility", &storage_key, bytes).await?;
+        // The fixture normally uses a filesystem backend; this download runs
+        // against a local S3-shaped backend with synthetic values only.
+        let mut storage_settings = fixture.state.settings.clone();
+        storage_settings.content_storage_provider = "s3".to_owned();
+        storage_settings.content_storage_topology = "shared_cluster".to_owned();
+        storage_settings.content_storage_key_prefix = String::new();
+        storage_settings.content_storage_s3_endpoint = Some(stub.endpoint.clone());
+        storage_settings.content_storage_s3_bucket = Some(stub.bucket.clone());
+        storage_settings.content_storage_s3_region = Some("us-east-1".to_owned());
+        storage_settings.content_storage_s3_access_key_id = Some(Uuid::now_v7().simple().to_string());
+        storage_settings.content_storage_s3_secret_access_key = Some(Uuid::now_v7().simple().to_string());
+        storage_settings.content_storage_s3_session_token = None;
+        storage_settings.content_storage_s3_force_path_style = true;
+        let mut state = fixture.state.clone();
+        state.content_storage = ContentStorageService::from_settings(&storage_settings)?;
+        state.settings = storage_settings;
+
+        let before = stub.accesses();
+        let response = Box::pin(download_document_source(
+            auth.clone(),
+            State(state.clone()),
+            Path(document_id),
+            Query(SourceDownloadQuery {
+                revision_id: Some(revision_id),
+                representation: None,
+            }),
+        ))
+        .await
+        .context("authorized exact revision must stream its original bytes")?;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "source download must not redirect the browser to the object backend"
+        );
+        assert!(
+            response.headers().get(header::LOCATION).is_none(),
+            "same-origin source stream must not carry a Location header"
+        );
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain");
+        let disposition = response.headers()[header::CONTENT_DISPOSITION].to_str()?;
+        assert!(
+            disposition.starts_with("attachment;"),
+            "download must stay an attachment: {disposition}"
+        );
+        assert!(
+            disposition.contains("read-family.txt"),
+            "attachment must keep the source file name: {disposition}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        assert_eq!(
+            body.as_ref(),
+            bytes,
+            "streamed bytes must equal the pinned revision source"
+        );
+        assert_eq!(stub.accesses(), before + 1, "the handler must fetch the pinned object once");
+
+        let before_stale = stub.accesses();
+        let stale = Box::pin(download_document_source(
+            auth.clone(),
+            State(state.clone()),
+            Path(document_id),
+            Query(SourceDownloadQuery {
+                revision_id: Some(Uuid::now_v7()),
+                representation: None,
+            }),
+        ))
+        .await;
+        assert_eq!(
+            stale
+                .expect_err("a stale exact revision must be refused")
+                .into_response()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            stub.accesses(),
+            before_stale,
+            "a refused revision must not reach object storage"
+        );
+
+        let denied = crate::iam_token_support::scoped_workspace_auth(
+            auth.principal_id,
+            fixture.workspace_id,
+            &[],
+        );
+        let before_denied = stub.accesses();
+        let denied_response = Box::pin(download_document_source(
+            denied,
+            State(state),
+            Path(document_id),
+            Query(SourceDownloadQuery {
+                revision_id: Some(revision_id),
+                representation: None,
+            }),
+        ))
+        .await;
+        let denied_status = denied_response
+            .expect_err("a principal without document read must be refused")
+            .into_response()
+            .status();
+        assert_eq!(denied_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            stub.accesses(),
+            before_denied,
+            "a refused caller must not reach object storage"
+        );
         Ok(())
     })
     .await;

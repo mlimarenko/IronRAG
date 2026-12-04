@@ -1,9 +1,10 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
 import { lazy, Suspense } from 'react'
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { Toaster } from 'sonner'
 import { AppProvider } from '@/shared/contexts/AppContext'
 import { useApp } from '@/shared/contexts/app-context'
+import { createAppQueryClient } from '@/shared/api/runtime'
 import { ScreenState } from '@/shared/ui'
 import { AnalyticsConsent } from './AnalyticsConsent'
 import { AppShell } from './AppShell'
@@ -24,12 +25,7 @@ const TelemetryConsentBridge = lazy(() =>
   })),
 )
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: { staleTime: 30_000, retry: 1, refetchOnWindowFocus: false },
-    mutations: { retry: 0 },
-  },
-})
+const queryClient = createAppQueryClient()
 
 function AuthenticatedRoutes() {
   const { user, isLoading, isBootstrapRequired, isBootstrapMode } = useApp()

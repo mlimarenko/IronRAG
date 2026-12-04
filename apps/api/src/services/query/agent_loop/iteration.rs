@@ -536,6 +536,12 @@ pub(super) enum ChildEvidenceAdmission {
     Refused(ChildEvidenceRefusal),
 }
 
+impl ChildEvidenceAdmission {
+    fn permits_repair_control(self) -> bool {
+        matches!(self, Self::Admitted | Self::Refused(ChildEvidenceRefusal::InadmissibleSources))
+    }
+}
+
 /// Why a child outcome stayed out of the parent manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChildEvidenceRefusal {
@@ -777,6 +783,12 @@ pub(super) fn observe_agent_tool_outcome(
 ) {
     let refused = matches!(tool_call.child_admission, ChildEvidenceAdmission::Refused(_));
     schedule_grounded_answer_repair(state, tool_call.child_admission, tool_call.outcome);
+    if tool_call.focused_follow_up_iteration
+        && tool_call.call.name == GROUNDED_ANSWER_TOOL_NAME
+        && tool_call.child_admission.permits_repair_control()
+    {
+        state.focused_grounded_follow_up.record_exhausted_attempt(tool_call.outcome);
+    }
     let admitted = if refused {
         false
     } else {
@@ -796,11 +808,11 @@ pub(super) fn observe_agent_tool_outcome(
         false
     } else if !outcome.is_error {
         observe_successful_agent_tool_outcome(state, call, outcome, observed);
-        state.last_retryable_tool_failure = None;
+        state.last_tool_failure = None;
         true
     } else {
-        state.last_retryable_tool_failure =
-            retryable_tool_failure_from_result_json(outcome.result_json.as_ref());
+        state.last_tool_failure =
+            tool_failure_classification_from_result_json(&call.name, outcome.result_json.as_ref());
         call.name != READ_DOCUMENT_TOOL_NAME
     };
     observed.response_tool_calls.push(ResponseToolCallDebug {
@@ -918,11 +930,8 @@ fn schedule_grounded_answer_repair(
     admission: ChildEvidenceAdmission,
     outcome: &ToolExecutionOutcome,
 ) {
-    if !matches!(
-        admission,
-        ChildEvidenceAdmission::Admitted
-            | ChildEvidenceAdmission::Refused(ChildEvidenceRefusal::InadmissibleSources)
-    ) || outcome.is_error
+    if !admission.permits_repair_control()
+        || outcome.is_error
         || !outcome.grounded_answer_completed
         || outcome.grounded_answer_ready
         || outcome.grounded_answer_clarification_required

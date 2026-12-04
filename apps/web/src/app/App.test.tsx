@@ -3,8 +3,9 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type * as SharedApi from '@/shared/api'
+import type * as SharedAuthApi from '@/shared/api/auth'
 import { iamSessionResolve } from '@/shared/api/mocks/fixtures'
-import { reportUnauthorizedResponse } from '@/shared/api/sessionLifecycle'
+import { currentSessionEpoch, reportUnauthorizedResponse } from '@/shared/api/sessionLifecycle'
 import App from './App'
 
 const { authApiMock } = vi.hoisted(() => ({
@@ -19,6 +20,13 @@ const { authApiMock } = vi.hoisted(() => ({
 
 vi.mock('@/shared/api', async (importOriginal) => ({
   ...(await importOriginal<typeof SharedApi>()),
+  authApi: authApiMock,
+}))
+
+// The session lifecycle confirms a 401 against the auth facade directly, so the
+// same mock stands for the module and for its barrel re-export.
+vi.mock('@/shared/api/auth', async (importOriginal) => ({
+  ...(await importOriginal<typeof SharedAuthApi>()),
   authApi: authApiMock,
 }))
 
@@ -56,9 +64,10 @@ describe('App session expiry routing', () => {
     })
 
     // Several in-flight requests discover the dead session at once.
+    const epoch = currentSessionEpoch()
     authApiMock.resolveSession.mockResolvedValue(guestSession())
     await act(async () => {
-      for (let index = 0; index < 4; index += 1) reportUnauthorizedResponse(401)
+      for (let index = 0; index < 4; index += 1) reportUnauthorizedResponse(401, epoch)
     })
 
     await waitFor(() => {
@@ -79,5 +88,24 @@ describe('App session expiry routing', () => {
     await waitFor(() => {
       expect(`${window.location.pathname}${window.location.search}`).toBe(DEEP_LINK)
     })
+  })
+
+  it('keeps the reader on the page when a denied request fails but the session is alive', async () => {
+    authApiMock.resolveSession.mockResolvedValue(iamSessionResolve())
+    render(<App />)
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/nowhere')
+    })
+
+    // The reader's optional workspace cost request came back 401, while their
+    // own identity answer still names them. The request fails; the reader stays.
+    const epoch = currentSessionEpoch()
+    await act(async () => {
+      reportUnauthorizedResponse(401, epoch)
+    })
+
+    await waitFor(() => expect(authApiMock.resolveSession).toHaveBeenCalledTimes(2))
+    expect(window.location.pathname).toBe('/nowhere')
+    expect(screen.queryAllByRole('alert')).toHaveLength(0)
   })
 })

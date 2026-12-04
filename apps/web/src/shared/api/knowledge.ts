@@ -5,7 +5,7 @@ import type {
   KnowledgeLibrarySummaryResponse,
 } from './generated'
 import { unwrap, type ApiErrorBody } from './runtime'
-import { reportUnauthorizedResponse } from './sessionLifecycle'
+import { currentSessionEpoch, reportUnauthorizedResponse } from './sessionLifecycle'
 import type {
   KnowledgeGraphTopologyResponse,
   KnowledgeTopologyDocument,
@@ -95,6 +95,7 @@ async function fetchGraphTopology(
   accept = 'application/json',
   method = 'GET',
 ): Promise<Response> {
+  const issuingEpoch = currentSessionEpoch()
   const response = await fetch(url, {
     credentials: 'include',
     method,
@@ -103,7 +104,7 @@ async function fetchGraphTopology(
   })
   if (response.ok) return response
 
-  reportUnauthorizedResponse(response.status)
+  reportUnauthorizedResponse(response.status, issuingEpoch)
   const details = await getGraphTopologyProblemDetails(response)
   signal?.throwIfAborted()
   throw new KnowledgeApiError(response.status, details)
@@ -140,8 +141,33 @@ async function pollGraphPreparation(
   if (!['queued', 'validating', 'building', 'publishing', 'retrying'].includes(p.status))
     throw new Error('Invalid graph preparation status')
   await waitForPreparation(p.retryAfterMs, signal)
-  const next = await fetchGraphTopology(`${base}/${encodeURIComponent(p.id)}`, signal)
+  const next = await fetchGraphPreparationStatus(
+    `${base}/${encodeURIComponent(p.id)}`,
+    p.retryAfterMs,
+    signal,
+  )
   return pollGraphPreparation(base, libraryId, next, receipt, signal)
+}
+
+/**
+ * Fetches the acknowledged preparation once, and after a transport rejection
+ * (network change, offline) waits the advertised delay and repeats that same
+ * GET. The admission POST is never replayed, and an HTTP answer or a parse
+ * failure reaches the caller unchanged.
+ */
+async function fetchGraphPreparationStatus(
+  url: string,
+  retryAfterMs: number,
+  signal?: AbortSignal,
+): Promise<Response> {
+  try {
+    return await fetchGraphTopology(url, signal)
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error
+    signal?.throwIfAborted()
+    await waitForPreparation(retryAfterMs, signal)
+    return fetchGraphTopology(url, signal)
+  }
 }
 
 function parseGraphPreparation(

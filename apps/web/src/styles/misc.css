@@ -347,24 +347,6 @@
   letter-spacing: normal;
   color: var(--muted);
 }
-.scope-search {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.5rem 0.7rem;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm, 8px);
-  background: var(--surface-2);
-  color: var(--muted);
-}
-.scope-search input {
-  flex: 1;
-  border: none;
-  background: transparent;
-  color: var(--text);
-  outline: none;
-  font-size: 0.9rem;
-}
 .scope-list {
   list-style: none;
   margin: 0;
@@ -393,11 +375,22 @@
 .scope-list > li > button:hover {
   background: var(--surface-2);
 }
+.scope-list [role='option']:focus-visible {
+  outline-offset: -2px;
+}
+.scope-list [role='option'] > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.scope-list [role='option'] > svg {
+  flex: none;
+}
 .scope-list > li > button.is-active {
   background: var(--accent-soft);
   color: var(--accent-hover);
 }
 .scope-empty {
+  margin: 0;
   padding: 0.55rem 0.7rem;
   color: var(--muted);
   font-size: 0.8rem;

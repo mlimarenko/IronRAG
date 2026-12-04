@@ -26,8 +26,7 @@ use super::{
     McpInFlightToolCallRegistry, McpJsonRpcResponse, McpSessionScope, McpToolCallDispatch,
     accept_preference, cancel_mcp_in_flight_tool_call, finalize_mcp_response,
     finalize_mcp_tool_call_sse_response_with_interval,
-    grounded_answer_must_preserve_spans_for_evidence,
-    grounded_answer_must_preserve_spans_for_source_titles, mcp_cancel_marker_matches_generation,
+    grounded_answer_must_preserve_spans_for_evidence, mcp_cancel_marker_matches_generation,
     mcp_distributed_admission_outcome, mcp_distributed_admission_resolution,
     mcp_distributed_cancel_markers_cancel_call, mcp_distributed_coordination_keys,
     mcp_initialize_result, mcp_request_id_key, mcp_scope_digest, mcp_tool_call_redis_ttl_millis,
@@ -364,8 +363,8 @@ async fn distributed_session_tombstone_cancels_remote_tool_owner_without_key_sca
         key,
         dispatch: McpToolCallDispatch {
             response_id,
-            response_future: std::future::pending::<McpJsonRpcResponse>(),
-            deadline: Duration::from_secs(3),
+            make_response: |_| std::future::pending::<McpJsonRpcResponse>(),
+            reply_deadline: tokio::time::Instant::now() + Duration::from_secs(3),
             mutating: false,
         },
     })
@@ -673,8 +672,9 @@ async fn mutating_bounded_dispatch_outlives_deadline_and_holds_admission_until_c
         Arc::clone(&registry),
         in_flight_key(45, 46, "session-mutating-detach", &response_id),
         response_id,
-        async move {
+        move |cancellation| async move {
             tokio::time::sleep(Duration::from_secs(10)).await;
+            assert!(!cancellation.is_cancelled(), "the reply deadline is not a cancellation");
             completed_in_tool.store(true, Ordering::SeqCst);
             success_response(Some(json!(113)), json!({ "status": "done" }))
         },
@@ -710,6 +710,97 @@ async fn mutating_bounded_dispatch_outlives_deadline_and_holds_admission_until_c
     assert_eq!(registry.len(), 0, "the admission is released once the mutation completes");
 }
 
+#[tokio::test(start_paused = true)]
+async fn explicit_cancel_stops_mutating_provider_work_but_holds_admission_for_settlement() {
+    let registry = Arc::new(McpInFlightToolCallRegistry::new(4, 2));
+    let response_id = json!(115);
+    let key = in_flight_key(45, 46, "session-mutating-cancel", &response_id);
+    let probe = DropProbe(Arc::new(AtomicBool::new(false)));
+    let work_dropped = Arc::clone(&probe.0);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+    let (settle_tx, settle_rx) = tokio::sync::oneshot::channel();
+    let receiver = start_bounded_mcp_tool_call_with_mutation(
+        Arc::clone(&registry),
+        key.clone(),
+        response_id,
+        move |cancellation| async move {
+            let work = async move {
+                let _probe = probe;
+                started_tx.send(()).expect("work start receiver");
+                std::future::pending::<()>().await;
+            };
+            let result =
+                crate::services::query::run_query_work_until_cancelled(Some(&cancellation), work)
+                    .await;
+            assert!(result.is_none());
+            stopped_tx.send(()).expect("work stop receiver");
+            settle_rx.await.expect("release settlement");
+            success_response(Some(json!(115)), json!({ "status": "settled" }))
+        },
+        Duration::from_secs(30),
+        true,
+    );
+    started_rx.await.expect("provider work started");
+    assert!(registry.cancel(&key));
+    tokio::time::timeout(Duration::from_secs(2), stopped_rx)
+        .await
+        .expect("provider work must stop without the reply deadline")
+        .expect("work stop signal");
+    assert!(work_dropped.load(Ordering::SeqCst));
+    assert_eq!(registry.len(), 1, "settlement still owns the request");
+    settle_tx.send(()).expect("settlement remains alive");
+    assert!(receiver.await.is_err(), "cancellation must not return a tool result");
+    assert_eq!(registry.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repair_offer_only_leaves_before_reply_deadline() {
+    let registry = Arc::new(McpInFlightToolCallRegistry::new(4, 2));
+    let reply_window = Duration::from_secs(3);
+    for (request, audit_delayed) in [(117, false), (118, true)] {
+        let response_id = json!(request);
+        let tool_response_id = response_id.clone();
+        let offer_deadline = tokio::time::Instant::now() + reply_window;
+        let receiver = start_bounded_mcp_tool_call_with_mutation(
+            Arc::clone(&registry),
+            in_flight_key(45, 46, "session-repair-offer", &response_id),
+            response_id.clone(),
+            move |_| async move {
+                assert!(tokio::time::Instant::now() < offer_deadline);
+                let ready_offer = success_response(
+                    Some(tool_response_id),
+                    json!({"_meta": {(super::GROUNDED_REPAIR_META_KEY): {"token": "synthetic"}}}),
+                );
+                if audit_delayed {
+                    // Finish the simulated audit and the dispatch in this poll, so the join
+                    // is ready before the registered caller can handle the deadline timer.
+                    let advance = tokio::time::advance(reply_window + Duration::from_secs(1));
+                    tokio::pin!(advance);
+                    let _ = futures::poll!(advance.as_mut());
+                    assert!(tokio::time::Instant::now() > offer_deadline);
+                }
+                ready_offer
+            },
+            reply_window,
+            true,
+        );
+        let reply = receiver.await.expect("tool call must send a terminal response");
+        let payload = serde_json::to_value(reply).expect("serialize reply");
+        assert_eq!(payload["id"], response_id);
+        if audit_delayed {
+            assert_eq!(payload["error"]["data"]["errorKind"], json!("tool_call_deadline_exceeded"));
+            assert!(payload.get("result").is_none());
+        } else {
+            assert_eq!(
+                payload["result"]["_meta"][super::GROUNDED_REPAIR_META_KEY]["token"],
+                json!("synthetic")
+            );
+            assert!(payload.get("error").is_none());
+        }
+    }
+}
+
 /// A registered dispatch is spawned, so its in-task scope starts empty. The
 /// chokepoint must reinstate the caller it captured at registration; otherwise
 /// an admitted paid call attests as `Unattributed`. Both branches are driven
@@ -732,7 +823,7 @@ async fn registered_dispatch_reinstates_the_captured_caller_in_both_branches() {
                 Arc::clone(&registry),
                 in_flight_key(45, 46, &format!("session-caller-{index}"), &response_id),
                 response_id.clone(),
-                async move {
+                move |_| async move {
                     if let Some(sender) = observed_in_tool.lock().await.take() {
                         let _ =
                             sender.send(crate::shared::provider_http::current_dispatch_caller());
@@ -772,7 +863,7 @@ async fn non_mutating_bounded_dispatch_is_cancelled_and_released_at_deadline() {
         Arc::clone(&registry),
         in_flight_key(47, 48, "session-inline", &response_id),
         response_id,
-        async move {
+        move |_| async move {
             let _probe = probe;
             tokio::time::sleep(Duration::from_secs(10)).await;
             completed_in_tool.store(true, Ordering::SeqCst);
@@ -920,74 +1011,17 @@ fn accept_preference_ignores_event_stream_with_zero_quality() {
 }
 
 #[test]
-fn grounded_answer_preserve_spans_include_adjacent_scalar_assignments() {
-    let spans = grounded_answer_must_preserve_spans_for_source_titles(
-        "`Synthetic source`
-
-- slot: `alphaFlag`
-- values: `true` / `false`
-- selected: `false`
-
-- file: `/opt/acme/ui.ini`
-- section: `[UI.Panel]`
-- slot: `betaVisible`
-- selected: `true`",
-        [],
-    );
-
-    assert!(spans.iter().any(|span| span == "alphaFlag = false"), "{spans:?}");
-    assert!(spans.iter().any(|span| span == "betaVisible = true"), "{spans:?}");
-    assert!(!spans.iter().any(|span| span == "/opt/acme/ui.ini = [UI.Panel]"), "{spans:?}");
-    assert!(!spans.iter().any(|span| span == "alphaFlag = true"), "{spans:?}");
-}
-
-#[test]
-fn grounded_answer_preserve_spans_include_source_titles() {
-    let spans = grounded_answer_must_preserve_spans_for_source_titles(
-        "The answer found provider alpha and the setup appendix.",
-        [
-            "Provider Alpha - Setup Guide",
-            "Provider Alpha - Setup Guide",
-            "Setup Appendix / Parameters",
-        ],
-    );
-
-    assert!(spans.iter().any(|span| span == "Provider Alpha - Setup Guide"), "{spans:?}");
-    assert!(spans.iter().any(|span| span == "Setup Appendix / Parameters"), "{spans:?}");
-    assert_eq!(
-        spans.iter().filter(|span| span.as_str() == "Provider Alpha - Setup Guide").count(),
-        1
-    );
-}
-
-#[test]
-fn grounded_answer_preserve_spans_include_graph_evidence_before_source_titles() {
+fn grounded_answer_preserve_spans_are_substrings_not_synthesized_assignments() {
+    let answer = "Calibration was accepted. Set `alphaFlag` to `false`, then read `/opt/acme.ini`.";
     let spans = grounded_answer_must_preserve_spans_for_evidence(
-        "Use `/opt/acme.ini`.",
-        [
-            "Alpha flow includes completed action",
-            "Beta flow includes rollback action",
-            "Alpha flow includes completed action",
-        ],
-        ["Alpha setup guide"],
+        answer,
+        ["Calibration was accepted.", "A future audit is scheduled.", "Calibration was accepted."],
     );
 
-    assert_eq!(spans[0], "/opt/acme.ini");
-    assert!(spans.iter().any(|span| span == "Alpha flow includes completed action"));
-    assert!(spans.iter().any(|span| span == "Beta flow includes rollback action"));
-    assert!(spans.iter().any(|span| span == "Alpha setup guide"));
-
-    let graph_index = spans
-        .iter()
-        .position(|span| span == "Alpha flow includes completed action")
-        .expect("graph span should be present");
-    let source_index = spans
-        .iter()
-        .position(|span| span == "Alpha setup guide")
-        .expect("source title should be present");
-    assert!(graph_index < source_index, "{spans:?}");
-    assert_eq!(
-        spans.iter().filter(|span| span.as_str() == "Alpha flow includes completed action").count(),
-        1
-    );
+    assert_eq!(spans.first().map(String::as_str), Some("Calibration was accepted."));
+    assert!(spans.iter().any(|span| span == "/opt/acme.ini"));
+    assert!(spans.iter().all(|span| answer.contains(span.as_str())));
+    assert!(!spans.iter().any(|span| span == "alphaFlag = false"));
+    assert!(!spans.iter().any(|span| span == "A future audit is scheduled."));
+    assert_eq!(spans.iter().filter(|span| span.as_str() == "Calibration was accepted.").count(), 1);
 }

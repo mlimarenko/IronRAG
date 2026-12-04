@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { DataGrid, type GridState } from '@/shared/data-grid'
 import { useApp } from '@/shared/contexts/app-context'
 import { useQueuedSearchParams } from '@/shared/hooks/useQueuedSearchParams'
+import { downloadBlob } from '@/shared/lib/downloadBlob'
 import { errorMessage } from '@/shared/lib/errorMessage'
 import { Button, PageHeader, Panel } from '@/shared/ui'
 
@@ -58,12 +59,7 @@ function exportEvents(events: readonly AuditEvent[]) {
       .join(','),
   )
   const blob = new Blob([[headings.join(','), ...rows].join('\n')], { type: 'text/csv' })
-  const href = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = href
-  anchor.download = 'audit-events.csv'
-  anchor.click()
-  URL.revokeObjectURL(href)
+  downloadBlob(blob, 'audit-events.csv')
 }
 
 export default function AuditAdmin() {

@@ -33,6 +33,15 @@ impl ServiceRole {
     }
 
     #[must_use]
+    pub const fn runs_topology_preparation(self, worker_replicas: usize) -> bool {
+        match self {
+            Self::Api => worker_replicas == 0,
+            Self::Worker => worker_replicas > 0,
+            Self::Startup => false,
+        }
+    }
+
+    #[must_use]
     pub const fn runs_startup_authority(self) -> bool {
         matches!(self, Self::Startup)
     }
@@ -44,6 +53,20 @@ impl ServiceRole {
     #[must_use]
     pub const fn runs_maintenance_scheduler(self) -> bool {
         matches!(self, Self::Worker)
+    }
+}
+
+#[cfg(test)]
+mod topology_role_tests {
+    use super::ServiceRole;
+
+    #[test]
+    fn topology_preparation_has_exactly_one_service_role() {
+        for replicas in [0, 1, 3] {
+            assert_eq!(ServiceRole::Api.runs_topology_preparation(replicas), replicas == 0);
+            assert_eq!(ServiceRole::Worker.runs_topology_preparation(replicas), replicas > 0);
+            assert!(!ServiceRole::Startup.runs_topology_preparation(replicas));
+        }
     }
 }
 

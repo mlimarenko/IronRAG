@@ -24,6 +24,7 @@ pub(super) struct ToolExecutionOutcome {
     pub(super) grounded_answer_completed: bool,
     pub(super) grounded_answer_needs_follow_up: bool,
     pub(super) grounded_answer_repair_reason: Option<GroundedAnswerRepairReason>,
+    pub(super) grounded_answer_repair_exhausted: bool,
     pub(super) grounded_answer_language: QueryLanguage,
     pub(super) grounded_answer_clarification_required: bool,
     pub(super) is_error: bool,
@@ -149,11 +150,18 @@ pub(super) struct FocusedGroundedFollowUpState {
     pub(super) attempted: bool,
     pub(super) unresolved: bool,
     pub(super) language: QueryLanguage,
+    exhausted: bool,
 }
 
 impl Default for FocusedGroundedFollowUpState {
     fn default() -> Self {
-        Self { pending: None, attempted: false, unresolved: false, language: QueryLanguage::Auto }
+        Self {
+            pending: None,
+            attempted: false,
+            unresolved: false,
+            language: QueryLanguage::Auto,
+            exhausted: false,
+        }
     }
 }
 
@@ -202,6 +210,17 @@ impl FocusedGroundedFollowUpState {
 
     pub(super) fn is_unresolved_after_attempt(&self) -> bool {
         self.attempted && self.pending.is_none() && self.unresolved
+    }
+
+    pub(super) fn record_exhausted_attempt(&mut self, outcome: &ToolExecutionOutcome) {
+        self.exhausted |= self.is_unresolved_after_attempt()
+            && !outcome.is_error
+            && !outcome.is_replay
+            && outcome.grounded_answer_repair_exhausted;
+    }
+
+    pub(super) fn is_exhausted(&self) -> bool {
+        self.is_unresolved_after_attempt() && self.exhausted
     }
 
     pub(super) fn was_attempted(&self) -> bool {

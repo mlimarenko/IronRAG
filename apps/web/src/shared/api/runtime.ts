@@ -1,5 +1,80 @@
-import type { QueryFunction, QueryKey, SkipToken } from '@tanstack/react-query'
+import {
+  QueryClient,
+  type QueryFunction,
+  type QueryKey,
+  type SkipToken,
+} from '@tanstack/react-query'
 import type { CreateClientConfig } from './generated/client.gen'
+import type { client as GeneratedClient } from './generated/client.gen'
+
+const responseStatuses = new WeakMap<object, number>()
+
+export function installQueryErrorStatusInterceptor(client: typeof GeneratedClient): void {
+  client.interceptors.error.use((error, response) => {
+    if (response && error !== null && typeof error === 'object') {
+      responseStatuses.set(error, response.status)
+    }
+    if (
+      response &&
+      (response.status === 401 || response.status === 403) &&
+      (error === null || typeof error !== 'object')
+    ) {
+      return new ApiError(response.status, toApiErrorBody(error, response.status))
+    }
+    return error
+  })
+}
+
+export function isDeniedQueryError(error: unknown): boolean {
+  if (error instanceof ApiError) return error.status === 401 || error.status === 403
+  if (error === null || typeof error !== 'object') return false
+  const status =
+    responseStatuses.get(error) ??
+    ('status' in error &&
+    'type' in error &&
+    typeof error.type === 'string' &&
+    'title' in error &&
+    typeof error.title === 'string' &&
+    'code' in error &&
+    typeof error.code === 'string'
+      ? error.status
+      : undefined)
+  return status === 401 || status === 403
+}
+
+export function createAppQueryClient(): QueryClient {
+  const fetchGenerations = new WeakMap<object, object>()
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        staleTime: 30_000,
+        retry: retryContractViolation,
+        refetchOnWindowFocus: false,
+        networkMode: 'online',
+        // The native fetch boundary is used only to discard denied data before
+        // observer notification; it never persists a response.
+        persister: async (queryFn, context, query) => {
+          const generation = {}
+          fetchGenerations.set(query, generation)
+          try {
+            return await queryFn(context)
+          } catch (error) {
+            if (
+              isDeniedQueryError(error) &&
+              fetchGenerations.get(query) === generation &&
+              query.state.fetchStatus === 'fetching' &&
+              context.client.getQueryCache().get(query.queryHash) === query
+            ) {
+              query.setState({ data: undefined, dataUpdatedAt: 0 })
+            }
+            throw error
+          }
+        },
+      },
+      mutations: { retry: 0 },
+    },
+  })
+}
 
 export const createClientConfig: CreateClientConfig = (config) => ({
   ...config,
@@ -48,7 +123,7 @@ export function validateQueryResponse<TData, TKey extends QueryKey>(
  * query in a cancellable retry window where a later refetch can restart it.
  */
 export function retryContractViolation(failureCount: number, error: unknown): boolean {
-  if (error instanceof ResponseContractError) return false
+  if (error instanceof ResponseContractError || isDeniedQueryError(error)) return false
   return failureCount < 1
 }
 
@@ -60,6 +135,30 @@ export interface ApiErrorBody {
   status?: number
   type?: string
   requestId?: string
+}
+
+export async function readApiErrorBody(response: Response): Promise<ApiErrorBody> {
+  const status = response.status
+  const text = await response.text().catch(() => '')
+  if (!text) return { status }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    if (response.headers.get('content-type')?.startsWith('text/plain')) {
+      return { detail: text, status }
+    }
+    return { status }
+  }
+  if (typeof parsed !== 'object' || parsed === null) return { status }
+  const { detail, code, title } = parsed as Record<string, unknown>
+  return {
+    ...(typeof detail === 'string' ? { detail } : {}),
+    ...(typeof code === 'string' ? { code } : {}),
+    ...(typeof title === 'string' ? { title } : {}),
+    status,
+  }
 }
 
 function toApiErrorBody(error: unknown, status: number): ApiErrorBody {

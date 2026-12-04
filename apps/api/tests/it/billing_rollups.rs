@@ -6,6 +6,8 @@ use rust_decimal::Decimal;
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+mod guarded_query_cap;
+
 use ironrag_backend::{
     app::{config::Settings, seed_clean_v1_ai_catalog, state::AppState},
     domains::{
@@ -2672,48 +2674,115 @@ async fn inline_ingest_billing_capture_produces_provider_calls_and_rollup() -> R
     result
 }
 
-/// Two ordinary sends of the same logical call each own one durable row.
-///
-/// Without a required scope the send admits no counter debit, so the only
-/// durable effect of a send is its own `billing_provider_call` row. Two sends
-/// therefore leave two distinct rows with the same attribution, which is the
-/// unit the ledger and the counter share.
+/// A retired grant must not block ordinary sends or be debited by them.
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
 async fn two_ordinary_sends_write_one_row_each() -> Result<()> {
+    use base64::Engine as _;
+    use ironrag_backend::{
+        infra::repositories::ai_repository::FinancialAdmissionError,
+        shared::{
+            provider_http::{
+                ProviderSurface, send_provider_http_request, test_runtime_binding_authority,
+            },
+            provider_send::{ProviderSendScope, with_provider_send},
+        },
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     let fixture = BillingRollupsFixture::create().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let endpoint = format!("{base_url}/v1/chat/completions");
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let observed = dispatches.clone();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || async move {
+            observed.fetch_add(1, Ordering::SeqCst);
+            axum::http::StatusCode::OK
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
     let result = async {
         let postgres = &fixture.state.persistence.postgres;
-        let (provider_catalog_id, model_catalog_id) = openai_chat_catalog_ids(postgres).await?;
-        let attribution = send_attribution(&fixture, provider_catalog_id, model_catalog_id);
-        let caller = DispatchCaller::MutationOrigin {
-            mutation_id: Uuid::now_v7(),
-            principal_id: Uuid::now_v7(),
-        };
-        let body = serde_json::json!({"model": "unused-without-a-required-scope"});
+        let catalog = create_synthetic_disjoint_pricing_catalog(postgres).await?;
+        publish_synthetic_chat_admission(
+            postgres,
+            &catalog,
+            &endpoint,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        )
+        .await?;
+        let mut settings = fixture.state.settings.clone();
+        settings.database_url.clone_from(&fixture.temp_database.database_url);
+        settings.credential_master_key =
+            Some(base64::engine::general_purpose::STANDARD.encode([42_u8; 32]));
+        settings.financial_dispatch_mode = Some("ordinary".into());
+        assert!(matches!(
+            AppState::new(settings.clone()).await.err().and_then(|e| e.downcast().ok()),
+            Some(FinancialAdmissionError::InvalidScope)
+        ));
+
+        let closed: serde_json::Value = sqlx::query_scalar(
+            "update ai_provider_catalog
+             set capability_flags_json =
+                 jsonb_set(capability_flags_json, '{financialAdmission,state}', '\"closed\"')
+             where id = $1 returning capability_flags_json -> 'financialAdmission'",
+        )
+        .bind(catalog.provider_catalog_id)
+        .fetch_one(postgres)
+        .await?;
+        let mut unconfigured = settings.clone();
+        unconfigured.financial_dispatch_mode = None;
+        assert!(matches!(
+            AppState::new(unconfigured).await.err().and_then(|e| e.downcast().ok()),
+            Some(FinancialAdmissionError::InvalidScope)
+        ));
+        let state = AppState::new(settings).await?;
+        let context = test_runtime_binding_authority(
+            catalog.provider_kind,
+            catalog.provider_catalog_id,
+            catalog.model_name.clone(),
+            base_url,
+        )
+        .attest(ProviderSurface::Chat, None);
+        let attribution =
+            send_attribution(&fixture, catalog.provider_catalog_id, catalog.model_catalog_id);
+        let body = serde_json::json!({"model": catalog.model_name});
+        let usage = serde_json::json!({"prompt_tokens": 10, "completion_tokens": 2});
+        let client = reqwest::Client::builder().no_proxy().build()?;
 
         let mut send_ids = Vec::with_capacity(2);
         for _ in 0..2 {
-            let requested_id = Uuid::now_v7();
-            let admitted = billing_repository::admit_provider_send(
-                postgres,
-                billing_repository::ProviderSendRequest {
-                    required_scope: None,
-                    caller: &caller,
-                    model: "unused-without-a-required-scope",
-                    endpoint: "https://provider.example/v1/chat/completions",
-                    body: &body,
-                    attribution: &attribution,
-                    provider_call_id: requested_id,
-                },
+            let scope = ProviderSendScope::new(attribution.clone(), Uuid::now_v7());
+            let send = with_provider_send(
+                scope.clone(),
+                send_provider_http_request(
+                    client.post(&endpoint).json(&body),
+                    &context,
+                    state.dispatch_admission.as_ref(),
+                    "chat",
+                ),
             )
-            .await
-            .map_err(|error| anyhow::anyhow!("ordinary send admission refused: {error:?}"))?;
-            assert_eq!(admitted.provider_call_id, requested_id);
-            assert_eq!(admitted.scope_id, None, "an ordinary send debits no incident scope",);
-            send_ids.push(admitted.provider_call_id);
+            .await?;
+            let (response, mut permit) = send.into_parts();
+            assert!(response.status().is_success());
+            let id = scope.current_send_id().context("missing ordinary send row")?;
+            state
+                .application_services
+                .billing
+                .complete_reserved_provider_call_deferred_rollup_with_retry(&state, id, &usage)
+                .await?;
+            permit.complete_send();
+            send_ids.push(id);
         }
+        assert_eq!(dispatches.load(Ordering::SeqCst), 2);
         assert_ne!(send_ids[0], send_ids[1], "each send owns its own row identity");
         assert_eq!(
             count_provider_calls(postgres, "query_execution", fixture.query_execution_id).await?,
@@ -2725,17 +2794,26 @@ async fn two_ordinary_sends_write_one_row_each() -> Result<()> {
             let row = billing_repository::get_provider_call_by_id(postgres, provider_call_id)
                 .await?
                 .context("admitted send row is missing")?;
-            assert_eq!(row.call_state, "started");
+            assert_eq!(row.call_state, "completed");
             assert_eq!(row.owning_execution_kind, "query_execution");
             assert_eq!(row.owning_execution_id, fixture.query_execution_id);
             assert_eq!(row.call_kind, "query_answer");
             assert_eq!(row.workspace_id, fixture.workspace_id);
             assert_eq!(row.library_id, fixture.library_id);
         }
+        let retained: serde_json::Value = sqlx::query_scalar(
+            "select capability_flags_json -> 'financialAdmission'
+             from ai_provider_catalog where id = $1",
+        )
+        .bind(catalog.provider_catalog_id)
+        .fetch_one(postgres)
+        .await?;
+        assert_eq!(retained, closed, "ordinary dispatch cannot rewrite the retired grant");
         Ok(())
     }
     .await;
 
+    server.abort();
     fixture.cleanup().await?;
     result
 }

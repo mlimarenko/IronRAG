@@ -2,7 +2,10 @@ use super::super::coverage::{
     evaluate_single_shot_evidence_coverage_for_context, single_shot_answer_is_acceptable,
     single_shot_coverage_allows_attempt,
 };
-use super::super::literal_coverage::{answer_generation_question, requires_no_evidence_candidate};
+use super::super::evidence_reproduction::answer_reproduces_evidence;
+use super::super::literal_coverage::{
+    answer_generation_question, answer_needs_literal_revision, requires_no_evidence_candidate,
+};
 use super::super::literal_revision::{
     LiteralRevisionAttempt, LiteralRevisionPath, revise_answer_literals_if_needed,
 };
@@ -17,6 +20,7 @@ use super::logging::{
     log_preflight_single_shot_rejected, log_preflight_single_shot_start,
 };
 use super::{PreflightAnswer, PreflightCarry, PreflightSingleShot};
+use crate::services::query::execution::semantic_verification::has_formal_blocker;
 
 /// Runs the evidence-preflight single-shot attempt over the fixed preflight
 /// context: the fixed retrieved evidence is used without a second retrieval
@@ -235,6 +239,41 @@ async fn build_no_evidence_candidate(
     Ok(PreflightAnswerCandidate { verification_stage })
 }
 
+async fn select_preflight_candidate(
+    execution_id: uuid::Uuid,
+    question: &str,
+    previous: Option<PreflightAnswerCandidate>,
+    candidate: PreflightAnswerCandidate,
+) -> anyhow::Result<PreflightAnswerCandidate> {
+    let Some(previous) = previous else {
+        return Ok(candidate);
+    };
+    let previous = previous.verification_stage.generation;
+    if !answer_needs_literal_revision(&candidate.verification_stage)
+        || previous.answer == candidate.verification_stage.generation.answer
+        || answer_reproduces_evidence(&previous.answer, &previous.prompt_context)
+    {
+        return Ok(candidate);
+    }
+
+    // Keep the full preflight evidence boundary. An earlier draft cannot carry
+    // its former verification result or citations into the selected answer.
+    let mut generation = candidate.verification_stage.generation.clone();
+    generation.answer = previous.answer;
+    generation.usage_json = previous.usage_json;
+    let verification_stage = verify_generated_answer(execution_id, question, generation).await?;
+    if has_formal_blocker(&verification_stage.verification) {
+        return Ok(candidate);
+    }
+
+    tracing::info!(
+        %execution_id,
+        stage = "answer.preflight_kept_earlier_draft",
+        "preflight introduced an unsupported literal; earlier draft cleared formal verification"
+    );
+    Ok(PreflightAnswerCandidate { verification_stage })
+}
+
 /// Finalizes the fixed-evidence answer: runs the preflight single-shot attempt,
 /// supplies the deterministic no-evidence candidate when nothing survived, then
 /// verifies and persists the winning candidate.
@@ -248,7 +287,15 @@ pub(super) async fn finalize_preflight_answer(
     match Box::pin(run_preflight_single_shot(answer, provider_calls)).await? {
         PreflightSingleShot::Accepted(result) => return Ok(*result),
         PreflightSingleShot::Candidate(candidate) => {
-            carry.candidate = Some(*candidate);
+            carry.candidate = Some(
+                Box::pin(select_preflight_candidate(
+                    execution_id,
+                    answer.request.effective_question,
+                    carry.candidate.take(),
+                    *candidate,
+                ))
+                .await?,
+            );
             carry.attempted_answer_generation = true;
         }
         PreflightSingleShot::Ran => carry.attempted_answer_generation = true,
@@ -290,3 +337,6 @@ pub(super) async fn finalize_preflight_answer(
     )
     .await
 }
+
+#[cfg(test)]
+mod tests;

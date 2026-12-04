@@ -251,6 +251,7 @@ fn configure_how_focus_query_ir(focus: &str) -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.95,
     }

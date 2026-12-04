@@ -1620,9 +1620,6 @@
 .aicfg-readable-labels .user-list small {
   font-size: 0.75rem;
 }
-.aicfg-loading-state {
-  border-style: solid;
-}
 .aicfg-user-row {
   grid-template-columns: 38px minmax(0, 1fr) minmax(160px, auto) auto auto;
 }

@@ -29,6 +29,7 @@ fn configuration_setup_ir() -> QueryIR {
         conversation_refs: Vec::<UnresolvedRef>::new(),
         needs_clarification: None,
         source_slice: Option::<SourceSliceSpec>::None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 1.0,
     }

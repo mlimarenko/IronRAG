@@ -400,6 +400,7 @@ fn structured_list_question_fit_requires_item_scoped_word_boundary_matching() {
         needs_clarification: None,
         conversation_refs: Vec::new(),
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     };
@@ -443,6 +444,7 @@ fn structured_list_question_fit_selects_the_least_document_frequency_probe_tier(
         needs_clarification: None,
         conversation_refs: Vec::new(),
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: Some("inventory api".to_string()),
         confidence: 0.9,
     };

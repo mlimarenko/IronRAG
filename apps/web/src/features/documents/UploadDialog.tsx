@@ -1,3 +1,4 @@
+import { Field, Textarea } from '@piping-space/ui'
 import { ExternalLink, FileUp, FolderUp, RotateCw, UploadCloud } from 'lucide-react'
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -75,17 +76,21 @@ export function UploadDialog({ controller }: Readonly<{ controller: UploadQueueC
             <span>{t('documents.uploadDialogHintAppliesToAll')}</span>
           </button>
         </div>
-        <label className="field upload-hint">
-          <span>{t('documents.documentHint')}</span>
-          <textarea
-            className="input"
-            maxLength={1024}
-            value={uploadDialogHint}
-            onChange={(event) => setUploadDialogHint(event.target.value)}
-            placeholder={t('documents.documentHintEditPlaceholder')}
-          />
-          <small>{t('documents.documentHintHelp')}</small>
-        </label>
+        <Field
+          className="upload-hint"
+          label={t('documents.documentHint')}
+          description={t('documents.documentHintHelp')}
+        >
+          {(control) => (
+            <Textarea
+              {...control}
+              maxLength={1024}
+              value={uploadDialogHint}
+              onChange={(event) => setUploadDialogHint(event.target.value)}
+              placeholder={t('documents.documentHintEditPlaceholder')}
+            />
+          )}
+        </Field>
       </Modal>
       <Modal
         open={Boolean(duplicateConflict)}

@@ -1,6 +1,7 @@
 import { Query } from './generated'
-import { ApiError, unwrap } from './runtime'
-import { reportUnauthorizedResponse } from './sessionLifecycle'
+import { readExecutionDetail } from './queryExecutionDetail'
+import { ApiError, readApiErrorBody, unwrap } from './runtime'
+import { currentSessionEpoch, reportUnauthorizedResponse } from './sessionLifecycle'
 import type {
   AssistantExecutionDetail,
   AssistantHydratedConversation,
@@ -18,30 +19,34 @@ const TURN_TIMEOUT_MS = 195_000
 const STREAM_RECOVERY_TIMEOUT_MS = 195_000
 const STREAM_RECOVERY_INTERVAL_MS = 1_000
 
-type AssistantTurnStreamEvent =
-  | { type: 'activity'; event: AssistantAgentActivityEvent }
-  | { type: 'completed'; detail: AssistantTurnExecutionResponse }
-  | { type: 'failed'; code?: string; message: string }
-
 type AssistantTurnActivityHandler = (event: AssistantAgentActivityEvent) => void
 
-/**
- * A turn the server ended deliberately, with the same stable code its problem
- * responses carry. Without the code the screen had only prose to work with and
- * fell back to a generic apology telling the reader to try again — wrong advice
- * for a library that is still indexing, and for most other reasons a turn ends.
- */
-export class AssistantTurnFailedEventError extends Error {
-  readonly code: string | null
-
-  constructor(message: string, code?: string) {
+/** A terminal failure confirmed by the stream or the accepted execution. */
+export class AssistantTurnFailedError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+  ) {
     super(message)
-    this.name = 'AssistantTurnFailedEventError'
-    this.code = code ?? null
+    this.name = 'AssistantTurnFailedError'
   }
 }
 
-function parseSseBlock(block: string): AssistantTurnStreamEvent | null {
+export class AssistantTurnOutcomeUnknownError extends Error {
+  constructor(cause: unknown) {
+    super('Assistant turn outcome could not be confirmed', { cause })
+    this.name = 'AssistantTurnOutcomeUnknownError'
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function readAssistantTurnBlock(
+  block: string,
+  onActivity?: AssistantTurnActivityHandler,
+): AssistantTurnExecutionResponse | null {
   const data = block
     .split(/\r?\n/)
     .filter((line) => line.startsWith('data:'))
@@ -49,41 +54,37 @@ function parseSseBlock(block: string): AssistantTurnStreamEvent | null {
     .join('\n')
     .trim()
   if (!data) return null
-  return JSON.parse(data) as AssistantTurnStreamEvent
-}
 
-function handleStreamEvent(
-  event: AssistantTurnStreamEvent | null,
-  onActivity?: AssistantTurnActivityHandler,
-): AssistantTurnExecutionResponse | null {
-  if (!event) return null
-  if (event.type === 'activity') {
-    onActivity?.(event.event)
-    return null
+  const payload: unknown = JSON.parse(data)
+  if (isRecord(payload)) {
+    const { type, code, message, event, detail } = payload
+    if (type === 'activity' && isRecord(event) && typeof event.type === 'string') {
+      onActivity?.(event as AssistantAgentActivityEvent)
+      return null
+    }
+    if (type === 'completed') return readExecutionDetail(detail)
+    if (
+      type === 'failed' &&
+      typeof code === 'string' &&
+      code.trim() &&
+      typeof message === 'string' &&
+      message.trim()
+    ) {
+      throw new AssistantTurnFailedError(message, code)
+    }
   }
-  if (event.type === 'completed') return event.detail
-  throw new AssistantTurnFailedEventError(event.message, event.code)
-}
-
-async function getStreamErrorBody(response: Response): Promise<Record<string, unknown>> {
-  try {
-    const body: unknown = await response.json()
-    return typeof body === 'object' && body !== null
-      ? (body as Record<string, unknown>)
-      : { error: String(body) }
-  } catch {
-    return { error: await response.text() }
-  }
+  throw new Error('Invalid assistant turn event')
 }
 
 async function requireAssistantTurnStreamBody(
   response: Response,
+  issuingEpoch: number,
 ): Promise<ReadableStream<Uint8Array>> {
   if (!response.ok) {
     // A dead session must end the stream here, not leave the assistant
     // retrying against a door that is closed.
-    reportUnauthorizedResponse(response.status)
-    throw new ApiError(response.status, await getStreamErrorBody(response))
+    reportUnauthorizedResponse(response.status, issuingEpoch)
+    throw new ApiError(response.status, await readApiErrorBody(response))
   }
   if (!response.body) {
     throw new Error('Assistant stream response has no body')
@@ -93,9 +94,10 @@ async function requireAssistantTurnStreamBody(
 
 async function readAssistantTurnStream(
   response: Response,
+  issuingEpoch: number,
   onActivity?: AssistantTurnActivityHandler,
 ): Promise<AssistantTurnExecutionResponse> {
-  const reader = (await requireAssistantTurnStreamBody(response)).getReader()
+  const reader = (await requireAssistantTurnStreamBody(response, issuingEpoch)).getReader()
   const decoder = new TextDecoder()
   let buffer = ''
 
@@ -106,17 +108,15 @@ async function readAssistantTurnStream(
     buffer = blocks.pop() ?? ''
 
     for (const block of blocks) {
-      const completed = handleStreamEvent(parseSseBlock(block), onActivity)
+      const completed = readAssistantTurnBlock(block, onActivity)
       if (completed) return completed
     }
 
     if (done) break
   }
 
-  const trailing = parseSseBlock(buffer)
-  if (trailing?.type === 'completed') return trailing.detail
-  if (trailing?.type === 'failed')
-    throw new AssistantTurnFailedEventError(trailing.message, trailing.code)
+  const completed = readAssistantTurnBlock(buffer, onActivity)
+  if (completed) return completed
   throw new Error('Assistant stream ended before completion')
 }
 
@@ -126,12 +126,14 @@ function delay(ms: number): Promise<void> {
 
 const TERMINAL_ANSWER_STATES: ReadonlySet<string> = new Set(['completed', 'recovered'])
 const TERMINAL_NO_ANSWER_STATES: ReadonlySet<string> = new Set(['failed', 'canceled'])
+export const QUERY_ANSWER_UNVERIFIED = 'query_answer_unverified'
 
 const QUERY_EXECUTION_ID_HEADER = 'x-ironrag-query-execution-id'
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 type DurableAssistantTurn =
   | { kind: 'answer'; detail: AssistantTurnExecutionResponse }
+  | { kind: 'failed'; code: typeof QUERY_ANSWER_UNVERIFIED }
   | { kind: 'pending' }
   | { kind: 'no-answer' }
 
@@ -167,6 +169,14 @@ function matchDurableAssistantTurn(
   const state = execution.lifecycleState
   const responseTurn = detail.responseTurn
   const responseTurnId = execution.responseTurnId
+  if (
+    state === 'failed' &&
+    execution.failureCode === QUERY_ANSWER_UNVERIFIED &&
+    responseTurn == null &&
+    responseTurnId == null
+  ) {
+    return { kind: 'failed', code: execution.failureCode }
+  }
   const responseLinked =
     !!responseTurnId &&
     responseTurn?.id === responseTurnId &&
@@ -205,6 +215,9 @@ async function recoverAssistantExecution(
     observed = true
     const match = matchDurableAssistantTurn(detail, sessionId, executionId)
     if (match.kind === 'answer') return match.detail
+    if (match.kind === 'failed') {
+      throw new AssistantTurnFailedError('The execution has no verified answer', match.code)
+    }
     // A terminal turn that does not carry the linked answer cannot be resolved
     // by waiting; surface the transport failure.
     if (match.kind === 'no-answer') return null
@@ -221,7 +234,7 @@ async function recoverAssistantExecution(
  * for a deliberate backend failure event.
  */
 function canRecoverAssistantTurn(error: unknown): boolean {
-  return !(error instanceof AssistantTurnFailedEventError) && !(error instanceof ApiError)
+  return !(error instanceof AssistantTurnFailedError) && !(error instanceof ApiError)
 }
 
 async function createAssistantTurnStreamRequest(
@@ -230,6 +243,7 @@ async function createAssistantTurnStreamRequest(
   onAccepted: (executionId: string) => void,
   onActivity?: AssistantTurnActivityHandler,
 ): Promise<AssistantTurnExecutionResponse> {
+  const issuingEpoch = currentSessionEpoch()
   const response = await fetch(`/v1/query/sessions/${sessionId}/turns`, {
     body: JSON.stringify({ contentText }),
     credentials: 'include',
@@ -242,7 +256,7 @@ async function createAssistantTurnStreamRequest(
   })
   const executionId = readQueryExecutionId(response)
   if (response.ok && executionId) onAccepted(executionId)
-  return readAssistantTurnStream(response, onActivity)
+  return readAssistantTurnStream(response, issuingEpoch, onActivity)
 }
 
 export const queryApi = {
@@ -284,19 +298,29 @@ export const queryApi = {
         onActivity,
       )
     } catch (error: unknown) {
-      // Without the server-owned execution handle the browser cannot prove which
-      // submission the durable answer belongs to, so it reports the failure.
-      if (!acceptedExecutionId || !canRecoverAssistantTurn(error)) {
-        throw error
+      if (!canRecoverAssistantTurn(error)) throw error
+      if (acceptedExecutionId) {
+        try {
+          const recovered = await recoverAssistantExecution(sessionId, acceptedExecutionId)
+          if (recovered) return recovered
+        } catch (readError: unknown) {
+          if (
+            readError instanceof AssistantTurnFailedError ||
+            (readError instanceof ApiError &&
+              (readError.status === 401 || readError.status === 403))
+          ) {
+            throw readError
+          }
+          throw new AssistantTurnOutcomeUnknownError(readError)
+        }
       }
-      const recovered = await recoverAssistantExecution(sessionId, acceptedExecutionId)
-      if (recovered) return recovered
-      throw error
+      // A lost stream is not evidence that the original POST did not run.
+      throw new AssistantTurnOutcomeUnknownError(error)
     }
   },
   getExecution: (executionId: string, signal?: AbortSignal) =>
-    Query.getQueryExecution({ path: { executionId }, signal: signal ?? null }).then(
-      (result): AssistantExecutionDetail => unwrap(result),
+    Query.getQueryExecution({ path: { executionId }, signal: signal ?? null }).then((result) =>
+      readExecutionDetail(unwrap(result)),
     ),
   getExecutionLlmContext: (executionId: string) =>
     Query.getQueryExecutionLlmContext({ path: { executionId } }).then(

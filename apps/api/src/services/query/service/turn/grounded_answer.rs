@@ -10,6 +10,7 @@ pub(super) struct GroundedAnswerStageInput<'a> {
     pub(super) execution_context_bundle_id: Uuid,
     pub(super) runtime_execution_id: Uuid,
     pub(super) provider_execution_context: QueryProviderExecutionContext,
+    pub(super) cancellation: Option<&'a tokio_util::sync::CancellationToken>,
     pub(super) content_text: &'a str,
     pub(super) top_k: usize,
     pub(super) include_debug: bool,
@@ -45,6 +46,7 @@ pub(super) async fn run_grounded_retrieve_stage(
             query_execution_id: input.execution.id,
             runtime_execution_id: input.runtime_execution_id,
         },
+        cancellation: input.cancellation,
         question: input.conversation_context.current_question_text.clone(),
         conversation_history: &input.conversation_context.query_compiler_history,
         mode: GROUNDED_ANSWER_QUERY_MODE,
@@ -113,19 +115,13 @@ async fn append_prepared_chunk_references(
     }
 }
 
-pub(super) async fn run_grounded_answer_stages(
+pub(super) async fn generate_grounded_answer(
     input: &GroundedAnswerStageInput<'_>,
     runtime_session: &mut RuntimeExecutionSession,
     prepared: crate::services::query::execution::PreparedAnswerQueryResult,
-) -> RuntimeTerminalOutcome<QueryAnswerTaskSuccess, QueryAnswerTaskFailure> {
-    if let Err(failure) = run_grounded_assemble_stage(input, runtime_session, &prepared).await {
-        return make_query_terminal_failure_outcome(failure);
-    }
-    let answer_result = match run_grounded_generate_stage(input, runtime_session, prepared).await {
-        Ok(result) => result,
-        Err(failure) => return make_query_terminal_failure_outcome(failure),
-    };
-    run_grounded_persist_stage(input, runtime_session, answer_result).await
+) -> Result<RuntimeAnswerQueryResult, QueryAnswerTaskFailure> {
+    run_grounded_assemble_stage(input, runtime_session, &prepared).await?;
+    run_grounded_generate_stage(input, runtime_session, prepared).await
 }
 
 async fn run_grounded_assemble_stage(
@@ -165,6 +161,7 @@ async fn run_grounded_assemble_stage(
         answer_chunk_references: &prepared.structured.chunk_references,
         answer_entity_references: &prepared.structured.graph_entity_references,
         answer_relation_references: &prepared.structured.graph_relation_references,
+        candidate_trace: &prepared.candidate_trace,
     })
     .await;
     match result {
@@ -286,7 +283,7 @@ fn grounded_answer_history<'a>(
     )
 }
 
-async fn run_grounded_persist_stage(
+pub(super) async fn run_grounded_persist_stage(
     input: &GroundedAnswerStageInput<'_>,
     runtime_session: &mut RuntimeExecutionSession,
     answer_result: RuntimeAnswerQueryResult,

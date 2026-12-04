@@ -57,6 +57,15 @@ pub async fn run() -> anyhow::Result<()> {
             ),
         ));
     }
+    if let Some(handle) =
+        crate::services::knowledge::preparation_worker::spawn_topology_preparation_worker(
+            state.clone(),
+            role,
+            shutdown.subscribe(),
+        )
+    {
+        critical_tasks.push(supervisor::CriticalTask::new("topology-preparation", handle));
+    }
     if let Some(handle) = crate::services::maintenance::scheduler::spawn_maintenance_scheduler(
         state.clone(),
         shutdown.subscribe(),
@@ -90,6 +99,12 @@ pub async fn run() -> anyhow::Result<()> {
                 .await
             }
             ServiceRole::Api => {
+                // The issue sink belongs to the API role only: the worker and
+                // startup roles must never open a resolver or outbound socket
+                // for it, even when the DSN file is configured.
+                crate::observability::error_tracking::init_issue_sink(
+                    config.error_reporting_dsn_file.as_deref(),
+                );
                 run_http_api(&config, &state, graph_backend, shutdown.clone()).await
             }
             ServiceRole::Worker => {

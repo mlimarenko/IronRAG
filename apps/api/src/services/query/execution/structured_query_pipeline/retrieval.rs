@@ -15,18 +15,26 @@ use super::super::{
         retrieve_document_chunks,
     },
     technical_literals::technical_literal_candidate_limit,
-    types::{RetrievalBundle, StructuredQueryPlanningStage, StructuredQueryRetrievalStage},
+    types::{
+        RetrievalBundle, RetrievalCandidateTrace, StructuredQueryPlanningStage,
+        StructuredQueryRetrievalStage,
+    },
 };
 use super::effective_technical_literal_intent;
 
 /// Runs the document-chunk lane and reports its bundle and degradations.
 async fn run_document_lane(
     request: DocumentChunkRetrievalRequest<'_>,
-) -> anyhow::Result<(RetrievalBundle, Vec<super::super::types::RetrievalDegradation>)> {
+) -> anyhow::Result<(
+    RetrievalBundle,
+    Vec<super::super::types::RetrievalDegradation>,
+    RetrievalCandidateTrace,
+)> {
     let outcome = Box::pin(retrieve_document_chunks(request)).await?;
     Ok((
         RetrievalBundle { entities: Vec::new(), relationships: Vec::new(), chunks: outcome.chunks },
         outcome.degradations,
+        outcome.candidate_trace,
     ))
 }
 
@@ -78,6 +86,7 @@ async fn document_lane_future(
         vector_search_context: planning.vector_search_context.as_ref(),
         document_index: &planning.document_index,
         query_ir: context.query_ir,
+        include_debug: context.include_debug,
     }))
     .await
     .map(Some)
@@ -117,6 +126,7 @@ fn mark_graph_evidence_unavailable(
 /// The read-only inputs a planned-mode retrieval carries through its lanes. The
 /// planning stage is held whole so its plan and index types stay owned there.
 struct StructuredRetrievalContext<'a> {
+    include_debug: bool,
     state: &'a AppState,
     library_id: Uuid,
     question: &'a str,
@@ -150,29 +160,35 @@ impl StructuredRetrievalContext<'_> {
     /// document-chunk leg is still deferred.
     async fn retrieve_mode_bundle(
         &self,
-    ) -> anyhow::Result<(RetrievalBundle, bool, Vec<super::super::types::RetrievalDegradation>)>
-    {
+    ) -> anyhow::Result<(
+        RetrievalBundle,
+        bool,
+        Vec<super::super::types::RetrievalDegradation>,
+        RetrievalCandidateTrace,
+    )> {
         let planning = self.planning;
         match planning.plan.planned_mode {
             RuntimeQueryMode::Document => {
-                let (bundle, degradations) = run_document_lane(DocumentChunkRetrievalRequest {
-                    state: self.state,
-                    library_id: self.library_id,
-                    question: self.question,
-                    forced_target_document_ids: self.locked_target_document_ids,
-                    plan: &planning.plan,
-                    limit: planning.candidate_limit,
-                    question_embedding: planning
-                        .hyde_embedding
-                        .as_deref()
-                        .unwrap_or(&planning.question_embedding),
-                    vector_readiness: planning.vector_readiness,
-                    vector_search_context: planning.vector_search_context.as_ref(),
-                    document_index: &planning.document_index,
-                    query_ir: self.query_ir,
-                })
-                .await?;
-                Ok((bundle, false, degradations))
+                let (bundle, degradations, candidate_trace) =
+                    run_document_lane(DocumentChunkRetrievalRequest {
+                        state: self.state,
+                        library_id: self.library_id,
+                        question: self.question,
+                        forced_target_document_ids: self.locked_target_document_ids,
+                        plan: &planning.plan,
+                        limit: planning.candidate_limit,
+                        question_embedding: planning
+                            .hyde_embedding
+                            .as_deref()
+                            .unwrap_or(&planning.question_embedding),
+                        vector_readiness: planning.vector_readiness,
+                        vector_search_context: planning.vector_search_context.as_ref(),
+                        document_index: &planning.document_index,
+                        query_ir: self.query_ir,
+                        include_debug: self.include_debug,
+                    })
+                    .await?;
+                Ok((bundle, false, degradations, candidate_trace))
             }
             RuntimeQueryMode::Local => {
                 let (bundle, reasons) = run_graph_lane(
@@ -181,7 +197,7 @@ impl StructuredRetrievalContext<'_> {
                     graph_primary_degradations(planning.vector_readiness),
                 )
                 .await?;
-                Ok((bundle, false, reasons))
+                Ok((bundle, false, reasons, RetrievalCandidateTrace::default()))
             }
             RuntimeQueryMode::Global => {
                 let (bundle, reasons) = run_graph_lane(
@@ -190,7 +206,7 @@ impl StructuredRetrievalContext<'_> {
                     graph_primary_degradations(planning.vector_readiness),
                 )
                 .await?;
-                Ok((bundle, false, reasons))
+                Ok((bundle, false, reasons, RetrievalCandidateTrace::default()))
             }
             RuntimeQueryMode::Hybrid | RuntimeQueryMode::Mix
                 if planning.graph_store_unavailable =>
@@ -203,19 +219,20 @@ impl StructuredRetrievalContext<'_> {
                     },
                     true,
                     Vec::new(),
+                    RetrievalCandidateTrace::default(),
                 ))
             }
             RuntimeQueryMode::Hybrid => {
                 let (bundle, reasons) =
                     run_graph_lane(GraphRetrievalLane::Local, self.graph_request(), Vec::new())
                         .await?;
-                Ok((bundle, true, reasons))
+                Ok((bundle, true, reasons, RetrievalCandidateTrace::default()))
             }
             RuntimeQueryMode::Mix => {
                 let (bundle, reasons) =
                     run_graph_lane(GraphRetrievalLane::Mixed, self.graph_request(), Vec::new())
                         .await?;
-                Ok((bundle, true, reasons))
+                Ok((bundle, true, reasons, RetrievalCandidateTrace::default()))
             }
         }
     }
@@ -227,6 +244,7 @@ pub(crate) async fn retrieve_structured_query(
     question: &str,
     mut planning: StructuredQueryPlanningStage,
     query_ir: Option<&crate::domains::query_ir::QueryIR>,
+    include_debug: bool,
 ) -> anyhow::Result<StructuredQueryRetrievalStage> {
     let technical_literal_intent =
         effective_technical_literal_intent(question, query_ir, planning.technical_literal_intent);
@@ -258,6 +276,7 @@ pub(crate) async fn retrieve_structured_query(
     // only on the graph bundle plus shared read-only inputs, never on
     // each other.
     let retrieval_context = StructuredRetrievalContext {
+        include_debug,
         state,
         library_id,
         question,
@@ -266,7 +285,7 @@ pub(crate) async fn retrieve_structured_query(
         target_entity_profiles: &target_entity_profiles,
         locked_target_document_ids,
     };
-    let (mut bundle, needs_document_chunks, mut degradations) =
+    let (mut bundle, needs_document_chunks, mut degradations, mut candidate_trace) =
         retrieval_context.retrieve_mode_bundle().await?;
     log_bundle_retrieved(
         library_id,
@@ -308,7 +327,11 @@ pub(crate) async fn retrieve_structured_query(
     };
     let (document_chunks, graph_evidence_result) =
         tokio::join!(document_chunks_future, graph_evidence_future);
-    merge_document_lane_outcome(&mut bundle, &mut degradations, document_chunks?);
+    let document_chunks = document_chunks?;
+    if let Some(outcome) = document_chunks.as_ref() {
+        candidate_trace = outcome.candidate_trace.clone();
+    }
+    merge_document_lane_outcome(&mut bundle, &mut degradations, document_chunks);
     let graph_evidence = resolve_optional_graph_evidence(plan.planned_mode, graph_evidence_result)?;
     let (graph_evidence_context_lines, graph_evidence_source_document_ids) =
         if let Some(graph_evidence) = graph_evidence {
@@ -345,6 +368,8 @@ pub(crate) async fn retrieve_structured_query(
         degradations,
         graph_evidence_context_lines,
         graph_evidence_source_document_ids,
+        candidate_trace,
+        trace_enabled: include_debug,
     })
 }
 

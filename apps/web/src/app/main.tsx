@@ -2,9 +2,10 @@ import './zodRuntime'
 import { Component, type ComponentType, type ReactNode } from 'react'
 import type { i18n as I18n } from 'i18next'
 import { createRoot } from 'react-dom/client'
-import { installSessionExpiryInterceptor } from '@/shared/api/sessionLifecycle'
+import { installBrowserApiInterceptors } from '@/shared/api/sessionLifecycle'
 import { initializeBranding } from './branding'
 import '@/styles/tokens.css'
+import '@piping-space/ui/styles.css'
 import '@/styles/layout.css'
 import '@/styles/components.css'
 import '@/styles/dashboard.css'
@@ -43,7 +44,7 @@ class RootErrorBoundary extends Component<
 
 // Register before the first request so no 401 can slip past the one place
 // that turns "the server stopped accepting this session" into app state.
-installSessionExpiryInterceptor()
+installBrowserApiInterceptors()
 
 function shouldStartBrowserMocks() {
   return (

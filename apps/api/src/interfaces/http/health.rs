@@ -9,6 +9,7 @@ use crate::{
         ops::deployment_diagnostics::DeploymentReadinessSnapshot,
         ops::release_monitor::{ReleaseUpdateSnapshot, ReleaseUpdateStatus},
     },
+    shared::release_identity::ReleaseIdentity,
 };
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -351,29 +352,11 @@ pub struct ReleaseUpdateResponse {
     pub checked_at: String,
 }
 
-/// Reported when the binary carries no build identity, which is the case for
-/// every plain `cargo build`. It is deliberately unparseable as a release so a
-/// developer binary can never be mistaken for a deployed one. Image builds
-/// cannot produce it: `apps/api/Dockerfile` refuses to compile without a
-/// non-empty `APP_VERSION` build argument.
-const UNIDENTIFIED_LOCAL_BUILD: &str = "unversioned-local-build";
-
-/// Normalizes the build identity baked in at compile time from the
-/// `APP_VERSION` build argument.
-///
-/// An absent or blank argument means the build was never told which commit or
-/// release it is. That gap must surface as [`UNIDENTIFIED_LOCAL_BUILD`] rather
-/// than as the crate version, which reads exactly like a real release and
-/// therefore destroys deployment traceability instead of reporting its loss.
-fn resolve_release_version(baked_version: Option<&str>) -> &str {
-    match baked_version.map(str::trim) {
-        Some(version) if !version.is_empty() => version.trim_start_matches('v'),
-        _ => UNIDENTIFIED_LOCAL_BUILD,
-    }
-}
-
-fn current_release_version() -> String {
-    resolve_release_version(option_env!("APP_VERSION")).to_string()
+/// Release identity of the running binary, resolved by the canonical shared
+/// owner. An absent build identity is reported as a gap there, never as the
+/// crate version.
+fn current_release_version() -> &'static str {
+    ReleaseIdentity::current().reported_version()
 }
 
 #[utoipa::path(
@@ -440,7 +423,7 @@ pub async fn version(State(state): State<AppState>) -> Json<VersionResponse> {
     Json(VersionResponse {
         content_visibility_contract: ironrag_contracts::documents::CONTENT_VISIBILITY_CONTRACT,
         service: state.settings.service_name,
-        version: current_release_version(),
+        version: current_release_version().to_string(),
         environment: state.settings.environment,
         role: state.settings.service_role,
         deployment_id,
@@ -480,40 +463,12 @@ impl From<ReleaseUpdateSnapshot> for ReleaseUpdateResponse {
     security(),
 )]
 pub async fn release_update(State(state): State<AppState>) -> Json<ReleaseUpdateResponse> {
-    Json(state.release_monitor.get_release_update(&current_release_version()).await.into())
+    Json(state.release_monitor.get_release_update(current_release_version()).await.into())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        RuntimeResources, UNIDENTIFIED_LOCAL_BUILD, VersionResponse, redis_identities,
-        resolve_release_version,
-    };
-
-    #[test]
-    fn baked_build_identity_is_reported_without_its_tag_prefix() {
-        assert_eq!(resolve_release_version(Some("v0.6.0")), "0.6.0");
-        assert_eq!(resolve_release_version(Some("0.6.0")), "0.6.0");
-        assert_eq!(
-            resolve_release_version(Some("  stage-20260815T0000Z-7f3ab1c9  ")),
-            "stage-20260815T0000Z-7f3ab1c9"
-        );
-    }
-
-    #[test]
-    fn absent_build_identity_is_never_reported_as_the_crate_version() {
-        assert_eq!(resolve_release_version(None), UNIDENTIFIED_LOCAL_BUILD);
-        assert_ne!(resolve_release_version(None), env!("CARGO_PKG_VERSION"));
-    }
-
-    #[test]
-    fn blank_build_argument_is_an_absent_identity() {
-        // A build argument declared but passed through empty (`APP_VERSION=`)
-        // reaches the compiler as `Some("")`. That is a missing identity, not
-        // an identity that happens to be the empty string.
-        assert_eq!(resolve_release_version(Some("")), UNIDENTIFIED_LOCAL_BUILD);
-        assert_eq!(resolve_release_version(Some("   ")), UNIDENTIFIED_LOCAL_BUILD);
-    }
+    use super::{RuntimeResources, VersionResponse, redis_identities};
 
     #[test]
     fn version_response_exposes_the_opaque_runtime_deployment_identity() {

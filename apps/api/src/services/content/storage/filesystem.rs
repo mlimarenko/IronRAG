@@ -221,7 +221,7 @@ impl FilesystemContentStorageProvider {
     ) -> Result<std::pin::Pin<Box<dyn AsyncRead + Send>>, ContentServiceError> {
         let path = self.resolve_storage_path(storage_key)?;
         let file = fs::File::open(&path).await.map_err(|error| {
-            content_source_read_error(error, &path, "failed to read stored graph artifact")
+            content_source_read_error(error, &path, "failed to open stored content source")
         })?;
         Ok(Box::pin(file))
     }

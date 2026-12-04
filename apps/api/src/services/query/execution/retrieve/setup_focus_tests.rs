@@ -1,4 +1,154 @@
 use super::test_prelude::*;
+use crate::domains::query_ir::EvidenceNeed;
+
+fn evidence_source_chunk(
+    document_id: Uuid,
+    chunk_index: i32,
+    score: f32,
+    source_text: &str,
+) -> RuntimeMatchedChunk {
+    let mut chunk = setup_focus_runtime_chunk(document_id, chunk_index, score);
+    chunk.source_text = source_text.to_string();
+    chunk.excerpt = source_text.to_string();
+    chunk
+}
+
+#[test]
+fn completion_need_admits_later_dated_confirmation_inside_document_cap() {
+    let document_id = Uuid::now_v7();
+    let mut query_ir = QueryIR::test_with_act_scope(QueryAct::Describe, QueryScope::SingleDocument);
+    query_ir.evidence_need = EvidenceNeed::Completion;
+    let chunks = vec![
+        evidence_source_chunk(document_id, 0, 0.90, "Plan: finish the connector rollout."),
+        evidence_source_chunk(document_id, 1, 0.85, "Intermediate checklist without a date."),
+        evidence_source_chunk(document_id, 2, 0.80, "Rollout completed on 2026-05-12."),
+    ];
+
+    let selected = diversify_chunks_by_document(
+        chunks,
+        MAX_CHUNKS_PER_DOCUMENT,
+        &BTreeSet::new(),
+        Some(&query_ir),
+    );
+
+    assert_eq!(selected.iter().map(|chunk| chunk.chunk_index).collect::<Vec<_>>(), vec![2, 0]);
+}
+
+#[test]
+fn untyped_evidence_need_keeps_merged_score_order() {
+    let document_id = Uuid::now_v7();
+    let query_ir = QueryIR::test_with_act_scope(QueryAct::Describe, QueryScope::SingleDocument);
+    let chunks = vec![
+        evidence_source_chunk(document_id, 0, 0.90, "Plan: finish the connector rollout."),
+        evidence_source_chunk(document_id, 1, 0.85, "Intermediate checklist without a date."),
+        evidence_source_chunk(document_id, 2, 0.80, "Rollout completed on 2026-05-12."),
+    ];
+
+    let selected = diversify_chunks_by_document(
+        chunks,
+        MAX_CHUNKS_PER_DOCUMENT,
+        &BTreeSet::new(),
+        Some(&query_ir),
+    );
+
+    assert_eq!(selected.iter().map(|chunk| chunk.chunk_index).collect::<Vec<_>>(), vec![0, 1]);
+}
+
+#[test]
+fn completion_need_prefers_the_later_explicit_date() {
+    let document_id = Uuid::now_v7();
+    let mut query_ir = QueryIR::test_with_act_scope(QueryAct::Describe, QueryScope::SingleDocument);
+    query_ir.evidence_need = EvidenceNeed::Completion;
+    let chunks = vec![
+        evidence_source_chunk(document_id, 0, 0.90, "Updated 2026-04-01."),
+        evidence_source_chunk(document_id, 1, 0.80, "Updated 2026-06-15."),
+    ];
+
+    let selected = diversify_chunks_by_document(
+        chunks,
+        MAX_CHUNKS_PER_DOCUMENT,
+        &BTreeSet::new(),
+        Some(&query_ir),
+    );
+
+    assert_eq!(selected.first().map(|chunk| chunk.chunk_index), Some(1));
+}
+
+#[test]
+fn evidence_need_reorder_stays_inside_each_document_slots() {
+    let first_document = Uuid::now_v7();
+    let second_document = Uuid::now_v7();
+    let mut query_ir = QueryIR::test_with_act_scope(QueryAct::Describe, QueryScope::SingleDocument);
+    query_ir.evidence_need = EvidenceNeed::Completion;
+    let chunks = vec![
+        evidence_source_chunk(first_document, 0, 0.90, "Plan for the first document."),
+        evidence_source_chunk(second_document, 0, 0.85, "Plan for the second document."),
+        evidence_source_chunk(first_document, 1, 0.80, "Confirmed on 2026-05-12."),
+        evidence_source_chunk(second_document, 1, 0.75, "Confirmed on 2026-05-20."),
+    ];
+
+    let selected = diversify_chunks_by_document(
+        chunks,
+        MAX_CHUNKS_PER_DOCUMENT,
+        &BTreeSet::new(),
+        Some(&query_ir),
+    );
+
+    assert_eq!(
+        selected.iter().map(|chunk| chunk.document_id).collect::<Vec<_>>(),
+        vec![first_document, second_document, first_document, second_document]
+    );
+    assert_eq!(
+        selected.iter().map(|chunk| chunk.chunk_index).collect::<Vec<_>>(),
+        vec![1, 1, 0, 0]
+    );
+    assert_eq!(selected.iter().filter(|chunk| chunk.document_id == first_document).count(), 2);
+    assert_eq!(selected.iter().filter(|chunk| chunk.document_id == second_document).count(), 2);
+}
+
+#[test]
+fn version_need_prefers_the_queried_version_literal() {
+    let document_id = Uuid::now_v7();
+    let mut query_ir = QueryIR::test_with_act_scope(QueryAct::Describe, QueryScope::SingleDocument);
+    query_ir.literal_constraints =
+        vec![LiteralSpan { text: "4.5.1".to_string(), kind: LiteralKind::Version }];
+    query_ir.evidence_need = EvidenceNeed::Version;
+    let chunks = vec![
+        evidence_source_chunk(document_id, 0, 0.90, "Release notes for the connector."),
+        evidence_source_chunk(document_id, 1, 0.80, "Fixed the connector in 3.2.0."),
+        evidence_source_chunk(document_id, 2, 0.70, "Fixed the connector in 4.5.1."),
+    ];
+
+    let selected = diversify_chunks_by_document(
+        chunks,
+        MAX_CHUNKS_PER_DOCUMENT,
+        &BTreeSet::new(),
+        Some(&query_ir),
+    );
+
+    assert_eq!(selected.first().map(|chunk| chunk.chunk_index), Some(2));
+}
+
+#[test]
+fn undated_evidence_leaves_chunk_order_unchanged() {
+    let document_id = Uuid::now_v7();
+    let mut query_ir = QueryIR::test_with_act_scope(QueryAct::Describe, QueryScope::SingleDocument);
+    query_ir.evidence_need = EvidenceNeed::Date;
+    let chunks = vec![
+        evidence_source_chunk(document_id, 0, 0.90, "First undated plan."),
+        evidence_source_chunk(document_id, 1, 0.80, "Second undated checklist."),
+        evidence_source_chunk(document_id, 2, 0.70, "Third undated note."),
+    ];
+
+    let selected = diversify_chunks_by_document(
+        chunks,
+        MAX_CHUNKS_PER_DOCUMENT + 1,
+        &BTreeSet::new(),
+        Some(&query_ir),
+    );
+
+    assert_eq!(selected.iter().map(|chunk| chunk.chunk_index).collect::<Vec<_>>(), vec![0, 1, 2]);
+}
 
 #[test]
 fn setup_focus_rows_select_package_plus_configuration_path() {
@@ -215,8 +365,12 @@ fn diversification_preserves_setup_focus_document_inventory() {
     }));
     let setup_focus_document_ids = BTreeSet::from([setup_document_id]);
 
-    let selected =
-        diversify_chunks_by_document(chunks, MAX_CHUNKS_PER_DOCUMENT, &setup_focus_document_ids);
+    let selected = diversify_chunks_by_document(
+        chunks,
+        MAX_CHUNKS_PER_DOCUMENT,
+        &setup_focus_document_ids,
+        None,
+    );
 
     assert_eq!(selected.iter().filter(|chunk| chunk.document_id == setup_document_id).count(), 6);
     assert_eq!(
@@ -245,8 +399,12 @@ fn diversification_preserves_protected_document_evidence_inventory() {
     }));
     let protected_document_ids = BTreeSet::from([protected_document_id]);
 
-    let selected =
-        diversify_chunks_by_document(chunks, MAX_CHUNKS_PER_DOCUMENT, &protected_document_ids);
+    let selected = diversify_chunks_by_document(
+        chunks,
+        MAX_CHUNKS_PER_DOCUMENT,
+        &protected_document_ids,
+        None,
+    );
 
     assert_eq!(
         selected.iter().filter(|chunk| chunk.document_id == protected_document_id).count(),
@@ -300,8 +458,12 @@ fn diversification_uses_global_multi_document_setup_focus_budget() {
         .collect::<Vec<_>>();
     let setup_focus_document_ids = setup_document_ids.iter().copied().collect::<BTreeSet<_>>();
 
-    let selected =
-        diversify_chunks_by_document(chunks, MAX_CHUNKS_PER_DOCUMENT, &setup_focus_document_ids);
+    let selected = diversify_chunks_by_document(
+        chunks,
+        MAX_CHUNKS_PER_DOCUMENT,
+        &setup_focus_document_ids,
+        None,
+    );
 
     assert_eq!(
         selected
@@ -342,8 +504,12 @@ fn diversification_caps_ordinary_documents_even_with_setup_focus_budget() {
     }));
     let setup_focus_document_ids = BTreeSet::from([setup_document_id]);
 
-    let selected =
-        diversify_chunks_by_document(chunks, MAX_CHUNKS_PER_DOCUMENT, &setup_focus_document_ids);
+    let selected = diversify_chunks_by_document(
+        chunks,
+        MAX_CHUNKS_PER_DOCUMENT,
+        &setup_focus_document_ids,
+        None,
+    );
 
     assert_eq!(selected.iter().filter(|chunk| chunk.document_id == setup_document_id).count(), 12);
     assert_eq!(

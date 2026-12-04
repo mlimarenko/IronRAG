@@ -214,6 +214,14 @@ impl QueryService {
             validate_semantic_visible_body(report, &turn.content_text).map_err(|error| {
                 ApiError::internal_with_log(error, "semantic visible-body identity mismatch")
             })?;
+            if answer_disposition == QueryAnswerDisposition::FactualReady {
+                validate_ready_verbatim_body(report, &turn.content_text).map_err(|error| {
+                    ApiError::internal_with_log(
+                        error,
+                        "semantic visible body omitted verbatim evidence",
+                    )
+                })?;
+            }
         }
         let prepared_reference_context =
             resolve_prepared_reference_context(prepared_reference_context, execution.id);
@@ -357,6 +365,22 @@ pub(super) fn validate_semantic_visible_body(
                     .as_str()
             ),
         "recorded semantic report does not identify the persisted visible answer"
+    );
+    Ok(())
+}
+
+fn validate_ready_verbatim_body(
+    report: &ironrag_contracts::assistant::semantic_verification::SemanticVerificationReport,
+    visible: &str,
+) -> anyhow::Result<()> {
+    let required =
+        crate::services::query::execution::semantic_verification::validate_verbatim_passages(
+            &report.sources,
+            &report.required_verbatim,
+        )?;
+    anyhow::ensure!(
+        required.into_iter().all(|span| visible.contains(span)),
+        "recorded factual-ready body does not contain every required passage"
     );
     Ok(())
 }

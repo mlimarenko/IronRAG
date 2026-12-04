@@ -6,7 +6,8 @@ use super::super::semantic_verification::{
     EvidenceBudget, SelectedEvidenceMeasurement, bounded_evidence_notice, retain_bounded_chunks,
 };
 use super::super::types::{
-    StructuredQueryPlanningStage, StructuredQueryRerankStage, StructuredQueryRetrievalStage,
+    RetrievalCandidateTrace, RetrievalTraceLane, RetrievalTraceStage, StructuredQueryPlanningStage,
+    StructuredQueryRerankStage, StructuredQueryRetrievalStage,
 };
 use super::super::{CompiledIrPlanRefresh, ResolvedRetrievalReplanRequest};
 use super::context_probes::{
@@ -91,6 +92,7 @@ pub(crate) struct PrepareAnswerQueryRequest<'a> {
     pub(crate) state: &'a AppState,
     pub(crate) library_id: Uuid,
     pub(crate) semantic_rerank_context: SemanticRerankExecutionContext,
+    pub(crate) cancellation: Option<&'a tokio_util::sync::CancellationToken>,
     pub(crate) question: String,
     pub(crate) conversation_history: &'a [ExternalConversationTurn],
     pub(crate) mode: crate::domains::query::RuntimeQueryMode,
@@ -178,6 +180,7 @@ struct FinalizedBundle {
     consolidation_tangential_chunks: usize,
     topical_pruned_chunks: usize,
     evidence_truncated: bool,
+    candidate_trace: RetrievalCandidateTrace,
 }
 
 pub(super) async fn prepare_answer_query_inner(
@@ -231,6 +234,7 @@ pub(super) async fn prepare_answer_query_inner(
         // here, and the spans then live on this value for the rest of the
         // execution.
         retrieval_spans: Vec::new(),
+        candidate_trace: finalized.candidate_trace,
     })
 }
 
@@ -332,6 +336,7 @@ async fn run_structured_retrieval(
                     &question,
                     planning_stage,
                     Some(&query_ir),
+                    request.include_debug,
                 ))
                 .await
             }
@@ -351,6 +356,7 @@ async fn run_structured_rerank(
     let state = request.state;
     let library_id = request.library_id;
     let semantic_rerank_context = request.semantic_rerank_context;
+    let cancellation = request.cancellation;
     let rerank_question = retrieval_question.to_string();
     Box::pin(crate::agent_runtime::pipeline::try_op::run_async_try_op(
         retrieval_stage,
@@ -361,6 +367,7 @@ async fn run_structured_rerank(
                     state,
                     library_id,
                     semantic_rerank_context,
+                    cancellation,
                     &question,
                     retrieval_stage,
                 )
@@ -443,6 +450,8 @@ async fn finalize_retrieved_bundle(
             "bounded generation evidence selection"
         );
     }
+    let mut candidate_trace = rerank_stage.retrieval.candidate_trace.clone();
+    let trace_enabled = rerank_stage.retrieval.trace_enabled;
     let structured =
         super::super::finalize_structured_query(super::super::StructuredQueryAssemblyRequest {
             state,
@@ -454,6 +463,14 @@ async fn finalize_retrieved_bundle(
             declaration_inventory_candidates,
         })
         .await?;
+    if trace_enabled {
+        candidate_trace.record_stage(
+            RetrievalTraceStage::AssemblyInput,
+            RetrievalTraceLane::Context,
+            &structured.context_chunks,
+            &document_index,
+        );
+    }
     Ok(FinalizedBundle {
         structured,
         document_index,
@@ -464,6 +481,7 @@ async fn finalize_retrieved_bundle(
         consolidation_tangential_chunks: consolidation.tangential_chunk_count,
         topical_pruned_chunks,
         evidence_truncated,
+        candidate_trace,
     })
 }
 

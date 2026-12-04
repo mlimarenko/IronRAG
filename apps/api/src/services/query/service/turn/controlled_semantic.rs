@@ -542,13 +542,15 @@ async fn read_source(
             state,
             request_id,
             surface_kind: RuntimeSurfaceKind::Ui,
+            ui_query_parent: None,
             // UI turn path: no MCP session is bound to this dispatch.
-            caller_context: None,
+            mcp: None,
         },
         &json!({"documentId":pin.document_id,"mode":"full","includeReferences":true}),
     )
     .await
-    .context("native full read unavailable")?;
+    .context("native full read unavailable")?
+    .result;
     let response: McpReadDocumentResponse =
         serde_json::from_value(result.structured_content.clone())?;
     ensure!(

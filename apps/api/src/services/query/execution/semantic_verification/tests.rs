@@ -62,7 +62,7 @@ fn passage(input: &PreparedSemanticVerification) -> Value {
 
 fn response(input: &PreparedSemanticVerification) -> Value {
     let units: Vec<_> = input.units().iter().map(|unit| json!({
-        "unitId":unit.unit_id,"support":"supported","assertsDocumentAbsence":false,"evidence":[passage(input)]
+        "unitId":unit.unit_id,"support":"supported","assertsDocumentAbsence":false,"evidence":[passage(input)],"mustPreservePassages":[]
     })).collect();
     json!({
         "protocolVersion":1,"questionSha256":input.question_sha256(),"checkedAnswerSha256":input.answer_sha256(),"evidenceManifestSha256":input.manifest_sha256(),
@@ -103,10 +103,20 @@ fn request_schema_binds_identifiers_and_server_rejects_invalid_coverage() -> Tes
     typo.pop();
     assert!(!ids.contains(&json!(typo)));
     assert!(!ids.contains(&json!(other.units()[0].unit_id)));
-    let handles = schema["properties"]["units"]["items"]["properties"]["evidence"]["items"]
-        ["properties"]["passageId"]["enum"]
-        .as_array()
-        .unwrap();
+    let handles =
+        schema["$defs"]["passageRef"]["properties"]["passageId"]["enum"].as_array().unwrap();
+    assert_eq!(
+        schema["properties"]["units"]["items"]["properties"]["evidence"]["items"]["$ref"],
+        json!("#/$defs/passageRef")
+    );
+    assert_eq!(
+        schema["properties"]["units"]["items"]["properties"]["mustPreservePassages"]["items"]["$ref"],
+        json!("#/$defs/passageRef")
+    );
+    assert_eq!(
+        schema["properties"]["missingCaveats"]["items"]["properties"]["evidence"]["items"]["$ref"],
+        json!("#/$defs/passageRef")
+    );
     assert!(handles.contains(&json!(input.passages()[0].handle)));
     assert!(!handles.contains(&json!("foreign-passage")));
     for (field, expected) in [
@@ -496,6 +506,22 @@ fn correct_bounded_abstention_needs_complete_scope_and_does_not_verify_missing_f
     let mut value = response(&full);
     value["responseClassification"] = json!("correct_source_bounded_abstention");
     assert_eq!(parse(&full, &value).err(), Some(SemanticValidationError::IncoherentAssessment));
+
+    // Excerpt-bounded abstention (assertsDocumentAbsence=false, selected_excerpt scope) is coherent
+    // and normalizes completeness to undetermined without weakening whole-document absence proofs.
+    let mut excerpt_abstention = response(&excerpt);
+    excerpt_abstention["units"][0]["assertsDocumentAbsence"] = json!(false);
+    excerpt_abstention["completeness"] = json!("undetermined");
+    excerpt_abstention["responseClassification"] = json!("correct_source_bounded_abstention");
+    let report = parse(&excerpt, &excerpt_abstention)?;
+    let SemanticVerificationOutcome::Completed { assessment } = report.outcome else {
+        return Err("expected completed".into());
+    };
+    assert_eq!(
+        assessment.response_classification,
+        SemanticResponseClassification::CorrectSourceBoundedAbstention
+    );
+    assert_eq!(assessment.completeness, SemanticCompleteness::Undetermined);
     Ok(())
 }
 
@@ -1102,5 +1128,149 @@ fn preparation_failure_reports_do_not_retain_oversized_answers_or_invalid_source
     assert!(report.answer_units.is_empty());
     assert!(report.sources.is_empty());
     assert_eq!(report.provider_call_id, None);
+    Ok(())
+}
+
+#[test]
+fn declared_verbatim_passage_resolves_exact_multibyte_bytes() -> TestResult {
+    let text = "  Доставка образца оплачивается отдельно.\nУпаковка входит в стоимость.";
+    let required = "  Доставка образца оплачивается отдельно.\n";
+    let input = prepare("Что входит в стоимость?", "Пересказ.", vec![source(text)])?;
+    let target = input
+        .passages()
+        .iter()
+        .find(|passage| passage.span.start == 0)
+        .ok_or("missing first passage")?;
+    assert_eq!(input.request_json()["sources"][0]["passages"][0]["text"], required);
+    let handle = json!({"passageId": &target.handle});
+    let mut value = response(&input);
+    value["units"][0]["evidence"] = json!([handle.clone()]);
+    value["units"][0]["mustPreservePassages"] = json!([handle]);
+    let report = parse(&input, &value)?;
+    let link = &report.required_verbatim[0];
+    assert_eq!(validate_verbatim_passages(&report.sources, &report.required_verbatim)?, [required]);
+    assert_eq!(input.sources()[0].text.get(link.span.start..link.span.end), Some(required));
+    let exact = validate_verbatim_passages(&report.sources, &report.required_verbatim)?;
+    assert!(
+        !required.trim().contains(exact[0]),
+        "left and right margins are part of the declared bytes"
+    );
+    assert_ne!(link.span.end - link.span.start, required.chars().count());
+    Ok(())
+}
+
+#[test]
+fn report_without_declaration_reads_as_no_verbatim_requirement() -> TestResult {
+    let input = prepared("First assertion. Second assertion.")?;
+    let report = parse(&input, &response(&input))?;
+    assert!(report.required_verbatim.is_empty());
+    Ok(())
+}
+
+#[test]
+fn declared_passage_must_already_be_the_units_evidence() -> TestResult {
+    let input = prepared("First assertion. Second assertion.")?;
+    let other = input.passages().get(1).ok_or("missing second passage")?;
+    let mut value = response(&input);
+    value["units"][0]["mustPreservePassages"] = json!([{"passageId": &other.handle}]);
+    assert_eq!(parse(&input, &value).err(), Some(SemanticValidationError::InvalidEvidenceLink));
+    Ok(())
+}
+
+#[test]
+fn declared_passage_requires_supported_or_mixed_support() -> TestResult {
+    let input = prepared("First assertion. Second assertion.")?;
+    let handle = json!({"passageId": &input.passages()[0].handle});
+    let mut value = response(&input);
+    value["units"][0]["support"] = json!("contradicted");
+    value["units"][0]["mustPreservePassages"] = json!([handle]);
+    assert_eq!(parse(&input, &value).err(), Some(SemanticValidationError::IncoherentAssessment));
+    Ok(())
+}
+
+#[test]
+fn response_schema_exposes_declared_verbatim_passages() -> TestResult {
+    let input = prepared("First assertion. Second assertion.")?;
+    let schema = response_json_schema(&input);
+    let unit = &schema["properties"]["units"]["items"];
+    let property = &unit["properties"]["mustPreservePassages"];
+    assert_eq!(property["type"], json!("array"));
+    assert_eq!(property["items"]["$ref"], json!("#/$defs/passageRef"));
+    let handles = schema["$defs"]["passageRef"]["properties"]["passageId"]["enum"]
+        .as_array()
+        .ok_or("missing enum")?;
+    assert!(handles.contains(&json!(input.passages()[0].handle)));
+    assert!(
+        unit["required"]
+            .as_array()
+            .ok_or("missing required")?
+            .contains(&json!("mustPreservePassages"))
+    );
+    Ok(())
+}
+
+#[test]
+fn fresh_response_without_must_preserve_is_rejected() -> TestResult {
+    let input = prepared("First assertion.")?;
+    let mut value = response(&input);
+    value["units"][0].as_object_mut().ok_or("unit object")?.remove("mustPreservePassages");
+    assert_eq!(parse(&input, &value).err(), Some(SemanticValidationError::InvalidJson));
+    Ok(())
+}
+
+#[test]
+fn fresh_passage_declarations_reject_positional_json() -> TestResult {
+    let input = prepared("First assertion.")?;
+    let mut value = response(&input);
+    value["units"][0]["mustPreservePassages"] = json!([[input.passages()[0].handle]]);
+    assert_eq!(parse(&input, &value).err(), Some(SemanticValidationError::InvalidJson));
+
+    let mut value = response(&input);
+    value["units"][0] =
+        json!([input.units()[0].unit_id, "supported", false, [passage(&input)], []]);
+    assert_eq!(parse(&input, &value).err(), Some(SemanticValidationError::InvalidJson));
+    Ok(())
+}
+
+#[test]
+fn public_report_wire_omits_declarations_and_legacy_reads_empty() -> TestResult {
+    let input = prepared("First assertion.")?;
+    let mut value = response(&input);
+    value["units"][0]["mustPreservePassages"] = json!([{"passageId": input.passages()[0].handle}]);
+    let report = parse(&input, &value)?;
+    let wire = serde_json::to_value(&report)?;
+    assert!(wire.get("requiredVerbatim").is_none());
+    let legacy = persisted_semantic_verification(&json!({"semanticVerification": wire}))?
+        .ok_or("missing legacy report")?;
+    assert!(legacy.required_verbatim.is_empty());
+    let stored = attach_semantic_verification(json!({}), Some(&report))?;
+    assert_eq!(persisted_semantic_verification(&stored)?, Some(report));
+    let mut public = stored.clone();
+    redact_verbatim_passages(&mut public);
+    assert_eq!(public, json!({"semanticVerification": wire}));
+    let mut tampered = stored;
+    tampered["semanticRequiredVerbatim"][0]["sourceId"] = json!("foreign source");
+    assert!(persisted_semantic_verification(&tampered).is_err());
+    Ok(())
+}
+
+#[test]
+fn declared_passages_exceeding_the_delivery_budget_fail_closed() -> TestResult {
+    let records = (0..17).map(|n| format!("Recorded check {n} was accepted.")).collect::<Vec<_>>();
+    let input = prepare(
+        "Which checks were accepted?",
+        "First.\nSecond.\nThird.",
+        vec![source(&records.join("\n"))],
+    )?;
+    let mut value = response(&input);
+    assert_eq!(input.units().len(), 3);
+    assert_eq!(input.passages().len(), 17);
+    for (index, passages) in input.passages().chunks(8).enumerate() {
+        let handles =
+            passages.iter().map(|passage| json!({"passageId": passage.handle})).collect::<Vec<_>>();
+        value["units"][index]["evidence"] = json!(&handles);
+        value["units"][index]["mustPreservePassages"] = json!(handles);
+    }
+    assert_eq!(parse(&input, &value).err(), Some(SemanticValidationError::AssessmentTooLarge));
     Ok(())
 }

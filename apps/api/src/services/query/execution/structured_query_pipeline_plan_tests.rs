@@ -124,6 +124,7 @@ fn multi_document_hyde_query_ir(retrieval_question: &str) -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: Some(retrieval_question.to_string()),
         confidence: 0.9,
     }
@@ -224,6 +225,7 @@ async fn compiled_ir_query_plan_refresh_without_hyde_is_provider_free() {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     };

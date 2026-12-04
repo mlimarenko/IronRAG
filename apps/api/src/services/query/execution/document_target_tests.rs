@@ -43,6 +43,7 @@ fn scoped_query_ir(
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 1.0,
     }

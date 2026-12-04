@@ -1,5 +1,9 @@
 use crate::temp_postgres_database;
 
+mod mcp_guard;
+mod repair;
+mod transport;
+
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use serde_json::json;
@@ -311,6 +315,42 @@ struct QueryGroundingAppFixture {
     conversation_id: Uuid,
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn final_grounded_repair_is_readable_by_accepted_execution_id() -> Result<()> {
+    Box::pin(repair::check_final_repair_readback()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn external_mcp_repair_keeps_the_same_answer_and_revision() -> Result<()> {
+    Box::pin(repair::check_external_repair()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; the provider gateway is synthetic in-process"]
+async fn mcp_guarded_repair_http_contract() -> Result<()> {
+    Box::pin(mcp_guard::check_guarded_repair_http()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; the provider gateway is synthetic loopback"]
+async fn dispatched_stream_disconnect_recovers_without_replay() -> Result<()> {
+    Box::pin(mcp_guard::check_dispatched_stream_disconnect()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; the provider gateway is synthetic in-process"]
+async fn completeness_repair_accepts_supported_incomplete_answer_in_one_execution() -> Result<()> {
+    Box::pin(repair::check_completeness_repair_acceptance()).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires PostgreSQL and Redis; the provider gateway is synthetic loopback"]
+async fn mcp_single_waiter_timeout_does_not_dispatch() -> Result<()> {
+    Box::pin(mcp_guard::check_single_waiter_timeout()).await
+}
+
 #[test]
 #[ignore = "requires PostgreSQL and Redis"]
 fn admitted_query_turns_fit_the_default_worker_stack() -> Result<()> {
@@ -362,7 +402,7 @@ fn admitted_query_turns_fit_the_default_worker_stack() -> Result<()> {
                     technical_facts: vec![fact],
                 };
                 let revisions = fixture
-                    .seed_authoritative_document_revisions(&seed, Utc::now())
+                    .seed_authoritative_document_revisions(&seed, Utc::now(), seed.chunk_ids.len())
                     .await?;
                 fixture.seed_authoritative_chunks(&seed, &revisions).await?;
                 let fingerprint = repositories::content_fingerprint_repository::get_library_readable_content_fingerprint(
@@ -427,6 +467,8 @@ fn admitted_query_turns_fit_the_default_worker_stack() -> Result<()> {
                         top_k: 5,
                         include_debug: false,
                     },
+                    ironrag_backend::services::query::service::GroundedAnswerOrigin::Primary,
+                    None,
                 )
                 .await
         })
@@ -438,16 +480,21 @@ fn admitted_query_turns_fit_the_default_worker_stack() -> Result<()> {
             matches!(error, ApiError::ServiceUnavailable { kind: "query_state_conflict", .. }),
             "expected a typed inventory conflict, got {error:?}"
         );
-        let failure_codes: Vec<String> = sqlx::query_scalar(
-            "select runtime.failure_code from query_execution execution
+        let failures: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+            "select runtime.failure_code, runtime.parent_execution_id from query_execution execution
              join runtime_execution runtime on runtime.id = execution.runtime_execution_id
              where execution.conversation_id = $1 order by runtime.failure_code",
         )
         .bind(fixture.conversation_id)
         .fetch_all(&fixture.state.persistence.postgres)
         .await?;
-        assert_eq!(failure_codes, ["query_binding_not_configured", "query_binding_not_configured", "query_state_conflict"]);
+        assert_eq!(
+            failures.iter().map(|(code, _)| code.as_str()).collect::<Vec<_>>(),
+            ["query_binding_not_configured", "query_binding_not_configured", "query_state_conflict"]
+        );
+        assert!(failures.iter().all(|(_, parent)| parent.is_none()), "standalone turns are runtime roots");
         Box::pin(check_stream_execution_handles(&fixture, actor.id)).await?;
+        Box::pin(transport::check_disconnected_stream_recovery(&fixture)).await?;
         fixture.cleanup().await
     })
 }
@@ -514,8 +561,13 @@ async fn check_stream_execution_handles(
 
 impl QueryGroundingAppFixture {
     async fn create() -> Result<Self> {
+        Self::create_with_settings(|_| {}).await
+    }
+
+    async fn create_with_settings(configure: impl FnOnce(&mut Settings)) -> Result<Self> {
         let mut settings =
             Settings::from_env().context("failed to load settings for query grounding app test")?;
+        configure(&mut settings);
         let temp_postgres =
             TempPostgresDatabase::create(&settings.database_url, "query_grounding_http").await?;
         settings.database_url = temp_postgres.database_url.clone();
@@ -729,7 +781,8 @@ impl QueryGroundingAppFixture {
         .context("failed to create grounded execution with authoritative evidence")?;
 
         let now = Utc::now();
-        let revision_document_ids = self.seed_authoritative_document_revisions(&seed, now).await?;
+        let revision_document_ids =
+            self.seed_authoritative_document_revisions(&seed, now, seed.chunk_ids.len()).await?;
         self.seed_authoritative_chunks(&seed, &revision_document_ids).await?;
         self.seed_authoritative_runtime_graph(
             &seed.entity_ids,
@@ -763,14 +816,9 @@ impl QueryGroundingAppFixture {
         &self,
         seed: &AuthoritativeEvidenceSeed<'_>,
         now: chrono::DateTime<Utc>,
+        chunk_count: usize,
     ) -> Result<std::collections::BTreeMap<Uuid, Uuid>> {
-        let AuthoritativeEvidenceSeed {
-            query_text,
-            structured_blocks,
-            technical_facts,
-            chunk_ids,
-            ..
-        } = seed;
+        let AuthoritativeEvidenceSeed { query_text, structured_blocks, technical_facts, .. } = seed;
         let mut revision_document_ids = std::collections::BTreeMap::<Uuid, Uuid>::new();
         for block in structured_blocks {
             revision_document_ids.insert(block.revision_id, block.document_id);
@@ -867,7 +915,7 @@ impl QueryGroundingAppFixture {
                         source_format: "pdf".to_string(),
                         language_code: Some("ru".to_string()),
                         block_count: i32::try_from(revision_blocks.len()).unwrap_or(i32::MAX),
-                        chunk_count: i32::try_from(chunk_ids.len()).unwrap_or(i32::MAX),
+                        chunk_count: i32::try_from(chunk_count).unwrap_or(i32::MAX),
                         typed_fact_count: i32::try_from(revision_facts.len()).unwrap_or(i32::MAX),
                         outline_json: json!({
                             "headings": ["Grounding Detail"]

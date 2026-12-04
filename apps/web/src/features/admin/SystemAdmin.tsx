@@ -19,7 +19,7 @@ import { useApp } from '@/shared/contexts/app-context'
 import { formatDate, formatRelative } from '@/shared/format'
 import { healthStatusLabel, systemDetailLabel, tokenKindLabel } from '@/shared/lib/enumLabels'
 import { screenPhase } from '@/shared/lib/screenPhase'
-import { Badge, Button, CopyButton, PageHeader, Panel } from '@/shared/ui'
+import { Badge, Button, CopyButton, LoadingState, PageHeader, Panel } from '@/shared/ui'
 import { getMcpConfigs } from './model/mcpConfigs'
 import { useAdminBreadcrumb } from './useAdminBreadcrumb'
 
@@ -286,12 +286,7 @@ export default function SystemAdmin() {
             <span>{t('admin.systemPrompt')}</span>
             {prompt && <CopyButton value={prompt} />}
           </div>
-          {promptPhase === 'loading' && (
-            <div className="state-card aicfg-loading-state">
-              <LoaderCircle className="spin" size={18} />
-              <strong>{t('common.loading')}</strong>
-            </div>
-          )}
+          {promptPhase === 'loading' && <LoadingState />}
           {promptPhase === 'error' && (
             <QueryFailure
               label={t('admin.systemHealth.promptFailed')}

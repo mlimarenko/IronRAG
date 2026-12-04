@@ -257,6 +257,7 @@ pub(crate) fn preparation_failure_report(
         elapsed_ms,
         provider_call_id: None,
         preparation_limit: error.limit_measurement(),
+        required_verbatim: Vec::new(),
         outcome,
     }
 }

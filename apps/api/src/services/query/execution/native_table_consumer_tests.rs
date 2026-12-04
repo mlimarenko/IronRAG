@@ -166,6 +166,7 @@ fn table_average_ir() -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: Some("average stock".to_string()),
         confidence: 0.95,
     }

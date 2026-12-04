@@ -82,6 +82,20 @@ never carry it, and every such send still requires exact per-send attribution.
 
 A zero total alone is ambiguous and must never be rendered as "free".
 
+### Retiring a closed financial grant
+
+Set `financial.dispatchMode: ordinary` in Helm (or
+`IRONRAG_FINANCIAL_DISPATCH_MODE=ordinary` directly) and unset all three
+`IRONRAG_FINANCIAL_REQUIRED_*` settings. Startup validates the retained closed
+policy and its history; a prepared, active, or invalid policy blocks startup.
+Omitting the mode is only valid without a stored policy or with a complete
+required scope. Ordinary sends still write one ledger row per physical attempt
+and do not debit the retired grant.
+
+Before preparing a successor grant, replace all ordinary processes sharing the
+database with processes configured for the new required scope. The dispatch
+mode is resolved at startup.
+
 ## 4. Rollup consistency rules
 
 - The unpriced count is computed inside the same transaction and advisory

@@ -14,6 +14,7 @@ use super::validation::{
     validate_runtime_agent_settings, validate_service_name, validate_service_role,
     validate_startup_authority_mode, validate_ui_bootstrap_admin_settings,
 };
+use crate::infra::repositories::ai_repository::{FinancialDispatchMode, RequiredFinancialScope};
 
 impl Settings {
     /// Loads application settings from supported `IRONRAG_*` environment variables with defaults.
@@ -28,7 +29,7 @@ impl Settings {
             settings_config_builder()?.add_source(ironrag_environment_source(None)).build()?;
 
         let mut settings: Self = cfg.try_deserialize()?;
-        settings.required_financial_scope().map_err(config::ConfigError::Message)?;
+        settings.financial_dispatch().map_err(config::ConfigError::Message)?;
         settings.service_role = settings.service_role.trim().to_ascii_lowercase();
         settings.startup_authority_mode =
             settings.startup_authority_mode.trim().to_ascii_lowercase();
@@ -87,19 +88,20 @@ impl Settings {
         Ok(settings)
     }
 
-    /// The required incident scope is either completely configured or absent.
-    pub fn required_financial_scope(
-        &self,
-    ) -> Result<Option<crate::infra::repositories::ai_repository::RequiredFinancialScope>, String>
-    {
-        use crate::infra::repositories::ai_repository::RequiredFinancialScope;
+    pub fn financial_dispatch(&self) -> Result<FinancialDispatchMode, String> {
         match (
+            self.financial_dispatch_mode.as_deref(),
             &self.financial_required_provider_id,
             &self.financial_required_scope_id,
             &self.financial_required_policy_fingerprint,
         ) {
-            (None, None, None) => Ok(None),
-            (Some(provider), Some(scope), Some(fingerprint)) => {
+            (None, None, None, None) => Ok(FinancialDispatchMode::Unconfigured),
+            (Some("ordinary"), None, None, None) => Ok(FinancialDispatchMode::Ordinary),
+            (Some("ordinary"), _, _, _) => {
+                Err("ordinary financial dispatch cannot include a required scope".to_owned())
+            }
+            (Some(_), _, _, _) => Err("invalid financial dispatch mode; expected ordinary".into()),
+            (None, Some(provider), Some(scope), Some(fingerprint)) => {
                 let provider_id = uuid::Uuid::parse_str(provider)
                     .map_err(|_| "invalid required financial provider id")?;
                 let scope_id = uuid::Uuid::parse_str(scope)
@@ -114,7 +116,7 @@ impl Settings {
                 {
                     return Err("invalid required financial scope".to_owned());
                 }
-                Ok(Some(RequiredFinancialScope {
+                Ok(FinancialDispatchMode::Guarded(RequiredFinancialScope {
                     provider_id,
                     scope_id,
                     policy_fingerprint: fingerprint.clone(),

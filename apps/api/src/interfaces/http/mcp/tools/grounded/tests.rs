@@ -15,6 +15,48 @@ use crate::domains::query_ir::{
 use super::*;
 
 #[test]
+fn grounded_runtime_parent_uses_server_ui_scope_only() {
+    let parent = QueryProviderExecutionContext {
+        workspace_id: Uuid::from_u128(1),
+        library_id: Uuid::from_u128(2),
+        query_execution_id: Uuid::from_u128(3),
+        runtime_execution_id: Uuid::from_u128(4),
+    };
+    let select = |surface, supplied_parent, workspace, library| {
+        grounded_runtime_parent(surface, supplied_parent, workspace, library)
+    };
+    assert_eq!(
+        select(RuntimeSurfaceKind::Ui, Some(parent), parent.workspace_id, parent.library_id)
+            .expect("same-scope UI child"),
+        Some(parent.runtime_execution_id)
+    );
+    assert_eq!(
+        select(RuntimeSurfaceKind::Mcp, None, parent.workspace_id, parent.library_id)
+            .expect("external MCP starts its own execution"),
+        None
+    );
+    for (surface, supplied, workspace, library) in [
+        (RuntimeSurfaceKind::Ui, None, parent.workspace_id, parent.library_id),
+        (RuntimeSurfaceKind::Ui, Some(parent), Uuid::from_u128(5), parent.library_id),
+        (RuntimeSurfaceKind::Ui, Some(parent), parent.workspace_id, Uuid::from_u128(6)),
+        (RuntimeSurfaceKind::Mcp, Some(parent), parent.workspace_id, parent.library_id),
+    ] {
+        assert!(matches!(
+            select(surface, supplied, workspace, library),
+            Err(ApiError::Conflict(_))
+        ));
+    }
+    assert!(
+        prepare_grounded_answer_request(&json!({
+            "query": "Q",
+            "parentRuntimeExecutionId": parent.runtime_execution_id,
+        }))
+        .is_err(),
+        "MCP arguments cannot supply the server-owned runtime parent"
+    );
+}
+
+#[test]
 fn sequence_budget_rejects_invalid_attempt_and_question_alias() {
     assert!(prepare_grounded_answer_request(&json!({"query": "Q", "sequenceAttempt": 2})).is_err());
     assert!(prepare_grounded_answer_request(&json!({"question": "Q"})).is_err());
@@ -33,9 +75,21 @@ fn sequence_budget_exhausts_repair_without_changing_unverified_caveats() {
     detail.verification_state = AssistantVerificationState::NotRun;
     let body = "The historical version used `alpha`. The source does not establish a prohibition.";
     let initial =
-        apply_grounded_answer_sequence_budget(grounded_answer_tool_result(body, &detail), 0);
+        apply_grounded_answer_sequence_budget(grounded_answer_tool_result(body, &detail), 0, true);
     let follow_up =
-        apply_grounded_answer_sequence_budget(grounded_answer_tool_result(body, &detail), 1);
+        apply_grounded_answer_sequence_budget(grounded_answer_tool_result(body, &detail), 1, true);
+    let no_offer =
+        apply_grounded_answer_sequence_budget(grounded_answer_tool_result(body, &detail), 0, false);
+    let no_offer_envelope =
+        GroundedAnswerCompletionEnvelope::from_structured_content(&no_offer.structured_content)
+            .expect("incomplete answer without an offer is consistent");
+    assert_eq!(no_offer_envelope.sequence_budget.attempt, 0);
+    assert_eq!(no_offer_envelope.sequence_budget.remaining_calls, 0);
+    assert_eq!(
+        no_offer.structured_content["sequenceBudget"]["outcome"],
+        json!("repair_unavailable")
+    );
+    assert_eq!(no_offer.structured_content["answerBody"], json!(body));
     assert_eq!(initial.structured_content["sequenceBudget"]["outcome"], json!("repair"));
     assert_eq!(initial.structured_content["sequenceBudget"]["remainingCalls"], json!(1));
     assert_eq!(
@@ -61,7 +115,7 @@ fn sequence_budget_keeps_text_and_structured_surface_in_sync() {
     detail.answer_disposition = AssistantAnswerDisposition::NonTerminal;
     let body = "The historical version used `alpha`.";
     let result =
-        apply_grounded_answer_sequence_budget(grounded_answer_tool_result(body, &detail), 1);
+        apply_grounded_answer_sequence_budget(grounded_answer_tool_result(body, &detail), 1, true);
     assert_eq!(result.structured_content["sequenceBudget"]["remainingCalls"], json!(0));
     assert_eq!(visible_text_payload(&result, body), result.structured_content);
     assert_eq!(
@@ -98,8 +152,9 @@ fn sequence_budget_distinguishes_transient_and_terminal_failures() {
             "query_provider_unavailable",
         ))
     };
-    let initial = apply_grounded_answer_sequence_budget(error(), 0);
-    let exhausted = apply_grounded_answer_sequence_budget(error(), 1);
+    let initial = apply_grounded_answer_sequence_budget(error(), 0, true);
+    let exhausted = apply_grounded_answer_sequence_budget(error(), 1, true);
+    let guarded = apply_grounded_answer_sequence_budget(error(), 0, false);
     assert_eq!(initial.structured_content["sequenceBudget"]["outcome"], json!("transient_retry"));
     assert_eq!(initial.structured_content["retryable"], json!(true));
     assert_eq!(
@@ -108,9 +163,12 @@ fn sequence_budget_distinguishes_transient_and_terminal_failures() {
     );
     assert_eq!(exhausted.structured_content["retryable"], json!(false));
     assert!(exhausted.structured_content.get("retryAfterMs").is_none());
+    assert_eq!(guarded.structured_content["sequenceBudget"]["outcome"], json!("terminal_failure"));
+    assert_eq!(guarded.structured_content["retryable"], json!(false));
     let terminal = apply_grounded_answer_sequence_budget(
         tool_error_result(ApiError::invalid_mcp_tool_call("invalid")),
         0,
+        true,
     );
     assert_eq!(terminal.structured_content["sequenceBudget"]["remainingCalls"], json!(0));
 }
@@ -123,6 +181,7 @@ fn sequence_budget_keeps_clarification_terminal() {
     let result = apply_grounded_answer_sequence_budget(
         grounded_answer_tool_result("Which version?", &detail),
         0,
+        true,
     );
     assert_eq!(result.structured_content["sequenceBudget"]["outcome"], json!("clarification"));
     assert_eq!(result.structured_content["sequenceBudget"]["remainingCalls"], json!(0));
@@ -134,6 +193,7 @@ fn sequence_budget_keeps_confirmed_and_refusal_outcomes_distinct() {
     let confirmed = apply_grounded_answer_sequence_budget(
         grounded_answer_tool_result("The source establishes this.", &detail),
         0,
+        true,
     );
     assert_eq!(
         confirmed.structured_content["sequenceBudget"]["outcome"],
@@ -144,6 +204,7 @@ fn sequence_budget_keeps_confirmed_and_refusal_outcomes_distinct() {
     let refusal = apply_grounded_answer_sequence_budget(
         grounded_answer_tool_result("The source does not establish this.", &detail),
         0,
+        true,
     );
     assert_eq!(
         refusal.structured_content["sequenceBudget"]["outcome"],
@@ -502,6 +563,7 @@ fn grounded_provider_refusals_are_terminal_and_redacted() {
                 ApiError::service_unavailable("private provider details", kind),
             )),
             0,
+            true,
         );
         assert_eq!(result.structured_content["errorKind"], json!(kind));
         assert_eq!(result.structured_content["retryable"], json!(false));
@@ -531,6 +593,7 @@ fn grounded_state_conflict_is_terminal_and_redacted() {
             "query_state_conflict",
         ))),
         0,
+        true,
     );
     assert_eq!(result.structured_content["errorKind"], json!("query_state_conflict"));
     assert_eq!(result.structured_content["retryable"], json!(false));
@@ -664,6 +727,7 @@ fn must_preserve_spans_requires_authorized_cited_source_match_and_question_relev
         elapsed_ms: 5,
         provider_call_id: None,
         preparation_limit: None,
+        required_verbatim: Vec::new(),
         outcome: SemanticVerificationOutcome::Completed {
             assessment: SemanticAssessment {
                 claim_support: SemanticClaimSupport::Supported,
@@ -685,6 +749,9 @@ fn must_preserve_spans_requires_authorized_cited_source_match_and_question_relev
     });
 
     let payload = grounded_answer_tool_result("Paraphrased reply.", &detail);
+    assert_eq!(payload.structured_content["mustPreserveSpans"], json!([]));
+
+    let payload = grounded_answer_tool_result(source_text, &detail);
     assert_eq!(
         payload.structured_content["mustPreserveSpans"],
         json!([
@@ -923,6 +990,94 @@ fn compact_profile_exposes_readiness_verifier_warnings_and_bounded_references() 
 }
 
 #[test]
+fn compact_mcp_preserves_declared_passages_after_persisted_report_readback() -> anyhow::Result<()> {
+    use crate::services::query::execution::semantic_verification::{
+        AuthorizedSemanticSource, SemanticOutputStatus, StructuredSemanticOutput,
+        attach_semantic_verification, bind_visible_answer, persisted_semantic_verification,
+        prepare,
+    };
+    use ironrag_contracts::assistant::semantic_verification::{
+        SEMANTIC_VERIFICATION_PROTOCOL_VERSION, SemanticSourceLocator,
+    };
+    let ids = ExecutionDetailIds::sequential(94);
+    let mut detail = sample_execution_detail(ids);
+    let statement = "The measured calibration remains part of the acceptance record.";
+    let code = (0..25).map(|i| format!("`field_{i}`")).collect::<Vec<_>>().join(" ");
+    let answer = format!("{code}\n{statement}");
+    let prepared = prepare(
+        &detail.execution.query_text,
+        &answer,
+        vec![AuthorizedSemanticSource {
+            document_id: Uuid::from_u128(24),
+            document_revision_id: ids.revision_id,
+            locator: SemanticSourceLocator::Chunk { chunk_id: ids.chunk_id },
+            text: statement.to_owned(),
+            complete_document: None,
+        }],
+    )?;
+    let handle = json!({"passageId": prepared.passages()[0].handle});
+    let units = prepared
+        .units()
+        .iter()
+        .map(|unit| {
+            let relevant = unit.text.contains(statement);
+            json!({
+                "unitId": unit.unit_id,
+                "support": if relevant { "supported" } else { "no_factual_claims" },
+                "assertsDocumentAbsence": false,
+                "evidence": if relevant { vec![handle.clone()] } else { vec![] },
+                "mustPreservePassages": if relevant { vec![handle.clone()] } else { vec![] },
+            })
+        })
+        .collect::<Vec<_>>();
+    let response = json!({
+        "protocolVersion": SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
+        "questionSha256": prepared.question_sha256(),
+        "checkedAnswerSha256": prepared.answer_sha256(),
+        "evidenceManifestSha256": prepared.manifest_sha256(),
+        "units": units,
+        "completeness": "complete",
+        "missingCaveats": [],
+        "responseClassification": "factual_answer",
+    })
+    .to_string();
+    let mut report = prepared.parse_response(
+        StructuredSemanticOutput {
+            json: &response,
+            status: SemanticOutputStatus::Complete,
+            output_tokens: None,
+        },
+        0,
+        None,
+    )?;
+    bind_visible_answer(&mut report, &answer);
+    let persisted = attach_semantic_verification(json!({}), Some(&report))?;
+    let json = serde_json::to_vec(&persisted)?;
+    detail.semantic_verification =
+        persisted_semantic_verification(&serde_json::from_slice(&json)?)?;
+    let payload = grounded_answer_contract_payload_with_profile(
+        &answer,
+        &detail,
+        McpGroundedAnswerResponseProfile::Compact,
+        Some(1),
+    );
+    assert_eq!(payload["structuredContent"]["finalAnswerReady"], true);
+    assert_eq!(payload["structuredContent"]["mustPreserveSpans"][0], statement);
+    assert_eq!(
+        payload["structuredContent"]["mustPreserveSpans"].as_array().map(Vec::len),
+        Some(crate::services::query::execution::semantic_verification::MAX_REQUIRED_VERBATIM_SPANS),
+    );
+    let fallback = grounded_answer_contract_payload_with_profile(
+        "No supported answer.",
+        &detail,
+        McpGroundedAnswerResponseProfile::Compact,
+        Some(1),
+    );
+    assert_eq!(fallback["structuredContent"]["mustPreserveSpans"], json!([]));
+    Ok(())
+}
+
+#[test]
 fn semantic_full_and_compact_keep_aggregate_outcome_and_checked_visible_identity() {
     use ironrag_contracts::assistant::semantic_verification::{
         SemanticAssessment, SemanticByteSpan, SemanticClaimSupport, SemanticCompleteness,
@@ -1111,6 +1266,7 @@ fn full_and_compact_profiles_fail_closed_on_shared_completion_gap() {
             count: Some(4),
             filter: SourceSliceFilter::ReleaseMarker,
         }),
+        evidence_need: Default::default(),
         retrieval_query: Some("neutral synthetic inventory".to_string()),
         confidence: 1.0,
     };
@@ -1267,6 +1423,288 @@ fn compact_profile_bounds_large_reference_payloads() {
     assert_eq!(compact_structured["referenceSummary"]["returnedCount"], json!(8));
     assert_eq!(compact_structured["referenceSummary"]["truncated"], json!(true));
     assert!(compact_bytes.len() * 3 < full_bytes.len());
+}
+
+#[test]
+fn limitation_preservation_keeps_ui_and_mcp_final_bytes_aligned_without_source_leak() {
+    use crate::mcp_types::McpGroundedAnswerResponseProfile::{Compact, Full};
+    use crate::services::query::execution::semantic_verification::{
+        AuthorizedSemanticSource, SemanticOutputStatus, StructuredSemanticOutput,
+        attach_semantic_verification, bind_visible_answer, persisted_semantic_verification,
+        prepare,
+    };
+    use ironrag_contracts::assistant::semantic_verification::{
+        SEMANTIC_VERIFICATION_PROTOCOL_VERSION, SemanticSourceLocator,
+    };
+
+    let ids = ExecutionDetailIds::sequential(91);
+    let mut detail = sample_execution_detail(ids);
+    let question = "How does the visitor see the operator reply, and is automated email included?";
+    detail.execution.query_text = question.to_string();
+    let limitation = "Automated email delivery is excluded from this change.";
+    let peripheral = "Internal audit permissions remain untouched across clusters.";
+    let source_text = format!(
+        "The visitor sees the operator reply in the same chat thread.\n\n{limitation}\n\n{peripheral}"
+    );
+    let ui_final_answer =
+        format!("The visitor sees the operator reply in the same chat thread. {limitation}");
+
+    detail.relation_references = vec![AssistantRelationReference {
+        execution_id: ids.execution_id,
+        edge_id: Uuid::from_u128(9101),
+        rank: 1,
+        score: 0.92,
+        predicate: "states".to_string(),
+        normalized_assertion: Some(limitation.to_string()),
+    }];
+
+    let prepared = prepare(
+        question,
+        &ui_final_answer,
+        vec![AuthorizedSemanticSource {
+            document_id: Uuid::from_u128(18),
+            document_revision_id: ids.revision_id,
+            locator: SemanticSourceLocator::Chunk { chunk_id: ids.chunk_id },
+            text: source_text.clone(),
+            complete_document: None,
+        }],
+    )
+    .expect("prepare semantic verification");
+    let limitation_passage = prepared
+        .passages()
+        .iter()
+        .find(|entry| source_text[entry.span.start..entry.span.end].trim() == limitation)
+        .expect("limitation passage");
+    let main_passage = prepared
+        .passages()
+        .iter()
+        .find(|entry| {
+            source_text[entry.span.start..entry.span.end]
+                .contains("The visitor sees the operator reply")
+        })
+        .expect("main passage");
+    let units = prepared
+        .units()
+        .iter()
+        .map(|unit| {
+            json!({
+                "unitId": unit.unit_id,
+                "support": "supported",
+                "assertsDocumentAbsence": false,
+                "evidence": [
+                    {"passageId": &main_passage.handle},
+                    {"passageId": &limitation_passage.handle}
+                ],
+                "mustPreservePassages": [{"passageId": &limitation_passage.handle}]
+            })
+        })
+        .collect::<Vec<_>>();
+    let raw = json!({
+        "protocolVersion": SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
+        "questionSha256": prepared.question_sha256(),
+        "checkedAnswerSha256": prepared.answer_sha256(),
+        "evidenceManifestSha256": prepared.manifest_sha256(),
+        "units": units,
+        "completeness": "complete",
+        "missingCaveats": [],
+        "responseClassification": "factual_answer"
+    })
+    .to_string();
+    let mut report = prepared
+        .parse_response(
+            StructuredSemanticOutput {
+                json: &raw,
+                status: SemanticOutputStatus::Complete,
+                output_tokens: Some(120),
+            },
+            6,
+            None,
+        )
+        .expect("parse semantic report");
+    bind_visible_answer(&mut report, &ui_final_answer);
+    let stored = attach_semantic_verification(json!({}), Some(&report)).expect("attach report");
+    detail.semantic_verification =
+        persisted_semantic_verification(&stored).expect("reload persisted report");
+
+    for profile in [Full, Compact] {
+        let payload = crate::interfaces::http::mcp::grounded_answer_contract_payload_with_profile(
+            &ui_final_answer,
+            &detail,
+            profile,
+            match profile {
+                Full => None,
+                Compact => Some(4),
+            },
+        );
+        let structured = &payload["structuredContent"];
+        assert_eq!(structured["answerBody"], json!(ui_final_answer));
+        assert_eq!(structured["finalAnswerReady"], json!(true));
+        assert_eq!(structured["finalizable"], json!(true));
+        assert!(
+            payload["content"][0]["text"]
+                .as_str()
+                .expect("text content")
+                .starts_with(&ui_final_answer)
+        );
+        let spans = structured["mustPreserveSpans"].as_array().expect("mustPreserveSpans array");
+        assert!(spans.iter().any(|span| span == &json!(limitation)));
+        assert!(!spans.iter().any(|span| span.as_str().is_some_and(|s| s.contains(peripheral))));
+        assert!(
+            !serde_json::to_string(&structured["mustPreserveSpans"])
+                .expect("json")
+                .contains(peripheral)
+        );
+
+        if profile == Compact {
+            assert_eq!(
+                structured["semanticVerification"]["sourceSummary"]["sourceTextIncluded"],
+                json!(false)
+            );
+            assert_eq!(
+                structured["semanticVerification"]["sourceSummary"]["evidenceQuotesIncluded"],
+                json!(false)
+            );
+        } else {
+            assert_eq!(
+                structured["executionDetail"]["semanticVerification"].get("requiredVerbatim"),
+                None
+            );
+            assert_eq!(
+                structured["executionDetail"]["semanticVerification"]["visibleAnswerSha256"],
+                json!(report.visible_answer_sha256)
+            );
+        }
+    }
+}
+
+#[test]
+fn omitted_limitation_stays_non_ready_and_never_leaks_source_into_preserve_spans() {
+    use crate::mcp_types::McpGroundedAnswerResponseProfile::{Compact, Full};
+    use ironrag_contracts::assistant::semantic_verification::{
+        SEMANTIC_VERIFICATION_PROTOCOL_VERSION, SemanticAnswerUnit, SemanticAssessment,
+        SemanticByteSpan, SemanticClaimSupport, SemanticCompleteness, SemanticEvidenceLink,
+        SemanticEvidenceScope, SemanticPassageRef, SemanticResponseClassification,
+        SemanticSourceEntry, SemanticSourceLocator, SemanticUnitVerdict,
+        SemanticVerificationOutcome, SemanticVerificationReport,
+    };
+
+    let ids = ExecutionDetailIds::sequential(101);
+    let mut detail = sample_execution_detail(ids);
+    let limitation = "Automated email delivery is excluded from this change.";
+    let peripheral = "Internal audit permissions remain untouched across clusters.";
+    let source_text = format!(
+        "The visitor sees the operator reply in the same chat thread. {limitation} {peripheral}"
+    );
+    let limitation_start = source_text.find(limitation).expect("limitation offset");
+    let limitation_end = limitation_start + limitation.len();
+    let paraphrased = "The visitor sees the operator reply in the chat thread.";
+
+    detail.verification_state = AssistantVerificationState::PartiallySupported;
+    detail.verification_warnings =
+        vec![ironrag_contracts::assistant::AssistantVerificationWarning {
+            code: "exact_wording_omitted".to_string(),
+            message: "The answer omitted a required verbatim source passage.".to_string(),
+            related_segment_id: None,
+            related_fact_id: None,
+        }];
+    detail.semantic_verification = Some(SemanticVerificationReport {
+        protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
+        question_sha256: "5".repeat(64),
+        checked_answer_sha256: "6".repeat(64),
+        visible_answer_sha256: Some("6".repeat(64)),
+        evidence_manifest_sha256: "7".repeat(64),
+        answer_units: vec![SemanticAnswerUnit {
+            unit_id: "u1".to_string(),
+            span: SemanticByteSpan { start: 0, end: paraphrased.len() },
+            text: paraphrased.to_string(),
+        }],
+        sources: vec![SemanticSourceEntry {
+            source_id: "s1".to_string(),
+            document_id: Uuid::from_u128(18),
+            document_revision_id: ids.revision_id,
+            locator: SemanticSourceLocator::Chunk { chunk_id: ids.chunk_id },
+            scope: SemanticEvidenceScope::SelectedExcerpt,
+            text_sha256: "8".repeat(64),
+            text: source_text.clone(),
+        }],
+        elapsed_ms: 4,
+        provider_call_id: None,
+        preparation_limit: None,
+        required_verbatim: vec![SemanticPassageRef {
+            source_id: "s1".to_string(),
+            span: SemanticByteSpan { start: limitation_start, end: limitation_end },
+        }],
+        outcome: SemanticVerificationOutcome::Completed {
+            assessment: SemanticAssessment {
+                claim_support: SemanticClaimSupport::Supported,
+                completeness: SemanticCompleteness::Complete,
+                missing_caveats: Vec::new(),
+                response_classification: SemanticResponseClassification::FactualAnswer,
+                units: vec![SemanticUnitVerdict {
+                    unit_id: "u1".to_string(),
+                    support: SemanticClaimSupport::Supported,
+                    asserts_document_absence: false,
+                    evidence: vec![SemanticEvidenceLink {
+                        source_id: "s1".to_string(),
+                        span: SemanticByteSpan { start: 0, end: limitation_end },
+                        quote: source_text[..limitation_end].to_string(),
+                    }],
+                }],
+            },
+        },
+    });
+
+    for (disposition, answer_body, expected_repair_required, expected_max_calls) in [
+        (AssistantAnswerDisposition::NonTerminal, paraphrased, true, 1),
+        (
+            AssistantAnswerDisposition::SafeFallback,
+            "The retrieved sources did not support a complete verified answer.",
+            false,
+            0,
+        ),
+    ] {
+        detail.answer_disposition = disposition;
+        for profile in [Full, Compact] {
+            let result = apply_grounded_answer_sequence_budget(
+                grounded_answer_tool_result_with_profile(
+                    answer_body,
+                    &detail,
+                    profile,
+                    match profile {
+                        Full => None,
+                        Compact => Some(4),
+                    },
+                ),
+                0,
+                true,
+            );
+            assert_eq!(result.structured_content["finalAnswerReady"], json!(false));
+            assert_eq!(result.structured_content["finalizable"], json!(false));
+            assert_eq!(result.structured_content["mustPreserveSpans"], json!([]));
+            assert_eq!(
+                result.structured_content["repairPolicy"]["required"],
+                json!(expected_repair_required)
+            );
+            assert_eq!(
+                result.structured_content["repairPolicy"]["maxAdditionalGroundedAnswerCalls"],
+                json!(expected_max_calls)
+            );
+        }
+
+        if disposition == AssistantAnswerDisposition::NonTerminal {
+            let exhausted = apply_grounded_answer_sequence_budget(
+                grounded_answer_tool_result_with_profile(answer_body, &detail, Compact, Some(4)),
+                1,
+                true,
+            );
+            assert_eq!(
+                exhausted.structured_content["sequenceBudget"]["outcome"],
+                json!("insufficient_evidence")
+            );
+            assert_eq!(exhausted.structured_content["answerBody"], json!(answer_body));
+            assert_eq!(exhausted.structured_content["mustPreserveSpans"], json!([]));
+        }
+    }
 }
 
 /// Named identifier seeds for the synthetic execution-detail fixture, so a

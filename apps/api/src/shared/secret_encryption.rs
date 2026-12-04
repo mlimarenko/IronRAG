@@ -41,7 +41,7 @@ pub const MAX_PREVIOUS_CREDENTIAL_KEYS: usize = 8;
 /// Upper bound for any persisted API key or webhook signing secret.
 pub const MAX_PLAINTEXT_SECRET_BYTES: usize = 4_096;
 
-/// The database field protected by an envelope.
+/// The stored field or short-lived authorization protected by an envelope.
 ///
 /// A purpose-specific AAD value prevents a valid ciphertext copied between
 /// credential-bearing columns from decrypting in a different column.
@@ -54,6 +54,8 @@ pub enum SecretPurpose {
     WebhookSigningSecret,
     /// Serialized outbound webhook custom headers stored on a subscription.
     WebhookCustomHeaders,
+    /// Short-lived MCP repair authorization bound to the root runtime execution.
+    McpGroundedRepair,
 }
 
 impl SecretPurpose {
@@ -65,6 +67,7 @@ impl SecretPurpose {
             }
             Self::WebhookSigningSecret => b"webhook_subscription.secret",
             Self::WebhookCustomHeaders => b"webhook_subscription.custom_headers_json",
+            Self::McpGroundedRepair => b"mcp.grounded_repair",
         }
     }
 

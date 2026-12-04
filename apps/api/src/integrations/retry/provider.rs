@@ -201,6 +201,15 @@ impl ProviderCallError {
         }
     }
 
+    /// Shared classifier for an HTTP status failure, or `None` when the failure
+    /// is not an HTTP response and the caller's own policy decides.
+    pub(crate) fn http_retry_decision(&self) -> Option<RetryDecision> {
+        let Self::HttpStatus { status, retry_after, quota_exhausted, empty_body, .. } = self else {
+            return None;
+        };
+        Some(classify_http_status(*status, *retry_after, *quota_exhausted, *empty_body))
+    }
+
     /// Value-free classification of this error for operator-facing redacted
     /// storage. Every token is derived from the enum shape alone — variant,
     /// status code, provider kind, transport flags — never from `context`,

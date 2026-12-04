@@ -361,13 +361,24 @@
 .upload-file-list {
   margin: 14px 0;
 }
+/* The queue is a persistent live region; an empty one must not reserve space. */
+.upload-file-list:empty {
+  margin: 0;
+}
 .upload-file-list > div {
   min-height: 36px;
   display: grid;
-  grid-template-columns: 20px 1fr auto;
+  /* The row holds the name and one state badge; the removed 20px icon column
+     used to squeeze every file name into 20px. `minmax(0, 1fr)` lets a long
+     name wrap instead of widening the panel. */
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
   align-items: center;
   border-bottom: 1px solid var(--border);
   font-size: 0.75rem;
+}
+.upload-file-list strong {
+  overflow-wrap: anywhere;
 }
 .upload-file-list small {
   color: var(--muted);
@@ -616,20 +627,10 @@
   flex-direction: column;
 }
 .upload-file-list > div > span small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .upload-hint {
   margin-top: 14px;
-}
-.upload-hint small {
-  color: var(--muted);
-  font-size: 0.75rem;
-}
-.upload-hint textarea {
-  min-height: 86px;
-  resize: vertical;
 }
 .visually-hidden,
 .sr-only {

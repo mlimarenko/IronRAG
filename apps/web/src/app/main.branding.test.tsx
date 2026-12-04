@@ -12,7 +12,7 @@ const { rootRender, i18nLoaded, appLoaded, installInterceptor } = vi.hoisted(() 
 
 vi.mock('react-dom/client', () => ({ createRoot: () => ({ render: rootRender }) }))
 vi.mock('@/shared/api/sessionLifecycle', () => ({
-  installSessionExpiryInterceptor: installInterceptor,
+  installBrowserApiInterceptors: installInterceptor,
 }))
 vi.mock('./App.tsx', () => {
   appLoaded()

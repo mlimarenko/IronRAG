@@ -46,6 +46,14 @@ type DocumentListQuery = NonNullable<ListContentDocumentsData['query']>
 /// "updating" shortly after the worker repairs the generation.
 const COST_RECONCILE_POLL_INTERVAL_MS = 10_000
 
+export function costSummaryPollInterval(query: {
+  state: { data: { costRollupFreshness?: string } | undefined }
+}): number | false {
+  return query.state.data?.costRollupFreshness === 'reconciling'
+    ? COST_RECONCILE_POLL_INTERVAL_MS
+    : false
+}
+
 type UseDocumentsQueriesInput = {
   activeLibrary: Library | null
   activeWorkspace: Workspace | null
@@ -312,8 +320,7 @@ export function useDocumentsQueries({
     // Poll only while the owning rollup reports itself reconciling; a current
     // summary is left to its normal 30s staleness and an unmounted page stops
     // the interval automatically.
-    refetchInterval: (q) =>
-      q.state.data?.costRollupFreshness === 'reconciling' ? COST_RECONCILE_POLL_INTERVAL_MS : false,
+    refetchInterval: costSummaryPollInterval,
   })
   const workspaceCostQuery = useQuery({
     ...queries.getWorkspaceCostSummaryOptions({
@@ -321,8 +328,7 @@ export function useDocumentsQueries({
     }),
     enabled: !!activeWorkspace?.id,
     staleTime: 30_000,
-    refetchInterval: (q) =>
-      q.state.data?.costRollupFreshness === 'reconciling' ? COST_RECONCILE_POLL_INTERVAL_MS : false,
+    refetchInterval: costSummaryPollInterval,
   })
   const webRunsQuery = useQuery({
     ...queries.listContentWebIngestRunsOptions({

@@ -16,6 +16,7 @@ fn broad_procedure_variant_coverage_excludes_versioned_and_focused_requests() {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.95,
     };
@@ -81,6 +82,7 @@ fn minimal_descriptive_question_round_trips() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     };
@@ -107,6 +109,7 @@ fn exact_literal_question_routes_strict() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.95,
     };
@@ -137,6 +140,7 @@ fn exact_technical_literals_filters_out_plain_alphabetic_spans() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     };
@@ -164,6 +168,7 @@ fn plain_alphabetic_identifier_literal_is_not_exact_technical() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.84,
     };
@@ -192,6 +197,7 @@ fn follow_up_detects_from_refs() {
         }],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.7,
     };
@@ -214,6 +220,7 @@ fn low_confidence_alone_does_not_trigger_clarification() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.4,
     };
@@ -238,6 +245,7 @@ fn explicit_clarification_reason_triggers_clarification() {
             suggestion: String::new(),
         }),
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     };
@@ -259,6 +267,7 @@ fn broad_descriptive_ir_requests_source_coverage() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.8,
     };
@@ -284,6 +293,7 @@ fn source_slice_round_trips_as_typed_ir() {
             count: Some(20),
             filter: SourceSliceFilter::ReleaseMarker,
         }),
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.86,
     };
@@ -321,6 +331,7 @@ fn resolved_temporal_bounds_aggregates_min_start_and_max_end() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     };
@@ -347,6 +358,7 @@ fn resolved_temporal_bounds_returns_none_when_constraints_empty() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.5,
     };
@@ -373,6 +385,7 @@ fn resolved_temporal_bounds_returns_only_start_when_only_start_provided() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.7,
     };
@@ -401,6 +414,7 @@ fn resolved_temporal_bounds_returns_only_end_when_only_end_provided() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.7,
     };
@@ -436,6 +450,7 @@ fn resolved_temporal_bounds_aggregates_parseable_when_mixed_with_unparseable() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     };
@@ -464,6 +479,7 @@ fn resolved_temporal_bounds_skips_unparseable_rfc3339_surfaces() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.4,
     };
@@ -490,6 +506,7 @@ fn temporal_constraints_round_trip_as_typed_ir() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.86,
     };
@@ -518,6 +535,7 @@ fn exact_and_follow_up_ir_do_not_request_source_coverage() {
         conversation_refs: vec![],
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.8,
     };
@@ -543,6 +561,60 @@ fn literal_kind_infer_keeps_plain_words_out_of_identifier_routing() {
 }
 
 #[test]
+fn evidence_need_defaults_to_none_when_absent_from_old_json() {
+    let mut json = serde_json::to_value(QueryIR::test_with_act_scope(
+        QueryAct::Describe,
+        QueryScope::SingleDocument,
+    ))
+    .expect("serialize query ir");
+    json.as_object_mut().expect("query ir object").remove("evidence_need");
+
+    let parsed: QueryIR = serde_json::from_value(json).expect("old ir without evidence_need");
+
+    assert_eq!(parsed.evidence_need, EvidenceNeed::None);
+    assert!(!parsed.evidence_need.is_typed());
+}
+
+#[test]
+fn evidence_need_round_trips_every_wire_value() {
+    for (wire, expected) in [
+        ("none", EvidenceNeed::None),
+        ("current_state", EvidenceNeed::CurrentState),
+        ("completion", EvidenceNeed::Completion),
+        ("version", EvidenceNeed::Version),
+        ("date", EvidenceNeed::Date),
+    ] {
+        let parsed: EvidenceNeed =
+            serde_json::from_value(json!(wire)).expect("typed evidence need wire value");
+
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.as_str(), wire);
+        assert_eq!(parsed.is_typed(), expected != EvidenceNeed::None);
+        assert_eq!(serde_json::to_value(parsed).expect("serialize evidence need"), json!(wire));
+    }
+}
+
+#[test]
+fn evidence_need_rejects_free_text_wire_value() {
+    let error = serde_json::from_value::<EvidenceNeed>(json!("ongoing"))
+        .expect_err("free-text evidence need must fail closed");
+
+    assert!(error.to_string().contains("unknown variant"));
+}
+
+#[test]
+fn query_ir_schema_requires_typed_evidence_need() {
+    let schema = query_ir_json_schema();
+    let required = schema["required"].as_array().expect("required array");
+
+    assert!(required.iter().any(|value| value == "evidence_need"));
+    assert_eq!(
+        schema["properties"]["evidence_need"]["enum"],
+        json!(["none", "current_state", "completion", "version", "date"])
+    );
+}
+
+#[test]
 fn schema_has_all_top_level_properties() {
     let schema = query_ir_json_schema();
     let required = schema["required"].as_array().unwrap();
@@ -559,6 +631,7 @@ fn schema_has_all_top_level_properties() {
         "conversation_refs",
         "needs_clarification",
         "source_slice",
+        "evidence_need",
         "retrieval_query",
         "confidence",
     ] {

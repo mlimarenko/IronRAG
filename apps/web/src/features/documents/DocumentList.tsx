@@ -5,12 +5,11 @@ import { useTranslation } from 'react-i18next'
 
 import { DataGrid, type GridServiceColumn } from '@/shared/data-grid'
 import { formatCost, type CostSummary } from '@/shared/format'
-import { documentStatusLabel, uploadStateLabel } from '@/shared/lib/enumLabels'
+import { documentStatusLabel } from '@/shared/lib/enumLabels'
 import { screenPhase } from '@/shared/lib/screenPhase'
 import type { DocumentItem, Locale } from '@/shared/types'
-import { Badge, Button, IconButton, Panel, Progress, Segmented } from '@/shared/ui'
+import { Button, IconButton, Panel, Progress, Segmented } from '@/shared/ui'
 
-import type { UploadQueueController } from './components/documents-page/useUploadQueueController'
 import type { useDocumentsListController } from './components/documents-page/useDocumentsListController'
 import type { useDocumentsQueries } from './components/documents-page/useDocumentsQueries'
 import { DocumentsFilterNotice } from './components/documents-page/DocumentsFilterNotice'
@@ -30,7 +29,6 @@ type Props = {
   list: ReturnType<typeof useDocumentsListController>
   locale: Locale
   showDetailColumns: boolean
-  uploads: UploadQueueController
   url: ReturnType<typeof useDocumentsPageUrlState>
 }
 
@@ -151,7 +149,6 @@ export function DocumentList({
   list,
   locale,
   showDetailColumns,
-  uploads,
   url,
 }: Readonly<Props>) {
   const { t } = useTranslation()
@@ -294,21 +291,6 @@ export function DocumentList({
         </div>
       )}
       <Panel>
-        {uploads.pendingUploads.length > 0 && (
-          <div className="upload-file-list">
-            {uploads.pendingUploads.map((upload) => (
-              <div key={upload.id}>
-                <span>
-                  <strong>{upload.name}</strong>
-                  {upload.errorAction && <small>{upload.errorAction}</small>}
-                </span>
-                <Badge tone={upload.state === 'error' ? 'failed' : 'processing'}>
-                  {uploadStateLabel(upload.state, t)}
-                </Badge>
-              </div>
-            ))}
-          </div>
-        )}
         <DataGrid<DocumentItem>
           mode="remote"
           rows={documents.items}

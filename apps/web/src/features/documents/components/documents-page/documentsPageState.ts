@@ -657,12 +657,11 @@ export function isLibraryEmpty(
     statusBucket: DocumentsStatusBucket
     totalCount: number | null
     loadedCount: number
-    pendingUploadCount: number
   }>,
 ): boolean {
   if (signals.loading || signals.loadFailed) return false
   if (signals.searchQuery || signals.statusBucket !== 'all') return false
-  return signals.totalCount === 0 && signals.loadedCount === 0 && signals.pendingUploadCount === 0
+  return signals.totalCount === 0 && signals.loadedCount === 0
 }
 
 /**

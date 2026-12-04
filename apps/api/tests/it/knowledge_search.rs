@@ -3006,6 +3006,7 @@ impl KnowledgeSearchHttpFixture {
             conversation_refs: Vec::new(),
             needs_clarification: None,
             source_slice: None,
+            evidence_need: Default::default(),
             confidence: 1.0,
         };
         loop {

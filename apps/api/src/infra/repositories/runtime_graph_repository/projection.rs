@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use super::coordination::acquire_runtime_library_graph_lock;
 use super::query_fragments::{
-    admitted_runtime_graph_counts_query, authorized_runtime_graph_counts_query,
+    admitted_runtime_graph_counts_query, admitted_runtime_graph_exists_query,
+    authorized_runtime_graph_counts_query,
 };
 use super::types::RuntimeGraphProjectionCountsRow;
 
@@ -36,9 +37,8 @@ pub async fn visit_runtime_graph_rebuild_nodes(
     projection_version: i64,
     mut visit: impl FnMut(RuntimeGraphRebuildNodeRow),
 ) -> Result<(), sqlx::Error> {
-    let query = super::query_fragments::admitted_runtime_graph_nodes_select_query(
+    let query = super::query_fragments::admitted_runtime_graph_rebuild_nodes_query(
         "node.id, node.canonical_key, node.node_type, node.label",
-        "",
     );
     let mut rows = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(library_id)
@@ -59,7 +59,7 @@ pub async fn visit_runtime_graph_rebuild_edges(
     projection_version: i64,
     mut visit: impl FnMut(RuntimeGraphRebuildEdgeRow),
 ) -> Result<(), sqlx::Error> {
-    let query = super::query_fragments::admitted_runtime_graph_edges_select_query(
+    let query = super::query_fragments::admitted_runtime_graph_rebuild_edges_query(
         "id, from_node_id, to_node_id, relation_type",
     );
     let mut rows = sqlx::query_as(sqlx::AssertSqlSafe(query))
@@ -791,6 +791,18 @@ where
     .bind(projection_version)
     .fetch_one(executor)
     .await
+}
+
+pub(crate) async fn admitted_runtime_graph_exists_with_connection(
+    connection: &mut sqlx::PgConnection,
+    library_id: Uuid,
+    projection_version: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(admitted_runtime_graph_exists_query()))
+        .bind(library_id)
+        .bind(projection_version)
+        .fetch_one(connection)
+        .await
 }
 
 /// Counts staged materialization on the guard connection, never public membership.

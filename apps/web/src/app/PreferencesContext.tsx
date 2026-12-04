@@ -24,29 +24,12 @@ function useStoredState<T>(key: string, fallback: T) {
   return [value, update] as const
 }
 
-/**
- * Starting width of the assistant's debug panel. Its bounds live beside it so
- * a stored value from an older, wider window cannot leave the panel occupying
- * most of the screen.
- */
-const ASSISTANT_DEBUG_WIDTH_DEFAULT = 330
-export const ASSISTANT_DEBUG_WIDTH_MIN = 260
-export const ASSISTANT_DEBUG_WIDTH_MAX = 900
-
 export function PreferencesProvider({ children }: Readonly<{ children: ReactNode }>) {
   const app = useApp()
   const [theme, setTheme] = useStoredState<Theme>('ironrag.v1.theme', 'system')
   const [sidebarCollapsed, setSidebarCollapsed] = useStoredState(
     'ironrag.v1.sidebar-collapsed',
     false,
-  )
-  const [sessionRailCollapsed, setSessionRailCollapsed] = useStoredState(
-    'ironrag.v1.assistant.sessions-collapsed',
-    false,
-  )
-  const [assistantDebugWidth, setAssistantDebugWidth] = useStoredState(
-    'ironrag.v1.assistant.debug-width',
-    ASSISTANT_DEBUG_WIDTH_DEFAULT,
   )
   const [devMode, setDevMode] = useStoredState('ironrag.v1.developer-mode', false)
   const [scenario, setScenario] = useState<DemoScenario>('ready')
@@ -80,10 +63,6 @@ export function PreferencesProvider({ children }: Readonly<{ children: ReactNode
       activeLibraryId,
       sidebarCollapsed,
       setSidebarCollapsed,
-      sessionRailCollapsed,
-      setSessionRailCollapsed,
-      assistantDebugWidth,
-      setAssistantDebugWidth,
       devMode,
       setDevMode,
       scenario,
@@ -99,10 +78,6 @@ export function PreferencesProvider({ children }: Readonly<{ children: ReactNode
       activeLibraryId,
       sidebarCollapsed,
       setSidebarCollapsed,
-      sessionRailCollapsed,
-      setSessionRailCollapsed,
-      assistantDebugWidth,
-      setAssistantDebugWidth,
       devMode,
       setDevMode,
       scenario,

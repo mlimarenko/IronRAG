@@ -91,6 +91,169 @@ matrices and must not be relabelled or fed to `compare_benchmarks.py` as such.
 Fixture tests prove source behavior only. A live native quality baseline requires
 separately authorized collection of real evidence; replay cannot create it.
 
+## Visible UI / external MCP comparison (offline)
+
+`visible_surface_comparison.py` compares preserved user-visible answers without
+calling the API or a model. It uses the same suite format and
+`run_live_benchmark.evaluate_answer_evidence` rubric as the HTTP and full-native
+paths. Use this entrypoint for rendered UI text and compact MCP captures, not a
+second live benchmark. Keep real questions, captures and reports outside git.
+
+```sh
+make benchmark-visible-compare \
+  IRONRAG_BENCHMARK_VISIBLE_SUITE=/path/to/frozen-suite.json \
+  IRONRAG_BENCHMARK_VISIBLE_MANIFEST=/path/to/trusted-manifest.json \
+  IRONRAG_BENCHMARK_VISIBLE_RECEIPTS=/path/to/receipts \
+  IRONRAG_BENCHMARK_VISIBLE_OUTPUT=/path/to/comparison.json
+```
+
+The manifest is the independent identity anchor. Freeze it from the authorized
+collection records, not from whichever receipt happens to be available.
+It binds the exact source revision and build digest, suite/case definition and
+question hashes, scope, expected execution lineage and immutable source revisions.
+The capture artifact and extracted visible text have separate expected hashes;
+rehashing a substituted answer does not make it belong to the expected execution.
+Every suite case must appear in the manifest. A deliberately limited policy needs
+its own identified suite; it must not be labelled as the complete frozen set.
+Optional expected latency, ledger digest, replay and recovery observations are
+checked when supplied. A copied digest is an identity reference, not an independent
+ledger audit or proof of source access.
+
+Store one JSON receipt per `(caseId, surface)`, where `surface` is `ui` or
+`external_mcp`. The receipt preserves:
+
+- Exact visible answer text and its UTF-8 SHA-256, with the original capture
+  identity. A UI DOM text extraction is valid; service payloads cannot replace it.
+- Primary, visible, child and repair execution IDs. The accepted UI parent owns
+  the visible turn; observed repairs are an ordered subset of its children. A UI
+  child is never an external MCP observation. External MCP uses a separate call
+  per attempt, with the last repair owning the visible answer when present.
+- Source revision/chunk identifiers, captured links and available byte ranges.
+  Source-panel text is not answer text.
+- Returned preserve spans, readiness and warnings. Preserve spans are checked as
+  exact substrings; suite matchers retain their existing benchmark semantics.
+- Latency, ledger lineage, replay and recovery evidence. Resume a dropped capture
+  through the authorized read path; the comparator never repeats the original POST.
+
+Use `present` for captured evidence, `none` for an observed empty event,
+`absent` for a missing observation, and `not_applicable` only where that phase does
+not apply. Do not replace missing measurements with zero. Unknown workspace
+identity stays `workspaceId: null, workspaceStatus: absent`, not a fabricated UUID.
+The strict field contracts and limits are owned by `validate_manifest` and
+`validate_receipt` in `visible_surface_comparison.py`.
+
+Each captured link item may carry `opened`, the collector's own observation for
+that link, addressed by its receipt path `links.<group>.items[<index>].opened`
+with `group` either `answer` or `sourcePanel`. An explicit `true` is a positive
+observation and an explicit `false` is the failed check at that path; an omitted
+or null value is an evidence gap there. A group observed as `none` is a
+genuinely empty group and contributes neither. `linkOpening.pass` is `false` when
+any captured link explicitly did not open, `true` only when at least one captured
+link exists and all its observations are positive, and null when no captured link
+applies or when an observation is missing without a known failure, so an unopened
+link is not invented from an empty group. The block sits beside `answerPass`,
+which keeps the existing answer rubric — required and opening text, forbidden
+text, completeness, references, verification and clarification — so a mixed
+receipt carries both findings. `opened` is the collector's observation; it is not
+proof that the expected revision was opened, and the comparator never
+dereferences a link.
+
+Exit `0` means every case has both surfaces, no evidence gaps and no failed
+declared checks. Exit `1` reports failed, incomplete or rejected evidence.
+For a valid pair, a link observed as not opened adds a failed check. With no
+evidence gaps the case is `failed`; with a gap it is `incomplete`, and the
+failed check remains in `failedChecks`. Observed empty link groups do not
+change the case status.
+Foreign/stale identities are rejected; missing surfaces and phases remain explicit.
+If the suite requires a verification state, `not_applicable` is an evidence gap,
+not a passing check. An observed state outside the allowed set is a failed check.
+Readiness is reported separately from answer quality. Retrieval/rank is not
+evaluated, multi-turn suites are rejected, and the report is neither a semantic
+nor an independent release-acceptance verdict. These reports are not the
+code-change/data-lifecycle matrices consumed by `compare_benchmarks.py`.
+
+### Paired timing plan (opt-in)
+
+The same comparator takes an optional plan that compares a baseline arm with the
+candidate arm passed on the ordinary arguments. All three extra arguments are
+required together; without them the command, validators and output are unchanged
+and no timing section is written.
+
+```sh
+make benchmark-visible-compare \
+  IRONRAG_BENCHMARK_VISIBLE_SUITE=/path/to/frozen-suite.json \
+  IRONRAG_BENCHMARK_VISIBLE_MANIFEST=/path/to/candidate-manifest.json \
+  IRONRAG_BENCHMARK_VISIBLE_RECEIPTS=/path/to/candidate-receipts \
+  IRONRAG_BENCHMARK_VISIBLE_OUTPUT=/path/to/comparison.json \
+  IRONRAG_BENCHMARK_VISIBLE_PERFORMANCE_PLAN=/path/to/performance-plan.json \
+  IRONRAG_BENCHMARK_VISIBLE_BASELINE_MANIFEST=/path/to/baseline-manifest.json \
+  IRONRAG_BENCHMARK_VISIBLE_BASELINE_RECEIPTS=/path/to/baseline-receipts
+```
+
+The plan is frozen evidence, not a configuration probe:
+
+```json
+{
+  "schemaVersion": 1,
+  "kind": "visible-performance-plan/1",
+  "suiteId": "<suite id>",
+  "caseSetSha256": "<frozen case set>",
+  "baseline": {"manifestSha256": "<sha>", "requestProfileSha256": "<sha>"},
+  "candidate": {"manifestSha256": "<sha>", "requestProfileSha256": "<sha>"},
+  "minimumPairs": {"ui": 10, "external_mcp": 10},
+  "uiClock": "ui_monotonic_submit_to_first_useful_dom_sse"
+}
+```
+
+`uiClock` names the one UI clock allowed for the cohort:
+`ui_monotonic_submit_to_first_useful_dom_sse` or
+`ui_monotonic_submit_to_first_useful_dom_exact_readback`. External MCP always
+uses `external_mcp_client_primary_call_wall`. Both arms carry the same
+separately observed `requestProfileSha256`, which is collected identity, not proof
+of a live configuration. `minimumPairs` is an arithmetic floor per surface
+(integer from 10 to the manifest case limit), not a statistical adequacy claim.
+
+Both manifests must carry the plan's `caseSetSha256`, declare the identical
+`(caseId, surface)` slot set with identical case definitions, questions and
+scope, and differ in exact source revision and binary digest. A cohort is taken
+from declared slots, never from the intersection of successful captures, so a
+missing capture stays an excluded slot and an intentionally UI-only case stays
+valid. A receipt for a surface the arm does not declare is refused. Query
+execution identifiers (`execution_id_set`) and runtime execution identifiers
+must be unique across every slot of both arms. Actual cited identifiers may
+differ between arms.
+
+Paired timing reuses `lineage.latency`; no second timing series is collected. A
+manifest surface may declare `latencySource` next to `latencyMs`, and then the
+receipt's `lineage.latency.source` must equal it. Paired mode requires both
+fields, `replay: {"status": "none", "executionIds": []}` in manifests and
+receipts, a positive finite elapsed value, and a complete surface observed as
+`passed` with a ready answer; failed checks stay in the exclusion reasons. A UI
+parent owns its visible turn even when it repaired inside. An external MCP
+sample is excluded as unproven when the visible answer belongs to a repair call,
+and repair wall time is never reported as the primary sample.
+
+The UI clock tag must agree with the captured recovery evidence. The SSE clock
+requires `recovery: none`. The exact readback clock requires `recovery: present`
+with exactly one normalized target,
+`GET /v1/query/executions/{primaryExecutionId}`; a GET count or a second target
+does not satisfy it. Both cases require the manifest to declare the expected
+recovery, which the receipt must equal. No network probe is performed.
+
+The existing report gains a compact `performance` section with arm manifest and
+receipt-set SHA-256, per-surface expected and usable counts, pair identifiers
+with both durations, validated slot receipt SHA-256 and exclusion reasons, and
+baseline/candidate p90 from
+`run_live_benchmark.nearest_rank_percentile(…, 90)`. Each surface is judged on its
+own clock; there is no pooled clock and no p90 of per-pair deltas. The gate is
+`candidateP90 <= 0.75 * baselineP90` at the estimator's millisecond precision.
+No p90 or pass is reported if a p90 rounds to zero, a declared slot is unusable,
+or the usable count is below that surface's floor. Exit `0` requires both timing
+gates to pass; an incomplete or slower cohort exits `1`. The collector and
+independent verifier must establish the live identities, opened revisions,
+comparable cache state and actual charges. No result replay and a ledger digest
+do not establish those facts.
+
 ## The registry
 
 Cases may declare `expectedClarification: true` or `false` to require the canonical

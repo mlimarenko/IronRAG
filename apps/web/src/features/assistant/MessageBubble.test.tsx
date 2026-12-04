@@ -4,10 +4,17 @@ import { describe, expect, it, vi } from 'vitest'
 import i18n from '@/shared/i18n'
 
 import type { AssistantMessage } from '@/shared/types'
+import type {
+  AssistantAnswerDisposition,
+  AssistantEvidenceBundle,
+  AssistantVerificationState,
+  SemanticVerificationReport,
+} from '@/shared/api/generated'
+import { mapAssistantTurnToEvidence } from './model/assistantAdapter'
 import { MessageBubble } from './MessageBubble'
 
 vi.mock('@/shared/contexts/app-context', () => ({
-  useApp: () => ({ locale: 'en', user: { displayName: 'Ada Lovelace', login: 'ada' } }),
+  useApp: () => ({ locale: 'en' }),
 }))
 
 /**
@@ -37,6 +44,141 @@ function renderBubble(content: string) {
   )
 }
 
+function renderVerification(
+  disposition: AssistantAnswerDisposition | undefined,
+  state: AssistantVerificationState,
+) {
+  const transport: AssistantEvidenceBundle = {
+    ...(disposition ? { answerDisposition: disposition } : {}),
+    chunkReferences: [],
+    preparedSegmentReferences: [],
+    technicalFactReferences: [],
+    entityReferences: [],
+    relationReferences: [],
+    runtimeStageSummaries: [],
+    clarification: { required: false, question: null, answerCandidates: [] },
+    runtimeSummary: {
+      runtimeExecutionId: '4b2b7789-749e-4103-8175-f92b2a4380e5',
+      acceptedAt: '2026-11-28T10:00:00.000Z',
+      lifecycleState: 'completed',
+      parallelActionLimit: 1,
+      turnBudget: 1,
+      turnCount: 1,
+      policySummary: { allowCount: 0, rejectCount: 0, terminateCount: 0, recentDecisions: [] },
+    },
+    verificationState: state,
+    verificationWarnings: [
+      { code: 'insufficient_evidence', message: 'Measurement date is missing.' },
+    ],
+  }
+  const evidence = mapAssistantTurnToEvidence(transport)
+  const message = { ...assistantMessage('The measurement is recorded.'), evidence }
+  const view = render(
+    <MessageBubble message={message} sourceCount={0} onClarify={vi.fn()} onSources={vi.fn()} />,
+  )
+  return { ui: within(view.getByRole('article')), evidence }
+}
+
+function notRunReport(): SemanticVerificationReport {
+  return {
+    answerUnits: [],
+    checkedAnswerSha256: 'a'.repeat(64),
+    elapsedMs: 8,
+    evidenceManifestSha256: 'b'.repeat(64),
+    outcome: { status: 'not_run', reason: 'no_evidence' },
+    protocolVersion: 1,
+    providerCallId: null,
+    questionSha256: 'c'.repeat(64),
+    sources: [],
+    visibleAnswerSha256: 'a'.repeat(64),
+  }
+}
+
+function answerWithReport(): AssistantMessage {
+  const evidence = mapAssistantTurnToEvidence({
+    chunkReferences: [],
+    clarification: { required: false, question: null, answerCandidates: [] },
+    entityReferences: [],
+    preparedSegmentReferences: [],
+    relationReferences: [],
+    runtimeStageSummaries: [],
+    runtimeSummary: {},
+    semanticVerification: notRunReport(),
+    technicalFactReferences: [],
+    verificationState: 'verified',
+    verificationWarnings: [],
+  } as unknown as AssistantEvidenceBundle)
+  return { ...assistantMessage('No supporting records were found.'), evidence }
+}
+
+describe('MessageBubble verification badge', () => {
+  it.each(['non_terminal', 'safe_fallback', 'clarification', undefined] as const)(
+    'does not show a positive verdict for disposition %s',
+    (disposition) => {
+      const { ui, evidence } = renderVerification(disposition, 'verified')
+      expect(ui.queryByText(i18n.t('assistant.verified'), { exact: true })).not.toBeInTheDocument()
+      expect(ui.getByText('The measurement is recorded.')).toBeVisible()
+      expect(ui.getByText('Measurement date is missing.')).toBeVisible()
+      expect(evidence.verificationState).toBe('verified')
+    },
+  )
+
+  it('shows the positive verdict for a factual-ready verified answer', () => {
+    const { ui } = renderVerification('factual_ready', 'verified')
+    expect(ui.getByText(i18n.t('assistant.verified'), { exact: true })).toBeVisible()
+  })
+
+  it.each([
+    ['partially_supported', 'assistant.partiallySupported'],
+    ['conflicting', 'assistant.conflictingEvidence'],
+    ['insufficient_evidence', 'assistant.insufficientEvidence'],
+    ['failed', 'assistant.verificationFailed'],
+  ] as const)('retains the %s verdict', (state, label) => {
+    const { ui } = renderVerification('non_terminal', state)
+    expect(ui.getByText(i18n.t(label), { exact: true })).toBeVisible()
+    expect(ui.getByText('Measurement date is missing.')).toBeVisible()
+  })
+})
+
+describe('MessageBubble assessment action', () => {
+  it('opens the assessment when the saved answer has no reference rows', () => {
+    const onSources = vi.fn()
+    render(
+      <MessageBubble
+        message={answerWithReport()}
+        sourceCount={0}
+        onClarify={vi.fn()}
+        onSources={onSources}
+      />,
+    )
+
+    expect(screen.queryByText(/Show 0 sources/)).toBeNull()
+    screen.getByRole('button', { name: 'Show answer assessment' }).click()
+    expect(onSources).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the counted sources action when the answer has rows', () => {
+    render(
+      <MessageBubble
+        message={answerWithReport()}
+        sourceCount={3}
+        onClarify={vi.fn()}
+        onSources={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByRole('button', { name: 'Show 3 sources' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Show answer assessment' })).toBeNull()
+  })
+
+  it('offers no drawer action when there are neither rows nor a report', () => {
+    renderBubble('Plain answer without citations.')
+
+    expect(screen.queryByRole('button', { name: /source/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /assessment/i })).toBeNull()
+  })
+})
+
 describe('MessageBubble markdown', () => {
   it('renders a GFM table as a real table instead of raw pipes', () => {
     const { container } = renderBubble(TABLE_ANSWER)
@@ -53,20 +195,6 @@ describe('MessageBubble markdown', () => {
         .map((cell) => cell.textContent),
     ).toEqual(['Разбор', 'Готово'])
     expect(container.textContent).not.toContain('|')
-  })
-
-  it('renders the error variant as a table too', () => {
-    render(
-      <MessageBubble
-        isError
-        message={assistantMessage(TABLE_ANSWER)}
-        sourceCount={0}
-        onClarify={vi.fn()}
-        onSources={vi.fn()}
-      />,
-    )
-
-    expect(screen.getByRole('table')).toBeInTheDocument()
   })
 })
 
@@ -98,4 +226,73 @@ describe('MessageBubble failed turn', () => {
 
     expect(screen.queryByRole('button', { name: i18n.t('assistant.retryAction') })).toBeNull()
   })
+
+  it.each([
+    ['query_provider_admission_refused', 'assistant.modelAccessNotAllowed'],
+    ['query_answer_unverified', 'assistant.answerUnverified'],
+    ['query_agent_loop_failed', 'assistant.serverFailure'],
+  ])('shows one translated alert for %s and no answer actions', (code, messageKey) => {
+    const { container } = render(
+      <MessageBubble
+        message={{
+          ...assistantMessage(''),
+          executionId: 'failed-execution',
+          failureCode: code,
+        }}
+        sourceCount={0}
+        onClarify={vi.fn()}
+        onSources={vi.fn()}
+      />,
+    )
+
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain(i18n.t(messageKey))
+    expect(container.textContent).not.toContain(code)
+    expect(screen.queryByRole('button', { name: i18n.t('assistant.copyMessage') })).toBeNull()
+    expect(screen.queryByRole('button', { name: i18n.t('assistant.retryAction') })).toBeNull()
+  })
+
+  it('tells a Russian reader the answer could not be confirmed against the sources', async () => {
+    await i18n.changeLanguage('ru')
+    try {
+      render(
+        <MessageBubble
+          message={{
+            ...assistantMessage(''),
+            executionId: 'failed-execution',
+            failureCode: 'query_answer_unverified',
+          }}
+          sourceCount={0}
+          onClarify={vi.fn()}
+          onSources={vi.fn()}
+        />,
+      )
+
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Не удалось подтвердить ответ по доступным источникам.',
+      )
+    } finally {
+      await i18n.changeLanguage('en')
+    }
+  })
+})
+
+it('announces one progress status without putting tool details in the transcript', () => {
+  render(
+    <MessageBubble
+      message={{
+        ...assistantMessage(''),
+        pending: true,
+        activityEvents: [
+          { type: 'tool_call_started', tool_name: 'synthetic_internal_tool' },
+          { type: 'persisting' },
+        ],
+      }}
+      sourceCount={0}
+      onClarify={vi.fn()}
+      onSources={vi.fn()}
+    />,
+  )
+  expect(screen.getByRole('status')).toHaveTextContent(i18n.t('assistant.saving'))
+  expect(screen.queryByText('synthetic_internal_tool')).toBeNull()
 })

@@ -1,25 +1,20 @@
-import {
-  BrainCircuit,
-  CircleDot,
-  Clipboard,
-  Clock3,
-  Database,
-  FileSearch,
-  LoaderCircle,
-  Wrench,
-} from 'lucide-react'
-import { useEffect, useState, type ReactNode } from 'react'
+import { Clipboard, LoaderCircle, ShieldCheck } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
 import type { AssistantEvidenceView } from '@/features/assistant/model/assistantAdapter'
+import { assistantFailureMessage } from '@/features/assistant/model/assistantFailure'
 import { isInProgressAssistantTurn } from '@/features/assistant/components/assistant-page/assistantPageState'
-import { VERIFICATION_TONE, verificationLabel } from '@/features/assistant/model/verificationConfig'
+import {
+  displayedVerificationState,
+  VERIFICATION_TONE,
+  verificationLabel,
+} from '@/features/assistant/model/verificationConfig'
 import { useApp } from '@/shared/contexts/app-context'
-import { humanizeToken } from '@/shared/lib/enumLabels'
 import { Badge, Button, CopyButton } from '@/shared/ui'
-import type { AssistantAgentActivityEvent, AssistantMessage } from '@/shared/types'
+import type { AssistantMessage } from '@/shared/types'
 
 type MessageBubbleProps = Readonly<{
   isError?: boolean
@@ -38,15 +33,6 @@ function formatElapsed(ms: number, t: ReturnType<typeof useTranslation>['t']): s
     minutes: Math.floor(seconds / 60),
     seconds: seconds % 60,
   })
-}
-
-function userInitials(displayName: string | undefined, login: string | undefined): string {
-  const source = displayName?.trim() || login?.trim() || '?'
-  return source
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((part) => part[0]?.toLocaleUpperCase() ?? '')
-    .join('')
 }
 
 function useServerAnchoredElapsed(reportedMs: number | undefined, live: boolean): number {
@@ -70,63 +56,6 @@ function useServerAnchoredElapsed(reportedMs: number | undefined, live: boolean)
   return Math.max(0, anchor.serverMs + tickMs - anchor.tickMs)
 }
 
-function activityIcon(event: AssistantAgentActivityEvent): ReactNode {
-  switch (event.type) {
-    case 'started':
-      return <Clock3 size={15} />
-    case 'model_request':
-      return <CircleDot size={15} />
-    case 'model_response':
-      return <BrainCircuit size={15} />
-    case 'tool_call_started':
-      return <Wrench size={15} />
-    case 'tool_call_finished':
-      return <FileSearch size={15} />
-    case 'persisting':
-      return <Database size={15} />
-    case 'working':
-      return <LoaderCircle className="spin" size={15} />
-  }
-}
-
-function activityLabel(
-  event: AssistantAgentActivityEvent,
-  t: ReturnType<typeof useTranslation>['t'],
-) {
-  switch (event.type) {
-    case 'started':
-      return t('assistant.activity.started')
-    case 'model_request':
-      return t('assistant.activity.modelRequest', {
-        iteration: event.iteration ?? 1,
-        model: event.model_name ?? t('assistant.activity.modelUnknown'),
-      })
-    case 'model_response':
-      return event.has_final_answer
-        ? t('assistant.activity.modelFinal')
-        : t('assistant.activity.modelToolPlan', { count: event.tool_call_count ?? 0 })
-    case 'tool_call_started':
-      return t('assistant.activity.toolStarted', {
-        tool: event.tool_name
-          ? humanizeToken(event.tool_name)
-          : t('assistant.activity.toolUnknown'),
-      })
-    case 'tool_call_finished':
-      return t(
-        event.is_error ? 'assistant.activity.toolFailed' : 'assistant.activity.toolFinished',
-        {
-          tool: event.tool_name
-            ? humanizeToken(event.tool_name)
-            : t('assistant.activity.toolUnknown'),
-        },
-      )
-    case 'persisting':
-      return t('assistant.activity.persisting')
-    case 'working':
-      return t('assistant.activity.working')
-  }
-}
-
 export function MessageBubble({
   isError = false,
   message,
@@ -137,23 +66,28 @@ export function MessageBubble({
   retryDisabled = false,
 }: MessageBubbleProps) {
   const { t } = useTranslation()
-  const { locale, user } = useApp()
+  const { locale } = useApp()
   const isWorking = isInProgressAssistantTurn(message)
   const finishedEmpty = message.role === 'assistant' && !isWorking && !message.content.trim()
-  const stalePending =
-    finishedEmpty && typeof message.elapsedMs === 'number' && message.elapsedMs >= 0
-  // A turn that finished with nothing to show says which kind of nothing it
-  // was: one that ran and produced no answer, or one that was left behind by a
-  // failure. Reading that as three stacked ternaries hid the distinction.
-  function emptyTurnText(): string {
-    if (!finishedEmpty) return ''
-    return stalePending ? t('assistant.serverFailure') : t('assistant.noResponseGenerated')
-  }
-  const displayContent = message.content.trim() || emptyTurnText()
-  const showAsError = isError || Boolean(displayContent && finishedEmpty)
+  const showAsError =
+    isError ||
+    message.outcomeUnconfirmed === true ||
+    message.failureCode !== undefined ||
+    finishedEmpty
+  const pendingExpired = finishedEmpty && typeof message.elapsedMs === 'number'
+  const emptyMessage =
+    message.failureCode || pendingExpired
+      ? t('assistant.serverFailure')
+      : t('assistant.noResponseGenerated')
+  const failureText = assistantFailureMessage(message.failureCode, t)
+  const shownContent =
+    failureText ?? (message.content.trim() || (finishedEmpty ? emptyMessage : ''))
   const displayedElapsedMs = useServerAnchoredElapsed(message.elapsedMs, isWorking)
+  const activity = message.activityEvents?.at(-1)?.type
+  const progressLabel = activity === 'persisting' ? t('assistant.saving') : t('assistant.working')
   const evidence = message.evidence as AssistantEvidenceView | undefined
-  const verificationState = evidence?.verificationState
+  const verificationState = displayedVerificationState(evidence)
+  const hasAssessment = Boolean(evidence?.semanticVerification)
   const clarification = evidence?.clarification
 
   return (
@@ -161,9 +95,7 @@ export function MessageBubble({
       className={`message message--${message.role}${isWorking ? ' is-working' : ''}${showAsError ? ' is-error' : ''}`}
     >
       <div className="message-meta">
-        <span>
-          {message.role === 'assistant' ? 'IR' : userInitials(user?.displayName, user?.login)}
-        </span>
+        <span>{message.role === 'assistant' ? t('assistant.title') : t('assistant.you')}</span>
         <time dateTime={message.timestamp}>
           {new Intl.DateTimeFormat(locale, {
             hour: '2-digit',
@@ -175,28 +107,23 @@ export function MessageBubble({
             {verificationLabel(verificationState, t)}
           </Badge>
         )}
-        {/* Both roles: a question is as worth copying as an answer, and the
-            control was previously in the answer's footer only. Revealed on
-            hover so it does not compete with the message, but focus reveals it
-            too, and a coarse pointer keeps it visible — there is no hover to
-            wait for on a touchscreen. */}
-        {displayContent && !isWorking && (
+        {shownContent && !isWorking && !showAsError && (
           <CopyButton
             className="message-copy"
-            value={displayContent}
+            value={shownContent}
             label={t('assistant.copyMessage')}
             iconOnly
           />
         )}
       </div>
       <div className="message-body">
-        {displayContent && !showAsError && (
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{displayContent}</ReactMarkdown>
+        {shownContent && !showAsError && (
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>{shownContent}</ReactMarkdown>
         )}
-        {displayContent && showAsError && (
-          <div className="verification-warnings" role="alert">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{displayContent}</ReactMarkdown>
-            {onRetry && (
+        {shownContent && showAsError && (
+          <div className="message-failure" role="alert">
+            <p>{shownContent}</p>
+            {onRetry && !message.outcomeUnconfirmed && !failureText && (
               <Button
                 className="message-retry"
                 size="sm"
@@ -210,23 +137,11 @@ export function MessageBubble({
           </div>
         )}
         {isWorking && (
-          <div className="activity-feed" aria-live="polite">
-            {message.activityEvents?.length ? (
-              message.activityEvents.map((activity, index) => (
-                <div key={`${activity.type}-${index}`}>
-                  {activityIcon(activity)}
-                  <span>{activityLabel(activity, t)}</span>
-                </div>
-              ))
-            ) : (
-              <div>
-                <LoaderCircle className="spin" size={15} />
-                <span>{t('assistant.working')}…</span>
-              </div>
-            )}
+          <div className="activity-feed">
             <div>
-              <Clock3 size={15} />
-              <span>{formatElapsed(displayedElapsedMs, t)}</span>
+              <LoaderCircle className="spin" size={15} aria-hidden="true" />
+              <span role="status">{progressLabel}</span>
+              <span aria-hidden="true">{formatElapsed(displayedElapsedMs, t)}</span>
             </div>
           </div>
         )}
@@ -255,12 +170,14 @@ export function MessageBubble({
           </div>
         )}
       </div>
-      {message.role === 'assistant' && displayContent && !showAsError && (
+      {message.role === 'assistant' && shownContent && !showAsError && (
         <footer className="message-actions">
-          {sourceCount > 0 && (
+          {(sourceCount > 0 || hasAssessment) && (
             <Button size="sm" variant="ghost" onClick={onSources}>
-              <Clipboard size={14} />
-              {t('assistant.seeAllSources', { count: sourceCount })}
+              {sourceCount > 0 ? <Clipboard size={14} /> : <ShieldCheck size={14} />}
+              {sourceCount > 0
+                ? t('assistant.showSources', { count: sourceCount })
+                : t('assistant.showAssessment')}
             </Button>
           )}
           {message.durationMs !== undefined && (

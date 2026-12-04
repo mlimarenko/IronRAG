@@ -1,15 +1,67 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from '@tanstack/react-query'
 import { createElement, type ReactNode } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { queries, type DocumentListPageResponse } from '@/shared/api'
+import { createAppQueryClient } from '@/shared/api/runtime'
 import i18n from '@/shared/i18n'
 import { useDocumentsPageUrlState } from './documentsPageState'
-import { buildDocumentListQuery, useDocumentsQueries } from './useDocumentsQueries'
+import {
+  buildDocumentListQuery,
+  costSummaryPollInterval,
+  useDocumentsQueries,
+} from './useDocumentsQueries'
 
 afterEach(() => vi.restoreAllMocks())
+
+describe('denied query disposal', () => {
+  it.each([
+    queries.getLibraryCostSummaryOptions({ path: { libraryId: 'library' } }),
+    queries.getWorkspaceCostSummaryOptions({ path: { workspaceId: 'workspace' } }),
+  ])('discards only the denied warm summary', async ({ queryKey }) => {
+    vi.useFakeTimers()
+    const client = createAppQueryClient()
+    const unrelated = ['allowed'] as const
+    client.setQueryData(unrelated, { visible: true })
+    client.setQueryData(queryKey, { costRollupFreshness: 'reconciling' })
+    const request = vi.fn().mockRejectedValue({
+      status: 403,
+      type: 'urn:ironrag:error:forbidden',
+      title: 'Forbidden',
+      code: 'forbidden',
+      detail: 'denied',
+    })
+    const observer = new QueryObserver<{ costRollupFreshness: string }>(client, {
+      queryKey,
+      queryFn: request,
+      refetchInterval: costSummaryPollInterval,
+    })
+    const unsubscribe = observer.subscribe(() => {})
+    await observer.refetch()
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(observer.getCurrentResult().data).toBeUndefined()
+    expect(client.getQueryData(queryKey)).toBeUndefined()
+    expect(client.getQueryData(unrelated)).toEqual({ visible: true })
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(request).toHaveBeenCalledTimes(1)
+    observer.setOptions({
+      queryKey: [{ ...queryKey[0], _id: 'other-scope' }],
+      queryFn: () => new Promise(() => {}),
+      placeholderData: keepPreviousData,
+    })
+    expect(observer.getCurrentResult().data).toBeUndefined()
+    unsubscribe()
+    client.clear()
+    vi.useRealTimers()
+  })
+})
 
 describe('buildDocumentListQuery', () => {
   it('carries a cost sort across a cursor page as sortBy=cost, not a page-local reorder', () => {

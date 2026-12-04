@@ -30,6 +30,7 @@ fn completed_nonterminal_answer_is_retained_only_for_exhausted_repair_fallback()
         grounded_answer_completed: true,
         grounded_answer_needs_follow_up: true,
         grounded_answer_repair_reason: Some(GroundedAnswerRepairReason::VerificationIncomplete),
+        grounded_answer_repair_exhausted: false,
         grounded_answer_language: QueryLanguage::Auto,
         grounded_answer_clarification_required: false,
         is_error: false,

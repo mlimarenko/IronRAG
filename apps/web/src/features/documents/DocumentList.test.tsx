@@ -11,7 +11,6 @@ import { DocumentList } from './DocumentList'
 import type { useDocumentsPageUrlState } from './components/documents-page/documentsPageState'
 import type { useDocumentsListController } from './components/documents-page/useDocumentsListController'
 import type { useDocumentsQueries } from './components/documents-page/useDocumentsQueries'
-import type { UploadQueueController } from './components/documents-page/useUploadQueueController'
 
 type DocumentsQueries = ReturnType<typeof useDocumentsQueries>
 type DocumentsList = ReturnType<typeof useDocumentsListController>
@@ -140,10 +139,6 @@ function stubUrl(statusBucket: UrlState['statusBucket'], searchQuery = ''): UrlS
   } as unknown as UrlState
 }
 
-const uploads = {
-  pendingUploads: [],
-} as unknown as UploadQueueController
-
 function renderList({
   canWrite = false,
   documents,
@@ -165,7 +160,6 @@ function renderList({
         list={list}
         locale="en"
         showDetailColumns={showDetailColumns}
-        uploads={uploads}
         url={url}
       />
     </MemoryRouter>,

@@ -18,6 +18,7 @@ pub(super) fn source_slice_ir(count: u16) -> crate::domains::query_ir::QueryIR {
             count: Some(count),
             filter: crate::domains::query_ir::SourceSliceFilter::None,
         }),
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }
@@ -48,6 +49,7 @@ pub(super) fn low_confidence_concept_ir() -> crate::domains::query_ir::QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.25,
     }
@@ -70,6 +72,7 @@ pub(super) fn exact_version_ir(version: &str) -> crate::domains::query_ir::Query
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }
@@ -89,6 +92,7 @@ pub(super) fn configure_how_focus_ir(focus: &str) -> crate::domains::query_ir::Q
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.95,
     }
@@ -205,6 +209,7 @@ pub(super) fn configure_how_ir() -> crate::domains::query_ir::QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }

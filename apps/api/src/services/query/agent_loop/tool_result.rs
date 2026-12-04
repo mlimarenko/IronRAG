@@ -255,6 +255,21 @@ pub(super) fn grounded_answer_query_language(
         .unwrap_or(QueryLanguage::Auto)
 }
 
+pub(super) fn grounded_answer_repair_exhausted(
+    tool_name: &str,
+    result: &crate::interfaces::http::mcp::McpToolResult,
+) -> bool {
+    use crate::services::query::completion_policy::GroundedSequenceOutcome;
+
+    tool_name == GROUNDED_ANSWER_TOOL_NAME
+        && grounded_answer_completion_envelope(result).is_some_and(|envelope| {
+            envelope.readiness.lifecycle_state == GROUNDED_ANSWER_LIFECYCLE_COMPLETED
+                && envelope.sequence_budget.attempt == 1
+                && envelope.sequence_budget.outcome == GroundedSequenceOutcome::InsufficientEvidence
+                && envelope.repair_policy.reason.is_some()
+        })
+}
+
 pub(super) fn grounded_answer_completion_envelope(
     result: &crate::interfaces::http::mcp::McpToolResult,
 ) -> Option<GroundedAnswerCompletionEnvelope> {

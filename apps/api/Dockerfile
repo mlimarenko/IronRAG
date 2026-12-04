@@ -4,10 +4,6 @@
 # rust:1.100.0-bookworm
 FROM rust@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
 WORKDIR /workspace
-# No default: the build identity is baked into the binary and served by
-# /v1/version, so an unset value must stop the build rather than ship a
-# placeholder that reads like a real release. Enforced below, before cargo runs.
-ARG APP_VERSION
 
 # Wild 0.9.0 linker for fast native-speed dockerfile builds (~2x mold on incremental link).
 ARG WILD_VERSION=0.9.0
@@ -40,31 +36,70 @@ ENV CARGO_HOME=/usr/local/cargo \
     RUSTFLAGS="-C linker=clang -C link-arg=--ld-path=/usr/local/bin/wild" \
     CARGO_INCREMENTAL=0 \
     CARGO_BUILD_JOBS=1 \
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 \
-    APP_VERSION=${APP_VERSION}
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
 
-# Copy the whole source tree once. BuildKit cache mounts keep `target/` and
-# the cargo registry warm between builds — better reuse than manual manifest
-# layer priming.
-COPY . .
-
-ARG CACHEBUST=0
-# CARGO_FEATURES is an opt-in build-arg for diagnostic builds (e.g. `heap-profile`
-# wires dhat-rs as the global allocator). Empty by default → stock build. Pass
-# `--build-arg CARGO_FEATURES=heap-profile` to produce a profiling image; see
-# docs/perf/README.md.
-ARG CARGO_FEATURES=
 # Gate the build on the compiler the base image actually activates. The FROM
 # digest fixes what is installed and RUSTUP_TOOLCHAIN selects it, but a drift
 # there would otherwise ship an artefact built by some other rustc despite the
-# expected 1.100.0 builder image.
+# expected 1.100.0 builder image. This runs before the dependency layer so a
+# drifted toolchain cannot prime it.
 RUN test "$(rustc --version | awk '{print $2}')" = "1.100.0"
-# --mount=type=cache,target=/workspace/target persists compiled artefacts
-# across `docker build` runs.  Combined with CARGO_INCREMENTAL=0 + wild,
-# only changed crates are relinked.
+
+# BuildKit cache mounts live in the job container and start empty on every
+# fresh CI worker, so compiled third-party crates must be a real layer the
+# registry cache can import. Only manifests, the lock and the toolchain key it:
+# the external crates are compiled against stubs of the workspace targets, and
+# the stubs are replaced by real source below and cleaned before use.
+# CARGO_FEATURES is an opt-in build-arg for diagnostic builds (e.g. `heap-profile`
+# wires dhat-rs as the global allocator). Empty by default → stock build. Pass
+# `--build-arg CARGO_FEATURES=heap-profile` to produce a profiling image; see
+# docs/perf/README.md. It is declared here so a feature change rekeys this layer
+# and the priming compile resolves exactly the crates the real build will use.
+ARG CARGO_FEATURES=
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY apps/api/Cargo.toml apps/api/Cargo.toml
+COPY crates/contracts/Cargo.toml crates/contracts/Cargo.toml
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,id=ironrag-cargo-git,sharing=locked \
-    --mount=type=cache,target=/workspace/target,id=ironrag-target,sharing=locked \
+    mkdir -p apps/api/src/bin/ironrag_extract apps/api/src/bin/ironrag_maintenance \
+        apps/api/benchmarks/grounded_query/lexical_replay crates/contracts/src \
+ && printf 'fn main() {}\n' > apps/api/build.rs \
+ && : > apps/api/src/lib.rs \
+ && printf 'fn main() {}\n' > apps/api/src/main.rs \
+ && printf 'fn main() {}\n' > apps/api/src/bin/ironrag_extract/main.rs \
+ && printf 'fn main() {}\n' > apps/api/src/bin/ironrag_cli.rs \
+ && printf 'fn main() {}\n' > apps/api/src/bin/emit_openapi.rs \
+ && printf 'fn main() {}\n' > apps/api/src/bin/ironrag_maintenance/main.rs \
+ && printf 'fn main() {}\n' > apps/api/benchmarks/grounded_query/lexical_replay/main.rs \
+ && : > crates/contracts/src/lib.rs \
+ && cargo build --locked --release -p ironrag-backend \
+      $(if [ -n "${CARGO_FEATURES}" ]; then echo "--features ${CARGO_FEATURES}"; fi) \
+      --bin ironrag-backend \
+      --bin ironrag-cli \
+      --bin ironrag-emit-openapi \
+      --bin ironrag-maintenance \
+      --bin ironrag-extract
+
+# Copy the whole source tree once. BuildKit preserves the context mtime, so a
+# path package's freshness cannot decide whether its artefacts are current; the
+# real build cleans both workspace packages and relinks all five binaries.
+COPY . .
+
+# The build identity is baked into the binaries by option_env!("APP_VERSION") at
+# compile time and served at /v1/version. No default: an unset value must stop
+# the build rather than ship a placeholder that reads like a real release, and
+# the gate below enforces that before the real compile. Declared here, after the
+# dependency layer, because every later RUN is keyed on it while the external
+# crates are not an input to it.
+ARG APP_VERSION
+ENV APP_VERSION=${APP_VERSION}
+
+ARG CACHEBUST=0
+# No `target/` cache mount: the compiled dependencies must reach the image
+# layer, not the job container. CARGO_INCREMENTAL=0 + wild keep the relink of
+# the five binaries cheap once the workspace packages are cleaned.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=ironrag-cargo-git,sharing=locked \
     if [ -z "$(printf '%s' "${APP_VERSION}" | tr -d '[:space:]')" ]; then \
       echo "APP_VERSION is blank: this image would report an unidentifiable build at /v1/version." >&2; \
       echo "Pass the release tag or commit, for example:" >&2; \
@@ -74,19 +109,20 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
       exit 1; \
     fi \
  && echo "Cache bust: ${CACHEBUST}" \
+ && cargo clean --release -p ironrag-backend -p ironrag-contracts \
  && cargo build --locked --release -p ironrag-backend \
       $(if [ -n "${CARGO_FEATURES}" ]; then echo "--features ${CARGO_FEATURES}"; fi) \
       --bin ironrag-backend \
       --bin ironrag-cli \
       --bin ironrag-emit-openapi \
-       --bin ironrag-maintenance \
-       --bin ironrag-extract \
+      --bin ironrag-maintenance \
+      --bin ironrag-extract \
  && mkdir -p /out \
  && cp target/release/ironrag-backend /out/ \
  && cp target/release/ironrag-cli /out/ \
  && cp target/release/ironrag-emit-openapi /out/ \
-  && cp target/release/ironrag-maintenance /out/ \
-  && cp target/release/ironrag-extract /out/
+ && cp target/release/ironrag-maintenance /out/ \
+ && cp target/release/ironrag-extract /out/
 
 # ── Stage 2: pinned Debian SQLite package acquisition ──────────────────
 # trixie ships libsqlite3-0 3.46.1-7+deb13u2; Debian still marks it vulnerable
@@ -121,10 +157,15 @@ FROM debian@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f03
 WORKDIR /app
 ARG APT_CACHEBUST=20261022
 COPY --from=sqlite-package /out/libsqlite3-0.deb /tmp/libsqlite3-0.deb
+# trixie main still ships libzstd1 1.5.7+dfsg-1; trixie-security publishes the
+# CVE-2026-124851 fix as 1.5.7+dfsg-1+deb13u1. apt-get upgrade remains the only
+# installer, and the floor below fails the build instead of shipping the
+# vulnerable revision while any later security revision still passes.
 RUN echo "apt cache bust: ${APT_CACHEBUST}" \
     && apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         adduser ca-certificates libssl3t64 libstdc++6 util-linux procps \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge "1.5.7+dfsg-1+deb13u1" \
     && dpkg -i /tmp/libsqlite3-0.deb \
     && rm -f /tmp/libsqlite3-0.deb \
     && test "$(dpkg-query -W -f='${Version}' libsqlite3-0)" = "3.54.1-2" \

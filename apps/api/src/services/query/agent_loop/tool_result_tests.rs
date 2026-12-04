@@ -27,6 +27,7 @@ fn child_report(locator: SemanticSourceLocator, text_bytes: usize) -> SemanticVe
         elapsed_ms: 1,
         provider_call_id: None,
         preparation_limit: None,
+        required_verbatim: Vec::new(),
         outcome: SemanticVerificationOutcome::NotRun { reason: SemanticNotRunReason::NoEvidence },
     }
 }
@@ -259,6 +260,91 @@ fn accepted_and_presentation_only_children_schedule_one_repair_probe() {
             assert!(state.assistant_grounding.verification_corpus.is_empty());
         }
     }
+}
+
+#[test]
+fn repair_exhausted_without_admitted_evidence_preserves_the_typed_failure() {
+    use ironrag_contracts::assistant::AssistantAnswerDisposition;
+
+    let envelope = |disposition, attempt| {
+        let body = "Unconfirmed child text";
+        let completion = GroundedAnswerCompletionEnvelope::new(
+            disposition,
+            body,
+            AnswerCompletionAssessment::complete(),
+            "completed",
+            None,
+        )
+        .with_attempt(attempt, true);
+        crate::interfaces::http::mcp::McpToolResult {
+            content: Vec::new(),
+            structured_content: serde_json::to_value(completion).expect("completion envelope"),
+            is_error: false,
+        }
+    };
+    let nonterminal = AssistantAnswerDisposition::NonTerminal;
+    let presentation_limit =
+        ChildEvidenceAdmission::Refused(ChildEvidenceRefusal::InadmissibleSources);
+    for (attempt, disposition, is_error, is_replay, admission, unverified) in [
+        (1, nonterminal, false, false, presentation_limit, true),
+        (0, nonterminal, false, false, presentation_limit, false),
+        (1, AssistantAnswerDisposition::SafeFallback, false, false, presentation_limit, false),
+        (1, nonterminal, true, false, presentation_limit, false),
+        (1, nonterminal, false, true, presentation_limit, false),
+        (
+            1,
+            nonterminal,
+            false,
+            false,
+            ChildEvidenceAdmission::Refused(ChildEvidenceRefusal::UnverifiableChild),
+            false,
+        ),
+    ] {
+        let GroundedCallObservation { mut state, mut observed, before_budget, probe } =
+            observe_grounded_call(presentation_limit, true, false, vec![Uuid::from_u128(60)]);
+        let probe = probe.expect("repair authorized by the initial current child");
+        let mut result = envelope(disposition, attempt);
+        result.is_error = is_error;
+        let mut outcome = super::test_support::synthetic_success_outcome();
+        outcome.grounded_answer_completed = !is_error;
+        outcome.grounded_answer_repair_exhausted =
+            grounded_answer_repair_exhausted(&probe.name, &result);
+        outcome.is_error = is_error;
+        outcome.is_replay = is_replay;
+        outcome.message_content = "child secret payload".into();
+        outcome.source_texts = vec!["child secret payload".into()];
+        outcome.child_query_execution_ids = vec![Uuid::from_u128(61)];
+        observe_agent_tool_outcome(
+            "request-1",
+            Uuid::from_u128(9),
+            &mut state,
+            ObservedToolCall {
+                iteration: 2,
+                focused_follow_up_iteration: true,
+                call: &probe,
+                outcome: &outcome,
+                child_admission: admission,
+            },
+            &mut observed,
+        );
+        assert!(state.focused_grounded_follow_up.take_call(PROBE_QUESTION, 8).is_none());
+        assert!(failed_focused_follow_up_answer(&state).is_none());
+        assert_refusal_kept_accumulators_clean(&state, &observed, before_budget);
+        for reason in [AgentStopReason::ToolError, AgentStopReason::IterationCap] {
+            state.stopped_reason = reason;
+            let failure = terminal_agent_loop_error_for_state(&state, "stop".into());
+            assert_eq!(matches!(failure, QueryServiceError::AnswerUnverified), unverified);
+        }
+        state.stopped_reason = AgentStopReason::Deadline;
+        assert!(matches!(
+            terminal_agent_loop_error_for_state(&state, "stop".into()),
+            QueryServiceError::DeadlineExceeded
+        ));
+    }
+
+    let mut invalid_envelope = envelope(nonterminal, 1);
+    invalid_envelope.structured_content["sequenceBudget"]["remainingCalls"] = serde_json::json!(1);
+    assert!(!grounded_answer_repair_exhausted(GROUNDED_ANSWER_TOOL_NAME, &invalid_envelope));
 }
 
 /// Unverifiable child data, a malformed envelope and a missing child execution
@@ -603,6 +689,7 @@ fn raw_result_text_is_never_remembered_as_an_answer() {
         grounded_answer_completed: true,
         grounded_answer_needs_follow_up: false,
         grounded_answer_repair_reason: None,
+        grounded_answer_repair_exhausted: false,
         grounded_answer_language: QueryLanguage::Auto,
         grounded_answer_clarification_required: false,
         is_error: false,
@@ -657,6 +744,7 @@ fn verified_grounded_answer_memory_prefers_structured_answer_body() {
         grounded_answer_completed: true,
         grounded_answer_needs_follow_up: false,
         grounded_answer_repair_reason: None,
+        grounded_answer_repair_exhausted: false,
         grounded_answer_language: QueryLanguage::Auto,
         grounded_answer_clarification_required: false,
         is_error: false,

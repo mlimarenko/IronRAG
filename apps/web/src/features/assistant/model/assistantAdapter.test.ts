@@ -225,4 +225,65 @@ describe('mapAssistantTurnToEvidence', () => {
 
     expect(mapAssistantMessage(message).durationMs).toBe(15_000)
   })
+
+  it.each([
+    'query_provider_admission_refused',
+    'query_answer_unverified',
+    'query_agent_loop_failed',
+  ])('keeps a saved %s outside of answer content', (code) => {
+    const message = {
+      id: 'execution-1',
+      role: 'assistant',
+      content: code,
+      timestamp: '2026-01-01T00:00:30Z',
+      executionId: 'execution-1',
+      evidence: null,
+    } as unknown as AssistantConversationMessage
+
+    const mapped = mapAssistantMessage(message)
+
+    expect(mapped.failureCode).toBe(code)
+    expect(mapped.content).toBe('')
+  })
+
+  it('leaves ordinary answer content unclassified', () => {
+    const message = {
+      id: 'message-1',
+      role: 'assistant',
+      content: 'The admission policy is described on page 4.',
+      timestamp: '2026-01-01T00:00:30Z',
+    } as unknown as AssistantConversationMessage
+
+    expect(mapAssistantMessage(message).failureCode).toBeUndefined()
+  })
+
+  it('does not treat a real answer equal to a failure code as a synthetic failure', () => {
+    const message = {
+      id: 'message-1',
+      role: 'assistant',
+      content: 'query_provider_admission_refused',
+      timestamp: '2026-01-01T00:00:30Z',
+      executionId: 'execution-1',
+      evidence: null,
+    } as unknown as AssistantConversationMessage
+
+    expect(mapAssistantMessage(message).failureCode).toBeUndefined()
+  })
+
+  it('keeps arbitrary terminal diagnostics outside of answer content', () => {
+    for (const content of ['constructor', '__proto__', 'toString']) {
+      const message = {
+        id: 'execution-1',
+        role: 'assistant',
+        content,
+        timestamp: '2026-01-01T00:00:30Z',
+        executionId: 'execution-1',
+        evidence: null,
+      } as unknown as AssistantConversationMessage
+
+      const mapped = mapAssistantMessage(message)
+      expect(mapped.failureCode, content).toBe(content)
+      expect(mapped.content).toBe('')
+    }
+  })
 })

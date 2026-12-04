@@ -4,7 +4,9 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError } from '@/shared/api'
-import { reportUnauthorizedResponse } from '@/shared/api/sessionLifecycle'
+import type * as SharedAuthApi from '@/shared/api/auth'
+import { shellViewerFixture } from '@/shared/api/mocks/fixtures/iam-session-resolve'
+import { currentSessionEpoch, reportUnauthorizedResponse } from '@/shared/api/sessionLifecycle'
 import { AppProvider } from '@/shared/contexts/AppContext'
 import { useApp } from '@/shared/contexts/app-context'
 import i18n from '@/shared/i18n'
@@ -45,6 +47,13 @@ vi.mock('@/shared/api', () => ({
   },
 }))
 
+// The session lifecycle confirms a 401 against the auth facade directly, so the
+// same mock has to stand for the module and for its barrel re-export.
+vi.mock('@/shared/api/auth', async (importOriginal) => ({
+  ...(await importOriginal<typeof SharedAuthApi>()),
+  authApi: authApiMock,
+}))
+
 function AppContextProbe() {
   const {
     workspaces,
@@ -63,8 +72,12 @@ function AppContextProbe() {
     setActiveLibrary,
     setActiveWorkspace,
     setLocale,
+    beginSelectionWrite,
   } = useApp()
   const [selectResult, setSelectResult] = useState('none')
+  const [writeGuard, setWriteGuard] = useState<ReturnType<typeof beginSelectionWrite> | null>(null)
+  const [writeResult, setWriteResult] = useState('none')
+  const alternate = libraries.find(({ id }) => id === 'lib-default-alt')
 
   return (
     <div>
@@ -77,6 +90,24 @@ function AppContextProbe() {
       <div data-testid="session-error">{sessionError ?? 'none'}</div>
       <div data-testid="session-expired">{isSessionExpired ? 'yes' : 'no'}</div>
       <div data-testid="sso-available">{ssoAvailable ? 'yes' : 'no'}</div>
+      <div data-testid="selection-write">{writeResult}</div>
+      <button type="button" onClick={() => setWriteGuard(beginSelectionWrite())}>
+        Capture selection write
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          setWriteResult(
+            writeGuard === null
+              ? 'none'
+              : `${writeGuard.identityIsCurrent() ? 'identity' : 'stale'}:${
+                  writeGuard.selectionIsCurrent() ? 'selection' : 'moved'
+                }`,
+          )
+        }
+      >
+        Check selection write
+      </button>
       <div data-testid="visible-libraries">{libraries.map((library) => library.id).join(',')}</div>
       <div data-testid="library-readiness">
         {libraries
@@ -122,7 +153,7 @@ function AppContextProbe() {
       <button
         type="button"
         onClick={() =>
-          setActiveLibrary({
+          void setActiveLibrary({
             id: 'lib-qg-2',
             workspaceId: 'ws-qg',
             name: 'Quality Gate 2026-04-12',
@@ -136,23 +167,14 @@ function AppContextProbe() {
       >
         Set library from another workspace
       </button>
+      {alternate && (
+        <button type="button" onClick={() => void setActiveLibrary(alternate)}>
+          Set another library in this workspace
+        </button>
+      )}
       {workspaces.map((workspace) => (
         <button key={workspace.id} onClick={() => setActiveWorkspace(workspace)} type="button">
           {workspace.name}
-        </button>
-      ))}
-      {/* The scope dialog switches the workspace and clears the library from a
-          single click, so both updates run against the same render. */}
-      {workspaces.map((workspace) => (
-        <button
-          key={`dialog-${workspace.id}`}
-          onClick={() => {
-            setActiveWorkspace(workspace)
-            setActiveLibrary(null)
-          }}
-          type="button"
-        >
-          Dialog switch to {workspace.name}
         </button>
       ))}
     </div>
@@ -192,6 +214,10 @@ function makeSession(
       user: { login: 'admin', displayName: 'Admin User' },
     },
     shellBootstrap: {
+      viewer: {
+        ...shellViewerFixture,
+        principalId: selection.principalId ?? shellViewerFixture.principalId,
+      },
       activeWorkspaceId,
       activeLibraryId,
       workspaces: [
@@ -277,6 +303,66 @@ function activeWorkspaceSession(
 
 const PRINCIPAL = 'principal-1'
 
+// Either answer a test can hand the session endpoint.
+type SessionAnswer = ReturnType<typeof makeSession> | ReturnType<typeof guestSession>
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((settle, fail) => {
+    resolve = settle
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
+
+// The session endpoint answered with nobody signed in: the browser holds no
+// session at all.
+function guestSession() {
+  return {
+    mode: 'guest' as const,
+    locale: 'en',
+    session: null,
+    me: null,
+    shellBootstrap: null,
+    bootstrapStatus: { setupRequired: false },
+    message: null,
+  }
+}
+
+// A third workspace, so two switches in a row both land on a workspace whose
+// libraries the loaded sample does not carry.
+const ARCHIVE_WORKSPACE = { id: 'ws-archive', slug: 'archive', name: 'Archive' }
+
+// A signed-in shell carrying only its active workspace's libraries, plus a third
+// workspace: switching to X or Y lands on a workspace whose sample has to be
+// fetched.
+function unloadedSession() {
+  const session = activeWorkspaceSession()
+  session.shellBootstrap.workspaces = [...session.shellBootstrap.workspaces, ARCHIVE_WORKSPACE]
+  return session
+}
+
+// The server's answer for one pinned workspace: its own active workspace, its
+// own library sample.
+function sessionInWorkspace(workspaceId: string, libraryId: string) {
+  const session = makeSession()
+  session.shellBootstrap.workspaces = [...session.shellBootstrap.workspaces, ARCHIVE_WORKSPACE]
+  session.shellBootstrap.activeWorkspaceId = workspaceId
+  session.shellBootstrap.activeLibraryId = libraryId
+  session.shellBootstrap.libraries = [
+    {
+      id: libraryId,
+      workspaceId,
+      slug: `slug-${libraryId}`,
+      name: `Library ${libraryId}`,
+      ingestionReady: true,
+      missingBindingPurposes: [],
+    },
+  ]
+  return session
+}
+
 function storeScope(scope: { workspaceId?: string; libraryId?: string }) {
   localStorage.setItem(`ironrag.v1.scope.${PRINCIPAL}`, JSON.stringify(scope))
 }
@@ -320,6 +406,12 @@ describe('AppContext workspace-library scoping', () => {
     })
   }
 
+  function clickButton(label: string) {
+    Array.from(container.querySelectorAll('button'))
+      .find((button) => button.textContent === label)
+      ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  }
+
   async function renderProbe() {
     queryClient = new QueryClient()
     await act(async () => {
@@ -357,29 +449,6 @@ describe('AppContext workspace-library scoping', () => {
       },
     }
   }
-
-  it('keeps the chosen workspace when the library is cleared in the same handler', async () => {
-    // The scope switcher set the workspace and then cleared the library in one
-    // event handler. No render happens between the two calls, so the library
-    // setter still saw the previous workspace in its closure and wrote it back
-    // over the one just chosen — the switch snapped back within a second.
-    authApiMock.resolveSession.mockImplementation((selection = {}) =>
-      Promise.resolve(makeSession(selection)),
-    )
-    await renderProbe()
-    await flushUi()
-    expect(storedScope().workspaceId).toBe('ws-default')
-
-    await act(async () => {
-      const button = Array.from(container.querySelectorAll('button')).find(
-        (element) => element.textContent === 'Dialog switch to Quality Gates',
-      )
-      button?.click()
-    })
-    await flushUi()
-
-    expect(storedScope().workspaceId).toBe('ws-qg')
-  })
 
   it('resolves a remembered library that the bootstrap sample does not carry', async () => {
     storeScope({ workspaceId: 'ws-qg', libraryId: 'lib-outside-sample' })
@@ -625,13 +694,7 @@ describe('AppContext workspace-library scoping', () => {
     )
   })
 
-  it('lands on the chosen workspace when the same click also clears the library', async () => {
-    // The scope dialog dispatches the workspace switch and a library reset from
-    // one click, so both updates see the same render. A library update that
-    // restates the workspace it captured at render time wrote the PREVIOUS
-    // workspace back over the one just chosen; the pinned re-resolve was then
-    // never sent, because the stored scope agreed with the server's hint-free
-    // answer, and the shell snapped back to the workspace being left.
+  it('lands on the chosen workspace and its library with one scope action', async () => {
     authApiMock.resolveSession.mockImplementation((selection = {}) =>
       Promise.resolve(activeWorkspaceSession(selection)),
     )
@@ -641,13 +704,7 @@ describe('AppContext workspace-library scoping', () => {
       'ws-default',
     )
 
-    const dialogSwitchButton = Array.from(container.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Dialog switch to Quality Gates',
-    )
-    expect(dialogSwitchButton).toBeTruthy()
-    await act(async () => {
-      dialogSwitchButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
+    await act(async () => clickButton('Quality Gates'))
     await flushUi()
     await flushUi()
 
@@ -763,6 +820,183 @@ describe('AppContext workspace-library scoping', () => {
     // A second writer would have refreshed the session on its own account; the
     // hint-free answer it applied is what this path must not pay for twice.
     expect(authApiMock.resolveSession.mock.calls.length - callsBefore).toBe(2)
+  })
+
+  it('keeps the previous scope if a pinned read replies with a different library', async () => {
+    const initial = activeWorkspaceSession()
+    initial.shellBootstrap.workspaces = initial.shellBootstrap.workspaces.filter(
+      ({ id }) => id === 'ws-default',
+    )
+    authApiMock.resolveSession
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(activeWorkspaceSession({ activeWorkspaceId: 'ws-qg' }))
+
+    await renderProbe()
+    await act(async () => clickButton('Set library from another workspace'))
+
+    expect(authApiMock.resolveSession.mock.calls.slice(1)).toEqual([
+      [{ activeWorkspaceId: 'ws-qg', activeLibraryId: 'lib-qg-2' }],
+    ])
+    expect(container.querySelector('[data-testid="active-workspace"]')?.textContent).toBe(
+      'ws-default',
+    )
+    expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe(
+      'lib-default',
+    )
+    expect(storedScope()).toEqual({ workspaceId: 'ws-default', libraryId: 'lib-default' })
+  })
+
+  it('ignores a pinned scope read ending after sign-out', async () => {
+    const initial = activeWorkspaceSession()
+    initial.shellBootstrap.workspaces = initial.shellBootstrap.workspaces.filter(
+      ({ id }) => id === 'ws-default',
+    )
+    const pinned = deferred<SessionAnswer>()
+    authApiMock.resolveSession.mockResolvedValueOnce(initial).mockReturnValueOnce(pinned.promise)
+    authApiMock.logout.mockResolvedValueOnce(undefined)
+
+    await renderProbe()
+    await act(async () => clickButton('Set library from another workspace'))
+    expect(authApiMock.resolveSession).toHaveBeenLastCalledWith({
+      activeWorkspaceId: 'ws-qg',
+      activeLibraryId: 'lib-qg-2',
+    })
+
+    await act(async () => clickButton('Log out'))
+    await act(async () => {
+      pinned.resolve(
+        activeWorkspaceSession({ activeWorkspaceId: 'ws-qg', activeLibraryId: 'lib-qg-2' }),
+      )
+    })
+
+    expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
+    expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe('none')
+    expect(storedScope()).toEqual({ workspaceId: 'ws-default', libraryId: 'lib-default' })
+  })
+
+  it('keeps a newer library choice in the same workspace when an older pinned read returns', async () => {
+    const initial = activeWorkspaceSession()
+    initial.shellBootstrap.workspaces = initial.shellBootstrap.workspaces.filter(
+      ({ id }) => id === 'ws-default',
+    )
+    initial.shellBootstrap.libraries.push({
+      ...initial.shellBootstrap.libraries[0]!,
+      id: 'lib-default-alt',
+      name: 'Another default library',
+      slug: 'another-default-library',
+    })
+    const pinned = deferred<SessionAnswer>()
+    authApiMock.resolveSession.mockResolvedValueOnce(initial).mockReturnValueOnce(pinned.promise)
+
+    await renderProbe()
+    await act(async () => clickButton('Set library from another workspace'))
+    expect(authApiMock.resolveSession).toHaveBeenLastCalledWith({
+      activeWorkspaceId: 'ws-qg',
+      activeLibraryId: 'lib-qg-2',
+    })
+    await act(async () => clickButton('Set another library in this workspace'))
+    expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe(
+      'lib-default-alt',
+    )
+
+    await act(async () => {
+      pinned.resolve(
+        activeWorkspaceSession({ activeWorkspaceId: 'ws-qg', activeLibraryId: 'lib-qg-2' }),
+      )
+    })
+
+    expect(container.querySelector('[data-testid="active-workspace"]')?.textContent).toBe(
+      'ws-default',
+    )
+    expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe(
+      'lib-default-alt',
+    )
+    expect(storedScope()).toEqual({ workspaceId: 'ws-default', libraryId: 'lib-default-alt' })
+  })
+
+  it('finishes loading the committed workspace even when a newer library attempt never commits', async () => {
+    const workspace = deferred<SessionAnswer>()
+    authApiMock.resolveSession
+      .mockResolvedValueOnce(unloadedSession())
+      .mockReturnValueOnce(workspace.promise)
+      .mockResolvedValueOnce(sessionInWorkspace('ws-qg', 'lib-qg-1'))
+
+    await renderProbe()
+    await act(async () => clickButton('Quality Gates'))
+    expect(container.querySelector('[data-testid="active-workspace"]')?.textContent).toBe('ws-qg')
+    expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe('none')
+
+    // The newer Open attempt ends without a library to commit.
+    await act(async () => clickButton('Capture selection write'))
+    await act(async () => workspace.resolve(unloadedSession()))
+
+    expect(authApiMock.resolveSession).toHaveBeenLastCalledWith({ activeWorkspaceId: 'ws-qg' })
+    expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe('lib-qg-1')
+    expect(storedScope()).toEqual({ workspaceId: 'ws-qg', libraryId: 'lib-qg-1' })
+  })
+
+  it('loads the workspace sample when a library is chosen before the first sample arrives', async () => {
+    const old = deferred<SessionAnswer>()
+    authApiMock.resolveSession
+      .mockResolvedValueOnce(unloadedSession())
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce(activeWorkspaceSession({ activeWorkspaceId: 'ws-qg' }))
+
+    await renderProbe()
+    await act(async () => clickButton('Quality Gates'))
+    expect(container.querySelector('[data-testid="visible-libraries"]')?.textContent).toBe('')
+    await act(async () => clickButton('Set library from another workspace'))
+    expect(authApiMock.resolveSession).toHaveBeenCalledTimes(3)
+
+    await act(async () => old.resolve(sessionInWorkspace('ws-qg', 'lib-qg-1')))
+
+    expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe('lib-qg-2')
+    expect(container.querySelector('[data-testid="visible-libraries"]')?.textContent).toContain(
+      'lib-qg-2',
+    )
+    expect(storedScope()).toEqual({ workspaceId: 'ws-qg', libraryId: 'lib-qg-2' })
+  })
+
+  it('retires a captured write when the workspace or identity moves on', async () => {
+    // A create captured before its POST may answer after the reader moved to
+    // another workspace or signed out. Neither late answer may land.
+    authApiMock.resolveSession.mockImplementation((selection = {}) =>
+      Promise.resolve(makeSession(selection)),
+    )
+    authApiMock.logout.mockResolvedValue(undefined)
+
+    await renderProbe()
+    await act(async () => {
+      clickButton('Capture selection write')
+    })
+    await act(async () => {
+      clickButton('Check selection write')
+    })
+    expect(container.querySelector('[data-testid="selection-write"]')?.textContent).toBe(
+      'identity:selection',
+    )
+
+    await act(async () => {
+      clickButton('Quality Gates')
+    })
+    await flushUi()
+    await act(async () => {
+      clickButton('Check selection write')
+    })
+    expect(container.querySelector('[data-testid="selection-write"]')?.textContent).toBe(
+      'identity:moved',
+    )
+
+    await act(async () => {
+      clickButton('Log out')
+    })
+    await flushUi()
+    await act(async () => {
+      clickButton('Check selection write')
+    })
+    expect(container.querySelector('[data-testid="selection-write"]')?.textContent).toBe(
+      'stale:moved',
+    )
   })
 
   it('surfaces a session refresh failure after switching to an unloaded workspace', async () => {
@@ -1012,21 +1246,561 @@ describe('AppContext workspace-library scoping', () => {
   )
 
   it('drops the signed-in identity once, however many requests report a dead session', async () => {
-    authApiMock.resolveSession.mockImplementation((selection = {}) =>
-      Promise.resolve(makeSession(selection)),
-    )
-
+    authApiMock.resolveSession.mockResolvedValueOnce(makeSession())
     await renderProbe()
     expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('yes')
 
+    // The identity endpoint names nobody: the session really is gone.
+    authApiMock.resolveSession.mockResolvedValue(guestSession())
     await act(async () => {
       // Several in-flight requests come back 401 at once.
-      for (let index = 0; index < 5; index += 1) reportUnauthorizedResponse(401)
+      const epoch = currentSessionEpoch()
+      for (let index = 0; index < 5; index += 1) reportUnauthorizedResponse(401, epoch)
     })
+    await flushUi()
 
     expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
     expect(container.querySelector('[data-testid="session-expired"]')?.textContent).toBe('yes')
     expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe('none')
+  })
+
+  it('keeps the reader signed in when an optional request is denied', async () => {
+    // The reported defect: the document screen's optional workspace cost
+    // request answered 401 while this reader's own session was alive, and the
+    // SPA went to /login. A denied operation is not a dead session.
+    authApiMock.resolveSession.mockResolvedValue(makeSession())
+    await renderProbe()
+    const authenticated = () =>
+      container.querySelector('[data-testid="authenticated"]')?.textContent
+    const activeLibrary = () =>
+      container.querySelector('[data-testid="active-library"]')?.textContent
+    expect(authenticated()).toBe('yes')
+    const libraryBefore = activeLibrary()
+
+    await act(async () => {
+      reportUnauthorizedResponse(401, currentSessionEpoch())
+    })
+    await flushUi()
+
+    expect(authenticated()).toBe('yes')
+    expect(container.querySelector('[data-testid="session-expired"]')?.textContent).toBe('no')
+    expect(activeLibrary()).toBe(libraryBefore)
+  })
+
+  it('clears the previous principal when the identity endpoint names another one', async () => {
+    authApiMock.resolveSession.mockResolvedValueOnce(makeSession({ principalId: 'principal-1' }))
+    await renderProbe()
+    queryClient.setQueryData(['library', 'snapshot'], { owner: 'principal-1' })
+
+    // The browser signed in as someone else while this shell still showed the
+    // previous reader. Nothing cached for them may survive the boundary.
+    authApiMock.resolveSession.mockResolvedValue(makeSession({ principalId: 'principal-2' }))
+    await act(async () => {
+      reportUnauthorizedResponse(401, currentSessionEpoch())
+    })
+    await flushUi()
+
+    expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
+    expect(container.querySelector('[data-testid="session-expired"]')?.textContent).toBe('yes')
+    expect(queryClient.getQueryData(['library', 'snapshot'])).toBeUndefined()
+  })
+
+  it('keeps a running session check when a same-principal scope refresh lands', async () => {
+    // A scope refresh re-applies the same person's session. It may not cancel
+    // the identity check a denied request already started, nor start a second
+    // one: the check still has to decide the session.
+    const check = deferred<SessionAnswer>()
+    let checksStarted = 0
+    // Only the session lifecycle passes request options to this read; the
+    // shell's scope reads pass a selection alone.
+    authApiMock.resolveSession.mockImplementation((selection = {}, options) => {
+      if (!options) return Promise.resolve(makeSession(selection))
+      checksStarted += 1
+      return check.promise
+    })
+
+    await renderProbe()
+    const authenticated = () =>
+      container.querySelector('[data-testid="authenticated"]')?.textContent
+
+    // An optional request is denied; its identity check is running.
+    await act(async () => {
+      reportUnauthorizedResponse(401, currentSessionEpoch())
+    })
+    expect(checksStarted).toBe(1)
+
+    // A scope refresh for the same person completes while that check runs.
+    await act(async () => {
+      clickButton('Open QG library')
+    })
+    await flushUi()
+    expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe('lib-qg-2')
+
+    // Another 401 shares the running check instead of starting a second one.
+    await act(async () => {
+      reportUnauthorizedResponse(401, currentSessionEpoch())
+    })
+    await flushUi()
+    expect(checksStarted).toBe(1)
+
+    // And the check's own answer still decides the session.
+    await act(async () => {
+      check.resolve(guestSession())
+    })
+    await flushUi()
+
+    expect(authenticated()).toBe('no')
+    expect(container.querySelector('[data-testid="session-expired"]')?.textContent).toBe('yes')
+  })
+
+  it.each(['expiry', 'sign-out'] as const)(
+    'does not apply a scope refresh that outlived %s',
+    async (transition) => {
+      // The refresh asked the server for a scope under the previous session. By
+      // the time it answers, that session is gone: nothing it carries may
+      // rebuild the shell for the person who left.
+      const stale = deferred<SessionAnswer>()
+      let refreshing = false
+      // Only the session lifecycle passes request options to this read; the
+      // shell's scope reads pass a selection alone.
+      authApiMock.resolveSession.mockImplementation((selection = {}, options) => {
+        if (options) return Promise.resolve(guestSession())
+        return refreshing ? stale.promise : Promise.resolve(makeSession(selection))
+      })
+      authApiMock.logout.mockResolvedValue(undefined)
+
+      await renderProbe()
+      const authenticated = () =>
+        container.querySelector('[data-testid="authenticated"]')?.textContent
+      expect(authenticated()).toBe('yes')
+
+      refreshing = true
+      await act(async () => {
+        clickButton('Open QG library')
+      })
+      await flushUi()
+
+      if (transition === 'expiry') {
+        await act(async () => {
+          reportUnauthorizedResponse(401, currentSessionEpoch())
+        })
+      } else {
+        await act(async () => {
+          clickButton('Log out')
+        })
+      }
+      await flushUi()
+      expect(authenticated()).toBe('no')
+
+      refreshing = false
+      await act(async () => {
+        stale.resolve(makeSession())
+      })
+      await flushUi()
+
+      expect(authenticated()).toBe('no')
+      expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe('none')
+      expect(container.querySelector('[data-testid="visible-libraries"]')?.textContent).toBe('')
+    },
+  )
+
+  it('does not restore a session from an answer read before a guest answer', async () => {
+    // Two scope resolves are outstanding under the same identity. The first
+    // answers "nobody" and the shell becomes guest; the second still holds the
+    // previous principal. Because a guest answer is an identity boundary too,
+    // the older authenticated answer cannot apply in the unchanged epoch and
+    // bring that session back.
+    const mounted = makeSession()
+    mounted.shellBootstrap.libraries = []
+    const answeredGuest = deferred<SessionAnswer>()
+    const stillAuthenticated = deferred<SessionAnswer>()
+    const queue: Array<SessionAnswer | Promise<SessionAnswer>> = [
+      mounted,
+      answeredGuest.promise,
+      stillAuthenticated.promise,
+    ]
+    const pinned: unknown[] = []
+    authApiMock.resolveSession.mockImplementation((selection = {}) => {
+      if (selection.activeWorkspaceId || selection.activeLibraryId) pinned.push(selection)
+      return Promise.resolve(queue.shift() ?? makeSession())
+    })
+
+    await renderProbe()
+    const authenticated = () =>
+      container.querySelector('[data-testid="authenticated"]')?.textContent
+    expect(authenticated()).toBe('yes')
+
+    // Two scope switches in a row, both reading under the same identity.
+    await act(async () => {
+      clickButton('Quality Gates')
+    })
+    await flushUi()
+    await act(async () => {
+      clickButton('Default workspace')
+    })
+    await flushUi()
+
+    await act(async () => {
+      answeredGuest.resolve(guestSession())
+    })
+    await flushUi()
+    expect(authenticated()).toBe('no')
+
+    await act(async () => {
+      stillAuthenticated.resolve(makeSession({ activeWorkspaceId: 'ws-qg' }))
+    })
+    await flushUi()
+
+    expect(authenticated()).toBe('no')
+    expect(container.querySelector('[data-testid="active-workspace"]')?.textContent).toBe('none')
+    expect(container.querySelector('[data-testid="visible-libraries"]')?.textContent).toBe('')
+    // Its stored selection was never pinned into a second request.
+    expect(pinned).toEqual([])
+  })
+
+  it('keeps the workspace chosen last when an earlier pinned read answers afterwards', async () => {
+    // One signed-in person: X is not loaded, so its switch dispatches a pinned
+    // read; then Y, equally unloaded, is chosen. Y's sample lands, and only then
+    // does X's response arrive. X no longer owns the selection, so neither its
+    // sample nor its workspace may take the shell back.
+    const mounted = unloadedSession()
+    const unpinnedX = deferred<SessionAnswer>()
+    const pinnedX = deferred<SessionAnswer>()
+    const unpinnedY = deferred<SessionAnswer>()
+    const pinnedY = deferred<SessionAnswer>()
+    const queue: Array<SessionAnswer | Promise<SessionAnswer>> = [
+      mounted,
+      unpinnedX.promise,
+      pinnedX.promise,
+      unpinnedY.promise,
+      pinnedY.promise,
+    ]
+    const pinnedSelections: Array<Record<string, unknown>> = []
+    authApiMock.resolveSession.mockImplementation((selection = {}) => {
+      if (selection.activeWorkspaceId || selection.activeLibraryId) pinnedSelections.push(selection)
+      return Promise.resolve(queue.shift() ?? makeSession())
+    })
+    // A stale sample that names a library the shell cannot place must not start
+    // a resolution for it; keep that read pending instead of failing.
+    catalogMock.getCatalogLibrary.mockReturnValue(new Promise(() => {}))
+
+    await renderProbe()
+    const activeWorkspace = () =>
+      container.querySelector('[data-testid="active-workspace"]')?.textContent
+    const picker = () => container.querySelector('[data-testid="visible-libraries"]')?.textContent
+    expect(activeWorkspace()).toBe('ws-default')
+
+    await act(async () => {
+      clickButton('Quality Gates')
+    })
+    await act(async () => {
+      unpinnedX.resolve(makeSession())
+    })
+    await flushUi()
+    expect(pinnedSelections).toEqual([{ activeWorkspaceId: 'ws-qg' }])
+
+    await act(async () => {
+      clickButton('Archive')
+    })
+    await act(async () => {
+      unpinnedY.resolve(makeSession())
+    })
+    await flushUi()
+    expect(pinnedSelections).toEqual([
+      { activeWorkspaceId: 'ws-qg' },
+      { activeWorkspaceId: 'ws-archive' },
+    ])
+
+    await act(async () => {
+      pinnedY.resolve(sessionInWorkspace('ws-archive', 'lib-archive-1'))
+    })
+    await flushUi()
+    expect(activeWorkspace()).toBe('ws-archive')
+    expect(picker()).toBe('lib-archive-1')
+
+    await act(async () => {
+      pinnedX.resolve(sessionInWorkspace('ws-qg', 'lib-qg-1'))
+    })
+    await flushUi()
+
+    expect(activeWorkspace()).toBe('ws-archive')
+    expect(picker()).toBe('lib-archive-1')
+  })
+
+  it('keeps the workspace chosen last when the earlier pinned read answers first', async () => {
+    // The same two pinned reads, completed in the other order: X answers while
+    // Y's sample is still on its way. The shell must stay on Y and wait for Y's
+    // sample instead of showing X's.
+    const mounted = unloadedSession()
+    const unpinnedX = deferred<SessionAnswer>()
+    const pinnedX = deferred<SessionAnswer>()
+    const unpinnedY = deferred<SessionAnswer>()
+    const pinnedY = deferred<SessionAnswer>()
+    const queue: Array<SessionAnswer | Promise<SessionAnswer>> = [
+      mounted,
+      unpinnedX.promise,
+      pinnedX.promise,
+      unpinnedY.promise,
+      pinnedY.promise,
+    ]
+    authApiMock.resolveSession.mockImplementation(() => Promise.resolve(queue.shift()!))
+
+    await renderProbe()
+    const activeWorkspace = () =>
+      container.querySelector('[data-testid="active-workspace"]')?.textContent
+    const picker = () => container.querySelector('[data-testid="visible-libraries"]')?.textContent
+
+    await act(async () => {
+      clickButton('Quality Gates')
+    })
+    await act(async () => {
+      unpinnedX.resolve(makeSession())
+    })
+    await flushUi()
+    await act(async () => {
+      clickButton('Archive')
+    })
+    await act(async () => {
+      unpinnedY.resolve(makeSession())
+    })
+    await flushUi()
+
+    await act(async () => {
+      pinnedX.resolve(sessionInWorkspace('ws-qg', 'lib-qg-1'))
+    })
+    await flushUi()
+    expect(activeWorkspace()).toBe('ws-archive')
+    expect(picker()).toBe('')
+
+    await act(async () => {
+      pinnedY.resolve(sessionInWorkspace('ws-archive', 'lib-archive-1'))
+    })
+    await flushUi()
+    expect(activeWorkspace()).toBe('ws-archive')
+    expect(picker()).toBe('lib-archive-1')
+  })
+
+  it('does not follow up for a stored selection the person already left', async () => {
+    // X's first answer arrives after the switch to Y. The read no longer owns the
+    // selection, so it must not pin X's stored selection into a second request.
+    const mounted = unloadedSession()
+    const unpinnedX = deferred<SessionAnswer>()
+    const unpinnedY = deferred<SessionAnswer>()
+    const pinnedY = deferred<SessionAnswer>()
+    const queue: Array<SessionAnswer | Promise<SessionAnswer>> = [
+      mounted,
+      unpinnedX.promise,
+      unpinnedY.promise,
+      pinnedY.promise,
+    ]
+    const pinnedSelections: Array<Record<string, unknown>> = []
+    authApiMock.resolveSession.mockImplementation((selection = {}) => {
+      if (selection.activeWorkspaceId || selection.activeLibraryId) pinnedSelections.push(selection)
+      return Promise.resolve(queue.shift() ?? makeSession())
+    })
+
+    await renderProbe()
+    const activeWorkspace = () =>
+      container.querySelector('[data-testid="active-workspace"]')?.textContent
+    const picker = () => container.querySelector('[data-testid="visible-libraries"]')?.textContent
+
+    await act(async () => {
+      clickButton('Quality Gates')
+    })
+    await act(async () => {
+      clickButton('Archive')
+    })
+    await act(async () => {
+      unpinnedX.resolve(makeSession())
+    })
+    await flushUi()
+
+    expect(pinnedSelections).toEqual([])
+    expect(activeWorkspace()).toBe('ws-archive')
+    expect(picker()).toBe('')
+
+    await act(async () => {
+      unpinnedY.resolve(makeSession())
+    })
+    await flushUi()
+    await act(async () => {
+      pinnedY.resolve(sessionInWorkspace('ws-archive', 'lib-archive-1'))
+    })
+    await flushUi()
+
+    expect(pinnedSelections).toEqual([{ activeWorkspaceId: 'ws-archive' }])
+    expect(activeWorkspace()).toBe('ws-archive')
+    expect(picker()).toBe('lib-archive-1')
+  })
+
+  it('does not report the earlier selection failure over the one chosen since', async () => {
+    const mounted = unloadedSession()
+    const unpinnedX = deferred<SessionAnswer>()
+    const unpinnedY = deferred<SessionAnswer>()
+    const queue: Array<SessionAnswer | Promise<SessionAnswer>> = [
+      mounted,
+      unpinnedX.promise,
+      unpinnedY.promise,
+    ]
+    authApiMock.resolveSession.mockImplementation(() => Promise.resolve(queue.shift()!))
+
+    await renderProbe()
+    const sessionError = () => container.querySelector('[data-testid="session-error"]')?.textContent
+
+    await act(async () => {
+      clickButton('Quality Gates')
+    })
+    await act(async () => {
+      clickButton('Archive')
+    })
+
+    // X's read fails after the person moved to Y: not Y's error.
+    await act(async () => {
+      unpinnedX.reject(new Error('X scope failed'))
+    })
+    await flushUi()
+    expect(sessionError()).toBe('none')
+
+    // A current failure still reaches the shell.
+    await act(async () => {
+      unpinnedY.reject(new Error('Y scope failed'))
+    })
+    await flushUi()
+    expect(sessionError()).toBe('Y scope failed')
+  })
+
+  it('ignores a failure from an earlier visit to the same workspace', async () => {
+    const firstVisit = deferred<SessionAnswer>()
+    const archive = deferred<SessionAnswer>()
+    authApiMock.resolveSession
+      .mockResolvedValueOnce(unloadedSession())
+      .mockReturnValueOnce(firstVisit.promise)
+      .mockReturnValueOnce(archive.promise)
+      .mockResolvedValue(sessionInWorkspace('ws-qg', 'lib-qg-1'))
+    await renderProbe()
+    for (const workspace of ['Quality Gates', 'Archive', 'Quality Gates']) {
+      await act(async () => clickButton(workspace))
+    }
+    expect(container.querySelector('[data-testid="visible-libraries"]')?.textContent).toBe(
+      'lib-qg-1',
+    )
+    await act(async () => firstVisit.reject(new Error('previous visit failed')))
+    expect(container.querySelector('[data-testid="session-error"]')?.textContent).toBe('none')
+  })
+
+  it('leaves an unresolved library behind when the user selects a workspace', async () => {
+    const library = deferred<ReturnType<typeof catalogLibrary>>()
+    catalogMock.getCatalogLibrary.mockReturnValue(library.promise)
+    authApiMock.resolveSession
+      .mockResolvedValueOnce(unloadedSession())
+      .mockResolvedValue(sessionInWorkspace('ws-archive', 'lib-archive-1'))
+    await renderProbe()
+    await act(async () => clickButton('Open library from another workspace'))
+    await act(async () => clickButton('Archive'))
+    await act(async () => library.resolve(catalogLibrary('lib-elsewhere', 'ws-qg')))
+    expect(catalogMock.getCatalogLibrary).toHaveBeenCalledTimes(1)
+    expect(storedScope()).toEqual({ workspaceId: 'ws-archive', libraryId: 'lib-archive-1' })
+  })
+
+  it('shows no shell scope for an answer that names no identity', async () => {
+    const anonymous = { ...makeSession(), mode: 'guest' as const, me: null, session: null }
+    authApiMock.resolveSession.mockResolvedValue(anonymous)
+
+    await renderProbe()
+
+    expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
+    expect(container.querySelector('[data-testid="active-workspace"]')?.textContent).toBe('none')
+    expect(container.querySelector('[data-testid="active-library"]')?.textContent).toBe('none')
+    expect(container.querySelector('[data-testid="visible-libraries"]')?.textContent).toBe('')
+  })
+
+  it('does not sign in from an attempt that a sign-out overtook', async () => {
+    // The shell is guest and a sign-in is in flight when a sign-out lands. The
+    // sign-out must invalidate the attempt even though nobody was signed in.
+    const attempt = deferred<SessionAnswer>()
+    let reads = 0
+    authApiMock.resolveSession.mockImplementation(() => {
+      reads += 1
+      return reads === 1 ? Promise.resolve(guestSession()) : attempt.promise
+    })
+    authApiMock.login.mockResolvedValue({ id: 'session-2' })
+    authApiMock.logout.mockResolvedValue(undefined)
+
+    await renderProbe()
+    expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
+
+    await act(async () => {
+      clickButton('Log in')
+    })
+    await flushUi()
+    await act(async () => {
+      clickButton('Log out')
+    })
+    await flushUi()
+
+    await act(async () => {
+      attempt.resolve(makeSession())
+    })
+    await flushUi()
+
+    expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
+  })
+
+  it('does not report a scope failure that belongs to the session it replaced', async () => {
+    const refresh = deferred<SessionAnswer>()
+    let refreshing = false
+    authApiMock.resolveSession.mockImplementation((selection = {}, options) => {
+      if (options) return Promise.resolve(guestSession())
+      return refreshing ? refresh.promise : Promise.resolve(makeSession(selection))
+    })
+    authApiMock.logout.mockResolvedValue(undefined)
+
+    await renderProbe()
+    const sessionError = () => container.querySelector('[data-testid="session-error"]')?.textContent
+
+    refreshing = true
+    await act(async () => {
+      clickButton('Open QG library')
+    })
+    await flushUi()
+
+    // The session ends while that refresh is still in flight.
+    await act(async () => {
+      clickButton('Log out')
+    })
+    await flushUi()
+
+    await act(async () => {
+      refresh.reject(new Error('network down'))
+    })
+    await flushUi()
+
+    // Its failure belongs to the session that is gone, not to the next one.
+    expect(sessionError()).toBe('none')
+    expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
+  })
+
+  it('does not sign the shell back in from an answer that outlived a sign-out', async () => {
+    // The very first session resolve can outlive a sign-out the person made
+    // while it was running. Its answer belongs to the session that just ended.
+    const initial = deferred<SessionAnswer>()
+    authApiMock.resolveSession.mockReturnValue(initial.promise)
+    authApiMock.logout.mockResolvedValue(undefined)
+
+    await renderProbe()
+
+    await act(async () => {
+      clickButton('Log out')
+    })
+    await flushUi()
+
+    await act(async () => {
+      initial.resolve(makeSession())
+    })
+    await flushUi()
+
+    expect(container.querySelector('[data-testid="authenticated"]')?.textContent).toBe('no')
+    expect(container.querySelector('[data-testid="session-expired"]')?.textContent).toBe('no')
   })
 
   it('does not raise an expiry banner for a 401 after the user signed out', async () => {
@@ -1046,10 +1820,12 @@ describe('AppContext workspace-library scoping', () => {
     await flushUi()
 
     await act(async () => {
-      reportUnauthorizedResponse(401)
+      reportUnauthorizedResponse(401, currentSessionEpoch())
     })
 
     expect(container.querySelector('[data-testid="session-expired"]')?.textContent).toBe('no')
+    // The sign-out was deliberate, so no identity confirmation runs either.
+    expect(authApiMock.resolveSession).toHaveBeenCalledOnce()
   })
 
   it('does not hand one principal the library another principal selected', async () => {

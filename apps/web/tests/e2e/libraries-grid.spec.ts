@@ -68,6 +68,151 @@ const libraryGrid: NonNullable<BrowserMockConfig['libraryQueue']> = {
   },
 }
 
+for (const { width, theme } of [
+  { width: 1440, theme: 'light' },
+  { width: 390, theme: 'dark' },
+]) {
+  test(`creates and selects an exact library at ${width}px in ${theme}`, async ({
+    page,
+  }, testInfo) => {
+    const workspaces = libraryGrid.libraries.items.map(({ workspace }) => ({
+      id: workspace.id,
+      name: workspace.displayName,
+      slug: workspace.slug,
+    }))
+    const target = workspaces[1]!
+    const name = 'ResearchLibraryForQuarterlyReviewWithOneLongUnbrokenName'
+    const created = {
+      ...libraries[0]!,
+      id: 'grid-library-new',
+      slug: 'research-library-new',
+      workspaceId: target.id,
+      displayName: name,
+    }
+    const writes: Array<{ path: string; body: unknown }> = []
+    await page.setViewportSize({ width, height: 844 })
+    await page.addInitScript((theme) => {
+      localStorage.setItem('ironrag.v1.locale', 'en')
+      localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
+    }, theme)
+    page.on('request', (request) => {
+      const path = new URL(request.url()).pathname
+      if (
+        request.method() === 'POST' &&
+        /^\/v1\/catalog\/workspaces\/[^/]+\/libraries$/.test(path)
+      ) {
+        writes.push({ path, body: request.postDataJSON() })
+      }
+    })
+    const issues = watchBrowserIssues(page)
+    await openMockedApp(page, '/admin/libraries', {
+      authenticated: true,
+      telemetryConsent: 'denied',
+      libraries,
+      libraryQueue: libraryGrid,
+      workspaces,
+      libraryCreation: created,
+    })
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    const action = page.getByRole('button', { name: 'New library', exact: true })
+    await action.focus()
+    await page.keyboard.press('Enter')
+    const dialog = page.getByRole('dialog', { name: 'Create a library' })
+    const scope = dialog.getByRole('combobox', { name: 'Workspace' })
+    await expect(scope).toHaveValue(workspaces[0]!.id)
+    await scope.selectOption(target.id)
+    const input = dialog.getByRole('textbox', { name: 'Library name' })
+    await input.fill(` ${name} `)
+    await expect(dialog.getByRole('button', { name: 'Create library' })).toBeInViewport()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await page.screenshot({ path: testInfo.outputPath(`new-library-${theme}-${width}.png`) })
+    // The target is deliberately omitted from the bounded session sample.
+    const reread = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === `/v1/catalog/libraries/${created.id}` &&
+        response.request().method() === 'GET' &&
+        response.ok(),
+    )
+    await input.press('Enter')
+    await expect(dialog).toBeHidden()
+    // Closing the dialog returns focus to the control that opened it.
+    await expect(action).toBeFocused()
+    await reread
+    await expect(page.locator('.context-switcher')).toContainText(name)
+    expect(writes).toEqual([
+      { path: `/v1/catalog/workspaces/${target.id}/libraries`, body: { displayName: name } },
+    ])
+    await issues.assertClean()
+  })
+}
+
+test('selects a created library after refreshing a stale workspace list', async ({
+  page,
+}, testInfo) => {
+  const workspaces = libraryGrid.libraries.items.map(({ workspace }) => ({
+    id: workspace.id,
+    name: workspace.displayName,
+    slug: workspace.slug,
+  }))
+  const target = workspaces[1]!
+  const name = 'LibraryOutsideTheShell'
+  const created = {
+    ...libraries[0]!,
+    id: 'grid-library-unshown',
+    slug: 'library-outside-the-shell',
+    workspaceId: target.id,
+    displayName: name,
+  }
+  const writes: Array<{ path: string; body: unknown }> = []
+  const pinnedReads: Array<{ workspaceId: string | null; libraryId: string | null }> = []
+  await page.setViewportSize({ width: 1440, height: 844 })
+  await page.addInitScript(() => {
+    localStorage.setItem('ironrag.v1.locale', 'en')
+    localStorage.setItem('ironrag.v1.theme', JSON.stringify('light'))
+  })
+  page.on('request', (request) => {
+    const { pathname: path, searchParams } = new URL(request.url())
+    if (request.method() === 'POST' && /^\/v1\/catalog\/workspaces\/[^/]+\/libraries$/.test(path)) {
+      writes.push({ path, body: request.postDataJSON() })
+    }
+    if (
+      path === '/v1/iam/context' &&
+      request.method() === 'GET' &&
+      searchParams.has('activeLibraryId')
+    ) {
+      pinnedReads.push({
+        workspaceId: searchParams.get('activeWorkspaceId'),
+        libraryId: searchParams.get('activeLibraryId'),
+      })
+    }
+  })
+  const issues = watchBrowserIssues(page)
+  await openMockedApp(page, '/admin/libraries', {
+    authenticated: true,
+    telemetryConsent: 'denied',
+    libraries,
+    libraryQueue: libraryGrid,
+    // The workspace was added after the initial bootstrap sample.
+    workspaces: [workspaces[0]!],
+    catalogWorkspaces: workspaces,
+    libraryCreation: created,
+  })
+  await page.getByRole('button', { name: 'New library', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Create a library' })
+  await dialog.getByRole('combobox', { name: 'Workspace' }).selectOption(target.id)
+  await dialog.getByRole('textbox', { name: 'Library name' }).fill(name)
+  await dialog.getByRole('button', { name: 'Create library' }).click()
+
+  await expect(dialog).toBeHidden()
+  await expect(page.locator('.context-switcher')).toContainText(name)
+  expect(pinnedReads).toEqual([{ workspaceId: target.id, libraryId: created.id }])
+  expect(writes).toEqual([
+    { path: `/v1/catalog/workspaces/${target.id}/libraries`, body: { displayName: name } },
+  ])
+  await page.screenshot({ path: testInfo.outputPath('created-library-selected.png') })
+  await issues.assertClean()
+})
+
 async function verifyCostFacet(page: Page, testInfo: TestInfo) {
   const label = '≥ EUR 1.23 · 3 unpriced calls'
   await page.getByRole('button', { name: 'Column Cost: sort and filter' }).click()

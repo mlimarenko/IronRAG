@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { Query } from './generated'
-import { queryApi } from './query'
+import { AssistantTurnFailedError, AssistantTurnOutcomeUnknownError, queryApi } from './query'
 import {
-  markSessionSignedIn,
+  syncSessionIdentity,
   markSessionSignedOut,
   subscribeToSessionExpired,
 } from './sessionLifecycle'
@@ -50,7 +50,7 @@ function streamWithBackendFailureEvent(): ReadableStream<Uint8Array> {
         new TextEncoder().encode(
           ACTIVITY_FRAME +
             'event: assistant_turn\n' +
-            'data: {"type":"failed","message":"Error in input stream"}\n\n',
+            'data: {"type":"failed","code":"internal","message":"Error in input stream"}\n\n',
         ),
       )
       controller.close()
@@ -58,10 +58,7 @@ function streamWithBackendFailureEvent(): ReadableStream<Uint8Array> {
   })
 }
 
-function turnStreamResponse(
-  body: ReadableStream<Uint8Array>,
-  executionId: string | null = EXECUTION_ID,
-): Response {
+function turnStreamResponse(body: BodyInit, executionId: string | null = EXECUTION_ID): Response {
   return new Response(body, {
     headers: executionId ? { [QUERY_EXECUTION_HEADER]: executionId } : {},
     status: 200,
@@ -272,8 +269,8 @@ describe('queryApi.createTurnStream', () => {
       .spyOn(Query, 'getQueryExecution')
       .mockResolvedValue(completedExecution({ conversationId: OTHER_SESSION_ID }) as never)
 
-    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toThrow(
-      'opaque transport interruption',
+    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toBeInstanceOf(
+      AssistantTurnOutcomeUnknownError,
     )
     expect(getExecution).toHaveBeenCalledTimes(1)
   })
@@ -286,8 +283,8 @@ describe('queryApi.createTurnStream', () => {
       completedExecution({ executionId: OTHER_EXECUTION_ID }) as never,
     )
 
-    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toThrow(
-      'opaque transport interruption',
+    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toBeInstanceOf(
+      AssistantTurnOutcomeUnknownError,
     )
   })
 
@@ -299,8 +296,8 @@ describe('queryApi.createTurnStream', () => {
       completedExecution({ requestTurnObjectId: OTHER_TURN_ID }) as never,
     )
 
-    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toThrow(
-      'opaque transport interruption',
+    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toBeInstanceOf(
+      AssistantTurnOutcomeUnknownError,
     )
   })
 
@@ -312,26 +309,55 @@ describe('queryApi.createTurnStream', () => {
       completedExecution({ responseExecutionId: OTHER_EXECUTION_ID }) as never,
     )
 
-    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toThrow(
-      'opaque transport interruption',
+    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toBeInstanceOf(
+      AssistantTurnOutcomeUnknownError,
     )
   })
 
-  it('does not present a durable turn that ended without an answer as recovered', async () => {
+  it('recovers the terminal verification failure only from the accepted execution', async () => {
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(turnStreamResponse(streamThatFailsBeforeActivity()))
+    const getExecution = vi.spyOn(Query, 'getQueryExecution').mockResolvedValue(
+      executionDetail({
+        executionId: EXECUTION_ID,
+        failureCode: 'query_answer_unverified',
+        lifecycleState: 'failed',
+      }) as never,
+    )
+
+    const outcome = queryApi.createTurnStream(SESSION_ID, 'Question')
+    await expect(outcome).rejects.toBeInstanceOf(AssistantTurnFailedError)
+    await expect(outcome).rejects.toMatchObject({ code: 'query_answer_unverified' })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(getExecution).toHaveBeenCalledExactlyOnceWith({
+      path: { executionId: EXECUTION_ID },
+      signal: expect.any(AbortSignal),
+    })
+  })
+
+  it.each([
+    ['another failure code', { failureCode: 'knowledge_not_ready' }],
+    ['another session', { conversationId: OTHER_SESSION_ID }],
+    ['another execution', { executionId: OTHER_EXECUTION_ID }],
+    ['an unlinked request turn', { requestTurnObjectId: OTHER_TURN_ID }],
+    ['a linked response turn', { responseTurnId: RESPONSE_TURN_ID }],
+    ['a canceled execution', { lifecycleState: 'canceled' }],
+  ])('does not claim a recovered verification failure with %s', async (_label, overrides) => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       turnStreamResponse(streamThatFailsBeforeActivity()),
     )
     const getExecution = vi.spyOn(Query, 'getQueryExecution').mockResolvedValue(
       executionDetail({
         executionId: EXECUTION_ID,
-        failureCode: 'knowledge_not_ready',
+        failureCode: 'query_answer_unverified',
         lifecycleState: 'failed',
-        requestTurnId: REQUEST_TURN_ID,
+        ...overrides,
       }) as never,
     )
 
-    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toThrow(
-      'opaque transport interruption',
+    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toBeInstanceOf(
+      AssistantTurnOutcomeUnknownError,
     )
     // A terminal failure is final: no polling until the recovery budget ends.
     expect(getExecution).toHaveBeenCalledTimes(1)
@@ -347,8 +373,8 @@ describe('queryApi.createTurnStream', () => {
       .mockResolvedValueOnce(wrongRole as never)
       .mockResolvedValueOnce(completedExecution({ answer: ' ' }) as never)
     for (let i = 0; i < 2; i++) {
-      await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toThrow(
-        'opaque transport interruption',
+      await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toBeInstanceOf(
+        AssistantTurnOutcomeUnknownError,
       )
     }
   })
@@ -387,8 +413,8 @@ describe('queryApi.createTurnStream', () => {
     )
     const getExecution = vi.spyOn(Query, 'getQueryExecution')
 
-    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toThrow(
-      'opaque transport interruption',
+    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toBeInstanceOf(
+      AssistantTurnOutcomeUnknownError,
     )
     expect(getExecution).not.toHaveBeenCalled()
   })
@@ -408,6 +434,26 @@ describe('queryApi.createTurnStream', () => {
     expect(getExecution).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['plain text', () => 'Service unavailable'],
+    ['an unreadable body', streamThatFailsBeforeActivity],
+  ])('keeps a pre-stream 503 with %s', async (_description, body) => {
+    const send = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(body(), {
+        headers: { 'Content-Type': 'text/plain' },
+        status: 503,
+      }),
+    )
+    const getExecution = vi.spyOn(Query, 'getQueryExecution')
+
+    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 503,
+    })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(getExecution).not.toHaveBeenCalled()
+  })
+
   it('ends the assistant stream through the session lifecycle when the session died', async () => {
     // The SSE turn is a hand-rolled fetch, so it does not pass through the
     // generated client's interceptor. It must still report the dead session,
@@ -422,12 +468,15 @@ describe('queryApi.createTurnStream', () => {
     const getExecution = vi.spyOn(Query, 'getQueryExecution')
     const expired = vi.fn()
     const unsubscribe = subscribeToSessionExpired(expired)
-    markSessionSignedIn()
+    syncSessionIdentity('principal-1')
 
     try {
       await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toMatchObject({
         status: 401,
       })
+      // This mock refuses every request, the identity confirmation included,
+      // so the session ends once that answer lands.
+      await new Promise((resolve) => setTimeout(resolve, 0))
       expect(expired).toHaveBeenCalledTimes(1)
       expect(getExecution).not.toHaveBeenCalled()
     } finally {
@@ -445,6 +494,135 @@ describe('queryApi.createTurnStream', () => {
     await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toThrow(
       'Error in input stream',
     )
+    expect(getExecution).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['unknown event', '{}', '\n\n'],
+    ['failure missing its code', '{"type":"failed","message":"error"}', '\n\n'],
+    ['failure with an invalid message at EOF', '{"type":"failed","code":"internal"}', ''],
+    ['incomplete completion', '{"type":"completed","detail":{"execution":{}}}', '\n\n'],
+  ])('does not report a terminal failure for a malformed frame: %s', async (_name, data, end) => {
+    const send = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(turnStreamResponse(`data: ${data}${end}`, null))
+    const getExecution = vi.spyOn(Query, 'getQueryExecution')
+
+    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toBeInstanceOf(
+      AssistantTurnOutcomeUnknownError,
+    )
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(getExecution).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['an unrecognized frame', {}],
+    ['an incomplete execution', { type: 'completed', detail: { execution: {} } }],
+    [
+      'missing evidence collections',
+      { type: 'completed', detail: { execution: completedExecution().data.execution } },
+    ],
+    [
+      'a prepared citation without its paths',
+      {
+        type: 'completed',
+        detail: { ...completedExecution().data, preparedSegmentReferences: [{}] },
+      },
+    ],
+    [
+      'an invalid accepted timestamp',
+      {
+        type: 'completed',
+        detail: {
+          ...completedExecution().data,
+          runtimeSummary: { ...completedExecution().data.runtimeSummary, acceptedAt: 'not-a-date' },
+        },
+      },
+    ],
+  ])('can recover the accepted execution after %s', async (_name, event) => {
+    const send = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(turnStreamResponse(`data: ${JSON.stringify(event)}\n\n`))
+    const getExecution = vi
+      .spyOn(Query, 'getQueryExecution')
+      .mockResolvedValue(completedExecution() as never)
+
+    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).resolves.toMatchObject({
+      responseTurn: { contentText: 'Answer' },
+    })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(getExecution).toHaveBeenCalledExactlyOnceWith({
+      path: { executionId: EXECUTION_ID },
+      signal: expect.any(AbortSignal),
+    })
+  })
+
+  it.each([
+    ['missing collections', { chunkReferences: null }],
+    ['a prepared citation without its paths', { preparedSegmentReferences: [{}] }],
+    [
+      'a clarification without provenance',
+      { clarification: { required: true, answerCandidates: [{}] } },
+    ],
+    [
+      'an invalid completion timestamp',
+      {
+        runtimeSummary: { ...completedExecution().data.runtimeSummary, completedAt: 'not-a-date' },
+      },
+    ],
+    [
+      'an invalid response timestamp',
+      { responseTurn: { ...completedExecution().data.responseTurn, createdAt: 'not-a-date' } },
+    ],
+  ])(
+    'keeps the outcome unconfirmed when the linked GET has %s',
+    async (_name, malformedEvidence) => {
+      const send = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(turnStreamResponse('data: {"type":"completed","detail":{}}\n\n'))
+      const { data } = completedExecution()
+      const getExecution = vi
+        .spyOn(Query, 'getQueryExecution')
+        .mockResolvedValue({ data: { ...data, ...malformedEvidence } } as never)
+
+      await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).rejects.toBeInstanceOf(
+        AssistantTurnOutcomeUnknownError,
+      )
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(getExecution).toHaveBeenCalledExactlyOnceWith({
+        path: { executionId: EXECUTION_ID },
+        signal: expect.any(AbortSignal),
+      })
+    },
+  )
+
+  it('returns a valid stream completion without fetching it again', async () => {
+    const data = {
+      ...completedExecution().data,
+      preparedSegmentReferences: [
+        {
+          segmentId: 'manual-section',
+          blockKind: 'heading',
+          headingTrail: ['Manual', 'Setup'],
+          sectionPath: ['Setup'],
+          rank: 1,
+          score: 0.93,
+          sourceAccess: {
+            kind: 'stored_document',
+            href: '/v1/content/documents/synthetic/original?revisionId=synthetic-revision',
+          },
+        },
+      ],
+    }
+    const send = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(
+        turnStreamResponse(`data: ${JSON.stringify({ type: 'completed', detail: data })}\n\n`),
+      )
+    const getExecution = vi.spyOn(Query, 'getQueryExecution')
+
+    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).resolves.toEqual(data)
+    expect(send).toHaveBeenCalledTimes(1)
     expect(getExecution).not.toHaveBeenCalled()
   })
 })

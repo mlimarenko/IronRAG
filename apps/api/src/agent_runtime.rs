@@ -14,6 +14,7 @@ pub mod trace;
 use std::sync::Arc;
 
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use default_policy::{DefaultRuntimePolicy, DefaultRuntimePolicyRules};
 use executor::RuntimeExecutor;
@@ -68,12 +69,19 @@ impl AgentRuntime {
         &self,
         pool: &PgPool,
         request: &RuntimeTaskRequest<T>,
+        parent_runtime_execution_id: Option<Uuid>,
     ) -> Result<executor::RuntimeExecutionSession, executor::RuntimeExecutionError>
     where
         T: task::RuntimeTask,
     {
         let session = self.executor.seed_session(request).await?;
-        persistence::create_runtime_execution(pool, &session.execution).await.map_err(|error| {
+        persistence::create_runtime_execution(
+            pool,
+            &session.execution,
+            parent_runtime_execution_id,
+        )
+        .await
+        .map_err(|error| {
             executor::RuntimeExecutionError::InvalidTaskSpec(format!(
                 "failed to persist runtime execution {}: {error}",
                 session.execution.id

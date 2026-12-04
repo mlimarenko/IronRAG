@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   Building2,
   ExternalLink,
-  LoaderCircle,
   Plus,
   RefreshCw,
   SearchX,
@@ -24,7 +23,17 @@ import { formatRelative } from '@/shared/format'
 import { deliveryStateLabel, webhookEventLabel } from '@/shared/lib/enumLabels'
 import { errorMessage } from '@/shared/lib/errorMessage'
 import { screenPhase } from '@/shared/lib/screenPhase'
-import { Badge, Button, Drawer, ErrorState, Modal, PageHeader, Panel, SearchBox } from '@/shared/ui'
+import {
+  Badge,
+  Button,
+  Drawer,
+  ErrorState,
+  LoadingState,
+  Modal,
+  PageHeader,
+  Panel,
+  SearchBox,
+} from '@/shared/ui'
 import { useWebhookMutations } from './api/webhooks'
 import {
   DELIVERY_STATES,
@@ -183,12 +192,7 @@ function WebhookEditor({
         </>
       }
     >
-      {detailPhase === 'loading' && (
-        <div className="state-card aicfg-loading-state">
-          <LoaderCircle className="spin" size={22} />
-          <strong>{t('common.loading')}</strong>
-        </div>
-      )}
+      {detailPhase === 'loading' && <LoadingState />}
       {detailPhase === 'error' && (
         <div className="state-card state-card--error">
           <AlertTriangle size={22} />
@@ -455,12 +459,7 @@ function DeliveryDrawer({
           <RefreshCw size={14} />
         </Button>
       </div>
-      {deliveriesPhase === 'loading' && (
-        <div className="state-card aicfg-loading-state">
-          <LoaderCircle className="spin" size={22} />
-          <strong>{t('common.loading')}</strong>
-        </div>
-      )}
+      {deliveriesPhase === 'loading' && <LoadingState />}
       {deliveriesPhase === 'error' && (
         <div className="state-card state-card--error">
           <AlertTriangle size={22} />
@@ -604,16 +603,12 @@ export default function WebhooksAdmin() {
           </Button>
         }
       />
-      {listPhase === 'loading' && (
-        <div className="state-card aicfg-loading-state">
-          <LoaderCircle className="spin" size={22} />
-          <strong>{t('common.loading')}</strong>
-        </div>
-      )}
+      {listPhase === 'loading' && <LoadingState />}
       {listPhase === 'error' && (
         <ErrorState
           title={t('admin.webhooks.loadFailed')}
           onRetry={() => void subscriptionsQuery.refetch()}
+          retrying={subscriptionsQuery.isFetching}
         />
       )}
       {listPhase === 'ready' && (

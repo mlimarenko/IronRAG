@@ -27,7 +27,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{McpJsonRpcResponse, error_response, session, tools};
+use super::{GROUNDED_REPAIR_META_KEY, McpJsonRpcResponse, error_response, session, tools};
 use crate::{app::state::AppState, interfaces::http::auth::AuthContext};
 
 /// Absolute lifetime of one externally-issued tool call. The execution owner
@@ -145,15 +145,12 @@ enum McpDistributedCancelPollOutcome {
     CoordinationUnavailable,
 }
 
-/// The execution half of one `tools/call`: the pending response the caller
-/// waits on, the relative deadline that bounds it, and whether the tool writes
-/// durable state (IRG-203 SITE-5). Carrying these together keeps the
-/// registration, distributed-lease and spawn wiring from repeating the same
-/// argument tuple, and gives the mutating/non-mutating split a single type.
+/// The response future is created with the owned registration's cancellation
+/// signal. The reply deadline does not cancel durable state writes.
 pub(super) struct McpToolCallDispatch<F> {
     pub(super) response_id: Value,
-    pub(super) response_future: F,
-    pub(super) deadline: Duration,
+    pub(super) make_response: F,
+    pub(super) reply_deadline: tokio::time::Instant,
     pub(super) mutating: bool,
 }
 
@@ -190,22 +187,22 @@ impl<F> McpRegisteredToolCall<F>
 where
     F: Future<Output = McpJsonRpcResponse> + Send + 'static,
 {
-    /// Builds the registration-free half from a dispatch plus the already
-    /// fixed absolute `deadline_at` (computed by the admission path before the
-    /// lease is taken, so Redis latency cannot extend the bound).
-    fn from_dispatch(
+    fn from_dispatch<D>(
         registration: McpInFlightToolCallRegistration,
         distributed_lease: Option<McpDistributedToolCallLease>,
-        dispatch: McpToolCallDispatch<F>,
-        deadline_at: tokio::time::Instant,
+        dispatch: McpToolCallDispatch<D>,
         sender: oneshot::Sender<McpJsonRpcResponse>,
-    ) -> Self {
+    ) -> Self
+    where
+        D: FnOnce(CancellationToken) -> F,
+    {
+        let response_future = (dispatch.make_response)(registration.cancellation.clone());
         Self {
             registration,
             distributed_lease,
             response_id: dispatch.response_id,
-            response_future: dispatch.response_future,
-            deadline_at,
+            response_future,
+            deadline_at: dispatch.reply_deadline,
             sender,
             mutating: dispatch.mutating,
             caller: crate::shared::provider_http::current_dispatch_caller(),
@@ -683,6 +680,22 @@ fn tool_call_deadline_error_response(response_id: Value) -> McpJsonRpcResponse {
     )
 }
 
+fn enforce_repair_offer_reply_deadline(
+    mut response: McpJsonRpcResponse,
+    deadline_at: tokio::time::Instant,
+) -> McpJsonRpcResponse {
+    let has_offer = response
+        .result
+        .as_ref()
+        .and_then(|result| result.get("_meta"))
+        .and_then(|meta| meta.get(GROUNDED_REPAIR_META_KEY))
+        .is_some();
+    if has_offer && tokio::time::Instant::now() >= deadline_at {
+        return tool_call_deadline_error_response(response.id.take().unwrap_or(Value::Null));
+    }
+    response
+}
+
 fn tool_call_panic_error_response(response_id: Value) -> McpJsonRpcResponse {
     error_response(
         Some(response_id),
@@ -707,7 +720,7 @@ where
         registry,
         key,
         response_id,
-        response_future,
+        move |_| response_future,
         deadline,
         false,
     )
@@ -718,16 +731,17 @@ where
 /// [`start_distributed_bounded_mcp_tool_call`], so a test exercises the real
 /// detach-and-hold-admission wiring rather than re-deriving it.
 #[cfg(test)]
-pub(super) fn start_bounded_mcp_tool_call_with_mutation<F>(
+pub(super) fn start_bounded_mcp_tool_call_with_mutation<F, D>(
     registry: Arc<McpInFlightToolCallRegistry>,
     key: McpInFlightRequestKey,
     response_id: Value,
-    response_future: F,
+    make_response: D,
     deadline: Duration,
     mutating: bool,
 ) -> oneshot::Receiver<McpJsonRpcResponse>
 where
     F: Future<Output = McpJsonRpcResponse> + Send + 'static,
+    D: FnOnce(CancellationToken) -> F,
 {
     let (sender, receiver) = oneshot::channel();
     let registration = match registry.try_register(key) {
@@ -737,23 +751,27 @@ where
             return receiver;
         }
     };
-    let deadline_at = tokio::time::Instant::now() + deadline;
     McpRegisteredToolCall::from_dispatch(
         registration,
         None,
-        McpToolCallDispatch { response_id, response_future, deadline, mutating },
-        deadline_at,
+        McpToolCallDispatch {
+            response_id,
+            make_response,
+            reply_deadline: tokio::time::Instant::now() + deadline,
+            mutating,
+        },
         sender,
     )
     .spawn();
     receiver
 }
 
-pub(super) async fn start_distributed_bounded_mcp_tool_call<F>(
-    admission: McpDistributedToolCallAdmission<F>,
+pub(super) async fn start_distributed_bounded_mcp_tool_call<F, D>(
+    admission: McpDistributedToolCallAdmission<D>,
 ) -> oneshot::Receiver<McpJsonRpcResponse>
 where
     F: Future<Output = McpJsonRpcResponse> + Send + 'static,
+    D: FnOnce(CancellationToken) -> F,
 {
     let McpDistributedToolCallAdmission { registry, redis, key, dispatch } = admission;
     let (sender, receiver) = oneshot::channel();
@@ -764,23 +782,17 @@ where
             return receiver;
         }
     };
-    let deadline_at = tokio::time::Instant::now() + dispatch.deadline;
+    let remaining = dispatch.reply_deadline.saturating_duration_since(tokio::time::Instant::now());
     let lease = McpDistributedToolCallLease::new(redis, &key, registration.generation);
     let admission = tokio::time::timeout(
-        MCP_TOOL_CALL_COORDINATION_TIMEOUT.min(dispatch.deadline),
-        lease.try_acquire(dispatch.deadline),
+        MCP_TOOL_CALL_COORDINATION_TIMEOUT.min(remaining),
+        lease.try_acquire(remaining),
     )
     .await;
     match mcp_distributed_admission_resolution(&admission) {
         McpDistributedAdmissionResolution::Owned => {
-            McpRegisteredToolCall::from_dispatch(
-                registration,
-                Some(lease),
-                dispatch,
-                deadline_at,
-                sender,
-            )
-            .spawn();
+            McpRegisteredToolCall::from_dispatch(registration, Some(lease), dispatch, sender)
+                .spawn();
         }
         McpDistributedAdmissionResolution::Duplicate => {
             drop(registration);
@@ -923,10 +935,17 @@ where
             let panic_response_id = response_id.clone();
             let deadline_response_id = response_id.clone();
             let coordination_response_id = response_id;
-            let (terminal_response, detached_dispatch) = {
-                let distributed_cancel = wait_for_distributed_cancel(distributed_lease.as_ref());
+            {
+                let distributed_cancel = async {
+                    let outcome = wait_for_distributed_cancel(distributed_lease.as_ref()).await;
+                    if outcome == McpDistributedCancelWaitOutcome::Cancelled {
+                        cancellation.cancel();
+                    }
+                    outcome
+                }
+                .fuse();
                 tokio::pin!(distributed_cancel);
-                if mutating {
+                let (terminal_response, detached_dispatch) = if mutating {
                     // IRG-203 SITE-5: a mutating dispatch writes durable rows and
                     // must not be cancelled by the bounded `tools/call` deadline.
                     // Spawn it detached and keep its join handle in this outer
@@ -979,23 +998,21 @@ where
                         }
                     };
                     (terminal_response, None)
+                };
+                if let Some(response) = terminal_response {
+                    // A late join must not publish authority to start a repair.
+                    let _ = sender.send(enforce_repair_offer_reply_deadline(response, deadline_at));
                 }
-            };
-            if let Some(response) = terminal_response {
-                let _ = sender.send(response);
-            }
-            if let Some(dispatch) = detached_dispatch
-                && !dispatch.is_finished()
-            {
-                // IRG-203 SITE-5 residual-free path: the terminal response has
-                // been sent, but the detached mutation still owns this
-                // request id. Hold the distributed lease and the in-process
-                // registration until it reaches a terminal state, so a
-                // same-request-id retry after `tool_call_deadline_exceeded`
-                // cannot be admitted concurrently and apply the mutation
-                // twice. The lease's Redis TTL remains the outer bound if the
-                // mutation itself never returns.
-                let _ = dispatch.await;
+                if let Some(mut dispatch) = detached_dispatch
+                    && !dispatch.is_finished()
+                {
+                    // Hold ownership until durable work settles, and keep watching
+                    // for remote cancellation even after a reply deadline.
+                    tokio::select! {
+                        _ = &mut distributed_cancel => { let _ = dispatch.await; }
+                        _ = &mut dispatch => {}
+                    }
+                }
             }
             if let Some(lease) = distributed_lease {
                 match tokio::time::timeout(MCP_TOOL_CALL_COORDINATION_TIMEOUT, lease.release())

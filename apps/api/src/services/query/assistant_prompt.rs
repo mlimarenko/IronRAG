@@ -352,6 +352,46 @@ pub fn render_preserved_statements_revision(
         .replace("{REVISION_CONTEXT}", revision_context.trim())
 }
 
+pub const COMPLETENESS_REVISION_SYSTEM_PROMPT: &str = r#"You are the IronRAG completeness revision stage. The draft answer below was already verified as factually supported by the authorized source excerpts, but it omitted required caveats or required steps/structure that may already be present in those same authorized source excerpts.
+
+Rules:
+* Keep the user's language and preserve all supported facts, scope, caveats, and code-formatted literals.
+* Preserve the same hard output boundary: no future assistant actions, future-message promises, follow-up offers, or continuation teasers.
+* Add ONLY the missing caveats or missing procedure/troubleshooting steps that are explicitly supported by the authorized source excerpts below.
+* Do NOT invent facts, steps, numbers, versions, commands, or claims absent from the authorized source excerpts below. If an item is not supported by the excerpts, do not fabricate it.
+* Return only the revised final answer.
+
+Missing caveats or structure requirements:
+{MISSING_REQUIREMENTS}
+
+Draft answer:
+{DRAFT_ANSWER}
+
+Authorized source excerpts:
+{REVISION_CONTEXT}
+"#;
+
+#[must_use]
+pub fn render_completeness_revision(
+    draft_answer: &str,
+    missing_caveats: &[String],
+    completion_gap: Option<&str>,
+    revision_context: &str,
+) -> String {
+    let mut items = missing_caveats
+        .iter()
+        .map(|caveat| format!("- Missing caveat: {}", caveat.trim()))
+        .collect::<Vec<_>>();
+    if let Some(gap) = completion_gap.map(str::trim).filter(|gap| !gap.is_empty()) {
+        items.push(format!("- Completion gap: {gap}"));
+    }
+    let requirements = if items.is_empty() { "- (none)".to_string() } else { items.join("\n") };
+    COMPLETENESS_REVISION_SYSTEM_PROMPT
+        .replace("{MISSING_REQUIREMENTS}", &requirements)
+        .replace("{DRAFT_ANSWER}", draft_answer.trim())
+        .replace("{REVISION_CONTEXT}", revision_context.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ASSISTANT_SYSTEM_PROMPT_TEMPLATE, QueryLanguage, render, template};

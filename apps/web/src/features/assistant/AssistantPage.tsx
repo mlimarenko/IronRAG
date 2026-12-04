@@ -1,37 +1,19 @@
-import {
-  AlertTriangle,
-  Bug,
-  FileText,
-  MessageSquarePlus,
-  PanelLeft,
-  Send,
-  Sparkles,
-} from 'lucide-react'
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-} from 'react'
+import { AlertTriangle, Bug, FileText, MessageSquarePlus, PanelLeft, Send } from 'lucide-react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 
 import { useLibraryDeepLink } from '@/shared/hooks/useLibraryDeepLink'
-import { useWindowWidth } from '@/shared/hooks/useWindowWidth'
 
 import { usePreferences } from '@/app/preferences-context'
-import { ASSISTANT_DEBUG_WIDTH_MAX, ASSISTANT_DEBUG_WIDTH_MIN } from '@/app/PreferencesContext'
 // The assistant must use the labels maintained by the AI configuration feature.
 // eslint-disable-next-line no-restricted-imports
 import { purposeLabel } from '@/features/admin/model/aiConfig'
-import { countDistinctSources } from '@/features/assistant/components/assistant-page/assistantPageState'
+import { countAvailableEvidenceRecords } from '@/features/assistant/components/assistant-page/assistantPageState'
 import { useAssistantSession } from '@/features/assistant/components/assistant-page/useAssistantSession'
 import { useCan } from '@/shared/auth/useCan'
 import { useApp } from '@/shared/contexts/app-context'
-import { Button, Drawer, PageHeader, PanelResizer } from '@/shared/ui'
+import { ActionGroup, Button, Drawer, PageHeader, ScreenState } from '@/shared/ui'
 import type { AssistantMessage } from '@/shared/types'
 
 import { DebugPanel } from './DebugPanel'
@@ -39,14 +21,31 @@ import { EvidenceDrawer } from './EvidenceDrawer'
 import { MessageBubble } from './MessageBubble'
 import { SessionRail } from './SessionRail'
 
-function latestExecutionId(messages: readonly AssistantMessage[]): string | null {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    if (!message) continue
-    if (message.role === 'user' || !message.content.trim()) return null
-    if (message.executionId) return message.executionId
-  }
-  return null
+function latestInspectorTarget(messages: readonly AssistantMessage[]): {
+  executionId: string | null
+  evidence: NonNullable<AssistantMessage['evidence']> | null
+} {
+  const last = messages.at(-1)
+  if (!last || last.role === 'user') return { executionId: null, evidence: null }
+  // A submission whose result is unconfirmed has no durable execution to show,
+  // and opening an older turn's details beside it would mislabel that data.
+  if (last.outcomeUnconfirmed === true) return { executionId: null, evidence: null }
+  // A hydrated failure carries no answer text but still names its execution.
+  // A turn with neither text nor a failure marker is still pending.
+  const terminal = last.content.trim().length > 0 || Boolean(last.failureCode)
+  if (!terminal || !last.executionId) return { executionId: null, evidence: null }
+  return { executionId: last.executionId, evidence: last.evidence ?? null }
+}
+
+type AssistantPanel =
+  | { kind: 'history' }
+  | { kind: 'details'; executionId: string }
+  | { kind: 'sources'; messageId: string }
+
+type ComposerState = {
+  scope: string | null
+  value: string
+  error?: string
 }
 
 export default function AssistantPage() {
@@ -70,11 +69,13 @@ export default function AssistantPage() {
     t,
   })
   const composerScope = activeLibrary?.id ?? null
-  const [composerState, setComposerState] = useState(() => ({
+  const [composerState, setComposerState] = useState<ComposerState>(() => ({
     scope: composerScope,
     value: params.get('prompt') ?? '',
   }))
   const composer = composerState.scope === composerScope ? composerState.value : ''
+  const composerError = composerState.scope === composerScope ? composerState.error : undefined
+  const composerErrorId = useId()
   const setComposer = useCallback(
     (value: string) => setComposerState({ scope: composerScope, value }),
     [composerScope],
@@ -120,55 +121,49 @@ export default function AssistantPage() {
   useLayoutEffect(() => {
     resizeComposer()
   }, [composer, resizeComposer])
-  const [evidenceMessageId, setEvidenceMessageId] = useState<string | null>(null)
-  const [evidenceOpen, setEvidenceOpen] = useState(false)
-  const [sessionsOpen, setSessionsOpen] = useState(false)
-  const [debugOpen, setDebugOpen] = useState(false)
+  const [panel, setPanel] = useState<AssistantPanel | null>(null)
+  const closePanel = (kind: AssistantPanel['kind']) =>
+    setPanel((current) => (current?.kind === kind ? null : current))
   const scrollRef = useRef<HTMLDivElement>(null)
-  const prompts = [
-    t('assistant.promptOverview'),
-    t('assistant.promptThemes'),
-    t('assistant.promptQuestions'),
-    t('assistant.promptChanges'),
-  ]
+  const followLatest = useRef(true)
+  const previousSession = useRef(assistant.activeSession)
   const canManageSessions = can('library.edit')
+  const canConfigureAi = can('ai.configure')
   const canDebug = isAdmin || preferences.devMode
-  const windowWidth = useWindowWidth()
-  const debugVisible = canDebug && debugOpen
-  // A width stored on a 4K screen must not swallow a laptop's chat column, so
-  // the stored value is clamped against the window it is being applied in.
-  const debugWidthMax = Math.max(
-    ASSISTANT_DEBUG_WIDTH_MIN,
-    Math.min(ASSISTANT_DEBUG_WIDTH_MAX, Math.round(windowWidth * 0.6)),
-  )
-  const debugWidth = Math.min(
-    Math.max(preferences.assistantDebugWidth, ASSISTANT_DEBUG_WIDTH_MIN),
-    debugWidthMax,
-  )
-  const executionId = useMemo(() => latestExecutionId(assistant.messages), [assistant.messages])
-  const selectedEvidence = useMemo(
-    () => assistant.messages.find((message) => message.id === evidenceMessageId)?.evidence ?? null,
-    [assistant.messages, evidenceMessageId],
-  )
+  const inspector = useMemo(() => latestInspectorTarget(assistant.messages), [assistant.messages])
+  const executionId = inspector.executionId
+  const sessionsOpen = panel?.kind === 'history'
+  const debugVisible = canDebug && panel?.kind === 'details' && panel.executionId === executionId
+  // Async debug state can land after the selection changed; render it only when
+  // it describes the same terminal execution in the same library.
+  const inspectorContext =
+    assistant.debugContext &&
+    assistant.debugContext.executionId === executionId &&
+    assistant.debugContext.libraryId === activeLibrary?.id
+      ? assistant.debugContext
+      : null
+  const selectedEvidence =
+    panel?.kind === 'sources'
+      ? (assistant.messages.find((message) => message.id === panel.messageId)?.evidence ?? null)
+      : null
   const activeSessionTitle = useMemo(() => {
-    if (!assistant.activeSession) return activeLibrary?.name ?? t('assistant.newDialog')
+    if (!assistant.activeSession) return t('assistant.title')
     return (
       assistant.sessions.find((session) => session.id === assistant.activeSession)?.title ||
       t('assistant.newDialog')
     )
-  }, [activeLibrary?.name, assistant.activeSession, assistant.sessions, t])
+  }, [assistant.activeSession, assistant.sessions, t])
   const lastMessage = assistant.messages.at(-1)
-  const scrollSignature = `${assistant.messages.length}:${lastMessage?.content.length ?? 0}:${lastMessage?.activityEvents?.length ?? 0}`
+  const scrollSignature = `${assistant.messages.length}:${lastMessage?.id ?? ''}:${lastMessage?.content.length ?? 0}`
 
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      scrollRef.current?.scrollTo({
-        top: scrollRef.current.scrollHeight,
-        behavior: 'smooth',
-      })
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [scrollSignature])
+  useLayoutEffect(() => {
+    const list = scrollRef.current
+    if (previousSession.current !== assistant.activeSession) {
+      previousSession.current = assistant.activeSession
+      followLatest.current = true
+    }
+    if (list && followLatest.current) list.scrollTop = list.scrollHeight
+  }, [assistant.activeSession, scrollSignature])
 
   useEffect(() => {
     if (!debugVisible || !executionId) return
@@ -183,18 +178,24 @@ export default function AssistantPage() {
   }, [assistant, debugVisible, executionId])
 
   const send = useCallback(() => {
-    if (assistant.sendQuestion(composer)) setComposer('')
-  }, [assistant, composer, setComposer])
-
-  const retry = useCallback(() => {
-    const question = assistant.prepareRetry()
-    if (question) assistant.sendQuestion(question)
-  }, [assistant])
+    const clearedDraft: ComposerState = { scope: composerScope, value: '' }
+    if (
+      assistant.sendQuestion(composer, {
+        onSessionCreateFailure: (error) => {
+          setComposerState((current) => {
+            if (current.scope !== composerScope) return current
+            return { ...current, value: current === clearedDraft ? composer : current.value, error }
+          })
+        },
+      })
+    ) {
+      followLatest.current = true
+      setComposerState(clearedDraft)
+    }
+  }, [assistant, composer, composerScope])
 
   const showSources = useCallback((message: AssistantMessage) => {
-    if (!message.evidence) return
-    setEvidenceMessageId(message.id)
-    setEvidenceOpen(true)
+    if (message.evidence) setPanel({ kind: 'sources', messageId: message.id })
   }, [])
 
   const sessionRailProps = {
@@ -207,16 +208,15 @@ export default function AssistantPage() {
     search: assistant.sessionSearch,
     sessions: assistant.sessions,
     onDelete: assistant.deleteSession,
-    onNew: () => {
-      assistant.newSession()
-      setSessionsOpen(false)
-    },
     onRename: assistant.renameSession,
     onRetry: () => void assistant.refetchSessions(),
     onSearchChange: assistant.setSessionSearch,
     onSelect: (id: string) => {
       assistant.selectSession(id)
-      setSessionsOpen(false)
+      setComposerState((current) =>
+        current.error ? { scope: current.scope, value: current.value } : current,
+      )
+      closePanel('history')
     },
   }
 
@@ -243,7 +243,7 @@ export default function AssistantPage() {
           <AlertTriangle size={22} />
           <div>
             <strong>{t('assistant.queryNotReady')}</strong>
-            <p>{t('assistant.queryNotConfiguredHumanDesc')}</p>
+            {canConfigureAi && <p>{t('assistant.queryNotConfiguredHumanDesc')}</p>}
             {activeLibrary.missingBindingPurposes.length > 0 && (
               <p>
                 {activeLibrary.missingBindingPurposes
@@ -251,9 +251,11 @@ export default function AssistantPage() {
                   .join(', ')}
               </p>
             )}
-            <Button size="sm" onClick={() => navigate('/admin/ai')}>
-              {t('assistant.goToAdmin')}
-            </Button>
+            {canConfigureAi && (
+              <Button size="sm" onClick={() => navigate('/admin/ai')}>
+                {t('assistant.goToAdmin')}
+              </Button>
+            )}
           </div>
         </div>
       </>
@@ -276,101 +278,105 @@ export default function AssistantPage() {
   }
 
   return (
-    <div
-      className={`assistant-layout page-fill ${preferences.sessionRailCollapsed ? 'is-rail-collapsed' : ''} ${debugVisible ? 'has-debug' : ''}`}
-      // The width is stored per browser, so the grid reads it from here rather
-      // than from a stylesheet that cannot know it.
-      style={{ '--assistant-debug-width': `${debugWidth}px` } as CSSProperties}
-    >
-      <SessionRail {...sessionRailProps} />
+    <div className="assistant-layout page-fill">
       <section className="chat-surface">
-        <header className="chat-header">
-          <div className="chat-header__title">
-            <strong title={activeSessionTitle}>{activeSessionTitle}</strong>
-          </div>
-          <div className="chat-header__actions">
+        <header className="chat-toolbar">
+          <h1 className="chat-toolbar__title" title={activeSessionTitle}>
+            {activeSessionTitle}
+          </h1>
+          <Button
+            className="chat-toolbar__history"
+            size="sm"
+            variant="ghost"
+            aria-expanded={sessionsOpen}
+            aria-haspopup="dialog"
+            onClick={() => setPanel({ kind: 'history' })}
+          >
+            <PanelLeft size={16} />
+            {t('assistant.sessions')}
+          </Button>
+          <ActionGroup className="chat-toolbar__actions" align="end">
             <Button
-              className="mobile-session-trigger"
-              size="icon"
+              size="sm"
               variant="ghost"
-              aria-label={t('assistant.sessions')}
-              onClick={() => setSessionsOpen(true)}
-            >
-              <PanelLeft size={17} />
-            </Button>
-            <Button
-              className="mobile-session-trigger"
-              size="icon"
-              variant="ghost"
-              aria-label={t('assistant.newSession')}
               disabled={assistant.isExecuting || assistant.isSessionMutationPending}
-              onClick={sessionRailProps.onNew}
+              onClick={() => {
+                assistant.newSession()
+                setPanel(null)
+              }}
             >
-              <MessageSquarePlus size={17} />
+              <MessageSquarePlus size={16} />
+              {t('assistant.newSession')}
             </Button>
-            {preferences.sessionRailCollapsed && (
+            {canDebug && executionId !== null && (
               <Button
-                className="desktop-session-trigger"
                 size="icon"
-                variant="ghost"
-                aria-label={t('assistant.expandSessions')}
-                onClick={() => preferences.setSessionRailCollapsed(false)}
-              >
-                <PanelLeft size={17} />
-              </Button>
-            )}
-            {canDebug && (
-              <Button
-                size="sm"
                 variant={debugVisible ? 'secondary' : 'ghost'}
-                disabled={executionId === null}
-                title={executionId === null ? t('assistant.debugInspectorEmpty') : undefined}
-                onClick={() => setDebugOpen((open) => !open)}
+                aria-label={t('assistant.debug')}
+                aria-expanded={debugVisible}
+                aria-haspopup="dialog"
+                title={t('assistant.debug')}
+                onClick={() => setPanel({ kind: 'details', executionId })}
               >
-                <Bug size={14} />
-                {t('assistant.debug')}
+                <Bug size={16} />
               </Button>
             )}
-          </div>
+          </ActionGroup>
         </header>
-        <div className="message-list" ref={scrollRef}>
-          {assistant.messages.length === 0 ? (
-            <div className="assistant-empty">
-              <span>
-                <Sparkles size={24} />
-              </span>
-              <h2>{t('assistant.emptyTitle')}</h2>
-              <p>{t('assistant.subtitle')}</p>
-              <div>
-                {prompts.map((prompt) => (
-                  <button type="button" key={prompt} onClick={() => setComposer(prompt)}>
-                    {prompt}
-                  </button>
-                ))}
-              </div>
+        <div
+          className="message-list"
+          ref={scrollRef}
+          onScroll={({ currentTarget: list }) => {
+            followLatest.current = list.scrollHeight - list.clientHeight - list.scrollTop <= 48
+          }}
+        >
+          {assistant.sessionLoading ||
+          assistant.sessionLoadError ||
+          assistant.messages.length === 0 ? (
+            <div className="chat-empty">
+              <ScreenState
+                scenario={
+                  assistant.sessionLoading
+                    ? 'loading'
+                    : assistant.sessionLoadError
+                      ? 'error'
+                      : 'empty'
+                }
+                emptyText={t('assistant.emptyTitle')}
+                errorText={t('assistant.loadSessionsFailed')}
+                onRetry={() => void assistant.refetchSession()}
+              >
+                {null}
+              </ScreenState>
             </div>
           ) : (
-            assistant.messages.map((message, index) => {
-              const isFailedTurn =
-                Boolean(assistant.retryable) &&
-                index === assistant.messages.length - 1 &&
-                message.role === 'assistant'
+            assistant.messages.map((message) => {
               return (
                 <MessageBubble
                   key={message.id}
                   message={message}
-                  isError={isFailedTurn}
-                  sourceCount={countDistinctSources(message)}
+                  sourceCount={countAvailableEvidenceRecords(message)}
                   onSources={() => showSources(message)}
                   onClarify={setComposer}
-                  onRetry={isFailedTurn ? retry : undefined}
-                  retryDisabled={assistant.isExecuting}
+                  onRetry={
+                    assistant.retryMessageId === message.id
+                      ? () => {
+                          assistant.retryQuestion(message.id)
+                        }
+                      : undefined
+                  }
+                  retryDisabled={!assistant.canSend}
                 />
               )
             })
           )}
         </div>
-        <div>
+        <div className="chat-composer">
+          {composerError && (
+            <p className="field-error" id={composerErrorId} role="alert">
+              {composerError}
+            </p>
+          )}
           <div className="composer">
             <textarea
               ref={attachComposer}
@@ -386,12 +392,13 @@ export default function AssistantPage() {
               }}
               placeholder={t('assistant.placeholder')}
               aria-label={t('assistant.placeholder')}
+              aria-describedby={composerError ? composerErrorId : undefined}
               rows={2}
             />
             <Button
               size="icon"
               variant="primary"
-              disabled={!composer.trim() || assistant.isExecuting}
+              disabled={!composer.trim() || !assistant.canSend}
               onClick={send}
               aria-label={t('assistant.send')}
             >
@@ -400,34 +407,39 @@ export default function AssistantPage() {
           </div>
         </div>
       </section>
-      {debugVisible && (
-        <PanelResizer
-          value={debugWidth}
-          min={ASSISTANT_DEBUG_WIDTH_MIN}
-          max={debugWidthMax}
-          edge="right"
-          label={t('assistant.resizeDebug')}
-          onChange={preferences.setAssistantDebugWidth}
-        />
+      {canDebug && (
+        <Drawer
+          open={debugVisible}
+          onOpenChange={(open) => {
+            if (!open) closePanel('details')
+          }}
+          title={t('assistant.debug')}
+        >
+          <DebugPanel
+            executionId={executionId}
+            context={inspectorContext}
+            contextLoading={assistant.debugLoadingId === executionId && executionId !== null}
+            contextError={
+              assistant.debugErrorExecutionId === executionId ? assistant.debugError : null
+            }
+            evidence={inspector.evidence}
+          />
+        </Drawer>
       )}
-      <DebugPanel
-        open={debugVisible}
-        onClose={() => setDebugOpen(false)}
-        executionId={executionId}
-        libraryId={activeLibrary.id}
-        context={assistant.debugContext}
-        contextLoading={assistant.debugLoadingId === executionId && executionId !== null}
-        contextError={assistant.debugErrorExecutionId === executionId ? assistant.debugError : null}
-        evidence={assistant.latestEvidence ?? null}
+      <SessionRail
+        {...sessionRailProps}
+        open={sessionsOpen}
+        onOpenChange={(open) => {
+          if (!open) closePanel('history')
+        }}
       />
       <EvidenceDrawer
         evidence={selectedEvidence}
-        open={evidenceOpen && selectedEvidence !== null}
-        onOpenChange={setEvidenceOpen}
+        open={selectedEvidence !== null}
+        onOpenChange={(open) => {
+          if (!open) closePanel('sources')
+        }}
       />
-      <Drawer open={sessionsOpen} onOpenChange={setSessionsOpen} title={t('assistant.sessions')}>
-        <SessionRail {...sessionRailProps} embedded />
-      </Drawer>
     </div>
   )
 }

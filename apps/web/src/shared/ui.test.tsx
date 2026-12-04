@@ -1,13 +1,16 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
-import { useState } from 'react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createRef, useState } from 'react'
 import userEvent from '@testing-library/user-event'
+import { toast } from 'sonner'
 
 import {
+  ActionGroup,
   Badge,
   Button,
+  CopyButton,
   Drawer,
   Modal,
   PageHeader,
@@ -17,6 +20,15 @@ import {
   SettingsListItem,
   Tabs,
 } from './ui'
+
+vi.mock('sonner', () => ({
+  toast: { success: vi.fn(), error: vi.fn() },
+}))
+
+afterEach(() => {
+  vi.clearAllMocks()
+  Reflect.deleteProperty(navigator, 'clipboard')
+})
 
 const componentsStyles = readFileSync(resolve(process.cwd(), 'src/styles/components.css'), 'utf8')
 
@@ -166,6 +178,19 @@ describe('Shared presentation primitives', () => {
     expect(screen.getByRole('button', { name: 'Upload' })).toHaveAttribute('type', 'button')
   })
 
+  it('forwards the action group ref and native attributes to its div', () => {
+    const ref = createRef<HTMLDivElement>()
+    render(
+      <ActionGroup ref={ref} role="group" aria-label="Publication actions" align="end">
+        <Button>Publish</Button>
+      </ActionGroup>,
+    )
+    expect(ref.current).toBe(screen.getByRole('group', { name: 'Publication actions' }))
+    expect(ref.current?.tagName).toBe('DIV')
+    expect(ref.current).toHaveAttribute('data-align', 'end')
+    expect(screen.queryByRole('toolbar')).not.toBeInTheDocument()
+  })
+
   it('keeps the supplied description and actions in their semantic slots', () => {
     render(
       <Panel className="example-panel">
@@ -251,5 +276,94 @@ describe('Badge label clipping contract', () => {
     } finally {
       style.remove()
     }
+  })
+})
+
+describe('CopyButton clipboard feedback', () => {
+  function deferredWrite() {
+    let resolve!: () => void
+    let reject!: (reason: unknown) => void
+    const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+      resolve = resolvePromise
+      reject = rejectPromise
+    })
+    return { promise, resolve, reject }
+  }
+
+  it('writes the exact value and confirms only after the write resolves', async () => {
+    const user = userEvent.setup()
+    const write = deferredWrite()
+    const writeText = vi.fn(() => write.promise)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    render(<CopyButton value={'  exact\nvalue  '} />)
+    await user.click(screen.getByRole('button', { name: 'Copy' }))
+
+    expect(writeText).toHaveBeenCalledWith('  exact\nvalue  ')
+    expect(toast.success).not.toHaveBeenCalled()
+
+    write.resolve()
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Copied'))
+  })
+
+  it('selects the exact text for manual copy after a denied write', async () => {
+    const user = userEvent.setup()
+    const writeText = vi.fn().mockRejectedValue(new DOMException('denied', 'NotAllowedError'))
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const value = '  exact\nanswer  '
+    render(<CopyButton value={value} />)
+    const trigger = screen.getByRole('button', { name: 'Copy' })
+    await user.click(trigger)
+
+    const input = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Text to copy' })
+    expect(screen.getByRole('dialog', { name: 'Copy manually' })).toBeVisible()
+    expect(input).toHaveValue(value)
+    expect(input).toHaveProperty('readOnly', true)
+    await waitFor(() => expect(input).toHaveFocus())
+    expect(input.selectionStart).toBe(0)
+    expect(input.selectionEnd).toBe(value.length)
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(value)
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(toast.success).not.toHaveBeenCalled()
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(trigger).toHaveFocus())
+  })
+
+  it('offers manual copy when the clipboard API is unavailable', async () => {
+    const user = userEvent.setup()
+    Reflect.deleteProperty(navigator, 'clipboard')
+
+    render(<CopyButton value="answer text" />)
+    await user.click(screen.getByRole('button', { name: 'Copy' }))
+
+    expect(await screen.findByRole('textbox', { name: 'Text to copy' })).toHaveValue('answer text')
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(toast.success).not.toHaveBeenCalled()
+  })
+
+  it('does not open a stale value when an asynchronous write fails after the value changes', async () => {
+    const user = userEvent.setup()
+    const write = deferredWrite()
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn(() => write.promise) },
+    })
+    const { rerender } = render(<CopyButton value="original value" />)
+    await user.click(screen.getByRole('button', { name: 'Copy' }))
+    rerender(<CopyButton value="different value" />)
+
+    await act(async () => {
+      write.reject(new DOMException('denied', 'NotAllowedError'))
+    })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(toast.success).not.toHaveBeenCalled()
   })
 })

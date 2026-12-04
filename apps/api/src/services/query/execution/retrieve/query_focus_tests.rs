@@ -1,4 +1,56 @@
 use super::test_prelude::*;
+use crate::domains::query_ir::{EvidenceNeed, TemporalConstraint};
+
+#[test]
+fn typed_evidence_need_puts_temporal_anchor_ahead_of_document_focus_compounds() {
+    let mut ir = QueryIR::test_with_act_scope(QueryAct::ConfigureHow, QueryScope::SingleDocument);
+    ir.document_focus = Some(DocumentHint { hint: "Needle Manual".to_string() });
+    ir.target_entities =
+        vec![EntityMention { label: "connector".to_string(), role: EntityRole::Subject }];
+    ir.temporal_constraints = vec![TemporalConstraint {
+        surface: "2026-03-27".to_string(),
+        start: Some("2026-03-27T00:00:00Z".to_string()),
+        end: Some("2026-03-28T00:00:00Z".to_string()),
+    }];
+    ir.evidence_need = EvidenceNeed::Completion;
+
+    let focus_queries = query_ir_lexical_focus_queries(&ir);
+
+    assert!(focus_queries.len() <= 6);
+    assert_eq!(focus_queries.first().map(String::as_str), Some("2026-03-27"));
+    let compound_position = focus_queries
+        .iter()
+        .position(|query| query == "Needle Manual connector")
+        .expect("document-focus compound must stay inside the bounded budget");
+    assert!(compound_position > 0);
+}
+
+#[test]
+fn untyped_evidence_need_keeps_document_focus_order() {
+    let mut ir = QueryIR::test_with_act_scope(QueryAct::ConfigureHow, QueryScope::SingleDocument);
+    ir.document_focus = Some(DocumentHint { hint: "Needle Manual".to_string() });
+    ir.target_entities =
+        vec![EntityMention { label: "connector".to_string(), role: EntityRole::Subject }];
+    ir.temporal_constraints = vec![TemporalConstraint {
+        surface: "2026-03-27".to_string(),
+        start: Some("2026-03-27T00:00:00Z".to_string()),
+        end: Some("2026-03-28T00:00:00Z".to_string()),
+    }];
+    ir.evidence_need = EvidenceNeed::None;
+
+    let focus_queries = query_ir_lexical_focus_queries(&ir);
+
+    assert_ne!(focus_queries.first().map(String::as_str), Some("2026-03-27"));
+    let compound_position = focus_queries
+        .iter()
+        .position(|query| query == "Needle Manual connector")
+        .expect("document-focus compound must be generated");
+    let temporal_position = focus_queries
+        .iter()
+        .position(|query| query == "2026-03-27")
+        .expect("temporal anchor stays inside the bounded budget");
+    assert!(compound_position < temporal_position);
+}
 
 #[test]
 fn query_ir_focus_ignores_weak_document_focus_when_typed_focus_exists() {

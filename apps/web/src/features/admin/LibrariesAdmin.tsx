@@ -1,3 +1,4 @@
+import { Plus } from 'lucide-react'
 import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router-dom'
@@ -9,13 +10,15 @@ import { DataGrid, type GridState } from '@/shared/data-grid'
 import { formatCost } from '@/shared/format'
 import { errorMessage } from '@/shared/lib/errorMessage'
 import { mapCatalogLibrary } from '@/shared/lib/library'
-import { PageHeader, Panel } from '@/shared/ui'
+import { Button, PageHeader, Panel } from '@/shared/ui'
 import {
+  type CreateLibraryInput,
   useAdminLibrariesQuery,
   useDebouncedValue,
   useLibraryAdminMutations,
   useLibraryFacets,
 } from '@/features/admin/libraries/api/useLibrariesAdmin'
+import { CreateLibraryDialog } from '@/features/admin/libraries/components/CreateLibraryDialog'
 import { LibraryInspector } from '@/features/admin/libraries/components/LibraryInspector'
 import {
   SnapshotExportDialog,
@@ -60,9 +63,11 @@ export default function LibrariesAdmin() {
   const { t, i18n } = useTranslation()
   const adminBreadcrumb = useAdminBreadcrumb()
   const navigate = useNavigate()
-  const { locale, setActiveLibrary, refreshSession } = useApp()
+  const { locale, activeWorkspace, setActiveLibrary, refreshSession, beginSelectionWrite } =
+    useApp()
   const [gridState, setGridState] = useState<GridState>(INITIAL_GRID_STATE)
   const [selected, setSelected] = useState<AdminLibraryRow | null>(null)
+  const [createOpen, setCreateOpen] = useState(false)
   const [backupTarget, setBackupTarget] = useState<AdminLibraryRow | null>(null)
   const [restoreTarget, setRestoreTarget] = useState<AdminLibraryRow | null>(null)
 
@@ -117,19 +122,25 @@ export default function LibrariesAdmin() {
 
   const openDocuments = useCallback(
     async (row: AdminLibraryRow) => {
+      const write = beginSelectionWrite()
       try {
         const library = await mutations.loadLibrary(row.id)
-        // One writer for one transition. The library carries its workspace, so
-        // setting it moves the shell there; a separate workspace update from the
-        // same handler only raced this one — it cleared the library, wrote a half
-        // scope, and asked the server for a session this path had no need of.
-        setActiveLibrary(mapCatalogLibrary(library, locale))
+        if (!write.selectionIsCurrent()) return
+        const selected = await setActiveLibrary(
+          mapCatalogLibrary(library, locale),
+          write.selectionIsCurrent,
+        )
+        if (!write.identityIsCurrent()) return
+        if (!selected) {
+          if (write.selectionIsCurrent()) toast.error(t('admin.libraries.openDocumentsFailed'))
+          return
+        }
         await navigate('/documents')
-      } catch (error: unknown) {
-        toast.error(errorMessage(error, t('admin.libraries.openDocumentsFailed')))
+      } catch {
+        if (write.selectionIsCurrent()) toast.error(t('admin.libraries.openDocumentsFailed'))
       }
     },
-    [locale, mutations, navigate, setActiveLibrary, t],
+    [beginSelectionWrite, locale, mutations.loadLibrary, navigate, setActiveLibrary, t],
   )
   const configureAi = useCallback(
     (row: AdminLibraryRow) => {
@@ -148,6 +159,27 @@ export default function LibrariesAdmin() {
       await refreshSession()
     },
     [mutations, refreshSession],
+  )
+
+  const createLibrary = useCallback(
+    async (input: CreateLibraryInput) => {
+      // Capture the shell before the POST. The create can answer after a
+      // sign-out or a sign-in, and that answer belongs to nobody on screen: it
+      // must not select a library in whoever's shell is showing next.
+      const write = beginSelectionWrite()
+      const created = await mutations.createLibrary.mutateAsync(input)
+      if (!write.identityIsCurrent()) return
+      // Creation is confirmed from here on. Selection is a separate outcome:
+      // the created library's workspace may not be in this shell, or the reader
+      // may have moved to another workspace while the POST ran.
+      const selected =
+        write.selectionIsCurrent() &&
+        (await setActiveLibrary(mapCatalogLibrary(created, locale), write.selectionIsCurrent))
+      if (!selected && write.identityIsCurrent()) {
+        toast.success(t('admin.libraries.create.createdNotSelected'))
+      }
+    },
+    [beginSelectionWrite, locale, mutations.createLibrary, setActiveLibrary, t],
   )
 
   const deleteLibrary = useCallback(
@@ -204,6 +236,12 @@ export default function LibrariesAdmin() {
         eyebrow={adminBreadcrumb}
         title={t('admin.librariesTitle')}
         description={t('admin.librariesSubtitle')}
+        actions={
+          <Button variant="primary" onClick={() => setCreateOpen(true)}>
+            <Plus size={15} />
+            {t('admin.libraries.create.action')}
+          </Button>
+        }
       />
 
       {data && (
@@ -281,6 +319,15 @@ export default function LibrariesAdmin() {
         />
       </Panel>
 
+      {createOpen && (
+        <CreateLibraryDialog
+          open
+          onOpenChange={(open) => !open && setCreateOpen(false)}
+          defaultWorkspaceId={activeWorkspace?.id ?? null}
+          pending={mutations.createLibrary.isPending}
+          onCreate={createLibrary}
+        />
+      )}
       {selected && (
         <LibraryInspector
           row={selected}

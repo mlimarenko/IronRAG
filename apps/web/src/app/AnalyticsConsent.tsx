@@ -8,7 +8,7 @@ import {
   subscribeTelemetryConsent,
   type TelemetryConsentState,
 } from '@/shared/lib/telemetry/consent'
-import { Button } from '@/shared/ui'
+import { ActionGroup, Button } from '@/shared/ui'
 
 const initialConsentState = (): TelemetryConsentState => readTelemetryConsentState()
 
@@ -37,14 +37,14 @@ export function AnalyticsConsent() {
         <strong>{t('analytics.consentTitle')}</strong>
         <p>{t('analytics.consentBody')}</p>
       </div>
-      <div className="consent-banner__actions">
+      <ActionGroup className="consent-banner__actions" align="end">
         <Button size="sm" onClick={() => decide('denied')}>
           {t('analytics.consentDecline')}
         </Button>
         <Button size="sm" variant="primary" onClick={() => decide('granted')}>
           {t('analytics.consentAllow')}
         </Button>
-      </div>
+      </ActionGroup>
     </section>
   )
 }

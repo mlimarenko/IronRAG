@@ -28,6 +28,8 @@ pub(super) struct ChunkRetrievalLaneOutcome {
     pub(super) lexical_elapsed_ms: u128,
     pub(super) degraded_lane_count: usize,
     pub(super) degradations: Vec<super::super::types::RetrievalDegradation>,
+    pub(super) vector_measured: bool,
+    pub(super) lexical_measured: bool,
 }
 
 pub(super) struct PrimaryRetrievalRequest<'a> {
@@ -290,9 +292,11 @@ pub(super) fn combine_chunk_retrieval_lanes(
     let mut degradations = Vec::new();
     let mut failures = Vec::new();
 
+    let mut vector_measured = true;
     let (vector_hits, vector_elapsed_ms) = match vector_result {
         Ok(result) => result,
         Err(error) => {
+            vector_measured = false;
             if error.downcast_ref::<QueryServiceError>().is_some() {
                 return Err(error);
             }
@@ -314,10 +318,12 @@ pub(super) fn combine_chunk_retrieval_lanes(
         }
     };
 
+    let mut lexical_measured = true;
     let (lexical_hits, lexical_query_count, lexical_elapsed_ms) = match lexical_result {
         Ok((hits, count, elapsed, partial_degradation)) => {
             if partial_degradation {
                 degraded_lane_count += 1;
+                lexical_measured = false;
                 degradations.push(super::super::types::RetrievalDegradation::LexicalStore);
             }
             (hits, count, elapsed)
@@ -326,6 +332,7 @@ pub(super) fn combine_chunk_retrieval_lanes(
             if error.downcast_ref::<LexicalStoreUnavailable>().is_none() {
                 return Err(error);
             }
+            lexical_measured = false;
             degraded_lane_count += 1;
             degradations.push(super::super::types::RetrievalDegradation::LexicalStore);
             let summary = format!("{error:#}");
@@ -359,6 +366,8 @@ pub(super) fn combine_chunk_retrieval_lanes(
         lexical_elapsed_ms,
         degraded_lane_count,
         degradations,
+        vector_measured,
+        lexical_measured,
     })
 }
 

@@ -32,6 +32,8 @@ pub enum QueryServiceError {
     Cancelled,
     #[error("query execution deadline exceeded")]
     DeadlineExceeded,
+    #[error("grounded answer remained unverified after the bounded repair")]
+    AnswerUnverified,
     #[error("query repository failure: {0}")]
     Repository(#[from] sqlx::Error),
     #[error("query internal failure: {0}")]
@@ -102,6 +104,7 @@ impl QueryServiceError {
             Self::CacheUnavailable { .. } => "QueryServiceError::CacheUnavailable",
             Self::Cancelled => "QueryServiceError::Cancelled",
             Self::DeadlineExceeded => "QueryServiceError::DeadlineExceeded",
+            Self::AnswerUnverified => "QueryServiceError::AnswerUnverified",
             Self::Repository(_) => "QueryServiceError::Repository",
             Self::Internal(_) => "QueryServiceError::Internal",
         }

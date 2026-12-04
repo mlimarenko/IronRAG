@@ -265,6 +265,8 @@ impl Drop for OidcSettings {
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
 pub struct Settings {
     #[serde(default)]
+    pub financial_dispatch_mode: Option<String>,
+    #[serde(default)]
     pub financial_required_provider_id: Option<String>,
     #[serde(default)]
     pub financial_required_scope_id: Option<String>,
@@ -283,6 +285,13 @@ pub struct Settings {
     pub service_name: String,
     pub environment: String,
     pub log_filter: String,
+    /// Native API-role opt-in for the issue-tracker sink: a path to a file that
+    /// holds one GlitchTip/Sentry DSN. Absent means the sink stays off and
+    /// starts no resolver, worker or outbound connection. The value is a path,
+    /// never the DSN itself, so the secret does not live in the environment.
+    /// Env: `IRONRAG_ERROR_REPORTING_DSN_FILE`.
+    #[serde(default)]
+    pub error_reporting_dsn_file: Option<String>,
     pub destructive_fresh_bootstrap_required: bool,
     pub frontend_origin: String,
     /// When set, OpenAPI/Swagger uses this value as the only `servers` URL (API origin without a

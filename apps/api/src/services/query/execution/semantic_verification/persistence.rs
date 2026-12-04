@@ -6,6 +6,13 @@ use ironrag_contracts::assistant::semantic_verification::{
 use serde_json::Value;
 
 const SUMMARY_KEY: &str = "semanticVerification";
+const REQUIRED_VERBATIM_KEY: &str = "semanticRequiredVerbatim";
+
+pub(crate) fn redact_verbatim_passages(summary: &mut Value) {
+    if let Some(fields) = summary.as_object_mut() {
+        fields.remove(REQUIRED_VERBATIM_KEY);
+    }
+}
 
 pub(crate) fn persisted_semantic_verification(
     candidate_summary: &Value,
@@ -13,9 +20,13 @@ pub(crate) fn persisted_semantic_verification(
     let summary =
         candidate_summary.as_object().context("persisted candidate summary must be an object")?;
     let Some(recorded) = summary.get(SUMMARY_KEY) else {
+        anyhow::ensure!(
+            !summary.contains_key(REQUIRED_VERBATIM_KEY),
+            "recorded verbatim passages have no semantic report"
+        );
         return Ok(None);
     };
-    let report: SemanticVerificationReport = serde_json::from_value(recorded.clone())
+    let mut report: SemanticVerificationReport = serde_json::from_value(recorded.clone())
         .context("malformed persisted semantic verification report")?;
     anyhow::ensure!(
         report.protocol_version == SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
@@ -33,7 +44,23 @@ pub(crate) fn persisted_semantic_verification(
         );
     }
     validate_recorded_snapshot(&report)?;
+    if let Some(passages) = summary.get(REQUIRED_VERBATIM_KEY) {
+        report.required_verbatim = serde_json::from_value(passages.clone())
+            .context("malformed recorded verbatim passages")?;
+        validate_recorded_verbatim(&report)?;
+    }
     Ok(Some(report))
+}
+
+fn validate_recorded_verbatim(report: &SemanticVerificationReport) -> anyhow::Result<()> {
+    if !report.required_verbatim.is_empty() {
+        anyhow::ensure!(
+            matches!(report.outcome, SemanticVerificationOutcome::Completed { .. }),
+            "recorded verbatim passages have no completed judgment"
+        );
+        super::validate_verbatim_passages(&report.sources, &report.required_verbatim)?;
+    }
+    Ok(())
 }
 
 /// Internal integrity only, not renewed authorization. Read-side source guards
@@ -160,8 +187,16 @@ pub(crate) fn attach_semantic_verification(
     report: Option<&SemanticVerificationReport>,
 ) -> anyhow::Result<Value> {
     let fields = summary.as_object_mut().context("candidate summary must be an object")?;
+    fields.remove(REQUIRED_VERBATIM_KEY);
     if let Some(report) = report {
+        validate_recorded_verbatim(report)?;
         fields.insert(SUMMARY_KEY.into(), serde_json::to_value(report)?);
+        if !report.required_verbatim.is_empty() {
+            fields.insert(
+                REQUIRED_VERBATIM_KEY.into(),
+                serde_json::to_value(&report.required_verbatim)?,
+            );
+        }
     } else {
         fields.remove(SUMMARY_KEY);
     }

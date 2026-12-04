@@ -5,6 +5,7 @@ mod broad_procedure;
 mod conflicts;
 mod diagnostics_and_persistence;
 mod enumeration_coverage;
+mod evidence_need;
 mod exact_values;
 mod runtime_literals;
 mod structural_literals;

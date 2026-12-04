@@ -398,6 +398,7 @@ fn required_snapshot_field<T>(value: Option<T>, field: &str) -> Result<T, sqlx::
 mod aggregate_costs;
 mod execution_costs;
 mod provider_calls;
+mod query_turn_cap;
 mod scope;
 mod send_admission;
 mod usage_charges;

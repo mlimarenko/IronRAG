@@ -86,6 +86,7 @@ impl AdmissionObservation {
 impl Drop for AdmissionObservation {
     fn drop(&mut self) {
         let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        super::telemetry::record_stage("admission", self.outcome, Some(elapsed_ms / 1000.0));
         self.span.record("admission.outcome", self.outcome);
         self.span.record("admission.queued", self.queued);
         self.span.record("admission.wait_ms", elapsed_ms);

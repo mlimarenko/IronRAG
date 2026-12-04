@@ -14,11 +14,17 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    infra::repositories::ai_repository::{self, FinancialAdmissionError, RequiredFinancialScope},
+    domains::agent_runtime::RuntimeSurfaceKind,
+    infra::repositories::{
+        ai_repository::{self, FinancialAdmissionError, RequiredFinancialScope},
+        runtime_repository::{self, RuntimeExecutionRow},
+    },
     shared::{provider_http::DispatchCaller, provider_send::ProviderSendAttribution},
 };
 
-use super::{NewBillingProviderCall, create_provider_call, resolve_billing_execution_scope};
+use super::{
+    NewBillingProviderCall, create_provider_call, query_turn_cap, resolve_billing_execution_scope,
+};
 
 /// Why one physical send was not admitted.
 #[derive(Debug)]
@@ -194,18 +200,7 @@ pub async fn admit_provider_send(
     {
         return Err(ProviderSendAdmissionError::Attribution);
     }
-    let runtime_matches = provider_send_runtime_attribution_matches(
-        postgres,
-        &attribution.owning_execution_kind,
-        attribution.owning_execution_id,
-        attribution.runtime_execution_id,
-        attribution.runtime_task_kind,
-    )
-    .await
-    .map_err(ProviderSendAdmissionError::Persistence)?;
-    if !runtime_matches {
-        return Err(ProviderSendAdmissionError::Attribution);
-    }
+    let runtime = validated_send_runtime(postgres, attribution).await?;
 
     let mut transaction =
         postgres.begin().await.map_err(ProviderSendAdmissionError::Persistence)?;
@@ -221,6 +216,30 @@ pub async fn admit_provider_send(
             )
             .await
             .map_err(ProviderSendAdmissionError::Financial)?;
+            let interactive_surface = match caller {
+                DispatchCaller::IamSession(_) => Some(RuntimeSurfaceKind::Ui),
+                DispatchCaller::McpSession(_) => Some(RuntimeSurfaceKind::Mcp),
+                DispatchCaller::MutationOrigin { .. } | DispatchCaller::Unattributed => None,
+            };
+            if interactive_surface.is_some_and(|surface| {
+                attribution.owning_execution_kind != "query_execution"
+                    || runtime.as_ref().is_none_or(|execution| execution.surface_kind != surface)
+            }) {
+                return Err(ProviderSendAdmissionError::Attribution);
+            }
+            if attribution.owning_execution_kind == "query_execution" {
+                let runtime = runtime.as_ref().ok_or(ProviderSendAdmissionError::Attribution)?;
+                if matches!(runtime.surface_kind, RuntimeSurfaceKind::Ui | RuntimeSurfaceKind::Mcp)
+                {
+                    query_turn_cap::check(
+                        &mut transaction,
+                        runtime.id,
+                        runtime.surface_kind,
+                        attribution,
+                    )
+                    .await?;
+                }
+            }
             Some(permit.scope_id)
         }
         None => None,
@@ -272,34 +291,24 @@ pub async fn admit_provider_send(
     Ok(AdmittedProviderSend { provider_call_id, scope_id })
 }
 
-/// Verifies that a send's optional runtime execution really belongs to the
-/// named owning execution and task kind.
-///
-/// The runtime attribution is optional, but a partial pair is a mismatch, and a
-/// row from another owner or task is refused rather than recorded. This keeps
-/// the exact owner/purpose lineage the settlement path already depended on.
-pub async fn provider_send_runtime_attribution_matches(
+async fn validated_send_runtime(
     postgres: &PgPool,
-    owning_execution_kind: &str,
-    owning_execution_id: Uuid,
-    runtime_execution_id: Option<Uuid>,
-    runtime_task_kind: Option<&str>,
-) -> Result<bool, sqlx::Error> {
-    let (Some(runtime_execution_id), Some(runtime_task_kind)) =
-        (runtime_execution_id, runtime_task_kind)
-    else {
-        return Ok(runtime_execution_id.is_none() && runtime_task_kind.is_none());
-    };
-    let Some(execution) =
-        crate::infra::repositories::runtime_repository::get_runtime_execution_by_id(
-            postgres,
-            runtime_execution_id,
-        )
-        .await?
-    else {
-        return Ok(false);
-    };
-    Ok(execution.owner_kind.as_str() == owning_execution_kind
-        && execution.owner_id == owning_execution_id
-        && execution.task_kind.as_str() == runtime_task_kind)
+    attribution: &ProviderSendAttribution,
+) -> Result<Option<RuntimeExecutionRow>, ProviderSendAdmissionError> {
+    let (runtime_id, task_kind) =
+        match (attribution.runtime_execution_id, attribution.runtime_task_kind) {
+            (None, None) => return Ok(None),
+            (Some(id), Some(kind)) => (id, kind),
+            _ => return Err(ProviderSendAdmissionError::Attribution),
+        };
+    let execution = runtime_repository::get_runtime_execution_by_id(postgres, runtime_id)
+        .await
+        .map_err(ProviderSendAdmissionError::Persistence)?
+        .filter(|execution| {
+            execution.owner_kind.as_str() == attribution.owning_execution_kind
+                && execution.owner_id == attribution.owning_execution_id
+                && execution.task_kind.as_str() == task_kind
+        })
+        .ok_or(ProviderSendAdmissionError::Attribution)?;
+    Ok(Some(execution))
 }

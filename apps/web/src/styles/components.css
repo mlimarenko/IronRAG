@@ -19,10 +19,7 @@
   font-size: 0.875rem;
 }
 .page-header__actions {
-  display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
 }
 .eyebrow {
   color: var(--muted);
@@ -170,7 +167,9 @@
   transition:
     background 0.15s,
     border-color 0.15s;
-  white-space: nowrap;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  text-align: center;
 }
 .button--md {
   min-height: 36px;
@@ -198,7 +197,7 @@
 .button--secondary {
   color: var(--text);
   background: var(--surface);
-  border-color: var(--border);
+  border-color: var(--control-border);
 }
 .button--secondary:hover,
 .button--ghost:hover {
@@ -215,11 +214,10 @@
   border-color: color-mix(in srgb, var(--failed) 22%, transparent);
 }
 .button:disabled {
-  color: var(--text);
+  color: var(--muted);
   background: var(--surface-2);
-  border-color: var(--border);
+  border-color: var(--control-border);
   box-shadow: none;
-  opacity: 0.72;
   cursor: not-allowed;
   transform: none;
 }
@@ -303,6 +301,80 @@ textarea.input {
   resize: vertical;
   min-height: 90px;
 }
+input.input[type='number'] {
+  appearance: textfield;
+}
+input.input[type='number']::-webkit-inner-spin-button {
+  appearance: none;
+}
+
+@media (forced-colors: none) {
+  select.input:where(:not([multiple], [size])) {
+    appearance: none;
+    border-color: var(--control-border);
+    background-image:
+      linear-gradient(45deg, transparent 40%, currentColor 42% 58%, transparent 60%),
+      linear-gradient(-45deg, transparent 40%, currentColor 42% 58%, transparent 60%);
+    background-position:
+      right 16px center,
+      right 11px center;
+    background-repeat: no-repeat;
+    background-size: 6px 6px;
+    padding-inline-end: 32px;
+    cursor: pointer;
+  }
+  select.input:dir(rtl):where(:not([multiple], [size])) {
+    background-position:
+      left 11px center,
+      left 16px center;
+  }
+  select.input:disabled {
+    border-color: var(--border-strong);
+    background-color: var(--surface-2);
+    color: var(--muted);
+    cursor: not-allowed;
+  }
+
+  :where(input[type='checkbox']:not(.switch input)) {
+    appearance: none;
+    display: inline-grid;
+    place-content: center;
+    flex: none;
+    inline-size: 18px;
+    block-size: 18px;
+    margin: 0;
+    vertical-align: middle;
+    border: 1px solid var(--control-border);
+    border-radius: 4px;
+    background: var(--surface);
+    cursor: pointer;
+
+    &:is(:checked, :indeterminate) {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: var(--accent-foreground);
+
+      &::before {
+        content: '';
+        inline-size: 10px;
+        block-size: 8px;
+        background: currentColor;
+        clip-path: polygon(0 45%, 15% 25%, 40% 60%, 85% 0, 100% 18%, 41% 100%);
+      }
+    }
+    &:indeterminate::before {
+      block-size: 2px;
+      clip-path: none;
+    }
+    &:disabled {
+      border-color: var(--border-strong);
+      background: var(--surface-2);
+      color: var(--muted);
+      cursor: not-allowed;
+    }
+  }
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -607,25 +679,15 @@ textarea.input {
     transform: rotate(360deg);
   }
 }
-.dialog-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+.pui-dialog-overlay {
   z-index: 60;
-  animation: fade 0.15s ease;
 }
 .dialog-content {
-  position: fixed;
-  left: 50%;
-  top: 50%;
-  width: min(520px, calc(100vw - 28px));
-  max-height: min(84vh, 760px);
-  transform: translate(-50%, -50%);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-md);
+  inline-size: min(520px, calc(100vw - 28px));
+  max-block-size: min(84dvh, 760px);
   z-index: 61;
+  padding: 0;
+  gap: 0;
   overflow: hidden;
   /* One height budget for the whole shell. The heading and footer keep their
      own height and the body is the single scroll region, so a footer action
@@ -634,7 +696,22 @@ textarea.input {
   flex-direction: column;
 }
 .dialog-content--wide {
-  width: min(820px, calc(100vw - 28px));
+  inline-size: min(820px, calc(100vw - 28px));
+}
+.modal-heading {
+  flex: 0 0 auto;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px 12px;
+  padding: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.modal-heading > h2 {
+  line-height: 1.25;
+}
+.modal-heading > p {
+  grid-column: 1 / -1;
+  font-size: 0.75rem;
 }
 .dialog-heading {
   display: flex;
@@ -663,9 +740,6 @@ textarea.input {
 .dialog-footer {
   padding: 12px 16px;
   border-top: 1px solid var(--border);
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
   background: var(--surface);
   flex: 0 0 auto;
 }
@@ -693,27 +767,6 @@ textarea.input {
     transform: translateX(30px);
     opacity: 0;
   }
-}
-@keyframes fade {
-  from {
-    opacity: 0;
-  }
-}
-.command-search {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  border: 1px solid var(--border-strong);
-  border-radius: 9px;
-  padding: 0 11px;
-}
-.command-search input {
-  flex: 1;
-  height: 43px;
-  border: 0;
-  outline: none;
-  background: transparent;
-  color: var(--text);
 }
 .command-list {
   max-height: 340px;

@@ -48,6 +48,14 @@ Open [http://127.0.0.1:19000](http://127.0.0.1:19000), create an admin account, 
 Wizard details, non-interactive CI installs, provider keys, and telemetry:
 [docs/en/INSTALL.md](./docs/en/INSTALL.md) · [docs/ru/INSTALL.md](./docs/ru/INSTALL.md)
 
+Optional error reporting: deployments must set
+`IRONRAG_ERROR_REPORTING_DSN_FILE` to the path of a file holding one **HTTPS**
+GlitchTip/Sentry DSN; without both, the sink stays off and starts no resolver or
+worker. It is API-only, reports only explicitly marked internal server faults
+(never bare `500`s, readiness, client, `502`, `503` or `504` failures), and
+exports only a stable fault code plus a valid active trace id, bounded to one
+event per 5 seconds.
+
 ## Stack and capabilities
 
 - **Self-hosted runtime** — Docker Compose (PostgreSQL + pgvector, Redis, backend, worker, frontend) or Helm on Kubernetes; data stays on your servers

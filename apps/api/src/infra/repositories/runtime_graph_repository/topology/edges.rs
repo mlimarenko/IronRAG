@@ -2,8 +2,8 @@ use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
 
 use super::super::query_fragments::{
-    admitted_runtime_graph_edges_select_query, bulk_current_graph_targets, current_graph_target,
-    runtime_graph_edge_columns,
+    admitted_runtime_graph_edges_select_query, bulk_current_graph_target_bodies,
+    bulk_current_graph_targets, current_graph_target, runtime_graph_edge_columns,
 };
 use super::super::types::{RuntimeGraphEdgeRow, RuntimeGraphQueryEdgeRow};
 use super::scan_transaction::begin_topology_scan_tx;

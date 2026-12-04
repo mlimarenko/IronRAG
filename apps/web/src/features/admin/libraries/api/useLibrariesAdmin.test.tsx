@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -56,6 +56,7 @@ function partialLabel(amount: string, currencyCode: string, unpricedCallCount: n
 }
 
 afterEach(() => {
+  onlineManager.setOnline(true)
   queryClient.clear()
   vi.restoreAllMocks()
 })
@@ -250,6 +251,74 @@ describe('library mutation facet cache', () => {
       expect(queryClient.getQueryState(facets.queryKey)?.isInvalidated).toBe(true)
     },
   )
+  it('creates the library in the exact workspace and invalidates the admin list', async () => {
+    const create = vi
+      .spyOn(Catalog, 'createCatalogLibrary')
+      .mockResolvedValue({ data: library } as never)
+    const listKey = queries.listAdminLibrariesQueryKey()
+    queryClient.setQueryData(listKey, {})
+    const { result } = renderHook(useLibraryAdminMutations, { wrapper })
+    let created: CatalogLibraryResponse | undefined
+    await act(async () => {
+      created = await result.current.createLibrary.mutateAsync({
+        name: 'Research',
+        workspaceId: 'workspace',
+      })
+    })
+
+    expect(create).toHaveBeenCalledWith({
+      body: { displayName: 'Research' },
+      path: { workspaceId: 'workspace' },
+    })
+    expect(created).toEqual(library)
+    expect(queryClient.getQueryState(listKey)?.isInvalidated).toBe(true)
+  })
+
+  it('invalidates the authoritative list when a create result is uncertain', async () => {
+    // The backend commits the row before deriving readiness, so an error can
+    // still mean the library exists. The list must be re-read either way.
+    vi.spyOn(Catalog, 'createCatalogLibrary').mockRejectedValue(new Error('readiness read failed'))
+    const listKey = queries.listAdminLibrariesQueryKey()
+    const catalogKey = queries.listCatalogLibrariesQueryKey({ path: { workspaceId: 'workspace' } })
+    queryClient.setQueryData(listKey, {})
+    queryClient.setQueryData(catalogKey, {})
+    const { result } = renderHook(useLibraryAdminMutations, { wrapper })
+
+    await act(async () => {
+      await expect(
+        result.current.createLibrary.mutateAsync({ name: 'Research', workspaceId: 'workspace' }),
+      ).rejects.toThrow('readiness read failed')
+    })
+
+    await waitFor(() => {
+      expect(queryClient.getQueryState(listKey)?.isInvalidated).toBe(true)
+      expect(queryClient.getQueryState(catalogKey)?.isInvalidated).toBe(true)
+    })
+  })
+
+  it('attempts an offline create once instead of pausing it', async () => {
+    // A paused mutation keeps the dialog pending forever. The submit is one
+    // explicit POST: it must run and fail locally while the browser is offline.
+    const create = vi
+      .spyOn(Catalog, 'createCatalogLibrary')
+      .mockResolvedValue({ data: library } as never)
+    const { result } = renderHook(useLibraryAdminMutations, { wrapper })
+    onlineManager.setOnline(false)
+
+    let outcome = 'paused'
+    await act(async () => {
+      outcome = await Promise.race([
+        result.current.createLibrary
+          .mutateAsync({ name: 'Research', workspaceId: 'workspace' })
+          .then(() => 'settled'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('paused'), 100)),
+      ])
+    })
+
+    expect(outcome).toBe('settled')
+    expect(create).toHaveBeenCalledTimes(1)
+  })
+
   it.each([false, true])(
     'refreshes a closed menu after rename (partial failure: %s)',
     async (fail) => {

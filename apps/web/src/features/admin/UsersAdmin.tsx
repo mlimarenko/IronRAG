@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
-  LoaderCircle,
   Plus,
   Search,
   SearchX,
@@ -25,7 +24,16 @@ import type {
 import { useApp } from '@/shared/contexts/app-context'
 import { errorMessage } from '@/shared/lib/errorMessage'
 import { screenPhase } from '@/shared/lib/screenPhase'
-import { Badge, Button, ErrorState, Modal, PageHeader, Panel, SearchBox } from '@/shared/ui'
+import {
+  Badge,
+  Button,
+  ErrorState,
+  LoadingState,
+  Modal,
+  PageHeader,
+  Panel,
+  SearchBox,
+} from '@/shared/ui'
 import { errorStatus, userAccessOptions, useUserMutations } from './api/users'
 import { useAdminBreadcrumb } from './useAdminBreadcrumb'
 
@@ -212,12 +220,7 @@ function ManageAccessDialog({
         </>
       }
     >
-      {accessPhase === 'loading' && (
-        <div className="state-card aicfg-loading-state">
-          <LoaderCircle className="spin" size={22} />
-          <strong>{t('admin.users.access.loading')}</strong>
-        </div>
-      )}
+      {accessPhase === 'loading' && <LoadingState label={t('admin.users.access.loading')} />}
       {accessPhase === 'error' && (
         <div className="state-card state-card--error">
           <AlertTriangle size={22} />
@@ -547,14 +550,13 @@ export default function UsersAdmin() {
           </Button>
         }
       />
-      {usersPhase === 'loading' && (
-        <div className="state-card aicfg-loading-state">
-          <LoaderCircle className="spin" size={22} />
-          <strong>{t('common.loading')}</strong>
-        </div>
-      )}
+      {usersPhase === 'loading' && <LoadingState />}
       {usersPhase === 'error' && (
-        <ErrorState title={t('admin.users.loadFailed')} onRetry={() => void usersQuery.refetch()} />
+        <ErrorState
+          title={t('admin.users.loadFailed')}
+          onRetry={() => void usersQuery.refetch()}
+          retrying={usersQuery.isFetching}
+        />
       )}
       {usersPhase === 'ready' && (
         <>

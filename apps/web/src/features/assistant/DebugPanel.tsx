@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { Braces, Clock3, FileJson, LoaderCircle, X } from 'lucide-react'
+import { Braces, Clock3, FileJson, LoaderCircle } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -7,7 +7,7 @@ import { queries } from '@/shared/api'
 import type { LlmContextDebugResponse } from '@/shared/api/query'
 import { humanizeToken } from '@/shared/lib/enumLabels'
 import { errorMessage } from '@/shared/lib/errorMessage'
-import { CopyButton, IconButton, ScreenState, Segmented } from '@/shared/ui'
+import { CopyButton, ScreenState, Segmented } from '@/shared/ui'
 import type { EvidenceBundle } from '@/shared/types'
 
 type DebugPanelProps = Readonly<{
@@ -16,9 +16,6 @@ type DebugPanelProps = Readonly<{
   contextLoading: boolean
   evidence: EvidenceBundle | null
   executionId: string | null
-  libraryId: string | undefined
-  open: boolean
-  onClose: () => void
 }>
 
 function formatDuration(durationMs: number | null | undefined): string {
@@ -27,27 +24,35 @@ function formatDuration(durationMs: number | null | undefined): string {
   return `${(durationMs / 1000).toFixed(1)} s`
 }
 
+// The debug snapshot stores the messages actually sent to the provider. A
+// system message is captured evidence; the current library template is not.
+function capturedSystemPrompts(context: LlmContextDebugResponse | null): string[] {
+  if (!context) return []
+  const seen = new Set<string>()
+  const prompts: string[] = []
+  for (const iteration of context.iterations) {
+    for (const message of iteration.requestMessages) {
+      const content = message.role === 'system' ? message.content?.trim() : undefined
+      if (!content || seen.has(content)) continue
+      seen.add(content)
+      prompts.push(content)
+    }
+  }
+  return prompts
+}
+
 export function DebugPanel({
   context,
   contextError,
   contextLoading,
   evidence,
   executionId,
-  libraryId,
-  open,
-  onClose,
 }: DebugPanelProps) {
   const { t } = useTranslation()
   const [tab, setTab] = useState('timeline')
   const executionQuery = useQuery({
     ...queries.getQueryExecutionOptions({ path: { executionId: executionId ?? '' } }),
-    enabled: open && Boolean(executionId),
-  })
-  const systemPromptQuery = useQuery({
-    ...queries.getAssistantSystemPromptOptions({
-      query: libraryId ? { libraryId } : {},
-    }),
-    enabled: open && Boolean(libraryId),
+    enabled: Boolean(executionId),
   })
   const stages = useMemo(
     () =>
@@ -66,38 +71,26 @@ export function DebugPanel({
       [],
     [evidence?.runtimeSummary?.stages, executionQuery.data?.runtimeStageSummaries, t],
   )
-  const loading =
-    executionQuery.isLoading ||
-    (tab === 'context' && (contextLoading || systemPromptQuery.isLoading)) ||
-    (tab === 'raw' && (contextLoading || systemPromptQuery.isLoading))
+  const systemPrompts = capturedSystemPrompts(context)
+  const loading = executionQuery.isLoading || (tab !== 'timeline' && contextLoading)
   const visibleError = executionQuery.error
     ? errorMessage(executionQuery.error, t('assistant.llmContextUnavailable'))
     : null
-  const promptError = systemPromptQuery.error
-    ? errorMessage(systemPromptQuery.error, t('assistant.llmContextUnavailable'))
-    : null
   const noExecutionSelected = !executionId && tab !== 'context'
-
-  if (!open) return null
+  const contextMissing = tab === 'context' && !contextLoading && !contextError && !context
 
   return (
-    <aside className="debug-panel">
-      <header>
-        <div>
-          <strong>{t('assistant.debug')}</strong>
-          {executionId ? (
-            <span className="debug-execution-id">
-              {t('assistant.execution')} · {executionId.slice(0, 8)}
-              <CopyButton value={executionId} label={t('common.copy')} />
-            </span>
-          ) : (
-            <span>{t('assistant.debugInspectorNoContext')}</span>
-          )}
-        </div>
-        <IconButton label={t('common.close')} onClick={onClose}>
-          <X size={16} />
-        </IconButton>
-      </header>
+    <div className="debug-panel">
+      <div className="debug-panel__ref">
+        {executionId ? (
+          <span className="debug-execution-id">
+            {t('assistant.execution')} · {executionId.slice(0, 8)}
+            <CopyButton value={executionId} label={t('common.copy')} />
+          </span>
+        ) : (
+          <span>{t('assistant.debugInspectorNoContext')}</span>
+        )}
+      </div>
       <Segmented
         value={tab}
         onChange={setTab}
@@ -141,15 +134,12 @@ export function DebugPanel({
       )}
       {!loading && !visibleError && tab === 'context' && (
         <div className="debug-context">
-          <section>
-            <span>{t('assistant.systemPrompt')}</span>
-            <pre>
-              {promptError ??
-                systemPromptQuery.data?.rendered ??
-                systemPromptQuery.data?.template ??
-                '—'}
-            </pre>
-          </section>
+          {systemPrompts.map((prompt, index) => (
+            <section key={`captured-system-${index}`}>
+              <span>{t('assistant.systemPrompt')}</span>
+              <pre>{prompt}</pre>
+            </section>
+          ))}
           {contextError && (
             <section>
               <span>{t('assistant.context')}</span>
@@ -172,6 +162,16 @@ export function DebugPanel({
           ))}
         </div>
       )}
+      {!loading && !visibleError && contextMissing && (
+        <ScreenState
+          scenario="empty"
+          emptyText={
+            executionId ? t('assistant.llmContextUnavailable') : t('assistant.debugInspectorEmpty')
+          }
+        >
+          {null}
+        </ScreenState>
+      )}
       {!loading && !visibleError && !noExecutionSelected && tab === 'raw' && (
         <div className="debug-context">
           <section>
@@ -183,7 +183,6 @@ export function DebugPanel({
                 {
                   execution: executionQuery.data ?? null,
                   llmContext: context,
-                  systemPrompt: systemPromptQuery.data ?? null,
                 },
                 null,
                 2,
@@ -197,6 +196,6 @@ export function DebugPanel({
           {null}
         </ScreenState>
       )}
-    </aside>
+    </div>
   )
 }

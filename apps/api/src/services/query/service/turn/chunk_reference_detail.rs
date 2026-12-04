@@ -496,6 +496,7 @@ mod tests {
             elapsed_ms: 1,
             provider_call_id: None,
             preparation_limit: None,
+            required_verbatim: Vec::new(),
             outcome: SemanticVerificationOutcome::Completed {
                 assessment: SemanticAssessment {
                     claim_support: SemanticClaimSupport::Supported,

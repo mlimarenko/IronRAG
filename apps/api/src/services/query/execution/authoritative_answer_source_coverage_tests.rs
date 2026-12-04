@@ -60,6 +60,7 @@ fn exact_literal_query_ir() -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 1.0,
     }
@@ -79,6 +80,7 @@ fn low_confidence_short_token_ir() -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.25,
     }
@@ -180,6 +182,7 @@ fn source_coverage_is_enabled_for_exact_literal_queries() {
             conversation_refs: Vec::new(),
             needs_clarification: None,
             source_slice: None,
+            evidence_need: Default::default(),
             retrieval_query: None,
             confidence: 1.0,
         }
@@ -202,6 +205,7 @@ fn source_coverage_is_enabled_for_exact_literal_queries() {
             conversation_refs: Vec::new(),
             needs_clarification: None,
             source_slice: None,
+            evidence_need: Default::default(),
             retrieval_query: Some("how to update Sample Target".to_string()),
             confidence: 0.9,
         }
@@ -221,6 +225,7 @@ fn source_coverage_is_enabled_for_exact_literal_queries() {
             conversation_refs: Vec::new(),
             needs_clarification: None,
             source_slice: None,
+            evidence_need: Default::default(),
             retrieval_query: None,
             confidence: 1.0,
         }
@@ -247,6 +252,7 @@ fn source_coverage_is_enabled_for_bounded_inventory_queries() {
             conversation_refs: Vec::new(),
             needs_clarification: None,
             source_slice: None,
+            evidence_need: Default::default(),
             retrieval_query: None,
             confidence: 1.0,
         }
@@ -269,6 +275,7 @@ fn source_coverage_is_enabled_for_bounded_inventory_queries() {
             conversation_refs: Vec::new(),
             needs_clarification: None,
             source_slice: None,
+            evidence_need: Default::default(),
             retrieval_query: None,
             confidence: 1.0,
         }
@@ -291,6 +298,7 @@ fn source_coverage_is_enabled_for_bounded_inventory_queries() {
             conversation_refs: Vec::new(),
             needs_clarification: None,
             source_slice: None,
+            evidence_need: Default::default(),
             retrieval_query: None,
             confidence: 0.25,
         }
@@ -308,6 +316,7 @@ fn source_coverage_is_enabled_for_bounded_inventory_queries() {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.25,
     }));
@@ -324,6 +333,7 @@ fn source_coverage_is_enabled_for_bounded_inventory_queries() {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 1.0,
     }));
@@ -340,6 +350,7 @@ fn source_coverage_is_enabled_for_bounded_inventory_queries() {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.25,
     }));

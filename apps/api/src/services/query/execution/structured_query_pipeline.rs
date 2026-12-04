@@ -34,6 +34,7 @@ use super::{
         RuntimeStructuredQueryResult, SemanticRerankExecutionContext, StructuredQueryAssemblyStage,
         StructuredQueryRerankStage, StructuredQueryRetrievalStage,
     },
+    types::{RetrievalTraceLane, RetrievalTraceStage},
 };
 
 mod planning;
@@ -187,6 +188,7 @@ pub(crate) async fn rerank_structured_query(
     state: &AppState,
     library_id: Uuid,
     semantic_rerank_context: SemanticRerankExecutionContext,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
     question: &str,
     mut retrieval: StructuredQueryRetrievalStage,
 ) -> anyhow::Result<StructuredQueryRerankStage> {
@@ -196,12 +198,21 @@ pub(crate) async fn rerank_structured_query(
         state,
         library_id,
         semantic_rerank_context,
+        cancellation,
         question,
         plan,
         bundle: &mut retrieval.bundle,
         semantic_chunk_ranks: &mut semantic_chunk_ranks,
     })
     .await?;
+    if retrieval.trace_enabled {
+        retrieval.candidate_trace.record_stage(
+            RetrievalTraceStage::AfterRanking,
+            RetrievalTraceLane::Ranked,
+            &retrieval.bundle.chunks,
+            &retrieval.planning.document_index,
+        );
+    }
 
     Ok(StructuredQueryRerankStage { retrieval, rerank, semantic_chunk_ranks })
 }

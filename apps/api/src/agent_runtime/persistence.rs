@@ -1,4 +1,5 @@
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::{
     agent_runtime::trace::RuntimeExecutionTraceView,
@@ -11,6 +12,7 @@ use crate::{
 pub async fn create_runtime_execution(
     pool: &PgPool,
     execution: &RuntimeExecution,
+    parent_runtime_execution_id: Option<Uuid>,
 ) -> Result<runtime_repository::RuntimeExecutionRow, sqlx::Error> {
     runtime_repository::create_runtime_execution(
         pool,
@@ -29,7 +31,7 @@ pub async fn create_runtime_execution(
             parallel_action_limit: execution.parallel_action_limit,
             failure_code: execution.failure_code.as_deref(),
             failure_summary_redacted: execution.failure_summary_redacted.as_deref(),
-            parent_execution_id: None,
+            parent_execution_id: parent_runtime_execution_id,
         },
     )
     .await

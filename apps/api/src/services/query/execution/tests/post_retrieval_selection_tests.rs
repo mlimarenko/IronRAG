@@ -20,6 +20,7 @@ fn acronym_how_to_ir(question: &str, acronym: &str) -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: Some(question.to_string()),
         confidence: 0.52,
     }

@@ -1,7 +1,7 @@
 import { Content, Ops } from './generated'
 import { infiniteQueryOptions } from '@tanstack/react-query'
 import { client as generatedClient } from './generated/client.gen'
-import { reportUnauthorizedResponse } from './sessionLifecycle'
+import { currentSessionEpoch, reportUnauthorizedResponse } from './sessionLifecycle'
 import type {
   AsyncOperationDetailResponse,
   BatchCancelResponse,
@@ -38,7 +38,7 @@ import type {
   WebIngestRunSummary,
 } from './generated'
 import { ASYNC_OPERATION_TERMINAL_STATES } from './ops'
-import { ApiError, type ApiErrorBody, unwrap } from './runtime'
+import { ApiError, type ApiErrorBody, readApiErrorBody, unwrap } from './runtime'
 
 export type DocumentListItem = ContentDocumentListItem
 export type DocumentListPageResponse = GeneratedDocumentListPageResponse
@@ -285,7 +285,7 @@ export const documentsApi = {
     if (options?.externalKey) body.append('external_key', options.externalKey)
     if (options?.title) body.append('title', options.title)
     return generatedClient
-      .post<{ 201: DocumentUploadResponse }, ApiErrorBody, true>({
+      .post<{ 201: DocumentUploadResponse }, ApiErrorBody>({
         url: '/v1/content/libraries/{libraryId}/documents',
         path: { libraryId },
         body,
@@ -295,7 +295,7 @@ export const documentsApi = {
         // the multipart boundary itself.
         bodySerializer: null,
         headers: { 'Content-Type': null },
-        throwOnError: true,
+        throwOnError: false,
       })
       .then((result): DocumentUploadResponse => unwrap(result))
   },
@@ -350,7 +350,7 @@ export const documentsApi = {
     body.append('file', file, file.name)
 
     return generatedClient
-      .post<{ 202: DocumentMutationResponse }, ApiErrorBody, true>({
+      .post<{ 202: DocumentMutationResponse }, ApiErrorBody>({
         url: '/v1/content/documents/{documentId}/revisions',
         path: { documentId },
         body,
@@ -360,7 +360,7 @@ export const documentsApi = {
         // the multipart boundary itself.
         bodySerializer: null,
         headers: { 'Content-Type': null },
-        throwOnError: true,
+        throwOnError: false,
       })
       .then((result): DocumentMutationResponse => unwrap(result))
   },
@@ -415,35 +415,42 @@ export const documentsApi = {
     }).then((result): TechnicalFactsPageResponse => unwrap(result))
     return response.items ?? []
   },
-  getSourceBlob: (documentId: string, revisionId?: string): Promise<Blob> =>
+  getSourceBlob: (
+    documentId: string,
+    revisionId?: string,
+    options?: { redirect: RequestRedirect },
+  ): Promise<Blob> =>
     Content.getContentDocumentSource({
       path: { documentId },
       ...(revisionId ? { query: { revisionId } } : {}),
       // Every download revalidates visibility on the server. Text sources also
       // need explicit Blob parsing; the generated client's MIME inference uses text.
       cache: 'no-store',
+      ...(options ? { redirect: options.redirect } : {}),
       parseAs: 'blob',
     }).then((result): Blob => unwrap(result)),
   getSourceText: async (sourceHref: string) => {
+    const issuingEpoch = currentSessionEpoch()
     const response = await fetch(sourceHref, { credentials: 'include', cache: 'no-store' })
     if (!response.ok) {
       // A document's source link is this API for stored uploads but the
       // origin site's own address for web-ingested pages. Only our own 401
       // says anything about our session; someone else's must not sign the
       // user out.
-      if (isApplicationOrigin(sourceHref)) reportUnauthorizedResponse(response.status)
+      if (isApplicationOrigin(sourceHref)) reportUnauthorizedResponse(response.status, issuingEpoch)
       throw new ApiError(response.status, await readApiErrorBody(response))
     }
     return response.text()
   },
   getEditorSourceText: async (documentId: string) => {
     const query = new URLSearchParams({ representation: 'editor_markdown' })
+    const issuingEpoch = currentSessionEpoch()
     const response = await fetch(
       `/v1/content/documents/${encodeURIComponent(documentId)}/source?${query}`,
       { credentials: 'include', cache: 'no-store' },
     )
     if (!response.ok) {
-      reportUnauthorizedResponse(response.status)
+      reportUnauthorizedResponse(response.status, issuingEpoch)
       throw new ApiError(response.status, await readApiErrorBody(response))
     }
     return response.text()
@@ -501,22 +508,6 @@ function isApplicationOrigin(href: string): boolean {
     return new URL(href, window.location.origin).origin === window.location.origin
   } catch {
     return false
-  }
-}
-
-async function readApiErrorBody(response: Response): Promise<ApiErrorBody> {
-  const text = await response.text()
-  if (!text) return { status: response.status }
-  try {
-    const parsed = JSON.parse(text) as Record<string, unknown>
-    return {
-      ...(typeof parsed.detail === 'string' ? { detail: parsed.detail } : {}),
-      ...(typeof parsed.code === 'string' ? { code: parsed.code } : {}),
-      ...(typeof parsed.title === 'string' ? { title: parsed.title } : {}),
-      status: response.status,
-    }
-  } catch {
-    return { detail: text, status: response.status }
   }
 }
 

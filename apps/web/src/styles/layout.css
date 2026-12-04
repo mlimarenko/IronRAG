@@ -463,11 +463,13 @@
   color: var(--muted);
   font-size: 0.8125rem;
   line-height: 1.45;
+  /* Keep both decisions on screen at 200% text: only the description scrolls. */
+  max-block-size: 30dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .consent-banner__actions {
-  display: flex;
-  gap: 8px;
-  margin-left: auto;
+  margin-inline-start: auto;
   align-self: center;
 }
 @media (max-width: 640px) {
@@ -476,7 +478,6 @@
   }
   .consent-banner__actions {
     width: 100%;
-    justify-content: flex-end;
-    margin-left: 0;
+    margin-inline-start: 0;
   }
 }

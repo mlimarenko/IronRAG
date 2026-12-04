@@ -8,6 +8,7 @@ use axum::{
     response::IntoResponse,
 };
 use ironrag_backend::{
+    domains::deployment::ServiceRole,
     interfaces::http::knowledge::{
         create_graph_preparation, get_graph_preparation, get_graph_preparation_result,
     },
@@ -20,6 +21,55 @@ use crate::{
     graph_visibility_race::{graph_auth, prepare_graph, seed_published_graph},
     iam_token_support::scoped_workspace_auth,
 };
+
+#[tokio::test]
+#[ignore = "requires isolated postgres and redis services"]
+async fn api_only_startup_prepares_current_graph() -> Result<()> {
+    let mut fixture = ContentLifecycleFixture::create().await?;
+    fixture.state.settings.worker_replicas = 0;
+    let (shutdown, receiver) = tokio::sync::broadcast::channel(1);
+    let worker = ironrag_backend::services::knowledge::preparation_worker::spawn_topology_preparation_worker(
+        fixture.state.clone(), ServiceRole::Api, receiver,
+    ).context("API must own topology preparation without workers")?;
+    let result = async {
+        seed_published_graph(&fixture).await?;
+        let auth = graph_auth(&fixture).await?;
+        let response = create_graph_preparation(auth.clone(), State(fixture.state.clone()), Path(fixture.library_id)).await?;
+        ensure!(response.status() == axum::http::StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(response.into_body(), 65536).await?;
+        let admitted: preparation::KnowledgeGraphPreparationResponse = serde_json::from_slice(&body)?;
+        let ready = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let response = get_graph_preparation(auth.clone(), State(fixture.state.clone()), Path((fixture.library_id, admitted.id))).await?;
+                let body = axum::body::to_bytes(response.into_body(), 65536).await?;
+                let status: preparation::KnowledgeGraphPreparationResponse = serde_json::from_slice(&body)?;
+                match status.status {
+                    PreparationStatus::Ready => return Ok::<_, anyhow::Error>(status),
+                    PreparationStatus::Failed | PreparationStatus::Superseded | PreparationStatus::Expired =>
+                        anyhow::bail!("preparation terminated: {:?} {:?}", status.status, status.error_code),
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        }).await.context("API topology preparation timed out")??;
+        ensure!(ready.id == admitted.id && ready.attempts == 1);
+        let snapshot = ironrag_backend::infra::repositories::get_runtime_graph_snapshot(&fixture.state.persistence.postgres, fixture.library_id).await?.context("snapshot")?;
+        ensure!(ironrag_backend::infra::repositories::content_fingerprint_repository::graph_projection_is_current(&fixture.state.persistence.postgres, snapshot.projection_identity()).await?);
+        let response = Box::pin(get_graph_preparation_result(auth, State(fixture.state.clone()), Path((fixture.library_id, ready.id)))).await?;
+        ensure!(response.status() == axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        let text = std::str::from_utf8(&body)?;
+        let frames: Vec<serde_json::Value> = text.lines().map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
+        ensure!(frames.first().context("meta frame")?["s"] == "meta");
+        ensure!(frames.iter().any(|frame| frame["s"] == "nodes"));
+        ensure!(frames.last().context("end frame")?["s"] == "end");
+        ensure!(frames.last().context("end frame")?["preparation_id"] == ready.id.to_string());
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    let _ = shutdown.send(());
+    worker.await.context("topology worker shutdown")?;
+    fixture.cleanup().await?;
+    result
+}
 
 #[tokio::test]
 #[ignore = "requires isolated postgres and redis services"]

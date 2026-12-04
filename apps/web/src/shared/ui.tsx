@@ -1,9 +1,31 @@
+import {
+  ActionGroup,
+  Dialog as MedeoDialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogOverlay,
+  DialogTitle,
+  ErrorState as MedeoErrorState,
+} from '@piping-space/ui'
 import * as Dialog from '@radix-ui/react-dialog'
 import { AlertTriangle, ChevronRight, Copy, Inbox, LoaderCircle, Search, X } from 'lucide-react'
-import { useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
+import {
+  useId,
+  useRef,
+  useState,
+  type ButtonHTMLAttributes,
+  type ComponentProps,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import { toast } from 'sonner'
 import { useTranslation } from 'react-i18next'
 import type { DemoScenario } from '@/shared/types'
+
+export { ActionGroup }
 
 type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger'
@@ -134,9 +156,40 @@ export function PageHeader({
         <h1>{title}</h1>
         {description && <p>{description}</p>}
       </div>
-      {actions && <div className="page-header__actions">{actions}</div>}
+      {actions && <ActionGroup className="page-header__actions">{actions}</ActionGroup>}
     </header>
   )
+}
+
+function useDialogFocus(initialFocus?: RefObject<HTMLElement | null>) {
+  const opener = useRef<HTMLElement | null>(null)
+  return {
+    onOpenAutoFocus(event: Event) {
+      opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      if (initialFocus?.current) {
+        event.preventDefault()
+        initialFocus.current.focus()
+      }
+    },
+    onCloseAutoFocus(event: Event) {
+      const focused = document.activeElement
+      // FocusScope closes asynchronously. Preserve focus already moved outside it.
+      if (
+        focused instanceof HTMLElement &&
+        focused !== document.body &&
+        focused !== document.documentElement &&
+        event.currentTarget instanceof Node &&
+        !event.currentTarget.contains(focused)
+      ) {
+        event.preventDefault()
+        return
+      }
+      if (opener.current?.isConnected) {
+        event.preventDefault()
+        opener.current.focus()
+      }
+    },
+  }
 }
 
 export function Modal({
@@ -147,6 +200,7 @@ export function Modal({
   children,
   footer,
   wide = false,
+  initialFocus,
 }: Readonly<{
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -155,29 +209,30 @@ export function Modal({
   children: ReactNode
   footer?: ReactNode
   wide?: boolean
+  initialFocus?: RefObject<HTMLElement | null>
 }>) {
   const { t } = useTranslation()
+  const focus = useDialogFocus(initialFocus)
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="dialog-overlay" />
-        <Dialog.Content className={`dialog-content ${wide ? 'dialog-content--wide' : ''}`}>
-          <div className="dialog-heading">
-            <div>
-              <Dialog.Title>{title}</Dialog.Title>
-              {description && <Dialog.Description>{description}</Dialog.Description>}
-            </div>
-            <Dialog.Close asChild>
-              <IconButton label={t('common.close')}>
-                <X size={18} />
-              </IconButton>
-            </Dialog.Close>
-          </div>
-          <div className="dialog-body">{children}</div>
-          {footer && <div className="dialog-footer">{footer}</div>}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+    <MedeoDialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className={`dialog-content ${wide ? 'dialog-content--wide' : ''}`}
+        {...focus}
+        {...(!description && { 'aria-describedby': undefined })}
+      >
+        <DialogHeader className="modal-heading">
+          <DialogTitle>{title}</DialogTitle>
+          <DialogClose asChild>
+            <IconButton label={t('common.close')}>
+              <X size={18} />
+            </IconButton>
+          </DialogClose>
+          {description && <DialogDescription>{description}</DialogDescription>}
+        </DialogHeader>
+        <div className="dialog-body">{children}</div>
+        {footer && <DialogFooter className="dialog-footer">{footer}</DialogFooter>}
+      </DialogContent>
+    </MedeoDialog>
   )
 }
 
@@ -186,31 +241,25 @@ export function Drawer({
   onOpenChange,
   title,
   children,
+  onEscapeKeyDown,
 }: Readonly<{
   open: boolean
   onOpenChange: (open: boolean) => void
   title: string
   children: ReactNode
+  onEscapeKeyDown?: (event: KeyboardEvent) => void
 }>) {
   const { t } = useTranslation()
-  const returnFocus = useRef<HTMLElement | null>(null)
+  const focus = useDialogFocus()
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="dialog-overlay drawer-overlay" />
+        <DialogOverlay />
         <Dialog.Content
           className="drawer-content"
-          onOpenAutoFocus={() => {
-            // Controlled drawers have no Dialog.Trigger for Radix to restore.
-            returnFocus.current =
-              document.activeElement instanceof HTMLElement ? document.activeElement : null
-          }}
-          onCloseAutoFocus={(event) => {
-            if (returnFocus.current?.isConnected) {
-              event.preventDefault()
-              returnFocus.current.focus()
-            }
-          }}
+          aria-describedby={undefined}
+          onEscapeKeyDown={onEscapeKeyDown}
+          {...focus}
         >
           <div className="dialog-heading">
             <Dialog.Title>{title}</Dialog.Title>
@@ -241,83 +290,60 @@ export function CopyButton({
 }>) {
   const { t } = useTranslation()
   const text = label ?? t('common.copy')
-  return (
-    <Button
-      size="sm"
-      variant="ghost"
-      className={className ?? ''}
-      {...(iconOnly ? { title: text, 'aria-label': text } : {})}
-      onClick={() => {
-        void navigator.clipboard.writeText(value)
+  const [manualValue, setManualValue] = useState<string | null>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  if (manualValue !== null && manualValue !== value) setManualValue(null)
+
+  const copy = async () => {
+    try {
+      const clipboard = navigator.clipboard
+      if (typeof clipboard?.writeText === 'function') {
+        await clipboard.writeText(value)
         toast.success(t('common.copied'))
-      }}
-    >
-      <Copy size={14} />
-      {iconOnly ? null : text}
-    </Button>
-  )
-}
+        return
+      }
+    } catch {
+      // Respect denied clipboard access. Let the reader copy from the selection.
+    }
+    setManualValue(value)
+  }
 
-const RESIZER_KEYBOARD_STEP = 24
-
-function clampWidth(value: number, min: number, max: number): number {
-  // Rounded: the pointer reports fractions on a scaled display, and a stored
-  // 513.5 would come back as a half-pixel column on every later visit.
-  return Math.round(Math.min(max, Math.max(min, value)))
-}
-
-/**
- * Drag handle for a side panel's width.
- *
- * A separator rather than a decorated border: it takes focus and answers the
- * arrow keys, because a pointer-only affordance leaves the panel stuck at one
- * width for anyone not using a mouse. `edge` says which side the panel sits on,
- * so dragging toward the panel always makes it wider.
- */
-export function PanelResizer({
-  value,
-  min,
-  max,
-  edge,
-  label,
-  onChange,
-}: Readonly<{
-  value: number
-  min: number
-  max: number
-  edge: 'left' | 'right'
-  label: string
-  onChange: (width: number) => void
-}>) {
-  const grow = edge === 'right' ? -1 : 1
   return (
-    <button
-      type="button"
-      className="panel-resizer"
-      aria-label={label}
-      onPointerDown={(event) => {
-        event.preventDefault()
-        const startX = event.clientX
-        const startWidth = value
-        // Listening on the window, not the handle: a drag that outruns the
-        // 7px strip must keep resizing instead of stopping halfway.
-        const move = (moveEvent: PointerEvent) => {
-          onChange(clampWidth(startWidth + (moveEvent.clientX - startX) * grow, min, max))
-        }
-        const stop = () => {
-          window.removeEventListener('pointermove', move)
-          window.removeEventListener('pointerup', stop)
-        }
-        window.addEventListener('pointermove', move)
-        window.addEventListener('pointerup', stop)
-      }}
-      onKeyDown={(event) => {
-        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
-        event.preventDefault()
-        const direction = event.key === 'ArrowRight' ? 1 : -1
-        onChange(clampWidth(value + direction * RESIZER_KEYBOARD_STEP * grow, min, max))
-      }}
-    />
+    <>
+      <Button
+        size="sm"
+        variant="ghost"
+        className={className ?? ''}
+        {...(iconOnly ? { title: text, 'aria-label': text } : {})}
+        onClick={() => {
+          void copy()
+        }}
+      >
+        <Copy size={14} />
+        {iconOnly ? null : text}
+      </Button>
+      {manualValue === value && (
+        <Modal
+          open
+          title={t('common.copyManually')}
+          description={t('common.copyManualHelp')}
+          initialFocus={inputRef}
+          onOpenChange={(open) => {
+            if (!open) setManualValue(null)
+          }}
+        >
+          <textarea
+            ref={inputRef}
+            className="input"
+            aria-label={t('common.copyText')}
+            value={manualValue}
+            readOnly
+            rows={5}
+            onFocus={(event) => event.currentTarget.select()}
+          />
+        </Modal>
+      )}
+    </>
   )
 }
 
@@ -342,27 +368,18 @@ export function ScreenState({
   const { t } = useTranslation()
   if (scenario === 'loading')
     return (
-      <div className="state-card" aria-live="polite">
-        <LoaderCircle className="spin" size={22} />
-        <div>
-          <strong>{t('common.loading')}</strong>
-          <span className="skeleton-line" />
-          <span className="skeleton-line short" />
-        </div>
-      </div>
+      <LoadingState>
+        <span className="skeleton-line" />
+        <span className="skeleton-line short" />
+      </LoadingState>
     )
   if (scenario === 'error')
     return (
-      <div className="state-card state-card--error state-card--stacked" role="alert">
-        <AlertTriangle size={26} />
-        <div>
-          <strong>{t('common.error')}</strong>
-          <p>{errorText ?? t('common.errorHint')}</p>
-          <Button size="sm" onClick={onRetry}>
-            {t('common.tryAgain')}
-          </Button>
-        </div>
-      </div>
+      <ErrorState
+        title={t('common.error')}
+        description={errorText ?? t('common.errorHint')}
+        onRetry={onRetry}
+      />
     )
   if (scenario === 'empty')
     return (
@@ -511,25 +528,51 @@ export function Progress({
   )
 }
 
-/**
- * Failure card with a retry affordance. Every list screen needs the same
- * "could not load, try again" surface; keeping one copy stops the wording and
- * the markup from drifting apart per screen.
- */
-export function ErrorState({ title, onRetry }: Readonly<{ title: string; onRetry?: () => void }>) {
+export function LoadingState({
+  label,
+  className = '',
+  children,
+}: Readonly<{ label?: string; className?: string; children?: ReactNode }>) {
   const { t } = useTranslation()
   return (
-    <div className="state-card state-card--error" role="alert">
-      <AlertTriangle size={22} />
+    <div className={`state-card ${className}`} role="status">
+      <LoaderCircle className="spin" size={22} aria-hidden="true" />
       <div>
-        <strong>{title}</strong>
-        {onRetry && (
-          <Button size="sm" onClick={onRetry}>
-            {t('common.tryAgain')}
-          </Button>
-        )}
+        <strong>{label ?? t('common.loading')}</strong>
+        {children}
       </div>
     </div>
+  )
+}
+
+export function ErrorState({
+  title,
+  description,
+  onRetry,
+  retrying = false,
+  className = '',
+}: Readonly<{
+  title: string
+  description?: string | undefined
+  onRetry?: (() => void) | undefined
+  retrying?: boolean
+  className?: string
+}>) {
+  const { t } = useTranslation()
+  return (
+    <MedeoErrorState
+      title={title}
+      message={description}
+      icon={<AlertTriangle size={22} />}
+      className={className}
+      actions={
+        onRetry && (
+          <Button size="sm" onClick={onRetry} disabled={retrying} aria-busy={retrying}>
+            {t('common.tryAgain')}
+          </Button>
+        )
+      }
+    />
   )
 }
 
@@ -538,23 +581,26 @@ export function SearchBox({
   value,
   onChange,
   placeholder,
-  disabled,
-}: Readonly<{
-  value: string
-  onChange: (value: string) => void
-  placeholder?: string
-  disabled?: boolean
-}>) {
+  'aria-label': label,
+  ...inputProps
+}: Readonly<
+  Omit<ComponentProps<'input'>, 'className' | 'defaultValue' | 'onChange' | 'value'> & {
+    value: string
+    onChange: (value: string) => void
+  }
+>) {
   const { t } = useTranslation()
+  const hint = placeholder ?? t('common.search')
   return (
     <div className="search-box">
-      <Search size={16} />
+      <Search size={16} aria-hidden="true" />
       <input
+        {...inputProps}
         className="input"
         value={value}
         onChange={(event) => onChange(event.target.value)}
-        placeholder={placeholder ?? t('common.search')}
-        disabled={disabled}
+        placeholder={hint}
+        aria-label={label ?? hint}
       />
     </div>
   )

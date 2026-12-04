@@ -28,6 +28,8 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use url::Url;
 use uuid::Uuid;
 
+use crate::shared::release_identity::{BUILD_IDENTITY_ATTRIBUTE, ReleaseIdentity};
+
 pub mod error_tracking;
 pub mod metrics;
 pub mod redaction;
@@ -45,7 +47,6 @@ const OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: &str =
     "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE";
 const OTEL_RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
 const OTEL_SERVICE_NAME: &str = "OTEL_SERVICE_NAME";
-const OTEL_SERVICE_VERSION: &str = "OTEL_SERVICE_VERSION";
 const OTEL_DEPLOYMENT_ENVIRONMENT: &str = "OTEL_DEPLOYMENT_ENVIRONMENT";
 const OTEL_TRACES_EXPORTER: &str = "OTEL_TRACES_EXPORTER";
 const OTEL_METRICS_EXPORTER: &str = "OTEL_METRICS_EXPORTER";
@@ -576,12 +577,31 @@ fn build_logger_provider(
 }
 
 fn observability_resource() -> Resource {
+    observability_resource_for(ReleaseIdentity::current())
+}
+
+/// Applies the canonical release identity to the OTEL resource attributes.
+///
+/// `OTEL_RESOURCE_ATTRIBUTES` is untrusted for these keys: a foreign
+/// `service.version` is always dropped, and only an identified build may set
+/// the canonical one. A gap records the bounded `ironrag.build.identity`
+/// state instead of publishing a version aggregate.
+fn apply_release_identity(attributes: &mut BTreeMap<String, String>, release: ReleaseIdentity) {
+    attributes.remove(SERVICE_VERSION);
+    attributes
+        .insert(BUILD_IDENTITY_ATTRIBUTE.to_string(), release.build_identity_label().to_string());
+    if let Some(version) = release.version() {
+        attributes.insert(SERVICE_VERSION.to_string(), version.to_string());
+    }
+}
+
+/// Builds the resource for one release identity, so tests can prove the
+/// canonical `service.version` for an identified build and the bounded
+/// `ironrag.build.identity` state for a gap.
+fn observability_resource_for(release: ReleaseIdentity) -> Resource {
     let mut attributes = parse_otel_resource_attributes();
+    apply_release_identity(&mut attributes, release);
     attributes.insert(SERVICE_NAME.to_string(), resolved_service_name());
-    attributes.insert(
-        SERVICE_VERSION.to_string(),
-        env_string(OTEL_SERVICE_VERSION).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
-    );
     attributes.insert(DEPLOYMENT_ENVIRONMENT_NAME.to_string(), resolved_deployment_environment());
     if let Some(Some(deployment_id)) = DEPLOYMENT_ID.get() {
         attributes.insert("ironrag.deployment.id".to_string(), deployment_id.clone());
@@ -969,8 +989,20 @@ pub fn current_provider_call_id() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::release_identity::{BUILD_IDENTITY_IDENTIFIED, BUILD_IDENTITY_UNIDENTIFIED};
     use std::io::Write as _;
     use tracing_subscriber::fmt::MakeWriter as _;
+
+    fn resource_attribute(resource: &Resource, name: &str) -> Option<String> {
+        resource
+            .iter()
+            .find(|(key, _)| key.as_str() == name)
+            .map(|(_, value)| value.as_str().into_owned())
+    }
+
+    fn resource_version(resource: &Resource) -> Option<String> {
+        resource_attribute(resource, SERVICE_VERSION)
+    }
 
     #[test]
     fn appends_http_signal_path_only_for_collector_base_endpoint() {
@@ -992,6 +1024,65 @@ mod tests {
     fn sanitizes_resource_components_for_instance_id() {
         assert_eq!(sanitize_resource_component("api:worker/1"), "api_worker_1");
         assert_eq!(sanitize_resource_component(""), "unknown");
+    }
+
+    #[test]
+    fn resource_service_version_comes_from_the_canonical_release_identity() {
+        let resource = observability_resource();
+        assert_eq!(
+            resource_version(&resource),
+            ReleaseIdentity::current().version().map(str::to_owned),
+        );
+        assert_eq!(
+            resource_attribute(&resource, BUILD_IDENTITY_ATTRIBUTE).as_deref(),
+            Some(ReleaseIdentity::current().build_identity_label()),
+        );
+    }
+
+    #[test]
+    fn resource_gap_publishes_no_service_version_and_a_bounded_identity_label() {
+        let resource = observability_resource_for(ReleaseIdentity::resolve(None));
+        assert_eq!(resource_version(&resource), None);
+        assert_eq!(
+            resource_attribute(&resource, BUILD_IDENTITY_ATTRIBUTE).as_deref(),
+            Some(BUILD_IDENTITY_UNIDENTIFIED),
+        );
+        assert_ne!(resource_version(&resource).as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn release_identity_policy_drops_a_foreign_resource_version() {
+        let foreign = BTreeMap::from([
+            (SERVICE_VERSION.to_string(), "0.6.0".to_string()),
+            ("retained".to_string(), "value".to_string()),
+        ]);
+
+        for baked in [None, Some(""), Some("   ")] {
+            let mut gap = foreign.clone();
+            apply_release_identity(&mut gap, ReleaseIdentity::resolve(baked));
+            assert_eq!(gap.get(SERVICE_VERSION), None);
+            assert_eq!(
+                gap.get(BUILD_IDENTITY_ATTRIBUTE).map(String::as_str),
+                Some(BUILD_IDENTITY_UNIDENTIFIED),
+            );
+            assert_eq!(gap.get("retained").map(String::as_str), Some("value"));
+        }
+
+        for (label, expected) in [
+            ("v1.2.3", "1.2.3"),
+            ("vision-build", "vision-build"),
+            ("v", "v"),
+            ("vv1.2.3", "vv1.2.3"),
+        ] {
+            let mut identified = foreign.clone();
+            apply_release_identity(&mut identified, ReleaseIdentity::resolve(Some(label)));
+            assert_eq!(identified.get(SERVICE_VERSION).map(String::as_str), Some(expected));
+            assert_eq!(
+                identified.get(BUILD_IDENTITY_ATTRIBUTE).map(String::as_str),
+                Some(BUILD_IDENTITY_IDENTIFIED),
+            );
+            assert_eq!(identified.get("retained").map(String::as_str), Some("value"));
+        }
     }
 
     #[test]

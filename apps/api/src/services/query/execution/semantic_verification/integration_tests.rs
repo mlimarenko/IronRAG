@@ -47,7 +47,7 @@ fn report(
     let passage = &prepared.passages()[0];
     let link = json!({"passageId": &passage.handle});
     let links = if support == "no_factual_claims" { json!([]) } else { json!([link.clone()]) };
-    let units = prepared.units().iter().map(|unit| json!({"unitId":unit.unit_id,"support":support,"assertsDocumentAbsence":response == "correct_source_bounded_abstention","evidence":links})).collect::<Vec<_>>();
+    let units = prepared.units().iter().map(|unit| json!({"unitId":unit.unit_id,"support":support,"assertsDocumentAbsence":response == "correct_source_bounded_abstention","evidence":links,"mustPreservePassages":[]})).collect::<Vec<_>>();
     let caveats = if completeness == "missing_essential_caveats" {
         json!([{"description":"An essential qualification was omitted.","evidence":[link]}])
     } else {
@@ -454,5 +454,221 @@ fn selected_semantic_chunk_cites_only_its_own_fragment() -> TestResult {
     assert!(prepared.sources()[0].text.contains("Export size: 20 GB"));
     assert!(!prepared.sources()[0].text.contains("unrelated"));
     assert_eq!(prepared.sources()[0].scope, SemanticEvidenceScope::SelectedExcerpt);
+    Ok(())
+}
+
+#[test]
+fn required_limitation_blocks_paraphrase_and_passes_verbatim_with_exact_visible_bytes() -> TestResult
+{
+    use crate::domains::query::QueryAnswerDisposition;
+    use crate::services::query::execution::answer_pipeline::EXACT_WORDING_OMITTED;
+
+    let question = "Where does the visitor see the operator reply, and is email delivery included?";
+    let main_fact = "Ответ сотрудника отображается в том же окне чата на странице.";
+    let limitation = "Автоматическая отправка по электронной почте в эту поставку не входит.";
+    let peripheral = "Внутренний аудит доступов не меняется.";
+    let make_prepared = |answer: &str| {
+        prepare(
+            question,
+            answer,
+            vec![
+                AuthorizedSemanticSource {
+                    document_id: Uuid::from_u128(1),
+                    document_revision_id: Uuid::from_u128(2),
+                    locator: SemanticSourceLocator::DocumentSlice {
+                        start: 0,
+                        end: main_fact.len(),
+                    },
+                    text: main_fact.into(),
+                    complete_document: None,
+                },
+                AuthorizedSemanticSource {
+                    document_id: Uuid::from_u128(1),
+                    document_revision_id: Uuid::from_u128(2),
+                    locator: SemanticSourceLocator::DocumentSlice {
+                        start: main_fact.len() + 1,
+                        end: main_fact.len() + 1 + limitation.len(),
+                    },
+                    text: limitation.into(),
+                    complete_document: None,
+                },
+                AuthorizedSemanticSource {
+                    document_id: Uuid::from_u128(1),
+                    document_revision_id: Uuid::from_u128(2),
+                    locator: SemanticSourceLocator::DocumentSlice {
+                        start: main_fact.len() + limitation.len() + 2,
+                        end: main_fact.len() + limitation.len() + 2 + peripheral.len(),
+                    },
+                    text: peripheral.into(),
+                    complete_document: None,
+                },
+            ],
+        )
+    };
+
+    let parse_with_limitation =
+        |prepared: &PreparedSemanticVerification| -> Result<SemanticVerificationReport, SemanticValidationError> {
+            let main_passage = &prepared.passages()[0];
+            let limitation_passage = &prepared.passages()[1];
+            let units = prepared
+                .units()
+                .iter()
+                .map(|unit| {
+                    json!({
+                        "unitId": unit.unit_id,
+                        "support": "supported",
+                        "assertsDocumentAbsence": false,
+                        "evidence": [
+                            {"passageId": &main_passage.handle},
+                            {"passageId": &limitation_passage.handle}
+                        ],
+                        "mustPreservePassages": [{"passageId": &limitation_passage.handle}]
+                    })
+                })
+                .collect::<Vec<_>>();
+            let raw = json!({
+                "protocolVersion": SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
+                "questionSha256": prepared.question_sha256(),
+                "checkedAnswerSha256": prepared.answer_sha256(),
+                "evidenceManifestSha256": prepared.manifest_sha256(),
+                "units": units,
+                "completeness": "complete",
+                "missingCaveats": [],
+                "responseClassification": "factual_answer"
+            })
+            .to_string();
+            prepared.parse_response(
+                StructuredSemanticOutput {
+                    json: &raw,
+                    status: SemanticOutputStatus::Complete,
+                    output_tokens: Some(120),
+                },
+                5,
+                Some(Uuid::from_u128(41)),
+            )
+        };
+
+    // Paraphrased answer omits the exact limitation bytes -> downgraded and non-ready.
+    let paraphrased = "Ответ сотрудника появляется в том же чате; письма не отправляются.";
+    let prepared_paraphrase = make_prepared(paraphrased)?;
+    let mut verification = formal();
+    apply_semantic_report(&mut verification, parse_with_limitation(&prepared_paraphrase)?);
+    append_required_verbatim_warning(&mut verification, paraphrased);
+    assert_eq!(verification.state, State::PartiallySupported);
+    assert!(verification.warnings.iter().any(|warning| warning.code == EXACT_WORDING_OMITTED));
+
+    let moderate = finalize_answer_visibility(
+        VerificationLevel::Moderate,
+        verification.state,
+        &verification.warnings,
+        QueryLanguage::Auto,
+        paraphrased,
+        AnswerVisibilityKind::FactualCandidate,
+    );
+    assert_eq!(moderate.disposition, QueryAnswerDisposition::NonTerminal);
+
+    let strict = finalize_answer_visibility(
+        VerificationLevel::Strict,
+        verification.state,
+        &verification.warnings,
+        QueryLanguage::Auto,
+        paraphrased,
+        AnswerVisibilityKind::FactualCandidate,
+    );
+    assert_eq!(strict.disposition, QueryAnswerDisposition::SafeFallback);
+    assert_ne!(strict.visible_answer, paraphrased);
+    assert!(!strict.visible_answer.contains("Внутренний аудит доступов"));
+    let mut strict_report = verification.semantic_verification.take().ok_or("missing report")?;
+    bind_visible_answer(&mut strict_report, &strict.visible_answer);
+    assert_ne!(
+        strict_report.visible_answer_sha256.as_deref(),
+        Some(strict_report.checked_answer_sha256.as_str())
+    );
+
+    // Verbatim answer preserves the declared limitation -> Verified + FactualReady with exact bytes.
+    let verbatim =
+        format!("Ответ сотрудника отображается в том же окне чата на странице. {limitation}");
+    let prepared_verbatim = make_prepared(&verbatim)?;
+    let mut verification = formal();
+    apply_semantic_report(&mut verification, parse_with_limitation(&prepared_verbatim)?);
+    append_required_verbatim_warning(&mut verification, &verbatim);
+    assert_eq!(verification.state, State::Verified);
+    assert!(!verification.warnings.iter().any(|warning| warning.code == EXACT_WORDING_OMITTED));
+
+    let finalized = finalize_answer_visibility(
+        VerificationLevel::Moderate,
+        verification.state,
+        &verification.warnings,
+        QueryLanguage::Auto,
+        &verbatim,
+        AnswerVisibilityKind::FactualCandidate,
+    );
+    assert_eq!(finalized.disposition, QueryAnswerDisposition::FactualReady);
+    assert_eq!(finalized.visible_answer, verbatim);
+
+    let mut ready_report = verification.semantic_verification.take().ok_or("missing report")?;
+    bind_visible_answer(&mut ready_report, &finalized.visible_answer);
+    assert_eq!(
+        ready_report.visible_answer_sha256.as_deref(),
+        Some(ready_report.checked_answer_sha256.as_str())
+    );
+    assert!(!ready_report.required_verbatim.is_empty());
+    let stored = attach_semantic_verification(json!({}), Some(&ready_report))?;
+    let reloaded = persisted_semantic_verification(&stored)?.ok_or("missing persisted report")?;
+    assert_eq!(reloaded.required_verbatim, ready_report.required_verbatim);
+    Ok(())
+}
+
+#[test]
+fn neutral_prose_without_declared_passages_stays_ready_while_missing_caveats_block() -> TestResult {
+    use crate::domains::query::QueryAnswerDisposition;
+    use crate::services::query::execution::answer_pipeline::EXACT_WORDING_OMITTED;
+
+    let question = "How does the archive job run?";
+    let source = "The archive job compacts older partitions nightly, unless the freeze flag is active. Up to 4 batches run per window.";
+    let answer = "The archive job compacts older partitions nightly unless the freeze flag is active, running up to 4 batches per window.";
+
+    // Complete neutral prose with no declared mustPreservePassages stays ready without false blocks.
+    let prepared = fixture(question, answer, source)?;
+    let mut ready = formal();
+    apply_semantic_report(
+        &mut ready,
+        report(&prepared, "supported", "complete", "factual_answer")?,
+    );
+    append_required_verbatim_warning(&mut ready, answer);
+    assert_eq!(ready.state, State::Verified);
+    assert!(!ready.warnings.iter().any(|warning| warning.code == EXACT_WORDING_OMITTED));
+    assert!(
+        ready.semantic_verification.as_ref().is_some_and(|rep| rep.required_verbatim.is_empty())
+    );
+    let finalized = finalize_answer_visibility(
+        VerificationLevel::Moderate,
+        ready.state,
+        &ready.warnings,
+        QueryLanguage::Auto,
+        answer,
+        AnswerVisibilityKind::FactualCandidate,
+    );
+    assert_eq!(finalized.disposition, QueryAnswerDisposition::FactualReady);
+
+    // Omitting an essential scope/limit caveat blocks factual readiness via missing_essential_caveats.
+    let omitted = "The archive job compacts older partitions nightly.";
+    let prepared_omitted = fixture(question, omitted, source)?;
+    let mut blocked = formal();
+    apply_semantic_report(
+        &mut blocked,
+        report(&prepared_omitted, "supported", "missing_essential_caveats", "factual_answer")?,
+    );
+    assert_eq!(blocked.state, State::PartiallySupported);
+    assert!(blocked.warnings.iter().any(|warning| warning.code == "semantic_missing_caveat"));
+    let finalized_blocked = finalize_answer_visibility(
+        VerificationLevel::Moderate,
+        blocked.state,
+        &blocked.warnings,
+        QueryLanguage::Auto,
+        omitted,
+        AnswerVisibilityKind::FactualCandidate,
+    );
+    assert_ne!(finalized_blocked.disposition, QueryAnswerDisposition::FactualReady);
     Ok(())
 }

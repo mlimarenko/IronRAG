@@ -85,6 +85,7 @@ pub(super) fn setup_query_ir(focus: &str) -> QueryIR {
         conversation_refs: Vec::<UnresolvedRef>::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 1.0,
     }

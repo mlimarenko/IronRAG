@@ -52,6 +52,7 @@ pub(crate) struct RuntimeMatchedRelationship {
 /// Longest statement the grounded-answer contract protects verbatim
 /// (`mustPreserveSpans`). Longer graph summaries stay ordinary evidence.
 pub(crate) const PROTECTED_STATEMENT_MAX_CHARS: usize = 240;
+const REQUIRED_QUESTION_TOKEN_MATCHES: usize = 2;
 
 pub(crate) fn protected_statement(text: &str) -> Option<&str> {
     let text = text.trim();
@@ -65,7 +66,7 @@ pub(crate) fn protected_statement(text: &str) -> Option<&str> {
 ///
 /// A candidate statement is selected only when it appears verbatim inside an
 /// authorized primary source passage cited by completed semantic verification
-/// and matches the question's content tokens. It never filters by whether the
+/// and matches at least two distinct question tokens. It never filters by whether the
 /// draft answer already included the statement, and never admits synthesized
 /// graph summaries, titles, or unrelated peripheral quotes.
 pub(crate) fn applicable_preserved_source_spans<'a>(
@@ -98,7 +99,7 @@ pub(crate) fn applicable_preserved_source_spans<'a>(
         return Vec::new();
     }
     let question_tokens = crate::services::query::text_match::normalized_alnum_tokens(question, 4);
-    if question_tokens.is_empty() {
+    if question_tokens.len() < REQUIRED_QUESTION_TOKEN_MATCHES {
         return Vec::new();
     }
     let mut selected = Vec::new();
@@ -116,7 +117,7 @@ pub(crate) fn applicable_preserved_source_spans<'a>(
         if !statement_is_applicable_to_question(&question_tokens, span) {
             continue;
         }
-        if seen.insert(span.to_owned()) {
+        if seen.insert(span) {
             selected.push(span.to_owned());
         }
     }
@@ -132,15 +133,16 @@ fn statement_is_applicable_to_question(
     if statement_tokens.is_empty() {
         return false;
     }
-    let matched = question_tokens
+    question_tokens
         .iter()
         .filter(|q_token| {
             statement_tokens
                 .iter()
                 .any(|s_token| preserved_statement_tokens_match(q_token, s_token))
         })
-        .count();
-    matched >= 2
+        .take(REQUIRED_QUESTION_TOKEN_MATCHES)
+        .count()
+        == REQUIRED_QUESTION_TOKEN_MATCHES
 }
 
 fn preserved_statement_tokens_match(left: &str, right: &str) -> bool {
@@ -244,6 +246,160 @@ pub(crate) struct RuntimeMatchedChunk {
     pub score: Option<f32>,
     #[serde(skip_serializing)]
     pub source_text: String,
+}
+
+/// Maximum identity entries one trace stage contributes. The trace is a
+/// diagnostic projection only; it never feeds selection or the answer.
+pub(crate) const MAX_RETRIEVAL_TRACE_CANDIDATES_PER_STAGE: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetrievalTraceStage {
+    BeforeFusion,
+    AfterRanking,
+    AssemblyInput,
+}
+
+impl RetrievalTraceStage {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeFusion => "before_fusion",
+            Self::AfterRanking => "after_ranking",
+            Self::AssemblyInput => "assembly_input",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetrievalTraceLane {
+    Vector,
+    Lexical,
+    Ranked,
+    Context,
+}
+
+impl RetrievalTraceLane {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vector => "vector",
+            Self::Lexical => "lexical",
+            Self::Ranked => "ranked",
+            Self::Context => "context",
+        }
+    }
+}
+
+/// Identity-only diagnostic entry. No text, labels, keys or foreign ids.
+#[derive(Debug, Clone)]
+pub(crate) struct RetrievalTraceCandidate {
+    pub(crate) stage: RetrievalTraceStage,
+    pub(crate) lane: RetrievalTraceLane,
+    pub(crate) chunk_id: Uuid,
+    pub(crate) document_id: Uuid,
+    pub(crate) revision_id: Uuid,
+    pub(crate) chunk_index: i32,
+    pub(crate) rank: usize,
+    pub(crate) score_kind: RuntimeChunkScoreKind,
+}
+
+/// Per-lane observed/truncated counts. A truncated lane cannot support a
+/// disappearance verdict because an unseen candidate may simply not fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RetrievalTraceLaneCount {
+    pub(crate) stage: RetrievalTraceStage,
+    pub(crate) lane: RetrievalTraceLane,
+    pub(crate) total: usize,
+    pub(crate) truncated: bool,
+    pub(crate) measured: bool,
+    pub(crate) unavailable: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RetrievalCandidateTrace {
+    pub(crate) candidates: Vec<RetrievalTraceCandidate>,
+    pub(crate) total: usize,
+    pub(crate) truncated: bool,
+    pub(crate) lane_counts: Vec<RetrievalTraceLaneCount>,
+}
+
+impl RetrievalCandidateTrace {
+    /// Records an unavailable or skipped lane explicitly: it is not a
+    /// successful measured zero.
+    pub(crate) fn record_unavailable_lane(
+        &mut self,
+        stage: RetrievalTraceStage,
+        lane: RetrievalTraceLane,
+    ) {
+        if self.lane_counts.iter().any(|count| count.stage == stage && count.lane == lane) {
+            return;
+        }
+        self.lane_counts.push(RetrievalTraceLaneCount {
+            stage,
+            lane,
+            total: 0,
+            truncated: false,
+            measured: false,
+            unavailable: true,
+        });
+    }
+
+    /// Records authorized, currently readable, already hydrated candidates.
+    /// A missing index entry or a stale/foreign revision is skipped fail-closed.
+    /// Each lane gets its own quota.
+    pub(crate) fn record_stage(
+        &mut self,
+        stage: RetrievalTraceStage,
+        lane: RetrievalTraceLane,
+        chunks: &[RuntimeMatchedChunk],
+        document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
+    ) {
+        let count_index = match self
+            .lane_counts
+            .iter()
+            .position(|count| count.stage == stage && count.lane == lane)
+        {
+            Some(index) => index,
+            None => {
+                self.lane_counts.push(RetrievalTraceLaneCount {
+                    stage,
+                    lane,
+                    total: 0,
+                    truncated: false,
+                    measured: true,
+                    unavailable: false,
+                });
+                self.lane_counts.len() - 1
+            }
+        };
+        for (rank, chunk) in chunks.iter().enumerate() {
+            let Some(document) = document_index.get(&chunk.document_id) else {
+                continue;
+            };
+            if !super::chunk_support::document_has_exact_readable_revision(
+                document,
+                chunk.revision_id,
+            ) {
+                continue;
+            }
+            self.total = self.total.saturating_add(1);
+            self.lane_counts[count_index].total =
+                self.lane_counts[count_index].total.saturating_add(1);
+            if self.lane_counts[count_index].total > MAX_RETRIEVAL_TRACE_CANDIDATES_PER_STAGE {
+                self.lane_counts[count_index].truncated = true;
+                self.truncated = true;
+                continue;
+            }
+            self.candidates.push(RetrievalTraceCandidate {
+                stage,
+                lane,
+                chunk_id: chunk.chunk_id,
+                document_id: chunk.document_id,
+                revision_id: chunk.revision_id,
+                chunk_index: chunk.chunk_index,
+                rank,
+                score_kind: chunk.score_kind,
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
@@ -508,6 +664,8 @@ pub(crate) struct PreparedAnswerQueryResult {
     /// stage reads these by reference when it builds this execution's snapshot,
     /// so every write of that row carries them.
     pub(crate) retrieval_spans: Vec<crate::services::query::turn_spans::TurnSpan>,
+    /// Identity-only diagnostic trace for already authorized candidates.
+    pub(crate) candidate_trace: RetrievalCandidateTrace,
 }
 
 #[derive(Debug, Clone)]
@@ -700,6 +858,8 @@ pub(crate) struct StructuredQueryRetrievalStage {
     pub(crate) graph_evidence_context_lines: Vec<SelectedGraphContextLine>,
     pub(crate) graph_evidence_source_document_ids: Vec<Uuid>,
     pub(crate) degradations: Vec<RetrievalDegradation>,
+    pub(crate) candidate_trace: RetrievalCandidateTrace,
+    pub(crate) trace_enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -856,6 +1016,7 @@ mod preserved_span_tests {
             elapsed_ms: 1,
             provider_call_id: None,
             preparation_limit: None,
+            required_verbatim: Vec::new(),
             outcome,
         }
     }
@@ -914,6 +1075,27 @@ mod preserved_span_tests {
                 8,
             ),
             vec![statement.to_string()]
+        );
+    }
+
+    #[test]
+    fn applicable_preserved_source_spans_counts_distinct_tokens_and_keeps_candidate_order() {
+        let one_match = "Calibration is provisional.";
+        let first = "Relay calibration excludes the spare relay.";
+        let second = "Calibration of the primary relay is temporary.";
+        let third = "Relay calibration requires a dry contact.";
+        let quote = [one_match, first, second, third].join(" ");
+        let report = completed_report(SemanticClaimSupport::Supported, &quote);
+        let padded = format!("  {first} ");
+        let candidates = [one_match, padded.as_str(), first, second, third];
+
+        assert_eq!(
+            applicable_preserved_source_spans("relay calibration", candidates, Some(&report), 2),
+            [first, second],
+        );
+        assert!(
+            applicable_preserved_source_spans("relay relay", candidates, Some(&report), 2)
+                .is_empty()
         );
     }
 }

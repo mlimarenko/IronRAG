@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 import type { BrowserMockConfig } from '../../src/shared/api/mocks/e2e'
 import type { IngestQueueItemResponse } from '../../src/shared/api/generated'
 import { catalogLibrary } from '../../src/shared/api/mocks/fixtures/catalog-library'
-import { openMockedApp, watchBrowserIssues } from './mock-app'
+import { openMockedApp, waitForRouteData, watchBrowserIssues } from './mock-app'
 
 const libraries = ['Target library', 'Other library', 'Empty library'].map((displayName, index) =>
   catalogLibrary({
@@ -119,7 +119,11 @@ test('library queue count opens its exact scope and survives reload on desktop a
     ['mobile', 390],
   ] as const) {
     await page.setViewportSize({ width, height: 844 })
-    await openMockedApp(page, '/admin/libraries', { authenticated: true, libraryQueue })
+    await waitForRouteData(
+      page,
+      () => openMockedApp(page, '/admin/libraries', { authenticated: true, libraryQueue }),
+      (url) => url.pathname === '/v1/admin/libraries',
+    )
     await expect(page.getByRole('heading', { name: 'Libraries', exact: true })).toBeVisible()
     await expect(
       page.locator('aside').getByRole('link', { name: 'Processing queue', exact: true }),
@@ -194,7 +198,14 @@ test('library queue count opens its exact scope and survives reload on desktop a
       url.searchParams.set('mocks', '1')
       history.replaceState(null, '', url)
     })
-    await page.reload()
+    await waitForRouteData(
+      page,
+      () => page.reload(),
+      (url) =>
+        url.pathname === '/v1/ingest/queue' &&
+        url.searchParams.get('libraryId') === 'queue-library-0' &&
+        !url.searchParams.has('workspaceId'),
+    )
     await expect(page.getByText('Processing queue for Target library.')).toBeVisible()
     await expect(page.locator('main')).not.toContainText('Queued document 1')
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)

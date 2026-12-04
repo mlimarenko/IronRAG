@@ -1,6 +1,5 @@
 import { useCallback, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
 import type { TFunction } from 'i18next'
-import { toast } from 'sonner'
 
 import { documentsApi, getApiProblem } from '@/shared/api'
 import { buildUploadFailureNotice } from '@/shared/lib/document-processing'
@@ -142,19 +141,10 @@ export function useUploadQueueController({
 
   const finalizeUpload = useCallback(async () => {
     await loadFirstPage()
-    setUploadQueue((prev) => {
-      const failed = prev.filter((item) => item.state === 'error')
-      if (failed.length > 0) {
-        const firstFailure = failed[0]
-        toast.error(
-          firstFailure?.errorAction
-            ? `${t('documents.uploadBatchFailed', { count: failed.length })}: ${firstFailure.errorAction}`
-            : t('documents.uploadBatchFailed', { count: failed.length }),
-        )
-      }
-      return failed
-    })
-  }, [loadFirstPage, t])
+    // Failed rows stay in the queue with their own guidance; a batch toast
+    // would repeat the same failure beside the persistent live region.
+    setUploadQueue((prev) => prev.filter((item) => item.state === 'error'))
+  }, [loadFirstPage])
 
   const processUploadQueue = useCallback(
     async (candidates: UploadCandidate[], documentHint: string) => {

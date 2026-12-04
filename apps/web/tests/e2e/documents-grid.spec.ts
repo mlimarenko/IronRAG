@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { DocumentsMockConfig } from '../../src/shared/api/mocks/e2e'
 import documentGridItems from '../../src/shared/api/mocks/fixtures/document-grid'
 import { catalogLibrary } from '../../src/shared/api/mocks/fixtures/catalog-library'
-import { openMockedApp, watchBrowserIssues } from './mock-app'
+import { loadDocumentGrid, openMockedApp, watchBrowserIssues } from './mock-app'
 
 const items = documentGridItems()
 const documents = {
@@ -28,26 +28,28 @@ for (const [locale, theme, pausedLabel, pendingLabel] of [
         },
         { locale, theme },
       )
-      await openMockedApp(page, '/documents', {
-        authenticated: true,
-        telemetryConsent: 'denied',
-        documents: {
-          ...documents,
-          items: [
-            {
-              ...items[0]!,
-              status: 'paused',
-              readiness: 'processing',
-            },
-            {
-              ...items[1]!,
-              status: 'pending_materialization',
-              readiness: 'processing',
-              visibilityIntentId: '019f8aad-86a5-7183-bb73-000000000101',
-            },
-          ],
-        },
-      })
+      await loadDocumentGrid(page, '/documents', (path) =>
+        openMockedApp(page, path, {
+          authenticated: true,
+          telemetryConsent: 'denied',
+          documents: {
+            ...documents,
+            items: [
+              {
+                ...items[0]!,
+                status: 'paused',
+                readiness: 'processing',
+              },
+              {
+                ...items[1]!,
+                status: 'pending_materialization',
+                readiness: 'processing',
+                visibilityIntentId: '019f8aad-86a5-7183-bb73-000000000101',
+              },
+            ],
+          },
+        }),
+      )
 
       const table = page.getByRole('table')
       await expect(table.locator('tbody tr[data-row-id]')).toHaveCount(2)
@@ -82,18 +84,20 @@ async function openDocumentGrid(page: Page, width: number, path: string) {
     if (url.pathname.endsWith('/documents')) requests.push(url)
   })
   await page.setViewportSize({ width, height: 844 })
-  await openMockedApp(page, path, {
-    authenticated: true,
-    documents,
-    libraries: ['Default Library', 'Other Library'].map((displayName, index) =>
-      catalogLibrary({
-        id: index === 0 ? 'library-demo-1' : 'library-demo-2',
-        displayName,
-        workspaceId: 'workspace-alpha',
-        slug: `library-${index}`,
-      }),
-    ),
-  })
+  await loadDocumentGrid(page, path, (path) =>
+    openMockedApp(page, path, {
+      authenticated: true,
+      documents,
+      libraries: ['Default Library', 'Other Library'].map((displayName, index) =>
+        catalogLibrary({
+          id: index === 0 ? 'library-demo-1' : 'library-demo-2',
+          displayName,
+          workspaceId: 'workspace-alpha',
+          slug: `library-${index}`,
+        }),
+      ),
+    }),
+  )
   const table = page.getByRole('table')
   await expect(table).toBeVisible()
   return { issues, requests, table }
@@ -252,15 +256,7 @@ for (const [viewport, width] of [
   test(`documents preserve rapid facet selections before navigation renders on ${viewport}`, async ({
     page,
   }, testInfo) => {
-    await page.setViewportSize({ width, height: 844 })
-    const requests: URL[] = []
-    page.on('request', (request) => {
-      const url = new URL(request.url())
-      if (url.pathname.endsWith('/documents')) requests.push(url)
-    })
-    await openMockedApp(page, '/documents?pageSize=25', { authenticated: true, documents })
-    const table = page.getByRole('table')
-    await expect(table).toBeVisible()
+    const { requests, table } = await openDocumentGrid(page, width, '/documents?pageSize=25')
     await table.getByRole('columnheader', { name: /Type/i }).first().getByRole('button').click()
     const pdf = page.getByRole('menuitemcheckbox', { name: 'application/pdf', exact: true })
     const plain = page.getByRole('menuitemcheckbox', { name: 'text/plain', exact: true })
@@ -296,7 +292,13 @@ for (const [viewport, width] of [
     })
     await page.keyboard.press('Escape')
     const selectedUrl = page.url()
-    await page.reload()
+    const reloadedList = await loadDocumentGrid(page, selectedUrl, () => page.reload())
+    const reloadedFilters = JSON.parse(reloadedList.searchParams.get('filters') ?? '{}') as {
+      fileType?: string[]
+    }
+    expect(reloadedFilters.fileType).toEqual(
+      expect.arrayContaining(['application/pdf', 'text/plain']),
+    )
     await expect(table).toBeVisible()
     expect(page.url()).toBe(selectedUrl)
     await table.getByRole('columnheader', { name: /Type/i }).first().getByRole('button').click()

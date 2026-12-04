@@ -104,7 +104,16 @@ for (const [viewport, width, theme] of [
       expect(control.left).toBeGreaterThanOrEqual(0)
       expect(control.right).toBeLessThanOrEqual(width)
     }
-    if (width === 1440) expect(layout.tableWidth).toBeLessThanOrEqual(layout.availableWidth)
+    if (width === 1440) {
+      expect(layout.tableWidth).toBeLessThanOrEqual(layout.availableWidth)
+    } else {
+      const scroll = page.getByRole('region', { name: 'Audit log' })
+      await scroll.focus()
+      await page.keyboard.press('ArrowRight')
+      await expect(scroll).toBeFocused()
+      await expect(scroll).toHaveCSS('outline-style', 'solid')
+      await expect.poll(() => scroll.evaluate((region) => region.scrollLeft)).toBeGreaterThan(0)
+    }
     expect(
       await page.evaluate(() => ({
         width: innerWidth,
@@ -118,7 +127,9 @@ for (const [viewport, width, theme] of [
     await expect(table.getByText('Needle User')).toBeVisible()
     await expect(table.getByText('Actor 24', { exact: true })).toHaveCount(0)
     await expect(table.getByText('openai_compatible:atlas')).toBeVisible()
-    await expect(table.getByText('USD 0.125 · partial, 1 unpriced · 2 completed calls')).toBeVisible()
+    await expect(
+      table.getByText('USD 0.125 · partial, 1 unpriced · 2 completed calls'),
+    ).toBeVisible()
     const inclusion = page.getByRole('checkbox', { name: 'Assistant model and cost' })
     await page.getByText('Assistant model and cost', { exact: true }).click()
     await expect(inclusion).not.toBeChecked()

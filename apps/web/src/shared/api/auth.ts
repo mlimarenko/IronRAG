@@ -18,6 +18,15 @@ export interface SessionSelection {
   activeLibraryId?: string
 }
 
+/** The shell may describe the IAM principal but cannot establish a session on its own. */
+export function sessionPrincipalId(session: SessionResolveResponse): string | null {
+  if (session.mode !== 'authenticated') return null
+  const id = session.me?.principal?.id
+  if (typeof id !== 'string' || !id.trim()) return null
+  if (session.shellBootstrap && session.shellBootstrap.viewer?.principalId !== id) return null
+  return id
+}
+
 function unwrapRequired<T>(
   result: { data?: T | undefined; error?: unknown; response?: Response | undefined },
   operation: string,
@@ -34,8 +43,11 @@ export const authApi = {
     Iam.getIamBootstrap().then((result) =>
       unwrapRequired<BootstrapStatus>(result, 'getIamBootstrap'),
     ),
-  resolveSession: (selection: SessionSelection = {}): Promise<SessionResolveResponse> =>
-    Iam.getIamContext({ query: selection }).then((result) =>
+  resolveSession: (
+    selection: SessionSelection = {},
+    options: { signal?: AbortSignal; meta?: Record<string, unknown> } = {},
+  ): Promise<SessionResolveResponse> =>
+    Iam.getIamContext({ query: selection, ...options }).then((result) =>
       unwrapRequired<SessionResolveResponse>(result, 'resolveSession'),
     ),
   login: (login: string, password: string): Promise<SessionResponse> => {

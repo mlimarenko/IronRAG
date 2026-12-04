@@ -6,6 +6,7 @@ use ironrag_contracts::assistant::semantic_verification::{
 };
 use uuid::Uuid;
 
+use crate::services::query::execution::semantic_verification::MAX_REQUIRED_VERBATIM_SPANS;
 use crate::services::query::reference_selection::{
     ReferenceSelectionCandidate, chunk_group_key, document_group_key, entity_group_key,
     relation_group_key, revision_group_key, segment_group_key, select_reference_indices,
@@ -244,7 +245,6 @@ fn grounded_answer_full_structured_content(
 }
 
 pub(super) const GROUNDED_ANSWER_COMPACT_WARNING_LIMIT: usize = 16;
-pub(super) const GROUNDED_ANSWER_COMPACT_PRESERVE_SPAN_LIMIT: usize = 16;
 pub(super) const GROUNDED_ANSWER_COMPACT_CANDIDATE_LIMIT: usize = 8;
 pub(super) const GROUNDED_ANSWER_COMPACT_TEXT_MAX_CHARS: usize = 240;
 
@@ -275,10 +275,8 @@ fn grounded_answer_compact_structured_content(
     let preserve_spans =
         grounded_answer_must_preserve_spans(answer_text, execution_detail, envelope.finalizable);
     let preserve_span_count = preserve_spans.len();
-    let bounded_preserve_spans = preserve_spans
-        .into_iter()
-        .take(GROUNDED_ANSWER_COMPACT_PRESERVE_SPAN_LIMIT)
-        .collect::<Vec<_>>();
+    let bounded_preserve_spans =
+        preserve_spans.into_iter().take(MAX_REQUIRED_VERBATIM_SPANS).collect::<Vec<_>>();
     let answer_candidate_count = clarification.answer_candidates.len();
     let answer_candidates = clarification
         .answer_candidates

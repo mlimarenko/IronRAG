@@ -19,6 +19,7 @@ use config::Map;
 
 fn sample_settings() -> Settings {
     Settings {
+        financial_dispatch_mode: None,
         financial_required_policy_fingerprint: None,
         financial_required_scope_id: None,
         financial_required_provider_id: None,
@@ -35,6 +36,7 @@ fn sample_settings() -> Settings {
         service_name: "ironrag-backend".into(),
         environment: "local".into(),
         log_filter: "info".into(),
+        error_reporting_dsn_file: None,
         destructive_fresh_bootstrap_required: false,
         frontend_origin: "http://127.0.0.1:19000,http://localhost:19000".into(),
         openapi_public_origin: None,

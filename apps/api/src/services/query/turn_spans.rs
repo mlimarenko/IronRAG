@@ -96,6 +96,9 @@ pub(crate) fn record_span(
     detail: Option<String>,
     rows: Option<u64>,
 ) {
+    if kind == "db" {
+        super::telemetry::record_stage("sql", "completed", Some(duration_ms as f64 / 1000.0));
+    }
     let _ = TURN_SPANS.try_with(|sink| sink.record(name, kind, duration_ms, detail, rows));
 }
 

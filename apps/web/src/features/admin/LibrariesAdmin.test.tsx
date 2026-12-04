@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -11,6 +11,8 @@ import type { AdminLibrariesPage, AdminLibraryRow } from './libraries/model/libr
 import LibrariesAdmin from './LibrariesAdmin'
 
 const workspace = { displayName: 'Workspace One', id: 'workspace-1', slug: 'workspace-one' }
+
+const adminWorkspaces = [workspace]
 
 const readyRow: AdminLibraryRow = {
   costSummary: {
@@ -77,6 +79,13 @@ const catalogLibrary: CatalogLibraryResponse = {
   workspaceId: workspace.id,
 }
 
+const createdLibrary: CatalogLibraryResponse = {
+  ...catalogLibrary,
+  displayName: 'Handbook',
+  id: 'library-new',
+  slug: 'handbook',
+}
+
 const page = (items: AdminLibraryRow[], totalCount = items.length): AdminLibrariesPage => ({
   aggregateCostSummary: readyRow.costSummary,
   facets: { activeCount: items.length, readyCount: 1, workspaceCount: 1 },
@@ -96,6 +105,8 @@ const mocks = vi.hoisted(() => {
   }
   return {
     ...state,
+    beginSelectionWrite: vi.fn(),
+    createLibrary: vi.fn(),
     deleteLibrary: vi.fn(),
     downloadLibrarySnapshot: vi.fn(),
     downloadWorkspaceSnapshot: vi.fn(),
@@ -118,6 +129,8 @@ vi.mock('sonner', () => ({
 
 vi.mock('@/shared/contexts/app-context', () => ({
   useApp: () => ({
+    activeWorkspace: { createdAt: '', id: workspace.id, name: workspace.displayName },
+    beginSelectionWrite: mocks.beginSelectionWrite,
     locale: 'en',
     refreshSession: mocks.refreshSession,
     setActiveLibrary: mocks.setActiveLibrary,
@@ -187,10 +200,16 @@ vi.mock('@/features/admin/libraries/api/useLibrariesAdmin', () => ({
     return { data, isError: false, isFetching: false, isLoading: false, refetch: mocks.refetch }
   },
   useLibraryAdminMutations: () => ({
+    createLibrary: { isPending: false, mutateAsync: mocks.createLibrary },
     deleteLibrary: { isPending: false, mutateAsync: mocks.deleteLibrary },
     loadLibrary: mocks.loadLibrary,
     restoreSnapshot: { isPending: false, mutateAsync: mocks.restoreSnapshot },
     saveSettings: { isPending: false, mutateAsync: mocks.saveSettings },
+  }),
+  useLibraryWorkspaces: () => ({
+    data: adminWorkspaces,
+    isError: false,
+    isLoading: false,
   }),
   useLibraryInspectorQueries: () => ({
     completedJobs: { data: { items: [] }, isError: false, isLoading: false },
@@ -236,6 +255,12 @@ describe('LibrariesAdmin', () => {
     mocks.listState = 'ready'
     mocks.page = page([readyRow, unknownCostRow, blockedRow], 3)
     mocks.loadLibrary.mockResolvedValue(catalogLibrary)
+    mocks.createLibrary.mockResolvedValue(createdLibrary)
+    mocks.setActiveLibrary.mockResolvedValue(true)
+    mocks.beginSelectionWrite.mockReturnValue({
+      identityIsCurrent: () => true,
+      selectionIsCurrent: () => true,
+    })
     mocks.saveSettings.mockResolvedValue(undefined)
     mocks.deleteLibrary.mockResolvedValue(undefined)
     mocks.restoreSnapshot.mockResolvedValue(undefined)
@@ -269,6 +294,31 @@ describe('LibrariesAdmin', () => {
     expect(queueCell?.querySelector('a, button, [tabindex]')).toBeNull()
   })
 
+  it('does not open documents when the library read returns to a different shell', async () => {
+    let active = true
+    let resolveLibrary!: (library: CatalogLibraryResponse) => void
+    mocks.loadLibrary.mockReturnValueOnce(
+      new Promise<CatalogLibraryResponse>((resolve) => {
+        resolveLibrary = resolve
+      }),
+    )
+    mocks.beginSelectionWrite.mockReturnValue({
+      identityIsCurrent: () => active,
+      selectionIsCurrent: () => active,
+    })
+    const { router } = renderLibraries()
+    const row = libraryRow(/Library One/)
+    await userEvent.setup().click(within(row).getByRole('button', { name: /^Open$/ }))
+    expect(mocks.loadLibrary).toHaveBeenCalledWith(readyRow.id)
+
+    active = false
+    await act(async () => resolveLibrary(catalogLibrary))
+
+    expect(router.state.location.pathname).toBe('/admin/libraries')
+    expect(mocks.setActiveLibrary).not.toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
   it('shows the loading state', () => {
     mocks.listState = 'loading'
     mocks.page = null
@@ -291,6 +341,102 @@ describe('LibrariesAdmin', () => {
     renderLibraries()
 
     expect(screen.getByText('No libraries found.')).toBeInTheDocument()
+  })
+
+  it('creates a library in the selected workspace and selects it exactly', async () => {
+    const user = userEvent.setup()
+    renderLibraries()
+    await user.click(screen.getByRole('button', { name: 'New library' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Create a library' })
+    await user.type(within(dialog).getByRole('textbox', { name: /Library name/ }), '  Handbook  ')
+    await user.click(within(dialog).getByRole('button', { name: 'Create library' }))
+
+    await waitFor(() => {
+      expect(mocks.createLibrary).toHaveBeenCalledWith({
+        name: 'Handbook',
+        workspaceId: workspace.id,
+      })
+    })
+    expect(mocks.createLibrary).toHaveBeenCalledTimes(1)
+    expect(mocks.setActiveLibrary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: createdLibrary.id,
+        name: 'Handbook',
+        workspaceId: workspace.id,
+      }),
+      expect.any(Function),
+    )
+    expect(mocks.refreshSession).not.toHaveBeenCalled()
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Create a library' })).not.toBeInTheDocument()
+    })
+  })
+
+  it('does not land a create that answers after the reader signed out', async () => {
+    const user = userEvent.setup()
+    let resolveCreate!: (library: CatalogLibraryResponse) => void
+    mocks.createLibrary.mockReturnValue(
+      new Promise<CatalogLibraryResponse>((resolve) => {
+        resolveCreate = resolve
+      }),
+    )
+    // The captured shell belongs to the person who has since signed out.
+    mocks.beginSelectionWrite.mockReturnValue({
+      identityIsCurrent: () => false,
+      selectionIsCurrent: () => true,
+    })
+    renderLibraries()
+    await user.click(screen.getByRole('button', { name: 'New library' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Create a library' })
+    await user.type(within(dialog).getByRole('textbox', { name: /Library name/ }), 'Handbook')
+    await user.click(within(dialog).getByRole('button', { name: 'Create library' }))
+    await waitFor(() => expect(mocks.createLibrary).toHaveBeenCalledTimes(1))
+
+    resolveCreate(createdLibrary)
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Create a library' })).not.toBeInTheDocument()
+    })
+    expect(mocks.setActiveLibrary).not.toHaveBeenCalled()
+    expect(toast.success).not.toHaveBeenCalled()
+  })
+
+  it('confirms a create whose library this shell cannot select', async () => {
+    const user = userEvent.setup()
+    mocks.setActiveLibrary.mockResolvedValue(false)
+    renderLibraries()
+    await user.click(screen.getByRole('button', { name: 'New library' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Create a library' })
+    await user.type(within(dialog).getByRole('textbox', { name: /Library name/ }), 'Handbook')
+    await user.click(within(dialog).getByRole('button', { name: 'Create library' }))
+
+    await waitFor(() => {
+      expect(mocks.setActiveLibrary).toHaveBeenCalledWith(
+        expect.objectContaining({ id: createdLibrary.id, name: 'Handbook' }),
+        expect.any(Function),
+      )
+      expect(toast.success).toHaveBeenCalledWith(
+        'Library created, but it could not be opened in this view.',
+      )
+      expect(screen.queryByRole('dialog', { name: 'Create a library' })).not.toBeInTheDocument()
+    })
+  })
+
+  it('keeps the draft and reports a failed create in the dialog', async () => {
+    const user = userEvent.setup()
+    mocks.createLibrary.mockRejectedValueOnce(new Error('workspace is not writable'))
+    renderLibraries()
+    await user.click(screen.getByRole('button', { name: 'New library' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Create a library' })
+    const name = within(dialog).getByRole('textbox', { name: /Library name/ })
+    await user.type(name, 'Handbook')
+    await user.click(within(dialog).getByRole('button', { name: 'Create library' }))
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Could not confirm creation. Check the library list before trying again.',
+    )
+    expect(name).toHaveValue('Handbook')
+    expect(mocks.setActiveLibrary).not.toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
   })
 
   it('shows an empty filtered state after search', async () => {
@@ -374,7 +520,9 @@ describe('LibrariesAdmin', () => {
     await user.click(within(libraryRow(/Library One/)).getByRole('button', { name: 'Open' }))
 
     await waitFor(() => {
-      expect(toast.error).toHaveBeenCalledWith('library missing')
+      expect(toast.error).toHaveBeenCalledWith(
+        'This library is not available in the current document scope.',
+      )
     })
   })
 

@@ -43,14 +43,11 @@ use session_transport::{
 // `tools::grounded` (plan §6.4 god-file split) but must stay reachable at
 // this crate-external path: `tests/mcp_grounded_answer_contract.rs` imports
 // them as `ironrag_backend::interfaces::http::mcp::grounded_answer_contract_payload`.
+#[cfg(test)]
+use tools::grounded::grounded_answer_must_preserve_spans_for_evidence;
 pub use tools::grounded::{
     grounded_answer_contract_payload, grounded_answer_contract_payload_for_query_ir,
     grounded_answer_contract_payload_with_profile,
-};
-#[cfg(test)]
-use tools::grounded::{
-    grounded_answer_must_preserve_spans_for_evidence,
-    grounded_answer_must_preserve_spans_for_source_titles,
 };
 
 #[cfg(test)]
@@ -223,13 +220,17 @@ pub(super) struct McpJsonRpcError {
     data: Option<Value>,
 }
 
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct McpToolCallParams {
     pub name: String,
     #[serde(default)]
     pub arguments: Value,
+    #[serde(rename = "_meta", default)]
+    pub meta: Value,
 }
+
+const GROUNDED_REPAIR_META_KEY: &str = "piping.space/grounded-repair";
 
 fn valid_initialize_params(params: Option<&Value>) -> bool {
     let Some(params) = params else {
@@ -277,6 +278,21 @@ pub(crate) struct McpToolResult {
     pub content: Vec<McpContentBlock>,
     pub structured_content: Value,
     pub is_error: bool,
+}
+
+/// MCP transport metadata is not part of the model-facing tool result.
+#[derive(Serialize)]
+pub(crate) struct McpToolCallOutput {
+    #[serde(flatten)]
+    pub result: McpToolResult,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub(super) meta: Option<Value>,
+}
+
+impl From<McpToolResult> for McpToolCallOutput {
+    fn from(result: McpToolResult) -> Self {
+        Self { result, meta: None }
+    }
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]

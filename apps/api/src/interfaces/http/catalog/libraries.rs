@@ -1,5 +1,6 @@
 use super::mapping::lifecycle_state_label;
 use super::*;
+use crate::observability::error_tracking::ReportableHttpFault;
 
 /// One successful library-scoped REST audit event. The subject is always the
 /// audited library, so only the action, the human summaries and the owning
@@ -508,8 +509,9 @@ pub async fn get_library_retrieval_config(
 ) -> Result<Json<RetrievalConfig>, ApiError> {
     let library =
         load_library_and_authorize(&auth, &state, library_id, POLICY_LIBRARY_WRITE).await?;
-    let config =
-        RetrievalConfig::from_json(library.retrieval_config).map_err(|_| ApiError::Internal)?;
+    let config = RetrievalConfig::from_json(library.retrieval_config).map_err(|_| {
+        ApiError::InternalReported(ReportableHttpFault::PersistedRetrievalConfigInvalid)
+    })?;
     Ok(Json(config))
 }
 

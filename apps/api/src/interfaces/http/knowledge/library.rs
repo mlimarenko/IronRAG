@@ -78,7 +78,55 @@ pub async fn list_context_bundles(
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
     let (items, next_cursor, total) = paginate_offset_slice(bundles, &query)?;
     span.record("item_count", items.len());
-    Ok(Json(KnowledgeContextBundleListResponse { items, next_cursor, total: Some(total) }))
+    Ok(Json(KnowledgeContextBundleListResponse {
+        items: items.into_iter().map(public_context_bundle).collect(),
+        next_cursor,
+        total: Some(total),
+    }))
+}
+
+fn public_context_bundle(mut bundle: KnowledgeContextBundleRow) -> KnowledgeContextBundleRow {
+    crate::services::query::execution::semantic_verification::redact_verbatim_passages(
+        &mut bundle.candidate_summary,
+    );
+    bundle
+}
+
+#[cfg(test)]
+mod public_bundle_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn public_bundle_hides_required_passage_coordinates_without_mutating_storage()
+    -> anyhow::Result<()> {
+        let at = chrono::Utc::now();
+        let row = KnowledgeContextBundleRow {
+            bundle_id: Uuid::from_u128(1),
+            workspace_id: Uuid::from_u128(2),
+            library_id: Uuid::from_u128(3),
+            query_execution_id: Some(Uuid::from_u128(4)),
+            bundle_state: "complete".into(),
+            bundle_strategy: "structured".into(),
+            requested_mode: "hybrid".into(),
+            resolved_mode: "hybrid".into(),
+            selected_fact_ids: Vec::new(),
+            verification_state: "verified".into(),
+            verification_warnings: json!([]),
+            freshness_snapshot: json!({}),
+            candidate_summary: json!({
+                "answerDisposition": "factual_ready",
+                "semanticRequiredVerbatim": [{"sourceId": "s_one", "span": {"start": 3, "end": 47}}]
+            }),
+            assembly_diagnostics: json!({}),
+            created_at: at,
+            updated_at: at,
+        };
+        let wire = serde_json::to_value(public_context_bundle(row.clone()))?;
+        assert_eq!(wire["candidate_summary"], json!({"answerDisposition": "factual_ready"}));
+        assert!(row.candidate_summary.get("semanticRequiredVerbatim").is_some());
+        Ok(())
+    }
 }
 
 #[tracing::instrument(
@@ -164,14 +212,31 @@ pub async fn get_context_bundle(
         .list_traces_by_bundle(bundle_set.bundle.bundle_id)
         .await
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+    let traces = traces
+        .into_iter()
+        .map(|mut trace| {
+            redact_candidate_identity_trace(&mut trace.diagnostics_json);
+            trace
+        })
+        .collect();
     Ok(Json(KnowledgeContextBundleDetailResponse {
-        bundle: bundle_set.bundle,
+        bundle: public_context_bundle(bundle_set.bundle),
         traces,
         chunk_references: bundle_set.chunk_references,
         entity_references: bundle_set.entity_references,
         relation_references: bundle_set.relation_references,
         evidence_references: bundle_set.evidence_references,
     }))
+}
+
+/// The public context-bundle projection authorizes only the library. Candidate
+/// identities can reference sources that are no longer readable after a
+/// revocation or revision change, so this projection must never serialize
+/// them. The internal trace row keeps them for the query-execution path.
+fn redact_candidate_identity_trace(diagnostics: &mut serde_json::Value) {
+    if let Some(object) = diagnostics.as_object_mut() {
+        object.remove("candidateIdentityTrace");
+    }
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -231,4 +296,28 @@ pub async fn list_library_generations(
         next_cursor: None,
         total: Some(total),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn public_bundle_projection_redacts_candidate_identity_trace() {
+        let mut diagnostics = json!({
+            "candidateIdentityTrace": {"candidates": [{"chunkId": "x"}]},
+            "bundleAssemblyMs": 3
+        });
+        redact_candidate_identity_trace(&mut diagnostics);
+        assert!(diagnostics.get("candidateIdentityTrace").is_none());
+        assert_eq!(diagnostics["bundleAssemblyMs"], 3);
+    }
+
+    #[test]
+    fn redaction_is_a_noop_for_non_object_diagnostics() {
+        let mut diagnostics = json!("opaque");
+        redact_candidate_identity_trace(&mut diagnostics);
+        assert_eq!(diagnostics, json!("opaque"));
+    }
 }

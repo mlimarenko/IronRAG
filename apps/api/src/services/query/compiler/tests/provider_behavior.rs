@@ -4,6 +4,146 @@ use crate::domains::query_ir::{
     SourceSliceDirection, TemporalConstraint, UnresolvedRef,
 };
 
+#[tokio::test]
+async fn billed_attempt_loop_stops_on_quota_but_keeps_parallel_work_and_other_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let quota = crate::integrations::retry::provider_http_status_error(
+        "openai",
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        &reqwest::header::HeaderMap::new(),
+        r#"{"error":{"code":"insufficient_quota"}}"#,
+    );
+    let gateway = StubGateway::new(Err(anyhow::Error::new(quota).context("gateway")));
+    let binding = sample_binding();
+    let service = QueryCompilerService;
+    let barrier = tokio::sync::Barrier::new(2);
+    let parallel_completed = AtomicUsize::new(0);
+    let attempts = AtomicUsize::new(0);
+    let compile = run_compile_attempts(&binding, || async {
+        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            barrier.wait().await;
+        }
+        service.request_compile_response(&gateway, &binding, "question", &[]).await
+    });
+    let parallel = async {
+        barrier.wait().await;
+        parallel_completed.fetch_add(1, Ordering::SeqCst);
+    };
+    let (result, ()) = tokio::join!(compile, parallel);
+    assert!(result.is_err());
+    assert_eq!(gateway.calls(), 1);
+    assert_eq!(parallel_completed.load(Ordering::SeqCst), 1);
+
+    let rate_limit = crate::integrations::retry::provider_http_status_error(
+        "openai",
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        &reqwest::header::HeaderMap::new(),
+        r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+    );
+    let gateway = StubGateway::scripted(vec![
+        Err(anyhow::Error::new(rate_limit)),
+        Ok(chat_response_with("{}")),
+    ]);
+    let result = run_compile_attempts(&binding, || {
+        service.request_compile_response(&gateway, &binding, "question", &[])
+    })
+    .await;
+    assert!(result.is_ok());
+    assert_eq!(gateway.calls(), 2);
+}
+
+async fn run_billed_gateway_attempts(
+    gateway: &StubGateway,
+) -> Result<CompileQueryOutcome, ApiError> {
+    let binding = sample_binding();
+    let question = "how do I configure the payment module?";
+    run_compile_attempts(&binding, || async {
+        let response =
+            QueryCompilerService.request_compile_response(gateway, &binding, question, &[]).await?;
+        QueryCompilerService.compile_response(&binding, question, &[], response).map_err(Into::into)
+    })
+    .await
+}
+
+fn retry_after_gateway(status: reqwest::StatusCode, retry_after_secs: u64) -> StubGateway {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::RETRY_AFTER, retry_after_secs.into());
+    let error = crate::integrations::retry::provider_http_status_error(
+        "openai",
+        status,
+        &headers,
+        r#"{"error":{"message":"provider refused request"}}"#,
+    );
+    StubGateway::scripted(vec![
+        Err(anyhow::Error::new(error).context("gateway")),
+        Ok(chat_response_with(&usable_configure_ir_json())),
+    ])
+}
+
+#[tokio::test(start_paused = true)]
+async fn billed_attempt_loop_respects_remaining_retry_after_budget() {
+    use crate::integrations::retry::with_provider_retry_execution;
+    use std::time::Duration;
+    for (retry_after_secs, should_retry) in [(181, false), (61, false), (60, false), (59, true)] {
+        let gateway = retry_after_gateway(reqwest::StatusCode::TOO_MANY_REQUESTS, retry_after_secs);
+        with_provider_retry_execution(Duration::from_secs(180), async {
+            tokio::time::advance(Duration::from_secs(120)).await;
+            let started = tokio::time::Instant::now();
+            let result = run_billed_gateway_attempts(&gateway).await;
+            if should_retry {
+                assert!(result.is_ok());
+                assert_eq!(gateway.calls(), 2);
+                assert!(started.elapsed() >= Duration::from_secs(retry_after_secs));
+                assert!(started.elapsed() < Duration::from_secs(60));
+            } else {
+                assert!(matches!(result, Err(ApiError::ProviderFailure(_))));
+                assert_eq!(gateway.calls(), 1);
+                assert_eq!(started.elapsed(), Duration::ZERO);
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn billed_attempt_loop_does_not_schedule_retry_after_without_a_provider_deadline() {
+    let gateway = retry_after_gateway(reqwest::StatusCode::TOO_MANY_REQUESTS, 181);
+    let started = tokio::time::Instant::now();
+    let result = run_billed_gateway_attempts(&gateway).await;
+    assert!(matches!(result, Err(ApiError::ProviderFailure(_))));
+    assert_eq!(gateway.calls(), 1);
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn billed_attempt_loop_does_not_retry_a_401_with_retry_after() {
+    use crate::integrations::retry::with_provider_retry_execution;
+    use std::time::Duration;
+
+    let gateway = retry_after_gateway(reqwest::StatusCode::UNAUTHORIZED, 120);
+    let started = tokio::time::Instant::now();
+    let result = with_provider_retry_execution(
+        Duration::from_secs(180),
+        run_billed_gateway_attempts(&gateway),
+    )
+    .await;
+    assert!(matches!(result, Err(ApiError::ProviderFailure(_))));
+    assert_eq!(gateway.calls(), 1);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn billed_attempt_loop_retries_invalid_query_ir() {
+    let gateway = StubGateway::scripted(vec![
+        Ok(chat_response_with(&unusable_comparison_ir_json())),
+        Ok(chat_response_with(&usable_configure_ir_json())),
+    ]);
+    let outcome = run_billed_gateway_attempts(&gateway).await.expect("second QueryIR is valid");
+    assert_eq!(outcome.ir.act, QueryAct::ConfigureHow);
+    assert_eq!(gateway.calls(), 2);
+}
+
 /// The fields every QueryIR carries but these tests never vary, so a test can
 /// state only the part it is actually about. `overrides` is merged over the
 /// skeleton, which also lets a test add a field the skeleton omits.

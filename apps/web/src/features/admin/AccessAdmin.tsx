@@ -1,15 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import type { TFunction } from 'i18next'
-import {
-  AlertTriangle,
-  Copy,
-  Eye,
-  EyeOff,
-  KeyRound,
-  LoaderCircle,
-  Plus,
-  Trash2,
-} from 'lucide-react'
+import { AlertTriangle, Copy, Eye, EyeOff, KeyRound, Plus, Trash2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -30,7 +21,7 @@ import { formatDate, formatRelative } from '@/shared/format'
 import { tokenStatusLabel } from '@/shared/lib/enumLabels'
 import { errorMessage } from '@/shared/lib/errorMessage'
 import type { APIToken } from '@/shared/types'
-import { Badge, Button, Drawer, Modal, PageHeader, Panel } from '@/shared/ui'
+import { Badge, Button, Drawer, LoadingState, Modal, PageHeader, Panel } from '@/shared/ui'
 import { useAccessMutations } from './api/access'
 import {
   dateInputFromExpiresAt,
@@ -87,16 +78,6 @@ function tokenScopeLabel(token: APIToken, t: TFunction): string {
  */
 function dateSearchText(raw: string | undefined, display: string): string {
   return raw ? `${raw} ${display}` : display
-}
-
-function AccessLoading() {
-  const { t } = useTranslation()
-  return (
-    <div className="state-card aicfg-loading-state" aria-live="polite">
-      <LoaderCircle className="spin" size={22} />
-      <strong>{t('common.loading')}</strong>
-    </div>
-  )
 }
 
 function TokenEditorForm({
@@ -228,7 +209,7 @@ function TokenEditor({ tokenId, onDeleted }: Readonly<{ tokenId: string; onDelet
     ...queries.getIamTokenOptions({ path: { tokenId } }),
     select: mapAdminToken,
   })
-  if (tokenQuery.isLoading) return <AccessLoading />
+  if (tokenQuery.isLoading) return <LoadingState />
   if (tokenQuery.isError || !tokenQuery.data) {
     return (
       <div className="inline-alert">

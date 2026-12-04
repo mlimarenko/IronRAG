@@ -53,6 +53,7 @@ pub(super) fn release_query_ir(count: Option<&str>, entity: Option<&str>) -> Que
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 1.0,
     }
@@ -89,6 +90,7 @@ pub(super) fn target_entities_query_ir(target_labels: &[&str]) -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 1.0,
     }
@@ -211,6 +213,7 @@ pub(super) fn exact_error_code_query_ir() -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 1.0,
     }
@@ -234,6 +237,7 @@ pub(super) fn transport_inventory_query_ir() -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 1.0,
     }
@@ -442,6 +446,7 @@ fn requested_initial_table_row_count_uses_typed_source_slice() {
             count: Some(7),
             filter: SourceSliceFilter::None,
         }),
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 1.0,
     };

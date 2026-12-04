@@ -28,7 +28,11 @@ use uuid::Uuid;
 use ironrag_backend::{
     app::state::AppState,
     infra::repositories::iam_repository,
-    interfaces::http::{auth::hash_token, authorization::PERMISSION_LIBRARY_WRITE, router},
+    interfaces::http::{
+        auth::hash_token,
+        authorization::{PERMISSION_DOCUMENT_READ, PERMISSION_LIBRARY_WRITE},
+        router,
+    },
     services::{
         content::service::{AdmitMutationCommand, CreateDocumentCommand, RevisionAdmission},
         ingest::service::AdmitIngestJobCommand,
@@ -37,7 +41,8 @@ use ironrag_backend::{
 };
 
 use crate::{
-    content_lifecycle_support::ContentLifecycleFixture, http_response_support::response_json,
+    content_lifecycle_support::{self, ContentLifecycleFixture},
+    http_response_support::response_json,
     ingest_ai_fixture,
 };
 
@@ -337,6 +342,347 @@ async fn execute_endpoint_returns_the_executed_job_and_not_the_global_queue() ->
         assert!(
             !rendered.contains(&unrelated_job_id.to_string()),
             "another queued job must never appear in the response: {body:#}",
+        );
+
+        Ok(())
+    }
+    .await;
+
+    fixture.cleanup().await?;
+    result
+}
+
+/// One raw HTTP answer, kept whole so an assertion can look at the status,
+/// body bytes and the headers that distinguish a served object from a
+/// redirect or a problem document.
+struct RawHttpResponse {
+    status: StatusCode,
+    location: Option<String>,
+    content_type: Option<String>,
+    content_disposition: Option<String>,
+    body: Vec<u8>,
+}
+
+fn header_value(headers: &axum::http::HeaderMap, name: axum::http::HeaderName) -> Option<String> {
+    headers.get(name).and_then(|value| value.to_str().ok()).map(ToString::to_string)
+}
+
+async fn rest_get_raw(state: &AppState, token: &str, path: &str) -> Result<RawHttpResponse> {
+    let response = app(state)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .with_context(|| format!("failed to build GET {path}"))?,
+        )
+        .await
+        .with_context(|| format!("GET {path} failed"))?;
+    let status = response.status();
+    let location = header_value(response.headers(), header::LOCATION);
+    let content_type = header_value(response.headers(), header::CONTENT_TYPE);
+    let content_disposition = header_value(response.headers(), header::CONTENT_DISPOSITION);
+    let body = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .with_context(|| format!("failed to collect the body of GET {path}"))?
+        .to_vec();
+    Ok(RawHttpResponse { status, location, content_type, content_disposition, body })
+}
+
+async fn rest_post_multipart(
+    state: &AppState,
+    token: &str,
+    path: &str,
+    body: String,
+) -> Result<(StatusCode, Value)> {
+    let response = app(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=irg454-boundary")
+                .body(Body::from(body))
+                .with_context(|| format!("failed to build multipart POST {path}"))?,
+        )
+        .await
+        .with_context(|| format!("multipart POST {path} failed"))?;
+    let status = response.status();
+    Ok((status, response_json(response).await?))
+}
+
+/// A DB-backed reader holding one explicit `document_read` grant on exactly the
+/// document under test: no workspace grant, so revocation can name one row.
+async fn mint_document_reader(
+    postgres: &sqlx::PgPool,
+    workspace_id: Uuid,
+    document_id: Uuid,
+    label: &str,
+) -> Result<(String, Uuid, Uuid)> {
+    let plaintext = mint_plaintext_api_token();
+    let token = iam_repository::create_api_token(
+        postgres,
+        Some(workspace_id),
+        label,
+        "irg454-source",
+        None,
+        None,
+    )
+    .await
+    .with_context(|| format!("failed to create the api token for {label}"))?;
+    iam_repository::create_api_token_secret(postgres, token.principal_id, &hash_token(&plaintext))
+        .await
+        .with_context(|| format!("failed to create the api token secret for {label}"))?;
+    // Workspace-scoped requests also check membership, not only grants.
+    iam_repository::upsert_workspace_membership(
+        postgres,
+        workspace_id,
+        token.principal_id,
+        "active",
+    )
+    .await
+    .with_context(|| format!("failed to create the workspace membership for {label}"))?;
+    let grant = iam_repository::create_grant(
+        postgres,
+        &iam_repository::NewGrant {
+            principal_id: token.principal_id,
+            resource_kind: "document",
+            resource_id: document_id,
+            permission_kind: PERMISSION_DOCUMENT_READ,
+            granted_by_principal_id: None,
+            expires_at: None,
+        },
+    )
+    .await
+    .with_context(|| format!("failed to grant document_read for {label}"))?;
+    Ok((plaintext, token.principal_id, grant.id))
+}
+
+/// IRG-454: an uploaded source revision is served byte-for-byte through the
+/// canonical pinned download under a DB-resolved reader grant, and the very
+/// same request stops carrying those bytes once that one grant is revoked.
+#[tokio::test]
+#[ignore = "requires local postgres and redis services"]
+async fn uploaded_source_pin_is_served_until_its_reader_grant_is_revoked() -> Result<()> {
+    let mut fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        ingest_ai_fixture::configure_ingest_ai(
+            &mut fixture.state,
+            fixture.workspace_id,
+            fixture.library_id,
+            "IRG-454 uploaded source",
+        )
+        .await?;
+        let postgres = &fixture.state.persistence.postgres;
+        let source: &[u8] =
+            b"IRG-454 synthetic uploaded source.\nThe second line keeps the bytes exact.\n";
+        let source_text = std::str::from_utf8(source).context("synthetic source is valid UTF-8")?;
+        let file_name = "irg454-upload.txt";
+        let external_key = format!("irg454-upload-{}", Uuid::now_v7().simple());
+        let (writer_token, _writer_principal) =
+            mint_library_writer(&fixture, "irg454-upload-writer").await?;
+
+        // The UI's upload contract: one multipart file plus its external key.
+        let upload_path = format!("/v1/content/libraries/{}/documents", fixture.library_id);
+        let multipart = format!(
+            "--irg454-boundary\r\nContent-Disposition: form-data; name=\"external_key\"\r\n\r\n{external_key}\r\n\
+             --irg454-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: text/plain\r\n\r\n{source_text}\r\n--irg454-boundary--\r\n"
+        );
+        let (upload_status, upload_body) =
+            rest_post_multipart(&fixture.state, &writer_token, &upload_path, multipart).await?;
+        assert_eq!(
+            upload_status,
+            StatusCode::CREATED,
+            "the synthetic upload must be admitted: {upload_body:#}",
+        );
+
+        let mutation = &upload_body["mutation"];
+        let document_id = Uuid::parse_str(
+            upload_body["document"]["document"]["id"]
+                .as_str()
+                .context("upload document id")?,
+        )?;
+        let job_id = Uuid::parse_str(mutation["jobId"].as_str().context("admitting jobId")?)?;
+        let mutation_id = Uuid::parse_str(
+            mutation["mutation"]["id"].as_str().context("upload mutation id")?,
+        )?;
+        let items = mutation["items"].as_array().context("upload mutation items")?;
+        assert_eq!(items.len(), 1, "one upload admits exactly one mutation item: {upload_body:#}");
+        assert_eq!(
+            items[0]["mutation_id"],
+            json!(mutation_id),
+            "the admitted item must belong to this mutation: {upload_body:#}",
+        );
+        assert_eq!(
+            items[0]["document_id"],
+            json!(document_id),
+            "the admitted item must name the uploaded document: {upload_body:#}",
+        );
+        assert_eq!(
+            items[0]["item_state"],
+            json!("pending"),
+            "the upload must be queued, not published: {upload_body:#}",
+        );
+        let revision_id = Uuid::parse_str(
+            items[0]["result_revision_id"]
+                .as_str()
+                .context("uploaded source revision id")?,
+        )?;
+        let linked_mutation: Option<Uuid> =
+            sqlx::query_scalar("select mutation_id from ingest_job where id = $1")
+                .bind(job_id)
+                .fetch_one(postgres)
+                .await?;
+        assert_eq!(
+            linked_mutation,
+            Some(mutation_id),
+            "the admitting jobId must be this upload's linked job",
+        );
+
+        // The linked job, executed through the established in-process gateway.
+        let (execute_status, execute_body) = rest_post(
+            &fixture.state,
+            &writer_token,
+            &format!("/v1/ops/ingest-queue/jobs/{job_id}/execute"),
+            json!({}),
+        )
+        .await?;
+        assert_eq!(
+            execute_status,
+            StatusCode::OK,
+            "the uploaded source job must execute: {execute_body:#}",
+        );
+        assert_eq!(execute_body["job"]["id"], json!(job_id), "{execute_body:#}");
+        assert_eq!(
+            execute_body["job"]["queue_state"],
+            json!("completed"),
+            "this exact job must reach completed: {execute_body:#}",
+        );
+        assert!(
+            execute_body["latestAttempt"].is_object(),
+            "the completed job carries its executed attempt: {execute_body:#}",
+        );
+
+        // The run published exactly the uploaded revision, whose stored identity
+        // is still this synthetic source rather than a later head.
+        content_lifecycle_support::assert_current_revision(postgres, document_id, revision_id)
+            .await?;
+        let stored: (String, String, i64, String) = sqlx::query_as(
+            "select checksum, content_source_kind::text, byte_size, mime_type
+             from content_revision where id = $1",
+        )
+        .bind(revision_id)
+        .fetch_one(postgres)
+        .await?;
+        assert_eq!(
+            stored.0,
+            format!("sha256:{}", hex::encode(Sha256::digest(source))),
+            "the published revision must be this upload's bytes",
+        );
+        assert_eq!(stored.1, "upload", "the published revision must be an upload");
+        assert_eq!(stored.2, i64::try_from(source.len())?, "the published revision size moved");
+        assert!(
+            stored.3.starts_with("text/plain"),
+            "the published revision mime type is {}",
+            stored.3,
+        );
+
+        let source_path =
+            format!("/v1/content/documents/{document_id}/source?revisionId={revision_id}");
+
+        // One reader for the revocation, one untouched positive control.
+        let (reader_token, reader_principal, reader_grant) =
+            mint_document_reader(postgres, fixture.workspace_id, document_id, "irg454-reader")
+                .await?;
+        let (control_token, control_principal, control_grant) = mint_document_reader(
+            postgres,
+            fixture.workspace_id,
+            document_id,
+            "irg454-control-reader",
+        )
+        .await?;
+
+        let served = rest_get_raw(&fixture.state, &reader_token, &source_path).await?;
+        assert_eq!(
+            served.status,
+            StatusCode::OK,
+            "the pinned source must be served: {}",
+            String::from_utf8_lossy(&served.body),
+        );
+        assert!(served.location.is_none(), "a stored source must be served, not redirected");
+        assert!(
+            served.content_type.as_deref().unwrap_or_default().starts_with("text/plain"),
+            "served content type: {:?}",
+            served.content_type,
+        );
+        assert!(
+            served.content_disposition.as_deref().unwrap_or_default().contains(file_name),
+            "served disposition names the upload: {:?}",
+            served.content_disposition,
+        );
+        assert_eq!(served.body, source, "the served bytes must be the uploaded bytes");
+
+        // Revoke only this synthetic grant through the actual IAM repository.
+        let revoked = iam_repository::delete_grant(postgres, reader_grant)
+            .await?
+            .context("the synthetic reader grant must exist to revoke")?;
+        assert_eq!(revoked.id, reader_grant, "the revoked row is the captured grant");
+        assert_eq!(
+            revoked.principal_id, reader_principal,
+            "only the synthetic reader's own grant may be revoked",
+        );
+
+        let denied = rest_get_raw(&fixture.state, &reader_token, &source_path).await?;
+        // Authorization answers 401 (`ApiError::Unauthorized`), not 403.
+        assert_eq!(
+            denied.status,
+            StatusCode::UNAUTHORIZED,
+            "a revoked reader must be refused, not served: {}",
+            String::from_utf8_lossy(&denied.body),
+        );
+        assert!(denied.location.is_none(), "a refusal must not redirect to the source");
+        assert!(
+            !denied.body.windows(source.len()).any(|window| window == source),
+            "a refused download must carry no source bytes",
+        );
+        let problem: Value =
+            serde_json::from_slice(&denied.body).context("the refusal is a problem document")?;
+        assert_eq!(problem["status"], json!(401), "refusal body: {problem:#}");
+        assert_eq!(problem["code"], json!("unauthorized"), "refusal body: {problem:#}");
+
+        // Positive control: the untouched synthetic reader still gets exactly
+        // those bytes, so the refusal above is the revoked grant and nothing else.
+        let control = rest_get_raw(&fixture.state, &control_token, &source_path).await?;
+        assert_eq!(
+            control.status,
+            StatusCode::OK,
+            "an unrevoked synthetic reader must still be served: {}",
+            String::from_utf8_lossy(&control.body),
+        );
+        assert!(control.location.is_none(), "a stored source must be served, not redirected");
+        assert_eq!(control.body, source, "the control reader must receive the uploaded bytes");
+        assert!(
+            iam_repository::list_grants_by_principal(postgres, reader_principal)
+                .await?
+                .is_empty(),
+            "the revoked reader must hold no remaining grant",
+        );
+        assert!(
+            iam_repository::list_grants_by_principal(postgres, control_principal)
+                .await?
+                .iter()
+                .any(|grant| grant.id == control_grant),
+            "the control reader's grant must survive the revocation",
+        );
+        println!(
+            "upload={} job={} pinned={} revoked={} control={} source_bytes={}",
+            upload_status.as_u16(),
+            execute_body["job"]["queue_state"].as_str().unwrap_or_default(),
+            served.status.as_u16(),
+            denied.status.as_u16(),
+            control.status.as_u16(),
+            source.len(),
         );
 
         Ok(())

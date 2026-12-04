@@ -79,6 +79,70 @@ describe('graph preparation and stream', () => {
     expect((await result).entities).toHaveLength(1)
     expect(fetch).toHaveBeenCalledTimes(4)
   })
+  it('retries a transient status transport rejection without replaying the POST', async () => {
+    vi.useFakeTimers()
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ ...receipt, status: 'queued', retryAfterMs: 0 }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(Response.json(receipt))
+      .mockResolvedValueOnce(stream(frames))
+    const result = knowledgeApi.getGraphTopology('library-1')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect((await result).entities).toHaveLength(1)
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      '/v1/knowledge/libraries/library-1/graph/preparations',
+      '/v1/knowledge/libraries/library-1/graph/preparations/prep',
+      '/v1/knowledge/libraries/library-1/graph/preparations/prep',
+      '/v1/knowledge/libraries/library-1/graph/preparations/prep/result',
+    ])
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+  })
+  it('surfaces the transport rejection after one bounded retry', async () => {
+    vi.useFakeTimers()
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ ...receipt, status: 'queued', retryAfterMs: 0 }))
+      .mockRejectedValue(new TypeError('Failed to fetch'))
+    const result = knowledgeApi.getGraphTopology('library-1')
+    const rejected = expect(result).rejects.toThrow('Failed to fetch')
+    await vi.advanceTimersByTimeAsync(2000)
+    await rejected
+    expect(fetch).toHaveBeenCalledTimes(3)
+  })
+  it('cancels a pending status retry on abort', async () => {
+    vi.useFakeTimers()
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ ...receipt, status: 'queued', retryAfterMs: 0 }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    const controller = new AbortController()
+    const result = knowledgeApi.getGraphTopology('library-1', { signal: controller.signal })
+    const rejected = expect(result).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(1)
+    controller.abort()
+    await rejected
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+  it('does not retry a rejected preparation status response', async () => {
+    vi.useFakeTimers()
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ ...receipt, status: 'queued', retryAfterMs: 0 }))
+      .mockResolvedValue(
+        new Response(JSON.stringify({ code: 'graph_unavailable' }), { status: 503 }),
+      )
+    const result = knowledgeApi.getGraphTopology('library-1')
+    const rejected = expect(result).rejects.toMatchObject({ status: 503 })
+    await vi.advanceTimersByTimeAsync(2000)
+    await rejected
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
   it('cancels a pending zero-interval wait on abort', async () => {
     vi.useFakeTimers()
     const fetch = vi

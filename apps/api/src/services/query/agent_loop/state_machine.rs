@@ -98,26 +98,29 @@ pub(super) struct McpAgentLoopState {
     pub(super) incomplete_grounded_answer_needs_follow_up: bool,
     pub(super) no_progress_iterations: usize,
     pub(super) no_progress_force_final: bool,
-    /// Classification of the most recent tool-call failure that the tool
-    /// surface itself already marked retryable (for example the
-    /// `grounded_answer` tool hitting a transient document-update condition).
-    /// A later successful tool call clears it. Consulted only
-    /// when the loop ends without a final answer, so the terminal failure
-    /// preserves this classification instead of collapsing to a generic
-    /// internal error and losing the retryable/503 signal.
-    pub(super) last_retryable_tool_failure: Option<RetryableToolFailure>,
+    /// Classification of the most recent tool-call failure the tool surface
+    /// itself produced: a known retryable transient condition, or a trusted
+    /// terminal financial refusal from the built-in `grounded_answer` tool.
+    /// A later successful tool call clears it. Consulted only when the loop
+    /// ends without a final answer, so the terminal failure preserves this
+    /// classification instead of collapsing to a generic internal error and
+    /// losing the retryable or financial signal.
+    pub(super) last_tool_failure: Option<ToolFailureClassification>,
     /// Redacted argument-shape detail for the most recent model-generated MCP
     /// validation error. It is cleared by a later successful model tool call
     /// and used only if the bounded loop exhausts without an answer.
     pub(super) last_model_tool_validation_failure: Option<ModelToolValidationFailure>,
 }
 
-/// A tool-call failure the tool surface already classified as retryable,
-/// carried through to `terminal_agent_loop_failure` so the overall turn
-/// failure can be reported with the same classification instead of an opaque
-/// internal error.
+/// A tool-call failure the tool surface already classified, carried through to
+/// `terminal_agent_loop_failure` so the overall turn failure can be reported
+/// with the same classification instead of an opaque internal error. Only the
+/// known retryable kinds and the trusted terminal financial kinds defined by
+/// `static_retryable_tool_error_kind` / `static_terminal_tool_error_kind` reach
+/// this struct; the two lists stay disjoint, so a terminal financial kind can
+/// never be mistaken for a retryable one.
 #[derive(Debug, Clone)]
-pub(super) struct RetryableToolFailure {
+pub(super) struct ToolFailureClassification {
     pub(super) kind: &'static str,
     pub(super) message: String,
 }
@@ -169,7 +172,7 @@ impl McpAgentLoopState {
             incomplete_grounded_answer_needs_follow_up: false,
             no_progress_iterations: 0,
             no_progress_force_final: false,
-            last_retryable_tool_failure: None,
+            last_tool_failure: None,
             last_model_tool_validation_failure: None,
         }
     }
@@ -206,7 +209,7 @@ impl McpAgentLoopState {
             incomplete_grounded_answer_needs_follow_up: false,
             no_progress_iterations: 0,
             no_progress_force_final: false,
-            last_retryable_tool_failure: None,
+            last_tool_failure: None,
             last_model_tool_validation_failure: None,
         }
     }
@@ -248,8 +251,9 @@ pub(super) async fn initialize_mcp_agent_loop(
     let guarded_financial_scope = input
         .state
         .settings
-        .required_financial_scope()
+        .financial_dispatch()
         .map_err(|error| AgentTurnFailure::empty(anyhow::anyhow!("{error}")))?
+        .required_scope()
         .is_some();
     let binding = input
         .state

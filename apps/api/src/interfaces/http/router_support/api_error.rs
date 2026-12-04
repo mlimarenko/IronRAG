@@ -3,6 +3,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::domains::ops::OpsFailureDisposition;
+use crate::observability::error_tracking::ReportableHttpFault;
 use crate::services::iam::login_rate_limit::LoginRateLimitError;
 use crate::shared::{
     extraction::file_extract::{UploadAdmissionError, UploadRejectionDetails},
@@ -55,6 +56,8 @@ pub enum ApiError {
     MissingPrice(String),
     #[error("conflict: {0}")]
     KnowledgeNotReady(String),
+    #[error("The answer could not be confirmed against the available sources.")]
+    QueryAnswerUnverified,
     #[error("service unavailable: {message}")]
     ServiceUnavailable { message: String, kind: &'static str },
     #[error("too many requests: {message}")]
@@ -83,6 +86,12 @@ pub enum ApiError {
     Internal,
     #[error("internal server error: {0}")]
     InternalMessage(String),
+    /// A `500` whose owning invariant is an app defect worth reporting. The
+    /// public kind, status, body and log line are identical to [`Self::Internal`];
+    /// the marker rides only in response extensions to the completed-response
+    /// boundary.
+    #[error("internal server error")]
+    InternalReported(ReportableHttpFault),
 }
 
 impl ApiError {
@@ -244,6 +253,7 @@ impl ApiError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::GraphPreparationExpired => StatusCode::GONE,
+            Self::QueryAnswerUnverified => StatusCode::UNPROCESSABLE_ENTITY,
             Self::BootstrapAlreadyClaimed(_)
             | Self::Conflict(_)
             | Self::UnreadableDocument(_)
@@ -264,7 +274,9 @@ impl ApiError {
             Self::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::GatewayTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
-            Self::Internal | Self::InternalMessage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Internal | Self::InternalMessage(_) | Self::InternalReported(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 
@@ -292,6 +304,7 @@ impl ApiError {
             Self::DuplicateContent { .. } => "duplicate_content",
             Self::MissingPrice(_) => "missing_price",
             Self::KnowledgeNotReady(_) => "knowledge_not_ready",
+            Self::QueryAnswerUnverified => "query_answer_unverified",
             Self::ServiceUnavailable { kind, .. } => kind,
             Self::RateLimited { kind, .. } => kind,
             Self::GatewayTimeout { kind, .. } => kind,
@@ -300,7 +313,7 @@ impl ApiError {
             Self::SettlementRefreshFailed(_) => "graph_state_refresh_failed",
             Self::ProviderFailure(_) => "provider_failure",
             Self::UploadRejected { error_kind, .. } => error_kind,
-            Self::Internal | Self::InternalMessage(_) => "internal",
+            Self::Internal | Self::InternalMessage(_) | Self::InternalReported(_) => "internal",
         }
     }
 
@@ -400,6 +413,17 @@ mod tests {
         assert_eq!(error.kind(), "internal");
         assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(error.to_string(), "internal server error: knowledge mirror sync failed");
+    }
+
+    #[test]
+    fn reported_internal_fault_keeps_the_internal_shape() {
+        let marked = ApiError::InternalReported(
+            crate::observability::error_tracking::ReportableHttpFault::PersistedRetrievalConfigInvalid,
+        );
+        let generic = ApiError::Internal;
+        assert_eq!(marked.kind(), generic.kind());
+        assert_eq!(marked.status_code(), generic.status_code());
+        assert_eq!(marked.to_string(), generic.to_string());
     }
 
     #[test]

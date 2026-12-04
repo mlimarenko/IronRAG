@@ -20,8 +20,10 @@ use crate::{
             pg_context_store::PgContextStore, pg_document_store::PgDocumentStore,
             pg_graph_store::PgGraphStore, pg_search_store::PgSearchStore,
         },
+        repositories::ai_repository::validate_financial_configuration,
     },
     integrations::llm::{LlmGateway, UnifiedGateway},
+    integrations::provider_admission::FinancialDispatchAdmission,
     integrations::provider_budget::ProviderBudgetRegistry,
     services::{
         ai_catalog_service::AiCatalogService,
@@ -329,26 +331,29 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_dependencies(
         mut settings: Settings,
         persistence: Persistence,
     ) -> anyhow::Result<Self> {
+        use crate::infra::repositories::ai_repository::FinancialDispatchMode;
+
         let credential_cipher = take_credential_cipher(&mut settings)?;
         let bootstrap_secrets = take_bootstrap_secrets(&mut settings);
         let oidc_settings = take_oidc_settings(&mut settings)?;
-        let ordinary_financial_sends_allowed =
-            matches!(settings.required_financial_scope(), Ok(None));
+        let financial = settings.financial_dispatch().map_err(anyhow::Error::msg)?;
+        let provider_admission = FinancialDispatchAdmission::new(
+            persistence.postgres.clone(),
+            financial.required_scope().cloned(),
+            matches!(financial, FinancialDispatchMode::Unconfigured),
+        );
         Self::from_prepared_dependencies(
             settings,
             persistence,
             credential_cipher,
             bootstrap_secrets,
             oidc_settings,
-            // Derived from configuration only: this constructor is not a
-            // production path and performs no persistence proof. The production
-            // constructors (`new`, `new_from_retained_settings`) evaluate the
-            // stored state once and pass the stronger result.
-            ordinary_financial_sends_allowed,
+            provider_admission,
         )
     }
 
@@ -367,7 +372,7 @@ impl AppState {
         credential_cipher: CredentialCipher,
         bootstrap_secrets: BootstrapSecrets,
         oidc_settings: Option<Arc<OidcSettings>>,
-        ordinary_financial_sends_allowed: bool,
+        provider_admission: FinancialDispatchAdmission,
     ) -> anyhow::Result<Self> {
         let oidc_login_admission =
             crate::services::iam::oidc::OidcLoginAdmission::new(persistence.redis.clone());
@@ -562,12 +567,6 @@ impl AppState {
             )),
             agent_runtime.hooks(),
         );
-        let provider_admission =
-            crate::integrations::provider_admission::FinancialDispatchAdmission::new(
-                persistence.postgres.clone(),
-                settings.required_financial_scope().map_err(anyhow::Error::msg)?,
-                ordinary_financial_sends_allowed,
-            );
         let dispatch_admission: Arc<dyn crate::shared::provider_http::ProviderDispatchAdmission> =
             Arc::new(provider_admission);
         let provider_gateway =
@@ -637,26 +636,7 @@ impl AppState {
     /// # Errors
     /// Returns any initialization error from persistence setup.
     pub async fn new(mut settings: Settings) -> anyhow::Result<Self> {
-        let credential_cipher = take_credential_cipher(&mut settings)?;
-        let bootstrap_secrets = take_bootstrap_secrets(&mut settings);
-        let oidc_settings = take_oidc_settings(&mut settings)?;
-        let persistence = Persistence::connect(&settings).await?;
-        let required_financial_scope =
-            settings.required_financial_scope().map_err(anyhow::Error::msg)?;
-        crate::infra::repositories::ai_repository::validate_financial_configuration(
-            &persistence.postgres,
-            required_financial_scope.as_ref(),
-        )
-        .await?;
-        let ordinary_financial_sends_allowed = required_financial_scope.is_none();
-        Self::from_prepared_dependencies(
-            settings,
-            persistence,
-            credential_cipher,
-            bootstrap_secrets,
-            oidc_settings,
-            ordinary_financial_sends_allowed,
-        )
+        Self::new_from_retained_settings(&mut settings).await
     }
 
     /// Creates shared state while the caller retains its `Settings` value.
@@ -673,21 +653,21 @@ impl AppState {
         let bootstrap_secrets = take_bootstrap_secrets(settings);
         let oidc_settings = take_oidc_settings(settings)?;
         let persistence = Persistence::connect(settings).await?;
-        let required_financial_scope =
-            settings.required_financial_scope().map_err(anyhow::Error::msg)?;
-        crate::infra::repositories::ai_repository::validate_financial_configuration(
-            &persistence.postgres,
-            required_financial_scope.as_ref(),
-        )
-        .await?;
-        let ordinary_financial_sends_allowed = required_financial_scope.is_none();
+        let financial = settings.financial_dispatch().map_err(anyhow::Error::msg)?;
+        validate_financial_configuration(&persistence.postgres, &financial).await?;
+        let required = financial.required_scope();
+        let provider_admission = FinancialDispatchAdmission::new(
+            persistence.postgres.clone(),
+            required.cloned(),
+            required.is_none(),
+        );
         Self::from_prepared_dependencies(
             settings.clone(),
             persistence,
             credential_cipher,
             bootstrap_secrets,
             oidc_settings,
-            ordinary_financial_sends_allowed,
+            provider_admission,
         )
     }
 }

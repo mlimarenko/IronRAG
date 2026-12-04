@@ -219,6 +219,7 @@ pub(crate) enum GroundedSequenceOutcome {
     ConfirmedAnswer,
     Clarification,
     Repair,
+    RepairUnavailable,
     InsufficientEvidence,
     TransientRetry,
     TerminalFailure,
@@ -335,14 +336,18 @@ impl GroundedAnswerCompletionEnvelope {
         }
     }
 
-    pub(crate) fn with_attempt(mut self, attempt: u8) -> Self {
+    pub(crate) fn with_attempt(mut self, attempt: u8, allow_follow_up: bool) -> Self {
         self.sequence_budget.attempt = attempt;
-        if attempt == 1 && self.repair_policy.required {
+        if (attempt == 1 || !allow_follow_up) && self.repair_policy.required {
             self.repair_policy.required = false;
             self.repair_policy.max_additional_grounded_answer_calls = 0;
             self.readiness.completion_required = false;
             self.sequence_budget.remaining_calls = 0;
-            self.sequence_budget.outcome = GroundedSequenceOutcome::InsufficientEvidence;
+            self.sequence_budget.outcome = if attempt == 0 {
+                GroundedSequenceOutcome::RepairUnavailable
+            } else {
+                GroundedSequenceOutcome::InsufficientEvidence
+            };
         }
         self
     }
@@ -370,12 +375,15 @@ impl GroundedAnswerCompletionEnvelope {
             );
         let final_answer_ready = factual_ready && lifecycle_completed && self.completion.complete;
         let repair_possible = !final_answer_ready && !terminal_nonfactual;
-        let exhausted = repair_possible
-            && self.sequence_budget.attempt == 1
+        let repair_unavailable = repair_possible
+            && self.sequence_budget.attempt == 0
+            && self.sequence_budget.outcome == GroundedSequenceOutcome::RepairUnavailable;
+        let no_follow_up = repair_possible
+            && (repair_unavailable || self.sequence_budget.attempt == 1)
             && !self.repair_policy.required
             && self.repair_policy.reason.is_some()
             && self.repair_policy.max_additional_grounded_answer_calls == 0;
-        let repair_required = repair_possible && !exhausted;
+        let repair_required = repair_possible && !no_follow_up;
         let completion_required = repair_required && !self.completion.complete;
         let expected_outcome = if final_answer_ready {
             GroundedSequenceOutcome::ConfirmedAnswer
@@ -383,6 +391,8 @@ impl GroundedAnswerCompletionEnvelope {
             GroundedSequenceOutcome::Clarification
         } else if repair_required {
             GroundedSequenceOutcome::Repair
+        } else if repair_unavailable {
+            GroundedSequenceOutcome::RepairUnavailable
         } else {
             GroundedSequenceOutcome::InsufficientEvidence
         };
@@ -685,6 +695,7 @@ mod tests {
             conversation_refs: Vec::new(),
             needs_clarification: None,
             source_slice: None,
+            evidence_need: Default::default(),
             retrieval_query: None,
             confidence: 1.0,
         }
@@ -970,8 +981,13 @@ mod tests {
             "completed",
             None,
         );
-        let exhausted = initial.clone().with_attempt(1);
+        let exhausted = initial.clone().with_attempt(1, true);
+        let unavailable = initial.clone().with_attempt(0, false);
         assert!(exhausted.is_consistent());
+        assert!(unavailable.is_consistent());
+        let mut invalid = unavailable;
+        invalid.sequence_budget.attempt = 1;
+        assert!(!invalid.is_consistent());
         let mut invalid = exhausted.clone();
         invalid.sequence_budget.attempt = 0;
         assert!(!invalid.is_consistent());

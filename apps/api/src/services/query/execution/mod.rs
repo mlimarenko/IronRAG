@@ -187,16 +187,18 @@ use technical_literals::technical_literal_focus_keywords;
 pub(crate) use types::{
     AnswerGenerationStage, AnswerVerificationStage, AuthoritativeAnswerEvidence,
     PROTECTED_STATEMENT_MAX_CHARS, PreparedAnswerQueryResult, QueryChunkReferenceSnapshot,
-    QueryGraphIndex, RetrievalBundle, RuntimeAnswerQueryFailure, RuntimeAnswerQueryResult,
-    RuntimeAnswerVerification, RuntimeChunkScoreKind, RuntimeMatchedChunk, RuntimeMatchedEntity,
-    RuntimeMatchedRelationship, RuntimeStructuredQueryResult, SelectedGraphContextLine,
-    SemanticRerankExecutionContext, applicable_preserved_source_spans, protected_statement,
+    QueryGraphIndex, RetrievalBundle, RetrievalCandidateTrace, RuntimeAnswerQueryFailure,
+    RuntimeAnswerQueryResult, RuntimeAnswerVerification, RuntimeChunkScoreKind,
+    RuntimeMatchedChunk, RuntimeMatchedEntity, RuntimeMatchedRelationship,
+    RuntimeStructuredQueryResult, SelectedGraphContextLine, SemanticRerankExecutionContext,
+    applicable_preserved_source_spans,
 };
 #[cfg(test)]
 pub(crate) use types::{
-    RuntimeQueryLibrarySummary, RuntimeQueryWarning, RuntimeRetrievedDocumentBrief,
-    RuntimeStructuredQueryDiagnostics, RuntimeStructuredQueryReferenceCounts, sample_chunk_row,
-    sample_structured_block_row, sample_technical_fact_row,
+    RetrievalTraceLane, RetrievalTraceStage, RuntimeQueryLibrarySummary, RuntimeQueryWarning,
+    RuntimeRetrievedDocumentBrief, RuntimeStructuredQueryDiagnostics,
+    RuntimeStructuredQueryReferenceCounts, sample_chunk_row, sample_structured_block_row,
+    sample_technical_fact_row,
 };
 pub(crate) use verification::{
     AnswerVerificationRequest, QueryVerificationPersistence, persist_query_verification,

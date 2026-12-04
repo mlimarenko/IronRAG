@@ -1,4 +1,4 @@
-import { http, HttpResponse, type HttpHandler } from 'msw'
+import { delay, http, HttpResponse, type HttpHandler } from 'msw'
 import type { Branding } from '@/app/branding'
 
 import type {
@@ -47,6 +47,8 @@ type SessionResolvePayload = {
   mode: 'authenticated' | 'guest'
   session: { expiresAt: string; id: string } | null
   shellBootstrap: {
+    activeWorkspaceId?: string
+    activeLibraryId?: string
     libraries: Array<{
       id: string
       ingestionReady: boolean
@@ -100,6 +102,14 @@ export type DocumentsMockConfig = {
   revisions: DocumentsMockRevision[]
   /** A revision id that 404s with a problem+json body, for the "revision no longer available" case. */
   unavailableRevisionId?: string
+  /**
+   * The document upload answer. A delay makes the queue's pending row
+   * observable before a problem+json failure with its actionable guidance.
+   */
+  upload?: {
+    delayMs?: number
+    failure?: { status: number; body: Record<string, unknown> }
+  }
 }
 
 export type AiMockConfig = {
@@ -116,6 +126,9 @@ export type BrowserMockConfig = {
   graphNdjson?: string
   libraries?: CatalogLibraryResponse[]
   workspaces?: NonNullable<SessionResolvePayload['shellBootstrap']>['workspaces']
+  /** Workspaces the create dialog may offer; defaults to the shell's own list. */
+  catalogWorkspaces?: NonNullable<SessionResolvePayload['shellBootstrap']>['workspaces']
+  libraryCreation?: CatalogLibraryResponse
   branding?: Partial<Branding>
   tokens?: TokenResponse[]
   audit?: {
@@ -132,7 +145,18 @@ export type BrowserMockConfig = {
   documents?: DocumentsMockConfig
   ai?: AiMockConfig
   queryConversations?: Record<string, AssistantHydratedConversation>
+  querySessionCreateUnavailable?: boolean
   querySessions?: AssistantSessionListItem[]
+  queryTurn?:
+    | {
+        kind: 'stream'
+        acceptedExecutionId?: string
+        frame?: string
+        executionReadback?: Record<string, unknown>
+        /** Keeps the turn POST unanswered until the test releases it. */
+        holdUntilReleased?: boolean
+      }
+    | { kind: 'temporarily-unavailable' }
   session?: GetIamSessionResponse
   /** Initial account telemetry preference for the mocked browser session. */
   telemetryConsent?: 'granted' | 'denied' | null
@@ -142,6 +166,7 @@ declare global {
   interface Window {
     __IRONRAG_E2E_MOCKS__?: BrowserMockConfig
     __IRONRAG_MSW_READY__?: boolean
+    __IRONRAG_RELEASE_QUERY_TURN__: (() => void) | undefined
   }
 }
 
@@ -154,6 +179,7 @@ function resolveSessionPayload(
   bootstrapRequired: boolean,
   libraries: BrowserMockConfig['libraries'],
   workspaces: BrowserMockConfig['workspaces'],
+  pinned?: CatalogLibraryResponse,
 ): SessionResolvePayload {
   if (!authenticated) {
     return {
@@ -187,6 +213,7 @@ function resolveSessionPayload(
       id: session.sessionId,
     },
     shellBootstrap: {
+      ...(pinned ? { activeWorkspaceId: pinned.workspaceId, activeLibraryId: pinned.id } : {}),
       libraries: libraries?.map((library) => ({
         id: library.id,
         name: library.displayName,
@@ -329,6 +356,22 @@ function createDocumentsHandlers(documents: DocumentsMockConfig | undefined): Ht
         costRollupFreshness: 'current',
         scopePending: false,
       } satisfies DocumentListPageResponse)
+    }),
+    // The queue scenario: the upload answer is delayed, then either fails with
+    // problem+json guidance or creates the document.
+    http.post('/v1/content/libraries/:libraryId/documents', async () => {
+      const upload = documents.upload
+      if (upload?.delayMs) await delay(upload.delayMs)
+      if (upload?.failure) {
+        return HttpResponse.json(upload.failure.body, { status: upload.failure.status })
+      }
+      return HttpResponse.json(
+        {
+          document: buildDocumentDetail(documents, libraryId),
+          mutation: { items: [], mutation: {}, visibilityIntentId: null },
+        },
+        { status: 201 },
+      )
     }),
     http.get('/v1/content/libraries/:libraryId/documents/facets', ({ request }) => {
       const query = new URL(request.url).searchParams
@@ -561,13 +604,48 @@ function libraryFacetMatches(value: AdminLibraryFacetValue, query: URLSearchPara
   )
 }
 
-function createCatalogHandlers(libraries: CatalogLibraryResponse[] | undefined): HttpHandler[] {
-  if (!libraries) return []
+function createCatalogHandlers(
+  catalog: CatalogLibraryResponse[] | undefined,
+  workspaces: BrowserMockConfig['workspaces'],
+  creation: BrowserMockConfig['libraryCreation'],
+): HttpHandler[] {
+  if (!catalog) return []
   return [
+    ...(creation
+      ? [
+          http.get('/v1/catalog/workspaces', () =>
+            HttpResponse.json(
+              (workspaces ?? []).map(({ id, name, slug }) => ({
+                id,
+                displayName: name,
+                slug,
+                lifecycleState: 'active',
+              })),
+            ),
+          ),
+          http.post(
+            '/v1/catalog/workspaces/:workspaceId/libraries',
+            async ({ params, request }) => {
+              const body = (await request.json()) as { displayName?: string }
+              if (
+                params.workspaceId !== creation.workspaceId ||
+                body.displayName !== creation.displayName
+              ) {
+                return HttpResponse.json({ code: 'invalid_library' }, { status: 422 })
+              }
+              if (catalog.some(({ id }) => id === creation.id)) {
+                return HttpResponse.json({ code: 'already_exists' }, { status: 409 })
+              }
+              catalog.push(creation)
+              return HttpResponse.json(creation)
+            },
+          ),
+        ]
+      : []),
     http.get('/v1/catalog/workspaces/:workspaceId/libraries', ({ params, request }) => {
       const query = new URL(request.url).searchParams
       const needle = (query.get('search') ?? '').toLowerCase()
-      const items = libraries.filter(
+      const items = catalog.filter(
         (library) =>
           library.workspaceId === params.workspaceId &&
           library.displayName.toLowerCase().includes(needle),
@@ -578,7 +656,7 @@ function createCatalogHandlers(libraries: CatalogLibraryResponse[] | undefined):
       })
     }),
     http.get('/v1/catalog/libraries/:libraryId', ({ params }) => {
-      const library = libraries.find((item) => item.id === String(params.libraryId))
+      const library = catalog.find((item) => item.id === String(params.libraryId))
       return library
         ? HttpResponse.json(library)
         : HttpResponse.json({ message: 'Library not found' }, { status: 404 })
@@ -820,7 +898,10 @@ function createAuditHandlers(fixture: BrowserMockConfig['audit']): HttpHandler[]
 }
 
 export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpHandler[] {
+  const queryTurn = config.queryTurn
   const session = config.session ?? iamSession()
+  const initialCatalog = config.libraries ?? config.libraryQueue?.catalog
+  const catalog = initialCatalog || config.libraryCreation ? [...(initialCatalog ?? [])] : undefined
   const dashboard = config.dashboard ?? opsLibraryDashboard()
   const queryConversations = { ...config.queryConversations }
   let querySessions = [...(config.querySessions ?? [])]
@@ -1075,17 +1156,26 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
           ),
         ]
       : []),
-    http.get('/v1/iam/context', () =>
-      HttpResponse.json(
+    http.get('/v1/iam/context', ({ request }) => {
+      const hints = new URL(request.url).searchParams
+      const pinned = catalog?.find(
+        (library) =>
+          library.id === config.libraryCreation?.id &&
+          library.id === hints.get('activeLibraryId') &&
+          library.workspaceId === hints.get('activeWorkspaceId') &&
+          config.catalogWorkspaces?.some(({ id }) => id === library.workspaceId),
+      )
+      return HttpResponse.json(
         resolveSessionPayload(
           authenticated,
           session,
           bootstrapRequired,
-          config.libraries,
-          config.workspaces,
+          pinned ? [pinned] : config.libraries,
+          pinned ? config.catalogWorkspaces : config.workspaces,
+          pinned,
         ),
-      ),
-    ),
+      )
+    }),
     http.get('/v1/iam/bootstrap', () => HttpResponse.json(bootstrapStatus())),
     http.get('/v1/iam/preferences', () => HttpResponse.json({ telemetryConsent })),
     http.put('/v1/iam/preferences', async ({ request }) => {
@@ -1161,6 +1251,16 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
         total: querySessions.length,
       } satisfies ListQuerySessionsResponse),
     ),
+    ...(config.querySessionCreateUnavailable
+      ? [
+          http.post('/v1/query/libraries/:libraryId/sessions', () =>
+            HttpResponse.json(
+              { type: 'about:blank', title: 'Service unavailable', status: 503 },
+              { status: 503, headers: { 'Content-Type': 'application/problem+json' } },
+            ),
+          ),
+        ]
+      : []),
     http.patch('/v1/query/sessions/:sessionId', async ({ params, request }) => {
       const sessionId = String(params.sessionId)
       const current = querySessions.find((session) => session.id === sessionId)
@@ -1208,6 +1308,41 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
         ? HttpResponse.json(conversation)
         : HttpResponse.json({ message: 'query session not found' }, { status: 404 })
     }),
+    ...(queryTurn
+      ? [
+          http.post('/v1/query/sessions/:sessionId/turns', async () => {
+            if (queryTurn.kind === 'temporarily-unavailable') {
+              return HttpResponse.text('Service unavailable', { status: 503 })
+            }
+            if (queryTurn.holdUntilReleased === true) {
+              await new Promise<void>((resolve) => {
+                window.__IRONRAG_RELEASE_QUERY_TURN__ = resolve
+              })
+              window.__IRONRAG_RELEASE_QUERY_TURN__ = undefined
+            }
+            const executionId = queryTurn.acceptedExecutionId
+            return HttpResponse.text(queryTurn.frame ?? '', {
+              headers: {
+                'Content-Type': 'text/event-stream',
+                ...(executionId ? { 'x-ironrag-query-execution-id': executionId } : {}),
+              },
+            })
+          }),
+          http.get('/v1/query/executions/:executionId', ({ params }) => {
+            if (
+              queryTurn.kind === 'stream' &&
+              queryTurn.acceptedExecutionId === params.executionId &&
+              queryTurn.executionReadback
+            ) {
+              return HttpResponse.json(queryTurn.executionReadback)
+            }
+            return HttpResponse.json(
+              { title: 'Service unavailable', status: 503 },
+              { status: 503, headers: { 'Content-Type': 'application/problem+json' } },
+            )
+          }),
+        ]
+      : []),
     http.get('/v1/version/latest', () =>
       HttpResponse.json({
         checkedAt: '2026-05-05T15:30:00.000Z',
@@ -1223,7 +1358,11 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
       : []),
     ...createDocumentsHandlers(config.documents),
     ...createAuditHandlers(config.audit),
-    ...createCatalogHandlers(config.libraries ?? config.libraryQueue?.catalog),
+    ...createCatalogHandlers(
+      catalog,
+      config.catalogWorkspaces ?? config.workspaces,
+      config.libraryCreation,
+    ),
     ...createLibraryQueueHandlers(config.libraryQueue),
     ...createTokenHandlers(config.tokens),
     ...createAiHandlers(config.ai),

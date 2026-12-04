@@ -154,7 +154,8 @@ use cache_policy::{
     query_result_cache_source_is_current, store_query_result_cache_winner,
 };
 use grounded_answer::{
-    GroundedAnswerStageInput, run_grounded_answer_stages, run_grounded_retrieve_stage,
+    GroundedAnswerStageInput, generate_grounded_answer, run_grounded_persist_stage,
+    run_grounded_retrieve_stage,
 };
 use pipeline::QueryExecutionInterruptionGuard;
 use preparation::{

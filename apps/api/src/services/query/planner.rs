@@ -6,7 +6,7 @@ use crate::domains::query::{
     DEFAULT_TOP_K, IntentKeywords, MAX_TOP_K, QueryPlanningMetadata, RuntimeQueryMode,
 };
 use crate::domains::query_ir::{
-    EntityRole, QueryAct, QueryIR, literal_kind_has_exact_technical_shape,
+    EntityRole, EvidenceNeed, QueryAct, QueryIR, literal_kind_has_exact_technical_shape,
 };
 const DEFAULT_CONTEXT_BUDGET_CHARS: usize = 22_000;
 /// Minimum token length after stripping punctuation. Tokens shorter than
@@ -24,6 +24,9 @@ pub struct QueryIntentProfile {
     pub act: Option<QueryAct>,
     #[serde(default)]
     pub broad_procedure_variant_coverage: bool,
+    /// Structural evidence the compiled question needs; `none` when absent.
+    #[serde(default)]
+    pub evidence_need: EvidenceNeed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -245,6 +248,7 @@ pub(crate) fn query_intent_profile_from_query_ir(query_ir: Option<&QueryIR>) -> 
         act: query_ir.map(|query_ir| query_ir.act),
         broad_procedure_variant_coverage: query_ir
             .is_some_and(QueryIR::requests_broad_procedure_variant_coverage),
+        evidence_need: query_ir.map(|query_ir| query_ir.evidence_need).unwrap_or_default(),
     }
 }
 
@@ -437,6 +441,7 @@ mod tests {
             conversation_refs: Vec::new(),
             needs_clarification: None,
             source_slice: None,
+            evidence_need: Default::default(),
             retrieval_query: None,
             confidence,
         }

@@ -140,6 +140,7 @@ impl From<QueryServiceError> for ApiError {
             }
             QueryServiceError::Cancelled => Self::Conflict("query operation cancelled".to_string()),
             QueryServiceError::DeadlineExceeded => Self::query_deadline_exceeded(),
+            QueryServiceError::AnswerUnverified => Self::QueryAnswerUnverified,
             QueryServiceError::Repository(error) => {
                 Self::internal_with_log(error, "query service repository failure")
             }

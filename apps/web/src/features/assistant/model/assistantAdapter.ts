@@ -16,6 +16,7 @@ type AssistantChunkCitation = {
   score: number
   /** Absent when the chunk's document has been deleted since the answer. */
   documentId?: string
+  revisionId?: string
   documentTitle?: string
   sectionPath: string[]
   excerpt?: string
@@ -41,6 +42,7 @@ export function mapAssistantTurnToEvidence(
       rank: reference.rank,
       score: reference.score,
       ...(reference.documentId ? { documentId: reference.documentId } : {}),
+      ...(reference.revisionId ? { revisionId: reference.revisionId } : {}),
       ...(reference.documentTitle ? { documentTitle: reference.documentTitle } : {}),
       sectionPath: reference.sectionPath ?? [],
       ...(reference.excerpt ? { excerpt: reference.excerpt } : {}),
@@ -56,7 +58,9 @@ export function mapAssistantTurnToEvidence(
       const trail = r.headingTrail
       const path = r.sectionPath
       return {
-        documentId: r.documentId ?? r.segmentId,
+        segmentId: r.segmentId,
+        revisionId: r.revisionId,
+        ...(r.documentId ? { documentId: r.documentId } : {}),
         documentName:
           (trail.length > 0 ? trail.at(-1) : undefined) ??
           (path.join(' / ') || r.blockKind || 'Segment'),
@@ -135,15 +139,25 @@ export function mapAssistantMessage(m: AssistantConversationMessage): AssistantM
     Number.isFinite(acceptedMs) && Number.isFinite(completedMs) && completedMs >= acceptedMs
       ? completedMs - acceptedMs
       : undefined
+  const role = m.role === 'user' ? 'user' : 'assistant'
+  const content = m.content ?? ''
+  const executionId = m.executionId ?? null
+  // A terminal diagnostic uses the execution id, not an answer turn id.
+  const executionPlaceholder =
+    role === 'assistant' && executionId !== null && m.id === executionId && m.evidence == null
+  const pending = executionPlaceholder && m.elapsedMs != null && !content.trim()
+  const failureCode = executionPlaceholder && !pending ? content.trim() || null : null
 
   return {
     id: m.id,
-    role: m.role === 'user' ? 'user' : 'assistant',
-    content: m.content ?? '',
+    role,
+    content: failureCode ? '' : content,
     timestamp: m.timestamp,
     ...(m.elapsedMs != null ? { elapsedMs: m.elapsedMs } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
-    executionId: m.executionId ?? null,
+    executionId,
+    ...(pending ? { pending: true } : {}),
     ...(m.evidence ? { evidence: mapAssistantTurnToEvidence(m.evidence) } : {}),
+    ...(failureCode ? { failureCode } : {}),
   }
 }

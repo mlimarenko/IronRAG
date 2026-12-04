@@ -13,7 +13,35 @@
 //!
 //! Repeats of one fingerprint inside a 60-second window are suppressed and
 //! counted; the next emission carries the count. A panic is never suppressed.
+//!
+//! The OTLP log sink stays the only exporter for structured error records. The
+//! `issue_sink` submodule owns the separate, opt-in issue-tracker sink: it
+//! reports an allowlisted unexpected HTTP server failure and nothing else.
 
+/// An app-owned HTTP fault that the completed-response boundary may report.
+///
+/// The marker travels in the `http::Response` extensions, never in the RFC 9457
+/// body, OpenAPI document or logs. Only variants listed here reach the issue
+/// sink: a bare `500`, a generic [`crate::interfaces::http::router_support::ApiError::Internal`]
+/// or `InternalMessage` never does. The issue code is stable and bounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportableHttpFault {
+    /// Persisted retrieval configuration failed to decode at its owning read
+    /// boundary, which means an app-written row no longer matches the schema.
+    PersistedRetrievalConfigInvalid,
+}
+
+impl ReportableHttpFault {
+    pub(crate) const fn issue_code(self) -> &'static str {
+        match self {
+            Self::PersistedRetrievalConfigInvalid => "http_internal_server_error",
+        }
+    }
+}
+
+mod issue_sink;
+
+pub(crate) use issue_sink::{init_issue_sink, report_http_server_failure};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
@@ -25,6 +53,7 @@ use sha2::{Digest as _, Sha256};
 use tracing::error;
 
 use super::redaction;
+use crate::shared::release_identity::ReleaseIdentity;
 
 /// A redacted error message longer than this is a diagnostic dump, not a
 /// message. The fingerprint is computed from the bounded value, so grouping
@@ -105,7 +134,7 @@ fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
         "error.fingerprint" = %fingerprint,
         "error.stack" = %stack,
         "error.location" = %location,
-        "error.release" = env!("CARGO_PKG_VERSION"),
+        "error.release" = ReleaseIdentity::current().reported_version(),
         "panic record",
     );
 }

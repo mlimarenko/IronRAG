@@ -1,10 +1,10 @@
 use super::*;
 use crate::services::query::assistant_grounding::AssistantGroundingDocumentReference;
 use crate::services::query::execution::semantic_verification::{
-    EVIDENCE_SELECTION_BOUNDED, SemanticCandidateContext, bind_visible_answer,
-    bounded_selection_warning, has_formal_blocker, is_bounded_abstention, load_semantic_sources,
-    nonfactual_report, persisted_semantic_verification, prepare, receipt_matches,
-    verify_selected_candidate,
+    EVIDENCE_SELECTION_BOUNDED, SemanticCandidateContext, append_required_verbatim_warning,
+    bind_visible_answer, bounded_selection_warning, has_formal_blocker, is_bounded_abstention,
+    load_semantic_sources, nonfactual_report, persisted_semantic_verification, prepare,
+    receipt_matches, verify_selected_candidate,
 };
 use crate::services::query::execution::{
     AnswerVerificationStage, AuthoritativeAnswerEvidence, FinalizedAnswerVisibility,
@@ -382,6 +382,7 @@ pub(super) async fn finalize_selected_agent_answer(
     {
         stage.verification.warnings.push(warning);
     }
+    append_required_verbatim_warning(&mut stage.verification, &stage.generation.answer);
     let abstention = !has_formal_blocker(&stage.verification)
         && stage.verification.semantic_verification.as_ref().is_some_and(is_bounded_abstention);
     let finalized = finalize_agent_visibility(

@@ -16,7 +16,8 @@ use crate::{
 };
 
 use super::{
-    McpJsonRpcResponse, McpToolCallParams, McpToolDescriptor, McpToolResult, McpToolSurface,
+    GROUNDED_REPAIR_META_KEY, McpJsonRpcResponse, McpToolCallOutput, McpToolCallParams,
+    McpToolDescriptor, McpToolSurface,
     audit::{self, record_mcp_audit},
     mcp_api_error_response, success_response, tool_error_result,
 };
@@ -41,11 +42,18 @@ pub(crate) struct ToolCallContext<'a> {
     pub state: &'a AppState,
     pub request_id: &'a str,
     pub surface_kind: RuntimeSurfaceKind,
-    /// The validated MCP session identity of this request, when the request
-    /// arrived on a session that passed the owner and expiry checks. Tool
-    /// handlers may publish it only to the caller it belongs to; it is never
-    /// derived from a request header or from the caller's own arguments.
-    pub caller_context: Option<ToolCallerIdentity>,
+    /// The enclosing UI query execution, assigned by the server rather than tool arguments.
+    pub ui_query_parent:
+        Option<crate::services::query::provider_billing::QueryProviderExecutionContext>,
+    pub mcp: Option<McpCallContext<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct McpCallContext<'a> {
+    pub identity: ToolCallerIdentity,
+    pub reply_deadline: tokio::time::Instant,
+    pub cancellation: &'a tokio_util::sync::CancellationToken,
+    pub repair_token: Option<&'a str>,
 }
 
 /// The non-secret identity of the caller that owns this dispatch.
@@ -609,7 +617,9 @@ pub(super) struct McpToolCallInput {
     pub(super) id: Option<Value>,
     pub(super) params: Option<Value>,
     pub(super) surface: McpToolSurface,
-    pub(super) caller_context: Option<ToolCallerIdentity>,
+    pub(super) caller_identity: ToolCallerIdentity,
+    pub(super) reply_deadline: tokio::time::Instant,
+    pub(super) cancellation: tokio_util::sync::CancellationToken,
 }
 
 pub(super) async fn handle_tools_call(
@@ -617,7 +627,15 @@ pub(super) async fn handle_tools_call(
     state: &AppState,
     call: McpToolCallInput,
 ) -> McpJsonRpcResponse {
-    let McpToolCallInput { request_id, id, params, surface, caller_context } = call;
+    let McpToolCallInput {
+        request_id,
+        id,
+        params,
+        surface,
+        caller_identity,
+        reply_deadline,
+        cancellation,
+    } = call;
     let request_id = request_id.as_str();
     let params_value = params.unwrap_or_else(|| json!({}));
     let parsed: McpToolCallParams = match serde_json::from_value(params_value) {
@@ -663,12 +681,30 @@ pub(super) async fn handle_tools_call(
         );
     }
 
+    let mcp_repair_token = match parsed.meta.get(GROUNDED_REPAIR_META_KEY) {
+        Some(Value::String(token)) if parsed.name == "grounded_answer" => Some(token.as_str()),
+        None => None,
+        Some(_) => {
+            return success_response(
+                id,
+                json!(tool_error_result(ApiError::invalid_mcp_tool_call(
+                    "invalid grounded answer repair metadata",
+                ))),
+            );
+        }
+    };
     let context = ToolCallContext {
         auth,
         state,
         request_id,
         surface_kind: RuntimeSurfaceKind::Mcp,
-        caller_context,
+        ui_query_parent: None,
+        mcp: Some(McpCallContext {
+            identity: caller_identity,
+            reply_deadline,
+            cancellation: &cancellation,
+            repair_token: mcp_repair_token,
+        }),
     };
     let dispatch_started_at = std::time::Instant::now();
     // IRG-203 SITE-5: the dispatch stays inline here. Whether it must detach
@@ -688,7 +724,8 @@ pub(super) async fn handle_tools_call(
         None => tool_error_result(ApiError::invalid_mcp_tool_call(format!(
             "unsupported MCP tool '{}'",
             parsed.name
-        ))),
+        )))
+        .into(),
     };
 
     // Mandatory audit chokepoint: every `tools/call` dispatch is audited
@@ -702,7 +739,7 @@ pub(super) async fn handle_tools_call(
     // remains an *additional* emission on top of this, not a replacement —
     // different job (per-call access log vs structured business event with
     // query/runtime correlation), see plan §1.4/§6.4 hedge-audit finding #2.
-    let outcome = if result.is_error { "failed" } else { "succeeded" };
+    let outcome = if result.result.is_error { "failed" } else { "succeeded" };
     record_mcp_audit(
         state,
         auth,
@@ -759,35 +796,35 @@ pub(crate) async fn call_named_tool<'a>(
     name: &'a str,
     context: ToolCallContext<'a>,
     arguments: &'a Value,
-) -> Option<McpToolResult> {
+) -> Option<McpToolCallOutput> {
     if let Some(result) = catalog::call_tool(name, context, arguments).await {
-        return Some(result);
+        return Some(result.into());
     }
     if let Some(result) = connector::call_tool(name, context, arguments) {
-        return Some(result);
+        return Some(result.into());
     }
     if let Some(result) = Box::pin(documents::call_tool(name, context, arguments)).await {
-        return Some(result);
+        return Some(result.into());
     }
     if let Some(result) = document_image::call_tool(name, context, arguments).await {
-        return Some(result);
+        return Some(result.into());
     }
     if let Some(result) = grounded::call_tool(name, context, arguments).await {
         return Some(result);
     }
     if let Some(result) = runtime::call_tool(name, context, arguments).await {
-        return Some(result);
+        return Some(result.into());
     }
     if let Some(result) = web_ingest::call_tool(name, context, arguments).await {
-        return Some(result);
+        return Some(result.into());
     }
     if let Some(result) = Box::pin(ingest::call_tool(name, context, arguments)).await {
-        return Some(result);
+        return Some(result.into());
     }
     if let Some(result) = Box::pin(iam::call_tool(name, context, arguments)).await {
-        return Some(result);
+        return Some(result.into());
     }
-    graph::call_tool(name, context, arguments).await
+    graph::call_tool(name, context, arguments).await.map(Into::into)
 }
 
 #[cfg(test)]

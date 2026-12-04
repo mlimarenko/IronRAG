@@ -233,29 +233,31 @@ async fn handle_session_tool_call(
         session_fingerprint: session_scope.digest(),
         owner_principal_id: auth.principal_id,
     };
-    let tool_future = handle_owned_mcp_tool_call(
-        auth,
-        state,
-        tools::McpToolCallInput {
-            request_id: request_id.to_string(),
-            id,
-            params,
-            surface,
-            caller_context: Some(caller_context),
-        },
-    )
-    .instrument(tracing::Span::current());
+    let reply_deadline = tokio::time::Instant::now() + MCP_TOOL_CALL_DEADLINE;
+    let tool_request_id = request_id.to_owned();
+    let span = tracing::Span::current();
+    let make_response = move |cancellation| {
+        handle_owned_mcp_tool_call(
+            auth,
+            state,
+            tools::McpToolCallInput {
+                request_id: tool_request_id,
+                id,
+                params,
+                surface,
+                caller_identity: caller_context,
+                reply_deadline,
+                cancellation,
+            },
+        )
+        .instrument(span)
+    };
     let receiver =
         Box::pin(start_distributed_bounded_mcp_tool_call(McpDistributedToolCallAdmission {
             registry: Arc::clone(&MCP_IN_FLIGHT_TOOL_CALLS),
             redis,
             key,
-            dispatch: McpToolCallDispatch {
-                response_id,
-                response_future: tool_future,
-                deadline: MCP_TOOL_CALL_DEADLINE,
-                mutating,
-            },
+            dispatch: McpToolCallDispatch { response_id, make_response, reply_deadline, mutating },
         }))
         .await;
     match accept {

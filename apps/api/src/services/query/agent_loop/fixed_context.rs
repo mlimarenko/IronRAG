@@ -89,6 +89,15 @@ pub(crate) enum LiteralRevisionRequest<'a> {
         unsupported_claims: &'a [String],
         revision_context: &'a str,
     },
+    CompletenessRepair {
+        library_id: Uuid,
+        user_question: &'a str,
+        conversation_history: &'a [ChatMessage],
+        original_answer: &'a str,
+        missing_caveats: &'a [String],
+        completion_gap: Option<&'a str>,
+        revision_context: &'a str,
+    },
 }
 
 pub(crate) async fn run_literal_revision_turn(
@@ -185,6 +194,28 @@ pub(crate) async fn run_literal_revision_turn(
                 "Provided in the `ironrag_literal_revision_context` runtime tool result.",
             ),
             "unsupported-claims revision LLM call failed",
+        ),
+        LiteralRevisionRequest::CompletenessRepair {
+            library_id,
+            user_question,
+            conversation_history,
+            original_answer,
+            missing_caveats,
+            completion_gap,
+            revision_context,
+        } => (
+            library_id,
+            user_question,
+            conversation_history,
+            revision_context,
+            QueryProviderCallKind::QueryAnswerLiteralRevision,
+            super::super::assistant_prompt::render_completeness_revision(
+                original_answer,
+                missing_caveats,
+                completion_gap,
+                "Provided in the `ironrag_literal_revision_context` runtime tool result.",
+            ),
+            "completeness revision LLM call failed",
         ),
     };
 

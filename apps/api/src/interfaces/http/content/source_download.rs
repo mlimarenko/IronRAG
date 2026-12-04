@@ -1,8 +1,7 @@
 //! Per-document source download handler.
 //!
-//! Returns the original revision blob (or a presigned redirect when the
-//! storage backend supports it) for a single document. This is separate
-//! from the library snapshot surface and is scoped to one revision.
+//! Streams the original stored revision under the API's authorization.
+//! A web-page source instead redirects to its recorded external URL.
 
 use axum::{
     body::Body,
@@ -12,6 +11,7 @@ use axum::{
 };
 use regex::{Captures, Regex};
 use serde::Deserialize;
+use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::{
@@ -144,22 +144,13 @@ async fn render_document_source(
         return render_native_text_or_unavailable(state, revision, descriptor).await;
     };
 
-    if let Some(href) = state
-        .content_storage
-        .resolve_download_redirect_url(&storage_key, &disposition, &revision.mime_type)
-        .await
-        .map_err(ApiError::from)?
-    {
-        return Ok(Redirect::temporary(&href).into_response());
-    }
-
-    match state.content_storage.read_revision_source(&storage_key).await {
-        Ok(bytes) => Ok((
+    match state.content_storage.read_source_stream(&storage_key).await {
+        Ok(reader) => Ok((
             [
                 (header::CONTENT_TYPE, revision.mime_type.clone()),
                 (header::CONTENT_DISPOSITION, disposition),
             ],
-            Body::from(bytes),
+            Body::from_stream(ReaderStream::new(reader)),
         )
             .into_response()),
         Err(crate::services::content::error::ContentServiceError::NotFound { .. }) => {

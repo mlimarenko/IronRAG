@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
 import type { AssistantTurnExecutionResponse } from '@/shared/api/query'
+import type { AssistantMessage } from '@/shared/types'
+import type { AssistantEvidenceView } from '@/features/assistant/model/assistantAdapter'
 
 import {
   applyTurnResultToMessages,
   ASSISTANT_IN_PROGRESS_LIMIT_MS,
+  countAvailableEvidenceRecords,
   createPendingAssistantMessage,
   createUserMessage,
   isInProgressAssistantTurn,
@@ -72,6 +75,7 @@ describe('isInProgressAssistantTurn', () => {
         content: '',
         timestamp: '2026-08-19T00:00:00Z',
         elapsedMs: 12_345,
+        pending: true,
         executionId: 'execution-1',
       }),
     ).toBe(true)
@@ -97,9 +101,97 @@ describe('isInProgressAssistantTurn', () => {
         content: '',
         timestamp: '2026-08-19T00:00:00Z',
         elapsedMs: ASSISTANT_IN_PROGRESS_LIMIT_MS,
+        pending: true,
         executionId: 'execution-1',
       }),
     ).toBe(false)
+  })
+})
+
+function evidenceMessage(evidence: Partial<AssistantEvidenceView> = {}): AssistantMessage {
+  return {
+    id: 'answer-1',
+    role: 'assistant',
+    content: 'Durable answer',
+    timestamp: '2026-08-09T10:00:04Z',
+    evidence: {
+      answerDisposition: 'non_terminal',
+      chunkRefs: [],
+      clarification: { answerCandidates: [], question: null, required: false },
+      entityRefs: [],
+      factRefs: [],
+      referenceSummary: null,
+      relationRefs: [],
+      segmentRefs: [],
+      verificationState: 'verified',
+      verificationWarnings: [],
+      ...evidence,
+    },
+  }
+}
+
+function chunkRefs(count: number): AssistantEvidenceView['chunkRefs'] {
+  return Array.from({ length: count }, (_, index) => ({
+    chunkId: `chunk-${index + 1}`,
+    executionId: 'execution-1',
+    rank: index + 1,
+    score: 0.5,
+    sectionPath: [],
+    documentTitle: `Citation ${index + 1}`,
+  }))
+}
+
+describe('countAvailableEvidenceRecords', () => {
+  it('counts the records returned to the drawer rather than the server total', () => {
+    const message = evidenceMessage({
+      chunkRefs: chunkRefs(15),
+      referenceSummary: { returnedCount: 15, totalCount: 27, truncated: true },
+    })
+
+    expect(countAvailableEvidenceRecords(message)).toBe(15)
+  })
+
+  it('counts facts and relations when the server sends no reference summary', () => {
+    const message = evidenceMessage({
+      chunkRefs: chunkRefs(1),
+      segmentRefs: [
+        {
+          segmentId: 'segment-1',
+          revisionId: 'revision-1',
+          documentId: 'document-1',
+          documentName: 'Document one',
+          documentTitle: null,
+          sourceUri: null,
+          sourceAccess: null,
+          segmentOrdinal: 1,
+          excerpt: '',
+          relevance: 0.5,
+        },
+      ],
+      factRefs: [{ factKind: 'date', value: '2026-08-09', confidence: 0.5, documentName: '' }],
+      entityRefs: [
+        { entityId: 'entity-1', label: 'Entity one', type: 'concept', relevance: 0.5 },
+        { entityId: 'entity-2', label: 'Entity two', type: 'concept', relevance: 0.5 },
+      ],
+      relationRefs: [
+        {
+          sourceLabel: 'Entity one',
+          targetLabel: 'Entity two',
+          relation: 'mentions',
+          weight: 0.5,
+        },
+      ],
+    })
+
+    expect(countAvailableEvidenceRecords(message)).toBe(6)
+  })
+
+  it('does not announce records the server did not return', () => {
+    const message = evidenceMessage({
+      referenceSummary: { returnedCount: 0, totalCount: 27, truncated: true },
+    })
+
+    expect(countAvailableEvidenceRecords(message)).toBe(0)
   })
 })
 
@@ -111,6 +203,7 @@ describe('sessionMessagesHydrationKey', () => {
       content: '',
       timestamp: '2026-08-19T00:00:00Z',
       elapsedMs: 1_000,
+      pending: true,
       executionId: 'execution-1',
     }
     const later = { ...first, elapsedMs: 2_000 }
@@ -126,6 +219,7 @@ describe('sessionMessagesHydrationKey', () => {
       content: '',
       timestamp: '2026-08-19T00:00:00Z',
       elapsedMs: 1_000,
+      pending: true,
       executionId: 'execution-1',
     }
     const stale = { ...pending, elapsedMs: ASSISTANT_IN_PROGRESS_LIMIT_MS }

@@ -33,6 +33,7 @@ pub fn query_ir_json_schema() -> Value {
             "conversation_refs",
             "needs_clarification",
             "source_slice",
+            "evidence_need",
             "retrieval_query",
             "confidence"
         ],
@@ -186,6 +187,10 @@ pub fn query_ir_json_schema() -> Value {
                         "enum": ["none", "release_marker"]
                     }
                 }
+            },
+            "evidence_need": {
+                "type": "string",
+                "enum": ["none", "current_state", "completion", "version", "date"]
             },
             "retrieval_query": {
                 "type": "string"

@@ -1,10 +1,8 @@
-use std::time::Duration;
-
 use anyhow::{Context, anyhow};
 use aws_sdk_s3::{
     Client,
     config::{Credentials, Region},
-    presigning::PresigningConfig,
+    operation::get_object::GetObjectError,
     primitives::ByteStream,
     types::{Delete, ObjectIdentifier},
 };
@@ -29,8 +27,6 @@ pub(super) struct S3ContentStorageProvider {
 }
 
 impl S3ContentStorageProvider {
-    const DOWNLOAD_REDIRECT_TTL: Duration = Duration::from_mins(10);
-
     pub(super) fn new(
         settings: ContentStorageS3Settings,
         object_key_prefix: impl Into<String>,
@@ -266,40 +262,24 @@ impl S3ContentStorageProvider {
         &self,
         storage_key: &str,
     ) -> Result<std::pin::Pin<Box<dyn AsyncRead + Send>>, ContentServiceError> {
-        let response = self
+        match self
             .client
             .get_object()
             .bucket(&self.bucket)
             .key(self.absolute_object_key(storage_key))
             .send()
             .await
-            .with_context(|| format!("failed to fetch object storage key {storage_key}"))?;
-        Ok(Box::pin(response.body.into_async_read()))
-    }
-
-    pub(super) async fn presign_download(
-        &self,
-        storage_key: &str,
-        content_disposition: &str,
-        content_type: &str,
-    ) -> Result<String, ContentServiceError> {
-        let request = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(self.absolute_object_key(storage_key))
-            .response_content_disposition(content_disposition.to_string())
-            .response_content_type(content_type.to_string());
-        let presigned = request
-            .presigned(
-                PresigningConfig::builder()
-                    .expires_in(Self::DOWNLOAD_REDIRECT_TTL)
-                    .build()
-                    .context("failed to build S3 download presigning config")?,
-            )
-            .await
-            .with_context(|| format!("failed to presign object storage key {storage_key}"))?;
-        Ok(presigned.uri().to_string())
+        {
+            Ok(response) => Ok(Box::pin(response.body.into_async_read())),
+            Err(error) if error.as_service_error().is_some_and(GetObjectError::is_no_such_key) => {
+                Err(ContentServiceError::NotFound {
+                    message: "stored content source not found".to_owned(),
+                })
+            }
+            Err(error) => Err(anyhow!(error)
+                .context(format!("failed to fetch object storage key {storage_key}"))
+                .into()),
+        }
     }
 
     pub(super) async fn stash_prefix(

@@ -48,6 +48,7 @@ config = "0.15"
 http = "1"
 httpdate = "1"
 reqwest = { version = "0.13.4", features = ["json", "rustls", "stream"] }
+hickory-resolver = "0.26"
 regex = "1.12.4"
 semver = "1"
 opentelemetry = { version = "0.33", features = ["logs", "metrics", "trace"] }
@@ -178,3 +179,6 @@ yaml-rust2 = "0.13.0"
 zip = { version = "9.2.0", default-features = false, features = ["deflate"] }
 insta = { version = "1.48.0", features = ["json"] }
 rsa = { version = "0.9.10", features = ["getrandom"] }
+# Ephemeral self-signed certificate for the dedicated issue-sender TLS fixture
+# only; the runtime sender keeps the product rustls stack.
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }

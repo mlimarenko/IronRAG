@@ -3,12 +3,17 @@ import { useState, useCallback, useEffect, useMemo, useRef, type ReactNode } fro
 import { authApi, ApiError, Catalog } from '@/shared/api'
 import { unwrap } from '@/shared/api/runtime'
 import {
-  markSessionSignedIn,
+  currentSessionEpoch,
   markSessionSignedOut,
   subscribeToSessionExpired,
+  syncSessionIdentity,
 } from '@/shared/api/sessionLifecycle'
 import i18n from '@/shared/i18n'
-import type { BootstrapSetup, SessionResolveResponse } from '@/shared/api/auth'
+import {
+  sessionPrincipalId,
+  type BootstrapSetup,
+  type SessionResolveResponse,
+} from '@/shared/api/auth'
 import {
   AVAILABLE_LOCALES,
   type User,
@@ -23,7 +28,7 @@ import {
   writeScopePreference,
   type ScopePreference,
 } from '@/shared/lib/scopePreference'
-import { AppContext, type AppContextValue } from './app-context'
+import { AppContext, type AppContextValue, type SelectionWriteOwnership } from './app-context'
 
 function isLocale(value: string | null | undefined): value is Locale {
   return AVAILABLE_LOCALES.some((locale) => locale.code === value)
@@ -33,10 +38,6 @@ function preferredLocale(sessionLocale: string): Locale {
   const savedLocale = localStorage.getItem('ironrag.v1.locale')
   if (isLocale(savedLocale)) return savedLocale
   return isLocale(sessionLocale) ? sessionLocale : AVAILABLE_LOCALES[0].code
-}
-
-function principalIdOf(session: SessionResolveResponse): string | null {
-  return session.shellBootstrap?.viewer?.principalId ?? session.me?.principal.id ?? null
 }
 
 function toSelection(scope: ScopePreference) {
@@ -74,11 +75,18 @@ function bootstrapCanHonourScope(session: SessionResolveResponse, scope: ScopePr
  * browser happens to hold is how one user inherits another's library. Once the
  * response names the principal, their stored preference is read and — only if
  * this answer cannot satisfy it — asked for once more with the library pinned.
+ *
+ * `owns` reports whether the shell still belongs to this read. An answer naming
+ * nobody is an identity boundary and is returned as it is; a sample of someone's
+ * scope is pinned into the second call only while the read still owns the shell.
  */
-async function resolveSessionForStoredScope(): Promise<SessionResolveResponse> {
+async function resolveSessionForStoredScope(
+  owns: () => boolean,
+): Promise<SessionResolveResponse | null> {
   const session = await authApi.resolveSession()
-  const principalId = principalIdOf(session)
+  const principalId = sessionPrincipalId(session)
   if (!principalId) return session
+  if (!owns()) return null
   const scope = readScopePreference(principalId)
   if (bootstrapCanHonourScope(session, scope)) return session
   return authApi.resolveSession(toSelection(scope))
@@ -92,11 +100,17 @@ function localizedWorkspaceName(slug: string, fallbackName: string, locale: Loca
 }
 
 function mapSessionToState(session: SessionResolveResponse, locale: Locale) {
+  // The shell shows exactly the identity the answer corroborates. An answer
+  // whose two copies of it disagree names nobody, so it does not sign anyone in.
+  const principalId = sessionPrincipalId(session)
+  // Without that identity there is no scope to show: a guest or unreadable
+  // answer never lends its shell payload someone else's workspaces or libraries.
+  const shell = principalId ? session.shellBootstrap : null
   let user: User | null = null
-  if (session.me) {
+  if (session.me && principalId) {
     const viewer = session.shellBootstrap?.viewer
     user = {
-      id: viewer?.principalId ?? session.me.principal.id,
+      id: principalId,
       login: viewer?.login ?? session.me.user?.login ?? session.me.principal.displayLabel,
       displayName:
         viewer?.displayName ?? session.me.user?.displayName ?? session.me.principal.displayLabel,
@@ -105,13 +119,13 @@ function mapSessionToState(session: SessionResolveResponse, locale: Locale) {
     }
   }
 
-  const workspaces: Workspace[] = (session.shellBootstrap?.workspaces ?? []).map((ws) => ({
+  const workspaces: Workspace[] = (shell?.workspaces ?? []).map((ws) => ({
     id: ws.id,
     name: localizedWorkspaceName(ws.slug, ws.name, locale),
     createdAt: '',
   }))
 
-  const libraries: Library[] = (session.shellBootstrap?.libraries ?? []).map((library) =>
+  const libraries: Library[] = (shell?.libraries ?? []).map((library) =>
     mapShellLibrary(library, locale),
   )
 
@@ -145,6 +159,23 @@ interface LibrarySelection {
   unresolvedId: string | null
 }
 
+interface PendingLibrary {
+  id: string
+  ownsIntent?: () => boolean
+}
+
+/**
+ * What one session read may still change.
+ *
+ * `identityIsCurrent` guards the signed-in person; `ownsSelection` guards the
+ * workspace visit and the selection already committed to the shell.
+ */
+interface SessionReadOwnership {
+  identityIsCurrent: () => boolean
+  ownsSelection: () => boolean
+  isCurrent: () => boolean
+}
+
 function resolveLibrarySelection(
   libraries: Library[],
   activeWorkspaceId: string | null,
@@ -176,7 +207,7 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   const [activeWorkspace, setActiveWorkspace] = useState<Workspace | null>(null)
   const [libraries, setLibraries] = useState<Library[]>([])
   const [activeLibrary, setActiveLibrary] = useState<Library | null>(null)
-  const [pendingLibraryId, setPendingLibraryId] = useState<string | null>(null)
+  const [pendingLibrary, setPendingLibrary] = useState<PendingLibrary | null>(null)
   const [locale, setLocale] = useState<Locale>('en')
   useEffect(() => {
     document.documentElement.lang = locale
@@ -198,6 +229,16 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   const queryClient = useQueryClient()
   const cachedIdentity = useRef<string | null>(null)
   const pendingSignOut = useRef<Promise<void> | null>(null)
+  const selectionIntent = useRef<object>({})
+  const committedScope = useRef<object>({})
+  // Returning to the same workspace is a new selection, not a continuation
+  // of an earlier request for that workspace.
+  const workspaceVisit = useRef<{ id: string | null }>({ id: null })
+  const showWorkspace = useCallback((workspace: Workspace | null) => {
+    const id = workspace?.id ?? null
+    if (workspaceVisit.current.id !== id) workspaceVisit.current = { id }
+    setActiveWorkspace(workspace)
+  }, [])
 
   /**
    * Cross the identity boundary: cached server state belongs to exactly one
@@ -223,10 +264,16 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   )
 
   const applySession = useCallback(
-    (session: SessionResolveResponse) => {
+    (session: SessionResolveResponse, selection?: Required<ScopePreference>) => {
       const resolvedLocale = preferredLocale(session.locale || 'en')
       const state = mapSessionToState(session, resolvedLocale)
-      enterIdentity(state.user?.id ?? null)
+      const identity = state.user?.id ?? null
+      const samePrincipal = identity !== null && cachedIdentity.current === identity
+      // Every applied boundary reaches the lifecycle, "nobody" included: a guest
+      // answer ends the session it replaced, so a slower answer read under that
+      // session cannot bring it back.
+      syncSessionIdentity(identity)
+      enterIdentity(identity)
       setUser(state.user)
       setWorkspaces(state.workspaces)
       setLibraries(state.libraries)
@@ -239,7 +286,7 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
       // actually came back, so a deleted or no-longer-visible library falls
       // through to a sensible choice instead of leaving the shell stuck.
       const principalId = state.user?.id ?? null
-      const scope = principalId ? readScopePreference(principalId) : {}
+      const scope = principalId ? (selection ?? readScopePreference(principalId)) : {}
       const nextWorkspace = resolveWorkspaceSelection(
         state.workspaces,
         scope.workspaceId ?? session.shellBootstrap?.activeWorkspaceId ?? null,
@@ -250,9 +297,17 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
         scope.libraryId ?? session.shellBootstrap?.activeLibraryId ?? null,
       )
 
-      setActiveWorkspace(nextWorkspace)
+      const preserveIntent =
+        !selection && samePrincipal && (nextWorkspace?.id ?? null) === workspaceVisit.current.id
+      showWorkspace(nextWorkspace)
       setActiveLibrary(nextLibrary)
-      setPendingLibraryId(unresolvedId)
+      setPendingLibrary((pending) =>
+        preserveIntent && pending?.ownsIntent
+          ? pending
+          : unresolvedId
+            ? { id: unresolvedId }
+            : null,
+      )
 
       // Keep the remembered id while it is still being resolved: the resolved
       // library if there is one, otherwise the id that has not resolved yet.
@@ -266,10 +321,59 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
           ...(rememberedLibraryId ? { libraryId: rememberedLibraryId } : {}),
         })
         setIsSessionExpired(false)
-        markSessionSignedIn()
       }
     },
-    [enterIdentity, persistedSetLocale],
+    [enterIdentity, persistedSetLocale, showWorkspace],
+  )
+
+  const captureShell = useCallback(() => {
+    const epoch = currentSessionEpoch()
+    const visit = workspaceVisit.current
+    return {
+      identityIsCurrent: () => epoch === currentSessionEpoch(),
+      visitIsCurrent: () => visit === workspaceVisit.current,
+    }
+  }, [])
+
+  const beginSessionRead = useCallback(() => {
+    const { identityIsCurrent, visitIsCurrent } = captureShell()
+    // A speculative selection must not cancel hydration of the choice on screen.
+    const committed = committedScope.current
+    const ownsSelection = () => visitIsCurrent() && committed === committedScope.current
+    return {
+      identityIsCurrent,
+      ownsSelection,
+      isCurrent: () => identityIsCurrent() && ownsSelection(),
+    }
+  }, [captureShell])
+
+  /**
+   * Only the newest explicit scope choice may land, including choices in the
+   * same workspace.
+   */
+  const beginSelectionWrite = useCallback((): SelectionWriteOwnership => {
+    const intent = (selectionIntent.current = {})
+    const { identityIsCurrent, visitIsCurrent } = captureShell()
+    setPendingLibrary((pending) => (pending?.ownsIntent ? null : pending))
+    return {
+      identityIsCurrent,
+      selectionIsCurrent: () =>
+        identityIsCurrent() && visitIsCurrent() && intent === selectionIntent.current,
+    }
+  }, [captureShell])
+
+  /** Apply an answer, but only while the read that fetched it still owns the shell. */
+  const applySessionRead = useCallback(
+    (read: SessionReadOwnership, session: SessionResolveResponse | null): boolean => {
+      if (session === null || !read.identityIsCurrent()) return false
+      // An answer naming nobody ends the session it described, whichever read
+      // carried it; a sample of someone's scope may only land while this read
+      // owns the selection on screen.
+      if (sessionPrincipalId(session) !== null && !read.ownsSelection()) return false
+      applySession(session)
+      return true
+    },
+    [applySession],
   )
 
   const principalId = user?.id ?? null
@@ -281,9 +385,19 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   )
 
   const refreshSession = useCallback(async () => {
-    const session = await resolveSessionForStoredScope()
-    applySession(session)
-  }, [applySession])
+    const read = beginSessionRead()
+    let session: SessionResolveResponse | null
+    try {
+      session = await resolveSessionForStoredScope(read.isCurrent)
+    } catch (error) {
+      // A failure that belongs to a session or selection the person already left
+      // must not surface as the current scope's error; a current failure still
+      // does.
+      if (!read.isCurrent()) return
+      throw error
+    }
+    applySessionRead(read, session)
+  }, [applySessionRead, beginSessionRead])
 
   /**
    * Land on a library — and, with it, on the workspace that owns it.
@@ -293,33 +407,63 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
    * caller that used to write both was a second writer of the same transition —
    * the shape that lost the workspace switch in the scope dialog.
    *
-   * `activeWorkspace` is read here only to decide whether the loaded library
-   * sample has to be reloaded. It never decides what gets written: the stored
-   * pair always comes from the library itself, so it cannot contradict itself
-   * even when this runs in the same event as another scope update.
+   * The loaded library sample may still belong to the previous workspace
+   * even when the new workspace is already selected.
    */
   const applyLibrarySelection = useCallback(
     (library: Library): boolean => {
       const owner = workspaces.find((workspace) => workspace.id === library.workspaceId) ?? null
-      // Workspaces arrive unsampled (apps/api/src/interfaces/shell.rs lists every
-      // discoverable one), so a library whose workspace is not among them is not
-      // a library this shell can coherently show.
       if (!owner) return false
 
+      const workspaceChanged = owner.id !== activeWorkspace?.id
+      const needsSample =
+        workspaceChanged || !libraries.some(({ workspaceId }) => workspaceId === owner.id)
+      committedScope.current = {}
       setActiveLibrary(library)
-      setPendingLibraryId(null)
-      if (owner.id !== activeWorkspace?.id) {
-        setActiveWorkspace(owner)
-        // The loaded libraries are a sample of the workspace being LEFT, so
-        // every library picker would be empty until the shell is asked again.
+      setPendingLibrary(null)
+      persistScope({ workspaceId: owner.id, libraryId: library.id })
+      if (workspaceChanged) showWorkspace(owner)
+      if (needsSample) {
         refreshSession().catch((error: unknown) => {
           setSessionError(error instanceof Error ? error.message : 'Session resolve failed')
         })
       }
-      persistScope({ workspaceId: owner.id, libraryId: library.id })
       return true
     },
-    [activeWorkspace?.id, persistScope, refreshSession, workspaces],
+    [activeWorkspace?.id, libraries, persistScope, refreshSession, showWorkspace, workspaces],
+  )
+
+  const persistedSetActiveLibrary = useCallback(
+    async (library: Library, ownsSelection = beginSelectionWrite().selectionIsCurrent) => {
+      if (!ownsSelection() || !principalId) return false
+      if (applyLibrarySelection(library)) return true
+
+      // The catalog can discover a workspace added since this shell was loaded.
+      // Pin the pair in a read before changing the shell or stored preference.
+      const scope = { workspaceId: library.workspaceId, libraryId: library.id }
+      let session: SessionResolveResponse
+      try {
+        session = await authApi.resolveSession(toSelection(scope))
+      } catch {
+        return false
+      }
+      if (!ownsSelection() || sessionPrincipalId(session) !== principalId) return false
+      const shell = session.shellBootstrap
+      if (
+        shell?.activeWorkspaceId !== scope.workspaceId ||
+        shell.activeLibraryId !== scope.libraryId ||
+        !shell.workspaces?.some(({ id }) => id === scope.workspaceId) ||
+        !shell.libraries?.some(
+          ({ id, workspaceId }) => id === scope.libraryId && workspaceId === scope.workspaceId,
+        )
+      ) {
+        return false
+      }
+      committedScope.current = {}
+      applySession(session, scope)
+      return true
+    },
+    [applyLibrarySelection, applySession, beginSelectionWrite, principalId],
   )
 
   // Resolve a library the loaded sample cannot answer for — one remembered from
@@ -327,10 +471,15 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   // server proves the selection is really gone; a transport failure must leave
   // the remembered id alone so a flaky network does not quietly reset the scope.
   useEffect(() => {
-    if (!pendingLibraryId) return
+    if (!pendingLibrary) return
     let cancelled = false
+    // A library read started for this shell may not land in another one.
+    const read = beginSessionRead()
+    const ownsSelection = () =>
+      !cancelled && read.isCurrent() && (pendingLibrary.ownsIntent?.() ?? true)
+    if (!ownsSelection()) return
     const fallBackToAKnownLibrary = () => {
-      setPendingLibraryId(null)
+      setPendingLibrary(null)
       setActiveLibrary((current) => {
         if (current) return current
         const fallback =
@@ -342,19 +491,19 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
         return fallback
       })
     }
-    Catalog.getCatalogLibrary({ path: { libraryId: pendingLibraryId } })
-      .then((response) => {
-        if (cancelled) return
-        // Landing the library without moving the workspace to match is what
-        // would tear the scope for a link pointing outside the workspace on
-        // screen: the shell would read one workspace's configuration under
-        // another workspace's name.
-        if (!applyLibrarySelection(mapCatalogLibrary(unwrap(response), locale))) {
+    Catalog.getCatalogLibrary({ path: { libraryId: pendingLibrary.id } })
+      .then(async (response) => {
+        if (!ownsSelection()) return
+        const selected = await persistedSetActiveLibrary(
+          mapCatalogLibrary(unwrap(response), locale),
+          ownsSelection,
+        )
+        if (!selected && ownsSelection()) {
           fallBackToAKnownLibrary()
         }
       })
       .catch((error: unknown) => {
-        if (cancelled) return
+        if (!ownsSelection()) return
         const isGone = error instanceof ApiError && (error.status === 404 || error.status === 403)
         if (!isGone) return
         fallBackToAKnownLibrary()
@@ -362,7 +511,15 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
     return () => {
       cancelled = true
     }
-  }, [pendingLibraryId, locale, libraries, activeWorkspace, persistScope, applyLibrarySelection])
+  }, [
+    pendingLibrary,
+    locale,
+    libraries,
+    activeWorkspace,
+    beginSessionRead,
+    persistScope,
+    persistedSetActiveLibrary,
+  ])
 
   // Resolve session on mount. Bootstrap of the AppContext provider runs
   // before the QueryClientProvider's tree exists for downstream consumers,
@@ -370,21 +527,19 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   // intentionally. All other server-state reads flow through useQuery.
   useEffect(() => {
     let cancelled = false
+    const read = beginSessionRead()
     const resolveInitialSession = async () => {
       try {
-        const session = await resolveSessionForStoredScope()
-        if (!cancelled) {
-          applySession(session)
-          setSessionError(null)
-        }
+        const session = await resolveSessionForStoredScope(read.isCurrent)
+        if (cancelled || !applySessionRead(read, session)) return
+        setSessionError(null)
       } catch (err) {
-        if (!cancelled) {
-          if (err instanceof ApiError && err.status === 401) {
-            // Not authenticated — expected on first visit
-            setUser(null)
-          } else {
-            setSessionError(err instanceof Error ? err.message : 'Session resolve failed')
-          }
+        if (cancelled || !read.identityIsCurrent()) return
+        if (err instanceof ApiError && err.status === 401) {
+          // Not authenticated — expected on first visit
+          setUser(null)
+        } else {
+          setSessionError(err instanceof Error ? err.message : 'Session resolve failed')
         }
       } finally {
         if (!cancelled) setIsLoading(false)
@@ -399,16 +554,16 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
     return () => {
       cancelled = true
     }
-  }, [applySession])
+  }, [applySessionRead, beginSessionRead])
 
   const login = useCallback(
     async (loginVal: string, password: string) => {
       if (pendingSignOut.current) await pendingSignOut.current
+      const read = beginSessionRead()
       await authApi.login(loginVal, password)
-      const session = await resolveSessionForStoredScope()
-      applySession(session)
+      applySessionRead(read, await resolveSessionForStoredScope(read.isCurrent))
     },
-    [applySession],
+    [applySessionRead, beginSessionRead],
   )
 
   const clearSignedInState = useCallback(() => {
@@ -416,9 +571,11 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
     setUser(null)
     setWorkspaces([])
     setLibraries([])
-    setActiveWorkspace(null)
+    showWorkspace(null)
     setActiveLibrary(null)
-  }, [enterIdentity])
+    // A library this shell was still resolving belonged to the person leaving.
+    setPendingLibrary(null)
+  }, [enterIdentity, showWorkspace])
 
   const logout = useCallback(async () => {
     // Disarm before the request: a 401 from a request still in flight is then
@@ -452,12 +609,12 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   const bootstrapSetup = useCallback(
     async (data: BootstrapSetup) => {
       if (pendingSignOut.current) await pendingSignOut.current
+      const read = beginSessionRead()
       await authApi.bootstrapSetup(data)
-      const session = await resolveSessionForStoredScope()
-      applySession(session)
+      if (!applySessionRead(read, await resolveSessionForStoredScope(read.isCurrent))) return
       setIsBootstrapRequired(false)
     },
-    [applySession],
+    [applySessionRead, beginSessionRead],
   )
 
   const filteredLibraries = useMemo(
@@ -467,7 +624,10 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
 
   const persistedSetActiveWorkspace = useCallback(
     (ws: Workspace | null) => {
-      setActiveWorkspace(ws)
+      beginSelectionWrite()
+      committedScope.current = {}
+      setPendingLibrary(null)
+      showWorkspace(ws)
 
       // The bootstrap carries a bounded sample of the ACTIVE workspace's
       // libraries, so the loaded set says nothing about the workspace being
@@ -494,27 +654,7 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
         })
       }
     },
-    [activeLibrary, libraries, persistScope, refreshSession],
-  )
-
-  const persistedSetActiveLibrary = useCallback(
-    (lib: Library | null) => {
-      // Every library handed to this setter was picked out of a list the shell
-      // had already rendered, so its workspace is discoverable by construction
-      // and the selection cannot be refused.
-      if (lib) {
-        applyLibrarySelection(lib)
-        return
-      }
-      setActiveLibrary(null)
-      // With no library the STORED workspace stands. Restating it from
-      // render-time state is what put the workspace being left back over the one
-      // just chosen when the scope dialog dispatched both from a single click.
-      if (!principalId) return
-      const { workspaceId } = readScopePreference(principalId)
-      writeScopePreference(principalId, workspaceId ? { workspaceId } : {})
-    },
-    [applyLibrarySelection, principalId],
+    [activeLibrary, beginSelectionWrite, libraries, persistScope, refreshSession, showWorkspace],
   )
 
   /**
@@ -527,6 +667,7 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
    */
   const selectLibrary = useCallback(
     (libraryId: string): boolean => {
+      const write = beginSelectionWrite()
       const knownLibrary = libraries.find((library) => library.id === libraryId) ?? null
       if (knownLibrary) return applyLibrarySelection(knownLibrary)
       // The loaded libraries are a bounded sample, so an id missing from them is
@@ -537,10 +678,10 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
       // Nothing is written until the resolver answers: a guessed workspace would
       // store a scope that contradicts itself, and the cost of waiting is only a
       // reload during the lookup falling back to the previous selection.
-      setPendingLibraryId(libraryId)
+      setPendingLibrary({ id: libraryId, ownsIntent: write.selectionIsCurrent })
       return true
     },
-    [applyLibrarySelection, libraries],
+    [applyLibrarySelection, beginSelectionWrite, libraries],
   )
 
   // Memoize the context value so the ~18 app-wide consumers only re-render when
@@ -572,6 +713,7 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
       setIsBootstrapMode,
       setIsBootstrapRequired,
       selectLibrary,
+      beginSelectionWrite,
       login,
       logout,
       bootstrapSetup,
@@ -594,6 +736,7 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
       persistedSetActiveLibrary,
       persistedSetLocale,
       selectLibrary,
+      beginSelectionWrite,
       login,
       logout,
       bootstrapSetup,

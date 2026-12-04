@@ -2,8 +2,8 @@ use sqlx::{Executor, PgPool, Postgres};
 use uuid::Uuid;
 
 use super::super::query_fragments::{
-    admitted_runtime_graph_nodes_query, current_graph_target, runtime_graph_node_columns,
-    runtime_graph_nodes_by_ids_or_document_type_select_query,
+    admitted_runtime_graph_nodes_query, bulk_current_graph_target_bodies, current_graph_target,
+    runtime_graph_node_columns, runtime_graph_nodes_by_ids_or_document_type_select_query,
 };
 use super::super::types::{RuntimeGraphNodeRow, RuntimeGraphQueryNodeRow};
 use super::scan_transaction::begin_topology_scan_tx;
@@ -166,9 +166,8 @@ where
 }
 
 /// Fetches slim node rows for a pre-computed set of admitted ids plus every
-/// `document`-type node. Mirrors
-/// `list_runtime_graph_topology_nodes_by_ids_or_document_type` but selects only the
-/// columns consumed by the query-time graph index, omitting `metadata_json`.
+/// `document`-type node. Selects only the columns consumed by the query-time
+/// graph index, omitting `metadata_json`.
 ///
 /// # Errors
 /// Returns any `SQLx` error raised while querying graph nodes.
@@ -223,15 +222,28 @@ pub async fn list_runtime_graph_topology_nodes_by_ids_or_document_type(
     admitted_ids: &[Uuid],
 ) -> Result<Vec<RuntimeGraphTopologyNodeRow>, sqlx::Error> {
     let mut tx = begin_topology_scan_tx(pool).await?;
-    let rows = sqlx::query_as::<_, RuntimeGraphTopologyNodeRow>(sqlx::AssertSqlSafe(
-        runtime_graph_nodes_by_ids_or_document_type_select_query(
-            "id, canonical_key, label, node_type, aliases_json, summary, support_count,
+    let rows = sqlx::query_as::<_, RuntimeGraphTopologyNodeRow>(concat!(
+        "with candidates as materialized (
+            select id from runtime_graph_node
+            where library_id = $1 and projection_version = $2
+              and (node_type = 'document' or id = any($3::uuid[]))
+         ), ",
+        bulk_current_graph_target_bodies!(
+            "node",
+            "",
+            "join candidates cand on cand.id = e.target_id"
+        ),
+        " select id, canonical_key, label, node_type, aliases_json, summary, support_count,
              metadata_json->'document_id' as document_id_json,
              metadata_json->'sub_type' as sub_type_json,
              metadata_json->'confidence' as confidence_json,
              metadata_json->'entity_state' as entity_state_json,
-             metadata_json->'relation_state' as relation_state_json",
-        ),
+             metadata_json->'relation_state' as relation_state_json
+         from runtime_graph_node as node
+         join admitted on admitted.target_id = node.id
+         where node.library_id = $1 and node.projection_version = $2
+           and (node.node_type = 'document' or node.id = any($3::uuid[]))
+         order by node.node_type asc, node.label asc, node.created_at asc, node.id asc"
     ))
     .bind(library_id)
     .bind(projection_version)

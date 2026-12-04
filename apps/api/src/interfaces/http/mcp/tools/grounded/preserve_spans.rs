@@ -1,6 +1,7 @@
 use super::*;
 use crate::services::query::execution::{
-    PROTECTED_STATEMENT_MAX_CHARS, applicable_preserved_source_spans, protected_statement,
+    PROTECTED_STATEMENT_MAX_CHARS, applicable_preserved_source_spans,
+    semantic_verification::validate_verbatim_passages,
 };
 
 pub(super) fn grounded_answer_must_preserve_spans(
@@ -21,48 +22,44 @@ pub(super) fn grounded_answer_must_preserve_spans(
     } else {
         Vec::new()
     };
+    // The recorded requirements may only repeat exact bytes already in the
+    // authorized visible result. A fallback never gains text from its sources.
+    let mandatory = execution_detail
+        .semantic_verification
+        .as_ref()
+        .filter(|_| include_source_statements)
+        .and_then(|report| {
+            validate_verbatim_passages(&report.sources, &report.required_verbatim).ok()
+        })
+        .unwrap_or_default();
     grounded_answer_must_preserve_spans_for_evidence(
         answer_text,
-        verified_source_spans.iter().map(String::as_str),
-        std::iter::empty(),
+        mandatory.into_iter().chain(verified_source_spans.iter().map(String::as_str)),
     )
-}
-
-#[cfg(test)]
-pub(crate) fn grounded_answer_must_preserve_spans_for_source_titles<'a>(
-    answer_text: &str,
-    source_titles: impl IntoIterator<Item = &'a str>,
-) -> Vec<String> {
-    grounded_answer_must_preserve_spans_for_evidence(answer_text, std::iter::empty(), source_titles)
 }
 
 pub(crate) fn grounded_answer_must_preserve_spans_for_evidence<'a>(
     answer_text: &str,
-    graph_spans: impl IntoIterator<Item = &'a str>,
-    source_titles: impl IntoIterator<Item = &'a str>,
+    evidence_spans: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
     let mut spans = Vec::new();
     let mut seen = BTreeSet::new();
+    // Mandatory statements come first so compact literals cannot displace them.
+    for span in evidence_spans {
+        if spans.len() >= GROUNDED_ANSWER_MUST_PRESERVE_SPAN_LIMIT {
+            break;
+        }
+        if span.is_empty() || !answer_text.contains(span) {
+            continue;
+        }
+        if seen.insert(span.to_owned()) {
+            spans.push(span.to_owned());
+        }
+    }
     for span in backtick_literal_spans(answer_text) {
         push_grounded_answer_preserve_span(&mut spans, &mut seen, &span);
         if spans.len() >= GROUNDED_ANSWER_MUST_PRESERVE_SPAN_LIMIT {
             break;
-        }
-    }
-    for span in adjacent_code_span_assignments(answer_text) {
-        push_grounded_answer_preserve_candidate(&mut spans, &mut seen, &span);
-        if spans.len() >= GROUNDED_ANSWER_MUST_PRESERVE_SPAN_LIMIT {
-            break;
-        }
-    }
-    for value in graph_spans.into_iter().chain(source_titles) {
-        if spans.len() >= GROUNDED_ANSWER_MUST_PRESERVE_SPAN_LIMIT {
-            break;
-        }
-        if let Some(span) = protected_statement(value)
-            && seen.insert(span.to_owned())
-        {
-            spans.push(span.to_owned());
         }
     }
     spans
@@ -177,128 +174,6 @@ pub(super) fn is_plain_code_span(candidate: &str) -> bool {
         && candidate.chars().all(|ch| {
             ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '\\' | ':' | '=')
         })
-}
-
-pub(super) fn adjacent_code_span_assignments(text: &str) -> Vec<String> {
-    let mut assignments = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut pending_key: Option<(String, usize)> = None;
-    for (line_index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            pending_key = None;
-            continue;
-        }
-        let spans = backtick_literal_spans(line);
-        if spans.is_empty() {
-            continue;
-        }
-        let keys = spans
-            .iter()
-            .map(String::as_str)
-            .filter(|span| is_assignment_key_span(span))
-            .collect::<Vec<_>>();
-        let values = spans
-            .iter()
-            .map(String::as_str)
-            .filter(|span| is_assignment_value_span(span))
-            .collect::<Vec<_>>();
-        append_pending_code_span_assignment(
-            &mut assignments,
-            &mut seen,
-            pending_key.as_ref(),
-            line_index,
-            &keys,
-            &values,
-        );
-        pending_key = current_code_span_assignment_key(
-            &mut assignments,
-            &mut seen,
-            line_index,
-            &keys,
-            &values,
-        )
-        .or(pending_key);
-    }
-    assignments
-}
-
-pub(super) fn append_pending_code_span_assignment(
-    assignments: &mut Vec<String>,
-    seen: &mut BTreeSet<String>,
-    pending_key: Option<&(String, usize)>,
-    line_index: usize,
-    keys: &[&str],
-    values: &[&str],
-) {
-    let Some((key, key_line)) = pending_key else {
-        return;
-    };
-    if keys.is_empty() && line_index.saturating_sub(*key_line) <= 6 && values.len() == 1 {
-        push_adjacent_code_span_assignment(assignments, seen, key, values[0]);
-    }
-}
-
-pub(super) fn current_code_span_assignment_key(
-    assignments: &mut Vec<String>,
-    seen: &mut BTreeSet<String>,
-    line_index: usize,
-    keys: &[&str],
-    values: &[&str],
-) -> Option<(String, usize)> {
-    let [key] = keys else {
-        return None;
-    };
-    if let [value] = values {
-        push_adjacent_code_span_assignment(assignments, seen, key, value);
-    }
-    Some((key.trim().to_string(), line_index))
-}
-
-pub(super) fn push_adjacent_code_span_assignment(
-    assignments: &mut Vec<String>,
-    seen: &mut BTreeSet<String>,
-    key: &str,
-    value: &str,
-) {
-    let assignment = format!("{} = {}", key.trim(), value.trim());
-    if seen.insert(assignment.clone()) {
-        assignments.push(assignment);
-    }
-}
-
-pub(super) fn is_assignment_key_span(span: &str) -> bool {
-    let span = span.trim();
-    if span.is_empty()
-        || is_assignment_value_span(span)
-        || span.starts_with('[')
-        || span.starts_with('/')
-        || span.starts_with('\\')
-        || span.contains('/')
-        || span.contains('\\')
-        || span.contains("://")
-        || span.contains('=')
-    {
-        return false;
-    }
-    let Some(first) = span.chars().next() else {
-        return false;
-    };
-    first.is_alphabetic()
-        && span.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-        && literal_text_is_identifier_shaped(span)
-}
-
-pub(super) fn is_assignment_value_span(span: &str) -> bool {
-    let span = span.trim();
-    if span.is_empty() || span.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let lowered = span.to_ascii_lowercase();
-    matches!(lowered.as_str(), "true" | "false")
-        || span.contains("://")
-        || span.starts_with('/')
-        || span.starts_with('\\')
-        || span.chars().all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'))
 }
 
 pub(super) fn is_probable_code_fence_info(line: &str) -> bool {

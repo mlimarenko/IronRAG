@@ -86,6 +86,7 @@ pub(super) struct RetrievalExecutionRequest<'a> {
     pub(super) vector_search_context: Option<&'a RuntimeVectorSearchContext>,
     pub(super) document_index: &'a HashMap<Uuid, KnowledgeDocumentRow>,
     pub(super) query_ir: Option<&'a QueryIR>,
+    pub(super) include_debug: bool,
     pub(super) allow_broaden: bool,
     pub(super) text_search_config: &'a str,
     pub(super) reusable_primary: Option<ChunkRetrievalLaneOutcome>,
@@ -180,11 +181,13 @@ pub(crate) struct DocumentChunkRetrievalRequest<'a> {
     pub(crate) vector_search_context: Option<&'a RuntimeVectorSearchContext>,
     pub(crate) document_index: &'a HashMap<Uuid, KnowledgeDocumentRow>,
     pub(crate) query_ir: Option<&'a QueryIR>,
+    pub(crate) include_debug: bool,
 }
 
 pub(crate) struct DocumentChunkRetrievalOutcome {
     pub(crate) chunks: Vec<RuntimeMatchedChunk>,
     pub(crate) degradations: Vec<super::super::types::RetrievalDegradation>,
+    pub(crate) candidate_trace: super::RetrievalCandidateTrace,
 }
 
 pub(super) enum PlannedLaneRun<T> {
@@ -251,6 +254,7 @@ pub(crate) async fn retrieve_document_chunks(
         vector_search_context,
         document_index,
         query_ir,
+        include_debug,
     } = request;
     // Load the library's retrieval config to derive the lexical text-search
     // A retrieval pass requires an existing library with persisted retrieval
@@ -296,6 +300,7 @@ pub(crate) async fn retrieve_document_chunks(
         vector_search_context,
         document_index,
         query_ir,
+        include_debug,
         allow_broaden: pin_is_inferred,
         text_search_config: &text_search_config,
         reusable_primary: None,

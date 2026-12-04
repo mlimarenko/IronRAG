@@ -134,9 +134,10 @@ impl AiCatalogService {
             .as_ref()
             .and_then(|profile| profile.get("financialAdmission"))
             .is_some();
-        let required = state.settings.required_financial_scope().map_err(ApiError::BadRequest)?;
+        let financial = state.settings.financial_dispatch().map_err(ApiError::BadRequest)?;
+        let required = financial.required_scope();
         if financial_requested
-            && required.as_ref().is_none_or(|scope| scope.provider_id != command.provider_id)
+            && required.is_none_or(|scope| scope.provider_id != command.provider_id)
         {
             return Err(ApiError::BadRequest(
                 "financial admission requires matching deployment configuration".to_owned(),
@@ -153,7 +154,7 @@ impl AiCatalogService {
                 default_base_url: default_base_url.as_deref(),
                 capability_flags_json: command.capability_flags_json,
             },
-            if financial_requested { required.as_ref() } else { None },
+            if financial_requested { required } else { None },
         )
         .await
         .map_err(map_provider_update_error)?

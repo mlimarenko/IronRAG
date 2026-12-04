@@ -37,6 +37,7 @@ pub(crate) struct ApplyRerankRequest<'a> {
     pub(crate) state: &'a AppState,
     pub(crate) library_id: uuid::Uuid,
     pub(crate) semantic_rerank_context: SemanticRerankExecutionContext,
+    pub(crate) cancellation: Option<&'a tokio_util::sync::CancellationToken>,
     pub(crate) question: &'a str,
     pub(crate) plan: &'a RuntimeQueryPlan,
     pub(crate) bundle: &'a mut RetrievalBundle,
@@ -61,6 +62,7 @@ async fn apply_configured_rerank_inner(
         state,
         library_id,
         semantic_rerank_context,
+        cancellation,
         question,
         plan,
         bundle,
@@ -107,6 +109,7 @@ async fn apply_configured_rerank_inner(
                 prepared,
                 heuristic_baseline,
                 policy,
+                cancellation.cloned(),
             );
             metadata.semantic_rerank = Some(SemanticRerankMetadata {
                 mode,
@@ -305,6 +308,7 @@ fn spawn_semantic_rerank_shadow(
     prepared: super::semantic_rerank::PreparedSemanticRerankRequest,
     heuristic_baseline: SemanticCandidateOrder,
     policy: SemanticRerankPolicy,
+    cancellation: Option<tokio_util::sync::CancellationToken>,
 ) -> bool {
     let Some(shadow_permit) = try_acquire_shadow_task_permit() else {
         tracing::debug!(
@@ -345,11 +349,17 @@ fn spawn_semantic_rerank_shadow(
             }
         };
         let started = std::time::Instant::now();
-        let attempt = Box::pin(crate::integrations::provider_budget::with_lane(
-            crate::integrations::provider_budget::ProviderLane::Ingest,
-            execute_semantic_rerank(&state, library_id, execution_context, prepared, policy),
+        let Some(attempt) = Box::pin(crate::services::query::run_query_work_until_cancelled(
+            cancellation.as_ref(),
+            crate::integrations::provider_budget::with_lane(
+                crate::integrations::provider_budget::ProviderLane::Ingest,
+                execute_semantic_rerank(&state, library_id, execution_context, prepared, policy),
+            ),
         ))
-        .await;
+        .await
+        else {
+            return;
+        };
         match attempt {
             SemanticRerankAttempt::Applied { order, prepared_candidate_count, .. } => {
                 let disagreement_count = order.reordered_count_against(

@@ -264,6 +264,7 @@ pub(super) async fn seed_query_runtime_session(
     query_execution_id: Uuid,
     conversation_context: &ConversationRuntimeContext,
     surface_kind: RuntimeSurfaceKind,
+    parent_runtime_execution_id: Option<Uuid>,
 ) -> Result<RuntimeExecutionSession, ApiError> {
     let task_spec = QueryAnswerTask::spec();
     let runtime_overrides = bounded_runtime_overrides(state, &task_spec);
@@ -282,7 +283,11 @@ pub(super) async fn seed_query_runtime_session(
 
     state
         .agent_runtime
-        .seed_and_persist_session(&state.persistence.postgres, &request)
+        .seed_and_persist_session(
+            &state.persistence.postgres,
+            &request,
+            parent_runtime_execution_id,
+        )
         .await
         .map_err(|error| map_runtime_execution_error(query_execution_id, error))
 }
@@ -475,6 +480,7 @@ pub(super) fn query_service_failure_code(
         QueryServiceError::CacheUnavailable { .. } => "query_dependency_unavailable",
         QueryServiceError::Cancelled => "query_cancelled",
         QueryServiceError::DeadlineExceeded => "query_deadline_exceeded",
+        QueryServiceError::AnswerUnverified => ApiError::QueryAnswerUnverified.kind(),
         // `Internal` is an opaque `anyhow::Error` that may still carry a
         // specific, already-classified cause. Unwrap one level before giving
         // up so the agent-loop surface preserves that classification.
@@ -488,6 +494,7 @@ fn api_failure_code(error: &ApiError, fallback: &'static str) -> &'static str {
         ApiError::ProviderFailure(_) => "query_provider_failed",
         ApiError::GatewayTimeout { .. } => "query_deadline_exceeded",
         ApiError::NotFound(_) => "query_not_found",
+        ApiError::QueryAnswerUnverified => error.kind(),
         ApiError::ServiceUnavailable { kind, .. } => match *kind {
             "query_provider_admission_refused" => "query_provider_admission_refused",
             "query_provider_allowance_exhausted" => "query_provider_allowance_exhausted",
@@ -695,6 +702,33 @@ pub(super) fn record_query_runtime_stage(
             started_at: resolved_started_at,
         },
     );
+    if let Some(record) = session.trace.stages.last() {
+        let duration = started_at.and_then(|start| {
+            record
+                .completed_at
+                .map(|end| crate::observability::metrics::elapsed_seconds(start, end))
+        });
+        crate::services::query::telemetry::record_stage(
+            query_runtime_stage_label(stage_kind),
+            if started_at.is_none() {
+                "denied"
+            } else if failure.is_some() {
+                "failed"
+            } else {
+                "completed"
+            },
+            duration,
+        );
+        tracing::info!(
+            stage = query_runtime_stage_label(stage_kind),
+            runtime_execution_id = %session.execution.id,
+            execution_id = %session.execution.owner_id,
+            measured = duration.is_some(),
+            duration_ms = duration.map(|seconds| seconds * 1000.0),
+            failed = failure.is_some(),
+            "query runtime stage completed"
+        );
+    }
 }
 
 pub(crate) fn query_runtime_stage_label(stage_kind: RuntimeStageKind) -> &'static str {
@@ -717,6 +751,7 @@ pub(crate) fn query_runtime_stage_label(stage_kind: RuntimeStageKind) -> &'stati
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum QueryExecutionApiFailure {
     DeadlineExceeded,
+    AnswerUnverified,
     Conflict,
     ProviderFailure,
     NotFound,
@@ -727,6 +762,7 @@ pub(super) enum QueryExecutionApiFailure {
 pub(super) fn query_execution_api_failure(code: &str) -> QueryExecutionApiFailure {
     match code {
         "query_deadline_exceeded" => QueryExecutionApiFailure::DeadlineExceeded,
+        "query_answer_unverified" => QueryExecutionApiFailure::AnswerUnverified,
         "query_binding_not_configured" => {
             QueryExecutionApiFailure::ServiceUnavailable("query_binding_not_configured")
         }
@@ -786,6 +822,7 @@ pub(super) fn map_query_execution_failure(
             log_query_deadline_exceeded(execution_id);
             ApiError::query_deadline_exceeded()
         }
+        QueryExecutionApiFailure::AnswerUnverified => ApiError::QueryAnswerUnverified,
         QueryExecutionApiFailure::Conflict => {
             ApiError::Conflict("query execution did not complete".to_string())
         }

@@ -78,6 +78,7 @@ fn query_ir_target_types_expand_technical_literal_selection() {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.82,
     };
@@ -169,6 +170,7 @@ fn effective_technical_literal_intent_unions_planner_and_query_ir_signals() {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.8,
     };
@@ -207,6 +209,7 @@ fn latest_version_queries_do_not_include_graph_context() {
             count: Some(10),
             filter: SourceSliceFilter::ReleaseMarker,
         }),
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     };

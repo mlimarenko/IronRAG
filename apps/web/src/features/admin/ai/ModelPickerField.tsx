@@ -171,7 +171,7 @@ export function ModelPickerField({ options, value, onChange, loading }: ModelPic
 
   const capabilityChips = (
     <fieldset className="model-picker-field__facets">
-      <legend className="visually-hidden">{t('admin.aiPanel.facets.all')}</legend>
+      <legend className="visually-hidden">{t('admin.aiPanel.facets.label')}</legend>
       {FACETS.filter((entry) => entry === 'all' || counts[entry] > 0).map((entry) => (
         <button
           key={entry}

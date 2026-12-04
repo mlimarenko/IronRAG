@@ -393,13 +393,17 @@ def validate_expected_clarification(value: Any) -> bool | None:
     return value
 
 
+def clarification_required_matches(expected: Any, required: bool | None) -> bool:
+    expected = validate_expected_clarification(expected)
+    return expected is None or required is expected
+
+
 def clarification_expectation_matches(
     expected: Any, execution_detail: Mapping[str, Any]
 ) -> bool:
-    expected = validate_expected_clarification(expected)
-    return expected is None or (
-        execution_detail.get("clarification") or {}
-    ).get("required") is expected
+    return clarification_required_matches(
+        expected, (execution_detail.get("clarification") or {}).get("required")
+    )
 
 
 TURN_EXPECTATIONS = {
@@ -2943,6 +2947,125 @@ def answer_requirement_checks(case: BenchmarkCase, answer_text: str) -> dict[str
     }
 
 
+def evaluate_answer_evidence(
+    case: BenchmarkCase,
+    *,
+    answer_text: str,
+    chunk_reference_count: int,
+    prepared_segment_reference_count: int,
+    technical_fact_reference_count: int,
+    entity_references: list[dict[str, Any]],
+    relation_references: list[dict[str, Any]],
+    verification_state: str | None,
+    verification_warnings: list[dict[str, Any]],
+    clarification_required: bool | None,
+) -> dict[str, Any]:
+    """Shared literal, reference and verification rubric for a visible answer.
+
+    Retrieval checks stay with evaluate_execution_detail because a preserved
+    visible receipt does not carry the auxiliary search payload.
+    """
+    answers = answer_requirement_checks(case, answer_text)
+    entity_reference_count = len(entity_references)
+    relation_reference_count = len(relation_references)
+    entity_reference_labels_pass = references_contain_all_labels(
+        entity_references,
+        case.expected_entity_reference_labels_contains,
+    )
+    relation_reference_text_pass = relation_references_contain_all_text(
+        relation_references,
+        case.expected_relation_reference_text_contains,
+    )
+    clarification_matches = clarification_required_matches(
+        case.expected_clarification, clarification_required
+    )
+    graph_usage_pass = (
+        chunk_reference_count >= case.min_chunk_reference_count
+        and entity_reference_count >= case.min_entity_reference_count
+        and relation_reference_count >= case.min_relation_reference_count
+    )
+    structured_evidence_pass = (
+        prepared_segment_reference_count >= case.min_prepared_segment_reference_count
+        and technical_fact_reference_count >= case.min_technical_fact_reference_count
+    )
+    verification_pass = verification_state in case.allowed_verification_states
+    failed_checks: list[str] = []
+    append_failure_if(not answers["hasRequired"], failed_checks, "answer_required")
+    append_failure_if(
+        not answers["openingHasRequired"],
+        failed_checks,
+        "answer_opening_required",
+    )
+    append_failure_if(answers["hasForbidden"], failed_checks, "answer_forbidden")
+    append_failure_if(not clarification_matches, failed_checks, "answer_clarification")
+    append_failure_if(
+        chunk_reference_count < case.min_chunk_reference_count,
+        failed_checks,
+        "chunk_references",
+    )
+    append_failure_if(
+        prepared_segment_reference_count < case.min_prepared_segment_reference_count,
+        failed_checks,
+        "prepared_segment_references",
+    )
+    append_failure_if(
+        technical_fact_reference_count < case.min_technical_fact_reference_count,
+        failed_checks,
+        "technical_fact_references",
+    )
+    append_failure_if(
+        entity_reference_count < case.min_entity_reference_count,
+        failed_checks,
+        "entity_references",
+    )
+    append_failure_if(
+        relation_reference_count < case.min_relation_reference_count,
+        failed_checks,
+        "relation_references",
+    )
+    append_failure_if(
+        not entity_reference_labels_pass,
+        failed_checks,
+        "entity_reference_labels",
+    )
+    append_failure_if(
+        not relation_reference_text_pass,
+        failed_checks,
+        "relation_reference_text",
+    )
+    append_failure_if(not verification_pass, failed_checks, "verification_state")
+    failed_checks.extend(answers["completenessFailures"])
+    return {
+        "answerHasRequired": answers["hasRequired"],
+        "answerOpening": answers["opening"],
+        "answerOpeningHasRequired": answers["openingHasRequired"],
+        "answerHasForbidden": answers["hasForbidden"],
+        "answerCompleteness": answers["completeness"],
+        "answerPass": (
+            answers["hasRequired"]
+            and answers["openingHasRequired"]
+            and not answers["hasForbidden"]
+            and not answers["completenessFailures"]
+            and clarification_matches
+        ),
+        "graphUsagePass": graph_usage_pass,
+        "entityReferenceLabelsPass": entity_reference_labels_pass,
+        "relationReferenceTextPass": relation_reference_text_pass,
+        "structuredEvidencePass": structured_evidence_pass,
+        "verificationState": verification_state,
+        "verificationWarnings": verification_warnings,
+        "verificationPass": verification_pass,
+        "failedChecks": failed_checks,
+        "chunkReferenceCount": chunk_reference_count,
+        "preparedSegmentReferenceCount": prepared_segment_reference_count,
+        "technicalFactReferenceCount": technical_fact_reference_count,
+        "entityReferenceCount": entity_reference_count,
+        "relationReferenceCount": relation_reference_count,
+        "entityReferences": entity_references,
+        "relationReferences": relation_references,
+    }
+
+
 def evaluate_execution_detail(
     case: BenchmarkCase,
     execution_detail: Mapping[str, Any],
@@ -2984,104 +3107,38 @@ def evaluate_execution_detail(
     if search_payload is None:
         rank_metrics = {}
 
-    answers = answer_requirement_checks(case, answer_text)
-    answer_has_required = answers["hasRequired"]
-    answer_opening = answers["opening"]
-    answer_opening_has_required = answers["openingHasRequired"]
-    answer_has_forbidden = answers["hasForbidden"]
-    completeness = answers["completeness"]
-    completeness_failures = answers["completenessFailures"]
-    clarification_matches = clarification_expectation_matches(
-        case.expected_clarification, execution_detail
-    )
-
-    chunk_reference_count = len(execution_detail.get("chunkReferences", []))
-    prepared_segment_reference_count = len(execution_detail.get("preparedSegmentReferences", []))
-    technical_fact_reference_count = len(execution_detail.get("technicalFactReferences", []))
+    chunk_references = execution_detail.get("chunkReferences", [])
+    prepared_segment_references = execution_detail.get("preparedSegmentReferences", [])
+    technical_fact_references = execution_detail.get("technicalFactReferences", [])
     entity_references = execution_detail.get("entityReferences", [])
     relation_references = execution_detail.get("relationReferences", [])
-    entity_reference_count = len(entity_references)
-    relation_reference_count = len(relation_references)
-    entity_reference_labels_pass = references_contain_all_labels(
-        entity_references,
-        case.expected_entity_reference_labels_contains,
+    evidence = evaluate_answer_evidence(
+        case,
+        answer_text=answer_text,
+        chunk_reference_count=len(chunk_references),
+        prepared_segment_reference_count=len(prepared_segment_references),
+        technical_fact_reference_count=len(technical_fact_references),
+        entity_references=entity_references,
+        relation_references=relation_references,
+        verification_state=execution_detail.get("verificationState") or "not_run",
+        verification_warnings=execution_detail.get("verificationWarnings", []),
+        clarification_required=(execution_detail.get("clarification") or {}).get("required"),
     )
-    relation_reference_text_pass = relation_references_contain_all_text(
-        relation_references,
-        case.expected_relation_reference_text_contains,
-    )
-    verification_state = execution_detail.get("verificationState") or "not_run"
-    verification_warnings = execution_detail.get("verificationWarnings", [])
-
-    graph_usage_pass = (
-        chunk_reference_count >= case.min_chunk_reference_count
-        and entity_reference_count >= case.min_entity_reference_count
-        and relation_reference_count >= case.min_relation_reference_count
-    )
-    structured_evidence_pass = (
-        prepared_segment_reference_count >= case.min_prepared_segment_reference_count
-        and technical_fact_reference_count >= case.min_technical_fact_reference_count
-    )
-    verification_pass = verification_state in case.allowed_verification_states
     failed_checks: list[str] = []
     append_failure_if(search_payload is None, failed_checks, "auxiliary_search_unavailable")
     append_failure_if(not top_document_ok, failed_checks, "top_document")
     append_failure_if(not retrieval_contains_required, failed_checks, "retrieval_contains_required")
-    append_failure_if(not answer_has_required, failed_checks, "answer_required")
-    append_failure_if(
-        not answer_opening_has_required,
-        failed_checks,
-        "answer_opening_required",
-    )
-    append_failure_if(answer_has_forbidden, failed_checks, "answer_forbidden")
-    append_failure_if(not clarification_matches, failed_checks, "answer_clarification")
-    append_failure_if(chunk_reference_count < case.min_chunk_reference_count, failed_checks, "chunk_references")
-    append_failure_if(
-        prepared_segment_reference_count < case.min_prepared_segment_reference_count,
-        failed_checks,
-        "prepared_segment_references",
-    )
-    append_failure_if(
-        technical_fact_reference_count < case.min_technical_fact_reference_count,
-        failed_checks,
-        "technical_fact_references",
-    )
-    append_failure_if(
-        entity_reference_count < case.min_entity_reference_count,
-        failed_checks,
-        "entity_references",
-    )
-    append_failure_if(
-        relation_reference_count < case.min_relation_reference_count,
-        failed_checks,
-        "relation_references",
-    )
-    append_failure_if(
-        not entity_reference_labels_pass,
-        failed_checks,
-        "entity_reference_labels",
-    )
-    append_failure_if(
-        not relation_reference_text_pass,
-        failed_checks,
-        "relation_reference_text",
-    )
-    append_failure_if(not verification_pass, failed_checks, "verification_state")
-    failed_checks.extend(completeness_failures)
+    failed_checks.extend(evidence["failedChecks"])
     strict_case_pass = (
         search_payload is not None
         and top_document_ok
         and retrieval_contains_required
-        and answer_has_required
-        and answer_opening_has_required
-        and not answer_has_forbidden
-        and clarification_matches
-        and graph_usage_pass
-        and entity_reference_labels_pass
-        and relation_reference_text_pass
-        and structured_evidence_pass
-        and verification_pass
-        and not completeness_failures
+        and evidence["answerPass"]
+        and evidence["graphUsagePass"]
+        and evidence["entityReferenceLabelsPass"]
+        and evidence["relationReferenceTextPass"]
+        and evidence["structuredEvidencePass"]
+        and evidence["verificationPass"]
     )
 
     return {
@@ -3090,19 +3147,7 @@ def evaluate_execution_detail(
         "topSearchDocumentTitle": top_document_title,
         "topSearchDocumentOk": top_document_ok,
         "retrievalContainsRequired": retrieval_contains_required,
-        "answerHasRequired": answer_has_required,
-        "answerOpening": answer_opening,
-        "answerOpeningHasRequired": answer_opening_has_required,
-        "answerHasForbidden": answer_has_forbidden,
-        "answerCompleteness": completeness,
-        "answerPass": answer_has_required and answer_opening_has_required and not answer_has_forbidden and not completeness_failures and clarification_matches,
-        "graphUsagePass": graph_usage_pass,
-        "entityReferenceLabelsPass": entity_reference_labels_pass,
-        "relationReferenceTextPass": relation_reference_text_pass,
-        "structuredEvidencePass": structured_evidence_pass,
-        "verificationState": verification_state,
-        "verificationWarnings": verification_warnings,
-        "verificationPass": verification_pass,
+        **evidence,
         "strictCasePass": strict_case_pass,
         "failedChecks": failed_checks,
         "searchResultCount": len(search_summaries),
@@ -3111,13 +3156,6 @@ def evaluate_execution_detail(
         "answer": answer_text,
         "executionId": canonical["executionId"],
         "executionState": canonical["lifecycleState"],
-        "chunkReferenceCount": chunk_reference_count,
-        "preparedSegmentReferenceCount": prepared_segment_reference_count,
-        "technicalFactReferenceCount": technical_fact_reference_count,
-        "entityReferenceCount": entity_reference_count,
-        "relationReferenceCount": relation_reference_count,
-        "entityReferences": entity_references,
-        "relationReferences": relation_references,
     }
 
 

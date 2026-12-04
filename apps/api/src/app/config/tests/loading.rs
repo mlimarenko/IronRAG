@@ -8,6 +8,35 @@ fn ironrag_environment_source_ignores_double_underscore_compatibility_names() {
 }
 
 #[test]
+fn financial_dispatch_requires_an_explicit_mode_to_leave_a_closed_grant() {
+    use crate::infra::repositories::ai_repository::FinancialDispatchMode;
+
+    let pins = [
+        ("IRONRAG_FINANCIAL_REQUIRED_PROVIDER_ID", "00000000-0000-0000-0000-000000000001"),
+        ("IRONRAG_FINANCIAL_REQUIRED_SCOPE_ID", "00000000-0000-0000-0000-000000000002"),
+        (
+            "IRONRAG_FINANCIAL_REQUIRED_POLICY_FINGERPRINT",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+    ];
+    let ordinary = ("IRONRAG_FINANCIAL_DISPATCH_MODE", "ordinary");
+    let parse = |env: &[(&str, &str)]| settings_from_env_entries(env).financial_dispatch();
+
+    assert_eq!(parse(&[]), Ok(FinancialDispatchMode::Unconfigured));
+    assert_eq!(parse(&[ordinary]), Ok(FinancialDispatchMode::Ordinary));
+    assert!(matches!(parse(&pins), Ok(FinancialDispatchMode::Guarded(_))));
+    for (index, pin) in pins.into_iter().enumerate() {
+        assert!(parse(&[pin]).is_err());
+        assert!(parse(&[pins[(index + 1) % 3], pins[(index + 2) % 3]]).is_err());
+        assert!(parse(&[ordinary, pin]).is_err());
+    }
+    assert!(parse(&[ordinary, pins[0], pins[1], pins[2]]).is_err());
+    for value in ["", "guarded", "ORDINARY"] {
+        assert!(parse(&[(ordinary.0, value)]).is_err());
+    }
+}
+
+#[test]
 fn from_env_has_sane_local_defaults() {
     // Hermetic on purpose: Settings::from_env() reads the real process
     // environment, so any ambient IRONRAG_* variable (CI service wiring,

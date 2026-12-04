@@ -131,7 +131,7 @@ describe('DataGrid', () => {
     expect(
       within(screen.getByRole('columnheader', { name: /Amount/ })).getByRole('button'),
     ).toBeVisible()
-    expect(screen.getByText('Loading')).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent('Loading')
     expect(screen.queryByText('No records')).toBeNull()
     // No fabricated zero count while the request is in flight.
     expect(screen.queryByText(/0 rows/)).toBeNull()
@@ -144,11 +144,26 @@ describe('DataGrid', () => {
       state: createGridState(),
       onStateChange: vi.fn(),
     }
-    render(<DataGrid {...props} errorText="Unavailable" onRetry={retry} />)
-    expect(screen.getByRole('alert')).toHaveTextContent('Unavailable')
-    expect(screen.getByRole('table')).toBeVisible()
-    await userEvent.setup().click(screen.getByRole('button', { name: /Try again/i }))
+    const { rerender } = render(<DataGrid {...props} errorText="Unavailable" onRetry={retry} />)
+    const alert = screen.getByRole('alert')
+    const button = screen.getByRole('button', { name: /Try again/i })
+    const tableRegion = screen.getByRole('region', { name: 'Example records' })
+    const user = userEvent.setup()
+    expect(alert).toHaveTextContent('Unavailable')
+    expect(alert).not.toContainElement(button)
+    expect(within(tableRegion).getByRole('table')).toBeVisible()
+    expect(tableRegion).toHaveAttribute('tabindex', '0')
+
+    await user.click(button)
     expect(retry).toHaveBeenCalledOnce()
+    rerender(<DataGrid {...props} errorText="Unavailable" onRetry={retry} pending />)
+    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('aria-busy', 'true')
+    await user.click(button)
+    expect(retry).toHaveBeenCalledOnce()
+
+    rerender(<DataGrid {...props} errorText="Unavailable" onRetry={retry} />)
+    expect(button).toBeEnabled()
   })
   it.each(['loading', 'error', 'empty', 'noMatch'] as const)(
     'keeps the %s boundary outside the horizontally scrolling table',

@@ -1,4 +1,7 @@
 use super::*;
+use crate::observability::metrics::QueryExecutionKind;
+use crate::services::query::telemetry;
+use tokio_util::sync::CancellationToken;
 
 /// Emits the single completion log line shared by both turn surfaces.
 ///
@@ -13,9 +16,9 @@ fn log_query_turn_completed(
     terminal_execution: &query_repository::QueryExecutionRow,
     stage_summary_count: usize,
 ) {
-    crate::observability::metrics::record_query_turn(surface, total_ms as f64 / 1_000.0);
     tracing::info!(
         total_ms,
+        execution_kind = surface,
         execution_id = %terminal_execution.id,
         library_id = %terminal_execution.library_id,
         conversation_id = %terminal_execution.conversation_id,
@@ -73,6 +76,19 @@ impl QueryExecutionInterruptionGuard {
 
     pub(super) fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    async fn cancel(&mut self) -> Result<(), ApiError> {
+        query_repository::cancel_interrupted_execution(
+            &self.postgres,
+            self.execution_id,
+            self.runtime_execution_id,
+            self.async_operation_id,
+        )
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "failed to cancel query execution"))?;
+        self.disarm();
+        Ok(())
     }
 }
 
@@ -193,7 +209,8 @@ struct SeedTurnExecutionRequest<'a> {
     /// Identifier the UI stream already published to the client, so the answer
     /// can be read back by that exact execution. `None` keeps the canonical
     /// allocation for every other caller.
-    parent_execution_id: Option<Uuid>,
+    accepted_execution_id: Option<Uuid>,
+    parent_runtime_execution_id: Option<Uuid>,
 }
 
 /// Seeds the runtime session and persists the query execution row shared by
@@ -214,12 +231,19 @@ async fn seed_turn_execution(
         content_text,
         binding_id,
         surface_kind,
-        parent_execution_id,
+        accepted_execution_id,
+        parent_runtime_execution_id,
     } = request;
-    let execution_id = parent_execution_id.unwrap_or_else(Uuid::now_v7);
+    let execution_id = accepted_execution_id.unwrap_or_else(Uuid::now_v7);
     let execution_context_bundle_id = Uuid::now_v7();
-    let runtime_session =
-        seed_query_runtime_session(state, execution_id, conversation_context, surface_kind).await?;
+    let runtime_session = seed_query_runtime_session(
+        state,
+        execution_id,
+        conversation_context,
+        surface_kind,
+        parent_runtime_execution_id,
+    )
+    .await?;
     let runtime_execution_id = runtime_session.execution.id;
     let provider_execution_context = QueryProviderExecutionContext {
         workspace_id: conversation.workspace_id,
@@ -260,15 +284,21 @@ impl QueryService {
         &self,
         state: &AppState,
         command: ExecuteConversationTurnCommand,
+        origin: super::super::GroundedAnswerOrigin,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<QueryTurnExecutionResult, ApiError> {
         // Mark this scope as the latency-sensitive query lane so its provider
         // calls draw on the query-reserved budget and never starve behind an
         // ingest burst.
-        Box::pin(crate::integrations::provider_budget::with_lane(
-            crate::integrations::provider_budget::ProviderLane::Query,
-            crate::services::query::turn_admission::with_query_turn_admission(
-                state.query_turn_admission.clone(),
-                self.execute_grounded_answer_pipeline(state, command),
+        Box::pin(telemetry::with_execution(
+            command.surface_kind,
+            QueryExecutionKind::Grounded,
+            crate::integrations::provider_budget::with_lane(
+                crate::integrations::provider_budget::ProviderLane::Query,
+                crate::services::query::turn_admission::with_query_turn_admission(
+                    state.query_turn_admission.clone(),
+                    self.execute_grounded_answer_pipeline(state, command, origin, cancellation),
+                ),
             ),
         ))
         .await
@@ -279,22 +309,26 @@ impl QueryService {
         state: &AppState,
         auth: &AuthContext,
         command: ExecuteConversationTurnCommand,
-        parent_execution_id: Option<Uuid>,
+        accepted_execution_id: Option<Uuid>,
         activity_tx: Option<Sender<AgentLoopActivityEvent>>,
     ) -> Result<QueryTurnExecutionResult, ApiError> {
         // Mark this scope as the latency-sensitive query lane so every provider
         // call in the agent loop draws on the query-reserved budget and never
         // starves behind an ingest burst.
-        Box::pin(crate::integrations::provider_budget::with_lane(
-            crate::integrations::provider_budget::ProviderLane::Query,
-            crate::services::query::turn_admission::with_query_turn_admission(
-                state.query_turn_admission.clone(),
-                self.execute_assistant_agent_turn_inner(
-                    state,
-                    auth,
-                    command,
-                    parent_execution_id,
-                    activity_tx,
+        Box::pin(telemetry::with_execution(
+            command.surface_kind,
+            QueryExecutionKind::Agent,
+            crate::integrations::provider_budget::with_lane(
+                crate::integrations::provider_budget::ProviderLane::Query,
+                crate::services::query::turn_admission::with_query_turn_admission(
+                    state.query_turn_admission.clone(),
+                    self.execute_assistant_agent_turn_inner(
+                        state,
+                        auth,
+                        command,
+                        accepted_execution_id,
+                        activity_tx,
+                    ),
                 ),
             ),
         ))
@@ -306,7 +340,7 @@ impl QueryService {
         state: &'a AppState,
         auth: &'a AuthContext,
         command: ExecuteConversationTurnCommand,
-        parent_execution_id: Option<Uuid>,
+        accepted_execution_id: Option<Uuid>,
         activity_tx: Option<Sender<AgentLoopActivityEvent>>,
     ) -> Result<QueryTurnExecutionResult, ApiError> {
         let PreparedConversationTurn {
@@ -320,7 +354,7 @@ impl QueryService {
             top_k,
             readable_content_identity: _,
             readable_content_coverage,
-        } = prepare_conversation_turn(state, &command).await?;
+        } = telemetry::with_stage("accept", prepare_conversation_turn(state, &command)).await?;
 
         let workspace = catalog_repository::get_workspace_by_id(
             &state.persistence.postgres,
@@ -355,9 +389,11 @@ impl QueryService {
             content_text: &content_text,
             binding_id,
             surface_kind: command.surface_kind,
-            parent_execution_id,
+            accepted_execution_id,
+            parent_runtime_execution_id: None,
         })
         .await?;
+        telemetry::bind_execution(execution.id);
         let agent_request_id = execution.id.to_string();
         let async_operation = open_query_execution_operation(
             state,
@@ -453,7 +489,26 @@ impl QueryService {
         &self,
         state: &AppState,
         command: ExecuteConversationTurnCommand,
+        origin: super::super::GroundedAnswerOrigin,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<QueryTurnExecutionResult, ApiError> {
+        use super::super::GroundedAnswerOrigin;
+
+        let (accepted_execution_id, parent_runtime_execution_id) =
+            match (command.surface_kind, origin) {
+                (_, GroundedAnswerOrigin::Primary) => (None, None),
+                (RuntimeSurfaceKind::Ui, GroundedAnswerOrigin::UiChild(parent)) => {
+                    (None, Some(parent))
+                }
+                (RuntimeSurfaceKind::Mcp, GroundedAnswerOrigin::McpRepair(repair)) => {
+                    (Some(repair.query_execution_id()), Some(repair.parent_runtime_execution_id()))
+                }
+                _ => {
+                    return Err(ApiError::Conflict(
+                        "grounded answer origin does not match surface".into(),
+                    ));
+                }
+            };
         // Wall-clock clock for the whole turn. Captured at entry so the
         // `query.turn.completed` structured log at the bottom of this
         // function can report `total_ms` alongside the per-stage numbers
@@ -472,7 +527,7 @@ impl QueryService {
             top_k,
             readable_content_identity,
             readable_content_coverage,
-        } = prepare_conversation_turn(state, &command).await?;
+        } = telemetry::with_stage("accept", prepare_conversation_turn(state, &command)).await?;
         let cache_context =
             build_grounded_answer_cache_context(&GroundedAnswerCacheContextRequest {
                 state,
@@ -485,18 +540,23 @@ impl QueryService {
                 request_turn: &request_turn,
             })
             .await?;
-        let _cache_fill_guard = match self
-            .coordinate_grounded_answer_cache_fill(cache_context.as_ref().map(|cache_context| {
-                CacheCoordinationRequest {
+        let _cache_fill_guard = match telemetry::with_stage(
+            "cache_wait",
+            self.coordinate_grounded_answer_cache_fill(cache_context.as_ref().map(
+                |cache_context| CacheCoordinationRequest {
                     state,
                     cache_context,
                     conversation: &conversation,
                     request_turn: &request_turn,
-                }
-            }))
-            .await?
+                },
+            )),
+        )
+        .await?
         {
-            CacheFillCoordination::Replayed(replayed) => return Ok(*replayed),
+            CacheFillCoordination::Replayed(replayed) => {
+                telemetry::mark_result_cache_replay(replayed.execution.id);
+                return Ok(*replayed);
+            }
             CacheFillCoordination::Ready(guard) => *guard,
         };
 
@@ -514,9 +574,11 @@ impl QueryService {
             content_text: &content_text,
             binding_id,
             surface_kind: command.surface_kind,
-            parent_execution_id: None,
+            accepted_execution_id,
+            parent_runtime_execution_id,
         })
         .await?;
+        telemetry::bind_execution(execution.id);
         let async_operation = open_query_execution_operation(
             state,
             &conversation,
@@ -542,12 +604,31 @@ impl QueryService {
             execution_context_bundle_id,
             runtime_execution_id,
             provider_execution_context,
+            cancellation,
             content_text: &content_text,
             top_k,
             include_debug: command.include_debug,
         };
-        let prepared = match run_grounded_retrieve_stage(&stage_input, &mut runtime_session).await {
-            Ok(prepared) => prepared,
+        // Drop provider work on explicit cancellation. Billing guards retain
+        // any usage they already observed; answer persistence starts below.
+        let generate = async {
+            let prepared = run_grounded_retrieve_stage(&stage_input, &mut runtime_session).await?;
+            let query_ir = prepared.query_ir.clone();
+            let answer =
+                generate_grounded_answer(&stage_input, &mut runtime_session, prepared).await;
+            Ok((query_ir, answer))
+        };
+        let Some(generated) = Box::pin(crate::services::query::run_query_work_until_cancelled(
+            cancellation,
+            generate,
+        ))
+        .await
+        else {
+            interruption_guard.cancel().await?;
+            return Err(ApiError::Conflict("grounded answer canceled".into()));
+        };
+        let (query_ir, answer) = match generated {
+            Ok(generated) => generated,
             Err(failure) => {
                 return Err(finalize_grounded_retrieve_failure(
                     QueryFinalization {
@@ -564,9 +645,14 @@ impl QueryService {
                 .await?);
             }
         };
-        let turn_query_ir = Some(prepared.query_ir.clone());
-        let outcome =
-            run_grounded_answer_stages(&stage_input, &mut runtime_session, prepared).await;
+        let turn_query_ir = Some(query_ir);
+        let outcome = match answer {
+            Ok(answer) => {
+                Box::pin(run_grounded_persist_stage(&stage_input, &mut runtime_session, answer))
+                    .await
+            }
+            Err(failure) => make_query_terminal_failure_outcome(failure),
+        };
 
         let terminal_execution = finalize_grounded_runtime_execution(
             QueryFinalization {
@@ -626,6 +712,7 @@ impl QueryService {
 #[cfg(test)]
 mod stack_tests {
     use super::*;
+    use crate::services::query::service::GroundedAnswerOrigin;
 
     fn future_size<Arguments, F>(_: impl FnOnce(Arguments) -> F) -> usize {
         std::mem::size_of::<F>()
@@ -640,7 +727,13 @@ mod stack_tests {
         });
         let answer = future_size(execute_agent_answer_stages);
         let grounded = future_size(|(service, state, command)| {
-            QueryService::execute_grounded_answer_pipeline(service, state, command)
+            QueryService::execute_grounded_answer_pipeline(
+                service,
+                state,
+                command,
+                GroundedAnswerOrigin::Primary,
+                None,
+            )
         });
         let admitted_assistant =
             future_size(|(service, state, auth, command, execution, activity)| {
@@ -656,7 +749,13 @@ mod stack_tests {
             let state: &AppState = state;
             crate::services::query::turn_admission::with_query_turn_admission(
                 state.query_turn_admission.clone(),
-                QueryService::execute_grounded_answer_pipeline(service, state, command),
+                QueryService::execute_grounded_answer_pipeline(
+                    service,
+                    state,
+                    command,
+                    GroundedAnswerOrigin::Primary,
+                    None,
+                ),
             )
         });
         assert!(

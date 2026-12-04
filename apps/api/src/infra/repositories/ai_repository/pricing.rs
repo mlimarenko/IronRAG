@@ -20,6 +20,22 @@ pub struct RequiredFinancialScope {
     pub policy_fingerprint: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum FinancialDispatchMode {
+    Unconfigured,
+    Ordinary,
+    Guarded(RequiredFinancialScope),
+}
+
+impl FinancialDispatchMode {
+    pub fn required_scope(&self) -> Option<&RequiredFinancialScope> {
+        match self {
+            Self::Guarded(scope) => Some(scope),
+            Self::Unconfigured | Self::Ordinary => None,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FinancialAdmissionError {
     #[error("financial scope missing, corrupt, or mismatched")]
@@ -57,23 +73,31 @@ fn financial_scope_matches(scope: &RequiredFinancialScope, state: &FinancialAdmi
 
 fn validate_financial_rows(
     rows: Vec<(Uuid, serde_json::Value)>,
-    required: Option<&RequiredFinancialScope>,
+    mode: &FinancialDispatchMode,
 ) -> Result<(), FinancialAdmissionError> {
     if rows.len() > 1 {
         return Err(FinancialAdmissionError::InvalidScope);
     }
     for (provider_id, value) in rows {
-        let scope = required.ok_or(FinancialAdmissionError::InvalidScope)?;
         let state: FinancialAdmission =
             serde_json::from_value(value).map_err(|_| FinancialAdmissionError::InvalidScope)?;
+        let closed = state.state == FinancialAdmissionState::Closed;
+        let mode_matches = match mode {
+            FinancialDispatchMode::Unconfigured => false,
+            FinancialDispatchMode::Ordinary => closed,
+            FinancialDispatchMode::Guarded(scope) => {
+                scope.provider_id == provider_id
+                    && (closed
+                        || (scope.scope_id == state.scope_id
+                            && scope.policy_fingerprint == state.policy_fingerprint))
+            }
+        };
         if state.provider_id != provider_id
-            || scope.provider_id != provider_id
+            || !mode_matches
             || state.validate().is_err()
             || !state
                 .immutable_fingerprint()
                 .is_ok_and(|fingerprint| fingerprint == state.policy_fingerprint)
-            || (state.state != FinancialAdmissionState::Closed
-                && !financial_scope_matches(scope, &state))
         {
             return Err(FinancialAdmissionError::InvalidScope);
         }
@@ -81,10 +105,10 @@ fn validate_financial_rows(
     Ok(())
 }
 
-/// Refuse startup for invalid durable state or a mismatched non-closed scope.
+/// Ordinary dispatch with retained history is opt-in and requires a valid closed policy.
 pub async fn validate_financial_configuration(
     postgres: &PgPool,
-    required: Option<&RequiredFinancialScope>,
+    mode: &FinancialDispatchMode,
 ) -> Result<(), FinancialAdmissionError> {
     let table: Option<String> =
         sqlx::query_scalar("select to_regclass('public.ai_provider_catalog')::text")
@@ -96,7 +120,7 @@ pub async fn validate_financial_configuration(
     let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
         "select id, capability_flags_json -> 'financialAdmission' from ai_provider_catalog where capability_flags_json ? 'financialAdmission'",
     ).fetch_all(postgres).await?;
-    validate_financial_rows(rows, required)
+    validate_financial_rows(rows, mode)
 }
 
 /// Message keys a chat request may carry. Media never travels as a message
@@ -395,23 +419,7 @@ pub async fn evaluate_financial_attempt(
     endpoint: &str,
     body: &serde_json::Value,
 ) -> Result<FinancialPermit, FinancialAdmissionError> {
-    let value: Option<serde_json::Value> = sqlx::query_scalar(
-        "select capability_flags_json -> 'financialAdmission' from ai_provider_catalog where id = $1 for update",
-    ).bind(scope.provider_id).fetch_optional(&mut **transaction).await?.flatten();
-    let mut state: FinancialAdmission =
-        serde_json::from_value(value.ok_or(FinancialAdmissionError::InvalidScope)?)
-            .map_err(|_| FinancialAdmissionError::InvalidScope)?;
-    if !financial_scope_matches(scope, &state) {
-        return Err(FinancialAdmissionError::InvalidScope);
-    }
-    if state.state != FinancialAdmissionState::Active || state.cutoff <= chrono::Utc::now() {
-        return Err(FinancialAdmissionError::NotActive);
-    }
-    // Before any counter moves: this attempt is only for a caller the grant
-    // admits. Absence of a binding is a refusal, never a wildcard.
-    if !state.caller_binding.as_ref().is_some_and(|binding| binding.admits(caller)) {
-        return Err(FinancialAdmissionError::Caller);
-    }
+    let mut state = lock_active_financial_scope(transaction, scope, caller).await?;
     if state.global_consumed >= state.global_limit {
         return Err(FinancialAdmissionError::Exhausted);
     }
@@ -431,6 +439,32 @@ pub async fn evaluate_financial_attempt(
     sqlx::query("update ai_provider_catalog set capability_flags_json = jsonb_set(capability_flags_json, '{financialAdmission}', $2::jsonb, false) where id = $1")
         .bind(scope.provider_id).bind(value).execute(&mut **transaction).await?;
     Ok(FinancialPermit { scope_id: state.scope_id, global_consumed: state.global_consumed })
+}
+
+/// Lock and validate the current grant without consuming its allowance.
+pub(crate) async fn lock_active_financial_scope(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: &RequiredFinancialScope,
+    caller: &DispatchCaller,
+) -> Result<FinancialAdmission, FinancialAdmissionError> {
+    let value: Option<serde_json::Value> = sqlx::query_scalar(
+        "select capability_flags_json -> 'financialAdmission' from ai_provider_catalog where id = $1 for update",
+    ).bind(scope.provider_id).fetch_optional(&mut **transaction).await?.flatten();
+    let state: FinancialAdmission =
+        serde_json::from_value(value.ok_or(FinancialAdmissionError::InvalidScope)?)
+            .map_err(|_| FinancialAdmissionError::InvalidScope)?;
+    if !financial_scope_matches(scope, &state) {
+        return Err(FinancialAdmissionError::InvalidScope);
+    }
+    if state.state != FinancialAdmissionState::Active || state.cutoff <= chrono::Utc::now() {
+        return Err(FinancialAdmissionError::NotActive);
+    }
+    // Before any counter moves: this attempt is only for a caller the grant
+    // admits. Absence of a binding is a refusal, never a wildcard.
+    if !state.caller_binding.as_ref().is_some_and(|binding| binding.admits(caller)) {
+        return Err(FinancialAdmissionError::Caller);
+    }
+    Ok(state)
 }
 
 /// Minimal typed catalog policy needed to interpret usage counters before
@@ -582,15 +616,17 @@ mod financial_configuration_tests {
     fn accepts_closed_predecessor_and_matching_states() {
         let mut state = admission(FinancialAdmissionState::Closed);
         let matching = required(&state);
-        assert!(validate_financial_rows(rows(&state), Some(&matching)).is_ok());
         let mut successor = matching.clone();
         successor.scope_id = Uuid::new_v4();
         successor.policy_fingerprint = "successor".to_owned();
-        assert!(validate_financial_rows(rows(&state), Some(&successor)).is_ok());
+        let matching = FinancialDispatchMode::Guarded(matching);
+        let successor = FinancialDispatchMode::Guarded(successor);
+        assert!(validate_financial_rows(rows(&state), &matching).is_ok());
+        assert!(validate_financial_rows(rows(&state), &successor).is_ok());
         for lifecycle in [FinancialAdmissionState::Active, FinancialAdmissionState::Prepared] {
             state.state = lifecycle;
-            assert!(validate_financial_rows(rows(&state), Some(&matching)).is_ok());
-            assert!(validate_financial_rows(rows(&state), Some(&successor)).is_err());
+            assert!(validate_financial_rows(rows(&state), &matching).is_ok());
+            assert!(validate_financial_rows(rows(&state), &successor).is_err());
         }
     }
 
@@ -599,43 +635,71 @@ mod financial_configuration_tests {
         let state = admission(FinancialAdmissionState::Closed);
         let mut scope = required(&state);
         scope.provider_id = Uuid::new_v4();
-        assert!(validate_financial_rows(rows(&state), Some(&scope)).is_err());
+        assert!(
+            validate_financial_rows(rows(&state), &FinancialDispatchMode::Guarded(scope)).is_err()
+        );
     }
 
     #[test]
     fn closed_predecessor_must_have_valid_identity_arithmetic_and_fingerprint() {
         let state = admission(FinancialAdmissionState::Closed);
-        let scope = required(&state);
-        let mut invalid = state.clone();
-        invalid.provider_id = Uuid::new_v4();
-        assert!(validate_financial_rows(rows(&invalid), Some(&scope)).is_err());
-        let mut invalid = state.clone();
-        invalid.scope_id = Uuid::nil();
-        assert!(validate_financial_rows(rows(&invalid), Some(&scope)).is_err());
-        let mut invalid = state.clone();
-        invalid.global_consumed = 1;
-        assert!(validate_financial_rows(rows(&invalid), Some(&scope)).is_err());
-        let mut invalid = state.clone();
-        invalid.policy_fingerprint = "corrupt".to_owned();
-        assert!(validate_financial_rows(rows(&invalid), Some(&scope)).is_err());
-        let mismatched_row = vec![(Uuid::new_v4(), serde_json::to_value(&state).unwrap())];
-        assert!(validate_financial_rows(mismatched_row, Some(&scope)).is_err());
-        assert!(
-            validate_financial_rows(vec![(state.provider_id, serde_json::json!({}))], Some(&scope))
-                .is_err()
-        );
+        for mode in
+            [FinancialDispatchMode::Ordinary, FinancialDispatchMode::Guarded(required(&state))]
+        {
+            let mut invalid = state.clone();
+            invalid.scope_id = Uuid::nil();
+            assert!(validate_financial_rows(rows(&invalid), &mode).is_err());
+            let mut invalid = state.clone();
+            invalid.global_consumed = 1;
+            assert!(validate_financial_rows(rows(&invalid), &mode).is_err());
+            let mut invalid = state.clone();
+            invalid.policy_fingerprint = "corrupt".to_owned();
+            assert!(validate_financial_rows(rows(&invalid), &mode).is_err());
+            let mismatched_row = vec![(Uuid::new_v4(), serde_json::to_value(&state).unwrap())];
+            assert!(validate_financial_rows(mismatched_row, &mode).is_err());
+            assert!(
+                validate_financial_rows(vec![(state.provider_id, serde_json::json!({}))], &mode)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
     fn no_required_scope_and_multiple_rows_preserve_fail_closed_behavior() {
         let state = admission(FinancialAdmissionState::Closed);
-        let scope = required(&state);
-        assert!(validate_financial_rows(Vec::new(), None).is_ok());
-        assert!(validate_financial_rows(Vec::new(), Some(&scope)).is_ok());
-        assert!(validate_financial_rows(rows(&state), None).is_err());
-        let mut duplicate = rows(&state);
-        duplicate.extend(rows(&state));
-        assert!(validate_financial_rows(duplicate, Some(&scope)).is_err());
+        let modes = [
+            FinancialDispatchMode::Unconfigured,
+            FinancialDispatchMode::Ordinary,
+            FinancialDispatchMode::Guarded(required(&state)),
+        ];
+        assert!(
+            validate_financial_rows(rows(&state), &FinancialDispatchMode::Unconfigured).is_err()
+        );
+        for mode in modes {
+            assert!(validate_financial_rows(Vec::new(), &mode).is_ok());
+            let mut duplicate = rows(&state);
+            duplicate.extend(rows(&state));
+            assert!(validate_financial_rows(duplicate, &mode).is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_dispatch_requires_closed_history() {
+        let mut state = admission(FinancialAdmissionState::Closed);
+        let mut prior = state.clone();
+        prior.scope_id = Uuid::new_v4();
+        prior.policy_fingerprint = prior.immutable_fingerprint().unwrap();
+        state.history.push(prior.into());
+
+        let mode = FinancialDispatchMode::Ordinary;
+        assert!(validate_financial_rows(rows(&state), &mode).is_ok());
+        for lifecycle in [FinancialAdmissionState::Prepared, FinancialAdmissionState::Active] {
+            state.state = lifecycle;
+            assert!(validate_financial_rows(rows(&state), &mode).is_err());
+        }
+        state.state = FinancialAdmissionState::Closed;
+        state.history[0].policy_fingerprint = "corrupt".into();
+        assert!(validate_financial_rows(rows(&state), &mode).is_err());
     }
 }
 

@@ -43,7 +43,8 @@ use crate::{
     services::content::document_hint::resolve_document_hint,
     services::query::assistant_grounding::AssistantGroundingDocumentReference,
     services::query::execution::{
-        QueryChunkReferenceSnapshot, RuntimeMatchedEntity, RuntimeMatchedRelationship,
+        QueryChunkReferenceSnapshot, RetrievalCandidateTrace, RuntimeMatchedEntity,
+        RuntimeMatchedRelationship,
     },
     shared::extraction::technical_facts::{TechnicalFactKind, TechnicalFactQualifier},
 };
@@ -66,6 +67,7 @@ pub(crate) struct AssembleContextBundleRequest<'a> {
     pub(crate) answer_chunk_references: &'a [QueryChunkReferenceSnapshot],
     pub(crate) answer_entity_references: &'a [RuntimeMatchedEntity],
     pub(crate) answer_relation_references: &'a [RuntimeMatchedRelationship],
+    pub(crate) candidate_trace: &'a RetrievalCandidateTrace,
 }
 
 fn merge_lexical_references(
@@ -116,6 +118,65 @@ struct ContextDebugTrace<'a> {
     assembly_diagnostics: serde_json::Value,
     retrieval_strategy: String,
     now: chrono::DateTime<Utc>,
+    candidate_trace: &'a RetrievalCandidateTrace,
+}
+
+/// Identity-only projection: ids, positions, stage and lane. No text, labels,
+/// keys or foreign documents.
+fn candidate_trace_json(trace: &RetrievalCandidateTrace) -> serde_json::Value {
+    json!({
+        "candidates": trace
+            .candidates
+            .iter()
+            .map(|candidate| json!({
+                "stage": candidate.stage.as_str(),
+                "lane": candidate.lane.as_str(),
+                "chunkId": candidate.chunk_id,
+                "documentId": candidate.document_id,
+                "revisionId": candidate.revision_id,
+                "chunkIndex": candidate.chunk_index,
+                "rank": candidate.rank,
+                "scoreKind": candidate.score_kind,
+            }))
+            .collect::<Vec<_>>(),
+        "total": trace.total,
+        "truncated": trace.truncated,
+        "laneCounts": trace
+            .lane_counts
+            .iter()
+            .map(|count| json!({
+                "stage": count.stage.as_str(),
+                "lane": count.lane.as_str(),
+                "total": count.total,
+                "truncated": count.truncated,
+                "measured": count.measured,
+                "unavailable": count.unavailable,
+            }))
+            .collect::<Vec<_>>(),
+        // `context_chunks` is pre-budget and excludes inventory/declaration
+        // fallback; the actually rendered context is not measured in this pass.
+        "renderedContext": "unmeasured",
+    })
+}
+
+fn debug_diagnostics(
+    include_debug: bool,
+    assembly_diagnostics: &serde_json::Value,
+    candidate_trace: &RetrievalCandidateTrace,
+) -> Option<serde_json::Value> {
+    include_debug.then(|| {
+        let mut diagnostics = match assembly_diagnostics.clone() {
+            serde_json::Value::Object(map) => map,
+            value => {
+                let mut map = serde_json::Map::new();
+                map.insert("assembly".to_string(), value);
+                map
+            }
+        };
+        diagnostics
+            .insert("candidateIdentityTrace".to_string(), candidate_trace_json(candidate_trace));
+        serde_json::Value::Object(diagnostics)
+    })
 }
 
 async fn persist_context_debug_trace(trace_input: ContextDebugTrace<'_>) -> anyhow::Result<()> {
@@ -130,10 +191,13 @@ async fn persist_context_debug_trace(trace_input: ContextDebugTrace<'_>) -> anyh
         assembly_diagnostics,
         retrieval_strategy,
         now,
+        candidate_trace,
     } = trace_input;
-    if !include_debug {
+    let Some(diagnostics_json) =
+        debug_diagnostics(include_debug, &assembly_diagnostics, candidate_trace)
+    else {
         return Ok(());
-    }
+    };
     let trace = KnowledgeRetrievalTraceRow {
         trace_id: bundle_id,
         workspace_id: conversation.workspace_id,
@@ -147,7 +211,7 @@ async fn persist_context_debug_trace(trace_input: ContextDebugTrace<'_>) -> anyh
         timing_breakdown: json!({
             "bundleAssemblyMs": started_at.elapsed().as_millis(),
         }),
-        diagnostics_json: assembly_diagnostics,
+        diagnostics_json,
         created_at: now,
         updated_at: now,
     };
@@ -404,6 +468,7 @@ pub(crate) async fn assemble_context_bundle(
         answer_chunk_references,
         answer_entity_references,
         answer_relation_references,
+        candidate_trace,
     } = request;
     let started_at = Instant::now();
     let candidate_limit = top_k.saturating_mul(3).max(6);
@@ -706,6 +771,7 @@ pub(crate) async fn assemble_context_bundle(
         assembly_diagnostics,
         retrieval_strategy,
         now,
+        candidate_trace,
     })
     .await?;
 
@@ -723,4 +789,155 @@ pub(crate) async fn assemble_context_bundle(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::knowledge_rows::KnowledgeDocumentRow;
+    use crate::services::query::execution::{
+        RetrievalCandidateTrace, RetrievalTraceLane, RetrievalTraceStage, RuntimeChunkScoreKind,
+        RuntimeMatchedChunk,
+    };
+
+    fn document(document_id: Uuid, revision_id: Uuid) -> KnowledgeDocumentRow {
+        KnowledgeDocumentRow {
+            document_id,
+            workspace_id: Uuid::nil(),
+            library_id: Uuid::nil(),
+            external_key: "record".into(),
+            file_name: None,
+            title: Some("Record".into()),
+            source_uri: None,
+            document_hint: None,
+            document_state: "active".into(),
+            active_revision_id: Some(revision_id),
+            readable_revision_id: Some(revision_id),
+            latest_revision_no: Some(1),
+            parent_document_id: None,
+            document_role: crate::domains::content::DOCUMENT_ROLE_PRIMARY.into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            deleted_at: None,
+        }
+    }
+
+    fn chunk(
+        id: u128,
+        document_id: Uuid,
+        revision_id: Uuid,
+        chunk_index: i32,
+    ) -> RuntimeMatchedChunk {
+        RuntimeMatchedChunk {
+            chunk_id: Uuid::from_u128(id),
+            document_id,
+            revision_id,
+            chunk_index,
+            chunk_kind: Some("paragraph".into()),
+            document_label: "label".into(),
+            excerpt: String::new(),
+            score_kind: RuntimeChunkScoreKind::Relevance,
+            score: Some(1.0),
+            source_text: "text".into(),
+        }
+    }
+
+    #[test]
+    fn trace_skips_stale_and_unindexed_candidates() {
+        let document_id = Uuid::from_u128(10);
+        let revision_id = Uuid::from_u128(11);
+        let index = HashMap::from([(document_id, document(document_id, revision_id))]);
+        let clean = chunk(1, document_id, revision_id, 0);
+        let stale = chunk(2, document_id, Uuid::from_u128(99), 1);
+        let unindexed = chunk(3, Uuid::from_u128(20), revision_id, 0);
+        let mut trace = RetrievalCandidateTrace::default();
+        trace.record_stage(
+            RetrievalTraceStage::BeforeFusion,
+            RetrievalTraceLane::Vector,
+            &[clean.clone(), stale, unindexed],
+            &index,
+        );
+        assert_eq!(trace.candidates.len(), 1);
+        assert_eq!(trace.candidates[0].chunk_id, clean.chunk_id);
+        assert_eq!(trace.total, 1);
+        assert!(!trace.truncated);
+    }
+
+    #[test]
+    fn trace_truncates_and_reports_total() {
+        let document_id = Uuid::from_u128(10);
+        let revision_id = Uuid::from_u128(11);
+        let index = HashMap::from([(document_id, document(document_id, revision_id))]);
+        let chunks = (0..70)
+            .map(|index| chunk(index + 1, document_id, revision_id, index as i32))
+            .collect::<Vec<_>>();
+        let mut trace = RetrievalCandidateTrace::default();
+        trace.record_stage(
+            RetrievalTraceStage::BeforeFusion,
+            RetrievalTraceLane::Lexical,
+            &chunks,
+            &index,
+        );
+        assert_eq!(trace.candidates.len(), 64);
+        assert_eq!(trace.total, 70);
+        assert!(trace.truncated);
+    }
+
+    #[test]
+    fn lane_counts_mark_measured_truncated_and_unavailable() {
+        let document_id = Uuid::from_u128(10);
+        let revision_id = Uuid::from_u128(11);
+        let index = HashMap::from([(document_id, document(document_id, revision_id))]);
+        let chunks = (0..70)
+            .map(|index| chunk(index + 1, document_id, revision_id, index as i32))
+            .collect::<Vec<_>>();
+        let mut trace = RetrievalCandidateTrace::default();
+        trace.record_stage(
+            RetrievalTraceStage::BeforeFusion,
+            RetrievalTraceLane::Vector,
+            &chunks,
+            &index,
+        );
+        trace
+            .record_unavailable_lane(RetrievalTraceStage::AfterRanking, RetrievalTraceLane::Ranked);
+        trace.record_stage(
+            RetrievalTraceStage::AssemblyInput,
+            RetrievalTraceLane::Context,
+            &[],
+            &index,
+        );
+        let vector = trace
+            .lane_counts
+            .iter()
+            .find(|count| count.lane == RetrievalTraceLane::Vector)
+            .expect("vector lane");
+        assert!(vector.measured);
+        assert!(vector.truncated);
+        assert_eq!(vector.total, 70);
+        let ranked = trace
+            .lane_counts
+            .iter()
+            .find(|count| count.lane == RetrievalTraceLane::Ranked)
+            .expect("ranked lane");
+        assert!(!ranked.measured);
+        assert!(ranked.unavailable);
+        let context = trace
+            .lane_counts
+            .iter()
+            .find(|count| count.lane == RetrievalTraceLane::Context)
+            .expect("context lane");
+        assert!(context.measured);
+        assert!(!context.unavailable);
+    }
+
+    #[test]
+    fn debug_diagnostics_are_absent_when_debug_is_disabled() {
+        let trace = RetrievalCandidateTrace::default();
+        assert!(debug_diagnostics(false, &json!({"assembly": "value"}), &trace).is_none());
+        let diagnostics = debug_diagnostics(true, &json!({"assembly": "value"}), &trace)
+            .expect("debug diagnostics");
+        assert_eq!(diagnostics["assembly"], "value");
+        assert_eq!(diagnostics["candidateIdentityTrace"]["total"], 0);
+        assert_eq!(diagnostics["candidateIdentityTrace"]["truncated"], false);
+    }
 }

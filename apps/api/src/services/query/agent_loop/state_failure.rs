@@ -10,12 +10,7 @@ pub(super) fn terminal_agent_loop_failure(
     if state.successful_tool_call_count == 0 && state.total_tool_call_count > 0 {
         message.push_str("; no successful MCP tool result was received");
     }
-    let error = terminal_agent_loop_error(
-        state.stopped_reason,
-        message,
-        state.last_retryable_tool_failure.as_ref(),
-        state.last_model_tool_validation_failure.as_ref(),
-    );
+    let error = terminal_agent_loop_error_for_state(&state, message);
     AgentTurnFailure::with_loop(
         error,
         state.provider_calls,
@@ -29,19 +24,42 @@ pub(super) fn terminal_agent_loop_failure(
     )
 }
 
+pub(super) fn terminal_agent_loop_error_for_state(
+    state: &McpAgentLoopState,
+    message: String,
+) -> QueryServiceError {
+    if matches!(state.stopped_reason, AgentStopReason::ToolError | AgentStopReason::IterationCap)
+        && state.focused_grounded_follow_up.is_exhausted()
+        && !state.grounded_answer_evidence_ledger.has_guardable_evidence()
+        && state.last_tool_failure.is_none()
+        && state.last_model_tool_validation_failure.is_none()
+    {
+        return QueryServiceError::AnswerUnverified;
+    }
+    terminal_agent_loop_error(
+        state.stopped_reason,
+        message,
+        state.last_tool_failure.as_ref(),
+        state.last_model_tool_validation_failure.as_ref(),
+    )
+}
+
 /// Classify the terminal `QueryServiceError` for a loop that ended without a
 /// final answer. `Deadline`/`ProviderError` map to their own dedicated
 /// variants; every other stop reason (`ToolError`, `IterationCap`,
 /// `NoProgress`) reports the latest redacted model-validation detail when
 /// available. Otherwise, if the tool call that actually caused the stop
-/// already classified its own failure as retryable, preserve that
-/// classification (wrapped as `ApiError::ServiceUnavailable`, which the
-/// failure-code mapper in `service::turn` already downcasts to a 503) instead
-/// of collapsing to a generic, non-retryable internal error.
+/// already classified its own failure, preserve that classification (wrapped
+/// as `ApiError::ServiceUnavailable`, which the failure-code mapper in
+/// `service::turn` already downcasts to a 503) instead of collapsing to a
+/// generic, non-retryable internal error. Both the known retryable kinds and
+/// the trusted terminal financial kinds from `grounded_answer` travel this one
+/// path; the `retryable` flag is diagnostic only, because a financial refusal
+/// is already non-retryable by its code.
 pub(super) fn terminal_agent_loop_error(
     stopped_reason: AgentStopReason,
     message: String,
-    last_retryable_tool_failure: Option<&RetryableToolFailure>,
+    last_tool_failure: Option<&ToolFailureClassification>,
     last_model_tool_validation_failure: Option<&ModelToolValidationFailure>,
 ) -> QueryServiceError {
     match stopped_reason {
@@ -55,7 +73,7 @@ pub(super) fn terminal_agent_loop_error(
                     "assistant agent exhausted its bounded tool-call recovery budget; {failure}"
                 ));
             }
-            match last_retryable_tool_failure {
+            match last_tool_failure {
                 Some(failure) => QueryServiceError::Internal(anyhow::Error::new(
                     ApiError::service_unavailable(failure.message.clone(), failure.kind),
                 )),
@@ -83,23 +101,34 @@ pub(super) fn agent_loop_stop_message(reason: AgentStopReason) -> &'static str {
     }
 }
 
-/// Recover a tool call's own retryable-failure classification from its debug
-/// result JSON (`{"structuredContent": {"errorKind", "retryable", "message"}}`,
-/// the same shape `tool_error_result` in `interfaces::http::mcp` produces).
-/// Returns `None` for non-error outcomes, outcomes with no such
-/// classification, and outcomes classified `retryable: false`.
-pub(super) fn retryable_tool_failure_from_result_json(
+/// Recover a tool call's own failure classification from its debug result JSON
+/// (`{"structuredContent": {"errorKind", "retryable", "message"}}`, the same
+/// shape `tool_error_result` in `interfaces::http::mcp` produces).
+///
+/// Two disjoint trust boundaries apply. A known retryable transient kind is
+/// accepted from any tool call, as before. A terminal financial kind is
+/// accepted only from the built-in `grounded_answer` tool, where the kind is
+/// produced by our own sanitizer rather than by model prose or an unknown
+/// tool; such an outcome must also be explicitly non-retryable. Everything
+/// else returns `None` so an arbitrary string never reaches the terminal
+/// failure as if it were a recognized class.
+pub(super) fn tool_failure_classification_from_result_json(
+    tool_name: &str,
     result_json: Option<&Value>,
-) -> Option<RetryableToolFailure> {
+) -> Option<ToolFailureClassification> {
     let structured_content = result_json?.get("structuredContent")?;
-    if !structured_content.get("retryable")?.as_bool()? {
-        return None;
-    }
+    let retryable = structured_content.get("retryable")?.as_bool()?;
     let kind = structured_content.get("errorKind")?.as_str()?;
-    let kind = static_retryable_tool_error_kind(kind)?;
+    let kind = if retryable {
+        static_retryable_tool_error_kind(kind)?
+    } else if tool_name == GROUNDED_ANSWER_TOOL_NAME {
+        static_terminal_tool_error_kind(kind)?
+    } else {
+        return None;
+    };
     let message =
         structured_content.get("message").and_then(Value::as_str).unwrap_or(kind).to_string();
-    Some(RetryableToolFailure { kind, message })
+    Some(ToolFailureClassification { kind, message })
 }
 
 /// Map a tool result's `errorKind` string to one of the stable, known
@@ -119,6 +148,18 @@ pub(super) fn static_retryable_tool_error_kind(kind: &str) -> Option<&'static st
     match kind {
         "agent_tool_timeout" => Some("agent_tool_timeout"),
         "document_projection_converging" => Some("document_projection_converging"),
+        _ => None,
+    }
+}
+
+/// The terminal financial outcomes of the built-in `grounded_answer` tool.
+/// They are kept separate from the retryable list because their contract is
+/// the opposite: a refusal or an exhausted allowance must end the turn and
+/// surface its own code, never invite a rewrite, a retry, or another call.
+pub(super) fn static_terminal_tool_error_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "query_provider_admission_refused" => Some("query_provider_admission_refused"),
+        "query_provider_allowance_exhausted" => Some("query_provider_allowance_exhausted"),
         _ => None,
     }
 }

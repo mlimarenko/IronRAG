@@ -9,6 +9,7 @@ import {
 import type { TFunction } from 'i18next'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  adminApi,
   ASYNC_OPERATION_TERMINAL_STATES,
   adminLibraryFacetsInfiniteOptions,
   adminLibraryListQuery,
@@ -84,6 +85,11 @@ export type DeleteLibraryInput = {
   workspaceId: string
 }
 
+export type CreateLibraryInput = {
+  workspaceId: string
+  name: string
+}
+
 function generatedOperationId(query: Query): string | null {
   const root = query.queryKey[0]
   if (!root || typeof root !== 'object' || !('_id' in root)) return null
@@ -115,6 +121,15 @@ export function useAdminLibrariesQuery(filters: AdminLibrariesFilters) {
     }),
     placeholderData: keepPreviousData,
     select: adaptAdminLibrariesPage,
+  })
+}
+
+/** Workspace options come from the authorized catalog list the admin screens use. */
+export function useLibraryWorkspaces(enabled: boolean) {
+  return useQuery({
+    ...queries.listCatalogWorkspacesOptions(),
+    enabled,
+    staleTime: 30_000,
   })
 }
 
@@ -327,6 +342,25 @@ export function useLibraryAdminMutations() {
     onSettled: invalidateLibraryQueries,
   })
 
+  const createLibrary = useMutation({
+    mutationFn: ({ workspaceId, name }: CreateLibraryInput) =>
+      adminApi.createLibrary(workspaceId, name),
+    // One explicit user POST, never an automatic replay.
+    retry: false,
+    // A manual submit must not be paused while the browser is offline: a paused
+    // mutation keeps `isPending` true forever, so the dialog stays blocked and
+    // the person never learns the POST failed. Attempt it and report locally.
+    networkMode: 'always',
+    // The row can commit before a later readiness read fails, so any settled
+    // result is uncertain and the authoritative list has to be re-read.
+    onSettled: () => {
+      void invalidateLibraryQueries()
+      void queryClient.invalidateQueries({
+        predicate: (query) => generatedOperationId(query) === 'listCatalogLibraries',
+      })
+    },
+  })
+
   const deleteLibrary = useMutation({
     mutationFn: async ({ libraryId, workspaceId }: DeleteLibraryInput) => {
       const admission = unwrap(
@@ -368,7 +402,7 @@ export function useLibraryAdminMutations() {
     [queryClient],
   )
 
-  return { saveSettings, deleteLibrary, restoreSnapshot, loadLibrary }
+  return { saveSettings, createLibrary, deleteLibrary, restoreSnapshot, loadLibrary }
 }
 
 type SnapshotIncludeKind = 'library_data' | 'blobs' | 'workspace' | 'ai_config'

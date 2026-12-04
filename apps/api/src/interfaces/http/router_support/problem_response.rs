@@ -63,6 +63,13 @@ impl IntoResponse for ApiError {
         let request_id = None::<String>;
         let extensions = self.extensions();
         let retry_after_seconds = self.retry_after_seconds();
+        // The reportable marker is consumed by the completed-response
+        // middleware from the response extensions; it is never serialized into
+        // the problem body or exposed as a problem extension.
+        let reportable_fault = match &self {
+            ApiError::InternalReported(fault) => Some(*fault),
+            _ => None,
+        };
 
         log_handler_failure(status, code, &message, request_id.as_deref().unwrap_or("-"));
 
@@ -82,6 +89,9 @@ impl IntoResponse for ApiError {
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE));
 
         attach_optional_headers(response.headers_mut(), request_id.as_deref(), retry_after_seconds);
+        if let Some(fault) = reportable_fault {
+            response.extensions_mut().insert(fault);
+        }
 
         response
     }
@@ -181,6 +191,37 @@ mod tests {
         humanize_problem_title,
     };
     use crate::interfaces::http::router_support::ApiError;
+
+    #[tokio::test]
+    async fn reportable_fault_keeps_the_internal_body_and_rides_only_in_extensions() {
+        let marked = ApiError::InternalReported(
+            crate::observability::error_tracking::ReportableHttpFault::PersistedRetrievalConfigInvalid,
+        )
+        .into_response();
+        let generic = ApiError::Internal.into_response();
+
+        assert_eq!(marked.status(), generic.status());
+        assert_eq!(
+            marked.headers().get(axum::http::header::CONTENT_TYPE),
+            generic.headers().get(axum::http::header::CONTENT_TYPE)
+        );
+        assert!(
+            marked
+                .extensions()
+                .get::<crate::observability::error_tracking::ReportableHttpFault>()
+                .is_some()
+        );
+        assert!(
+            generic
+                .extensions()
+                .get::<crate::observability::error_tracking::ReportableHttpFault>()
+                .is_none()
+        );
+
+        let marked_body = to_bytes(marked.into_body(), usize::MAX).await.expect("marked body");
+        let generic_body = to_bytes(generic.into_body(), usize::MAX).await.expect("generic body");
+        assert_eq!(marked_body, generic_body);
+    }
 
     #[test]
     fn attaches_request_id_and_retry_after_only_when_present() {

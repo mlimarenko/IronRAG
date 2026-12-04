@@ -4,8 +4,8 @@ use super::super::chunk_support::document_has_exact_readable_revision;
 use super::{
     BTreeSet, DateTime, EntityRole, HashMap, KnowledgeDocumentRow,
     LINKED_ANCHOR_CONTEXT_PREFIX_CHARS, LINKED_ANCHOR_CONTEXT_QUERY_CAP,
-    LINKED_ANCHOR_CONTEXT_QUERY_PREFIX_CHARS, QueryAct, QueryIR, QueryScope, RuntimeMatchedChunk,
-    RuntimeQueryPlan, TemporalConstraint, Utc, Uuid, common_prefix_char_count,
+    LINKED_ANCHOR_CONTEXT_QUERY_PREFIX_CHARS, LiteralKind, QueryAct, QueryIR, QueryScope,
+    RuntimeMatchedChunk, RuntimeQueryPlan, TemporalConstraint, Utc, Uuid, common_prefix_char_count,
     normalized_alnum_token_sequence, normalized_alnum_tokens,
     query_ir_has_focused_document_answer_intent,
 };
@@ -32,6 +32,14 @@ pub(crate) fn query_ir_lexical_focus_queries(query_ir: &QueryIR) -> Vec<String> 
         query_ir_focus_value_groups(query_ir);
     sort_query_ir_focus_values_by_specificity(&mut primary_focus_values);
     sort_query_ir_focus_values_by_specificity(&mut modifier_focus_values);
+    if query_ir.evidence_need.is_typed() {
+        // Typed dated/versioned evidence outranks document-focus compounds:
+        // the later dated confirmation must reach the bounded focus budget
+        // ahead of a document-anchored topical phrase.
+        for anchor in query_ir_typed_evidence_focus_values(query_ir) {
+            push_focus(&anchor, &mut queries);
+        }
+    }
     if query_ir_document_focus_should_anchor_focus_queries(query_ir)
         && let Some(document_focus) = &query_ir.document_focus
     {
@@ -185,6 +193,28 @@ pub(super) fn query_ir_focus_value_groups(query_ir: &QueryIR) -> (Vec<String>, V
     push_query_ir_focus_values(primary_entity_values, &mut seen, &mut primary_values);
     push_query_ir_focus_values(modifier_entity_values, &mut seen, &mut modifier_values);
     (primary_values, modifier_values)
+}
+
+/// Focus values that carry the typed dated/versioned evidence requirement:
+/// temporal-constraint prefixes first, then version-kind literals.
+pub(super) fn query_ir_typed_evidence_focus_values(query_ir: &QueryIR) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut values = Vec::new();
+    push_query_ir_focus_values(
+        query_ir.temporal_constraints.iter().flat_map(temporal_constraint_focus_values),
+        &mut seen,
+        &mut values,
+    );
+    push_query_ir_focus_values(
+        query_ir
+            .literal_constraints
+            .iter()
+            .filter(|literal| literal.kind == LiteralKind::Version)
+            .map(|literal| literal.text.clone()),
+        &mut seen,
+        &mut values,
+    );
+    values
 }
 
 pub(super) fn adjacent_query_ir_focus_compounds(focus_values: &[String]) -> Vec<String> {

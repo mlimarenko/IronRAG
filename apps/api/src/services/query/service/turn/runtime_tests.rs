@@ -15,6 +15,24 @@ fn query_failure_mapping_uses_typed_code_instead_of_message_text() {
 }
 
 #[test]
+fn repair_exhausted_has_one_persisted_and_streamed_code() {
+    let code =
+        query_service_failure_code(&QueryServiceError::AnswerUnverified, "query_agent_loop_failed");
+    let private = "unverified child diagnostic";
+    let failure = QueryAnswerTaskFailure::new(code, private);
+    let RuntimeTerminalOutcome::Failed { summary, .. } =
+        make_query_terminal_failure_outcome(failure.clone())
+    else {
+        panic!("no verified answer must not complete the execution");
+    };
+    let error = map_query_execution_failure(&Uuid::now_v7(), "private question", &failure);
+    assert_eq!(summary.code, "query_answer_unverified");
+    assert_eq!(error.kind(), summary.code);
+    assert!(!error.to_string().contains(private));
+    assert!(!error.to_string().contains("private question"));
+}
+
+#[test]
 fn typed_binding_failure_maps_to_binding_code_despite_misleading_message() {
     let error = anyhow::Error::new(QueryServiceError::BindingNotConfigured {
         message: "query_provider_failed".to_string(),

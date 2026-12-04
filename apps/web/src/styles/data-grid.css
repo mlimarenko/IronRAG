@@ -81,6 +81,11 @@
   overflow-x: auto;
 }
 
+.data-grid__scroll:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
 .data-grid__state {
   min-width: 0;
   margin: 12px;
@@ -286,21 +291,6 @@
   width: 40px;
   padding-left: 12px;
   padding-right: 0;
-}
-
-.data-grid__select-head input[type='checkbox'],
-.data-grid__select-cell input[type='checkbox'] {
-  width: 15px;
-  height: 15px;
-  margin: 0;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-
-.data-grid__select-head input[type='checkbox']:disabled,
-.data-grid__select-cell input[type='checkbox']:disabled {
-  cursor: not-allowed;
-  opacity: 0.6;
 }
 
 .data-grid__select {

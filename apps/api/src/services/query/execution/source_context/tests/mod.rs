@@ -148,6 +148,7 @@ fn source_slice_ir(direction: SourceSliceDirection, count: Option<u16>) -> Query
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: Some(SourceSliceSpec { direction, count, filter: SourceSliceFilter::None }),
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.8,
     }

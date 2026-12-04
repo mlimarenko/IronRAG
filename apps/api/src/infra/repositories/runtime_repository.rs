@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
 
+pub(crate) mod mcp_repair;
+
 use crate::domains::agent_runtime::{
     RuntimeActionKind, RuntimeActionState, RuntimeDecisionKind, RuntimeDecisionTargetKind,
     RuntimeExecutionOwnerKind, RuntimeLifecycleState, RuntimeStageKind, RuntimeStageState,

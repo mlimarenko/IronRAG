@@ -3,10 +3,13 @@ use std::collections::HashSet;
 use ironrag_contracts::assistant::semantic_verification::{
     SEMANTIC_VERIFICATION_PROTOCOL_VERSION, SemanticAssessment, SemanticClaimSupport,
     SemanticCompleteness, SemanticEvidenceLink, SemanticEvidenceScope, SemanticFailureCode,
-    SemanticMissingCaveat, SemanticResponseClassification, SemanticUnitVerdict,
-    SemanticVerificationOutcome, SemanticVerificationReport,
+    SemanticMissingCaveat, SemanticPassageRef, SemanticResponseClassification, SemanticSourceEntry,
+    SemanticUnitVerdict, SemanticVerificationOutcome, SemanticVerificationReport,
 };
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -77,9 +80,9 @@ struct ProviderAssessment {
     question_sha256: String,
     checked_answer_sha256: String,
     evidence_manifest_sha256: String,
-    units: Vec<ProviderUnitVerdict>,
+    units: Vec<ProviderObject<ProviderUnitVerdict>>,
     completeness: SemanticCompleteness,
-    missing_caveats: Vec<ProviderMissingCaveat>,
+    missing_caveats: Vec<ProviderObject<ProviderMissingCaveat>>,
     response_classification: SemanticResponseClassification,
 }
 
@@ -89,14 +92,16 @@ struct ProviderUnitVerdict {
     unit_id: String,
     support: SemanticClaimSupport,
     asserts_document_absence: bool,
-    evidence: Vec<ProviderEvidenceLink>,
+    evidence: Vec<ProviderObject<ProviderEvidenceLink>>,
+    #[serde(rename = "mustPreservePassages")]
+    must_preserve: Vec<ProviderObject<ProviderEvidenceLink>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProviderMissingCaveat {
     description: String,
-    evidence: Vec<ProviderEvidenceLink>,
+    evidence: Vec<ProviderObject<ProviderEvidenceLink>>,
 }
 
 /// Only an opaque passage handle crosses the provider boundary. Authoritative
@@ -107,20 +112,89 @@ struct ProviderEvidenceLink {
     passage_id: String,
 }
 
+#[derive(Debug)]
+struct ProviderObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ProviderObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = ProviderObject<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a semantic response object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(ProviderObject)
+            }
+        }
+
+        // Struct derives also accept positional sequences; the JSON protocol does not.
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+pub(crate) const MAX_REQUIRED_VERBATIM_SPANS: usize = 16;
+const MAX_REQUIRED_VERBATIM_CHARS: usize = 512;
+const MAX_REQUIRED_VERBATIM_BYTES: usize = 8 * 1024;
+
+pub(crate) fn validate_verbatim_passages<'a>(
+    sources: &'a [SemanticSourceEntry],
+    passages: &[SemanticPassageRef],
+) -> Result<Vec<&'a str>, SemanticValidationError> {
+    if passages.len() > MAX_REQUIRED_VERBATIM_SPANS {
+        return Err(SemanticValidationError::AssessmentTooLarge);
+    }
+    let mut positions = HashSet::new();
+    let mut seen_text = HashSet::new();
+    let mut bytes = 0;
+    let mut required = Vec::new();
+    for passage in passages {
+        let source = sources
+            .iter()
+            .find(|source| source.source_id == passage.source_id)
+            .ok_or(SemanticValidationError::InvalidEvidenceLink)?;
+        let exact = source
+            .text
+            .get(passage.span.start..passage.span.end)
+            .filter(|text| !text.trim().is_empty())
+            .ok_or(SemanticValidationError::InvalidEvidenceLink)?;
+        if !positions.insert((&passage.source_id, passage.span.start, passage.span.end)) {
+            return Err(SemanticValidationError::DuplicateEvidence);
+        }
+        if exact.chars().count() > MAX_REQUIRED_VERBATIM_CHARS {
+            return Err(SemanticValidationError::AssessmentTooLarge);
+        }
+        if seen_text.insert(exact) {
+            bytes += exact.len();
+            if bytes > MAX_REQUIRED_VERBATIM_BYTES {
+                return Err(SemanticValidationError::AssessmentTooLarge);
+            }
+            required.push(exact);
+        }
+    }
+    Ok(required)
+}
+
 /// Strict schema for the existing structured gateway. Parsing also enforces
 /// semantic cross-field invariants and provenance that JSON Schema cannot prove.
 pub(crate) fn response_json_schema(prepared: &PreparedSemanticVerification) -> Value {
     let unit_ids: Vec<_> = prepared.units().iter().map(|unit| &unit.unit_id).collect();
     let passage_ids: Vec<_> = prepared.passages().iter().map(|passage| &passage.handle).collect();
-    let link = json!({
-        "type":"object", "additionalProperties":false,
-        "properties":{
-            "passageId":{"type":"string","enum":passage_ids}
-        }, "required":["passageId"]
-    });
-    let links = |minimum: usize| json!({"type":"array","minItems":minimum,"maxItems":MAX_LINKS_PER_UNIT,"items":link});
+    let link_ref = json!({"$ref":"#/$defs/passageRef"});
+    let links = |minimum: usize| json!({"type":"array","minItems":minimum,"maxItems":MAX_LINKS_PER_UNIT,"items":link_ref});
     json!({
         "type":"object", "additionalProperties":false,
+        "$defs":{
+            "passageRef":{
+                "type":"object", "additionalProperties":false,
+                "properties":{
+                    "passageId":{"type":"string","enum":passage_ids}
+                }, "required":["passageId"]
+            }
+        },
         "properties":{
             "protocolVersion":{"type":"integer","enum":[SEMANTIC_VERIFICATION_PROTOCOL_VERSION]},
             "questionSha256":{"type":"string","enum":[prepared.question_sha256()]},
@@ -132,8 +206,9 @@ pub(crate) fn response_json_schema(prepared: &PreparedSemanticVerification) -> V
                     "unitId":{"type":"string","enum":unit_ids},
                     "support":{"type":"string","enum":["supported","contradicted","insufficient_evidence","mixed","no_factual_claims"]},
                     "assertsDocumentAbsence":{"type":"boolean"},
-                    "evidence":links(0)
-                },"required":["unitId","support","assertsDocumentAbsence","evidence"]
+                    "evidence":links(0),
+                    "mustPreservePassages":links(0)
+                },"required":["unitId","support","assertsDocumentAbsence","evidence","mustPreservePassages"]
             }},
             "completeness":{"type":"string","enum":["complete","missing_essential_caveats","undetermined"]},
             "missingCaveats":{"type":"array","maxItems":MAX_MISSING_CAVEATS,"items":{
@@ -166,7 +241,7 @@ impl PreparedSemanticVerification {
         {
             return Err(SemanticValidationError::OutputTooLarge);
         }
-        let parsed: ProviderAssessment =
+        let ProviderObject(parsed): ProviderObject<ProviderAssessment> =
             serde_json::from_str(output.json).map_err(|_| SemanticValidationError::InvalidJson)?;
         if parsed.protocol_version != SEMANTIC_VERIFICATION_PROTOCOL_VERSION
             || parsed.question_sha256 != self.question_sha256
@@ -175,17 +250,19 @@ impl PreparedSemanticVerification {
         {
             return Err(SemanticValidationError::IdentityMismatch);
         }
-        let mut assessment = self.resolve_assessment(parsed)?;
+        let (mut assessment, required_verbatim) = self.resolve_assessment(parsed)?;
         // Return server order even when the model reordered its exhaustive list.
         assessment.units.sort_by_key(|verdict| {
             self.units.iter().position(|unit| unit.unit_id == verdict.unit_id)
         });
         self.validate_assessment(&mut assessment)?;
-        Ok(self.report(
+        let mut report = self.report(
             SemanticVerificationOutcome::Completed { assessment },
             elapsed_ms,
             provider_call_id,
-        ))
+        );
+        report.required_verbatim = required_verbatim;
+        Ok(report)
     }
 
     /// One owner for every resolved assessment, whether it came from this
@@ -221,49 +298,85 @@ impl PreparedSemanticVerification {
             // an operational provenance failure.
             assessment.completeness = SemanticCompleteness::Undetermined;
         }
+        let has_complete_document = self
+            .sources
+            .iter()
+            .any(|source| source.scope == SemanticEvidenceScope::CompleteDocument);
+        if assessment.response_classification
+            == SemanticResponseClassification::CorrectSourceBoundedAbstention
+            && !has_complete_document
+            && assessment.completeness == SemanticCompleteness::Complete
+        {
+            assessment.completeness = SemanticCompleteness::Undetermined;
+        }
         let claim_support = assessment.claim_support;
-        validate_classification(assessment, claim_support)
+        validate_classification(assessment, claim_support, has_complete_document)
     }
 
     fn resolve_assessment(
         &self,
         parsed: ProviderAssessment,
-    ) -> Result<SemanticAssessment, SemanticValidationError> {
+    ) -> Result<(SemanticAssessment, Vec<SemanticPassageRef>), SemanticValidationError> {
         if parsed.units.len() != self.units.len() {
             return Err(SemanticValidationError::InvalidUnitCoverage);
         }
         if parsed.missing_caveats.len() > MAX_MISSING_CAVEATS {
             return Err(SemanticValidationError::AssessmentTooLarge);
         }
+        let mut required_verbatim = Vec::new();
         let units = parsed
             .units
             .into_iter()
-            .map(|verdict| {
+            .map(|ProviderObject(verdict)| {
+                let evidence = self.resolve_links(&verdict.evidence)?;
+                let declarations = self.resolve_links(&verdict.must_preserve)?;
+                self.validate_links(&declarations)?;
+                if !declarations.is_empty()
+                    && !matches!(
+                        verdict.support,
+                        SemanticClaimSupport::Supported | SemanticClaimSupport::Mixed
+                    )
+                {
+                    return Err(SemanticValidationError::IncoherentAssessment);
+                }
+                for link in declarations {
+                    if !evidence.contains(&link) {
+                        return Err(SemanticValidationError::InvalidEvidenceLink);
+                    }
+                    let passage = SemanticPassageRef { source_id: link.source_id, span: link.span };
+                    if !required_verbatim.contains(&passage) {
+                        required_verbatim.push(passage);
+                    }
+                }
                 Ok(SemanticUnitVerdict {
                     unit_id: verdict.unit_id,
                     support: verdict.support,
                     asserts_document_absence: verdict.asserts_document_absence,
-                    evidence: self.resolve_links(&verdict.evidence)?,
+                    evidence,
                 })
             })
             .collect::<Result<Vec<_>, SemanticValidationError>>()?;
         let missing_caveats = parsed
             .missing_caveats
             .into_iter()
-            .map(|caveat| {
+            .map(|ProviderObject(caveat)| {
                 Ok(SemanticMissingCaveat {
                     description: caveat.description,
                     evidence: self.resolve_links(&caveat.evidence)?,
                 })
             })
             .collect::<Result<Vec<_>, SemanticValidationError>>()?;
-        Ok(SemanticAssessment {
-            claim_support: aggregate_support(&units),
-            units,
-            missing_caveats,
-            completeness: parsed.completeness,
-            response_classification: parsed.response_classification,
-        })
+        validate_verbatim_passages(&self.sources, &required_verbatim)?;
+        Ok((
+            SemanticAssessment {
+                claim_support: aggregate_support(&units),
+                units,
+                missing_caveats,
+                completeness: parsed.completeness,
+                response_classification: parsed.response_classification,
+            },
+            required_verbatim,
+        ))
     }
 
     fn validate_units(&self, units: &[SemanticUnitVerdict]) -> Result<(), SemanticValidationError> {
@@ -377,7 +490,7 @@ impl PreparedSemanticVerification {
 
     fn resolve_links(
         &self,
-        links: &[ProviderEvidenceLink],
+        links: &[ProviderObject<ProviderEvidenceLink>],
     ) -> Result<Vec<SemanticEvidenceLink>, SemanticValidationError> {
         if links.len() > MAX_LINKS_PER_UNIT {
             return Err(SemanticValidationError::AssessmentTooLarge);
@@ -387,7 +500,7 @@ impl PreparedSemanticVerification {
             let passage = self
                 .passages
                 .iter()
-                .find(|passage| passage.handle == link.passage_id)
+                .find(|passage| passage.handle == link.0.passage_id)
                 .ok_or(SemanticValidationError::UnknownPassage)?;
             let source = self
                 .sources
@@ -412,6 +525,7 @@ impl PreparedSemanticVerification {
 fn validate_classification(
     parsed: &SemanticAssessment,
     claim_support: SemanticClaimSupport,
+    has_complete_document: bool,
 ) -> Result<(), SemanticValidationError> {
     if parsed.completeness == SemanticCompleteness::Complete
         && (claim_support == SemanticClaimSupport::NoFactualClaims
@@ -430,10 +544,15 @@ fn validate_classification(
             return Err(SemanticValidationError::IncoherentAssessment);
         }
         SemanticResponseClassification::CorrectSourceBoundedAbstention => {
-            let coherent = claim_support == SemanticClaimSupport::Supported
+            let complete_doc_abstention = has_complete_document
+                && claim_support == SemanticClaimSupport::Supported
                 && parsed.completeness == SemanticCompleteness::Complete
                 && parsed.units.iter().any(|unit| unit.asserts_document_absence);
-            if !coherent {
+            let excerpt_bounded_abstention = !has_complete_document
+                && claim_support == SemanticClaimSupport::Supported
+                && parsed.completeness == SemanticCompleteness::Undetermined
+                && parsed.units.iter().all(|unit| !unit.asserts_document_absence);
+            if !complete_doc_abstention && !excerpt_bounded_abstention {
                 return Err(SemanticValidationError::IncoherentAssessment);
             }
         }

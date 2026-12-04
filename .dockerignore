@@ -9,6 +9,8 @@
 .cargo-target*
 .cargo-target-isolated
 .claude
+AGENTS.md
+scripts/ops/profile-*
 target
 **/target
 **/.cargo-target

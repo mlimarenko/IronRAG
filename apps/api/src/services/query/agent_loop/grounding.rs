@@ -335,6 +335,7 @@ fn tool_execution_error_with_kind(
         grounded_answer_completed: false,
         grounded_answer_needs_follow_up: false,
         grounded_answer_repair_reason: None,
+        grounded_answer_repair_exhausted: false,
         grounded_answer_language: QueryLanguage::Auto,
         grounded_answer_clarification_required: false,
         is_error: true,

@@ -21,12 +21,23 @@ interface AppState {
   isSessionExpired: boolean
 }
 
+/**
+ * The shell that started an awaited write, captured before the await.
+ *
+ * A write only lands for the same identity and the newest selection intent.
+ */
+export interface SelectionWriteOwnership {
+  identityIsCurrent: () => boolean
+  selectionIsCurrent: () => boolean
+}
+
 export interface AppContextValue extends AppState {
   setUser: (user: User | null) => void
   setWorkspaces: (ws: Workspace[] | ((prev: Workspace[]) => Workspace[])) => void
   setActiveWorkspace: (ws: Workspace | null) => void
   setLibraries: (libs: Library[] | ((prev: Library[]) => Library[])) => void
-  setActiveLibrary: (lib: Library | null) => void
+  /** Select the exact scope. A stale workspace list may need an authorized bootstrap read. */
+  setActiveLibrary: (lib: Library, ownsSelection?: () => boolean) => Promise<boolean>
   setLocale: (l: Locale) => void
   setIsBootstrapMode: (b: boolean) => void
   setIsBootstrapRequired: (b: boolean) => void
@@ -38,6 +49,11 @@ export interface AppContextValue extends AppState {
    * Returns false only when that workspace is not one this viewer can see.
    */
   selectLibrary: (libraryId: string) => boolean
+  /**
+   * Start an explicit scope choice before awaiting work. A newer choice,
+   * including one in the same workspace, supersedes it.
+   */
+  beginSelectionWrite: () => SelectionWriteOwnership
   login: (login: string, password: string) => Promise<void>
   logout: () => Promise<void>
   bootstrapSetup: (data: BootstrapSetup) => Promise<void>

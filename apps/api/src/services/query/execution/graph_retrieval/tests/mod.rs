@@ -119,6 +119,7 @@ fn inventory_ir(target_types: &[&str]) -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }
@@ -151,6 +152,7 @@ fn configure_ir(target_label: &str, focus_hint: &str) -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }
@@ -192,6 +194,7 @@ fn focused_compare_ir(
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.86,
     }
@@ -218,6 +221,7 @@ fn describe_ir_with_targets(target_labels: &[&str]) -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }

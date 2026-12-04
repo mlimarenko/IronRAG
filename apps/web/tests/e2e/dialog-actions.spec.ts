@@ -441,6 +441,51 @@ test('reaches the dialog actions with the keyboard', async ({ page }) => {
 })
 
 for (const locale of ['en', 'ru'] as const) {
+  for (const theme of ['light', 'dark'] as const) {
+    test(`shares the header and dialog action layout in ${locale} ${theme}`, async ({
+      page,
+    }, testInfo) => {
+      const width = locale === 'ru' ? 320 : 1280
+      await page.setViewportSize({ width, height: 840 })
+      await page.addInitScript(
+        ({ theme, locale }) => {
+          localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
+          localStorage.setItem('ironrag.v1.locale', locale)
+        },
+        { theme, locale },
+      )
+      await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+        authenticated: true,
+        telemetryConsent: 'denied',
+        ai,
+      })
+      if (width === 320) await page.addStyleTag({ content: 'html { font-size: 200% !important; }' })
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+      await expect(page.getByTestId('analytics-consent')).toHaveCount(0)
+      const header = page.locator('[data-slot="page-header"] [data-slot="action-group"]')
+      await expect(header).toHaveAttribute('data-align', 'start')
+      const headerAction = header.getByRole('button')
+      await headerAction.scrollIntoViewIfNeeded()
+      await expect(headerAction).toBeInViewport({ ratio: 1 })
+      await expectReachable(headerAction)
+      await page.screenshot({ path: testInfo.outputPath('page-header-actions.png') })
+
+      const dialog = await openOverrideDialog(page, locale)
+      const footer = dialog.locator('[data-slot="action-group"]')
+      await expect(footer).toHaveAttribute('data-align', 'end')
+      const cancel = footer.getByRole('button', { name: locale === 'ru' ? 'Отмена' : 'Cancel' })
+      const save = footer.getByRole('button', { name: locale === 'ru' ? 'Сохранить' : 'Save' })
+      await expect(cancel).toBeInViewport({ ratio: 1 })
+      await expect(save).toBeInViewport({ ratio: 1 })
+      await expectReachable(save)
+      await cancel.focus()
+      await page.keyboard.press('Tab')
+      await expect(save).toBeFocused()
+      await page.screenshot({ path: testInfo.outputPath('dialog-footer-actions.png') })
+      await page.keyboard.press('Escape')
+      await expect(dialog).toBeHidden()
+    })
+  }
   for (const width of [1440, 390]) {
     test(`requires a fresh reasoning decision in ${locale} at ${width}px`, async ({
       page,

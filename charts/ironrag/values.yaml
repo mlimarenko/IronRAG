@@ -80,11 +80,11 @@ serviceAccount:
   create: true
   name: ""
 
-# Optional financial dispatch barrier. All three values are empty by default and
-# are rendered into the runtime ConfigMap only when non-empty. An empty value is
-# never emitted: a present-but-empty setting would be parsed as invalid and
-# would fail startup. Populate them only for an approved forward-grant scope.
+# Set all three required fields for an approved forward grant. To retire a
+# closed grant without deleting its record, clear those fields and set
+# dispatchMode: ordinary. An unconfigured deployment accepts no stored policy.
 financial:
+  dispatchMode: ""
   requiredProviderId: ""
   requiredScopeId: ""
   requiredPolicyFingerprint: ""

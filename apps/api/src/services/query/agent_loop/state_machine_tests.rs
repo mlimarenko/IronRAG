@@ -659,6 +659,7 @@ fn typed_clarification_is_terminal_exact_passthrough_without_retry() {
             &result,
         ),
         grounded_answer_repair_reason: repair_reason,
+        grounded_answer_repair_exhausted: false,
         grounded_answer_language: grounded_answer_query_language(
             GROUNDED_ANSWER_TOOL_NAME,
             &result,

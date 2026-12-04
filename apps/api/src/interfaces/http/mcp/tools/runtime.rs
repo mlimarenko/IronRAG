@@ -93,7 +93,7 @@ pub(crate) fn caller_context_projection(
 
 /// The caller's own validated fence identity.
 fn get_caller_context(context: ToolCallContext<'_>) -> McpToolResult {
-    match caller_context_projection(context.caller_context) {
+    match caller_context_projection(context.mcp.map(|transport| transport.identity)) {
         Ok(payload) => ok_tool_result("This session's financial-fence identity.", payload),
         Err(error) => tool_error_result(error),
     }

@@ -10,7 +10,10 @@ use axum::{
 use tower_http::{classify::ServerErrorsFailureClass, trace::TraceLayer};
 use tracing::{Span, error, field, info, warn};
 
-use crate::{app::state::AppState, interfaces::http::router_support, observability::Tracer};
+use crate::{
+    interfaces::http::router_support,
+    observability::{Tracer, error_tracking::ReportableHttpFault},
+};
 
 /// Carries the W3C trace id of the request's OpenTelemetry span back to the
 /// caller, so a reported error can be joined to its trace and log lines.
@@ -20,7 +23,13 @@ pub const TRACE_ID_HEADER: &str = "x-trace-id";
 /// `TraceLayer` span and its start event already carry the real request id;
 /// `log_completed_request` is innermost so it runs inside the span (trace id is
 /// current) and still sees the matched route from the request extensions.
-pub fn apply(router: Router<AppState>) -> Router<AppState> {
+///
+/// State-generic so the native fixture can exercise this exact boundary with a
+/// bare router; production passes `Router<AppState>`.
+pub fn apply<S>(router: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
     router
         .layer(middleware::from_fn(log_completed_request))
         .layer(
@@ -87,12 +96,14 @@ async fn log_completed_request(request: Request<Body>, next: Next) -> Response<B
     let request_id = request_id_of(&request);
     let matched_path = matched_path_of(&request);
     let mut response = next.run(request).await;
+    let reportable_fault = response.extensions().get::<ReportableHttpFault>().copied();
     attach_response_headers(response.headers_mut(), &request_id);
     log_completed_response(
         response.status(),
         started.elapsed().as_millis(),
         &request_id,
         &matched_path,
+        reportable_fault,
     );
     response
 }
@@ -118,9 +129,10 @@ fn log_completed_response(
     latency_ms: u128,
     request_id: &str,
     matched_path: &str,
+    reportable_fault: Option<ReportableHttpFault>,
 ) {
     if status.is_server_error() {
-        log_response_server_error(status, latency_ms, request_id, matched_path);
+        log_response_server_error(status, latency_ms, request_id, matched_path, reportable_fault);
     } else if status.is_client_error() {
         log_response_client_error(status, latency_ms, request_id, matched_path);
     } else {
@@ -133,6 +145,7 @@ fn log_response_server_error(
     latency_ms: u128,
     request_id: &str,
     matched_path: &str,
+    reportable_fault: Option<ReportableHttpFault>,
 ) {
     // The status lives in the fingerprint kind, not the message: message
     // normalisation folds numbers, and a 500 must not group with a 502.
@@ -148,6 +161,15 @@ fn log_response_server_error(
         "error.type" = "http.server_error",
         "error.fingerprint" = %fingerprint,
         "http request completed with server error",
+    );
+    // The one issue-sink invocation: the same completed-response boundary that
+    // owns the OTLP error record. It passes only the explicit app-owned fault
+    // marker and the active trace id; the request, route and response never
+    // reach the sink.
+    crate::observability::error_tracking::report_http_server_failure(
+        status,
+        reportable_fault,
+        crate::observability::current_trace_id().as_deref(),
     );
 }
 

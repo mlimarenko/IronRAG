@@ -177,6 +177,12 @@ export interface AssistantMessage {
   executionId?: string | null
   evidence?: EvidenceBundle
   activityEvents?: AssistantAgentActivityEvent[]
+  /** Optimistic turn or pending execution reported by the server. */
+  pending?: boolean
+  /** Terminal diagnostic kept separate from saved answer text. Never render it directly. */
+  failureCode?: string
+  /** The client lost the stream without confirming a durable result. */
+  outcomeUnconfirmed?: true
 }
 
 export interface EvidenceBundle {
@@ -213,7 +219,15 @@ interface AssistantAnswerCandidate {
 }
 
 interface SegmentReference {
-  documentId: string
+  /** Prepared-segment identifier the server ranked; always present. */
+  segmentId: string
+  revisionId: string
+  /**
+   * Source document identifier, when the server attributed the segment to a
+   * stored document. Absent when it sent the segment alone, so the row keeps
+   * its identity without claiming a document address it never received.
+   */
+  documentId?: string
   documentName: string
   documentTitle: string | null
   sourceUri: string | null

@@ -16,6 +16,7 @@ const snapshot = '2026-10-01T12:00:00Z'
 function mount(
   controller: () => DocumentListPageResponse,
   sortKey: 'cost' | 'uploaded_at' = 'cost',
+  pinnedSnapshot?: string,
 ) {
   const listOptions = queries.listContentDocumentsOptions
   const listSpy = vi
@@ -28,8 +29,15 @@ function mount(
   // answer an empty body so they never throw.
   vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ items: [] }))
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const initialEntry = pinnedSnapshot
+    ? `/?${new URLSearchParams({ snapshotAt: pinnedSnapshot })}`
+    : '/'
   const wrapper = ({ children }: Readonly<{ children: ReactNode }>) =>
-    createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, children))
+    createElement(
+      QueryClientProvider,
+      { client },
+      createElement(MemoryRouter, { initialEntries: [initialEntry] }, children),
+    )
   const hook = renderHook(
     () => {
       const url = useDocumentsPageUrlState({
@@ -87,7 +95,7 @@ describe('cost-dependent list pending vs empty', () => {
       totalCount: 100,
       nextCursor: 'page-two',
     }
-    const { result, client, listSpy } = mount(() => page)
+    const { result, client, listSpy } = mount(() => page, 'cost', snapshot)
     await waitFor(() => expect(result.current.pagination.canGoNext).toBe(true))
     act(() => result.current.pagination.goToNextPage())
     await waitFor(() => expect(result.current.pagination.currentPageNumber).toBe(2))
@@ -129,8 +137,11 @@ describe('cost-dependent list pending vs empty', () => {
   })
 
   it('treats a current empty cost page as a real empty result', async () => {
-    const { result } = mount(() => currentEmpty)
-    await waitFor(() => expect(result.current.isLoading).toBe(false))
+    const { result } = mount(() => currentEmpty, 'cost', snapshot)
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false)
+      expect(result.current.filteredTotal).toBe(0)
+    })
     expect(result.current.costReconciling).toBe(false)
     expect(result.current.isScopePending).toBe(false)
     expect(result.current.items).toHaveLength(0)

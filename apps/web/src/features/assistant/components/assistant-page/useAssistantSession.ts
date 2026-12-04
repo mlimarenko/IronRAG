@@ -7,10 +7,11 @@ import {
   mapAssistantMessage,
   mapAssistantSession,
 } from '@/features/assistant/model/assistantAdapter'
+import { assistantFailureMessage } from '@/features/assistant/model/assistantFailure'
 import { queryApi, queries } from '@/shared/api'
-import { getApiProblem } from '@/shared/api/runtime'
+import { getApiProblem, isDeniedQueryError } from '@/shared/api/runtime'
 import type { AssistantSessionListItem, QuerySessionListResponse } from '@/shared/api/generated'
-import { AssistantTurnFailedEventError } from '@/shared/api/query'
+import { AssistantTurnFailedError, AssistantTurnOutcomeUnknownError } from '@/shared/api/query'
 import type { AssistantTurnExecutionResponse, LlmContextDebugResponse } from '@/shared/api/query'
 import { errorMessage } from '@/shared/lib/errorMessage'
 import { trackEvent } from '@/shared/lib/telemetry/events'
@@ -26,11 +27,10 @@ import {
   finalizedUserMessageFromResult,
   EMPTY_MESSAGES,
   isInProgressAssistantTurn,
-  latestEvidenceFromMessages,
+  matchesPendingAssistantMessage,
   resolveStateAction,
   sessionMessagesHydrationKey,
   serverTurnDurationMs,
-  type RetryableAssistantTurn,
 } from './assistantPageState'
 
 type UseAssistantSessionParams = {
@@ -39,12 +39,19 @@ type UseAssistantSessionParams = {
   t: TFunction
 }
 
+type SendQuestionOptions = {
+  requiredSessionId?: string
+  onSessionCreateFailure?: (message: string) => void
+}
+
 type SendQuestionVariables = {
   existingSessionId: string | null
   libraryId: string
   optimisticSessionId: string | null
+  onSessionCreateFailure: SendQuestionOptions['onSessionCreateFailure']
   pendingMessage: AssistantMessage
   questionText: string
+  target: { sessionId: string | null; executionId: string | null }
   requestScope: string
   sessionsQueryKey: QueryKey
   userMessage: AssistantMessage
@@ -57,11 +64,20 @@ type SendQuestionResult = {
   sessionId: string
 }
 
-type SendQuestionContext = {
-  previousActiveSession: string | null
-  previousMessages: AssistantMessage[]
-  previousSessions: QuerySessionListResponse | undefined
+type Transcript = {
+  sessionId: string | null
+  messages: AssistantMessage[]
 }
+
+type RetryableTurn = {
+  sessionId: string
+  requestScope: string
+  pendingMessageId: string
+  executionId: string | null
+  question: string
+}
+
+const EMPTY_TRANSCRIPT: Transcript = { sessionId: null, messages: EMPTY_MESSAGES }
 
 type RenameSessionVariables = {
   sessionId: string
@@ -80,49 +96,65 @@ type LocalPendingTurn = {
 
 const ACTIVE_SESSION_STORAGE_PREFIX = 'ironrag.v1.assistant.active-session'
 const ACTIVE_SESSION_POLL_INTERVAL_MS = 1000
+const OPTIMISTIC_SESSION_PREFIX = 'optimistic-session-'
 
 type AssistantFailurePresentation = {
   inlineMessage: string
-  retryDiagnosis: string | null
+  failureCode?: string
+  canRetry: boolean
   unusableLibrary: boolean
+  outcomeUnconfirmed?: true
 }
 
 export function classifyAssistantFailure(
   error: unknown,
   t: TFunction,
 ): AssistantFailurePresentation {
+  if (error instanceof AssistantTurnOutcomeUnknownError) {
+    return {
+      inlineMessage: t('assistant.turnOutcomeUnconfirmed'),
+      canRetry: false,
+      unusableLibrary: false,
+      outcomeUnconfirmed: true,
+    }
+  }
   const problem = getApiProblem(error)
-  // A turn that fails mid-stream arrives as a stream event, not as a problem
-  // response, and carries the same code. Reading only the problem body meant
-  // every streamed failure — which is every failure the assistant screen
-  // produces — landed on the generic apology below.
-  const streamedCode =
-    error instanceof AssistantTurnFailedEventError ? (error.code ?? undefined) : undefined
-  const code = (problem?.code ?? streamedCode)?.toLowerCase()
+  const terminalCode = error instanceof AssistantTurnFailedError ? error.code : undefined
+  const code = (problem?.code ?? terminalCode)?.toLowerCase()
   const isKnowledgeUnavailable =
     code === 'knowledge_not_ready' || code === 'empty_library' || code === 'empty-library'
   if (isKnowledgeUnavailable) {
     return {
       inlineMessage: t('assistant.libraryContentUnavailableInline'),
-      retryDiagnosis: null,
+      canRetry: false,
       unusableLibrary: true,
+    }
+  }
+  const knownFailure = assistantFailureMessage(code, t)
+  if (knownFailure && code) {
+    return {
+      inlineMessage: knownFailure,
+      failureCode: code,
+      canRetry: false,
+      unusableLibrary: false,
     }
   }
   if (problem?.status === 503) {
     const message = t('assistant.temporarilyUnavailable')
-    return { inlineMessage: message, retryDiagnosis: message, unusableLibrary: false }
+    return { inlineMessage: message, canRetry: true, unusableLibrary: false }
   }
   if (problem && problem.status >= 400 && problem.status < 500) {
-    const title = typeof problem.body.title === 'string' ? problem.body.title.trim() : ''
-    const detail = typeof problem.body.detail === 'string' ? problem.body.detail.trim() : ''
     return {
-      inlineMessage: [title, detail].filter(Boolean).join('\n\n') || t('assistant.requestRejected'),
-      retryDiagnosis: null,
+      inlineMessage:
+        problem.status === 401 || problem.status === 403
+          ? t('assistant.requestNotAllowed')
+          : t('assistant.requestRejected'),
+      canRetry: false,
       unusableLibrary: false,
     }
   }
   const message = t('assistant.serverFailure')
-  return { inlineMessage: message, retryDiagnosis: message, unusableLibrary: false }
+  return { inlineMessage: message, canRetry: true, unusableLibrary: false }
 }
 
 function activeSessionStorageKey(scopeKey: string | null): string | null {
@@ -145,7 +177,7 @@ function writeActiveSession(scopeKey: string | null, sessionId: string | null) {
   const key = activeSessionStorageKey(scopeKey)
   if (!key || typeof window === 'undefined') return
   try {
-    if (sessionId?.startsWith('optimistic-session-')) {
+    if (sessionId?.startsWith(OPTIMISTIC_SESSION_PREFIX)) {
       window.localStorage.removeItem(key)
     } else if (sessionId) {
       window.localStorage.setItem(key, JSON.stringify(sessionId))
@@ -234,23 +266,6 @@ function appendPendingActivity(
   }
 }
 
-/// The live turn keeps the local optimistic id until a history refresh confirms
-/// the accepted execution and swaps in the server message; activity frames then
-/// have to follow the same server-owned execution id, never message text.
-function isPendingAssistantMessage(
-  message: AssistantMessage,
-  pendingMessageId: string,
-  confirmedExecutionId: string | null,
-): boolean {
-  if (message.role !== 'assistant') return false
-  if (message.id === pendingMessageId) return true
-  return (
-    confirmedExecutionId !== null &&
-    !message.content &&
-    message.executionId === confirmedExecutionId
-  )
-}
-
 function appendActivityToPendingMessage(
   messages: AssistantMessage[],
   pendingMessageId: string,
@@ -258,7 +273,7 @@ function appendActivityToPendingMessage(
   event: AssistantAgentActivityEvent,
 ): AssistantMessage[] {
   return messages.map((message) =>
-    isPendingAssistantMessage(message, pendingMessageId, confirmedExecutionId)
+    matchesPendingAssistantMessage(message, pendingMessageId, confirmedExecutionId)
       ? appendPendingActivity(message, event)
       : message,
   )
@@ -301,12 +316,13 @@ function mergeHydratedMessagesWithLocalPendingTurn(
       (message) => message.role === 'assistant' && message.executionId === pendingTurn.executionId,
     )
   if (hasResponse) {
-    if (isInProgressAssistantTurn(pendingTurn.pendingMessage)) return messages
+    if (pendingTurn.pendingMessage.pending) return messages
     return messages.map((message) =>
-      message.role === 'assistant' &&
-      message.executionId === pendingTurn.executionId &&
-      message.id === pendingTurn.executionId &&
-      message.content === ''
+      matchesPendingAssistantMessage(
+        message,
+        pendingTurn.pendingMessage.id,
+        pendingTurn.executionId,
+      )
         ? pendingTurn.pendingMessage
         : message,
     )
@@ -348,14 +364,31 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     libraryScopeKey,
     null,
   )
-  const [messages, setMessages] = useScopedState<AssistantMessage[]>(
-    libraryScopeKey,
-    EMPTY_MESSAGES,
+  const [transcript, setTranscript] = useScopedState<Transcript>(libraryScopeKey, EMPTY_TRANSCRIPT)
+  const transcriptMatches = transcript.sessionId === activeSession
+  const messages = transcriptMatches ? transcript.messages : EMPTY_MESSAGES
+  const setMessagesFor = useCallback(
+    (sessionId: string | null, action: SetStateAction<AssistantMessage[]>) =>
+      setTranscript((current) => ({
+        sessionId,
+        messages: resolveStateAction(
+          action,
+          current.sessionId === sessionId ? current.messages : EMPTY_MESSAGES,
+        ),
+      })),
+    [setTranscript],
   )
-  const [retryable, setRetryable] = useScopedState<RetryableAssistantTurn | null>(
-    libraryScopeKey,
-    null,
-  )
+  const [retryable, setRetryable] = useScopedState<RetryableTurn | null>(libraryScopeKey, null)
+  const retryMessageId =
+    retryable && retryable.sessionId === activeSession && retryable.requestScope === libraryScopeKey
+      ? (messages.find(
+          (message) =>
+            message.failureCode === 'request_failed' &&
+            Boolean(message.content) &&
+            (message.id === retryable.pendingMessageId ||
+              (retryable.executionId !== null && message.executionId === retryable.executionId)),
+        )?.id ?? null)
+      : null
   const [libraryContentUnavailable, setLibraryContentUnavailable] = useScopedState(
     libraryScopeKey,
     false,
@@ -383,7 +416,6 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
   const executingScopesRef = useRef<Set<string>>(new Set())
   const [executingScopes, setExecutingScopes] = useState<ReadonlySet<string>>(() => new Set())
   const hydratedSessionRef = useRef<string | null>(null)
-  const [optimisticSessionId, setOptimisticSessionId] = useState<string | null>(null)
   const isScopeExecuting = useCallback(
     (scopeKey: string | null) => scopeKey !== null && executingScopesRef.current.has(scopeKey),
     [],
@@ -414,6 +446,15 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     },
     [libraryScopeKey, setActiveSessionState],
   )
+
+  const resetConversation = useCallback(() => {
+    activeSessionRef.current = null
+    hydratedSessionRef.current = null
+    setActiveSession(null)
+    setTranscript(EMPTY_TRANSCRIPT)
+    setLocalPendingTurn(null)
+    setRetryable(null)
+  }, [setActiveSession, setLocalPendingTurn, setRetryable, setTranscript])
 
   useEffect(() => {
     libraryScopeRef.current = libraryScopeKey
@@ -455,9 +496,13 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     }
   }, [sessionsError, t])
 
-  const activeSessionIsOptimistic = activeSession !== null && activeSession === optimisticSessionId
+  const activeSessionIsOptimistic = activeSession?.startsWith(OPTIMISTIC_SESSION_PREFIX) ?? false
 
-  const { data: sessionData, error: sessionError } = useQuery({
+  const {
+    data: sessionData,
+    error: sessionError,
+    refetch: refetchSession,
+  } = useQuery({
     ...queries.getQuerySessionOptions({
       path: { sessionId: activeSession ?? '' },
     }),
@@ -465,26 +510,35 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     refetchInterval: sessionHasPendingAssistantTurn ? ACTIVE_SESSION_POLL_INTERVAL_MS : false,
     refetchIntervalInBackground: true,
   })
+  const sessionLoadError =
+    activeSession !== null &&
+    sessionError !== null &&
+    (!sessionData || isDeniedQueryError(sessionError))
 
   useEffect(() => {
     if (!activeSession) {
       hydratedSessionRef.current = null
       return
     }
-    if (!sessionData) {
-      if (sessionError) {
-        const errorHydrationKey = `error:${activeSession}`
-        hydratedSessionRef.current = errorHydrationKey
-        queueMicrotask(() => {
-          if (hydratedSessionRef.current === errorHydrationKey) {
-            setMessages(EMPTY_MESSAGES)
-          }
-        })
-      }
+    if (sessionLoadError) {
+      hydratedSessionRef.current = null
+      queueMicrotask(() => {
+        if (hydratedSessionRef.current !== null || activeSessionRef.current !== activeSession)
+          return
+        setMessagesFor(null, EMPTY_MESSAGES)
+        setLocalPendingTurn(null)
+        setRetryable(null)
+      })
       return
     }
+    if (!sessionData) return
     const data = sessionData
-    if (data.session.libraryId !== libraryId) return
+    if (
+      data.session.id !== activeSession ||
+      data.session.libraryId !== libraryId ||
+      data.session.workspaceId !== workspaceId
+    )
+      return
     const sessionId = activeSession
     const nextMessages = mergeHydratedMessagesWithLocalPendingTurn(
       data.messages.map(mapAssistantMessage),
@@ -497,7 +551,7 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     hydratedSessionRef.current = hydrationKey
     queueMicrotask(() => {
       if (hydratedSessionRef.current === hydrationKey && activeSessionRef.current === sessionId) {
-        setMessages(nextMessages)
+        setMessagesFor(sessionId, nextMessages)
       }
     })
   }, [
@@ -506,8 +560,11 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     libraryScopeKey,
     localPendingTurn,
     sessionData,
-    sessionError,
-    setMessages,
+    sessionLoadError,
+    setLocalPendingTurn,
+    setMessagesFor,
+    setRetryable,
+    workspaceId,
   ])
 
   const sessions = useMemo<AssistantSession[]>(() => {
@@ -550,16 +607,8 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
         queryKey: queries.getQuerySessionOptions({ path: { sessionId } }).queryKey,
       })
       if (activeSessionRef.current === sessionId) {
-        activeSessionRef.current = null
-        hydratedSessionRef.current = null
-        setActiveSession(null)
-        setMessages(EMPTY_MESSAGES)
-        setLocalPendingTurn(null)
-        setRetryable(null)
+        resetConversation()
         setLibraryContentUnavailable(false)
-        setDebugContext(null)
-        setDebugError(null)
-        setDebugErrorExecutionId(null)
       }
     },
     onError: (error) => {
@@ -593,18 +642,18 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
   )
 
   useEffect(() => {
-    if (!sessionsData || !activeSession || activeSessionIsOptimistic) return
+    if (
+      !sessionsData ||
+      !activeSession ||
+      activeSessionIsOptimistic ||
+      activeSessionRef.current !== activeSession
+    )
+      return
     if (sessions.some((session) => session.id === activeSession)) return
-    activeSessionRef.current = null
-    setActiveSession(null)
-  }, [activeSession, activeSessionIsOptimistic, sessions, sessionsData, setActiveSession])
+    resetConversation()
+  }, [activeSession, activeSessionIsOptimistic, resetConversation, sessions, sessionsData])
 
-  const sendQuestionMutation = useMutation<
-    SendQuestionResult,
-    unknown,
-    SendQuestionVariables,
-    SendQuestionContext
-  >({
+  const sendQuestionMutation = useMutation<SendQuestionResult, unknown, SendQuestionVariables>({
     mutationKey: ['assistant', 'send-turn', libraryId],
     scope: { id: `assistant:send-turn:${libraryScopeKey ?? 'none'}` },
     mutationFn: async (variables) => {
@@ -612,16 +661,24 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
       if (!sessionId) {
         const session = await queryApi.createSession(variables.workspaceId, variables.libraryId)
         sessionId = session.id
-        hydratedSessionRef.current = sessionId
-        setOptimisticSessionId(null)
+        variables.target.sessionId = sessionId
         const sessionItem: AssistantSessionListItem = {
           ...session,
           title: session.title || variables.questionText,
           turnCount: 1,
         }
-        if (libraryScopeRef.current === variables.requestScope) {
+        if (
+          libraryScopeRef.current === variables.requestScope &&
+          activeSessionRef.current === variables.optimisticSessionId
+        ) {
+          hydratedSessionRef.current = sessionId
           activeSessionRef.current = sessionId
           setActiveSession(sessionId)
+          setTranscript((current) =>
+            current.sessionId === variables.optimisticSessionId
+              ? { ...current, sessionId }
+              : current,
+          )
           setLocalPendingTurn((current) =>
             current?.pendingMessage.id === variables.pendingMessage.id
               ? { ...current, sessionId }
@@ -633,7 +690,6 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
         )
       }
 
-      let confirmedExecutionId: string | null = null
       const result = await queryApi.createTurnStream(
         sessionId,
         variables.questionText,
@@ -644,17 +700,17 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
           ) {
             return
           }
-          setMessages((current) =>
+          setMessagesFor(sessionId, (current) =>
             appendActivityToPendingMessage(
               current,
               variables.pendingMessage.id,
-              confirmedExecutionId,
+              variables.target.executionId,
               event,
             ),
           )
         },
         (executionId) => {
-          confirmedExecutionId = executionId
+          variables.target.executionId = executionId
           if (libraryScopeRef.current !== variables.requestScope) return
           setLocalPendingTurn((current) =>
             current?.pendingMessage.id === variables.pendingMessage.id
@@ -673,22 +729,13 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     onMutate: async (variables) => {
       trackEvent('query_submitted', { feature: 'assistant' })
       await queryClient.cancelQueries({ queryKey: variables.sessionsQueryKey })
-      const previousSessions = queryClient.getQueryData<QuerySessionListResponse>(
-        variables.sessionsQueryKey,
+      if (
+        libraryScopeRef.current !== variables.requestScope ||
+        activeSessionRef.current !== variables.existingSessionId
       )
-      const previousActiveSession = activeSessionRef.current
-      const previousMessages = messages
-
-      if (libraryScopeRef.current !== variables.requestScope) {
-        return {
-          previousActiveSession,
-          previousMessages,
-          previousSessions,
-        }
-      }
+        return
 
       if (variables.optimisticSessionId) {
-        setOptimisticSessionId(variables.optimisticSessionId)
         activeSessionRef.current = variables.optimisticSessionId
         setActiveSession(variables.optimisticSessionId)
         queryClient.setQueryData<QuerySessionListResponse>(variables.sessionsQueryKey, (current) =>
@@ -708,7 +755,11 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
         )
       }
 
-      setMessages((current) => [...current, variables.userMessage, variables.pendingMessage])
+      setMessagesFor(variables.existingSessionId ?? variables.optimisticSessionId, (current) => [
+        ...current,
+        variables.userMessage,
+        variables.pendingMessage,
+      ])
       setLocalPendingTurn({
         executionId: null,
         optimisticSessionId: variables.optimisticSessionId,
@@ -719,11 +770,6 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
         userMessage: variables.userMessage,
       })
       setRetryable(null)
-      return {
-        previousActiveSession,
-        previousMessages,
-        previousSessions,
-      }
     },
     onSuccess: async ({ pendingMessageId, result, sessionId }, variables) => {
       await queryClient.invalidateQueries({
@@ -735,7 +781,7 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
         libraryScopeRef.current === variables.requestScope &&
         activeSessionRef.current === sessionId
       ) {
-        setMessages((current) =>
+        setMessagesFor(sessionId, (current) =>
           applyTurnResultToMessages(
             current,
             pendingMessageId,
@@ -763,68 +809,65 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
         setRetryable(null)
       }
     },
-    onError: (err, variables, context) => {
+    onError: (err, variables) => {
       const failure = classifyAssistantFailure(err, t)
-      const inlineError = failure.inlineMessage
-      if (context) {
-        if (libraryScopeRef.current === variables.requestScope) {
-          const activeIsUnresolvedOptimistic =
-            variables.optimisticSessionId !== null &&
-            activeSessionRef.current === variables.optimisticSessionId
-          if (activeIsUnresolvedOptimistic) {
-            queryClient.setQueryData(variables.sessionsQueryKey, context.previousSessions)
-            setOptimisticSessionId(null)
-            activeSessionRef.current = context.previousActiveSession
-            setActiveSession(context.previousActiveSession)
-          }
-          const confirmedExecutionId =
-            localPendingTurn?.pendingMessage.id === variables.pendingMessage.id
-              ? localPendingTurn.executionId
-              : null
-          const confirmedReply = messages.find((message) =>
-            isPendingAssistantMessage(message, variables.pendingMessage.id, confirmedExecutionId),
-          )
-          setMessages((current) => {
-            const hasPendingMessage = current.some((message) =>
-              isPendingAssistantMessage(message, variables.pendingMessage.id, confirmedExecutionId),
-            )
-            if (!hasPendingMessage) {
-              // A turn the server never accepted rolls back; an accepted turn
-              // keeps the confirmed history, including messages from other tabs.
-              return confirmedExecutionId !== null ? current : context.previousMessages
-            }
-            return current.map((message) =>
-              isPendingAssistantMessage(message, variables.pendingMessage.id, confirmedExecutionId)
-                ? {
-                    ...message,
-                    content: inlineError,
-                  }
-                : message,
-            )
-          })
-          setRetryable(
-            failure.retryDiagnosis
-              ? { question: variables.questionText, diagnosis: failure.retryDiagnosis }
-              : null,
-          )
-          setLibraryContentUnavailable(failure.unusableLibrary)
-          setLocalPendingTurn((current) =>
-            current?.pendingMessage.id === variables.pendingMessage.id
-              ? {
-                  ...current,
-                  pendingMessage: confirmedReply
-                    ? { ...confirmedReply, content: inlineError }
-                    : {
-                        ...current.pendingMessage,
-                        content: inlineError,
-                      },
-                }
-              : current,
-          )
+      const { sessionId, executionId } = variables.target
+      const optimisticId = variables.optimisticSessionId
+      if (sessionId === null && optimisticId !== null) {
+        queryClient.setQueryData<QuerySessionListResponse>(variables.sessionsQueryKey, (current) =>
+          current ? withoutSession(current, optimisticId) : current,
+        )
+        if (
+          libraryScopeRef.current === variables.requestScope &&
+          activeSessionRef.current === optimisticId
+        ) {
+          resetConversation()
+          variables.onSessionCreateFailure?.(failure.inlineMessage)
         }
+        return
       }
-      // The failed turn itself carries the error and its retry action now;
-      // a global toast repeated the same sentence in a second surface.
+      if (
+        sessionId === null ||
+        libraryScopeRef.current !== variables.requestScope ||
+        activeSessionRef.current !== sessionId
+      )
+        return
+
+      const failedReply = (message: AssistantMessage): AssistantMessage => ({
+        ...message,
+        content: failure.failureCode ? '' : failure.inlineMessage,
+        pending: false,
+        ...(executionId ? { executionId } : {}),
+        ...(failure.outcomeUnconfirmed
+          ? { outcomeUnconfirmed: true }
+          : { failureCode: failure.failureCode ?? 'request_failed' }),
+      })
+      const pendingMessageId = variables.pendingMessage.id
+      const isOwnPending = (message: AssistantMessage) =>
+        matchesPendingAssistantMessage(message, pendingMessageId, executionId)
+      setMessagesFor(sessionId, (current) =>
+        current.map((message) => (isOwnPending(message) ? failedReply(message) : message)),
+      )
+      setLocalPendingTurn((current) =>
+        current?.pendingMessage.id === pendingMessageId
+          ? {
+              ...current,
+              pendingMessage: failedReply(messages.find(isOwnPending) ?? current.pendingMessage),
+            }
+          : current,
+      )
+      setRetryable(
+        failure.canRetry
+          ? {
+              sessionId,
+              requestScope: variables.requestScope,
+              pendingMessageId,
+              executionId,
+              question: variables.questionText,
+            }
+          : null,
+      )
+      setLibraryContentUnavailable(failure.unusableLibrary)
     },
     onSettled: async (_data, _err, variables) => {
       setScopeExecuting(variables ? variables.requestScope : libraryScopeRef.current, false)
@@ -844,33 +887,19 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
       const sessionExists = sessions.some(
         (candidate) => candidate.id === sessionId && candidate.libraryId === libraryId,
       )
-      if (!sessionExists) return
+      if (!sessionExists || activeSessionRef.current === sessionId) return
       activeSessionRef.current = sessionId
       setActiveSession(sessionId)
+      setLocalPendingTurn(null)
+      setRetryable(null)
     },
-    [isScopeExecuting, libraryId, sessions, setActiveSession],
+    [isScopeExecuting, libraryId, sessions, setActiveSession, setLocalPendingTurn, setRetryable],
   )
 
   const newSession = useCallback(() => {
     if (isScopeExecuting(libraryScopeRef.current)) return
-    activeSessionRef.current = null
-    setActiveSession(null)
-    setMessages([])
-    setLocalPendingTurn(null)
-    setRetryable(null)
-    setDebugContext(null)
-    setDebugError(null)
-    setDebugErrorExecutionId(null)
-  }, [
-    isScopeExecuting,
-    setActiveSession,
-    setDebugContext,
-    setDebugError,
-    setDebugErrorExecutionId,
-    setMessages,
-    setLocalPendingTurn,
-    setRetryable,
-  ])
+    resetConversation()
+  }, [isScopeExecuting, resetConversation])
 
   const openDebugFor = useCallback(
     async (executionId: string) => {
@@ -923,37 +952,47 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     [setDebugContext, setDebugError, setDebugErrorExecutionId, setDebugLoadingId, t],
   )
 
+  const canSend =
+    transcriptMatches &&
+    !sessionLoadError &&
+    !isExecuting &&
+    !sessionHasPendingAssistantTurn &&
+    (activeSession === null || sessions.some((session) => session.id === activeSession))
   const sendQuestion = useCallback(
-    (rawQuestion: string): boolean => {
+    (
+      rawQuestion: string,
+      { requiredSessionId, onSessionCreateFailure }: SendQuestionOptions = {},
+    ): boolean => {
       const questionText = rawQuestion.trim()
+      const currentSessionId = activeSessionRef.current
       if (
         !questionText ||
         !workspaceId ||
         !libraryId ||
         !libraryScopeKey ||
+        !canSend ||
+        currentSessionId !== activeSession ||
+        libraryScopeRef.current !== libraryScopeKey ||
         isScopeExecuting(libraryScopeKey) ||
-        sessionHasPendingAssistantTurn
+        (requiredSessionId !== undefined && requiredSessionId !== currentSessionId)
       ) {
         return false
       }
 
+      const existingSessionId = currentSessionId
       const requestScope = libraryScopeKey
       setScopeExecuting(requestScope, true)
       const now = Date.now()
       const pendingMessage = createPendingAssistantMessage(now)
-      const currentSessionId = activeSessionRef.current
-      const existingSessionId = sessions.some(
-        (session) => session.id === currentSessionId && session.libraryId === libraryId,
-      )
-        ? currentSessionId
-        : null
 
       mutateSendQuestion({
         existingSessionId,
         libraryId,
-        optimisticSessionId: existingSessionId ? null : `optimistic-session-${now}`,
+        optimisticSessionId: existingSessionId ? null : `${OPTIMISTIC_SESSION_PREFIX}${now}`,
+        onSessionCreateFailure,
         pendingMessage,
         questionText,
+        target: { sessionId: existingSessionId, executionId: null },
         requestScope,
         sessionsQueryKey: sessionsQueryOptions.queryKey,
         userMessage: createUserMessage(questionText, now),
@@ -963,28 +1002,29 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
       return true
     },
     [
+      activeSession,
+      canSend,
       isScopeExecuting,
       libraryId,
       libraryScopeKey,
       mutateSendQuestion,
-      sessionHasPendingAssistantTurn,
-      sessions,
       sessionsQueryOptions.queryKey,
       setScopeExecuting,
       workspaceId,
     ],
   )
 
-  const prepareRetry = useCallback(() => {
-    if (!retryable) return null
-    setRetryable(null)
-    return retryable.question
-  }, [retryable, setRetryable])
-
-  const latestEvidence = useMemo(() => latestEvidenceFromMessages(messages), [messages])
+  const retryQuestion = useCallback(
+    (messageId: string): boolean => {
+      if (!retryable || retryMessageId !== messageId) return false
+      return sendQuestion(retryable.question, { requiredSessionId: retryable.sessionId })
+    },
+    [retryMessageId, retryable, sendQuestion],
+  )
 
   return {
     activeSession,
+    canSend,
     debugContext,
     debugError,
     debugErrorExecutionId,
@@ -992,23 +1032,22 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     deleteSession,
     isExecuting: isExecuting || sessionHasPendingAssistantTurn,
     isSessionMutationPending: isRenameSessionPending || isDeleteSessionPending,
-    latestEvidence,
     libraryContentUnavailable,
-    messages,
+    messages: sessionLoadError ? EMPTY_MESSAGES : messages,
     newSession,
     openDebugFor,
-    prepareRetry,
     renameSession,
-    retryable,
+    retryMessageId: sessionLoadError ? null : retryMessageId,
+    retryQuestion,
     selectSession,
     sessionSearch,
+    sessionLoading: activeSession !== null && !transcriptMatches && !sessionLoadError,
+    sessionLoadError,
     sessionsError,
     sessionsLoading,
     sessions,
-    setDebugContext,
-    setDebugError,
-    setDebugErrorExecutionId,
     setSessionSearch,
+    refetchSession,
     refetchSessions,
     sendQuestion,
   }

@@ -198,6 +198,50 @@ pub enum SourceSliceFilter {
     ReleaseMarker,
 }
 
+/// Structural evidence the question requires beyond topical relevance.
+///
+/// The compiler sets this only when the wording asks whether something is
+/// current or finished, which exact version applies, or for a fact tied to a
+/// date. Retrieval uses it to admit dated/versioned evidence inside the
+/// existing per-document budget and verification uses it to refuse a factual
+/// answer that has no such evidence. It is a hint: it never asserts a fact.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceNeed {
+    /// The question needs no dated or versioned evidence (default).
+    #[default]
+    None,
+    /// The question asks whether something is current / still in effect.
+    CurrentState,
+    /// The question asks whether something is complete / finished.
+    Completion,
+    /// The question asks which specific version applies.
+    Version,
+    /// The question asks for a fact tied to an explicit date.
+    Date,
+}
+
+impl EvidenceNeed {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::CurrentState => "current_state",
+            Self::Completion => "completion",
+            Self::Version => "version",
+            Self::Date => "date",
+        }
+    }
+
+    /// `true` when the compiler requested structural dated/versioned evidence.
+    #[must_use]
+    pub const fn is_typed(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// Why the compiler is unsure and would prefer clarification from the user.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -395,6 +439,12 @@ pub struct QueryIR {
     #[serde(default)]
     pub source_slice: Option<SourceSliceSpec>,
 
+    /// Structural evidence the question needs. Selects which dated/versioned
+    /// chunk is admitted inside the existing per-document budget and lets the
+    /// verifier refuse a factual answer without it.
+    #[serde(default)]
+    pub evidence_need: EvidenceNeed,
+
     /// Self-contained search string for the retrieval lanes. When the
     /// current question already stands on its own this is the question
     /// verbatim; when it depends on prior turns (ellipsis, anaphora, a
@@ -444,6 +494,7 @@ impl QueryIR {
             conversation_refs: Vec::new(),
             needs_clarification: None,
             source_slice: None,
+            evidence_need: EvidenceNeed::None,
             retrieval_query: None,
             confidence: 0.9,
         }
@@ -651,7 +702,7 @@ mod tests;
 /// Current `QueryIR` cache discriminator. When compiler semantics change,
 /// obsolete cache rows are discarded instead of read through compatibility
 /// aliases or parallel cache generations.
-pub const QUERY_IR_SCHEMA_VERSION: u16 = 12;
+pub const QUERY_IR_SCHEMA_VERSION: u16 = 13;
 
 /// Maximum age of a Postgres-tier `query_ir_cache` row before it is
 /// treated as a miss. Redis already holds its own 24h hot tier; the

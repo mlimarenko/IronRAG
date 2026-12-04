@@ -33,6 +33,7 @@ pub(super) fn sample_ir_with_act(
         needs_clarification: needs_clarification
             .map(|reason| ClarificationSpec { reason, suggestion: String::new() }),
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence,
     }
@@ -192,5 +193,6 @@ pub(super) fn prepared_for_single_shot(query_ir: QueryIR) -> super::PreparedAnsw
         evidence_selection: None,
         query_ir,
         retrieval_spans: Vec::new(),
+        candidate_trace: Default::default(),
     }
 }

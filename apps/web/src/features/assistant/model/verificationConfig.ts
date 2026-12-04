@@ -1,5 +1,17 @@
 import type { TFunction } from 'i18next'
-import type { VerificationState } from '@/shared/types'
+import type { EvidenceBundle, VerificationState } from '@/shared/types'
+
+export function displayedVerificationState(
+  evidence: EvidenceBundle | undefined,
+): VerificationState | undefined {
+  if (
+    evidence?.verificationState === 'verified' &&
+    evidence.answerDisposition !== 'factual_ready'
+  ) {
+    return undefined
+  }
+  return evidence?.verificationState
+}
 
 export const VERIFICATION_TONE: Record<VerificationState, string> = {
   verified: 'verified',

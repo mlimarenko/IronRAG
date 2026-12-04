@@ -17,6 +17,42 @@ use opentelemetry::{
     metrics::{Counter, Gauge, Histogram, Meter},
 };
 
+use crate::domains::agent_runtime::RuntimeSurfaceKind;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueryExecutionKind {
+    Agent,
+    Grounded,
+}
+
+impl QueryExecutionKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Grounded => "grounded",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueryMetricContext {
+    pub surface: RuntimeSurfaceKind,
+    pub execution_kind: QueryExecutionKind,
+    pub child: bool,
+    pub follow_up: bool,
+}
+
+impl QueryMetricContext {
+    fn attributes(self) -> Vec<KeyValue> {
+        vec![
+            KeyValue::new("surface", self.surface.as_str()),
+            KeyValue::new("execution_kind", self.execution_kind.as_str()),
+            KeyValue::new("execution_scope", if self.child { "child" } else { "turn" }),
+            KeyValue::new("attempt", if self.follow_up { "follow_up" } else { "primary" }),
+        ]
+    }
+}
+
 /// Outcome of one terminal ingest attempt, as recorded by the finalizers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngestOutcome {
@@ -223,6 +259,10 @@ struct Metrics {
     db_pool_connections: Gauge<u64>,
     query_turns: Counter<u64>,
     query_turn_duration: Histogram<f64>,
+    query_executions: Counter<u64>,
+    query_execution_duration: Histogram<f64>,
+    query_stages: Counter<u64>,
+    query_stage_duration: Histogram<f64>,
 }
 
 /// The meters one process needs, grouped so [`Metrics::new`] keeps a stable
@@ -340,12 +380,36 @@ impl Metrics {
                 .build(),
             query_turns: query_meter
                 .u64_counter("ironrag.query.turns")
-                .with_description("Completed query turns by surface")
+                .with_description("Outermost query turns, including failed and canceled turns")
                 .with_unit("{turn}")
                 .build(),
             query_turn_duration: query_meter
                 .f64_histogram("ironrag.query.turn_duration")
-                .with_description("Wall-clock duration of a completed query turn")
+                .with_description("Outermost query wall time including admission, never child time")
+                .with_unit("s")
+                .build(),
+            query_executions: query_meter
+                .u64_counter("ironrag.query.executions")
+                .with_description("Query executions split by turn/child, attempt and reuse")
+                .with_unit("{execution}")
+                .build(),
+            query_execution_duration: query_meter
+                .f64_histogram("ironrag.query.execution_duration")
+                .with_description(
+                    "Inclusive execution wall time; parent and child are not additive",
+                )
+                .with_unit("s")
+                .build(),
+            query_stages: query_meter
+                .u64_counter("ironrag.query.stages")
+                .with_description("Query stage observations, including denied and canceled stages")
+                .with_unit("{stage}")
+                .build(),
+            query_stage_duration: query_meter
+                .f64_histogram("ironrag.query.stage_duration")
+                .with_description(
+                    "Inclusive stage intervals; SQL, stages and executions are not additive",
+                )
                 .with_unit("s")
                 .build(),
         }
@@ -491,12 +555,84 @@ impl Metrics {
         );
     }
 
-    fn record_query_turn(&self, surface: &str, duration_seconds: f64) {
-        let surface = sanitize_label(surface);
-        self.query_turns.add(1, &[KeyValue::new("surface", surface.clone())]);
-        if duration_seconds.is_finite() && duration_seconds >= 0.0 {
-            self.query_turn_duration.record(duration_seconds, &[KeyValue::new("surface", surface)]);
+    fn record_query_execution(
+        &self,
+        context: QueryMetricContext,
+        outcome: &'static str,
+        replayed: bool,
+        duration_seconds: f64,
+    ) {
+        let mut attributes = context.attributes();
+        attributes.push(KeyValue::new("outcome", query_outcome_label(outcome)));
+        attributes.push(KeyValue::new("reuse", if replayed { "result_cache" } else { "none" }));
+        self.query_executions.add(1, &attributes);
+        if !context.child {
+            self.query_turns.add(1, &attributes);
         }
+        if duration_seconds.is_finite() && duration_seconds >= 0.0 {
+            self.query_execution_duration.record(duration_seconds, &attributes);
+            if !context.child {
+                self.query_turn_duration.record(duration_seconds, &attributes);
+            }
+        }
+    }
+
+    fn record_query_stage(
+        &self,
+        context: QueryMetricContext,
+        stage: &'static str,
+        outcome: &'static str,
+        duration_seconds: Option<f64>,
+    ) {
+        let mut attributes = context.attributes();
+        attributes.push(KeyValue::new("stage", query_stage_label(stage)));
+        attributes.push(KeyValue::new("outcome", query_outcome_label(outcome)));
+        self.query_stages.add(1, &attributes);
+        if let Some(seconds) = duration_seconds.filter(|value| value.is_finite() && *value >= 0.0) {
+            self.query_stage_duration.record(seconds, &attributes);
+        }
+    }
+}
+
+fn query_outcome_label(outcome: &str) -> &'static str {
+    match outcome {
+        "completed" => "completed",
+        "returned" => "returned",
+        "not_dispatched" => "not_dispatched",
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        "admitted" => "admitted",
+        "queue_full" => "queue_full",
+        "timeout" => "timeout",
+        "closed" => "closed",
+        "denied" => "denied",
+        _ => "other",
+    }
+}
+
+fn query_stage_label(stage: &str) -> &'static str {
+    match stage {
+        "admission" => "admission",
+        "accept" => "accept",
+        "retrieve" => "retrieve",
+        "compile" => "compile",
+        "plan" => "plan",
+        "rerank" => "rerank",
+        "recovery" => "recovery",
+        "answer" => "answer",
+        "model_generate" => "model_generate",
+        "model_verify" => "model_verify",
+        "model_compile" => "model_compile",
+        "verify" => "verify",
+        "assembling_context" => "assembling_context",
+        "extract_graph" => "extract_graph",
+        "structured_preparation" => "structured_preparation",
+        "technical_fact_extraction" => "technical_fact_extraction",
+        "persist" => "persist",
+        "sql" => "sql",
+        "cache_wait" => "cache_wait",
+        "mcp_call" => "mcp_call",
+        _ => "other",
     }
 }
 
@@ -601,10 +737,22 @@ pub fn record_db_pool_connections(pool: &str, state: &str, count: u64) {
     metrics().record_db_pool_connections(pool, state, count);
 }
 
-/// Records one completed query turn and its end-to-end duration. `surface` is
-/// the bounded turn surface (`agent` or `grounded`).
-pub fn record_query_turn(surface: &str, duration_seconds: f64) {
-    metrics().record_query_turn(surface, duration_seconds);
+pub(crate) fn record_query_execution(
+    context: QueryMetricContext,
+    outcome: &'static str,
+    replayed: bool,
+    duration_seconds: f64,
+) {
+    metrics().record_query_execution(context, outcome, replayed, duration_seconds);
+}
+
+pub(crate) fn record_query_stage(
+    context: QueryMetricContext,
+    stage: &'static str,
+    outcome: &'static str,
+    duration_seconds: Option<f64>,
+) {
+    metrics().record_query_stage(context, stage, outcome, duration_seconds);
 }
 
 #[cfg(test)]
@@ -888,15 +1036,111 @@ mod tests {
     }
 
     #[test]
-    fn query_turn_records_surface_and_duration() {
+    fn query_turn_counts_outer_turn_once_and_keeps_children_separate() {
         let (provider, exporter, metrics) = test_fixture();
-        metrics.record_query_turn("grounded", 2.5);
+        let mut context = QueryMetricContext {
+            surface: RuntimeSurfaceKind::Ui,
+            execution_kind: QueryExecutionKind::Agent,
+            child: false,
+            follow_up: false,
+        };
+        metrics.record_query_execution(context, "completed", false, 2.5);
+        context.execution_kind = QueryExecutionKind::Grounded;
+        context.child = true;
+        metrics.record_query_execution(context, "completed", false, 1.0);
+        context.follow_up = true;
+        metrics.record_query_execution(context, "completed", true, 0.1);
         let points = collect(&provider, &exporter);
-        assert_eq!(find(&points, "ironrag.query.turns", "surface", "grounded").value, 1.0);
+        assert_eq!(find(&points, "ironrag.query.turns", "surface", "ui").value, 1.0);
         assert_eq!(
-            find(&points, "ironrag.query.turn_duration", "surface", "grounded").value,
+            find(&points, "ironrag.query.turn_duration", "surface", "ui").value,
             1.0,
             "one histogram observation"
+        );
+        assert_eq!(
+            points.iter().filter(|point| point.name == "ironrag.query.executions").count(),
+            3
+        );
+        let replay = find(&points, "ironrag.query.executions", "reuse", "result_cache");
+        assert!(replay.attributes.contains(&("attempt".into(), "follow_up".into())));
+        assert!(replay.attributes.contains(&("execution_scope".into(), "child".into())));
+    }
+
+    #[test]
+    fn query_stage_missing_duration_is_not_a_zero_latency_sample() {
+        let (provider, exporter, metrics) = test_fixture();
+        let context = QueryMetricContext {
+            surface: RuntimeSurfaceKind::Mcp,
+            execution_kind: QueryExecutionKind::Grounded,
+            child: false,
+            follow_up: false,
+        };
+        metrics.record_query_stage(context, "retrieve", "denied", None);
+        metrics.record_query_stage(context, "answer", "failed", Some(f64::NAN));
+        metrics.record_query_stage(context, "private-stage-sentinel", "private-error", Some(-1.0));
+        let points = collect(&provider, &exporter);
+        assert!(points.iter().all(|point| point.name != "ironrag.query.stage_duration"));
+        assert_eq!(find(&points, "ironrag.query.stages", "stage", "retrieve").value, 1.0);
+        assert!(points.iter().flat_map(|point| &point.attributes).all(|(key, value)| {
+            ["surface", "execution_kind", "execution_scope", "attempt", "stage", "outcome"]
+                .contains(&key.as_str())
+                && !value.contains("private")
+        }));
+    }
+
+    #[test]
+    fn query_model_intervals_preserve_return_and_cancellation_as_different_outcomes() {
+        let (provider, exporter, metrics) = test_fixture();
+        let context = QueryMetricContext {
+            surface: RuntimeSurfaceKind::Mcp,
+            execution_kind: QueryExecutionKind::Grounded,
+            child: false,
+            follow_up: true,
+        };
+        metrics.record_query_stage(context, "model_generate", "returned", Some(0.007));
+        metrics.record_query_stage(context, "model_verify", "cancelled", Some(0.013));
+        metrics.record_query_stage(context, "model_verify", "not_dispatched", None);
+        let points = collect(&provider, &exporter);
+        let generation = find(&points, "ironrag.query.stage_duration", "stage", "model_generate");
+        let verification = find(&points, "ironrag.query.stage_duration", "stage", "model_verify");
+        assert_eq!(generation.value, 1.0);
+        assert_eq!(verification.value, 1.0);
+        assert!(generation.attributes.contains(&("outcome".into(), "returned".into())));
+        assert!(verification.attributes.contains(&("outcome".into(), "cancelled".into())));
+        assert!(verification.attributes.contains(&("attempt".into(), "follow_up".into())));
+        assert_eq!(find(&points, "ironrag.query.stages", "outcome", "not_dispatched").value, 1.0);
+        assert!(
+            points.iter().filter(|point| point.name == "ironrag.query.stage_duration").all(
+                |point| !point.attributes.contains(&("outcome".into(), "not_dispatched".into()))
+            )
+        );
+    }
+
+    #[test]
+    fn query_runtime_extraction_stages_remain_distinct_in_exported_metrics() {
+        let (provider, exporter, metrics) = test_fixture();
+        let context = QueryMetricContext {
+            surface: RuntimeSurfaceKind::Mcp,
+            execution_kind: QueryExecutionKind::Grounded,
+            child: false,
+            follow_up: false,
+        };
+        let stages = ["extract_graph", "structured_preparation", "technical_fact_extraction"];
+        for stage in stages {
+            metrics.record_query_stage(context, stage, "completed", Some(0.01));
+        }
+        metrics.record_query_stage(context, "private-stage-sentinel", "failed", None);
+        let points = collect(&provider, &exporter);
+        for stage in stages {
+            assert_eq!(find(&points, "ironrag.query.stage_duration", "stage", stage).value, 1.0);
+            assert_eq!(find(&points, "ironrag.query.stages", "stage", stage).value, 1.0);
+        }
+        assert_eq!(find(&points, "ironrag.query.stages", "stage", "other").value, 1.0);
+        assert!(
+            !points
+                .iter()
+                .flat_map(|point| &point.attributes)
+                .any(|(_, value)| value.contains("private"))
         );
     }
 

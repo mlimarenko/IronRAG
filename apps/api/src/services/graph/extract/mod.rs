@@ -850,7 +850,7 @@ async fn seed_graph_extract_runtime_session(
 
     state
         .agent_runtime
-        .seed_and_persist_session(&state.persistence.postgres, &runtime_request)
+        .seed_and_persist_session(&state.persistence.postgres, &runtime_request, None)
         .await
 }
 

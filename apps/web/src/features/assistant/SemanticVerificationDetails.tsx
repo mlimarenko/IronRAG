@@ -1,15 +1,20 @@
 import { useId } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate } from 'react-router-dom'
-
 import type {
   SemanticEvidenceLink,
   SemanticMissingCaveat,
   SemanticVerificationReport,
 } from '@/shared/api/generated'
+import type { EvidenceBundle } from '@/shared/types'
 import { Badge, Button } from '@/shared/ui'
+import { downloadSourceRevision, hasSourceRevision } from './sourceRevision'
 
-type ReportProps = Readonly<{ report: SemanticVerificationReport }>
+type ReportProps = Readonly<{
+  report: SemanticVerificationReport
+  segments: Readonly<EvidenceBundle['segmentRefs']>
+}>
+
+type DetailsProps = ReportProps & Readonly<{ showTitle?: boolean }>
 
 // The API bounds each caveat's own evidence but not the caveat list, so two
 // caveats may share a description or an entire payload. The identity covers
@@ -30,13 +35,24 @@ function keyedCaveats(caveats: readonly SemanticMissingCaveat[]) {
 function SourceQuotes({
   evidence,
   report,
+  segments,
 }: ReportProps & Readonly<{ evidence: SemanticEvidenceLink[] }>) {
   const { t } = useTranslation()
-  const navigate = useNavigate()
   return (
     <ul className="semantic-quotes">
       {evidence.map((link) => {
         const source = report.sources.find((entry) => entry.sourceId === link.sourceId)
+        const hasStoredRevision =
+          source &&
+          typeof source.documentId === 'string' &&
+          typeof source.documentRevisionId === 'string' &&
+          hasSourceRevision(source.documentId, source.documentRevisionId) &&
+          segments.some(
+            (segment) =>
+              segment.documentId === source.documentId &&
+              segment.revisionId === source.documentRevisionId &&
+              segment.sourceAccess?.kind === 'stored_document',
+          )
         return (
           <li key={`${link.sourceId}:${link.span.start}:${link.span.end}`}>
             <blockquote
@@ -48,14 +64,21 @@ function SourceQuotes({
             {source ? (
               <>
                 <Badge>{t(`assistant.semantic.scope.${source.scope}`)}</Badge>
-                <Button
-                  variant="ghost"
-                  onClick={() =>
-                    navigate(`/documents?documentId=${encodeURIComponent(source.documentId)}`)
-                  }
-                >
-                  {t('assistant.openSourceDocument')}
-                </Button>
+                {hasStoredRevision ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() =>
+                      void downloadSourceRevision(
+                        source.documentId,
+                        source.documentRevisionId,
+                        t('documents.revisionDownloadFailed'),
+                      )
+                    }
+                  >
+                    {t('assistant.semantic.downloadRevision')}
+                  </Button>
+                ) : null}
               </>
             ) : null}
           </li>
@@ -65,7 +88,7 @@ function SourceQuotes({
   )
 }
 
-export function SemanticVerificationDetails({ report }: ReportProps) {
+export function SemanticVerificationDetails({ report, segments, showTitle = true }: DetailsProps) {
   const { t } = useTranslation()
   const headingId = useId()
   const { outcome } = report
@@ -75,8 +98,8 @@ export function SemanticVerificationDetails({ report }: ReportProps) {
   const caveats = keyedCaveats(assessment?.missingCaveats ?? [])
 
   return (
-    <section className="semantic-verification" aria-labelledby={headingId}>
-      <h3 id={headingId}>{t('assistant.semantic.title')}</h3>
+    <section className="semantic-verification" aria-labelledby={showTitle ? headingId : undefined}>
+      {showTitle ? <h3 id={headingId}>{t('assistant.semantic.title')}</h3> : null}
       <p className="semantic-context">
         {t(`assistant.semantic.${differentCandidate ? 'checkedCandidate' : 'checkedAnswer'}`)}
       </p>
@@ -111,7 +134,7 @@ export function SemanticVerificationDetails({ report }: ReportProps) {
               {caveats.map(({ caveat, key }) => (
                 <article key={key}>
                   <p className="semantic-exact-text">{caveat.description}</p>
-                  <SourceQuotes evidence={caveat.evidence} report={report} />
+                  <SourceQuotes evidence={caveat.evidence} report={report} segments={segments} />
                 </article>
               ))}
             </div>
@@ -137,7 +160,9 @@ export function SemanticVerificationDetails({ report }: ReportProps) {
                 {verdict?.assertsDocumentAbsence ? (
                   <p>{t('assistant.semantic.assertsAbsence')}</p>
                 ) : null}
-                {verdict ? <SourceQuotes evidence={verdict.evidence} report={report} /> : null}
+                {verdict ? (
+                  <SourceQuotes evidence={verdict.evidence} report={report} segments={segments} />
+                ) : null}
               </details>
             )
           })}

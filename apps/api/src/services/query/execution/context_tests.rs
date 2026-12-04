@@ -43,6 +43,7 @@ fn source_slice_ir(direction: SourceSliceDirection, count: u16) -> QueryIR {
             count: Some(count),
             filter: SourceSliceFilter::None,
         }),
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }
@@ -72,6 +73,7 @@ fn general_ir() -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }
@@ -94,6 +96,7 @@ fn entity_ir() -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }
@@ -116,6 +119,7 @@ fn inventory_entity_ir(target_label: &str) -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }
@@ -135,6 +139,7 @@ fn library_inventory_ir() -> QueryIR {
         conversation_refs: Vec::new(),
         needs_clarification: None,
         source_slice: None,
+        evidence_need: Default::default(),
         retrieval_query: None,
         confidence: 0.9,
     }

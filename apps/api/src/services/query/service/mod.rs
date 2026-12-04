@@ -204,6 +204,14 @@ pub struct ExecuteConversationTurnCommand {
     pub include_debug: bool,
 }
 
+/// Server-selected lineage of a grounded turn. The MCP repair variant can only
+/// be constructed from a committed admission.
+pub enum GroundedAnswerOrigin {
+    Primary,
+    UiChild(Uuid),
+    McpRepair(crate::infra::repositories::runtime_repository::mcp_repair::McpRepairAdmission),
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryTurnExecutionResult {
     pub conversation: QueryConversation,

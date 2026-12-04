@@ -18,6 +18,8 @@ use crate::{
 
 use crate::infra::knowledge_plane::BundleStateUpdate;
 
+use super::retrieve::{explicit_calendar_dates, text_satisfies_evidence_need};
+
 use super::{
     answer_kind::AnswerKind,
     types::{AuthoritativeAnswerEvidence, RuntimeAnswerVerification, RuntimeMatchedChunk},
@@ -86,6 +88,8 @@ pub(crate) fn verify_answer_against_authoritative_evidence(
     let answer_is_verbatim_grounded =
         answer_is_verbatim_supported_by_corpus(answer, &corpora.boundary);
     let has_intent_mismatch = append_intent_warning(answer, intent_profile, &mut result.warnings);
+    let has_evidence_need_mismatch =
+        append_evidence_need_warning(intent_profile, chunks, &mut result.warnings);
     let has_variant_coverage_mismatch =
         append_variant_warning(answer, intent_profile, evidence, chunks, &mut result.warnings);
     let has_unsupported_literals =
@@ -98,6 +102,7 @@ pub(crate) fn verify_answer_against_authoritative_evidence(
         has_conflicting_evidence,
         answer_is_verbatim_grounded,
         has_intent_mismatch,
+        has_evidence_need_mismatch,
         has_variant_coverage_mismatch,
         verified_literal_count: result.verified_literal_count,
     };
@@ -299,6 +304,79 @@ fn append_variant_warning(
     has_mismatch
 }
 
+/// Typed evidence-need check over the admitted chunks. `true` when the
+/// compiled need is typed and no admitted chunk carries the structural
+/// evidence it asks for; that warning blocks a factual answer at every level.
+fn append_evidence_need_warning(
+    intent_profile: &QueryIntentProfile,
+    chunks: &[RuntimeMatchedChunk],
+    warnings: &mut Vec<QueryVerificationWarning>,
+) -> bool {
+    let evidence_need = intent_profile.evidence_need;
+    if !evidence_need.is_typed() {
+        return false;
+    }
+    let evidence_need_met = chunks
+        .iter()
+        .any(|chunk| text_satisfies_evidence_need(evidence_need, &[], &chunk.source_text));
+    let requires_semantic_confirmation = matches!(
+        evidence_need,
+        crate::domains::query_ir::EvidenceNeed::Completion
+            | crate::domains::query_ir::EvidenceNeed::CurrentState
+    );
+    if !evidence_need_met {
+        warnings.push(verification_warning(
+            "evidence_need_unmet",
+            format!(
+                "Selected evidence does not satisfy the compiled evidence need `{}`.",
+                evidence_need.as_str()
+            ),
+        ));
+    } else if requires_semantic_confirmation {
+        warnings.push(verification_warning(
+            "semantic_evidence_need_unverified",
+            format!(
+                "A calendar date alone does not confirm `{}` without semantic verification.",
+                evidence_need.as_str()
+            ),
+        ));
+    }
+    append_evidence_temporal_ambiguity_warning(chunks, warnings);
+    tracing::info!(
+        target: "ironrag::query_verify",
+        stage = "verification.evidence_need",
+        evidence_need = evidence_need.as_str(),
+        evidence_need_met,
+        requires_semantic_confirmation,
+        "typed evidence need assessed"
+    );
+    !evidence_need_met || requires_semantic_confirmation
+}
+
+/// One document whose admitted chunks carry several explicit calendar dates
+/// leaves the temporal ordering of the evidence ambiguous.
+fn append_evidence_temporal_ambiguity_warning(
+    chunks: &[RuntimeMatchedChunk],
+    warnings: &mut Vec<QueryVerificationWarning>,
+) {
+    let mut dates_by_document = HashMap::<Uuid, HashSet<chrono::NaiveDate>>::new();
+    for chunk in chunks {
+        for date in explicit_calendar_dates(&chunk.source_text) {
+            dates_by_document.entry(chunk.document_id).or_default().insert(date);
+        }
+    }
+    let distinct_date_count =
+        dates_by_document.values().map(HashSet::len).filter(|count| *count >= 2).max();
+    if let Some(distinct_date_count) = distinct_date_count {
+        warnings.push(verification_warning(
+            "evidence_temporal_ambiguity",
+            format!(
+                "Admitted evidence for one document carries {distinct_date_count} distinct explicit dates."
+            ),
+        ));
+    }
+}
+
 /// Verification signals derived from an answer and its evidence, in the order
 /// the semantic-warning and state ladders consume them.
 #[derive(Clone, Copy)]
@@ -308,6 +386,7 @@ struct VerificationSignals {
     has_conflicting_evidence: bool,
     answer_is_verbatim_grounded: bool,
     has_intent_mismatch: bool,
+    has_evidence_need_mismatch: bool,
     has_variant_coverage_mismatch: bool,
     verified_literal_count: usize,
 }
@@ -352,6 +431,7 @@ fn final_verification_state(signals: &VerificationSignals) -> QueryVerificationS
         has_conflicting_evidence,
         answer_is_verbatim_grounded,
         has_intent_mismatch,
+        has_evidence_need_mismatch,
         has_variant_coverage_mismatch,
         verified_literal_count,
     } = *signals;
@@ -359,7 +439,10 @@ fn final_verification_state(signals: &VerificationSignals) -> QueryVerificationS
         QueryVerificationState::InsufficientEvidence
     } else if has_conflicting_evidence {
         QueryVerificationState::Conflicting
-    } else if answer_is_verbatim_grounded && !has_intent_mismatch && !has_variant_coverage_mismatch
+    } else if answer_is_verbatim_grounded
+        && !has_intent_mismatch
+        && !has_evidence_need_mismatch
+        && !has_variant_coverage_mismatch
     {
         QueryVerificationState::Verified
     } else if verified_literal_count > 0

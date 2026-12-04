@@ -4,6 +4,7 @@ import type { TFunction } from 'i18next'
 import { toast } from 'sonner'
 
 import { documentsApi, queries } from '@/shared/api'
+import { downloadBlob } from '@/shared/lib/downloadBlob'
 import type { DocumentItem } from '@/shared/types'
 
 type Section = 'pipeline' | 'revisions' | 'segments' | 'facts'
@@ -121,19 +122,14 @@ export function useDocumentInspectorController(input: Input) {
       if (!id || !input.document) return
       try {
         const blob = await documentsApi.getSourceBlob(id, revision?.id)
-        const href = URL.createObjectURL(blob)
-        const anchor = window.document.createElement('a')
-        anchor.href = href
         // An absent publication name must not be reconstructed from identity.
-        // Empty download attribute delegates the saved name to the browser.
-        anchor.setAttribute('download', '')
-        if (input.document.fileName !== null) {
-          anchor.download = revision
-            ? revisionFileName(input.document.fileName, revision.revisionNumber)
-            : input.document.fileName
-        }
-        anchor.click()
-        URL.revokeObjectURL(href)
+        const fileName = input.document.fileName
+        downloadBlob(
+          blob,
+          fileName !== null && revision
+            ? revisionFileName(fileName, revision.revisionNumber)
+            : (fileName ?? ''),
+        )
       } catch {
         const fallback = revision
           ? input.t('documents.revisionDownloadFailed')

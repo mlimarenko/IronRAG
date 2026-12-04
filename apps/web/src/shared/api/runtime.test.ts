@@ -1,14 +1,18 @@
-import { QueryClient } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryObserver } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
   ApiError,
+  createAppQueryClient,
+  installQueryErrorStatusInterceptor,
+  isDeniedQueryError,
   ResponseContractError,
   getApiProblem,
   retryContractViolation,
   unwrap,
   validateQueryResponse,
 } from './runtime'
+import { createClient, createConfig } from './generated/client'
 
 describe('validated query responses', () => {
   it('keeps malformed data out of the cache and recovers with the original wire value', async () => {
@@ -52,6 +56,212 @@ describe('validated query responses', () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 
     await expect(client.fetchQuery(options)).rejects.toBe(typed)
+    client.clear()
+  })
+})
+
+describe('query denial', () => {
+  it('discards a local cache write made during the currently denied fetch', async () => {
+    const client = createAppQueryClient()
+    const queryKey = ['local-update'] as const
+    client.setQueryData(queryKey, 'warm')
+    let deny!: (error: unknown) => void
+    const observer = new QueryObserver(client, {
+      queryKey,
+      queryFn: () =>
+        new Promise<string>((_, reject) => {
+          deny = reject
+        }),
+    })
+    const notifications: Array<{ status: string; data: unknown }> = []
+    const unsubscribe = observer.subscribe((result) => {
+      notifications.push({ status: result.status, data: result.data })
+    })
+    const pending = observer.refetch()
+    client.setQueryData(queryKey, 'local update')
+    deny(new ApiError(403, { status: 403 }))
+    await pending
+    expect(client.getQueryData(queryKey)).toBeUndefined()
+    expect(observer.getCurrentResult().data).toBeUndefined()
+    expect(notifications.filter((result) => result.status === 'error')).toEqual([
+      { status: 'error', data: undefined },
+    ])
+    unsubscribe()
+    client.clear()
+  })
+
+  it('never notifies an observer of a denial with warm data', async () => {
+    const client = createAppQueryClient()
+    const queryKey = ['observed'] as const
+    client.setQueryData(queryKey, 'secret')
+    const observer = new QueryObserver(client, {
+      queryKey,
+      queryFn: async () => {
+        throw new ApiError(403, { status: 403 })
+      },
+    })
+    const notifications: Array<{ status: string; data: unknown }> = []
+    const unsubscribe = observer.subscribe((result) => {
+      notifications.push({ status: result.status, data: result.data })
+    })
+    await observer.refetch()
+    expect(notifications.filter((result) => result.status === 'error')).toEqual([
+      { status: 'error', data: undefined },
+    ])
+    unsubscribe()
+    client.clear()
+  })
+
+  it.each([401, 403])('classifies a non-JSON HTTP %i denial', async (status) => {
+    for (const body of ['', 'denied']) {
+      const client = createClient(
+        createConfig({
+          baseUrl: 'https://example.test',
+          fetch: async () => new Response(body, { status }),
+        }),
+      )
+      installQueryErrorStatusInterceptor(client)
+      const error = await client
+        .get({ url: '/test', throwOnError: true })
+        .catch((value: unknown) => value)
+      expect(error).toBeInstanceOf(ApiError)
+      expect(isDeniedQueryError(error)).toBe(true)
+    }
+  })
+
+  it('discards a warm generated read on a plain-text HTTP denial without retry', async () => {
+    const fetch = vi.fn(async () => new Response('denied', { status: 403 }))
+    const transport = createClient(createConfig({ baseUrl: 'https://example.test', fetch }))
+    installQueryErrorStatusInterceptor(transport)
+    const client = createAppQueryClient()
+    const queryKey = ['generated-denial'] as const
+    client.setQueryData(queryKey, 'secret')
+    const observer = new QueryObserver(client, {
+      queryKey,
+      queryFn: () => transport.get({ url: '/test', throwOnError: true }),
+    })
+    const errors: unknown[] = []
+    const unsubscribe = observer.subscribe((result) => {
+      if (result.isError) errors.push(result.data)
+    })
+    await observer.refetch()
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(errors).toEqual([undefined])
+    expect(client.getQueryData(queryKey)).toBeUndefined()
+    unsubscribe()
+    client.clear()
+  })
+
+  it('does not erase a newer success after an old cancelled request denies', async () => {
+    const client = createAppQueryClient()
+    const queryKey = ['race'] as const
+    client.setQueryData(queryKey, 'old')
+    let rejectOld!: (error: unknown) => void
+    let resolveNew!: (value: string) => void
+    const request = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((_, reject) => {
+            rejectOld = reject
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveNew = resolve
+          }),
+      )
+    const observer = new QueryObserver(client, { queryKey, queryFn: request })
+    const unsubscribe = observer.subscribe(() => {})
+    const first = observer.refetch()
+    const second = observer.refetch()
+    resolveNew('new')
+    await second
+    rejectOld(new ApiError(403, { status: 403 }))
+    await first
+    await Promise.resolve()
+    expect(client.getQueryData(queryKey)).toBe('new')
+    unsubscribe()
+    client.clear()
+  })
+
+  it('does not erase warm data when a cancelled fetch denies while its replacement is running', async () => {
+    const client = createAppQueryClient()
+    const queryKey = ['in-flight-race'] as const
+    client.setQueryData(queryKey, 'warm')
+    let rejectOld!: (error: unknown) => void
+    let resolveNew!: (value: string) => void
+    const request = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((_, reject) => {
+            rejectOld = reject
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveNew = resolve
+          }),
+      )
+    const observer = new QueryObserver(client, { queryKey, queryFn: request })
+    const unsubscribe = observer.subscribe(() => {})
+    const first = observer.refetch()
+    const second = observer.refetch()
+    rejectOld(new ApiError(403, { status: 403 }))
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(client.getQueryData(queryKey)).toBe('warm')
+    resolveNew('new')
+    await second
+    await first
+    unsubscribe()
+    client.clear()
+  })
+
+  it('keeps the default online-only fetch behavior', async () => {
+    const client = createAppQueryClient()
+    client.mount()
+    onlineManager.setOnline(false)
+    try {
+      const request = vi.fn().mockResolvedValue('available')
+      const pending = client.fetchQuery({ queryKey: ['offline'], queryFn: request })
+      expect(client.getQueryState(['offline'])?.fetchStatus).toBe('paused')
+      expect(request).not.toHaveBeenCalled()
+      onlineManager.setOnline(true)
+      await expect(pending).resolves.toBe('available')
+    } finally {
+      onlineManager.setOnline(true)
+      client.unmount()
+      client.clear()
+    }
+  })
+  it('uses the HTTP status without changing the generated problem body', async () => {
+    const client = createClient(
+      createConfig({
+        baseUrl: 'https://example.test',
+        fetch: async () => Response.json({ status: 403, code: 'forbidden' }, { status: 503 }),
+      }),
+    )
+    installQueryErrorStatusInterceptor(client)
+    const result = await client.get({ url: '/test' })
+    expect(result.error).toEqual({ status: 403, code: 'forbidden' })
+    expect(isDeniedQueryError(result.error)).toBe(false)
+    expect(isDeniedQueryError(new ApiError(403, { status: 403 }))).toBe(true)
+  })
+
+  it('retains warm data and retries a transient failure once', async () => {
+    const client = createAppQueryClient()
+    const queryKey = ['transient'] as const
+    client.setQueryData(queryKey, 'visible')
+    const request = vi.fn().mockRejectedValue(new Error('offline'))
+    await expect(
+      client.fetchQuery({ queryKey, queryFn: request, staleTime: 0, retryDelay: 0 }),
+    ).rejects.toThrow('offline')
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(client.getQueryData(queryKey)).toBe('visible')
     client.clear()
   })
 })

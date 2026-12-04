@@ -7,13 +7,14 @@ the structured contract.
 
 ## Log field contract
 
-Every record exported through OpenTelemetry carries:
+OpenTelemetry records use the following resource and correlation fields:
 
 | Field | Meaning |
 | --- | --- |
 | `severity_text` / `severity_number` | The `tracing` level (`INFO`, `WARN`, `ERROR`, ...). |
 | `service.name` | `ironrag-api` or `ironrag-worker`. |
-| `service.version` | The release the process runs (`0.6.0` at the time of writing). |
+| `service.version` | The baked `APP_VERSION`, normalized by the same owner as `/v1/version`. Absent when the binary has no build identity. |
+| `ironrag.build.identity` | `identified` or `unidentified`. Runtime resource attributes cannot override the baked version. |
 | `deployment.environment.name` | The deployment environment. |
 | `service.instance.id` | The process instance identity. |
 | `request_id` | The request correlation id, also returned in `x-request-id`. |
@@ -34,6 +35,60 @@ ingest worker runs one `ingest.job` span per leased attempt with
 `ingest.job.id`, `ingest.job.kind`, `ingest.attempt.id`, `stage`, `run_id` (when
 the job kind resolves a run) and the workspace/library identity, so nested
 stage, provider and vector-DB records are joinable to that attempt.
+
+## Query intervals
+
+`ironrag.query.turns` and `ironrag.query.turn_duration` count the outermost
+service turn, including admission, failures and cancellation. A UI turn's
+grounded children do not increment these instruments. A result-cache replay
+does increment them because it completes a new request without new retrieval.
+
+`ironrag.query.executions` and `ironrag.query.execution_duration` include child
+executions. Their bounded labels distinguish `surface`, `execution_kind`
+(`agent` or `grounded`), `execution_scope` (`turn` or `child`), `attempt`
+(`primary` or `follow_up`), `outcome`, and `reuse` (`none` or `result_cache`).
+`follow_up` means `sequenceAttempt=1`, covering either a repair or a transient
+retry. It does not assert that new retrieval or provider work occurred.
+
+`ironrag.query.stages` and `ironrag.query.stage_duration` add a bounded `stage`
+label. The intervals cover admission, request preparation (`accept`), cache
+coordination, runtime retrieval, context assembly, answer, verification and
+persistence. `sql` covers the existing instrumented query-store operations,
+not every SQL statement. An entry denied before its stage starts increments
+the counter without adding a zero-duration latency sample.
+
+All durations are seconds and inclusive. Do not add SQL to its enclosing stage,
+or a child execution to its parent, to estimate critical-path wall time. The
+grounded `answer` interval includes its semantic verification; the UI parent's
+`answer` interval also includes child tool calls.
+
+`model_generate` and `model_verify` split the existing logical provider scope
+by its billing call kind. Generation includes agent calls and answer revisions;
+verification uses `query_answer_semantic_verification`. These intervals cover
+the gateway future, including its retries and response consumption, not only
+HTTP response headers. `outcome=returned` means that future returned, possibly
+with an error; provider ledger status and the verifier report determine success.
+A duration is recorded only if the scope publishes a newly admitted send row
+during that invocation. Refusal or cancellation before confirmed admission
+increments `outcome=not_dispatched` without a duration; an earlier send in a reused
+scope does not qualify. A dropped future after confirmed admission records
+`cancelled` with its elapsed duration. Deterministic and cached paths create no
+synthetic model interval.
+`model_compile` records the separate `query_compile` scope during retrieval.
+
+`stage=mcp_call` measures a validated `grounded_answer` tool invocation through
+its completion, including routing and retention. It is not time to first text.
+The UI sends the final visible body in its terminal event; browser observation
+is needed to measure when that body becomes useful to the user. Neither
+provider first-token time nor backend completion substitutes for that measure.
+
+Execution and runtime IDs belong to spans and logs, never metric labels.
+These instruments record no query, document, token or snapshot content.
+`APP_VERSION` is an opaque build label, not an independently attested source
+SHA or pipeline ID. Join the version and `/v1/version` binary identity with
+the publication receipt before comparing builds. A single `v` prefix on a
+semantic-version release tag is normalized; other labels, such as `vision-build`,
+are preserved.
 
 ## Error records
 

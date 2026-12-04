@@ -1,22 +1,19 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import i18n from 'i18next'
 import type { ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type { LlmContextDebugResponse } from '@/shared/api/query'
 
 import { DebugPanel } from './DebugPanel'
 
 const mocks = vi.hoisted(() => ({
   getExecution: vi.fn(),
-  getSystemPrompt: vi.fn(),
 }))
 
 vi.mock('@/shared/api', () => ({
   queries: {
-    getAssistantSystemPromptOptions: () => ({
-      queryFn: mocks.getSystemPrompt,
-      queryKey: ['assistant-system-prompt'],
-    }),
     getQueryExecutionOptions: ({ path }: { path: { executionId: string } }) => ({
       queryFn: () => mocks.getExecution(path.executionId),
       queryKey: ['assistant-execution', path.executionId],
@@ -24,7 +21,13 @@ vi.mock('@/shared/api', () => ({
   },
 }))
 
-function renderDebugPanel(executionId: string | null) {
+function renderDebugPanel({
+  executionId = null,
+  context = null,
+}: {
+  executionId?: string | null
+  context?: LlmContextDebugResponse | null
+} = {}) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -35,17 +38,43 @@ function renderDebugPanel(executionId: string | null) {
 
   return render(
     <DebugPanel
-      context={null}
+      context={context}
       contextError={null}
       contextLoading={false}
       evidence={null}
       executionId={executionId}
-      libraryId={undefined}
-      onClose={vi.fn()}
-      open
     />,
     { wrapper: Wrapper },
   )
+}
+
+function capturedContext(
+  overrides: Partial<LlmContextDebugResponse> = {},
+): LlmContextDebugResponse {
+  return {
+    capturedAt: '2026-01-01T00:00:00Z',
+    executionId: 'execution-1',
+    iterations: [
+      {
+        childQueryExecutionIds: [],
+        childRuntimeExecutionIds: [],
+        iteration: 1,
+        modelName: 'model-1',
+        providerKind: 'openai',
+        requestMessages: [
+          { content: 'Captured system instruction', role: 'system' },
+          { content: 'What is indexed?', role: 'user' },
+        ],
+        responseToolCalls: [],
+        usage: null,
+      },
+    ],
+    libraryId: 'library-1',
+    question: 'What is indexed?',
+    spans: [],
+    totalIterations: 1,
+    ...overrides,
+  }
 }
 
 describe('DebugPanel', () => {
@@ -59,11 +88,10 @@ describe('DebugPanel', () => {
       'Извлечение графа',
     )
     mocks.getExecution.mockResolvedValue({ runtimeStageSummaries: [] })
-    mocks.getSystemPrompt.mockResolvedValue({ rendered: 'Prompt' })
   })
 
   it('shows one stacked empty state when no execution is selected', () => {
-    const { container } = renderDebugPanel(null)
+    const { container } = renderDebugPanel()
 
     expect(container.querySelector('.state-card--stacked .lucide-inbox')).not.toBeNull()
     expect(screen.queryByText(/Телеметрия этапов не записана/)).not.toBeInTheDocument()
@@ -77,9 +105,29 @@ describe('DebugPanel', () => {
       ],
     })
 
-    renderDebugPanel('execution-1')
+    renderDebugPanel({ executionId: 'execution-1' })
 
     expect(await screen.findByText('Извлечение графа')).toBeInTheDocument()
     expect(screen.queryByText('Graph extraction')).not.toBeInTheDocument()
+  })
+
+  it('shows only the system prompt captured in the execution snapshot', async () => {
+    renderDebugPanel({ context: capturedContext(), executionId: 'execution-1' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Контекст' }))
+
+    expect(await screen.findByText('Captured system instruction')).toBeInTheDocument()
+    expect(screen.getAllByText('Системный промпт')).toHaveLength(1)
+  })
+
+  it('reports missing context instead of presenting a current prompt as captured', async () => {
+    renderDebugPanel({ executionId: 'execution-1' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Контекст' }))
+
+    expect(
+      await screen.findByText('Контекст LLM для этого выполнения не записан.'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('Системный промпт')).not.toBeInTheDocument()
   })
 })

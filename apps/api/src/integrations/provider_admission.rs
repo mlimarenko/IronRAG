@@ -5,9 +5,8 @@
 //! does not hold it cannot dispatch at all. Every billable send — one HTTP
 //! attempt, including each retry — owns exactly one `billing_provider_call` row
 //! created in the same transaction that debits the financial counter under the
-//! provider row lock. With no required scope it admits only while the database
-//! proves no persisted incident scope exists, so removing the configuration
-//! cannot silently restore unguarded sending.
+//! provider row lock. Without a required scope, startup must verify either an
+//! empty policy store or an explicit ordinary mode with valid closed history.
 //!
 //! The only dispatch that owns no row is the narrow account-creation credential
 //! validation, which runs before an account or a binding exists, has no owning
@@ -38,9 +37,7 @@ use crate::{
 pub struct FinancialDispatchAdmission {
     postgres: PgPool,
     required_scope: Option<RequiredFinancialScope>,
-    /// Evaluated once during state construction. `true` only when startup
-    /// proved no persisted incident scope exists, so an ordinary runtime may
-    /// send; a failed or unresolved evaluation stays `false` (fail closed).
+    /// Set only after startup validates ordinary dispatch against persisted state.
     ordinary_sends_allowed: bool,
 }
 
