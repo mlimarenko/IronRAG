@@ -156,13 +156,8 @@ impl GraphConvergenceFailure {
 
 /// Settles the batch-delete parent through the shared fan-out aggregate.
 ///
-/// The aggregate derives the terminal state from the persisted children — the
-/// same function the operator repair and the abnormal-exit guard use — so the
-/// live path and recovery cannot drift. The in-memory failure tally is passed
-/// as the fallback code the aggregate uses only when the persisted children
-/// cannot decide the state: the fan-out produced no child at all (every
-/// selected document was already gone), or a child is still in flight. When at
-/// least one child exists and all are terminal, the children decide.
+/// A selection can fail before every child has a row, for example when a
+/// selected document is already gone. Use the worker's failure count then.
 async fn settle_batch_delete_parent(
     state: &AppState,
     parent_id: Uuid,

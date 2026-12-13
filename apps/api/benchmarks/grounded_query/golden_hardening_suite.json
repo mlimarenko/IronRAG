@@ -1,6 +1,6 @@
 {
   "suiteId": "golden_hardening",
-  "description": "Hard-class golden cases: numeric facts with units, compound literals, cross-document hops, config comments, structured records, Russian corpus, near-twin distractors, wide-table cells, and deep declaration reach. Every expectation string exists verbatim in its fixture; numeric phrasings use regex tolerant to inline markdown.",
+  "description": "Hard-class golden cases: numeric facts with units, compound literals, cross-document hops, config comments, structured records, corpus-wide counts, transcript event time, Russian corpus, near-twin distractors, wide-table cells, and deep declaration reach. Derived counts and times are checked separately from verbatim source excerpts.",
   "strictBlocking": true,
   "documents": [
     "corpus/docs/aurora_capacity_plan.md",
@@ -10,6 +10,8 @@
     "corpus/fixtures/beacon_gateway.yaml",
     "corpus/fixtures/telemetry_ring_records.jsonl",
     "corpus/docs/orbita_runbook_ru.md",
+    "corpus/docs/zevrin_handoff_ru.md",
+    "corpus/docs/zevrin_transcript_ru.md",
     "corpus/docs/relay_twin_standard.md",
     "corpus/docs/relay_twin_extended.md",
     "corpus/docs/ledger_quota_table.md",
@@ -18,6 +20,62 @@
     "corpus/fixtures/aurora_ring_diagram.png"
   ],
   "cases": [
+    {
+      "id": "zevrin_corpus_occurrence_count",
+      "question": "Сколько всего раз отдельное слово Zevrin встречается в текстах всех документов этой библиотеки? Регистр не учитывай, Zevrins не считай. Укажи числа в строках «Заметки: N», «Стенограмма: N» и «Итого: N», со ссылками на оба документа.",
+      "searchQuery": "Zevrin",
+      "expectedDocumentsContains": ["zevrin_handoff", "zevrin_transcript", "заметки о передаче смены", "стенограмма приемки"],
+      "relevantDocuments": ["zevrin_handoff_ru", "zevrin_transcript_ru"],
+      "searchRequiredAll": ["Zevrin"],
+      "answerRequiredRegexAny": [
+        "(?:^|\\n)\\s*(?:[-*+]\\s+)?[*_`]*итого[*_`]*\\s*:[*_`\\s]*7\\b(?![.,]\\d)"
+      ],
+      "expectedFacts": [
+        {
+          "id": "zevrin-handoff-count",
+          "fixture": "corpus/docs/zevrin_handoff_ru.md",
+          "sourceExcerpt": "- Zevrin упомянули в плане сверки. ZEVRIN вынесли в список проверок.\n- В контрольной строке записали zevrin. Метка Zevrins относится к другой записи.",
+          "sourceSha256": "a4c8248ef3ea028784c6754d438c188efe6021de9971caabe5b5b3fedbf7f703",
+          "requiredAll": [],
+          "requiredAny": [],
+          "requiredRegexAny": ["(?:^|\\n)\\s*(?:[-*+]\\s+)?[*_`]*заметки[*_`]*\\s*:[*_`\\s]*3\\b(?![.,]\\d)"]
+        },
+        {
+          "id": "zevrin-transcript-count",
+          "fixture": "corpus/docs/zevrin_transcript_ru.md",
+          "sourceExcerpt": "Для Zevrin открыли окно сверки. Это не означает, что выгрузку приняли.\n\n**2026-03-05 11:14 UTC+03:00, Павел:** Выгрузку Zevrin приняли 5 марта 2026 года в 02:40 UTC+03:00. Подтверждение внесено в журнал.\n\n**2026-03-05 11:16 UTC+03:00, Марина:** ZEVRIN добавила в протокол. Zevrin появится в еженедельной сводке.",
+          "sourceSha256": "eaac511d7f9600b744a85ba5652c6054be207cd7b624d7b93dfd881705cac4ea",
+          "requiredAll": [],
+          "requiredAny": [],
+          "requiredRegexAny": ["(?:^|\\n)\\s*(?:[-*+]\\s+)?[*_`]*стенограмма[*_`]*\\s*:[*_`\\s]*4\\b(?![.,]\\d)"]
+        }
+      ],
+      "minChunkReferenceCount": 1,
+      "allowedVerificationStates": ["verified", "partially_supported"]
+    },
+    {
+      "id": "zevrin_transcript_event_time",
+      "question": "Когда приняли выгрузку Zevrin и кто об этом сообщил на звонке? Укажи дату и время события в UTC, а не время реплики или загрузки стенограммы, и приведи источник.",
+      "searchQuery": "Zevrin приняли выгрузку",
+      "expectedDocumentsContains": ["zevrin_transcript", "стенограмма приемки"],
+      "relevantDocuments": ["zevrin_transcript_ru"],
+      "searchRequiredAll": ["Zevrin", "Павел", "02:40"],
+      "expectedFacts": [
+        {
+          "id": "zevrin-event-time-and-speaker",
+          "fixture": "corpus/docs/zevrin_transcript_ru.md",
+          "sourceExcerpt": "**2026-03-05 11:14 UTC+03:00, Павел:** Выгрузку Zevrin приняли 5 марта 2026 года в 02:40 UTC+03:00. Подтверждение внесено в журнал.",
+          "sourceSha256": "eaac511d7f9600b744a85ba5652c6054be207cd7b624d7b93dfd881705cac4ea",
+          "requiredAll": ["Павел"],
+          "requiredAny": [],
+          "requiredRegexAny": [
+            "(?:2026-03-04|0?4[./]0?3[./]2026|0?4\\s+марта\\s+2026(?:\\s*(?:года|г\\.?))?)[^\\n\\d]{0,40}23:40[*_`\\s]*(?:UTC|Z)\\b"
+          ]
+        }
+      ],
+      "minChunkReferenceCount": 1,
+      "allowedVerificationStates": ["verified", "partially_supported"]
+    },
     {
       "id": "aurora_application_tier_scaling",
       "question": "How many nodes can the Aurora application tier scale between?",

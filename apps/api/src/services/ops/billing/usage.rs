@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::domains::{ai::ModelPricing, provider_profiles::CatalogCacheWriteMultipliers};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(super) enum ProviderUsageSemantics {
@@ -14,10 +15,42 @@ pub(super) struct NormalizedTokenUsage {
     pub(super) ordinary_input_tokens: Option<Decimal>,
     pub(super) output_tokens: Option<Decimal>,
     pub(super) cached_input_tokens: Option<Decimal>,
-    pub(super) cache_creation_input_tokens: Option<Decimal>,
+    writes: CacheWrites,
     /// Total request input used only to select a context-size price tier.
     pub(super) context_input_tokens: Option<Decimal>,
     pub(super) cached_input_was_clamped: bool,
+}
+
+const WRITE_12H: &str = "cache_write_12h_tokens";
+const WRITE_UNKNOWN: &str = "cache_write_unknown_ttl_tokens";
+
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
+struct CacheWrites {
+    standard: Option<Decimal>,
+    extended: Option<Decimal>,
+    unresolved: Option<Decimal>,
+}
+
+impl CacheWrites {
+    /// Responses reports writes inside total input, disjoint from cache hits.
+    /// The two TTLs partition the write total; never add all three counters.
+    fn from_details(details: &Value) -> Self {
+        let total = parse_usage_quantity(details, &["cache_write_tokens"]);
+        let Some(split) = details.get("cache_write_tokens_details").filter(|v| !v.is_null()) else {
+            return Self { standard: total, ..Self::default() };
+        };
+        let standard = parse_usage_quantity(split, &["ttl_30m_tokens"]);
+        let extended = parse_usage_quantity(split, &["ttl_12h_tokens"]);
+        let sum = sum_observed_quantities([standard, extended]);
+        if total.is_some() && total != sum {
+            return Self { unresolved: total, ..Self::default() };
+        }
+        Self { standard, extended, unresolved: None }
+    }
+
+    fn total(&self) -> Option<Decimal> {
+        sum_observed_quantities([self.standard, self.extended, self.unresolved])
+    }
 }
 
 impl NormalizedTokenUsage {
@@ -25,45 +58,53 @@ impl NormalizedTokenUsage {
         &self,
         provider_call_id: Uuid,
     ) -> Vec<billing_repository::NewBillingUsage<'static>> {
-        let mut rows = Vec::with_capacity(4);
-        if let Some(quantity) = self.ordinary_input_tokens {
-            rows.push(billing_repository::NewBillingUsage {
+        use PricingBillingUnit::*;
+        let observed_at = Utc::now();
+        [
+            ("prompt_tokens", Per1MInputTokens, self.ordinary_input_tokens),
+            ("cache_creation_input_tokens", Per1MCacheWriteInputTokens, self.writes.standard),
+            (WRITE_12H, Per1MCacheWriteInputTokens, self.writes.extended),
+            (WRITE_UNKNOWN, Per1MCacheWriteInputTokens, self.writes.unresolved),
+            ("completion_tokens", Per1MOutputTokens, self.output_tokens),
+            ("cached_input_tokens", Per1MCachedInputTokens, self.cached_input_tokens),
+        ]
+        .into_iter()
+        .filter_map(|(usage_kind, unit, quantity)| {
+            Some(billing_repository::NewBillingUsage {
                 provider_call_id,
-                usage_kind: "prompt_tokens",
-                billing_unit: PricingBillingUnit::Per1MInputTokens.as_str(),
-                quantity,
-                observed_at: Some(Utc::now()),
-            });
-        }
-        if let Some(quantity) = self.cache_creation_input_tokens {
-            rows.push(billing_repository::NewBillingUsage {
-                provider_call_id,
-                usage_kind: "cache_creation_input_tokens",
-                billing_unit: PricingBillingUnit::Per1MCacheWriteInputTokens.as_str(),
-                quantity,
-                observed_at: Some(Utc::now()),
-            });
-        }
-        if let Some(quantity) = self.output_tokens {
-            rows.push(billing_repository::NewBillingUsage {
-                provider_call_id,
-                usage_kind: "completion_tokens",
-                billing_unit: PricingBillingUnit::Per1MOutputTokens.as_str(),
-                quantity,
-                observed_at: Some(Utc::now()),
-            });
-        }
-        if let Some(quantity) = self.cached_input_tokens {
-            rows.push(billing_repository::NewBillingUsage {
-                provider_call_id,
-                usage_kind: "cached_input_tokens",
-                billing_unit: PricingBillingUnit::Per1MCachedInputTokens.as_str(),
-                quantity,
-                observed_at: Some(Utc::now()),
-            });
-        }
-        rows
+                usage_kind,
+                billing_unit: unit.as_str(),
+                quantity: quantity?,
+                observed_at: Some(observed_at),
+            })
+        })
+        .collect()
     }
+}
+
+pub(super) fn usage_rate(
+    pricing: &ModelPricing,
+    usage: &billing_repository::BillingUsageRow,
+    input: Option<i32>,
+    write_multipliers: Option<&CatalogCacheWriteMultipliers>,
+) -> Option<Decimal> {
+    if usage.usage_kind == WRITE_UNKNOWN {
+        return None;
+    }
+    let mut rate = pricing.unit_price(&usage.billing_unit, input)?;
+    if usage.billing_unit == PricingBillingUnit::Per1MCacheWriteInputTokens.as_str()
+        && let Some(multipliers) = write_multipliers
+    {
+        if let Some(tier) = &pricing.long_context
+            && input? > tier.threshold_tokens
+        {
+            rate = rate.checked_mul(multipliers.long_context)?;
+        }
+        if usage.usage_kind == WRITE_12H {
+            rate = rate.checked_mul(multipliers.ttl_12h)?;
+        }
+    }
+    Some(rate)
 }
 
 pub(super) fn parse_provider_usage_policy(
@@ -126,18 +167,6 @@ pub(super) fn provider_usage_semantics_for_payload(
     {
         return ProviderUsageSemantics::DisjointCacheCounters;
     }
-    // Nested cached-token counters identify subset accounting.
-    if usage_json
-        .get("prompt_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .is_some()
-        || usage_json
-            .get("input_tokens_details")
-            .and_then(|details| details.get("cached_tokens"))
-            .is_some()
-    {
-        return ProviderUsageSemantics::CachedSubsetOfInput;
-    }
     ProviderUsageSemantics::CachedSubsetOfInput
 }
 
@@ -166,7 +195,7 @@ pub(super) fn normalize_token_usage(
                 ordinary_input_tokens,
                 output_tokens,
                 cached_input_tokens,
-                cache_creation_input_tokens: cache_creation_tokens,
+                writes: CacheWrites { standard: cache_creation_tokens, ..Default::default() },
                 context_input_tokens,
                 cached_input_was_clamped: false,
             }
@@ -175,23 +204,44 @@ pub(super) fn normalize_token_usage(
             let total_input_tokens =
                 parse_usage_quantity(usage_json, &["prompt_tokens", "input_tokens"]);
             let reported_cached_input_tokens = parse_subset_cached_input_quantity(usage_json);
-            let (ordinary_input_tokens, cached_input_tokens, cached_input_was_clamped) =
+            // DeepSeek's miss count is already included in the prompt total.
+            let reported_uncached_input_tokens =
+                parse_usage_quantity(usage_json, &["prompt_cache_miss_tokens"]);
+            let (mut ordinary_input_tokens, cached_input_tokens, mut cached_input_was_clamped) =
                 match (total_input_tokens, reported_cached_input_tokens) {
                     (Some(total), Some(cached)) => {
                         let effective_cached = if cached > total { total } else { cached };
                         (Some(total - effective_cached), Some(effective_cached), cached > total)
                     }
                     (Some(total), None) => (Some(total), None, false),
-                    (None, Some(cached)) => (None, Some(cached), false),
-                    (None, None) => (None, None, false),
+                    (None, cached) => (reported_uncached_input_tokens, cached, false),
                 };
-            let context_input_tokens = total_input_tokens
-                .or_else(|| sum_observed_quantities([ordinary_input_tokens, cached_input_tokens]));
+            let mut writes = usage_json
+                .get("input_tokens_details")
+                .or_else(|| usage_json.get("prompt_tokens_details"))
+                .map(CacheWrites::from_details)
+                .unwrap_or_default();
+            if total_input_tokens.is_some()
+                && let (Some(remaining), Some(written)) = (ordinary_input_tokens, writes.total())
+            {
+                if written > remaining {
+                    cached_input_was_clamped = true;
+                    writes = CacheWrites { unresolved: Some(remaining), ..Default::default() };
+                }
+                ordinary_input_tokens = Some(remaining - written.min(remaining));
+            }
+            let context_input_tokens = total_input_tokens.or_else(|| {
+                sum_observed_quantities([
+                    ordinary_input_tokens,
+                    cached_input_tokens,
+                    writes.total(),
+                ])
+            });
             NormalizedTokenUsage {
                 ordinary_input_tokens,
                 output_tokens,
                 cached_input_tokens,
-                cache_creation_input_tokens: None,
+                writes,
                 context_input_tokens,
                 cached_input_was_clamped,
             }
@@ -222,7 +272,10 @@ pub(super) fn parse_subset_cached_input_quantity(usage_json: &Value) -> Option<D
                 .and_then(|details| parse_usage_quantity(details, &["cached_tokens"]))
         })
         .or_else(|| {
-            parse_usage_quantity(usage_json, &["cached_input_tokens", "input_cached_tokens"])
+            parse_usage_quantity(
+                usage_json,
+                &["cached_input_tokens", "input_cached_tokens", "prompt_cache_hit_tokens"],
+            )
         })
 }
 

@@ -408,8 +408,9 @@ async fn native_image_reads_account_success_failure_and_unknown_usage() -> Resul
                 Outcome::FullyCached => rust_decimal::Decimal::new(61, 6),
                 _ => rust_decimal::Decimal::ZERO,
             };
-            assert_eq!(cost.currency_code, "USD");
-            assert_eq!(cost.total_cost, expected_cost);
+            let measured = fully_known || matches!(outcome, Outcome::Partial);
+            assert_eq!(cost.currency_code.as_deref(), measured.then_some("USD"));
+            assert_eq!(cost.total_cost, measured.then_some(expected_cost));
             let charge_count: i64 = sqlx::query_scalar("select count(*) from billing_charge c join billing_usage u on u.id=c.usage_id where u.provider_call_id=$1")
                 .bind(call.id).fetch_one(&fixture.state.persistence.postgres).await?;
             assert_eq!(charge_count, i64::try_from(expected_usage.len())?);

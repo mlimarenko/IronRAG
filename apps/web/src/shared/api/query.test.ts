@@ -15,6 +15,16 @@ const OTHER_EXECUTION_ID = '0192f0aa-0000-7000-8000-000000000004'
 const REQUEST_TURN_ID = '0192f0aa-0000-7000-8000-000000000005'
 const OTHER_TURN_ID = '0192f0aa-0000-7000-8000-000000000006'
 const RESPONSE_TURN_ID = '0192f0aa-0000-7000-8000-000000000007'
+const documentWindow = {
+  executionId: EXECUTION_ID,
+  documentId: '0192f0aa-0000-7000-8000-000000000008',
+  revisionId: '0192f0aa-0000-7000-8000-000000000009',
+  documentTitle: 'Manual',
+  sliceStartOffset: 17,
+  sliceEndOffset: 20,
+  excerpt: 'я🙂\n',
+  rank: 2,
+}
 
 const QUERY_EXECUTION_HEADER = 'x-ironrag-query-execution-id'
 
@@ -101,6 +111,7 @@ function executionDetail(params: {
         workspaceId: 'workspace-1',
       },
       preparedSegmentReferences: [],
+      documentWindowReferences: [],
       relationReferences: [],
       requestTurn: {
         authorPrincipalId: 'principal-1',
@@ -561,6 +572,10 @@ describe('queryApi.createTurnStream', () => {
     ['missing collections', { chunkReferences: null }],
     ['a prepared citation without its paths', { preparedSegmentReferences: [{}] }],
     [
+      'a document window whose range counts UTF-8 bytes instead of characters',
+      { documentWindowReferences: [{ ...documentWindow, sliceEndOffset: 24 }] },
+    ],
+    [
       'a clarification without provenance',
       { clarification: { required: true, answerCandidates: [{}] } },
     ],
@@ -596,35 +611,49 @@ describe('queryApi.createTurnStream', () => {
     },
   )
 
-  it('returns a valid stream completion without fetching it again', async () => {
-    const data = {
-      ...completedExecution().data,
-      preparedSegmentReferences: [
-        {
-          segmentId: 'manual-section',
-          blockKind: 'heading',
-          headingTrail: ['Manual', 'Setup'],
-          sectionPath: ['Setup'],
-          rank: 1,
-          score: 0.93,
-          sourceAccess: {
-            kind: 'stored_document',
-            href: '/v1/content/documents/synthetic/original?revisionId=synthetic-revision',
+  it.each([
+    ['multibyte text', documentWindow],
+    [
+      'a scalar JavaScript trims',
+      {
+        ...documentWindow,
+        sliceEndOffset: documentWindow.sliceStartOffset + 1,
+        excerpt: '\uFEFF',
+      },
+    ],
+  ])(
+    'returns a valid stream completion with %s without fetching it again',
+    async (_title, window) => {
+      const data = {
+        ...completedExecution().data,
+        documentWindowReferences: [window],
+        preparedSegmentReferences: [
+          {
+            segmentId: 'manual-section',
+            blockKind: 'heading',
+            headingTrail: ['Manual', 'Setup'],
+            sectionPath: ['Setup'],
+            rank: 1,
+            score: 0.93,
+            sourceAccess: {
+              kind: 'stored_document',
+              href: '/v1/content/documents/synthetic/original?revisionId=synthetic-revision',
+            },
           },
-        },
-      ],
-    }
-    const send = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValue(
-        turnStreamResponse(`data: ${JSON.stringify({ type: 'completed', detail: data })}\n\n`),
-      )
-    const getExecution = vi.spyOn(Query, 'getQueryExecution')
+        ],
+      }
+      const send = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(
+          turnStreamResponse(`data: ${JSON.stringify({ type: 'completed', detail: data })}\n\n`),
+        )
+      const getExecution = vi.spyOn(Query, 'getQueryExecution')
 
-    await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).resolves.toEqual(data)
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(getExecution).not.toHaveBeenCalled()
-  })
+      await expect(queryApi.createTurnStream(SESSION_ID, 'Question')).resolves.toEqual(data)
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(getExecution).not.toHaveBeenCalled()
+    },
+  )
 })
 
 describe('queryApi session mutations', () => {

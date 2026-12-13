@@ -1,22 +1,28 @@
-# IronRAG technical documentation
+# IronRAG documentation
 
-Use this index to find the operating or integration procedure you need. The
-[top-level README](../../README.md) is the product overview.
+[![Latest release](https://img.shields.io/github/v/release/mlimarenko/IronRAG?style=flat-square&logo=github&color=16855b)](https://github.com/mlimarenko/IronRAG/releases)
+[![Docker pulls for pipingspace/ironrag-backend](https://img.shields.io/docker/pulls/pipingspace/ironrag-backend?style=flat-square&logo=docker&logoColor=white&color=2496ed)](https://hub.docker.com/r/pipingspace/ironrag-backend)
 
-| Document | Use it for |
-| --- | --- |
-| [INSTALL.md](./INSTALL.md) | Installation, unattended bootstrap, provider keys, and telemetry. |
-| [PIPELINE.md](./PIPELINE.md) | Ingestion, retrieval, backup, restore, and their invariants. |
-| [AI-BINDINGS.md](./AI-BINDINGS.md) | AI binding purposes, providers, models, and scope resolution. |
-| [CREDENTIAL-ENCRYPTION.md](./CREDENTIAL-ENCRYPTION.md) | Credential encryption and master-key rotation. |
-| [IAM.md](./IAM.md) | Sessions, SSO, principals, permissions, and token scopes. |
-| [MCP.md](./MCP.md) | The HTTP MCP endpoint, tool surface, and client configuration. |
-| [CLI.md](./CLI.md) | `ironrag-cli` maintenance and migration commands. |
-| [WEBHOOK.md](./WEBHOOK.md) | Outbound events, signatures, retries, and dead letters. |
-| [CAPACITY-PLANNING.md](./CAPACITY-PLANNING.md) | Sizing, Docker Compose, and Helm deployment. |
-| [VECTOR-LIFECYCLE-OBSERVABILITY.md](./VECTOR-LIFECYCLE-OBSERVABILITY.md) | Vector metrics, alerts, and investigation. |
-| [SLO.md](./SLO.md) | Service-level objectives, alert windows, and the owner/runbook contract. |
-| [OBSERVABILITY.md](./OBSERVABILITY.md) | Log fields, error records, fingerprints, and redaction. |
-| [BILLING-COSTS.md](./BILLING-COSTS.md) | Provider usage, charges, and cost rollups. |
-| [FRONTEND-TRANSPORT.md](./FRONTEND-TRANSPORT.md) | nginx and reverse-proxy configuration. |
-| [OLLAMA.md](./OLLAMA.md) | Local Ollama operation and vector rebuilds. |
+[Project overview](../../README.md) · [Русский](../ru/README.md)
+
+## Setup
+
+- [Install or upgrade IronRAG](./INSTALL.md) with Docker Compose or Kubernetes.
+- [Choose a profile and resource limits](./CAPACITY-PLANNING.md) for your database, API and workers.
+- [Configure providers and models](./AI-BINDINGS.md) or [run Ollama](./OLLAMA.md).
+- [Manage sign-in, SSO and permissions](./IAM.md) and [rotate the encryption key](./CREDENTIAL-ENCRYPTION.md).
+- [Configure nginx, a reverse proxy and branding](./FRONTEND-TRANSPORT.md).
+
+## Data and integrations
+
+- [Import documents, check readiness, back up or restore a library](./PIPELINE.md).
+- [Connect an MCP client](./MCP.md) for search and answers with citations.
+- [Sync sources with connectors](../../connectors/README.md) and [receive webhooks](./WEBHOOK.md).
+
+## Operations
+
+- [CLI commands and schema migrations](./CLI.md).
+- [Model costs and accounting coverage](./BILLING-COSTS.md).
+- [Logs and error diagnosis](./OBSERVABILITY.md).
+- [Vector metrics and recovery](./VECTOR-LIFECYCLE-OBSERVABILITY.md).
+- [Service objectives and alerts](./SLO.md).

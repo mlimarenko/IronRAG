@@ -1,5 +1,6 @@
 use crate::temp_postgres_database;
 
+mod count_retry_revocation;
 mod mcp_guard;
 mod repair;
 mod transport;
@@ -7,6 +8,7 @@ mod transport;
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -165,7 +167,7 @@ impl QueryGroundingFixture {
                 title: Some("Grounding Revision".to_string()),
                 byte_size: i64::try_from(content_text.len()).unwrap_or(i64::MAX),
                 normalized_text: Some(content_text.to_string()),
-                text_checksum: Some(format!("text-checksum-{revision_id}")),
+                text_checksum: Some(hex::encode(Sha256::digest(content_text.as_bytes()))),
                 image_checksum: None,
                 text_state: "text_readable".to_string(),
                 vector_state: "accepted".to_string(),
@@ -317,8 +319,8 @@ struct QueryGroundingAppFixture {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "requires PostgreSQL and Redis"]
-async fn final_grounded_repair_is_readable_by_accepted_execution_id() -> Result<()> {
-    Box::pin(repair::check_final_repair_readback()).await
+async fn portal_tool_evidence_is_readable_by_accepted_execution_id() -> Result<()> {
+    Box::pin(repair::check_portal_evidence_readback()).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -337,6 +339,18 @@ async fn mcp_guarded_repair_http_contract() -> Result<()> {
 #[ignore = "requires PostgreSQL and Redis; the provider gateway is synthetic loopback"]
 async fn dispatched_stream_disconnect_recovers_without_replay() -> Result<()> {
     Box::pin(mcp_guard::check_dispatched_stream_disconnect()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; the provider gateway is synthetic in-process"]
+async fn portal_count_tool_result_preview_never_leaks_or_survives_revocation() -> Result<()> {
+    Box::pin(mcp_guard::check_portal_count_tool_result_preview()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; the provider HTTP endpoint is synthetic loopback"]
+async fn counted_send_retry_after_revocation_is_refused_before_wire() -> Result<()> {
+    Box::pin(count_retry_revocation::check_retry_after_revocation()).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -888,7 +902,7 @@ impl QueryGroundingAppFixture {
                     title: Some("Grounding Detail Revision".to_string()),
                     byte_size: 128,
                     normalized_text: Some(query_text.to_string()),
-                    text_checksum: Some(format!("text-checksum-{revision_id}")),
+                    text_checksum: Some(hex::encode(Sha256::digest(query_text.as_bytes()))),
                     image_checksum: None,
                     text_state: "text_readable".to_string(),
                     vector_state: "ready".to_string(),

@@ -41,20 +41,23 @@ for (const width of [1440, 390]) {
   })
 }
 
-test('keeps both consent decisions visible at 320px with 200% text', async ({ page }, testInfo) => {
+test('keeps the page and both consent decisions usable at 320px with 200% text', async ({
+  page,
+}, testInfo) => {
   // A signed-in account that has not chosen yet: the notice is expected, and
   // the choice itself is never changed here.
   await page.setViewportSize({ width: 320, height: 840 })
   await page.addInitScript(() => {
     localStorage.clear()
     localStorage.setItem('ironrag.v1.locale', 'ru')
-    localStorage.setItem('ironrag.v1.theme', 'dark')
+    localStorage.setItem('ironrag.v1.theme', JSON.stringify('dark'))
   })
   await openMockedApp(page, '/dashboard', { authenticated: true, telemetryConsent: null })
   await page.addStyleTag({ content: 'html { font-size: 200% !important; }' })
 
   const banner = page.getByTestId('analytics-consent')
   await expect(banner).toBeVisible()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   const actions = banner.locator('[data-slot="action-group"]')
   await expect(actions).toHaveAttribute('data-align', 'end')
   const decline = actions.getByRole('button', { name: 'Отклонить' })
@@ -62,9 +65,7 @@ test('keeps both consent decisions visible at 320px with 200% text', async ({ pa
   await expect(decline).toBeInViewport({ ratio: 1 })
   await expect(allow).toBeInViewport({ ratio: 1 })
 
-  // The long description scrolls inside its own region instead of covering
-  // the decisions and the page.
-  const description = banner.locator('.consent-banner__body p')
+  const description = banner.locator('.consent-banner__body')
   const scroll = await description.evaluate((node) => ({
     overflowY: getComputedStyle(node).overflowY,
     scrollHeight: node.scrollHeight,
@@ -85,6 +86,19 @@ test('keeps both consent decisions visible at 320px with 200% text', async ({ pa
   await page.keyboard.press('Tab')
   await expect(allow).toBeFocused()
   await page.screenshot({ path: testInfo.outputPath('consent-320-200-dark.png') })
+
+  await page.setViewportSize({ width: 320, height: 600 })
+  await headerAction.focus()
+  await expect(headerAction).toBeInViewport({ ratio: 1 })
+  await expect(decline).toBeInViewport({ ratio: 1 })
+  await expect(allow).toBeInViewport({ ratio: 1 })
+  await description.focus()
+  await page.keyboard.press('End')
+  await expect.poll(() => description.evaluate((node) => node.scrollTop)).toBeGreaterThan(0)
+  await page.keyboard.press('Tab')
+  await expect(decline).toBeFocused()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+  await page.screenshot({ path: testInfo.outputPath('consent-short.png') })
 })
 
 test('keeps the consent decisions in order on desktop', async ({ page }, testInfo) => {

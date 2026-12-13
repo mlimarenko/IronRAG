@@ -405,6 +405,25 @@ pub struct PreparedSegmentReference {
     pub source_access: Option<ContentSourceAccess>,
 }
 
+/// Exact canonical character-range window emitted as grounding evidence.
+///
+/// Unlike [`PreparedSegmentReference`] this carries no block identity, and its
+/// document and revision are the real persisted identities.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentWindowReference {
+    pub execution_id: Uuid,
+    pub document_id: Uuid,
+    pub revision_id: Uuid,
+    pub document_title: String,
+    pub slice_start_offset: usize,
+    pub slice_end_offset: usize,
+    pub excerpt: String,
+    pub semantic_source_id: Option<String>,
+    pub rank: i32,
+    pub source_access: Option<ContentSourceAccess>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TechnicalFactReference {
@@ -526,6 +545,7 @@ pub struct QueryExecutionDetail {
     pub response_turn: Option<QueryTurn>,
     pub chunk_references: Vec<QueryChunkReference>,
     pub prepared_segment_references: Vec<PreparedSegmentReference>,
+    pub document_window_references: Vec<DocumentWindowReference>,
     pub technical_fact_references: Vec<TechnicalFactReference>,
     pub graph_node_references: Vec<QueryGraphNodeReference>,
     pub graph_edge_references: Vec<QueryGraphEdgeReference>,

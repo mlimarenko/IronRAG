@@ -663,8 +663,11 @@ fn prepare_vision_image_payload(
     let width = image.width();
     let height = image.height();
     const MIN_DIMENSION: u32 = 64;
+    const MAX_DIMENSION: u32 = 2048;
     if width >= MIN_DIMENSION
         && height >= MIN_DIMENSION
+        && width <= MAX_DIMENSION
+        && height <= MAX_DIMENSION
         && retain_opaque_jpeg(file_bytes, mime_type)?
     {
         return Ok(PreparedVisionPayload {
@@ -673,7 +676,14 @@ fn prepare_vision_image_payload(
             warnings,
         });
     }
-    if width < MIN_DIMENSION || height < MIN_DIMENSION {
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        image = image.resize(MAX_DIMENSION, MAX_DIMENSION, FilterType::Triangle);
+        warnings.push(format!(
+            "downscaled image from {width}x{height} to {}x{} for provider compatibility",
+            image.width(),
+            image.height()
+        ));
+    } else if width < MIN_DIMENSION || height < MIN_DIMENSION {
         let target_width = width.max(MIN_DIMENSION);
         let target_height = height.max(MIN_DIMENSION);
         image = image.resize_exact(target_width, target_height, FilterType::Triangle);
@@ -852,6 +862,38 @@ mod tests {
         assert_eq!(wrong_mime.mime_type, "image/png");
         assert!(prepare_vision_image_payload(&jpeg[..jpeg.len() / 2], "image/jpeg").is_err());
         assert!(prepare_vision_image_payload(b"not an image", "image/jpeg").is_err());
+    }
+
+    #[test]
+    fn vision_downscale_large_png_preserves_aspect_ratio() {
+        let image = DynamicImage::new_rgb8(4096, 2048);
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        let payload = prepare_vision_image_payload(&bytes.into_inner(), "image/png").unwrap();
+        let decoded = image::load_from_memory(&payload.image_bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2048, 1024));
+        assert!(payload.warnings.iter().any(|w| w.contains("4096x2048 to 2048x1024")));
+    }
+
+    #[test]
+    fn vision_downscale_leaves_small_png_dimensions_unchanged() {
+        let image = DynamicImage::new_rgb8(320, 160);
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        let payload = prepare_vision_image_payload(&bytes.into_inner(), "image/png").unwrap();
+        let decoded = image::load_from_memory(&payload.image_bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (320, 160));
+        assert!(payload.warnings.is_empty());
+    }
+
+    #[test]
+    fn vision_downscale_large_opaque_jpeg() {
+        let jpeg = synthetic_jpeg(4096, 2048, None);
+        let payload = prepare_vision_image_payload(&jpeg, "image/jpeg").unwrap();
+        assert_eq!(payload.mime_type, "image/png");
+        let decoded = image::load_from_memory(&payload.image_bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2048, 1024));
+        assert!(payload.warnings.iter().any(|w| w.contains("4096x2048 to 2048x1024")));
     }
 
     #[test]

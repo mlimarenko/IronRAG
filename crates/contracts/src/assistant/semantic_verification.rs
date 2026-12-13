@@ -110,6 +110,79 @@ pub struct SemanticEvidenceLink {
     pub quote: String,
 }
 
+/// One positive contribution to an exact count, not a document quotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WordCountDocument {
+    /// Authorized document contributing a nonzero count.
+    pub document_id: Uuid,
+    /// Current readable revision whose text was counted.
+    pub revision_id: Uuid,
+    /// Current revision title, when available. It is an identity label, not evidence text.
+    pub document_title: Option<String>,
+    /// True when no other authorized document in the complete counted snapshot
+    /// shares this title; only then may the title identify this document.
+    pub title_unique_in_scope: bool,
+    /// Whole-word occurrences in that revision, not the number of messages.
+    pub count: u64,
+}
+
+/// Complete whole-word count across the caller's authorized current text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SemanticWordCount {
+    /// Stable identifier derived from this complete observation.
+    pub evidence_id: String,
+    /// Canonical library identity for the counted scope.
+    pub library_id: Uuid,
+    /// Qualified workspace/library reference shown to the agent.
+    pub library: String,
+    /// Exact requested word, matched with Unicode simple case folding.
+    pub word: String,
+    /// Exact number of occurrences across the authorized population.
+    pub total: u64,
+    /// Number of complete current texts examined, including zero-match documents.
+    pub countable_documents: u64,
+    /// True if only documents covered by individual read grants were examined.
+    pub document_grants_only: bool,
+    /// SHA-256 of the entire counted text snapshot, not of the displayed rows.
+    pub snapshot_sha256: String,
+    /// Library source version observed in the same database snapshot.
+    pub source_truth_version: i64,
+    /// Bounded list of positive contributors, ordered by document identity.
+    pub documents: Vec<WordCountDocument>,
+    /// True if positive contributors were omitted; the total is still exact.
+    pub evidence_truncated: bool,
+}
+
+/// An exact number asserted by an answer unit and checked against one observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SemanticWordCountClaim {
+    /// Identifier of the exact count observation used to check the assertion.
+    pub evidence_id: String,
+    /// Zero-based row within the observed positive breakdown. Null means the scope total.
+    pub document_index: Option<usize>,
+    /// Occurrence count asserted by the answer unit.
+    pub occurrences: u64,
+    /// Exact occurrence assertion within its answer unit.
+    pub assertion: String,
+    /// Scope asserted by the answer, not the scope the verifier expects.
+    pub scope: SemanticWordCountClaimScope,
+}
+
+/// Scope of one exact-count assertion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticWordCountClaimScope {
+    /// The whole current library.
+    Library,
+    /// Only the current texts covered by the caller's document grants.
+    AuthorizedDocuments,
+    /// One specifically identified current document.
+    Document,
+}
+
 /// Server-resolved passage coordinates, independent of the current answer units.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -132,6 +205,9 @@ pub struct SemanticUnitVerdict {
     pub asserts_document_absence: bool,
     /// Supporting or contradicting exact source quotes.
     pub evidence: Vec<SemanticEvidenceLink>,
+    /// Computed evidence used for exact count assertions in this unit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub word_count_claims: Vec<SemanticWordCountClaim>,
 }
 
 /// Completeness for the question, independent of claim support.
@@ -312,6 +388,9 @@ pub struct SemanticVerificationReport {
     /// Exact authorized manifest. Opaque quote references resolve only against
     /// these server-owned identities, scopes and source texts.
     pub sources: Vec<SemanticSourceEntry>,
+    /// Structured observations, kept separate from canonical source text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub word_counts: Vec<SemanticWordCount>,
     /// Server-measured elapsed time in milliseconds.
     pub elapsed_ms: u64,
     /// Server-owned provider-call identity, if a call was made.
@@ -363,6 +442,7 @@ mod tests {
         let assessment = SemanticAssessment {
             claim_support: SemanticClaimSupport::NoFactualClaims,
             units: vec![SemanticUnitVerdict {
+                word_count_claims: Vec::new(),
                 unit_id: "opaque".into(),
                 support: SemanticClaimSupport::NoFactualClaims,
                 asserts_document_absence: false,
@@ -373,6 +453,7 @@ mod tests {
             response_classification: SemanticResponseClassification::FalseRefusal,
         };
         let report = SemanticVerificationReport {
+            word_counts: Vec::new(),
             protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
             question_sha256: "c".repeat(64),
             checked_answer_sha256: "a".repeat(64),
@@ -405,6 +486,7 @@ mod tests {
     fn semantic_contract_preparation_limit_round_trips_and_defaults_absent()
     -> Result<(), serde_json::Error> {
         let mut report = SemanticVerificationReport {
+            word_counts: Vec::new(),
             protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
             question_sha256: "c".repeat(64),
             checked_answer_sha256: "a".repeat(64),

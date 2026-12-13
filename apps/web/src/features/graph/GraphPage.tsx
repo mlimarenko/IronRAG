@@ -6,20 +6,21 @@ import {
   ListFilter,
   LoaderCircle,
   Maximize,
-  Search,
   SlidersHorizontal,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate, useSearchParams } from 'react-router-dom'
-import { ChooseLibraryButton } from '@/app/ChooseLibraryButton'
+import { Link, useSearchParams } from 'react-router-dom'
+import { DocumentsLink, LibraryRequired } from '@/app/LibraryState'
+import { SearchBox } from '@/components/ui'
 import { useApp } from '@/shared/contexts/app-context'
 import { knowledgeApi, queries } from '@/shared/api'
-import { GraphPreparationError } from '@/shared/api/knowledge'
+import { GraphPreparationError, type GraphTopologyProgress } from '@/shared/api/knowledge'
 import { formatNumber } from '@/shared/format'
 import { graphStatusLabel } from '@/shared/lib/enumLabels'
-import type { GraphEdge, GraphMetadata, GraphNode, GraphStatus } from '@/shared/types'
-import { Badge, Button, Drawer, PageHeader, Progress } from '@/shared/ui'
+import { Tooltip } from '@/shared/Tooltip'
+import type { GraphEdge, GraphNode, GraphStatus } from '@/shared/types'
+import { Badge, Button, Drawer, NoticeState, PageHeader, Progress } from '@/shared/ui'
 import { GraphCanvas } from './GraphCanvas'
 import { GraphInspector } from './components/GraphInspector'
 import { GraphLayoutPicker } from './components/GraphLayoutPicker'
@@ -27,7 +28,7 @@ import { GraphLegend } from './components/GraphLegend'
 import { useGraphAdjacency } from './hooks/useGraphAdjacency'
 import { DEFAULT_GRAPH_LAYOUT, GRAPH_EDGE_RENDER_CAP, type GraphLayoutType } from './model/config'
 import { mapGraphTopology } from './model/graphAdapter'
-import { hasPublishedGraphCounts, resolveGraphStatus, type StreamPhase } from './model/graphStatus'
+import { hasPublishedGraphCounts } from './model/graphStatus'
 import {
   EMPTY_LEGEND_FILTER,
   buildTypeLegend,
@@ -35,7 +36,7 @@ import {
   type LegendFilter,
 } from './model/typeLegend'
 
-type LoadProgress = { nodes: number; total: number }
+type StreamPhase = 'loading' | 'ready' | 'error'
 
 function statusTone(status: GraphStatus): string {
   if (status === 'ready') return 'ready'
@@ -54,17 +55,17 @@ function useGraphSummary(libraryId: string) {
 function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
   const { t } = useTranslation()
   const { locale } = useApp()
-  const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const requestedNodeId = searchParams.get('nodeId')
   const summaryQuery = useGraphSummary(libraryId)
   const [retryToken, setRetryToken] = useState(0)
   const [nodes, setNodes] = useState<GraphNode[]>([])
   const [edges, setEdges] = useState<GraphEdge[]>([])
-  const [metadata, setMetadata] = useState<GraphMetadata | null>(null)
   const [streamPhase, setStreamPhase] = useState<StreamPhase>('loading')
-  const [streamError, setStreamError] = useState<string | null>(null)
-  const [progress, setProgress] = useState<LoadProgress>({ nodes: 0, total: 0 })
+  const [preparationError, setPreparationError] = useState<GraphPreparationError['status'] | null>(
+    null,
+  )
+  const [progress, setProgress] = useState<GraphTopologyProgress | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(requestedNodeId)
   const [search, setSearch] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
@@ -89,11 +90,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
       .getGraphTopology(libraryId, {
         signal: controller.signal,
         onProgress: (nextProgress) => {
-          if (cancelled) return
-          setProgress({
-            nodes: nextProgress.nodesLoaded,
-            total: nextProgress.expectedNodes,
-          })
+          if (!cancelled) setProgress(nextProgress)
         },
       })
       .then((topology) => {
@@ -101,20 +98,11 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
         const mapped = mapGraphTopology(topology)
         setNodes(mapped.nodes)
         setEdges(mapped.edges)
-        setMetadata(mapped.meta)
-        setProgress((current) => ({
-          nodes: mapped.nodes.length,
-          total: current.total || mapped.nodes.length,
-        }))
         setStreamPhase('ready')
       })
       .catch((error: unknown) => {
         if (cancelled) return
-        setStreamError(
-          error instanceof GraphPreparationError
-            ? t(`graph.preparation.${error.status}`)
-            : t('graph.failedToLoad'),
-        )
+        setPreparationError(error instanceof GraphPreparationError ? error.status : null)
         setStreamPhase('error')
       })
 
@@ -122,7 +110,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
       cancelled = true
       controller.abort()
     }
-  }, [libraryId, retryToken, t])
+  }, [libraryId, retryToken])
 
   const adjacency = useGraphAdjacency(nodes, edges)
 
@@ -185,37 +173,63 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
     setLegendFilter(EMPTY_LEGEND_FILTER)
     setFocusedNeighborhoodId(null)
   }, [])
+  const legend = (
+    <GraphLegend
+      legend={typeLegend}
+      filter={legendFilter}
+      neighborhoodFocused={!!focusedIds}
+      onFilterChange={setLegendFilter}
+      onShowAll={showAll}
+    />
+  )
   const selectedBasic = selectedId ? (adjacency.nodeById.get(selectedId) ?? null) : null
-  const serverSummaryStatus = summaryQuery.data?.graphStatus ?? null
-  const graphStatus: GraphStatus = resolveGraphStatus({
-    streamPhase,
-    knownNodeCount: summaryQuery.data?.nodeCount ?? 0,
-    serverStatus: serverSummaryStatus ?? metadata?.status ?? null,
-    loadedNodeCount: nodes.length,
-  })
-  const nodeCount = summaryQuery.data?.nodeCount ?? metadata?.nodeCount ?? nodes.length
-  const edgeCount = summaryQuery.data?.edgeCount ?? metadata?.edgeCount ?? edges.length
+  const graphStatus = summaryQuery.data?.graphStatus
+  const ready = summaryQuery.data?.documentCountsByStatus.ready ?? 0
+  const covered = summaryQuery.data?.graphReadyDocumentCount ?? 0
+  const showGap = graphStatus === 'partial' && ready > covered
+  const nodeCount = summaryQuery.data?.nodeCount ?? nodes.length
+  const edgeCount = summaryQuery.data?.edgeCount ?? edges.length
   const visibleNodeCount = nodes.length - hiddenIds.size
-  const isBuilding = graphStatus === 'building' || graphStatus === 'rebuilding'
+  const received = progress ? progress.nodesLoaded + progress.edgesLoaded : 0
+  const expected = progress ? progress.expectedNodes + progress.expectedEdges : 0
+  const verifying = expected > 0 && received === expected
 
   const retry = () => {
     setNodes([])
     setEdges([])
-    setMetadata(null)
     setStreamPhase('loading')
-    setStreamError(null)
-    setProgress({ nodes: 0, total: 0 })
+    setPreparationError(null)
+    setProgress(null)
     void summaryQuery.refetch()
     setRetryToken((current) => current + 1)
   }
 
+  let description = nodes.length > 0 ? t('graph.subtitle') : undefined
+  if (showGap) {
+    description = t('graph.coverage', {
+      covered: formatNumber(covered, locale),
+      total: formatNumber(ready, locale),
+    })
+  }
+
   return (
     <div className="graph-page">
-      <PageHeader title={t('graph.title')} description={t('graph.subtitle')} />
+      <PageHeader title={t('graph.title')} description={description} />
 
       <div className="graph-counts" aria-live="polite">
-        <Badge tone={statusTone(graphStatus)}>{graphStatusLabel(graphStatus, t)}</Badge>
-        {hasPublishedGraphCounts(graphStatus) && (
+        {showGap ? (
+          <Tooltip content={t('graph.coverageHint')}>
+            <Link className="graph-coverage-link" to="/documents?status=graphgap">
+              <FileText size={15} aria-hidden="true" />
+              {t('graph.reviewGap', { value: formatNumber(ready - covered, locale) })}
+            </Link>
+          </Tooltip>
+        ) : (
+          graphStatus && (
+            <Badge tone={statusTone(graphStatus)}>{graphStatusLabel(graphStatus, t)}</Badge>
+          )
+        )}
+        {graphStatus && hasPublishedGraphCounts(graphStatus) && (
           <>
             <span>
               {formatNumber(nodeCount, locale)} {t('graph.nodes')}
@@ -232,29 +246,38 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
         )}
       </div>
 
-      {isBuilding && (
+      {streamPhase === 'loading' && (
         <div className="graph-loading">
-          <LoaderCircle className="spin" size={24} />
+          <LoaderCircle className="spin" size={24} aria-hidden="true" />
           <div>
-            <strong>{t('graph.loading')}</strong>
-            <span aria-live="polite">
-              {formatNumber(progress.nodes, locale)} /{' '}
-              {progress.total > 0 ? formatNumber(progress.total, locale) : '—'} {t('graph.nodes')}
-            </span>
+            <strong role="status">{t(verifying ? 'graph.verifying' : 'graph.loading')}</strong>
+            {progress && !verifying && (
+              <>
+                <span>
+                  {formatNumber(progress.nodesLoaded, locale)} /{' '}
+                  {formatNumber(progress.expectedNodes, locale)} {t('graph.nodes')}
+                </span>
+                {progress.expectedEdges > 0 && (
+                  <span>
+                    {formatNumber(progress.edgesLoaded, locale)} /{' '}
+                    {formatNumber(progress.expectedEdges, locale)} {t('graph.edges')}
+                  </span>
+                )}
+              </>
+            )}
           </div>
-          <Progress
-            value={progress.total > 0 ? (progress.nodes / progress.total) * 100 : 0}
-            label={t('graph.loading')}
-          />
+          {expected > 0 && !verifying && (
+            <Progress value={(received / expected) * 100} label={t('graph.loading')} />
+          )}
         </div>
       )}
 
-      {!isBuilding && streamPhase === 'error' && (
+      {streamPhase === 'error' && (
         <div className="state-card state-card--error" role="alert">
           <AlertTriangle size={22} />
           <div>
             <strong>{t('graph.failedToLoad')}</strong>
-            <p>{streamError}</p>
+            {preparationError && <p>{t(`graph.preparation.${preparationError}`)}</p>}
             <Button size="sm" onClick={retry}>
               {t('common.tryAgain')}
             </Button>
@@ -262,77 +285,60 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
         </div>
       )}
 
-      {!isBuilding && streamPhase === 'ready' && nodes.length === 0 && (
-        // Not a checkmark: "nothing here yet" is not a success. The tick beside
-        // the text read as "all good" on a screen that has nothing to show.
-        <div className="state-card">
-          <Inbox size={22} />
-          <div>
-            <strong>{t('graph.noGraph')}</strong>
-            <p>{t('graph.noGraphDesc', { productName: getBranding().displayName })}</p>
-            <Button size="sm" onClick={() => navigate('/documents')}>
-              <FileText size={14} />
-              {t('graph.goToDocuments')}
-            </Button>
-          </div>
-        </div>
+      {streamPhase === 'ready' && nodes.length === 0 && (
+        <NoticeState
+          icon={<Inbox size={26} aria-hidden="true" />}
+          title={t('graph.noGraph')}
+          description={t('graph.noGraphDesc')}
+          action={!showGap && <DocumentsLink />}
+        />
       )}
 
-      {!isBuilding && streamPhase === 'ready' && nodes.length > 0 && (
+      {streamPhase === 'ready' && nodes.length > 0 && (
         <div className={`graph-workbench${selectedBasic ? ' is-inspecting' : ''}`}>
-          <div className="graph-toolbar" role="toolbar" aria-label={t('graph.toolbar')}>
-            <div className="search-box">
-              <Search size={16} />
-              <input
-                className="input"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder={t('graph.searchPlaceholder')}
-              />
-            </div>
+          <div className="graph-toolbar" role="group" aria-label={t('graph.toolbar')}>
+            <SearchBox
+              value={search}
+              onChange={setSearch}
+              placeholder={t('graph.searchPlaceholder')}
+            />
             <GraphLayoutPicker value={layout} onChange={setLayout} />
             {edges.length > GRAPH_EDGE_RENDER_CAP && (
-              <Button
-                size="sm"
-                variant={showDenseEdges ? 'primary' : 'secondary'}
-                aria-pressed={showDenseEdges}
-                aria-label={t('graph.density')}
-                title={
-                  showDenseEdges ? t('graph.showSampledEdgesHint') : t('graph.showDenseEdgesHint')
-                }
-                onClick={() => setShowDenseEdges((current) => !current)}
+              <Tooltip
+                content={t(
+                  showDenseEdges ? 'graph.showSampledEdgesHint' : 'graph.showDenseEdgesHint',
+                )}
               >
-                <SlidersHorizontal size={14} />
-                <span>{t('graph.density')}</span>
-              </Button>
+                <Button
+                  variant={showDenseEdges ? 'default' : 'outline'}
+                  aria-pressed={showDenseEdges}
+                  aria-label={t('graph.density')}
+                  onClick={() => setShowDenseEdges((current) => !current)}
+                >
+                  <SlidersHorizontal size={14} />
+                  <span>{t('graph.density')}</span>
+                </Button>
+              </Tooltip>
             )}
-            <Button
-              className="graph-filter-trigger"
-              size="sm"
-              aria-label={t('graph.filters')}
-              onClick={() => setFiltersOpen(true)}
-            >
-              <ListFilter size={14} />
-              <span>{t('graph.filters')}</span>
-            </Button>
-            <Button
-              className="graph-fit-button"
-              size="sm"
-              aria-label={t('graph.fit')}
-              title={t('graph.fit')}
-              onClick={() => fitViewRef.current?.()}
-            >
-              <Maximize size={14} />
-              <span>{t('graph.fit')}</span>
-            </Button>
+            <Tooltip content={t('graph.filters')}>
+              <Button
+                className="graph-filter-trigger"
+                aria-label={t('graph.filters')}
+                onClick={() => setFiltersOpen(true)}
+              >
+                <ListFilter size={14} />
+                <span>{t('graph.filters')}</span>
+              </Button>
+            </Tooltip>
+            <Tooltip content={t('graph.fit')}>
+              <Button aria-label={t('graph.fit')} onClick={() => fitViewRef.current?.()}>
+                <Maximize size={14} />
+                <span>{t('graph.fit')}</span>
+              </Button>
+            </Tooltip>
           </div>
 
-          <GraphLegend
-            legend={typeLegend}
-            filter={legendFilter}
-            onFilterChange={setLegendFilter}
-            onShowAll={showAll}
-          />
+          {legend}
           <GraphCanvas
             nodes={nodes}
             edges={edges}
@@ -362,14 +368,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
       )}
 
       <Drawer open={filtersOpen} onOpenChange={setFiltersOpen} title={t('graph.filters')}>
-        <div className="graph-filter-drawer">
-          <GraphLegend
-            legend={typeLegend}
-            filter={legendFilter}
-            onFilterChange={setLegendFilter}
-            onShowAll={showAll}
-          />
-        </div>
+        {legend}
       </Drawer>
     </div>
   )
@@ -391,22 +390,7 @@ export default function GraphPage() {
     previousLibraryId.current = libraryId
   }, [libraryId, searchParams, setSearchParams])
 
-  if (!libraryId) {
-    return (
-      <div className="graph-page">
-        <PageHeader title={t('graph.title')} description={t('graph.subtitle')} />
-        <div className="state-card state-card--stacked">
-          <Inbox size={26} />
-          <div>
-            <strong>{t('graph.noLibrary')}</strong>
-            <p>{t('graph.noLibraryDesc')}</p>
-            <ChooseLibraryButton />
-          </div>
-        </div>
-      </div>
-    )
-  }
+  if (!libraryId) return <LibraryRequired title={t('graph.title')} />
 
   return <GraphWorkbench key={libraryId} libraryId={libraryId} />
 }
-import { getBranding } from '@/app/branding'

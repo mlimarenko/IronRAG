@@ -67,6 +67,24 @@ async fn search_technical_facts_with_exact_literal_bias(
     Ok(merge_technical_fact_hits(passes, fact_limit))
 }
 
+/// Join the four independent query-evidence lanes so context assembly pays the
+/// slowest store instead of their sum. Inputs and result ordering are
+/// unchanged; only the wait overlaps.
+async fn join_evidence_lanes<Chunks, Facts, Entities, Relations, C, F, E, R>(
+    chunk_hits: Chunks,
+    technical_fact_hits: Facts,
+    entity_hits: Entities,
+    relation_hits: Relations,
+) -> std::result::Result<(C, F, E, R), QueryServiceError>
+where
+    Chunks: std::future::Future<Output = std::result::Result<C, QueryServiceError>>,
+    Facts: std::future::Future<Output = std::result::Result<F, QueryServiceError>>,
+    Entities: std::future::Future<Output = std::result::Result<E, QueryServiceError>>,
+    Relations: std::future::Future<Output = std::result::Result<R, QueryServiceError>>,
+{
+    tokio::try_join!(chunk_hits, technical_fact_hits, entity_hits, relation_hits)
+}
+
 impl SearchService {
     pub async fn search_query_evidence(
         &self,
@@ -89,41 +107,60 @@ impl SearchService {
             normalized_limit
         };
         let (temporal_start, temporal_end) = query_ir.resolved_temporal_bounds();
-        let chunk_hits = state
-            .search_store
-            .search_chunks(ChunkLexicalQuery {
-                library_id,
-                query,
-                query_origin: LexicalQueryOrigin::UserQuery,
-                limit: normalized_limit,
-                temporal_start,
-                temporal_end,
-                text_search_config: None,
-            })
-            .await
-            .context("failed to search current knowledge chunks")?;
-        let technical_fact_hits = if exact_literal_bias {
-            search_technical_facts_with_exact_literal_bias(
-                state, library_id, query, query_ir, fact_limit,
-            )
-            .await?
-        } else {
+        // Four independent read-only stores: issue them together so one
+        // context-bundle assembly pays the slowest lane instead of their sum.
+        // They share the same library/query inputs, so joining changes no
+        // result, ranking or evidence selection — only the wait.
+        let chunk_hits = async {
             state
                 .search_store
-                .search_technical_facts(library_id, query, fact_limit)
+                .search_chunks(ChunkLexicalQuery {
+                    library_id,
+                    query,
+                    query_origin: LexicalQueryOrigin::UserQuery,
+                    limit: normalized_limit,
+                    temporal_start,
+                    temporal_end,
+                    text_search_config: None,
+                })
                 .await
-                .context("failed to search normalized technical facts")?
+                .context("failed to search current knowledge chunks")
+                .map_err(QueryServiceError::from)
         };
-        let entity_hits = state
-            .search_store
-            .search_entities(library_id, query, normalized_limit)
-            .await
-            .context("failed to search normalized entities")?;
-        let relation_hits = state
-            .search_store
-            .search_relations(library_id, query, normalized_limit)
-            .await
-            .context("failed to search normalized relations")?;
+        let technical_fact_hits = async {
+            if exact_literal_bias {
+                search_technical_facts_with_exact_literal_bias(
+                    state, library_id, query, query_ir, fact_limit,
+                )
+                .await
+            } else {
+                state
+                    .search_store
+                    .search_technical_facts(library_id, query, fact_limit)
+                    .await
+                    .context("failed to search normalized technical facts")
+                    .map_err(QueryServiceError::from)
+            }
+        };
+        let entity_hits = async {
+            state
+                .search_store
+                .search_entities(library_id, query, normalized_limit)
+                .await
+                .context("failed to search normalized entities")
+                .map_err(QueryServiceError::from)
+        };
+        let relation_hits = async {
+            state
+                .search_store
+                .search_relations(library_id, query, normalized_limit)
+                .await
+                .context("failed to search normalized relations")
+                .map_err(QueryServiceError::from)
+        };
+        let (chunk_hits, technical_fact_hits, entity_hits, relation_hits) =
+            join_evidence_lanes(chunk_hits, technical_fact_hits, entity_hits, relation_hits)
+                .await?;
         Ok(QueryEvidenceSearchResult {
             chunk_hits,
             technical_fact_hits,
@@ -131,5 +168,34 @@ impl SearchService {
             relation_hits,
             exact_literal_bias,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn evidence_lanes_run_concurrently() {
+        // If the lanes were awaited in sequence the first would block here and
+        // the timeout would fail the test; all four rendezvous only when the
+        // join polls them together.
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let lane = |value: u8| {
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Ok::<u8, QueryServiceError>(value)
+            }
+        };
+        let joined = tokio::time::timeout(
+            Duration::from_secs(2),
+            join_evidence_lanes(lane(1), lane(2), lane(3), lane(4)),
+        )
+        .await
+        .expect("sequential evidence lanes would block forever on the barrier");
+        assert_eq!(joined.expect("joined lanes"), (1, 2, 3, 4));
     }
 }

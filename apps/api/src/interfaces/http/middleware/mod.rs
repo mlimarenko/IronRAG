@@ -8,6 +8,7 @@
 //! The concrete stack places body-limit and Prometheus inside compression, before auth.
 
 pub mod auth;
+pub mod benchmark_guard;
 pub mod compression;
 pub mod cors;
 mod mcp_origin;

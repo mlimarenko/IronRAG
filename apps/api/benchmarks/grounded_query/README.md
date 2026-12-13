@@ -7,6 +7,54 @@ fixtures in this directory. The opt-in [isolated lexical replay](lexical_replay/
 uses those fixtures and rank metrics without an API or model call; its results
 are not answer-suite matrices.
 
+`compare_benchmarks.py` requires `runtimeIdentity.attestationMode` to be
+`tls-pinned` and all four dependency TLS identity digests to be present. It
+rejects ordinary measurements and artifacts with a missing or unknown mode.
+
+## Ordinary runtime attestation
+
+Use `--ordinary-target <file>`, `--ordinary-target-sha256 <trusted-digest>` and
+`--ordinary-release-bundle <file>` for one standard live deployment. The target
+is an owner-only JSON file with `baseUrl`, `service`, `environment`, `role`,
+`releaseBundleSha256`, `executableSha256`, `postgres` (`deploymentId`,
+`instanceFingerprintSha256`) and `redis` (`runIdSha256`, `logicalDb`).
+
+Before approving the target digest, obtain the exact GitLab `release:bundle`
+manifest and hash the executable from its backend `digest_ref` without running
+the image. Record that executable hash and the SHA-256 of the original manifest
+alongside the independently observed deployment and dependencies. Pass the
+target digest from that evidence, not from an unverified input file. The runner
+checks both files against their pins, takes the commit, version, pipeline and
+backend image digest from the manifest, and compares the executable hash with
+the serving process. An unidentified build cannot pass. The API TLS pin is
+still required; the runner never fills missing dependency TLS fields.
+
+Ordinary mode requires `--skip-upload`, an explicit `--library-id` and
+`--canonicalize-reused-library`. Before any measured traffic it reads the
+authenticated `GET /ops/benchmark-witness`, then compares a guarded `/version`
+including resolved config and resource digests. Every guarded GET and POST
+carries `x-ironrag-benchmark-identity` and a fresh UUID
+`x-ironrag-benchmark-nonce`; real JSON POSTs use
+`application/vnd.ironrag.benchmark` and are normalized to `application/json`
+only after the guard passes. A missing or mismatched receipt aborts; a valid
+receipted API error remains a failed observation. The final preflight and
+guarded `/version` run before any output.
+
+The ordinary allowlist is GET `/version`, `/ops/libraries/{id}`,
+`/knowledge/libraries/{id}/summary`, `/content/libraries/{id}/documents`,
+`/content/documents/{id}/source`, `/query/executions/{id}` and
+`/query/executions/{id}/llm-context`, `/billing/executions/query_execution/{id}`;
+POST create query session, synchronous turn, and
+`/knowledge/libraries/{id}/search`. Ordinary graph evidence is the existing
+guarded summary; graph preparation and NDJSON are not used, so the missing
+topology breakdown is recorded explicitly. There is no ordinary upload, delete,
+SSE or arbitrary mutation path.
+
+For `make benchmark-golden`, set
+`IRONRAG_BENCHMARK_ORDINARY_TARGET`, `IRONRAG_BENCHMARK_ORDINARY_TARGET_SHA256`
+and `IRONRAG_BENCHMARK_ORDINARY_RELEASE_BUNDLE`. Set `IRONRAG_BENCHMARK_LIBRARY_ID`
+to the seeded library. Make skips uploads and waits for the library to settle.
+
 ## Native MCP evidence replay (offline)
 
 `native_surface_evidence.py` scores preserved **real full MCP JSON-RPC exchanges**
@@ -432,22 +480,24 @@ answer-quality or latency result is claimed by this source change.
 
 ## Running
 
-Explicitly select the authorized live target and its independently trusted TLS
-certificate fingerprint. Neither entrypoint chooses a deployment by default;
-plain HTTP and unpinned TLS are not supported:
+Use the authorized HTTPS endpoint and the independently verified SHA-256 of
+its TLS certificate. For authentication, set **one** of `IRONRAG_SESSION_COOKIE_FILE`
+(a private file containing the session cookie value) or `IRONRAG_SESSION_COOKIE`.
+Ordinary mode requires a system administrator session.
 
 ```bash
 export IRONRAG_BENCHMARK_BASE_URL="https://<authorized-host>/v1"
 export IRONRAG_BENCHMARK_TLS_CERTIFICATE_SHA256="<trusted-lowercase-sha256>"
-export IRONRAG_SESSION_COOKIE="..."
+export IRONRAG_SESSION_COOKIE_FILE="/path/to/private/session-cookie"
 export IRONRAG_BENCHMARK_WORKSPACE_ID="..."
 ```
 
-Seed a fresh library with the full registry corpus, then run it:
+For a TLS-pinned run, seed the library once with `make benchmark-golden-seed`.
+For an [ordinary run](#ordinary-runtime-attestation), use an existing seeded
+library. In either mode, run the full registry with:
 
 ```bash
-make benchmark-golden-seed
-make benchmark-golden IRONRAG_BENCHMARK_LIBRARY_ID=<library-id>
+make benchmark-golden IRONRAG_BENCHMARK_LIBRARY_ID="<library-id>"
 ```
 
 Per-dimension convenience targets: `benchmark-grounded-noisy-layout`,
@@ -487,12 +537,14 @@ Each component retains the unmodified native `billing`, `executionDetail` and
 `llmContext` objects. There is no synthetic native billing DTO or trusted saved
 aggregate. The comparator revalidates closure, scope, identity, timing and native
 call counts, then recomputes coverage and unique totals from components.
-Billing retains `totalCost` as a decimal string, `currencyCode`, provider
+Billing retains `totalCost` as a decimal string or null, `currencyCode`, provider
 and unpriced call counts, `costCoverage`, execution identity, and API timestamp.
 `complete` means all captured calls were priced. `partial` is an observed
-lower bound; `unknown` means all calls are unpriced. The API explicitly returns
-complete zero USD for an execution with no provider calls. That does not establish
-zero subtree cost: all descendants and their snapshots must also be available.
+positive lower bound; `unknown` has neither amount nor currency. Completed and
+unpriced counts can overlap or differ because unfinished calls can be unpriced.
+The API returns 404 when no provider calls were observed; it is unavailable,
+not a measured zero. A complete zero requires observed priced calls, and all
+descendants and their snapshots must also be available.
 Missing, malformed or incomplete typed provenance is unavailable, never complete zero.
 
 Collection is bounded to 64 distinct executions, depth 8, and 256 typed references
@@ -507,8 +559,9 @@ cost and are unavailable. Unsupported replay attribution has no fallback.
 
 Suite and matrix `summary.executionCost` contain `coverageCounts` (including
 `unavailable` and `not_measured`), `observedTotalsByCurrency` as exact decimal
-strings, `invalidCaseIds`, and `complete`. Totals include measured partial and
-unknown observations; they are not full spend unless coverage is complete.
+strings, `invalidCaseIds`, and `complete`. Totals include confirmed amounts
+from complete and partial components, never unknown amounts; they are not full
+spend unless coverage is complete.
 Currencies are never added together. Older result files without observations
 are reported as `not_measured`; old single-native-DTO observations are unsupported
 and unavailable, since they cannot establish lineage completeness. Existing

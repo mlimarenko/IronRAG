@@ -1,16 +1,23 @@
 @import 'tailwindcss';
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
 
+/*
+ * The product theme owns one neutral palette and one accent. The semantic
+ * shadcn variables below are the contract for local components; the legacy
+ * aliases keep the screen-level styles on the same palette while they move to
+ * utility classes.
+ */
 :root {
-  --bg: #f7f9fc;
+  --bg: #fafafa;
   --surface: #ffffff;
-  --surface-2: #f0f3f8;
-  --surface-3: #e3e9f2;
-  --text: #1b2638;
-  --muted: #627086;
-  --faint: #627086;
-  --border: #e0e6ef;
-  --border-strong: #c6d0df;
-  --control-border: #788599;
+  --surface-2: #f5f5f5;
+  --surface-3: #e5e5e5;
+  --text: #171717;
+  --muted: #525252;
+  --faint: var(--muted);
+  --border: #e5e5e5;
+  --border-strong: #d4d4d4;
+  --control-border: #767676;
   --sidebar: #ffffff;
   --sidebar-2: var(--surface-2);
   --sidebar-text: var(--text);
@@ -18,7 +25,7 @@
   --focus: var(--accent);
   --accent-foreground: #ffffff;
   --accent-hover: #2549ad;
-  --accent-soft: #eaf0ff;
+  --accent-soft: #eff4ff;
   --ready: #187a54;
   --ready-bg: #e7f5ee;
   --processing: #276eb4;
@@ -34,14 +41,33 @@
   --graph-canvas-bg: var(--surface);
   --graph-canvas-text: var(--text);
   --graph-overlay-bg: var(--surface-2);
-  --radius-sm: 6px;
-  --radius: 10px;
-  --radius-lg: 10px;
-  --radius-xl: 14px;
+
+  --background: var(--bg);
+  --foreground: var(--text);
+  --card: var(--surface);
+  --card-foreground: var(--text);
+  --popover: var(--surface);
+  --popover-foreground: var(--text);
+  --primary: var(--accent);
+  --primary-foreground: var(--accent-foreground);
+  --secondary: var(--surface-2);
+  --secondary-foreground: var(--text);
+  --muted-foreground: var(--muted);
+  --destructive: var(--failed);
+  --input: var(--control-border);
+  --ring: var(--focus);
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --control-height: 2.25rem;
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.12);
   --sidebar-width: 224px;
-  --topbar-height: 48px;
+  --topbar-height: max(48px, calc(2.75rem + 4px));
+
   --pui-bg: var(--bg);
   --pui-surface: var(--surface);
   --pui-fg: var(--text);
@@ -55,6 +81,8 @@
   --pui-accent-fg: var(--accent-foreground);
   --pui-accent-hover: var(--accent-hover);
   --pui-danger: var(--failed);
+  --pui-danger-fg: #ffffff;
+  --pui-danger-hover: #8f3442;
   --pui-success: var(--ready);
   color-scheme: light;
   font-family: var(--font-medeo-sans);
@@ -64,22 +92,21 @@
 }
 
 :root[data-theme='dark'] {
-  --bg: #151b25;
-  --surface: #1d2633;
-  --surface-2: #263243;
-  --surface-3: #35445a;
-  --text: #edf2fa;
-  --muted: #a7b5c9;
-  --faint: #a7b5c9;
-  --border: #334156;
-  --border-strong: #4e617c;
-  --control-border: #6d809d;
-  --sidebar: #1a2230;
+  --bg: #0a0a0a;
+  --surface: #171717;
+  --surface-2: #262626;
+  --surface-3: #3a3a3a;
+  --text: #fafafa;
+  --muted: #a3a3a3;
+  --border: #404040;
+  --border-strong: #525252;
+  --control-border: #a3a3a3;
+  --sidebar: #0f0f0f;
   --sidebar-2: var(--surface-2);
   --accent: #8fb2ff;
   --accent-foreground: #13203a;
   --accent-hover: #a9c5ff;
-  --accent-soft: #243657;
+  --accent-soft: #1e2c44;
   --ready: #66d4a2;
   --ready-bg: #183c30;
   --processing: #80b8ef;
@@ -93,9 +120,32 @@
   --graph-canvas-bg: var(--sidebar);
   --graph-canvas-text: var(--sidebar-text);
   --graph-overlay-bg: var(--sidebar-2);
+  --pui-danger-fg: #2a0d12;
+  --pui-danger-hover: #ffc8c9;
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.15);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.3);
   color-scheme: dark;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--surface-2);
+  --color-muted-foreground: var(--muted);
+  --color-accent: var(--surface-2);
+  --color-accent-foreground: var(--text);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
 }
 
 * {
@@ -135,6 +185,7 @@ body {
   }
 }
 button:focus-visible,
+.pui-button:focus-visible,
 a:focus-visible,
 input:focus-visible,
 select:focus-visible,
@@ -166,7 +217,7 @@ textarea:focus-visible {
   :root:root:root *::after {
     animation-duration: 0.01ms;
     animation-iteration-count: 1;
-    transition-duration: 0.01ms;
+    transition-duration: 0s;
     scroll-behavior: auto;
   }
 }

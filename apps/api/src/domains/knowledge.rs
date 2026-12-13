@@ -138,7 +138,7 @@ pub struct TypedTechnicalFact {
     pub workspace_id: Uuid,
     pub library_id: Uuid,
     pub fact_kind: TechnicalFactKind,
-    #[serde(rename = "\u{63}anonicalValue")]
+    #[serde(rename = "canonicalValue")]
     pub normalized_value: TechnicalFactValue,
     pub display_value: String,
     pub qualifiers: Vec<TechnicalFactQualifier>,

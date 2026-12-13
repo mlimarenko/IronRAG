@@ -1,14 +1,22 @@
 import { Download } from 'lucide-react'
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo } from 'react'
 import type { SetStateAction } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { DataGrid, type GridState } from '@/shared/data-grid'
+import { Checkbox, Select } from '@/components/ui'
+import {
+  DataGrid,
+  GRID_PAGE_SIZES,
+  parseGridFilters,
+  parseGridSort,
+  serializeGridFilters,
+  useGridCursor,
+  type GridState,
+} from '@/shared/data-grid'
 import { useApp } from '@/shared/contexts/app-context'
 import { useQueuedSearchParams } from '@/shared/hooks/useQueuedSearchParams'
 import { downloadBlob } from '@/shared/lib/downloadBlob'
-import { errorMessage } from '@/shared/lib/errorMessage'
-import { Button, PageHeader, Panel } from '@/shared/ui'
+import { Button, PageHeader } from '@/shared/ui'
 
 import {
   useAuditEvents,
@@ -18,28 +26,23 @@ import {
 } from './audit/api'
 import {
   auditColumnFilters,
+  auditFacetDecoders,
   auditGridColumns,
   auditSelectedFacets,
-  parseAuditFilters,
-  parseAuditSort,
-  serializeAuditFilters,
   type AuditEvent,
 } from './audit/model'
 import { useAdminBreadcrumb } from './useAdminBreadcrumb'
 
-const PAGE_SIZE_OPTIONS = [25, 50, 100] as const
 const DEFAULT_PAGE_SIZE = 50
 
 function auditGridState(params: URLSearchParams): GridState {
   const rawSize = Number(params.get('pageSize'))
   return {
     search: params.get('q') ?? '',
-    sort: parseAuditSort(params.get('sort')),
-    filters: parseAuditFilters(params.get('filters')),
+    sort: parseGridSort(params.get('sort'), auditFacetDecoders),
+    filters: parseGridFilters(params.get('filters'), auditFacetDecoders),
     page: 1,
-    pageSize: (PAGE_SIZE_OPTIONS as readonly number[]).includes(rawSize)
-      ? rawSize
-      : DEFAULT_PAGE_SIZE,
+    pageSize: GRID_PAGE_SIZES.includes(rawSize) ? rawSize : DEFAULT_PAGE_SIZE,
   }
 }
 
@@ -67,7 +70,6 @@ export default function AuditAdmin() {
   const adminBreadcrumb = useAdminBreadcrumb()
   const { libraries, locale, workspaces } = useApp()
   const [params, setParams] = useQueuedSearchParams()
-  const [cursorStack, setCursorStack] = useState<Array<string | null>>([null])
 
   const workspaceId = params.get('workspaceId') ?? ''
   const libraryId = params.get('libraryId') ?? ''
@@ -100,7 +102,7 @@ export default function AuditAdmin() {
     ],
   )
 
-  const cursor = cursorStack[cursorStack.length - 1] ?? null
+  const { cursor, navigation } = useGridCursor(JSON.stringify([scope, locale]))
   const auditQuery = useAuditEvents(scope, cursor, t, locale)
   const { serverFacets } = useAuditFacets(scope, true, locale, t)
   const { pending: selectedPending, resolveLabel } = useAuditSelectedValues(
@@ -117,7 +119,6 @@ export default function AuditAdmin() {
   const total = auditQuery.data?.total ?? null
   const pending = auditQuery.isLoading || auditQuery.isPlaceholderData || selectedPending
 
-  const resetCursor = useCallback(() => setCursorStack([null]), [])
   const applyGridState = useCallback(
     (update: SetStateAction<GridState>) => {
       setParams((nextParams) => {
@@ -128,13 +129,12 @@ export default function AuditAdmin() {
         }
         put('q', next.search)
         put('sort', next.sort ? `${next.sort.columnId}:${next.sort.direction}` : null)
-        put('filters', serializeAuditFilters(next.filters))
+        put('filters', serializeGridFilters(next.filters))
         put('pageSize', next.pageSize === DEFAULT_PAGE_SIZE ? null : String(next.pageSize))
         return nextParams
       })
-      resetCursor()
     },
-    [resetCursor, setParams],
+    [setParams],
   )
   const updateParam = useCallback(
     (key: string, value: string) => {
@@ -143,9 +143,8 @@ export default function AuditAdmin() {
         else next.delete(key)
         return next
       })
-      resetCursor()
     },
-    [resetCursor, setParams],
+    [setParams],
   )
   const updateWorkspace = useCallback(
     (value: string) => {
@@ -155,9 +154,8 @@ export default function AuditAdmin() {
         next.delete('libraryId')
         return next
       })
-      resetCursor()
     },
-    [resetCursor, setParams],
+    [setParams],
   )
 
   const columns = useMemo(
@@ -168,117 +166,83 @@ export default function AuditAdmin() {
     () => auditSelectedFacets(gridState.filters, t, locale, resolveLabel),
     [gridState.filters, locale, resolveLabel, t],
   )
-  const canNext = Boolean(auditQuery.data?.nextCursor)
-  const canPrevious = cursorStack.length > 1
-  const shown = useMemo(() => {
-    if (items.length === 0) return null
-    const from = (cursorStack.length - 1) * pageSize + 1
-    return { from, to: from + items.length - 1 }
-  }, [cursorStack.length, items.length, pageSize])
-
-  const nextPage = () => {
-    if (pending) return
-    const next = auditQuery.data?.nextCursor
-    if (next) setCursorStack((current) => [...current, next])
-  }
-  const previousPage = () => {
-    if (pending) return
-    setCursorStack((current) => (current.length > 1 ? current.slice(0, -1) : current))
-  }
 
   return (
-    <div className="admin-ops-page">
+    <div className="admin-ops-page table-page">
       <PageHeader
         actions={
-          <Button disabled={pending || items.length === 0} onClick={() => exportEvents(items)}>
+          <Button
+            disabled={pending || !!auditQuery.error || items.length === 0}
+            onClick={() => exportEvents(items)}
+          >
             <Download size={15} />
             {t('admin.exportCurrentPage', { count: items.length })}
           </Button>
         }
-        description={t('admin.auditSubtitle')}
         eyebrow={adminBreadcrumb}
         title={t('admin.auditTitle')}
       />
-      <Panel>
-        <DataGrid<AuditEvent>
-          mode="remote"
-          rows={items}
-          rowId={(event) => event.id}
-          columns={columns}
-          state={gridState}
-          onStateChange={applyGridState}
-          ariaLabel={t('admin.auditTitle')}
-          searchPlaceholder={t('admin.auditSearchPlaceholder')}
-          emptyText={t('admin.noAuditEvents')}
-          noMatchText={t('admin.noAuditEvents')}
-          {...(auditQuery.error
-            ? {
-                errorText: errorMessage(auditQuery.error, t('admin.loadAuditEventsFailed')),
-                onRetry: () => void auditQuery.refetch(),
-              }
-            : {})}
-          pending={pending}
-          total={total}
-          serverFacets={serverFacets}
-          facets={selectedFacets}
-          pagination={{
-            canPrevious,
-            canNext,
-            onPrevious: previousPage,
-            onNext: nextPage,
-            shown,
-          }}
-          pageSizeOptions={PAGE_SIZE_OPTIONS}
-          toolbarExtras={
-            <>
-              <select
-                aria-label={t('admin.auditWorkspaceAll')}
-                className="input compact-input"
-                onChange={(event) => updateWorkspace(event.target.value)}
-                value={workspaceId}
-              >
-                <option value="">{t('admin.auditWorkspaceAll')}</option>
-                {workspaces.map((workspace) => (
-                  <option key={workspace.id} value={workspace.id}>
-                    {workspace.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label={t('common.library')}
-                className="input compact-input"
-                onChange={(event) => updateParam('libraryId', event.target.value)}
-                value={libraryId}
-              >
-                <option value="">{t('admin.auditLibraryAll')}</option>
-                {visibleLibraries.map((library) => (
-                  <option key={library.id} value={library.id}>
-                    {library.name}
-                  </option>
-                ))}
-              </select>
-              <label className="switch">
-                <input
+      <DataGrid<AuditEvent>
+        mode="remote"
+        rows={items}
+        rowId={(event) => event.id}
+        columns={columns}
+        state={gridState}
+        onStateChange={applyGridState}
+        ariaLabel={t('admin.auditTitle')}
+        searchPlaceholder={t('admin.auditSearchPlaceholder')}
+        emptyText={t('admin.noAuditEvents')}
+        noMatchText={t('admin.noAuditEvents')}
+        {...(auditQuery.error
+          ? {
+              errorText: t('admin.loadAuditEventsFailed'),
+              onRetry: () => void auditQuery.refetch(),
+            }
+          : {})}
+        pending={pending}
+        total={total}
+        serverFacets={serverFacets}
+        facets={selectedFacets}
+        pagination={navigation(items.length, auditQuery.data?.nextCursor)}
+        toolbarExtras={
+          <>
+            <Select
+              aria-label={t('common.workspace')}
+              value={workspaceId}
+              options={[
+                { value: '', label: t('admin.auditWorkspaceAll') },
+                ...workspaces.map(({ id, name }) => ({ value: id, label: name })),
+              ]}
+              onValueChange={updateWorkspace}
+            />
+            <Select
+              aria-label={t('common.library')}
+              value={libraryId}
+              options={[
+                { value: '', label: t('admin.auditLibraryAll') },
+                ...visibleLibraries.map(({ id, name }) => ({ value: id, label: name })),
+              ]}
+              onValueChange={(id) => updateParam('libraryId', id)}
+            />
+            <div className="audit-details">
+              <label className="check-field">
+                <Checkbox
                   checked={internal}
-                  onChange={(event) => updateParam('internal', event.target.checked ? '1' : '')}
-                  type="checkbox"
+                  onCheckedChange={(checked) => updateParam('internal', checked ? '1' : '')}
                 />
-                <span />
                 {t('admin.showInternal')}
               </label>
-              <label className="switch">
-                <input
+              <label className="check-field">
+                <Checkbox
                   checked={includeAssistant}
-                  onChange={(event) => updateParam('assistant', event.target.checked ? '' : '0')}
-                  type="checkbox"
+                  onCheckedChange={(checked) => updateParam('assistant', checked ? '' : '0')}
                 />
-                <span />
                 {t('admin.auditIncludeAssistant')}
               </label>
-            </>
-          }
-        />
-      </Panel>
+            </div>
+          </>
+        }
+      />
     </div>
   )
 }

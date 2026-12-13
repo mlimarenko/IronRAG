@@ -351,6 +351,7 @@ impl PgSearchStore {
         library_id: Uuid,
         embedding_model_key: &str,
         vector_kind: &str,
+        scope: ChunkVectorInventoryScope,
     ) -> anyhow::Result<ChunkVectorProfileInventory> {
         let manifest_rows = sqlx::query_as::<_, (i32, String)>(
             "select dim, relation_name
@@ -369,19 +370,17 @@ impl PgSearchStore {
         .await
         .context("failed to list chunk vector dimensions from manifest")?;
 
-        let Some(counts_sql) = active_chunk_vector_dimension_counts_sql(&manifest_rows)? else {
-            return Ok(ChunkVectorProfileInventory {
-                dimensions: Vec::new(),
-                active_vector_count: 0,
-            });
+        let census_sql = chunk_vector_inventory_sql(&manifest_rows, scope)?;
+        let query = sqlx::query_as::<_, (i64, Vec<i32>, Vec<i64>)>(sqlx::AssertSqlSafe(census_sql))
+            .bind(library_id);
+        let query = if manifest_rows.is_empty() {
+            query
+        } else {
+            query.bind(embedding_model_key).bind(vector_kind)
         };
-        let active_counts = sqlx::query_as::<_, (i32, i64)>(sqlx::AssertSqlSafe(counts_sql))
-            .bind(library_id)
-            .bind(embedding_model_key)
-            .bind(vector_kind)
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to count active chunk vectors by dimension")?;
-        chunk_vector_profile_inventory(active_counts)
+        let (expected, dims, counts) =
+            query.fetch_one(&self.pool).await.context("failed to inspect exact chunk vectors")?;
+        anyhow::ensure!(dims.len() == counts.len(), "vector dimensions and counts disagree");
+        chunk_vector_profile_inventory(expected, dims.into_iter().zip(counts).collect())
     }
 }

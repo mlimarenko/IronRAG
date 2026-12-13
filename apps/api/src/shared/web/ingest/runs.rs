@@ -73,7 +73,7 @@ impl WebCandidateState {
 #[serde(rename_all = "snake_case")]
 pub enum WebClassificationReason {
     SeedAccepted,
-    #[serde(rename = "duplicate_\u{63}anonical_url")]
+    #[serde(rename = "duplicate_canonical_url")]
     DuplicatePreferredUrl,
     /// Two distinct URLs hashed to the same content body. Distinct from
     /// `DuplicatePreferredUrl` so the observability split stays
@@ -112,7 +112,7 @@ impl WebClassificationReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SeedAccepted => "seed_accepted",
-            Self::DuplicatePreferredUrl => "duplicate_\u{63}anonical_url",
+            Self::DuplicatePreferredUrl => "duplicate_canonical_url",
             Self::DuplicateContent => "duplicate_content",
             Self::OutsideBoundaryPolicy => "outside_boundary_policy",
             Self::ExceededMaxDepth => "exceeded_max_depth",

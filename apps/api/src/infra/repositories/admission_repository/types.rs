@@ -40,6 +40,8 @@ pub enum AdmissionError {
     LibraryArchived { library_id: Uuid },
     #[error("document {document_id} is still processing another mutation")]
     ConflictingActiveMutation { document_id: Uuid },
+    #[error("the readable document projection is not available")]
+    DocumentProjectionUnavailable,
     #[error("an active document with this external key already exists: {existing_document_id}")]
     DuplicateExternalKey { existing_document_id: Uuid },
     #[error("an active document with identical content already exists: {existing_document_id}")]
@@ -58,7 +60,7 @@ pub enum AdmissionError {
     VisibilityIntentRequired { document_id: Uuid },
     #[error("visibility intent is not current for document {document_id}")]
     VisibilityIntentSuperseded { document_id: Uuid },
-    #[error("replacement does not match visibility intent for document {document_id}")]
+    #[error("revision, hint or visibility intent changed for document {document_id}")]
     VisibilityBindingConflict { document_id: Uuid },
 }
 
@@ -174,6 +176,8 @@ pub struct WebCaptureMaterializationAdmissionRequest {
     pub storage_key: String,
     pub requested_by_principal_id: Option<Uuid>,
     pub priority: i32,
+    pub admitted_html:
+        Option<super::super::ingest_repository::ContentRevisionIngestUnitCompletedArtifact>,
 }
 
 #[derive(Debug, Clone, FromRow)]

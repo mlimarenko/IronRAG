@@ -5,7 +5,6 @@ import { resolve } from 'node:path'
 import { openMockedApp, watchBrowserIssues } from './mock-app'
 
 const componentsCss = readFileSync(resolve(process.cwd(), 'src/styles/components.css'), 'utf8')
-const adminCss = readFileSync(resolve(process.cwd(), 'src/styles/admin.css'), 'utf8')
 
 const BADGE_LABEL = 'Недоступно: провайдер отключён'
 
@@ -83,16 +82,18 @@ test('the badge stays inside a narrow viewport without sideways scroll', async (
 
 async function expectMcpActionLabelsFit(page: Page) {
   const spills = await page
-    .locator('.client-configs summary, .system-prompt-header')
+    .locator(
+      '.mcp-guide .settings-row__identity, .mcp-endpoints code, .system-health .badge__label',
+    )
     .evaluateAll((rows) =>
       rows.flatMap((row) => {
-        const container = row.closest<HTMLElement>('.client-configs details, .system-prompt')!
+        const container = row as HTMLElement
         // A focused descendant can scroll even an overflow:hidden ancestor.
         // Measure the initial view, not that accidental programmatic rescue.
         container.scrollLeft = 0
         const bounds = container.getBoundingClientRect()
-        const left = bounds.left + container.clientLeft
-        const right = left + container.clientWidth
+        const left = Math.max(bounds.left + container.clientLeft, 0)
+        const right = Math.min(bounds.right, innerWidth)
         const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT)
         const clipped: string[] = []
         while (walker.nextNode()) {
@@ -112,71 +113,81 @@ async function expectMcpActionLabelsFit(page: Page) {
       }),
     )
   expect(spills, 'MCP header text clipped by its container').toEqual([])
-  const overflow = await page.evaluate(() => ({
-    clientWidth: document.documentElement.clientWidth,
-    scrollWidth: document.documentElement.scrollWidth,
-  }))
-  expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth)
+  const overflow = await page
+    .locator('html, main, .system-page, .mcp-guide, .settings-row')
+    .evaluateAll((nodes) =>
+      nodes.filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.className),
+    )
+  expect(overflow).toEqual([])
 }
 
-test('MCP header wrapping preserves loading and error card spacing', async ({ page }) => {
-  await page.setContent(`<!doctype html><style>${componentsCss}\n${adminCss}</style>
-    <section class="system-prompt">
-      <div class="system-prompt-header"><span>System prompt</span></div>
-      <div class="state-card" role="status"><div><strong>Loading</strong></div></div>
-      <div class="state-card state-card--error"><div><strong>Unavailable</strong></div></div>
-    </section>`)
-  for (const width of [1280, 390]) {
-    await page.setViewportSize({ width, height: 844 })
-    for (const card of await page.locator('.system-prompt .state-card').all()) {
-      await expect(card).toHaveCSS('padding', '24px')
-      await expect(card).toHaveCSS('gap', '16px')
-      await expect(card).toHaveCSS('min-height', '180px')
-    }
-    await page.locator('.system-prompt').screenshot({
-      path: `test-results/label-qa/mcp-prompt-states-${width}.png`,
-    })
-  }
-})
-
 for (const locale of ['ru', 'en']) {
-  for (const fontSize of [16, 26]) {
-    test(`MCP action labels remain readable in ${locale} at ${fontSize}px`, async ({ page }) => {
-      const issues = watchBrowserIssues(page)
-      await page.addInitScript((value) => {
-        localStorage.setItem('ironrag.v1.locale', value)
-      }, locale)
-      await openMockedApp(page, '/admin/system', { authenticated: true })
-      const promptCopyButton = page.locator('.system-prompt-header .button')
-      await expect(promptCopyButton).toBeVisible()
-      await expect(promptCopyButton).toHaveAccessibleName(locale === 'ru' ? 'Копировать' : 'Copy')
-      const copyButtons = page.locator('.client-configs summary .button')
-      expect(await copyButtons.count()).toBeGreaterThan(0)
-      const copyLabel = locale === 'ru' ? 'Копировать конфигурацию' : 'Copy configuration'
-      for (const button of await copyButtons.all()) {
-        await expect(button).toHaveAccessibleName(copyLabel)
+  for (const fontSize of [16, 32]) {
+    test(`MCP action labels remain readable in ${locale} at ${fontSize}px`, async ({
+      page,
+    }, testInfo) => {
+      const issues = watchBrowserIssues(page, { readOnly: true })
+      const theme = locale === 'ru' ? 'light' : 'dark'
+      await page.addInitScript(
+        ({ locale, theme }) => {
+          localStorage.setItem('ironrag.v1.locale', locale)
+          localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
+        },
+        { locale, theme },
+      )
+      await openMockedApp(page, '/admin/system', {
+        authenticated: true,
+        telemetryConsent: 'denied',
+      })
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+      const guide = page.locator('.mcp-guide')
+      const promptName = locale === 'ru' ? 'Системный промпт' : 'System prompt preview'
+      const prompt = guide.getByRole('button', { name: promptName, exact: true })
+      await expect(prompt).toBeVisible()
+      const configs = guide.getByRole('listitem')
+      expect(await configs.count()).toBeGreaterThan(1)
+      for (const row of await configs.all()) {
+        const name = await row.getAttribute('aria-label')
+        const copy = locale === 'ru' ? 'Копировать' : 'Copy'
+        const config = locale === 'ru' ? 'Копировать конфигурацию' : 'Copy configuration'
+        await expect(
+          row.getByRole('button', { name: `${name === promptName ? copy : config}: ${name}` }),
+        ).toBeVisible()
       }
       await page.addStyleTag({ content: `html { font-size: ${fontSize}px; }` })
 
-      for (const width of [1920, 900, 768, 390]) {
+      for (const width of [1440, 900, 768, 390, 320]) {
         await page.setViewportSize({ width, height: 1080 })
         await expectMcpActionLabelsFit(page)
-        if (width === 1920 || width === 390) {
-          await page.locator('.client-configs').screenshot({
-            path: `test-results/label-qa/mcp-${locale}-${fontSize}-${width}.png`,
-          })
-          await page.locator('.system-prompt').screenshot({
-            path: `test-results/label-qa/mcp-prompt-${locale}-${fontSize}-${width}.png`,
-          })
+        if (width === 1440 || width === 320) {
+          await page.screenshot({ path: testInfo.outputPath(`system-${width}.png`) })
         }
       }
 
-      const summary = page.locator('.client-configs summary').first()
-      await summary.focus()
+      const first = configs.first()
+      const toggle = first.getByRole('button', { expanded: false })
+      await toggle.focus()
       await page.keyboard.press('Enter')
-      await expect(page.locator('.client-configs details').first()).toHaveAttribute('open', '')
+      await expect(first.locator('pre')).toBeVisible()
+      await prompt.click()
+      await expect(guide.getByText('Use the configured library to ground answers.')).toBeVisible()
+      await page.screenshot({ path: testInfo.outputPath('prompt.png') })
+      await first.getByRole('button', { expanded: true }).click()
+      await expect(first.locator('pre')).toBeHidden()
       await expectMcpActionLabelsFit(page)
       await issues.assertClean()
     })
   }
+}
+
+for (const width of [1000, 1440]) {
+  test(`a long page-header action keeps one line at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 })
+    await openMockedApp(page, '/admin/audit', { authenticated: true, audit: { items: [] } })
+
+    const button = page.getByRole('button', { name: 'Export current page (0)' })
+    await expect(button).toBeVisible()
+    const box = await button.boundingBox()
+    expect(box?.height ?? 0).toBeLessThan(48)
+  })
 }

@@ -101,7 +101,7 @@ pub struct CreateModelCatalogRequest {
     pub max_output_tokens: Option<i32>,
     #[serde(default)]
     pub metadata_json: serde_json::Value,
-    pub pricing: ModelPricing,
+    pub pricing: Option<ModelPricing>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -113,7 +113,10 @@ pub struct UpdateModelCatalogRequest {
     pub context_window: Option<i32>,
     pub max_output_tokens: Option<i32>,
     pub metadata_json: Option<serde_json::Value>,
-    pub pricing: ModelPricing,
+    /// Send null to clear the tariff. Omission must not erase a saved rate.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    pub pricing: Option<ModelPricing>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -198,9 +201,7 @@ pub struct CreateAiBindingRequest {
     pub max_output_tokens_override: Option<i32>,
     #[serde(default)]
     pub extra_parameters_json: serde_json::Value,
-    /// `active` (default) or `disabled`. An operator may store a
-    /// decision-provider binding `disabled` and activate it later; omitting the
-    /// field keeps the historical active default.
+    /// Defaults to `active`. Set `disabled` to save the binding for later activation.
     #[serde(default)]
     pub binding_state: Option<String>,
 }
@@ -253,17 +254,13 @@ pub struct ModelCatalogEntryResponse {
     pub max_output_tokens: Option<i32>,
     pub availability_state: ModelAvailabilityState,
     pub available_account_ids: Vec<Uuid>,
-    /// Carries `seedSource` on rows this build seeded. Its absence is what
-    /// tells a client the row came from an operator, whose purpose list is a
-    /// record of what has been bound rather than a statement of capability.
+    /// `seedSource` identifies built-in models. For manually added models,
+    /// the purpose list reflects bindings, not all supported capabilities.
     pub metadata_json: serde_json::Value,
-    pub pricing: ModelPricing,
+    pub pricing: Option<ModelPricing>,
 }
 
-/// One model the provider reports as reachable with an account, and the
-/// catalog row that already represents it when there is one. A router's chat
-/// set is seeded from one listing and may lag it, so this live listing is
-/// where the operator sees what the account reaches now.
+/// A model the account can access now, even if it is not in the catalog.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AvailableProviderModelResponse {
@@ -271,8 +268,7 @@ pub struct AvailableProviderModelResponse {
     pub context_window: Option<i32>,
     pub max_output_tokens: Option<i32>,
     pub input_modalities: Vec<String>,
-    /// Rates the provider published. Absent means it published none — a caller
-    /// recording a price must ask for one rather than assume zero.
+    /// Published rates. `null` means no price is available, not that usage is free.
     pub pricing: Option<ModelPricing>,
     /// Set when this model already has a catalog row.
     pub model_catalog_id: Option<Uuid>,

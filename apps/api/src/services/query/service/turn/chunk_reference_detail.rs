@@ -459,6 +459,7 @@ mod tests {
 
     fn unit(unit_id: &str, evidence: &[&str]) -> SemanticUnitVerdict {
         SemanticUnitVerdict {
+            word_count_claims: Vec::new(),
             unit_id: unit_id.to_string(),
             support: SemanticClaimSupport::Supported,
             asserts_document_absence: false,
@@ -486,6 +487,7 @@ mod tests {
             })
             .collect();
         SemanticVerificationReport {
+            word_counts: Vec::new(),
             protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
             question_sha256: "b".repeat(64),
             checked_answer_sha256: "c".repeat(64),

@@ -270,8 +270,17 @@ pub(crate) async fn result_body(
                     .runtime_graph_projection_cache
                     .pause_selected_graph_read(record.identity.library_id)
                     .await;
-                Ok(preparation::identity_is_current(&state.persistence.postgres, &record.identity)
-                    .await?)
+                match preparation::result_record(&state, record.identity.library_id, record.id)
+                    .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(
+                        preparation::PreparationError::NotReady
+                        | preparation::PreparationError::Expired
+                        | preparation::PreparationError::NotFound,
+                    ) => Ok(false),
+                    Err(error) => Err(error.into()),
+                }
             },
         ))
         .await;

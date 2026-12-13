@@ -5,8 +5,9 @@ use uuid::Uuid;
 use crate::{
     app::state::AppState,
     domains::ops::{
-        ASYNC_OP_STATUS_PROCESSING, OpsAsyncOperation, OpsAsyncOperationProgress,
-        OpsAsyncOperationStatus, OpsFailureDisposition, OpsLibraryState, OpsLibraryWarning,
+        ASYNC_OP_STATUS_PROCESSING, DocumentBatchKind, OpsAsyncOperation,
+        OpsAsyncOperationProgress, OpsAsyncOperationStatus, OpsFailureDisposition, OpsLibraryState,
+        OpsLibraryWarning,
     },
     domains::{
         content::{
@@ -291,6 +292,28 @@ impl OpsService {
         Self
     }
 
+    pub async fn create_document_batch_parent(
+        &self,
+        state: &AppState,
+        workspace_id: Uuid,
+        library_id: Uuid,
+        principal_id: Uuid,
+        expected_children: usize,
+        kind: DocumentBatchKind,
+    ) -> Result<OpsAsyncOperation, ApiError> {
+        let row = ops_repository::create_document_batch_parent(
+            &state.persistence.postgres,
+            workspace_id,
+            library_id,
+            principal_id,
+            expected_children,
+            kind,
+        )
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "create document batch parent"))?;
+        map_async_operation_row(row)
+    }
+
     pub async fn create_async_operation(
         &self,
         state: &AppState,
@@ -441,9 +464,7 @@ impl OpsService {
         map_async_operation_row(row)
     }
 
-    /// Aggregated child-operation counts for a parent batch `ops_async_operation`.
-    /// Returns zero counts when the operation has no children (it is not a
-    /// batch parent, or no children have been linked yet).
+    /// Aggregated child counts.
     pub async fn get_async_operation_progress(
         &self,
         state: &AppState,
@@ -966,7 +987,10 @@ pub(crate) fn map_async_operation_row(
         failure_disposition,
         created_at: row.created_at,
         completed_at: row.completed_at,
-        result_json: row.result_json,
+        result_json: match status {
+            OpsAsyncOperationStatus::Accepted | OpsAsyncOperationStatus::Processing => None,
+            _ => row.result_json,
+        },
     })
 }
 

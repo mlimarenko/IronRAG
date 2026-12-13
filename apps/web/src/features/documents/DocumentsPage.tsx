@@ -1,13 +1,11 @@
-import { AlertTriangle, FilePlus2, Settings } from 'lucide-react'
-import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { AlertTriangle, FilePlus2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
-import { ChooseLibraryButton } from '@/app/ChooseLibraryButton'
+import { LibraryBindingsLink, LibraryRequired } from '@/app/LibraryState'
 import { useCan } from '@/shared/auth/useCan'
 import { useApp } from '@/shared/contexts/app-context'
 import { uploadStateLabel } from '@/shared/lib/enumLabels'
-import { Badge, Button, PageHeader, Panel, ScreenState, Tabs } from '@/shared/ui'
+import { Badge, PageHeader, ScreenState, Tabs } from '@/shared/ui'
 import type { Library, Locale, Workspace } from '@/shared/types'
 
 import { DocumentInspector } from './DocumentInspector'
@@ -20,16 +18,14 @@ import {
   isLibraryEmpty,
   useDocumentsPageUrlState,
   useDocumentsTableState,
-  type DocumentsPageTab,
 } from './components/documents-page/documentsPageState'
 import { useDocumentsListController } from './components/documents-page/useDocumentsListController'
 import { useDocumentsQueries } from './components/documents-page/useDocumentsQueries'
 import { useUploadQueueController } from './components/documents-page/useUploadQueueController'
 import { useWebIngestController } from './components/documents-page/useWebIngestController'
 
-const TERMINAL_RUN_STATES = new Set(['completed', 'completed_partial', 'failed', 'canceled'])
-
 export default function DocumentsPage() {
+  const { t } = useTranslation()
   const { activeLibrary, activeWorkspace, locale } = useApp()
   const [tableState, setTableState] = useDocumentsTableState()
   const url = useDocumentsPageUrlState({
@@ -37,31 +33,15 @@ export default function DocumentsPage() {
     tableState,
     setTableState,
   })
-  if (!activeLibrary) return <NoLibrary />
+  if (!activeLibrary) return <LibraryRequired title={t('documents.title')} />
   return (
     <DocumentsLibraryPage
       key={activeLibrary.id}
       activeLibrary={activeLibrary}
       activeWorkspace={activeWorkspace}
       locale={locale}
-      tableState={tableState}
-      setTableState={setTableState}
       url={url}
     />
-  )
-}
-
-function NoLibrary() {
-  const { t } = useTranslation()
-  return (
-    <>
-      <PageHeader title={t('documents.title')} />
-      <Panel className="documents-empty">
-        <strong>{t('documents.noLibrary')}</strong>
-        <p>{t('documents.noLibraryDesc')}</p>
-        <ChooseLibraryButton />
-      </Panel>
-    </>
   )
 }
 
@@ -69,31 +49,27 @@ function DocumentsLibraryPage({
   activeLibrary,
   activeWorkspace,
   locale,
-  tableState,
-  setTableState,
   url,
 }: Readonly<{
   activeLibrary: Library
   activeWorkspace: Workspace | null
   locale: Locale
-  tableState: ReturnType<typeof useDocumentsTableState>[0]
-  setTableState: ReturnType<typeof useDocumentsTableState>[1]
   url: ReturnType<typeof useDocumentsPageUrlState>
 }>) {
   const { t } = useTranslation()
-  const navigate = useNavigate()
   const { can } = useCan()
-  const [tab, setTab] = useState<DocumentsPageTab>('documents')
+  const canConfigure = can('ai.configure')
+  const tab = url.tab
   const documents = useDocumentsQueries({
     activeLibrary,
     activeWorkspace,
+    webTabActive: tab === 'web',
     locale,
     pageSize: url.pageSize,
     searchQuery: url.searchQuery,
     selectedDocumentId: url.selectedDocumentId,
     sortValue: url.sortValue,
-    listFilter: url.listFilter,
-    statusBucket: url.statusBucket,
+    indexing: url.indexing,
     columnFilters: url.columnFilters,
     filtersKey: url.filtersKey,
     snapshotAt: url.snapshotAt,
@@ -112,15 +88,10 @@ function DocumentsLibraryPage({
   const web = useWebIngestController({
     activeLibrary,
     errorMessage: documents.errorMessage,
-    fetchLibraryWebIngestPolicy: documents.fetchLibraryWebIngestPolicy,
-    libraryPolicyData: documents.libraryPolicyQuery.data,
-    libraryPolicyLoading: documents.libraryPolicyQuery.isLoading,
-    loadedWebIngestPolicy: documents.loadedWebIngestPolicy,
     loadFirstPage: documents.loadFirstPage,
     refreshWebRuns: documents.refreshWebRuns,
     t,
     webRuns: documents.webRuns,
-    webRunsRefreshing: documents.webRunsRefreshing,
   })
   const list = useDocumentsListController({
     activeLibrary,
@@ -131,11 +102,9 @@ function DocumentsLibraryPage({
     items: documents.items,
     loadFirstPage: documents.loadFirstPage,
     pageSize: url.pageSize,
-    setTableState,
     sortBy: documents.sortBy,
     sortOrder: documents.sortOrder,
-    sortValue: url.sortValue,
-    listFilter: url.listFilter,
+    indexing: url.indexing,
     columnFilters: url.columnFilters,
     search: documents.searchDerivation.search,
     searchStatus: documents.searchDerivation.searchStatus,
@@ -143,11 +112,11 @@ function DocumentsLibraryPage({
     searchRanges: documents.searchDerivation.searchRanges,
     snapshotAt: documents.snapshotAt,
     t,
-    updateSearchParamState: url.updateSearchParamState,
   })
-  const activeRuns = web.webRuns.filter((run) => !TERMINAL_RUN_STATES.has(run.runState))
   const canUpload = can('content.upload')
   const canIngest = can('content.ingest')
+  const onDocuments = tab === 'documents'
+  const canAdd = onDocuments ? canUpload : canIngest
   const uploadReady = canUpload && activeLibrary.ingestionReady
   const canEdit = can('content.edit')
   const canDelete = can('library.delete')
@@ -158,17 +127,17 @@ function DocumentsLibraryPage({
     workspaceUnpricedCalls: documents.workspaceUnpricedCalls,
   })
   const isEmptyLibrary = isLibraryEmpty({
-    loading: documents.isLoading,
+    loading: documents.isLoading || documents.isScopePending,
     loadFailed: Boolean(documents.loadError),
     searchQuery: url.searchQuery,
-    statusBucket: url.statusBucket,
-    totalCount: documents.totalCount,
+    hasFilters: Boolean(url.columnFilters || url.indexing),
+    totalCount: documents.filteredTotal,
     loadedCount: documents.items.length,
   })
 
   return (
     <div
-      className={`documents-page ${documents.selectedDoc ? 'documents-page--inspector' : ''}`}
+      className={`documents-page${onDocuments ? ' table-page' : ''}${documents.selectedDoc ? ' documents-page--inspector' : ''}`}
       {...(uploadReady ? uploads.dropTargetProps : {})}
     >
       {uploadReady && uploads.dragOver && (
@@ -181,29 +150,29 @@ function DocumentsLibraryPage({
         title={t('documents.title')}
         actions={
           <DocumentsPageActions
-            canIngest={canIngest}
-            canUpload={canUpload}
+            canAdd={canAdd}
             ingestionReady={activeLibrary.ingestionReady}
-            onAddLink={web.openCreateDialog}
-            onPickFiles={() => uploads.fileInputRef.current?.click()}
-            onRefreshDocuments={() => void documents.loadFirstPage()}
-            onRefreshWebRuns={() => void web.refreshWebRuns()}
+            onAdd={onDocuments ? () => uploads.fileInputRef.current?.click() : web.openCreateDialog}
+            onRefresh={
+              onDocuments ? () => void documents.loadFirstPage() : () => void web.refreshWebRuns()
+            }
+            refreshing={onDocuments ? documents.isLoading : documents.webRunsRefreshing}
             tab={tab}
-            webRunsRefreshing={web.webRunsRefreshing}
           />
         }
       />
-      {!activeLibrary.ingestionReady && (
+      {!activeLibrary.ingestionReady && canAdd && (
         <div className="documents-readiness" role="alert">
           <AlertTriangle size={18} />
           <div>
             <strong>{t('documents.ingestionNotReady')}</strong>
-            <p>{t('documents.ingestionNotReadyDetail')}</p>
+            <p>
+              {t(
+                canConfigure ? 'documents.ingestionNotReadyDetail' : 'documents.askAdminForUpload',
+              )}
+            </p>
           </div>
-          <Button size="sm" onClick={() => navigate('/admin/ai')}>
-            <Settings size={14} />
-            {t('documents.ingestionNotReadyAction')}
-          </Button>
+          {canConfigure && <LibraryBindingsLink libraryId={activeLibrary.id} />}
         </div>
       )}
       {/*
@@ -232,51 +201,37 @@ function DocumentsLibraryPage({
         id="documents"
         label={t('nav.documents')}
         value={tab}
-        onChange={setTab}
+        onChange={(next) =>
+          url.updateSearchParamState({ tab: next === 'web' ? 'web' : null }, { replace: false })
+        }
         items={[
           { value: 'documents', label: t('documents.tabs.documents') },
-          {
-            value: 'web',
-            label: t('documents.tabs.webIngest'),
-            suffix: (
-              <Badge tone={activeRuns.length ? 'processing' : 'neutral'}>
-                {activeRuns.length ? <span className="live-dot" /> : null}
-                {web.webRuns.length}
-              </Badge>
-            ),
-          },
+          { value: 'web', label: t('documents.tabs.webIngest') },
         ]}
       >
-        {tab === 'documents' ? (
+        {onDocuments ? (
           <ScreenState
             scenario={isEmptyLibrary ? 'empty' : 'ready'}
             emptyText={t('documents.noDocs')}
-            action={
-              canUpload ? (
-                <Button
-                  variant="primary"
-                  disabled={!activeLibrary.ingestionReady}
-                  onClick={() => uploads.fileInputRef.current?.click()}
-                >
-                  <FilePlus2 size={15} />
-                  {t('dashboard.emptyAction')}
-                </Button>
-              ) : undefined
-            }
+            emptyHint={uploadReady ? t('documents.emptyUploadHint') : undefined}
           >
-            <div className={hasExpenses ? undefined : '[&>.cost-strip]:hidden'}>
+            <div className={`table-page__body${hasExpenses ? '' : ' [&>.cost-strip]:hidden'}`}>
               <DocumentList
                 canWrite={canEdit || canDelete}
                 documents={documents}
                 list={list}
                 locale={locale}
-                showDetailColumns={tableState.showDetailColumns}
                 url={url}
               />
             </div>
           </ScreenState>
         ) : (
-          <WebIngestPanel controller={web} canWrite={canIngest && activeLibrary.ingestionReady} />
+          <WebIngestPanel
+            controller={web}
+            canWrite={canIngest && activeLibrary.ingestionReady}
+            refreshing={documents.webRunsRefreshing}
+            failed={documents.webRunsFailed}
+          />
         )}
       </Tabs>
       <DocumentInspector
@@ -284,14 +239,13 @@ function DocumentsLibraryPage({
         canDelete={canDelete}
         canEdit={canEdit}
         document={documents.selectedDoc}
+        detailPending={documents.inspectorDetailPending}
         errorMessage={documents.errorMessage}
         fetchSelectedDetail={documents.fetchSelectedDetail}
         lifecycle={documents.inspectorLifecycle}
         loadFirstPage={documents.loadFirstPage}
         locale={locale}
         onClose={documents.clearSelectedDoc}
-        onDocumentHintUpdated={documents.updateDocumentHintLocally}
-        onSelectDocument={documents.selectDoc}
       />
       <UploadDialog controller={uploads} />
     </div>

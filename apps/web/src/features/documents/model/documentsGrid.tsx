@@ -4,13 +4,16 @@ import { FileCode2, FileSpreadsheet, FileText, Globe2 } from 'lucide-react'
 import type { DocumentColumnFilters, DocumentFacetColumn } from '@/shared/api'
 import {
   gridFacetKey,
-  gridFacetValue,
+  GridRowOpen,
+  numberFacet,
+  textFacet,
   type GridColumn,
   type GridFacetOption,
   type GridState,
 } from '@/shared/data-grid'
 import { formatDate, formatDocumentSize } from '@/shared/format'
 import { documentStatusLabel } from '@/shared/lib/enumLabels'
+import { Tooltip } from '@/shared/Tooltip'
 import type { DocumentItem, Locale } from '@/shared/types'
 import { Badge } from '@/shared/ui'
 
@@ -45,65 +48,30 @@ const COLUMN_FILTER_FIELD: Record<DocumentGridColumnId, keyof DocumentColumnFilt
   finished_at: 'finishedAt',
 }
 
-export const DOCUMENT_GRID_COLUMNS: readonly DocumentGridColumnId[] = [
-  'file_name',
-  'file_type',
-  'file_size',
-  'uploaded_at',
-  'status',
-  'cost',
-  'pipeline_time',
-  'finished_at',
-]
+export const documentFacetDecoders = {
+  file_name: textFacet,
+  file_type: textFacet,
+  file_size: numberFacet,
+  uploaded_at: textFacet,
+  status: textFacet,
+  cost: textFacet,
+  pipeline_time: numberFacet,
+  finished_at: textFacet,
+} satisfies Record<DocumentGridColumnId, (key: string) => GridScalar>
 
-function scalarValues(keys: readonly string[]): Array<GridScalar> {
-  // Facet keys are typed; a boolean can never appear in a document column, so
-  // dropping one here is a guard, not a silent coercion.
-  return keys.map(gridFacetValue).filter((value): value is GridScalar => typeof value !== 'boolean')
-}
+export const DOCUMENT_GRID_COLUMNS = Object.keys(documentFacetDecoders) as DocumentGridColumnId[]
 
 /** Grid filter selection -> the typed per-column filters the list and facet endpoints take. */
 export function documentsColumnFilters(
   filters: GridState['filters'],
 ): DocumentColumnFilters | undefined {
-  const result: DocumentColumnFilters = {}
-  let any = false
-  for (const [columnId, keys] of Object.entries(filters)) {
-    if (keys.length === 0) continue
-    const field = COLUMN_FILTER_FIELD[columnId as DocumentGridColumnId]
-    if (!field) continue
-    const values = scalarValues(keys)
-    switch (columnId) {
-      case 'uploaded_at':
-        result.uploadedAt = values as NonNullable<DocumentColumnFilters['uploadedAt']>
-        break
-      case 'finished_at':
-        result.finishedAt = values as NonNullable<DocumentColumnFilters['finishedAt']>
-        break
-      case 'file_name':
-        result.fileName = values as NonNullable<DocumentColumnFilters['fileName']>
-        break
-      case 'file_type':
-        result.fileType = values as NonNullable<DocumentColumnFilters['fileType']>
-        break
-      case 'file_size':
-        result.fileSize = values as NonNullable<DocumentColumnFilters['fileSize']>
-        break
-      case 'cost':
-        result.cost = values as NonNullable<DocumentColumnFilters['cost']>
-        break
-      case 'pipeline_time':
-        result.pipelineTime = values as NonNullable<DocumentColumnFilters['pipelineTime']>
-        break
-      case 'status':
-        result.status = values as NonNullable<DocumentColumnFilters['status']>
-        break
-      default:
-        continue
-    }
-    any = true
-  }
-  return any ? result : undefined
+  const entries = DOCUMENT_GRID_COLUMNS.flatMap((column) => {
+    const keys = filters[column]
+    return keys?.length
+      ? [[COLUMN_FILTER_FIELD[column], keys.map((key) => documentFacetDecoders[column](key))]]
+      : []
+  })
+  return entries.length ? Object.fromEntries(entries) : undefined
 }
 
 /** One duration label shared by row cells and facet options. */
@@ -158,7 +126,6 @@ export function documentFacetOptions(
     key: gridFacetKey(value),
     value,
     label: documentFacetLabel(column, value, t, locale),
-    ...(value === null ? {} : { title: String(value) }),
     count,
   }))
 }
@@ -174,15 +141,15 @@ export function documentSelectedFacets(
   locale: Locale,
 ): Record<string, GridFacetOption[]> {
   const result: Record<string, GridFacetOption[]> = {}
-  for (const [columnId, keys] of Object.entries(filters)) {
-    if (keys.length === 0) continue
+  for (const columnId of DOCUMENT_GRID_COLUMNS) {
+    const keys = filters[columnId]
+    if (!keys?.length) continue
     result[columnId] = keys.map((key) => {
-      const decoded = gridFacetValue(key)
-      const value = typeof decoded === 'boolean' ? null : decoded
+      const value = documentFacetDecoders[columnId](key)
       return {
         key,
         value,
-        label: documentFacetLabel(columnId as DocumentGridColumnId, value, t, locale),
+        label: documentFacetLabel(columnId, value, t, locale),
         count: -1,
       }
     })
@@ -193,7 +160,6 @@ export function documentSelectedFacets(
 export interface DocumentGridColumnOptions {
   locale: Locale
   t: TFunction
-  showDetailColumns: boolean
   /** Open the inspector for a row; wired to the name cell's button. */
   onOpen: (document: DocumentItem) => void
   /**
@@ -218,32 +184,22 @@ function documentFileIcon(document: DocumentItem) {
 export function documentGridColumns({
   locale,
   t,
-  showDetailColumns,
   onOpen,
   processingClockMs,
 }: DocumentGridColumnOptions): GridColumn<DocumentItem>[] {
-  const columns: GridColumn<DocumentItem>[] = [
+  return [
     {
       id: 'file_name',
       label: t('common.name'),
       value: (document) => document.fileName,
       cell: (document) => (
-        <button
-          type="button"
-          className="document-row-open"
-          // The row itself toggles selection in multiple mode; opening the
-          // inspector is a distinct action and must not also select.
-          onClick={(event) => {
-            event.stopPropagation()
-            onOpen(document)
-          }}
-        >
+        <GridRowOpen onOpen={() => onOpen(document)}>
           {documentFileIcon(document)}
           <span className="cell-title">
             <strong>{document.fileName ?? t('common.notAvailable')}</strong>
             {document.externalKey !== document.fileName && <small>{document.externalKey}</small>}
           </span>
-        </button>
+        </GridRowOpen>
       ),
     },
     {
@@ -267,9 +223,11 @@ export function documentGridColumns({
       label: t('documents.uploaded'),
       value: (document) => document.uploadedAt,
       cell: (document) => (
-        <span title={formatDate(document.uploadedAt, locale)}>
-          {documentFacetLabel('uploaded_at', document.uploadedAt, t, locale)}
-        </span>
+        <Tooltip content={formatDate(document.uploadedAt, locale)}>
+          <time dateTime={document.uploadedAt} tabIndex={0}>
+            {documentFacetLabel('uploaded_at', document.uploadedAt, t, locale)}
+          </time>
+        </Tooltip>
       ),
       displayText: (document) => documentFacetLabel('uploaded_at', document.uploadedAt, t, locale),
     },
@@ -277,47 +235,56 @@ export function documentGridColumns({
       id: 'status',
       label: t('common.status'),
       value: (document) => document.status,
-      cell: (document) => (
-        <Badge tone={document.status}>{documentStatusLabel(document.status, t)}</Badge>
-      ),
+      cell: (document) => {
+        const label = documentStatusLabel(document.status, t)
+        const badge = <Badge tone={document.status}>{label}</Badge>
+        const graphFailure = document.status === 'ready' && document.failureNotice
+        if (document.status !== 'failed' && !graphFailure) return badge
+
+        return (
+          <GridRowOpen
+            className="document-error-details"
+            hint={document.failureNotice?.summary ?? t('common.details')}
+            label={`${label}: ${graphFailure ? graphFailure.title : t('common.details')}`}
+            onOpen={() => onOpen(document)}
+          >
+            {graphFailure ? <Badge tone="warning">{graphFailure.title}</Badge> : badge}
+          </GridRowOpen>
+        )
+      },
       displayText: (document) => documentStatusLabel(document.status, t),
     },
+    {
+      id: 'cost',
+      label: t('documents.cost'),
+      align: 'end',
+      value: (document) => document.cost,
+      displayText: (document) => {
+        if (document.cost != null) return documentFacetLabel('cost', document.cost, t, locale)
+        // While the owning rollup reconciles the backend withholds the cost;
+        // name that state instead of a bare dash that reads as "no cost".
+        return document.costRollupFreshness === 'reconciling' ? t('documents.costUpdating') : '—'
+      },
+    },
+    {
+      id: 'pipeline_time',
+      label: t('documents.pipelineTime'),
+      align: 'end',
+      value: (document) => getDocumentProcessingDurationMs(document, processingClockMs),
+      displayText: (document) => {
+        const duration = getDocumentProcessingDurationMs(document, processingClockMs)
+        if (duration == null) return '—'
+        return formatDurationMs(duration)
+      },
+    },
+    {
+      id: 'finished_at',
+      label: t('documents.finished'),
+      value: (document) => document.processingFinishedAt ?? null,
+      displayText: (document) =>
+        document.processingFinishedAt
+          ? documentFacetLabel('finished_at', document.processingFinishedAt, t, locale)
+          : '—',
+    },
   ]
-  if (showDetailColumns) {
-    columns.push(
-      {
-        id: 'cost',
-        label: t('documents.cost'),
-        align: 'end',
-        value: (document) => document.cost,
-        displayText: (document) => {
-          if (document.cost != null) return documentFacetLabel('cost', document.cost, t, locale)
-          // While the owning rollup reconciles the backend withholds the cost;
-          // name that state instead of a bare dash that reads as "no cost".
-          return document.costRollupFreshness === 'reconciling' ? t('documents.costUpdating') : '—'
-        },
-      },
-      {
-        id: 'pipeline_time',
-        label: t('documents.pipelineTime'),
-        align: 'end',
-        value: (document) => getDocumentProcessingDurationMs(document, processingClockMs),
-        displayText: (document) => {
-          const duration = getDocumentProcessingDurationMs(document, processingClockMs)
-          if (duration == null) return '—'
-          return formatDurationMs(duration)
-        },
-      },
-      {
-        id: 'finished_at',
-        label: t('documents.finished'),
-        value: (document) => document.processingFinishedAt ?? null,
-        displayText: (document) =>
-          document.processingFinishedAt
-            ? documentFacetLabel('finished_at', document.processingFinishedAt, t, locale)
-            : '—',
-      },
-    )
-  }
-  return columns
 }

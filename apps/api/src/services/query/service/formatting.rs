@@ -189,54 +189,6 @@ pub(crate) fn build_prepared_segment_references(
     limited
 }
 
-pub(crate) fn build_assistant_document_references(
-    execution_id: Uuid,
-    references: &[crate::services::query::assistant_grounding::AssistantGroundingDocumentReference],
-) -> Vec<PreparedSegmentReference> {
-    references
-        .iter()
-        .map(|reference| {
-            let revision_id = reference.revision_id.unwrap_or_else(|| {
-                Uuid::new_v5(
-                    &Uuid::NAMESPACE_URL,
-                    format!("assistant-grounding-revision:{}", reference.document_id).as_bytes(),
-                )
-            });
-            let segment_id = Uuid::new_v5(
-                &Uuid::NAMESPACE_URL,
-                format!(
-                    "assistant-grounding-segment:{}:{}:{}:{}",
-                    reference.document_id,
-                    revision_id,
-                    reference.slice_start_offset,
-                    reference.slice_end_offset
-                )
-                .as_bytes(),
-            );
-            PreparedSegmentReference {
-                execution_id,
-                segment_id,
-                revision_id,
-                block_kind:
-                    crate::shared::extraction::structured_document::StructuredBlockKind::Paragraph,
-                rank: reference.rank,
-                score: 1.0,
-                heading_trail: Vec::new(),
-                section_path: if !reference.excerpt.is_empty() {
-                    vec![reference.excerpt.clone()]
-                } else {
-                    Default::default()
-                },
-                document_id: Some(reference.document_id),
-                document_title: Some(reference.document_title.clone()),
-                source_uri: reference.source_uri.clone(),
-                document_hint: None,
-                source_access: reference.source_access.clone(),
-            }
-        })
-        .collect()
-}
-
 pub(crate) fn prepared_segment_focus_tokens(query_text: &str) -> BTreeSet<String> {
     normalize_graph_identity_component(query_text)
         .split('_')

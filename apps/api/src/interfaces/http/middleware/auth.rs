@@ -29,6 +29,11 @@ impl RequestAuth {
         Self { state: RequestAuthState::Authenticated(auth) }
     }
 
+    #[cfg(test)]
+    pub(crate) const fn authenticated_for_tests(auth: AuthContext) -> Self {
+        Self::authenticated(auth)
+    }
+
     const fn invalid(error: AuthResolutionError) -> Self {
         Self { state: RequestAuthState::Invalid(error) }
     }

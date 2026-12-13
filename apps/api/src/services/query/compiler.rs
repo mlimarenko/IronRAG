@@ -161,8 +161,11 @@ impl QueryCompilerService {
         command: CompileQueryCommand,
     ) -> Result<CompileQueryOutcome, ApiError> {
         let binding = resolve_compile_binding(state, command.library_id).await?;
-        let cache =
-            PersistenceQueryIrCache::new(&state.persistence.postgres, &state.persistence.redis);
+        let cache = PersistenceQueryIrCache::new(
+            &state.persistence.postgres,
+            &state.persistence.redis,
+            Some(&state.persistence.process_witness),
+        );
         let question_hash = hash_compile_request(
             &command.question,
             &command.history,

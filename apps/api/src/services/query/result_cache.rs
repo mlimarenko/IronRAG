@@ -55,7 +55,7 @@ struct CachedQueryResult {
 const ANSWER_RUNTIME_FINGERPRINT_SOURCES: &[(&str, &str)] = &[
     ("mcp/access/documents/read.rs", include_str!("../mcp/access/documents/read.rs")),
     ("agent_loop/compaction.rs", include_str!("agent_loop/compaction.rs")),
-    ("agent_loop/grounded_state.rs", include_str!("agent_loop/grounded_state.rs")),
+    ("agent_loop/loop_completion.rs", include_str!("agent_loop/loop_completion.rs")),
     ("agent_loop/tool_dispatch.rs", include_str!("agent_loop/tool_dispatch.rs")),
     ("agent_loop/iteration.rs", include_str!("agent_loop/iteration.rs")),
     ("agent_loop/grounding.rs", include_str!("agent_loop/grounding.rs")),
@@ -141,6 +141,7 @@ const ANSWER_RUNTIME_FINGERPRINT_SOURCES: &[(&str, &str)] = &[
     ),
     ("compiler/tests/provider_behavior.rs", include_str!("compiler/tests/provider_behavior.rs")),
     ("completion_policy.rs", include_str!("completion_policy.rs")),
+    ("effective_query.rs", include_str!("effective_query.rs")),
     ("latest_versions.rs", include_str!("latest_versions.rs")),
     ("execution/chunk_support.rs", include_str!("execution/chunk_support.rs")),
     ("execution/answer/mod.rs", include_str!("execution/answer/mod.rs")),

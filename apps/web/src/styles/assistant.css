@@ -14,13 +14,6 @@
   flex-direction: column;
   gap: 6px;
 }
-.session-search {
-  margin-bottom: 4px;
-}
-.session-search .input {
-  min-height: 36px;
-  background: var(--surface);
-}
 .session-rail__hint {
   display: block;
   margin: 0 2px 4px;
@@ -63,13 +56,14 @@
   text-align: left;
   cursor: pointer;
 }
+.session-row__select:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
 .session-row strong {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  font-size: 0.8125rem;
-  line-height: 1.3;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+  line-height: 1.4;
 }
 .session-row small {
   margin-top: 3px;
@@ -77,25 +71,28 @@
   font-size: 0.75rem;
 }
 .session-row form {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 8px;
   min-width: 0;
-}
-.session-row form .input {
-  width: 100%;
 }
 .session-actions {
   display: flex;
   gap: 2px;
   color: var(--muted);
-  opacity: 0;
 }
-.session-row:hover .session-actions,
-.session-row:focus-within .session-actions {
-  opacity: 1;
-}
-/* Nothing hovers on a touchscreen, so there the row actions simply stay. */
-@media (hover: none) {
+@media (max-width: 480px) {
+  .session-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .session-actions {
-    opacity: 1;
+    justify-self: end;
+  }
+  .session-row .pui-button {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 .chat-surface {
@@ -136,13 +133,13 @@
   grid-area: actions;
   align-items: center;
 }
-.chat-toolbar .button {
+.chat-toolbar .pui-button {
   flex: none;
 }
-.chat-toolbar .button--ghost:not(:disabled) {
+.chat-toolbar .pui-button--ghost:not(:disabled) {
   color: var(--muted);
 }
-.chat-toolbar .button--ghost:not(:disabled):hover {
+.chat-toolbar .pui-button--ghost:not(:disabled):hover {
   color: var(--text);
 }
 .message-list {
@@ -278,7 +275,7 @@
 .message-failure p {
   margin: 0;
 }
-.message-failure .button {
+.message-failure .pui-button {
   justify-self: start;
 }
 .activity-feed {
@@ -297,7 +294,7 @@
   flex: none;
   color: var(--processing);
 }
-.activity-feed [role='status'] {
+.activity-feed output {
   color: var(--text);
 }
 .verification-warnings {
@@ -313,23 +310,9 @@
 }
 .clarification {
   margin-top: 12px;
-  padding: 12px;
-  border-left: 3px solid var(--sparse);
-  background: var(--sparse-bg);
 }
-.clarification > div {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 9px;
-}
-.clarification button {
-  border: 1px solid color-mix(in srgb, var(--sparse) 25%, transparent);
-  border-radius: 8px;
-  background: var(--surface);
-  padding: 6px 8px;
-  cursor: pointer;
-  font-size: 0.8125rem;
+.clarification .pui-action-group {
+  margin-top: 8px;
 }
 .chat-empty {
   min-height: 100%;
@@ -356,15 +339,19 @@
   width: 100%;
   margin: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 40px;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  /* The button keeps its square size at the bottom edge; stretching it to the
+     row height turned a multi-line draft into a tall vertical bar. */
+  align-items: end;
   gap: 8px;
   padding: 8px 8px 6px 12px;
-  border: 1px solid var(--control-border);
+  border: 1px solid var(--pui-subtle-border);
   border-radius: var(--radius-lg);
-  background: var(--surface);
+  background: var(--pui-soft);
 }
-.composer:focus-within {
-  border-color: var(--accent);
+.composer:has(textarea:focus) {
+  outline: 2px solid var(--pui-focus);
+  outline-offset: 2px;
 }
 .composer textarea {
   min-height: 44px;
@@ -380,6 +367,14 @@
   color: var(--text);
   font-size: 0.875rem;
   line-height: 1.5;
+}
+.composer textarea::placeholder {
+  color: var(--pui-muted);
+  opacity: 1;
+}
+.composer .pui-button:disabled {
+  border-color: transparent;
+  background: transparent;
 }
 .debug-panel {
   min-width: 0;
@@ -399,7 +394,7 @@
   align-items: center;
   gap: 4px;
 }
-.debug-execution-id .button {
+.debug-execution-id .pui-button {
   min-height: 24px;
   padding: 2px 5px;
   font-family: inherit;
@@ -408,25 +403,23 @@
 .debug-panel .segmented {
   width: 100%;
 }
-.debug-panel .segmented button {
-  flex: 1;
-}
 .debug-timeline {
-  margin-top: 14px;
+  margin: 8px 0 0;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 .debug-timeline > div {
-  min-height: 43px;
-  display: grid;
-  grid-template-columns: 20px 1fr auto;
-  gap: 6px;
+  min-height: 40px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
   align-items: center;
   border-bottom: 1px solid var(--border);
 }
-.debug-timeline span {
-  font-size: 0.75rem;
-}
-.debug-timeline strong {
-  font-size: 0.75rem;
+.debug-timeline dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
 .debug-context section {
@@ -522,55 +515,49 @@
   padding: 0;
   margin: 0;
 }
-.semantic-quotes .button {
+.semantic-quotes .pui-button {
   align-self: flex-start;
   max-width: 100%;
   white-space: normal;
 }
 .evidence-summary {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
   margin: 0;
+  font-size: 0.875rem;
 }
 .evidence-summary > div {
-  padding: 9px;
-  border-radius: 8px;
-  background: var(--surface-2);
+  display: flex;
+  gap: 4px;
   overflow-wrap: anywhere;
 }
-.evidence-summary dt {
+.evidence-summary dt,
+.evidence-meta {
   color: var(--muted);
-  font-size: 0.75rem;
 }
 .evidence-summary dd {
   margin: 0;
-  font-size: 1.125rem;
   font-weight: 600;
-}
-.evidence-list {
-  margin-top: 14px;
 }
 .evidence-list article {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) auto;
-  gap: 9px;
-  padding: 12px 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 16px 0;
+  overflow-wrap: anywhere;
   border-bottom: 1px solid var(--border);
 }
-.evidence-rank {
-  width: 25px;
-  height: 25px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: var(--surface-2);
-  color: var(--muted);
-  font-size: 0.75rem;
+.evidence-list article:focus-visible {
+  outline: 2px solid var(--pui-focus);
+  outline-offset: 2px;
 }
-.evidence-list article > div:nth-child(2) {
-  display: grid;
-  gap: 4px;
+.evidence-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  justify-content: space-between;
+  font-size: 0.8125rem;
 }
 .evidence-list strong {
   font-size: 0.9375rem;
@@ -584,47 +571,38 @@
   color: var(--muted);
   font-size: 0.8125rem;
 }
-.evidence-list article > span {
-  font-size: 0.75rem;
-  color: var(--muted);
+.evidence-list p.evidence-exact-text {
+  white-space: pre-wrap;
 }
-.semantic-quotes .button,
-.evidence-list article > :is(button, a) {
+.evidence-path bdi {
+  display: block;
+  font-family: var(--font-medeo-mono);
+  font-size: 0.75rem;
+}
+.semantic-quotes .pui-button,
+.evidence-list article > a,
+.evidence-timeline summary {
   min-block-size: 44px;
 }
-.evidence-list article > :is(button, a) {
-  grid-column: 2 / -1;
+.evidence-list article > a {
   justify-self: start;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-inline-size: 100%;
-  padding: 0 8px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--processing);
-  cursor: pointer;
-  font-size: 0.875rem;
+  padding-inline: 0;
   text-align: start;
 }
-.evidence-list article > :is(button, a):hover {
-  background: var(--surface-2);
-}
-.evidence-list article > :is(button, a) svg {
-  flex: none;
+.evidence-timeline summary {
+  padding-block: 12px;
+  cursor: pointer;
+  font-weight: 600;
 }
 .evidence-show-more {
   width: 100%;
-  margin-top: 10px;
+  min-block-size: 44px;
+  margin-top: 8px;
 }
 .evidence-truncated {
   margin: 8px 0 0;
-  padding: 10px;
-  background: var(--surface-2);
   color: var(--muted);
-  border-radius: 8px;
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   text-align: center;
 }
 
@@ -635,13 +613,14 @@
     padding: 8px 14px 2px;
     gap: 2px 6px;
   }
-  .chat-toolbar .button {
+  .chat-toolbar .pui-button {
     min-inline-size: 44px;
     min-block-size: 44px;
     max-inline-size: 100%;
   }
-  .chat-toolbar .button--sm {
+  .chat-toolbar .pui-button--size-sm {
     padding-inline: 6px;
+    font-size: 0.8125rem;
   }
   .message-list {
     padding: 16px 14px 6px;
@@ -655,9 +634,6 @@
   .chat-empty .state-card {
     padding: 22px 12px;
   }
-  .evidence-summary {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
 /*
@@ -666,12 +642,9 @@
  * composer and keep the send column wide enough for the target.
  */
 @media (max-width: 767px), (pointer: coarse) {
-  .composer {
-    grid-template-columns: minmax(0, 1fr) 44px;
-  }
-  .composer .button--icon {
-    width: 44px;
-    height: 44px;
+  .composer .pui-button--size-icon {
+    min-inline-size: 2.75rem;
+    min-block-size: 2.75rem;
   }
   .composer textarea {
     font-size: 1rem;

@@ -11,32 +11,8 @@ export type DashboardReadinessPresentation = {
   tone: 'ready' | 'neutral' | 'sparse' | 'processing' | 'failed'
 }
 
-export type DashboardFactMapPresentation = {
-  labelKey:
-    | 'dashboard.factMapNotAvailable'
-    | 'dashboard.factMapComplete'
-    | 'dashboard.factMapIncomplete'
-    | 'dashboard.factMapBehind'
-    | 'dashboard.factMapBuilding'
-  tone: 'ready' | 'neutral' | 'processing'
-}
-
 export type DashboardViewModel = {
-  metrics: {
-    total: number
-    ready: number
-    processing: number
-    queued: number
-    paused: number
-    pendingMaterialization: number
-    readable: number
-    failed: number
-    canceled: number
-    empty: number
-    graphReady: number
-    graphSparse: number
-    recomputedAt: string
-  }
+  metrics: DashboardSurface['documentMetrics']
   graph: {
     status: DashboardSurface['graph']['status']
     nodes: number
@@ -65,27 +41,12 @@ export type DashboardViewModel = {
   } | null
 }
 
-function mapSeverity(
-  level: DashboardSurface['attention'][number]['level'],
-): DashboardAttentionSeverity {
-  switch (level) {
-    case 'error':
-      return 'error'
-    case 'warning':
-      return 'warning'
-    case 'info':
-      return 'info'
-  }
-}
-
 export function dashboardReadinessPresentation(
   readiness: DashboardSurface['recentDocuments'][number]['readiness'],
 ): DashboardReadinessPresentation {
   switch (readiness) {
     case 'graph_ready':
-      return { labelKey: 'dashboard.readyForSearch', tone: 'ready' }
     case 'readable':
-      return { labelKey: 'dashboard.readyForSearch', tone: 'ready' }
     case 'graph_sparse':
       return { labelKey: 'dashboard.readyForSearch', tone: 'ready' }
     case 'processing':
@@ -97,34 +58,19 @@ export function dashboardReadinessPresentation(
   }
 }
 
-// Document ingest can be queued without any graph work being active.
-// Only a graph-level running verdict can announce relationship construction.
+// Coverage has its own scale. Only the graph can signal work in progress or stale data.
 export function dashboardFactMapPresentation(
-  metrics: Pick<DashboardViewModel['metrics'], 'ready' | 'graphReady' | 'graphSparse'>,
+  ready: number,
   status: DashboardSurface['graph']['status'],
-): DashboardFactMapPresentation {
-  if (metrics.ready === 0) {
-    return { labelKey: 'dashboard.factMapNotAvailable', tone: 'neutral' }
+) {
+  if (ready === 0) return null
+  if (status === 'building' || status === 'rebuilding') {
+    return { labelKey: 'dashboard.factMapBuilding', tone: 'processing' } as const
   }
-
-  // `building` and `rebuilding` are graph-level verdicts: an attempt over the
-  // whole projection is live even when no single document is leased or queued,
-  // so the document counters can both be zero while the graph is genuinely
-  // being rebuilt. Reading only the document lifecycle called that state
-  // "coverage is incomplete" on a library whose ring showed 100%.
-  const isGraphWorkRunning = status === 'building' || status === 'rebuilding'
-  if (isGraphWorkRunning) {
-    return { labelKey: 'dashboard.factMapBuilding', tone: 'processing' }
-  }
-
   if (status === 'stale') {
-    return { labelKey: 'dashboard.factMapBehind', tone: 'neutral' }
+    return { labelKey: 'dashboard.factMapBehind', tone: 'neutral' } as const
   }
-
-  const isFullyCovered = metrics.graphSparse === 0 && metrics.graphReady === metrics.ready
-  return isFullyCovered
-    ? { labelKey: 'dashboard.factMapComplete', tone: 'ready' }
-    : { labelKey: 'dashboard.factMapIncomplete', tone: 'neutral' }
+  return null
 }
 
 export function dashboardWebRunTone(
@@ -150,21 +96,7 @@ export function dashboardAdapter(surface: DashboardSurface): DashboardViewModel 
   const lastWebRun = surface.recentWebRuns[0]
 
   return {
-    metrics: {
-      total: surface.documentMetrics.total,
-      ready: surface.documentMetrics.ready,
-      processing: surface.documentMetrics.processing,
-      queued: surface.documentMetrics.queued,
-      paused: surface.documentMetrics.paused,
-      pendingMaterialization: surface.documentMetrics.pendingMaterialization,
-      readable: surface.documentMetrics.readable,
-      failed: surface.documentMetrics.failed,
-      canceled: surface.documentMetrics.canceled,
-      empty: surface.documentMetrics.empty,
-      graphReady: surface.documentMetrics.graphReady,
-      graphSparse: surface.documentMetrics.graphSparse,
-      recomputedAt: surface.documentMetrics.recomputedAt,
-    },
+    metrics: surface.documentMetrics,
     graph: {
       status: surface.graph.status,
       nodes: surface.graph.nodeCount,
@@ -174,7 +106,7 @@ export function dashboardAdapter(surface: DashboardSurface): DashboardViewModel 
     attention: surface.attention.map((item) => ({
       code: item.code,
       routePath: item.routePath,
-      severity: mapSeverity(item.level),
+      severity: item.level,
     })),
     recentDocuments: surface.recentDocuments.map((document) => ({
       id: document.id,

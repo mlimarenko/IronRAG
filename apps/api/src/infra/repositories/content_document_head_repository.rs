@@ -39,16 +39,8 @@ macro_rules! published_item_eligibility {
                 and r.admission_identity->>'visibilityIntentId'=h.visibility_intent_id::text
                 and k.text_state='text_readable' and k.text_readable_at is not null
                 and intent.document_id=d.id
-                -- Permitted current text is what makes an intent-bound revision
-                -- eligible for its readable head. Vector and graph readiness are
-                -- optional enrichment of the same revision and must not gate it;
-                -- the query lanes gate on the channel states themselves.
-                -- This predicate is applied before the coordinated
-                -- `content_current_revision` view change lands, so until the lead
-                -- applies that shared change it is deliberately broader than the
-                -- view: the head may be published while the view still hides the
-                -- revision. It must match the view's membership once the view is
-                -- relaxed, and never diverge from it afterwards.
+                -- Match content_current_revision: search checks vector and graph
+                -- readiness separately, after text publication.
                 and r.revision_number>intent.revision_floor
                 and intent_mutation.workspace_id=d.workspace_id and intent_mutation.library_id=d.library_id
                 and r.admission_identity->'replacement'=intent_mutation.request_identity->'replacement'
@@ -109,6 +101,8 @@ macro_rules! null_head_repair_eligibility {
             "h.active_revision_id is null and h.readable_revision_id is null
              and (h.latest_mutation_id is null or exists (
                  select 1 from content_mutation latest where latest.id = h.latest_mutation_id
+             ) or exists (
+                 select 1 from content_mutation_reference latest where latest.id = h.latest_mutation_id
              )) and not (",
             $crate::infra::repositories::content_document_head_repository::unresolved_head_suppression!(),
             ")",
@@ -116,6 +110,39 @@ macro_rules! null_head_repair_eligibility {
     };
 }
 pub(crate) use null_head_repair_eligibility;
+
+#[cfg(test)]
+mod null_head_repair_tests {
+    #[tokio::test]
+    #[ignore = "requires local postgres"]
+    async fn eligibility_respects_durable_identity_and_suppression() -> anyhow::Result<()> {
+        let settings = crate::app::config::Settings::from_env()?;
+        let pool = sqlx::PgPool::connect(&settings.database_url).await?;
+        let rows: Vec<(i32, bool)> = sqlx::query_as(concat!(
+            "with content_mutation(id) as (values (6)),
+             content_mutation_reference(id) as (values (1)),
+             content_current_revision(document_id) as (select 1 where false),
+             heads(document_id, active_revision_id, readable_revision_id, latest_mutation_id, visibility_intent_id) as (
+                 values (1, null::int, null::int, 1, null::int),
+                        (2, null::int, null::int, 2, null::int),
+                        (3, null::int, null::int, 1, 3),
+                        (4, 4, null::int, 1, null::int),
+                        (5, null::int, 5, 1, null::int),
+                        (6, null::int, null::int, 6, null::int)
+             )
+             select h.document_id, ",
+            super::null_head_repair_eligibility!(),
+            " from heads h order by h.document_id"
+        ))
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            rows,
+            vec![(1, true), (2, false), (3, false), (4, false), (5, false), (6, true)]
+        );
+        Ok(())
+    }
+}
 
 /// Checks durable suppression before an ordinary reader accesses revision history.
 ///
@@ -157,11 +184,18 @@ pub(crate) struct ContentDocumentReadSnapshot {
     pub(crate) deleted_at: Option<DateTime<Utc>>,
     pub(crate) suppressed: bool,
     pub(crate) source_file_name: Option<String>,
+    pub(crate) external_key: String,
+    pub(crate) inspection_revision_id: Option<Uuid>,
+    pub(crate) inspection_source_file_name: Option<String>,
 }
 
 impl ContentDocumentReadSnapshot {
     pub(crate) fn is_active(&self) -> bool {
         self.document_state == "active" && self.deleted_at.is_none()
+    }
+
+    pub(crate) fn is_inspectable(&self) -> bool {
+        self.is_active() && !self.suppressed
     }
 
     pub(crate) fn has_same_publication(&self, other: &Self) -> bool {
@@ -176,14 +210,14 @@ impl ContentDocumentReadSnapshot {
     }
 }
 
-/// Operational membership and published content are selected in one statement.
-/// Absent publication redacts source fields, not the document's progress receipt.
+/// Select publication and the revision the inspector may show in one statement.
+/// The latter can include an admitted source that has not published any text.
 pub(crate) async fn list_document_read_snapshots(
     postgres: &PgPool,
     document_ids: &[Uuid],
 ) -> Result<Vec<ContentDocumentReadSnapshot>, sqlx::Error> {
     sqlx::query_as(concat!(
-        "select d.id as document_id, d.workspace_id, d.library_id,
+        "select d.id as document_id, d.workspace_id, d.library_id, d.external_key,
              d.document_state::text as document_state, d.deleted_at, (",
         unresolved_head_suppression!(),
         ") as suppressed,
@@ -195,13 +229,31 @@ pub(crate) async fn list_document_read_snapshots(
             coalesce(h.head_updated_at, d.created_at) as head_updated_at,
             case when current_revision.revision_id is not null
                 then h.document_summary end as document_summary,
-            current_revision.source_file_name
+            current_revision.source_file_name,
+            coalesce(current_revision.revision_id, admitted.id) as inspection_revision_id,
+            coalesce(current_revision.source_file_name,
+                     admitted.replacement->>'fileName') as inspection_source_file_name
          from content_document d
          left join content_document_head h on h.document_id = d.id
          left join content_current_revision current_revision
             on current_revision.document_id = d.id
            and current_revision.workspace_id = d.workspace_id
            and current_revision.library_id = d.library_id
+         left join lateral (
+             select r.id, r.admission_identity->'replacement' as replacement,
+                    r.checksum, r.byte_size, r.mime_type
+             from content_revision r
+             where d.document_state = 'active' and d.deleted_at is null
+               and h.visibility_intent_id is null and h.readable_revision_id is null
+               and r.document_id = d.id and r.workspace_id = d.workspace_id
+               and r.library_id = d.library_id
+             order by r.revision_number desc
+             limit 1
+         ) admitted on admitted.replacement->>'checksum' = admitted.checksum
+            and admitted.replacement->'byteSize' = to_jsonb(admitted.byte_size)
+            and admitted.replacement->>'mimeType' = admitted.mime_type
+            and jsonb_typeof(admitted.replacement->'fileName') = 'string'
+            and admitted.replacement->>'fileName' ~ '[^[:space:]]'
          where d.id = any($1)",
     ))
     .bind(document_ids)
@@ -213,10 +265,20 @@ pub(crate) async fn document_read_snapshot_is_current(
     postgres: &PgPool,
     snapshot: &ContentDocumentReadSnapshot,
 ) -> Result<bool, sqlx::Error> {
-    Ok(list_document_read_snapshots(postgres, &[snapshot.head.document_id])
-        .await?
-        .first()
-        .is_some_and(|current| snapshot.has_same_publication(current)))
+    Ok(get_document_read_snapshot(postgres, snapshot.head.document_id).await?.is_some_and(
+        |current| {
+            snapshot.has_same_publication(&current)
+                && snapshot.inspection_revision_id == current.inspection_revision_id
+                && snapshot.inspection_source_file_name == current.inspection_source_file_name
+        },
+    ))
+}
+
+pub(crate) async fn get_document_read_snapshot(
+    postgres: &PgPool,
+    document_id: Uuid,
+) -> Result<Option<ContentDocumentReadSnapshot>, sqlx::Error> {
+    Ok(list_document_read_snapshots(postgres, &[document_id]).await?.pop())
 }
 #[derive(Debug, Clone)]
 pub(crate) enum ValidatedDocumentHeadWriteOutcome {
@@ -710,6 +772,7 @@ mod tests {
 
     fn published_snapshot() -> ContentDocumentReadSnapshot {
         let revision_id = Uuid::new_v4();
+        let file_name = Some("admitted.txt".to_owned());
         ContentDocumentReadSnapshot {
             head: ContentDocumentHeadRow {
                 document_id: Uuid::new_v4(),
@@ -726,7 +789,10 @@ mod tests {
             document_state: "active".to_owned(),
             deleted_at: None,
             suppressed: false,
-            source_file_name: Some("admitted.txt".to_owned()),
+            source_file_name: file_name.clone(),
+            external_key: "document".to_owned(),
+            inspection_revision_id: Some(revision_id),
+            inspection_source_file_name: file_name,
         }
     }
 

@@ -491,6 +491,8 @@ pub enum ProviderUsagePolicy {
     DisjointCacheCounters,
 }
 
+pub(crate) use ironrag_contracts::provider::ProviderToolProtocol;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderRuntimeProfile {
@@ -499,6 +501,8 @@ pub struct ProviderRuntimeProfile {
     pub token_limit_parameter: ProviderTokenLimitParameter,
     pub structured_output: ProviderStructuredOutputMode,
     pub chat_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_protocol: Option<ProviderToolProtocol>,
     pub embeddings_path: Option<String>,
     pub models_path: Option<String>,
     /// Ordered relevance-level descriptions (lowest to highest) that one
@@ -627,6 +631,14 @@ pub struct ProviderCapabilities {
     pub flex_tier: ProviderCapabilityState,
 }
 
+/// Multipliers on the catalog's short-context, 30-minute cache write rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogCacheWriteMultipliers {
+    pub long_context: Decimal,
+    pub ttl_12h: Decimal,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderProfile {
@@ -646,6 +658,8 @@ pub struct ProviderProfile {
     /// including the standard `default` — prices at 1.
     #[serde(default)]
     pub service_tier_multipliers: BTreeMap<String, Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_cache_write_multipliers: Option<CatalogCacheWriteMultipliers>,
     /// Durable admission state belongs to the provider catalog, not its runtime projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub financial_admission: Option<FinancialAdmission>,
@@ -1998,17 +2012,14 @@ mod financial_admission_tests {
 pub struct ProviderPurposeGap {
     pub purpose: crate::domains::ai::AiBindingPurpose,
     pub kind: ProviderPurposeGapKind,
-    /// Stable code a client localises. `reason` is the English fallback for
-    /// callers with no catalogue of their own.
+    /// Use this code to translate the explanation in `reason`.
     #[serde(default)]
     pub code: String,
     pub reason: String,
 }
 
-/// Why a purpose has no seeded model. The distinction is load-bearing: a
-/// provider that cannot embed is a dead end the operator must route around,
-/// while a router with no seeded chat model serves chat perfectly well as soon
-/// as a model is chosen from its live listing.
+/// For `provider_cannot`, choose another provider. For `operator_supplies`,
+/// select a model for this purpose from the provider's listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderPurposeGapKind {

@@ -84,12 +84,10 @@ pub(crate) use answer::{
     render_prepared_segment_section, render_primary_chunk_section,
     render_targeted_evidence_chunk_section,
 };
-pub(crate) use answer_kind::AnswerKind;
 #[cfg(test)]
 pub(crate) use answer_pipeline::apply_enumeration_coverage_warning;
 pub(crate) use answer_pipeline::{
-    AnswerQueryRequest, PrepareAnswerQueryRequest, generate_answer_query, literal_revision_targets,
-    prepare_answer_query,
+    AnswerQueryRequest, PrepareAnswerQueryRequest, generate_answer_query, prepare_answer_query,
 };
 #[cfg(test)]
 pub(crate) use authoritative_answer_context::{
@@ -154,6 +152,7 @@ pub(crate) use source_context::{
     SOURCE_UNIT_CHUNK_KIND, StructuredSourceContextAugmentRequest,
     augment_structured_source_context, source_anchor_window, source_slice_requested_count,
 };
+pub(crate) use source_profile::is_source_profile_chunk_row;
 pub(crate) use structured_query_pipeline::{
     CompiledIrPlanRefresh, ResolvedRetrievalReplanRequest, StructuredQueryAssemblyRequest,
     finalize_structured_query, plan_structured_query, refresh_query_plan_for_compiled_ir,

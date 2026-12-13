@@ -159,6 +159,49 @@ pub fn build_text_layout(pages: &[RawExtractionPage]) -> ExtractionTextLayout {
     }
 }
 
+/// Removes NUL from extracted text and keeps every line hint's offsets aligned.
+///
+/// PostgreSQL text and JSONB cannot store NUL, and the structured chunker
+/// compares line offsets with the normalized text. Removing NUL from one side
+/// only would reject the revision as unsupported, so the text and its hints
+/// are sanitized in one place before normalization.
+pub fn sanitize_nul_text_and_hints(
+    content_text: &mut String,
+    structure_hints: &mut ExtractionStructureHints,
+) {
+    let has_nul = content_text.contains('\0')
+        || structure_hints.lines.iter().any(|line| line.text.contains('\0'));
+    if !has_nul {
+        return;
+    }
+
+    let original = std::mem::take(content_text);
+    let mut sanitized = String::with_capacity(original.len());
+    let mut removed_before = Vec::with_capacity(original.chars().count() + 1);
+    let mut removed = 0_i32;
+    removed_before.push(0);
+    for character in original.chars() {
+        if character == '\0' {
+            removed = removed.saturating_add(1);
+        } else {
+            sanitized.push(character);
+        }
+        removed_before.push(removed);
+    }
+    *content_text = sanitized;
+    for line in &mut structure_hints.lines {
+        line.text = line.text.replace('\0', "");
+        line.start_offset = line.start_offset.map(|offset| shifted_offset(offset, &removed_before));
+        line.end_offset = line.end_offset.map(|offset| shifted_offset(offset, &removed_before));
+    }
+}
+
+fn shifted_offset(offset: i32, removed_before: &[i32]) -> i32 {
+    let index =
+        usize::try_from(offset).unwrap_or(usize::MAX).min(removed_before.len().saturating_sub(1));
+    offset.saturating_sub(removed_before[index])
+}
+
 #[must_use]
 pub fn build_text_layout_from_content(content_text: &str) -> ExtractionTextLayout {
     let pages = vec![RawExtractionPage {
@@ -297,7 +340,24 @@ fn is_quote_line(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExtractionLineSignal, infer_line_signals};
+    use super::{
+        ExtractionLineSignal, build_text_layout_from_content, infer_line_signals,
+        sanitize_nul_text_and_hints,
+    };
+
+    #[test]
+    fn nul_bytes_are_removed_from_text_and_hint_offsets() {
+        let mut text = "a\0b\nc\0d".to_string();
+        let mut hints = build_text_layout_from_content(&text).structure_hints;
+
+        sanitize_nul_text_and_hints(&mut text, &mut hints);
+
+        assert_eq!(text, "ab\ncd");
+        assert_eq!(hints.lines[0].text, "ab");
+        assert_eq!((hints.lines[0].start_offset, hints.lines[0].end_offset), (Some(0), Some(2)));
+        assert_eq!(hints.lines[1].text, "cd");
+        assert_eq!((hints.lines[1].start_offset, hints.lines[1].end_offset), (Some(3), Some(5)));
+    }
 
     #[test]
     fn single_column_markdown_table_lines_are_not_headings() {

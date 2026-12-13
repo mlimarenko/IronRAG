@@ -367,8 +367,8 @@ async fn capability_snapshot(
     path = "/v1/mcp/capabilities",
     tag = "automation",
     operation_id = "getMcpCapabilities",
-    summary = "List answer MCP capabilities for the caller.",
-    description = "Returns the answer-surface MCP tools visible to the authenticated principal. External MCP clients and the UI assistant setup flow can use this endpoint to discover whether the token can see workspaces, libraries, documents, graph tools, runtime tools, and `grounded_answer`. The response is authorization-scoped: workspace and library counts reflect only what the token can access, and the tool list omits tools disallowed for the token kind or policy.",
+    summary = "List MCP tools for answering questions.",
+    description = "Check which tools the caller can use, including `grounded_answer`. Workspace and library counts reflect the caller's access.",
     responses(
         (status = 200, description = "MCP capability snapshot scoped to the caller's principal", body = crate::mcp_types::McpCapabilitySnapshot),
         (status = 401, description = "Caller is not authenticated"),
@@ -388,8 +388,8 @@ pub async fn get_answer_capabilities(
     path = "/v1/mcp/diagnostics/capabilities",
     tag = "automation",
     operation_id = "getMcpDiagnosticsCapabilities",
-    summary = "List diagnostics MCP capabilities for the caller.",
-    description = "Returns the diagnostics MCP tool surface visible to the authenticated principal. Use this before wiring operational agents that inspect runtime state, traces, or backend diagnostics rather than answering library-content questions. The diagnostics surface is separate from `/v1/mcp` so tokens can expose operational tools without expanding the normal answer surface.",
+    summary = "List MCP diagnostic tools.",
+    description = "Returns the tools the caller can use at `/v1/mcp/diagnostics` to inspect runtime state and traces.",
     responses(
         (status = 200, description = "Diagnostics MCP capability snapshot scoped to the caller's principal", body = crate::mcp_types::McpCapabilitySnapshot),
         (status = 401, description = "Caller is not authenticated"),
@@ -463,8 +463,8 @@ async fn get_capabilities_for_surface(
     path = "/v1/mcp",
     tag = "automation",
     operation_id = "postMcpRequest",
-    summary = "Execute answer-surface MCP JSON-RPC.",
-    description = "Main JSON-RPC endpoint for external MCP clients and other agent runtimes. It implements MCP Streamable HTTP 2025-11-25: every well-formed initialize request negotiates to the required protocol version, and every subsequent request must send the exact negotiated `Mcp-Protocol-Version` header. It supports MCP initialization, tool listing, and tool invocation over the answer surface. Tools on this surface are read-oriented and designed for agentic question answering: catalog discovery, document search/read, graph inspection, runtime trace lookup, and `grounded_answer`. For user-facing answers, clients should let the agent choose tools from the listed schemas. Do not mechanically wrap every user message as a `grounded_answer` call; composite questions often need several document, graph, runtime, and grounded-answer probes before final synthesis.",
+    summary = "Call MCP tools for library questions.",
+    description = "Start with `initialize` over MCP Streamable HTTP. On subsequent requests send the returned `Mcp-Session-Id` and `Mcp-Protocol-Version: 2025-11-25`.",
     request_body(content = serde_json::Value, content_type = "application/json", description = "JSON-RPC 2.0 request envelope. Typical methods are initialize, tools/list, and tools/call with method-specific params."),
     responses(
         (status = 200, description = "JSON-RPC response for the MCP tool surface", body = serde_json::Value),
@@ -493,8 +493,8 @@ pub async fn handle_answer_jsonrpc(
     path = "/v1/mcp/diagnostics",
     tag = "automation",
     operation_id = "postMcpDiagnosticsRequest",
-    summary = "Execute diagnostics MCP JSON-RPC.",
-    description = "JSON-RPC endpoint for operational MCP clients using the same MCP Streamable HTTP 2025-11-25 lifecycle as the answer surface. Every well-formed initialize request negotiates to the required protocol version, and every subsequent request must send the exact negotiated `Mcp-Protocol-Version` header. This surface is intended for debugging and automation that needs runtime state or traces, not for ordinary library question answering. Use `/v1/mcp/diagnostics/capabilities` first to check which diagnostic tools the token may call. Keep this surface separate from answer agents when a token should not expose operational inspection tools to normal chat flows.",
+    summary = "Call MCP diagnostic tools.",
+    description = "Use `initialize` on this endpoint before inspecting runtime state or traces. Send the returned `Mcp-Session-Id` and `Mcp-Protocol-Version: 2025-11-25` on subsequent requests.",
     request_body(content = serde_json::Value, content_type = "application/json", description = "JSON-RPC 2.0 request envelope for the diagnostics MCP tool surface."),
     responses(
         (status = 200, description = "JSON-RPC response for the diagnostics MCP tool surface", body = serde_json::Value),

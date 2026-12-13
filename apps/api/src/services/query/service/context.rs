@@ -17,8 +17,11 @@ use bundle_references::{
     seed_entity_refs_from_answer_graph, seed_relation_endpoint_refs_from_answer_graph,
     seed_relation_refs_from_answer_graph, select_diversified_fact_ids,
 };
+#[cfg(test)]
+pub(super) use prepared_references::{document_window_address, document_window_reference};
 pub(crate) use prepared_references::{
-    load_execution_prepared_reference_context, query_ir_from_bundle_diagnostics,
+    load_document_window_references, load_execution_prepared_reference_context,
+    query_ir_from_bundle_diagnostics,
 };
 
 use super::{

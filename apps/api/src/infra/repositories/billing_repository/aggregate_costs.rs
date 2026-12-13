@@ -7,6 +7,7 @@ pub struct DocumentCostRow {
     /// derived cost row at all.
     pub total_cost: Option<Decimal>,
     pub currency_code: Option<String>,
+    pub mixed_currency: bool,
     /// Provider calls whose call state is `completed`.
     pub provider_call_count: i64,
     /// Calls whose liability no charge proves, including reservations that never
@@ -24,6 +25,7 @@ struct DocumentCostReadSnapshotRow {
     document_id: Option<Uuid>,
     total_cost: Option<Decimal>,
     currency_code: Option<String>,
+    mixed_currency: Option<bool>,
     provider_call_count: Option<i64>,
     unpriced_provider_call_count: Option<i64>,
     cost_row_count: Option<i64>,
@@ -32,7 +34,8 @@ struct DocumentCostReadSnapshotRow {
 #[derive(Debug, Clone, FromRow)]
 pub struct LibraryCostSummaryRow {
     pub total_cost: Decimal,
-    pub currency_code: String,
+    pub currency_code: Option<String>,
+    pub mixed_currency: bool,
     pub document_count: i64,
     pub provider_call_count: i64,
     pub unpriced_provider_call_count: i64,
@@ -44,6 +47,7 @@ struct LibraryCostSummaryReadSnapshotRow {
     terminal_error_code: Option<String>,
     total_cost: Option<Decimal>,
     currency_code: Option<String>,
+    mixed_currency: Option<bool>,
     document_count: Option<i64>,
     provider_call_count: Option<i64>,
     unpriced_provider_call_count: Option<i64>,
@@ -52,7 +56,8 @@ struct LibraryCostSummaryReadSnapshotRow {
 #[derive(Debug, Clone, FromRow)]
 pub struct WorkspaceCostSummaryRow {
     pub total_cost: Decimal,
-    pub currency_code: String,
+    pub currency_code: Option<String>,
+    pub mixed_currency: bool,
     pub library_count: i64,
     pub document_count: i64,
     pub provider_call_count: i64,
@@ -65,6 +70,7 @@ struct WorkspaceCostSummaryReadSnapshotRow {
     terminal_error_code: Option<String>,
     total_cost: Option<Decimal>,
     currency_code: Option<String>,
+    mixed_currency: Option<bool>,
     library_count: Option<i64>,
     document_count: Option<i64>,
     provider_call_count: Option<i64>,
@@ -78,14 +84,7 @@ pub async fn get_document_costs_read_snapshot<'e>(
     executor: impl Executor<'e, Database = Postgres>,
     library_id: Uuid,
 ) -> Result<BillingCostReadSnapshot<DocumentCostRow>, sqlx::Error> {
-    // Defined shape: billing_execution_cost carries library_id +
-    // knowledge_document_id directly, so per-document
-    // rollup is a single indexed aggregate without the old 5-way LEFT
-    // JOIN through provider_call / ingest_attempt / ingest_job /
-    // runtime_graph_extraction. The old CTE also re-fanned rows through
-    // billing_usage + billing_charge, which produced correct totals
-    // only by accident (SUM over a LEFT JOIN that happened to have
-    // zero-or-one charge per provider_call row).
+    // Sum each attributed execution once, regardless of its number of calls.
     let rows = sqlx::query_as::<_, DocumentCostReadSnapshotRow>(
         "with rollup_health as materialized (
             select
@@ -107,7 +106,8 @@ pub async fn get_document_costs_read_snapshot<'e>(
             select
                 document.id as document_id,
                 sum(execution_cost.total_cost) as total_cost,
-                execution_cost.currency_code as currency_code,
+                min(execution_cost.currency_code) as currency_code,
+                count(distinct execution_cost.currency_code) > 1 as mixed_currency,
                 coalesce(sum(execution_cost.provider_call_count), 0)::bigint
                     as provider_call_count,
                 coalesce(sum(execution_cost.unpriced_provider_call_count), 0)::bigint
@@ -124,7 +124,7 @@ pub async fn get_document_costs_read_snapshot<'e>(
             left join billing_execution_cost execution_cost
               on execution_cost.library_id = document.library_id
              and execution_cost.knowledge_document_id = document.id
-            group by document.id, document.created_at, execution_cost.currency_code
+            group by document.id, document.created_at
          )
          select
             health.rollup_dirty,
@@ -132,6 +132,7 @@ pub async fn get_document_costs_read_snapshot<'e>(
             costs.document_id,
             costs.total_cost,
             costs.currency_code,
+            costs.mixed_currency,
             costs.provider_call_count,
             costs.unpriced_provider_call_count,
             costs.cost_row_count
@@ -161,6 +162,7 @@ pub async fn get_document_costs_read_snapshot<'e>(
                 // currency, and `derived_cost_present` names that state.
                 total_cost: row.total_cost,
                 currency_code: row.currency_code.clone(),
+                mixed_currency: required_snapshot_field(row.mixed_currency, "mixed_currency")?,
                 provider_call_count: required_snapshot_field(
                     row.provider_call_count,
                     "provider_call_count",
@@ -187,14 +189,6 @@ pub async fn get_library_cost_read_snapshot<'e>(
     executor: impl Executor<'e, Database = Postgres>,
     library_id: Uuid,
 ) -> Result<BillingCostReadSnapshot<LibraryCostSummaryRow>, sqlx::Error> {
-    // Defined shape: read the rollup table directly by library_id.
-    // The previous implementation JOINed billing_execution_cost back to
-    // billing_provider_call on (owning_execution_kind, owning_execution_id)
-    // — billing_execution_cost is UNIQUE on that pair, but provider_call
-    // has many rows per execution, so the join fanned each rollup row
-    // by the number of provider_call rows, DOUBLING total_cost whenever
-    // an execution had more than one provider call. Aside from being
-    // ~50× more expensive, the result was numerically wrong.
     let rows = sqlx::query_as::<_, LibraryCostSummaryReadSnapshotRow>(
         "with rollup_health as materialized (
             select
@@ -215,7 +209,8 @@ pub async fn get_library_cost_read_snapshot<'e>(
          ), cost_summary as (
             select
                 sum(execution_cost.total_cost) as total_cost,
-                execution_cost.currency_code,
+                min(execution_cost.currency_code) as currency_code,
+                count(distinct execution_cost.currency_code) > 1 as mixed_currency,
                 count(distinct execution_cost.knowledge_document_id)
                     filter (where execution_cost.knowledge_document_id is not null)::bigint
                     as document_count,
@@ -227,19 +222,19 @@ pub async fn get_library_cost_read_snapshot<'e>(
               on not health.rollup_dirty
              and health.terminal_error_code is null
              and execution_cost.library_id = $1
-            group by execution_cost.currency_code
+            having count(*) > 0
          )
          select
             health.rollup_dirty,
             health.terminal_error_code,
             summary.total_cost,
             summary.currency_code,
+            summary.mixed_currency,
             summary.document_count,
             summary.provider_call_count,
             summary.unpriced_provider_call_count
          from rollup_health health
-         left join cost_summary summary on true
-         order by summary.currency_code asc nulls last",
+         left join cost_summary summary on true",
     )
     .bind(library_id)
     .fetch_all(executor)
@@ -250,7 +245,7 @@ pub async fn get_library_cost_read_snapshot<'e>(
     let mut summaries = Vec::with_capacity(rows.len());
     if !first.rollup_dirty && first.terminal_error_code.is_none() {
         for row in &rows {
-            let Some(currency_code) = row.currency_code.clone() else {
+            let Some(mixed_currency) = row.mixed_currency else {
                 continue;
             };
             let shared = required_scope_cost_fields(
@@ -261,7 +256,8 @@ pub async fn get_library_cost_read_snapshot<'e>(
             )?;
             summaries.push(LibraryCostSummaryRow {
                 total_cost: shared.total_cost,
-                currency_code,
+                currency_code: row.currency_code.clone(),
+                mixed_currency,
                 document_count: shared.document_count,
                 provider_call_count: shared.provider_call_count,
                 unpriced_provider_call_count: shared.unpriced_provider_call_count,
@@ -299,7 +295,8 @@ pub async fn get_workspace_cost_read_snapshot<'e>(
          ), cost_summary as (
             select
                 sum(execution_cost.total_cost) as total_cost,
-                execution_cost.currency_code,
+                min(execution_cost.currency_code) as currency_code,
+                count(distinct execution_cost.currency_code) > 1 as mixed_currency,
                 count(distinct execution_cost.library_id)::bigint as library_count,
                 count(distinct execution_cost.knowledge_document_id)
                     filter (where execution_cost.knowledge_document_id is not null)::bigint
@@ -312,20 +309,20 @@ pub async fn get_workspace_cost_read_snapshot<'e>(
               on not health.rollup_dirty
              and health.terminal_error_code is null
              and execution_cost.workspace_id = $1
-            group by execution_cost.currency_code
+            having count(*) > 0
          )
          select
             health.rollup_dirty,
             health.terminal_error_code,
             summary.total_cost,
             summary.currency_code,
+            summary.mixed_currency,
             summary.library_count,
             summary.document_count,
             summary.provider_call_count,
             summary.unpriced_provider_call_count
          from rollup_health health
-         left join cost_summary summary on true
-         order by summary.currency_code asc nulls last",
+         left join cost_summary summary on true",
     )
     .bind(workspace_id)
     .fetch_all(executor)
@@ -336,7 +333,7 @@ pub async fn get_workspace_cost_read_snapshot<'e>(
     let mut summaries = Vec::with_capacity(rows.len());
     if !first.rollup_dirty && first.terminal_error_code.is_none() {
         for row in &rows {
-            let Some(currency_code) = row.currency_code.clone() else {
+            let Some(mixed_currency) = row.mixed_currency else {
                 continue;
             };
             let shared = required_scope_cost_fields(
@@ -347,7 +344,8 @@ pub async fn get_workspace_cost_read_snapshot<'e>(
             )?;
             summaries.push(WorkspaceCostSummaryRow {
                 total_cost: shared.total_cost,
-                currency_code,
+                currency_code: row.currency_code.clone(),
+                mixed_currency,
                 library_count: required_snapshot_field(row.library_count, "library_count")?,
                 document_count: shared.document_count,
                 provider_call_count: shared.provider_call_count,

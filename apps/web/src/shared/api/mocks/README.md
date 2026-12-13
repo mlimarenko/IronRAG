@@ -1,48 +1,18 @@
-# MSW mocks
+# HTTP mocks
 
-Single authoritative source of HTTP mocks for the IronRAG frontend, generated
-from the OpenAPI contract.
+After `make openapi-emit`, run `make frontend-mocks-regen` from the repository
+root. The generator replaces `handlers.ts`. Each route uses the lowest 2xx
+status in OpenAPI, or a redirect for OIDC. A response without `content` has
+no body. `fixtures/response.ts` provides sample sessions, web run receipts and
+ingest activity. Lists default to `[]` and other JSON objects to `{}`.
+Non-JSON responses have an empty body with the declared media type.
 
-## Layout
+Use `createBrowserMockHandlers` from `e2e.ts` for stateful scenarios such as
+sign-in and sign-out. The browser worker installs these handlers before the
+generated ones. An unhandled `/v1/` request fails the browser scenario.
 
-- `handlers.ts` — auto-generated. One default `http.<method>` per
-  `(method, path)` from `apps/api/contracts/openapi.gen.yaml`. Returns
-  `HttpResponse.json({}, { status: 200 })`.
-- `server.ts` — Node `setupServer(...handlers)`. Lifecycle wired in
-  `src/shared/test/setup.ts` (`beforeAll`, `afterEach`, `afterAll`).
-- `browser.ts` — Browser `setupWorker(...handlers)` for Storybook /
-  dev experiments. Not pulled into the production bundle.
-
-## When does MSW intercept?
-
-The unhandled-request policy is `bypass`. That means:
-
-- Tests that already use `vi.mock('@/shared/api', ...)` or
-  `vi.spyOn(Tag, 'method')` keep winning — MSW only ever sees requests
-  that actually hit the network.
-- A test that does NOT mock the SDK gets the seed `{}` response from
-  `handlers.ts`. Override per-test with:
-
-  ```ts
-  import { http, HttpResponse } from 'msw'
-  import { opsLibraryDashboard } from '@/shared/api/mocks/fixtures'
-  import { server } from '@/shared/api/mocks/server'
-
-  it('renders the dashboard', () => {
-    server.use(
-      http.get('/v1/ops/libraries/:libraryId/dashboard', () =>
-        HttpResponse.json(opsLibraryDashboard()),
-      ),
-    )
-    // ...
-  })
-  ```
-
-## Reusable fixtures
-
-Realistic synthetic fixtures for the highest-traffic endpoints live in
-`fixtures/`. Import them only from tests or Storybook stories when a
-scenario needs a non-empty response:
+In Vitest, `server.use` overrides a route for one test. `src/shared/test/setup.ts`
+resets handlers after each test and lets unhandled requests pass through.
 
 ```ts
 import { http, HttpResponse } from 'msw'
@@ -51,14 +21,3 @@ import { server } from '@/shared/api/mocks/server'
 
 server.use(http.get('/v1/iam/session', () => HttpResponse.json(iamSession())))
 ```
-
-## Regeneration
-
-After `make openapi-emit` regenerates the contract, run:
-
-```bash
-make frontend-mocks-regen
-```
-
-Do not edit `handlers.ts` by hand — it gets clobbered on the next
-regeneration.

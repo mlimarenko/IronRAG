@@ -42,6 +42,17 @@ pub use self::{
 pub const MULTIPART_UPLOAD_MODE: &str = "multipart_upload_v2";
 const EXTRACTION_QUALITY_KEY: &str = "content_quality";
 
+pub(crate) fn is_html_text_payload(
+    kind: UploadFileKind,
+    file_name: Option<&str>,
+    mime_type: Option<&str>,
+    bytes: &[u8],
+) -> bool {
+    kind == UploadFileKind::TextLike
+        && (mime_detection::declared_payload_is_html(file_name, mime_type)
+            || mime_detection::payload_looks_like_html(bytes))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractionNormalizationStatus {
     Verbatim,
@@ -331,9 +342,7 @@ pub async fn build_model_free_file_extraction_plan(
     {
         return local;
     }
-    let html = file_kind == UploadFileKind::TextLike
-        && (mime_detection::declared_payload_is_html(file_name, mime_type)
-            || mime_detection::payload_looks_like_html(&bytes));
+    let html = is_html_text_payload(file_kind, file_name, mime_type, &bytes);
     if !html
         && (file_kind == UploadFileKind::TextLike
             || matches!(tabular_mime, Some("text/csv" | "text/tab-separated-values")))
@@ -395,12 +404,13 @@ pub async fn build_model_free_file_extraction_plan(
             },
         )?
     } else if html {
-        extraction::html_main_content::extract_html_main_content(&bytes, mime_type, &native.content)
-            .map_err(|error| FileExtractError::ExtractionFailed {
+        extraction::html_main_content::project_native_html(&native).map_err(|error| {
+            FileExtractError::ExtractionFailed {
                 file_kind,
                 class: ExtractionFailureClass::OperationalTerminal,
                 message: error.to_string(),
-            })?
+            }
+        })?
     } else {
         extraction::text_like::extract_text_like(&native.content).map_err(|error| {
             FileExtractError::ExtractionFailed {
@@ -604,17 +614,18 @@ pub(crate) fn build_plan_from_extraction(
     }
     let ExtractionOutput {
         extraction_kind,
-        content_text,
+        mut content_text,
         page_count,
         warnings,
         source_metadata,
-        structure_hints,
+        mut structure_hints,
         source_map,
         provider_kind,
         model_name,
         usage_json,
         extracted_images,
     } = output;
+    crate::shared::extraction::sanitize_nul_text_and_hints(&mut content_text, &mut structure_hints);
     // Compute image_checksum before dropping the image bytes. Sort by bytes
     // for determinism (order from extractor may vary across runs).
     let image_checksum = if extracted_images.is_empty() {
@@ -668,6 +679,19 @@ pub(crate) fn build_plan_from_extraction(
         ingest_mode: MULTIPART_UPLOAD_MODE.to_string(),
         image_checksum,
     }
+}
+
+pub(crate) fn build_plan_from_html_capture(
+    content: &str,
+    source_map: serde_json::Value,
+    warnings: Vec<String>,
+) -> FileExtractionPlan {
+    let kind = UploadFileKind::TextLike;
+    build_plan_from_extraction(
+        kind,
+        extraction::html_main_content::html_output(content, source_map, warnings),
+        deterministic_recognition_profile(kind),
+    )
 }
 
 #[must_use]

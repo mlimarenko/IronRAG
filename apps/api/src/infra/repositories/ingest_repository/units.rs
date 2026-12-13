@@ -102,7 +102,10 @@ async fn lock_ingest_unit_write_authority(
     Ok(revision_locked.is_some())
 }
 
-async fn upsert_content_revision_ingest_unit_completed_with_executor<'e, E>(
+pub(in crate::infra::repositories) async fn upsert_content_revision_ingest_unit_completed_with_executor<
+    'e,
+    E,
+>(
     executor: E,
     revision_id: Uuid,
     attempt_id: Option<Uuid>,

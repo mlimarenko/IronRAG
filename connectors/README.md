@@ -1,124 +1,99 @@
 # IronRAG connectors
 
-Source connectors that push content into IronRAG, and the adapter framework
-they share. Four sources ship — BookStack, Confluence, Git repositories and
-YouTrack — plus `echo`, a reference implementation the framework's own tests
-run against. Connectors live in this repository and release on the IronRAG
-version.
+Sync BookStack, Confluence, Git repositories or YouTrack with IronRAG.
+Connectors use the same release tag as the server. They save progress and
+document locations in SQLite, so keep the state volume across restarts.
 
-## What the framework does
+## Run a connector
 
-You implement one [`SourceAdapter`](src/ironrag_connector/source.py) and the
-framework handles the rest:
-
-- the IronRAG HTTP client (`upload` / `replace` / `delete` / `find_document`)
-- YAML routing: adapter-emitted facts → `workspace-slug/library-slug`
-- per-`kind` policies (`on_new` / `on_changed` / `on_missing` / `on_duplicate_content` /
-  `include_comments`), hot-reloaded from `routing.yaml` and rejected for kinds the
-  adapter never emits
-- persistent SQLite cursor and verified document-location state, so a restart
-  ships only the diff and can reconcile historical routes
-- the periodic sync loop, the two-phase orphan reaper (primary kinds against the
-  census, dependent kinds against durable parent membership), and in-sweep
-  de-duplication
-- a FastAPI server: `/health`, `/sync/run`, and optional `/webhook/{name}` mounts
-- a pidfile lock, structured per-item logging, and run modes (`poll` / `webhook` / `both`)
-
-## Running one
-
-Each source has a deployment template under [`deploy/`](deploy/):
+Choose a template under [`deploy/`](deploy/). For example, from the repository
+root, prepare a new BookStack deployment:
 
 ```bash
 cd connectors/deploy/bookstack
-cp .env.example .env                  # IRONRAG_BASE_URL, IRONRAG_API_TOKEN, ADMIN_BEARER_TOKEN, vendor credentials
-cp routing.yaml.example routing.yaml  # the workspace/library slugs this source writes into
-IRONRAG_VERSION=v0.6.0 docker compose up -d
+cp .env.example .env
+cp routing.yaml.example routing.yaml
 ```
 
-The images are `pipingspace/ironrag.{bookstack,confluence,gitrepos,youtrack}`,
-tagged with the IronRAG release tag exactly as published — including the leading
-`v`, so `v0.6.0`, not `0.6.0`. `IRONRAG_VERSION` is required rather than
-defaulted: select the release explicitly.
+Set `IRONRAG_BASE_URL`, `IRONRAG_API_TOKEN`, `ADMIN_BEARER_TOKEN`, source
+credentials and `IRONRAG_VERSION` in `.env`. Use the exact release tag,
+including the leading `v`. In `routing.yaml`, map source items to
+`workspace-slug/library-slug`. Check the [reader permissions](#youtrack-production-admission)
+before enabling YouTrack.
 
-`GET /health` answers with the source name and the build version, which is how
-you check what is actually running.
+```sh
+docker compose config --quiet
+docker compose up -d
+```
+
+`GET /health` reports the source and build version. To check a sweep, call
+`GET /sync/status` with `ADMIN_BEARER_TOKEN` as a bearer token. `active` shows
+progress; `last_report` describes the last finished sweep. Check
+`census_complete` and `dependent_census_complete` before relying on the counts.
+
+Choose `poll`, `webhook` or `both` as supported by the source. The connector
+reloads `routing.yaml` before a sweep or webhook. When upgrading, start the
+API first: the connector needs `revisionAdmission` to
+[verify accepted replacements](ARCHITECTURE.md#replacements-and-retries).
 
 ### One YouTrack item
 
-With the normal YouTrack settings, routing configuration and state volume,
-use the canonical internal YouTrack item ID to observe and process one item:
+Stop the service before running `--once` against its state volume. Use the
+same settings and routing file. Set `ISSUE_ID` or `ARTICLE_ID` to the internal
+YouTrack ID and run one command:
 
 ```bash
-ironrag-connector youtrack --once --kind issue --item-id <issue-internal-id>
-ironrag-connector youtrack --once --kind article --item-id <article-internal-id>
+ironrag-connector youtrack --once --kind issue --item-id "$ISSUE_ID"
+ironrag-connector youtrack --once --kind article --item-id "$ARTICLE_ID"
 ```
 
-The command fetches the item and its access and related-content evidence,
-checks configured scope, then uses the ordinary REQUIRED materialization path.
-It prints a JSON outcome and exits without a sweep, reaper or webhook server.
-An inaccessible, excluded or restricted item is skipped, not republished.
-Skipping does not retire an existing copy; use the authorized lifecycle for
-access revocation. The same state volume and exclusive pidfile are required to
-resume an existing journal episode.
+The command checks scope, access and related content for one item. It skips
+inaccessible, excluded or restricted items without removing existing copies.
+Use a full sweep to reconcile access changes.
 
-Exit code 0 means the command returned an outcome, not that it processed the
-item: inspect JSON `action` and `detail`, including `skipped`, `unrouted` and
-deferred outcomes. A process error exits nonzero. Confirm the native journal
-and document head when verifying a resumed materialization.
+The default plan includes graph processing. Add
+`--enrichment-scope text_and_embedding` to process only text and embeddings.
+If you lose the response, repeat the command with the same plan. Switching
+to `full` can create another revision.
+
+Exit code 0 means the command returned a result. Check the JSON `action` and
+`detail` for skipped, unrouted or deferred work. Restart the service when done.
 
 ### Execute one admitted ingest job
 
-A REQUIRED create that the server accepted returns a deferred outcome whose
-JSON `admission.jobId` names the queued job. Run exactly that job with the same
-connector settings:
+For a deferred `REQUIRED` creation, set `JOB_ID` to the returned
+`admission.jobId`. Run that job with the same connector settings:
 
 ```bash
-ironrag-connector youtrack --execute-ingest-job <job-uuid>
+ironrag-connector youtrack --execute-ingest-job "$JOB_ID"
 ```
 
-This is the second phase of the same two-phase contract: one
-`POST /v1/ops/ingest-queue/jobs/{jobId}/execute` with this source's configured
-credential, no source observation, no queue listing, no dequeue or fan-out and
-no automatic retry. A job that is not `queued`, has no recorded mutation origin
-or is already leased is refused by the server; the typed problem error is
-printed and the command exits nonzero. The command is not combined with
-`--once`, `--list`, `--kind`, `--item-id` or `--enrichment-scope`.
+The command sends one `POST /v1/ops/ingest-queue/jobs/{jobId}/execute` with
+`library_write`. It does not list the queue, reread the source or retry.
+Do not combine it with `--once`, `--list`, `--kind`, `--item-id` or
+`--enrichment-scope`. The job must be `queued`, have a recorded mutation
+origin and have no active lease.
 
-The server answers only after that job's pipeline, so the call has its own
-budget: `EXECUTE_INGEST_JOB_TIMEOUT_SECONDS` (default 1800) instead of the
-ordinary `REQUEST_TIMEOUT_SECONDS`. A Full ingest of real-corpus material runs
-for minutes; a client that gave up earlier would leave an interrupted attempt
-behind. Repeating the command for the same job is a server-side retry, not a
-second publication — but repeat it only once the printed record shows the
-previous attempt finished as retryable and the job is `queued` again. A
-request cut short by a proxy does not prove the server stopped: while the job
-still holds its lease, the server refuses the repeat with the typed `409`
-conflict.
+The server responds after processing. Check `queueState`, `completedAt`,
+`readiness` and `latestAttempt`. HTTP 200 alone does not establish publication
+or cost. Check the operation, job and current document revision. Retry only
+if the previous attempt finished with `retryable: true` and the job is queued
+again. A proxy timeout does not mean the job stopped. An active lease returns
+`409`.
 
-The bundled web proxy serves the rest of `/v1/` with a 300 s read timeout and
-gives this one route its own 1800 s read budget in both of its servers, plain
-HTTP and TLS. That number is the proxy's limit, not a completion promise: a
-deployment that raises `EXECUTE_INGEST_JOB_TIMEOUT_SECONDS` above it must
-change the proxy as well, and an ingress or another proxy in front of the
-bundle keeps its own timeout, which stays the deployer's setting.
-
-The printed result is the executed job's own record: `action: requested`, the
-job's `queueState`, `completedAt`, the server-reported `readiness` (text,
-vector, graph) and its `latestAttempt` including any `failureCode`,
-`failureMessage` and `retryable` flag. The endpoint answers with this job, not
-with the privileged global queue, so the connector's `library_write` credential
-is enough and no `ops_read` grant is involved. A 200 means the server completed
-the control request for this job; publication, cost and the current head are
-established by the operation, job and document reads, never inferred from the
-status code.
+This route uses `EXECUTE_INGEST_JOB_TIMEOUT_SECONDS` (default 1800) instead
+of `REQUEST_TIMEOUT_SECONDS`. The bundled HTTP and TLS proxies allow 1800 s
+between reads on this route. Adjust them and any external ingress together
+if you need longer.
 
 ## State volume permissions
 
-The containers run as uid 10001. The state volume must be writable by that user.
-To set ownership for the BookStack state volume:
+The containers run as UID 10001. The state volume must be writable by that user.
+To set ownership on the BookStack volume selected by Compose:
 
 ```bash
-docker run --rm -v ironrag-bookstack-state:/state alpine chown -R 10001:10001 /state
+docker compose run --rm --no-deps --user 0 --cap-add CHOWN --entrypoint chown \
+  bookstack-connector -R 10001:10001 /var/lib/ironrag-connector
 ```
 
 For the Git connector, a mounted deploy key must be owned by 10001 and
@@ -129,7 +104,7 @@ belongs at `/var/lib/ironrag-connector/.ssh/` — the connector user's home.
 | Source | Reads | Notes |
 |---|---|---|
 | `bookstack` | pages, books, shelves, attachments, images | webhook + poll; multimodal |
-| `confluence` | pages and attachments | webhook + poll |
+| `confluence` | pages and attachments | [webhook + poll](deploy/confluence/OPERATIONS.md) |
 | `gitrepos` | files in git repositories | poll; shells out to the `git` CLI, so its image carries `git` and `openssh-client` |
 | `youtrack` | Knowledge Base articles, issues, comments and safe related metadata | poll only; deployment requires a source/target reader-set proof |
 | `echo` | an in-memory dict | the reference adapter; not shipped as an image |
@@ -200,15 +175,15 @@ article-comments endpoint promises only all comments accessible to that account
 and articles expose no independent comment count, so article-comment
 completeness also requires an explicit permission/audience admission.
 
-Both YouTrack parent kinds declare their materialized projection and their
-complete-census disappearance as `REQUIRED`. A visibility or ancestry state
-that cannot prove the indexed projection safe, a related child that disappears,
-or a missing parent therefore removes every exact-key copy even when routing
-policy says `on_missing=ignore` for an explicit source-deletion decision. A
-complete safe replacement instead accepts independent visibility denial before
-payload admission and retires historical route copies without deleting their
-foreign winners. Failed or deferred payloads retain that accepted fence and do
-not advance the source token; unknown acceptance is not claimed as protection.
+The connector rechecks articles and issues on every sweep, even when their
+tokens match. If the original revision is still current and the source, plan
+and copies are unchanged, the check does not create another revision.
+
+Both kinds use `REQUIRED`. A missing parent, loss of a previously indexed
+child or an access check that cannot establish safe visibility requires
+removing all exact-key copies, even with `on_missing=ignore`. A route change
+instead makes old copies unreadable and keeps their history. If the new
+revision fails or is deferred, the source cursor does not advance.
 
 With a valid routing file, no matching rule and no default is an intentional
 absence for these `REQUIRED` kinds: every exact-key copy is removed, including
@@ -244,7 +219,7 @@ From the repository root:
 
 ```bash
 make connectors-test          # the whole suite
-make connectors-gates         # local ruff + mypy + lock + the suite
+make connectors-gates         # local ruff lint and format checks, mypy, lock check and the suite
 ```
 
 or directly:

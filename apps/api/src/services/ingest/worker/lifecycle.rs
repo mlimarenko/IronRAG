@@ -1,10 +1,12 @@
 use anyhow::Context;
 use chrono::Utc;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::{
     infra::repositories::ingest_repository,
     interfaces::http::router_support::ApiError,
+    observability::metrics::{IngestOutcome, record_ingest_attempt_outcome},
     services::{
         ingest::service::{
             FinalizeAttemptCommand, INGEST_STAGE_FINALIZING, INGEST_STAGE_WEB_DISCOVERY,
@@ -18,9 +20,9 @@ use crate::{
 use super::{
     attempt::IngestAttemptLifecycle,
     errors::{
-        ContentExtractionError, ContentPipelineFailure, DeletedDocumentJobSkipped,
-        JobCanceledByRequest, JobCanceledByShutdown, JobLeaseLost, JobPausedByOperator,
-        classify_content_ingest_failure,
+        ContentExtractionError, ContentIngestFailureClassification, ContentPipelineFailure,
+        DeletedDocumentJobSkipped, JobCanceledByRequest, JobCanceledByShutdown, JobLeaseLost,
+        JobPausedByOperator, classify_content_ingest_failure,
     },
 };
 
@@ -376,23 +378,25 @@ async fn publish_content_ingest_failure(
             ..
         }) => {
             invalidate_library_embedding_profile_inventory(job.library_id);
-            if !retry_scheduled {
-                crate::observability::error_tracking::report_error(
-                    "ingest.attempt_failed",
-                    error.as_ref(),
-                );
-                settle_terminal_content_failure(lifecycle, mutation_item_id).await;
-            }
-            log_content_failure_applied(lifecycle, deleted, retry_scheduled, mutation_failed);
-            crate::observability::metrics::record_ingest_attempt_outcome(
+            let outcome =
+                if retry_scheduled { IngestOutcome::Requeued } else { IngestOutcome::Failed };
+            log_content_failure_applied(
+                lifecycle.worker_id,
+                job.id,
+                lifecycle.attempt_id,
+                outcome,
+                &classification,
+                deleted,
+                mutation_failed,
+            );
+            record_ingest_attempt_outcome(
                 &job.job_kind,
-                if retry_scheduled {
-                    crate::observability::metrics::IngestOutcome::Requeued
-                } else {
-                    crate::observability::metrics::IngestOutcome::Failed
-                },
+                outcome,
                 Some(classification.failure_code.as_str()),
             );
+            if !retry_scheduled {
+                settle_terminal_content_failure(lifecycle, mutation_item_id).await;
+            }
             Ok(())
         }
         Ok(ingest_repository::FailContentIngestAttemptOutcome::AuthorityLost { .. }) => {
@@ -428,24 +432,33 @@ async fn settle_terminal_content_failure(
 }
 
 fn log_content_failure_applied(
-    lifecycle: &IngestAttemptLifecycle<'_>,
+    worker_id: &str,
+    job_id: Uuid,
+    attempt_id: Uuid,
+    outcome: IngestOutcome,
+    classification: &ContentIngestFailureClassification,
     deleted: u64,
-    retry_scheduled: bool,
     mutation_failed: bool,
 ) {
-    if retry_scheduled {
-        log_content_failure_requeued(lifecycle, deleted);
+    let failure_class = classification.failure_class;
+    let failure_code = classification.failure_code.as_str();
+    if outcome == IngestOutcome::Requeued {
+        info!(
+            event = "ingest.attempt_failed", outcome = outcome.as_str(),
+            job_kind = "content_mutation", %worker_id, %job_id, %attempt_id,
+            failure_class, failure_code, deleted,
+            "content ingest attempt requeued"
+        );
     } else {
-        warn!(worker_id = %lifecycle.worker_id, job_id = %lifecycle.job.id,
-            attempt_id = %lifecycle.attempt_id, deleted, mutation_failed,
-            "content ingest was atomically finalized as failed");
+        warn!(
+            event = "ingest.attempt_failed", outcome = outcome.as_str(),
+            job_kind = "content_mutation", %worker_id, %job_id, %attempt_id,
+            failure_class, failure_code,
+            failure_disposition = classification.failure_disposition.as_str(),
+            deleted, mutation_failed,
+            "content ingest attempt finalized as failed"
+        );
     }
-}
-
-fn log_content_failure_requeued(lifecycle: &IngestAttemptLifecycle<'_>, deleted: u64) {
-    info!(worker_id = %lifecycle.worker_id, job_id = %lifecycle.job.id,
-        attempt_id = %lifecycle.attempt_id, deleted,
-        "content ingest failed retryably and was atomically requeued");
 }
 
 fn log_content_failure_authority_loss(lifecycle: &IngestAttemptLifecycle<'_>) {
@@ -538,7 +551,7 @@ fn log_retryable_ingest_failure(lifecycle: &IngestAttemptLifecycle<'_>, attempt_
 fn ordinary_failure_metadata(
     job_kind: &str,
     extract_error: Option<&ContentExtractionError>,
-    classification: &super::errors::ContentIngestFailureClassification,
+    classification: &ContentIngestFailureClassification,
 ) -> (String, String) {
     if classification.operational_defer.is_some() {
         (classification.failure_class.to_string(), classification.failure_code.clone())
@@ -568,6 +581,53 @@ fn ordinary_failure_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_failure_log_records_one_committed_outcome_without_exception_text() {
+        let error = ContentExtractionError::extraction_failed(
+            "extract_failed",
+            "private source document and provider response",
+        );
+        let classification = classify_content_ingest_failure(&anyhow::Error::new(error));
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for outcome in [IngestOutcome::Requeued, IngestOutcome::Failed] {
+                log_content_failure_applied(
+                    "worker",
+                    Uuid::nil(),
+                    Uuid::nil(),
+                    outcome,
+                    &classification,
+                    0,
+                    outcome == IngestOutcome::Failed,
+                );
+            }
+        });
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(!text.contains("private source document"));
+        let records = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect::<Vec<serde_json::Value>>();
+        assert_eq!(records.len(), 2);
+        for (record, outcome, level) in
+            [(&records[0], "requeued", "INFO"), (&records[1], "failed", "WARN")]
+        {
+            assert_eq!(record["level"], level);
+            assert_eq!(record["fields"]["event"], "ingest.attempt_failed");
+            assert_eq!(record["fields"]["outcome"], outcome);
+            assert_eq!(record["fields"]["failure_class"], "content_extract");
+            assert_eq!(record["fields"]["failure_code"], "extract_failed");
+        }
+        assert!(records[0]["fields"].get("failure_disposition").is_none());
+        assert_eq!(records[1]["fields"]["failure_disposition"], "retry_exhausted");
+    }
 
     #[test]
     fn ordinary_failure_metadata_retains_job_codes_and_extraction_override() {

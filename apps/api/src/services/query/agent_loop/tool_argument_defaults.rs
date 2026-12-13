@@ -85,34 +85,28 @@ pub(super) fn apply_agent_tool_argument_defaults_with_context(
     let Value::Object(object) = arguments else {
         return;
     };
-    let runtime_repair = take_runtime_grounded_repair_metadata(object);
     apply_agent_tool_library_defaults(tool_name, object, context.library_ref);
     let bounded_top_k = context.grounded_top_k.max(1);
     if tool_name == GROUNDED_ANSWER_TOOL_NAME {
-        object.insert(
-            "sequenceAttempt".to_string(),
-            serde_json::json!(u8::from(runtime_repair.is_some())),
-        );
+        object.insert("sequenceAttempt".to_string(), serde_json::json!(0));
         apply_grounded_answer_argument_defaults(
             object,
             context.user_question,
             context.contextual_follow_up,
             bounded_top_k,
             context.grounded_answer_tool_history,
-            runtime_repair.is_some(),
         );
         return;
     }
+    if tool_name == READ_DOCUMENT_TOOL_NAME
+        && !object.contains_key("continuationToken")
+        && object.get("length").is_none_or(|value| {
+            value.as_u64().is_some_and(|length| length > AGENT_READ_WINDOW_CHARS)
+        })
+    {
+        object.insert("length".to_owned(), serde_json::json!(AGENT_READ_WINDOW_CHARS));
+    }
     apply_agent_tool_limit_default(tool_name, object, bounded_top_k);
-}
-
-pub(super) fn take_runtime_grounded_repair_metadata(
-    object: &mut serde_json::Map<String, Value>,
-) -> Option<RuntimeGroundedRepairMetadata> {
-    object
-        .remove(RUNTIME_REPAIR_ARGUMENT_FIELD)
-        .and_then(|value| serde_json::from_value::<RuntimeGroundedRepairMetadata>(value).ok())
-        .filter(|metadata| metadata.is_consistent())
 }
 
 pub(super) fn apply_agent_tool_library_defaults(
@@ -134,7 +128,6 @@ pub(super) fn apply_grounded_answer_argument_defaults(
     contextual_follow_up: bool,
     bounded_top_k: usize,
     grounded_answer_tool_history: &[ExternalConversationTurn],
-    is_runtime_repair: bool,
 ) {
     apply_grounded_answer_response_profile_defaults(object);
     let contextual_history = if contextual_follow_up {
@@ -155,7 +148,7 @@ pub(super) fn apply_grounded_answer_argument_defaults(
     let effective_top_k = resolve_agent_grounded_answer_top_k(
         requested_top_k,
         !contextual_history.is_empty(),
-        if is_runtime_repair { MAX_TOP_K } else { bounded_top_k },
+        bounded_top_k,
     );
     if requested_top_k != Some(effective_top_k) {
         object.insert("topK".to_string(), serde_json::json!(effective_top_k));

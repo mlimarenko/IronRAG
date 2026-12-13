@@ -509,7 +509,6 @@ fn api_failure_code(error: &ApiError, fallback: &'static str) -> &'static str {
         | ApiError::StaleRevision(_)
         | ApiError::ConflictingMutation(_)
         | ApiError::IdempotencyConflict(_)
-        | ApiError::MissingPrice(_)
         | ApiError::KnowledgeNotReady(_)
         | ApiError::GraphWriteContention(_)
         | ApiError::GraphPersistenceIntegrity(_)

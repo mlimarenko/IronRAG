@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
+import type { ModelCatalogEntryResponse } from '@/shared/api/generated'
 import {
   bindingRequestTuning,
+  bindingModelCard,
   applyManagedReasoningMode,
   deriveReasoningJournal,
   hasManagedReasoningMode,
@@ -208,5 +210,71 @@ describe('reasoning journal', () => {
     })
     expect(journal.managedKeyTyped).toBe(true)
     expect(journal.blocked).toBe(true)
+  })
+})
+
+describe('binding model card', () => {
+  const identity = {
+    modelId: 'model-1',
+    providerCatalogId: 'provider-1',
+    modelName: 'Model One',
+  }
+  const raw: ModelCatalogEntryResponse = {
+    id: identity.modelId,
+    providerCatalogId: identity.providerCatalogId,
+    modelName: identity.modelName,
+    lifecycleState: 'active',
+    allowedBindingPurposes: ['agent'],
+    availabilityState: 'available',
+    availableAccountIds: ['account-1'],
+    metadataJson: {},
+    contextWindow: 131072,
+    maxOutputTokens: 8192,
+    pricing: {
+      currencyCode: 'USD',
+      inputPricePer1m: '0',
+      cachedInputPricePer1m: null,
+      cacheWriteInputPricePer1m: null,
+      outputPricePer1m: '2',
+    },
+  }
+
+  it('keeps an explicit null limit and tariff as values to repeat', () => {
+    expect(
+      bindingModelCard(
+        { ...raw, contextWindow: null, maxOutputTokens: null, pricing: null },
+        identity,
+      ),
+    ).toEqual({
+      lifecycleState: 'active',
+      purposes: ['agent'],
+      contextWindow: null,
+      maxOutputTokens: null,
+      pricing: null,
+    })
+  })
+
+  it('refuses a card that omits a limit or tariff instead of reading it as clear', () => {
+    const withoutContext = { ...raw }
+    delete withoutContext.contextWindow
+    expect(bindingModelCard(withoutContext, identity)).toBeNull()
+    const withoutOutput = { ...raw }
+    delete withoutOutput.maxOutputTokens
+    expect(bindingModelCard(withoutOutput, identity)).toBeNull()
+    const withoutPricing = { ...raw }
+    delete withoutPricing.pricing
+    expect(bindingModelCard(withoutPricing, identity)).toBeNull()
+  })
+
+  it('refuses a card that does not describe the selection', () => {
+    expect(bindingModelCard({ ...raw, id: 'model-2' }, identity)).toBeNull()
+    expect(bindingModelCard({ ...raw, providerCatalogId: 'provider-2' }, identity)).toBeNull()
+    expect(bindingModelCard({ ...raw, modelName: 'Model Two' }, identity)).toBeNull()
+  })
+
+  it('refuses a retired model and accepts a preview one', () => {
+    expect(bindingModelCard({ ...raw, lifecycleState: 'deprecated' }, identity)).toBeNull()
+    expect(bindingModelCard({ ...raw, lifecycleState: 'disabled' }, identity)).toBeNull()
+    expect(bindingModelCard({ ...raw, lifecycleState: 'preview' }, identity)).not.toBeNull()
   })
 })

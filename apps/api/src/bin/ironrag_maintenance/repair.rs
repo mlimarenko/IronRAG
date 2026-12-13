@@ -142,14 +142,16 @@ mod repair_commands {
         library: Option<Uuid>,
         json: bool,
     ) -> Result<()> {
-        let report = repair::promote_null_heads(state, library).await?;
+        let report = repair::check_null_heads(state, library).await?;
         if json {
             terminal_println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
             terminal_println!(
-                "repair.null-heads  libraries_scanned={}  promoted={}  skipped_no_chunks={}",
+                "repair.null-heads  libraries_scanned={}  candidates={}  promoted={}  failed={}  skipped_no_chunks={}",
                 report.libraries_scanned,
+                report.candidates_considered,
                 report.promoted,
+                report.failed,
                 report.skipped_no_chunks,
             );
         }
@@ -161,7 +163,7 @@ mod repair_commands {
         library: Option<Uuid>,
         json: bool,
     ) -> Result<()> {
-        let report = repair::promote_null_heads_auto(state, library).await?;
+        let report = repair::check_null_heads_auto(state, library).await?;
         if json {
             terminal_println!("{}", serde_json::to_string_pretty(&report)?);
         } else {

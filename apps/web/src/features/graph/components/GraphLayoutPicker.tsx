@@ -1,4 +1,6 @@
+import { Select } from '@/components/ui'
 import { useTranslation } from 'react-i18next'
+import { Tooltip } from '@/shared/Tooltip'
 import { GRAPH_LAYOUT_OPTIONS, type GraphLayoutType } from '../model/config'
 
 export function GraphLayoutPicker({
@@ -13,22 +15,22 @@ export function GraphLayoutPicker({
   return (
     <label className="graph-layout-picker">
       <span>{t('graph.layout')}</span>
-      <select
-        className="input"
-        aria-label={t('graph.layoutControls')}
-        title={t(
+      <Tooltip
+        content={t(
           GRAPH_LAYOUT_OPTIONS.find((option) => option.id === value)?.descriptionKey ??
-            'graph.layoutControls',
+            'graph.layout',
         )}
-        value={value}
-        onChange={(event) => onChange(event.target.value as GraphLayoutType)}
       >
-        {GRAPH_LAYOUT_OPTIONS.map((option) => (
-          <option key={option.id} value={option.id}>
-            {t(option.labelKey)}
-          </option>
-        ))}
-      </select>
+        <Select
+          aria-label={t('graph.layout')}
+          value={value}
+          options={GRAPH_LAYOUT_OPTIONS.map(({ id, labelKey }) => ({
+            value: id,
+            label: t(labelKey),
+          }))}
+          onValueChange={onChange}
+        />
+      </Tooltip>
     </label>
   )
 }

@@ -16,7 +16,7 @@ use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-const DEFAULT_ADMIN_LIBRARY_CURRENCY_CODE: &str = "USD";
+const ADMIN_LIBRARY_DISPLAY_SCALE: i32 = 2;
 
 #[derive(Debug, Clone, FromRow)]
 pub struct CatalogWorkspaceRow {
@@ -153,7 +153,7 @@ pub const fn admin_library_facet_value_sql(column: AdminLibraryFacetColumn) -> &
              null::numeric as value_decimal, ingestion_ready as value_flag"
         }
         AdminLibraryFacetColumn::Documents => {
-            "null::text as value_text, document_count_value as value_number, \
+            "null::text as value_text, document_count as value_number, \
              null::numeric as value_decimal, null::bool as value_flag"
         }
         AdminLibraryFacetColumn::Queue => {
@@ -167,7 +167,7 @@ pub const fn admin_library_facet_value_sql(column: AdminLibraryFacetColumn) -> &
         AdminLibraryFacetColumn::Cost => {
             "null::text as value_text, \
               case when total_cost_value is not null then unpriced_provider_call_count end as value_number, \
-             round(total_cost_value, 2) as value_decimal, null::bool as value_flag"
+             total_cost_value as value_decimal, null::bool as value_flag"
         }
     }
 }
@@ -267,14 +267,12 @@ impl AdminLibraryPageOrder {
             AdminLibraryFacetColumn::Workspace => {
                 format!("lower(workspace_display_name) {direction} nulls last")
             }
-            AdminLibraryFacetColumn::Documents => {
-                format!("document_count_value {direction} nulls last")
-            }
+            AdminLibraryFacetColumn::Documents => format!("document_count {direction}"),
             AdminLibraryFacetColumn::Queue => format!("queued_job_count {direction} nulls last"),
             AdminLibraryFacetColumn::Cost => format!(
                 "(total_cost_value is null) asc, \
                   case when total_cost_value is not null then currency_code end {direction}, \
-                  round(total_cost_value, 2) {direction} nulls last, \
+                  total_cost_value {direction} nulls last, \
                   case when total_cost_value is not null then coverage_state end {direction}, \
                   case when total_cost_value is not null then unpriced_provider_call_count end {direction}"
             ),
@@ -355,15 +353,16 @@ pub struct AdminLibraryPageRow {
     pub workspace_slug: String,
     pub workspace_display_name: String,
     pub missing_binding_purposes: Vec<String>,
+    pub document_count: i64,
     pub queued_job_count: i64,
     pub cost_blocked: bool,
     pub currency_count: i64,
     pub total_cost: Decimal,
-    pub currency_code: String,
-    pub document_count: i64,
+    pub currency_code: Option<String>,
+    pub billed_document_count: i64,
     pub provider_call_count: i64,
     pub unpriced_provider_call_count: i64,
-    pub coverage_state: Option<String>,
+    pub total_cost_value: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -375,7 +374,7 @@ pub struct AdminLibraryFacetsRow {
     pub cost_blocked: bool,
     pub currency_count: i64,
     pub total_cost: Decimal,
-    pub currency_code: String,
+    pub currency_code: Option<String>,
     pub document_count: i64,
     pub provider_call_count: i64,
     pub unpriced_provider_call_count: i64,

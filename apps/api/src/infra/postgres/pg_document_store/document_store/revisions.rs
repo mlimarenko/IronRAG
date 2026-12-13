@@ -124,23 +124,6 @@ impl PgDocumentStore {
         Ok(revision)
     }
 
-    pub(super) async fn update_revision_document_hint_impl(
-        &self,
-        revision_id: Uuid,
-        document_hint: Option<&str>,
-    ) -> anyhow::Result<Option<KnowledgeRevisionRow>> {
-        sqlx::query_as::<_, KnowledgeRevisionRow>(sqlx::AssertSqlSafe(format!(
-            "UPDATE knowledge_revision SET document_hint = $2
-             WHERE revision_id = $1
-             RETURNING {REVISION_COLUMNS}"
-        )))
-        .bind(revision_id)
-        .bind(document_hint)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to update knowledge revision document hint")
-    }
-
     pub(super) async fn get_revision_impl(
         &self,
         revision_id: Uuid,
@@ -308,6 +291,44 @@ impl PgDocumentStore {
         &self,
         update: RevisionReadinessUpdate<'_>,
     ) -> anyhow::Result<Option<KnowledgeRevisionRow>> {
+        let revision_id = update.revision_id;
+        let mut transaction = self.pool.begin().await?;
+        let readability = lock_revision_readability(&mut transaction, revision_id).await?;
+        let revision = Self::write_revision_readiness(&mut transaction, update)
+            .await
+            .context("failed to update knowledge revision readiness")?;
+        invalidate_changed_revision_readability(&mut transaction, revision_id, readability).await?;
+        transaction.commit().await?;
+        Ok(revision)
+    }
+
+    /// Retry admission already holds the library lock and advances its source
+    /// generation on commit. The previous job may not have prepared a row yet.
+    pub(crate) async fn fail_superseded_revision(
+        transaction: &mut Transaction<'_, Postgres>,
+        document_id: Uuid,
+        revision_id: Uuid,
+        extract_completed: bool,
+    ) -> Result<(), sqlx::Error> {
+        let revision = sqlx::query_as::<_, KnowledgeRevisionRow>(sqlx::AssertSqlSafe(format!(
+            "select {REVISION_COLUMNS} from knowledge_revision
+             where revision_id = $1 and document_id = $2 for update"
+        )))
+        .bind(revision_id)
+        .bind(document_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        if let Some(revision) = revision {
+            let update = RevisionReadinessUpdate::after_failure(&revision, extract_completed);
+            Self::write_revision_readiness(transaction, update).await?;
+        }
+        Ok(())
+    }
+
+    async fn write_revision_readiness(
+        transaction: &mut Transaction<'_, Postgres>,
+        update: RevisionReadinessUpdate<'_>,
+    ) -> Result<Option<KnowledgeRevisionRow>, sqlx::Error> {
         let RevisionReadinessUpdate {
             revision_id,
             text_state,
@@ -318,9 +339,7 @@ impl PgDocumentStore {
             graph_ready_at,
             superseded_by_revision_id,
         } = update;
-        let mut transaction = self.pool.begin().await?;
-        let readability = lock_revision_readability(&mut transaction, revision_id).await?;
-        let revision = sqlx::query_as::<_, KnowledgeRevisionRow>(sqlx::AssertSqlSafe(format!(
+        sqlx::query_as::<_, KnowledgeRevisionRow>(sqlx::AssertSqlSafe(format!(
             "UPDATE knowledge_revision SET
                 text_state = $2,
                 vector_state = $3,
@@ -340,12 +359,8 @@ impl PgDocumentStore {
         .bind(vector_ready_at)
         .bind(graph_ready_at)
         .bind(superseded_by_revision_id)
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut **transaction)
         .await
-        .context("failed to update knowledge revision readiness")?;
-        invalidate_changed_revision_readability(&mut transaction, revision_id, readability).await?;
-        transaction.commit().await?;
-        Ok(revision)
     }
 
     pub(super) async fn update_revision_text_content_impl(

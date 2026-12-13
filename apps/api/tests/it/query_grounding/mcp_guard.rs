@@ -24,6 +24,7 @@ use axum::{
     http::{StatusCode, header},
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures::StreamExt;
 use ironrag_contracts::assistant::AssistantExecutionDetail;
 use serde_json::{Value, json};
 use tokio::{sync::Notify, time};
@@ -40,19 +41,22 @@ use ironrag_backend::{
                 FinancialAdmission, FinancialAdmissionState, FinancialModelAllowance,
                 FinancialRequestEnvelope, RequiredFinancialScope,
             },
+            catalog_repository,
             content_chunk_repository::{NewContentChunkProjection, replace_chunks_with_projection},
+            content_document_repository, iam_repository,
         },
     },
     integrations::{
         llm::{
-            ChatCompletionStatus, ChatRequest, ChatResponse, EmbeddingBatchRequest,
+            ChatCompletionStatus, ChatRequest, ChatResponse, ChatToolCall, EmbeddingBatchRequest,
             EmbeddingBatchResponse, EmbeddingRequest, EmbeddingResponse, LlmGateway,
             ToolUseRequest, ToolUseResponse, VisionRequest, VisionResponse,
         },
         provider_admission::FinancialDispatchAdmission,
     },
-    interfaces::http::mcp,
+    interfaces::http::{auth::hash_token, mcp},
     shared::{
+        auth_tokens::mint_plaintext_api_token,
         cancellation::AbortOnDrop,
         provider_http::{
             ProviderSurface, send_provider_http_request, test_runtime_binding_authority,
@@ -83,6 +87,9 @@ const MCP_PATH: &str = "/v1/mcp";
 const REPAIR_META_KEY: &str = "piping.space/grounded-repair";
 const OFFER_MARKER: &str = "mcp_repair_offered";
 const CONSUMED_MARKER: &str = "mcp_repair_consumed";
+const PORTAL_COUNT_WORD: &str = "lantern";
+const PORTAL_COUNT_RESULT_TEXT: &str = "Exact count unavailable";
+const PORTAL_FINAL_ANSWER: &str = "Synthetic portal answer that must not be streamed.";
 
 #[derive(Clone, Default)]
 struct AdmissionLog(Arc<Mutex<Vec<u8>>>);
@@ -493,8 +500,10 @@ impl LlmGateway for GuardGateway {
             output_text: self.answer()?.to_string(),
             tool_calls: Vec::new(),
             finish_reason: Some("stop".to_string()),
+            completion_status: ChatCompletionStatus::Complete,
             usage_json: json!({}),
             reasoning_content: None,
+            responses_replay: None,
         })
     }
 
@@ -517,6 +526,181 @@ impl LlmGateway for GuardGateway {
     async fn vision_extract(&self, _: VisionRequest) -> Result<VisionResponse> {
         bail!("vision is not used for the guarded-repair fixture")
     }
+}
+
+/// Synthetic portal agent for the count-preview regression. Its first
+/// tool-use response asks the product to run `count_word_occurrences`; its
+/// second response waits until the test revokes the document grant and then
+/// returns a final answer that must never be streamed.
+struct CountLeakGateway {
+    library_ref: String,
+    agent_calls: AtomicUsize,
+    received_partial: Mutex<Option<Value>>,
+    count_received: Notify,
+    release: Notify,
+}
+
+impl CountLeakGateway {
+    fn new(library_ref: String) -> Self {
+        Self {
+            library_ref,
+            agent_calls: AtomicUsize::new(0),
+            received_partial: Mutex::new(None),
+            count_received: Notify::new(),
+            release: Notify::new(),
+        }
+    }
+
+    fn tool_message(request: &ToolUseRequest) -> Result<Value> {
+        let content = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| {
+                message.role == "tool" && message.name.as_deref() == Some("count_word_occurrences")
+            })
+            .and_then(|message| message.content.as_deref())
+            .context("provider received no count_word_occurrences tool message")?;
+        serde_json::from_str(content).context("provider received an unreadable count tool message")
+    }
+}
+
+#[async_trait]
+impl LlmGateway for CountLeakGateway {
+    async fn generate(&self, mut request: ChatRequest) -> Result<ChatResponse> {
+        let schema = request
+            .response_format
+            .as_ref()
+            .and_then(|format| format.pointer("/json_schema/name").and_then(Value::as_str));
+        let output_text = match schema {
+            Some("query_ir") => json!({
+                "act": "configure_how",
+                "scope": "single_document",
+                "language": "en",
+                "target_types": ["procedure"],
+                "retrieval_query": "configure lantern brightness",
+                "confidence": 0.9
+            })
+            .to_string(),
+            Some("semantic_verification") => portal_semantic_verdict(&request.prompt)?,
+            None => match current_send_attribution().as_ref().map(|call| call.call_kind.as_str()) {
+                Some("query_hyde") => CONTENT.to_string(),
+                other => bail!("unexpected portal text call: {other:?}"),
+            },
+            Some(other) => bail!("unexpected portal response schema: {other}"),
+        };
+        Ok(ChatResponse {
+            provider_kind: std::mem::take(&mut request.provider_kind),
+            model_name: std::mem::take(&mut request.model_name),
+            output_text,
+            usage_json: json!({}),
+            completion_status: ChatCompletionStatus::Complete,
+        })
+    }
+
+    async fn generate_with_tools(&self, mut request: ToolUseRequest) -> Result<ToolUseResponse> {
+        let call_index = self.agent_calls.fetch_add(1, Ordering::SeqCst);
+        if call_index == 0 {
+            return Ok(ToolUseResponse {
+                provider_kind: std::mem::take(&mut request.provider_kind),
+                model_name: std::mem::take(&mut request.model_name),
+                output_text: String::new(),
+                tool_calls: vec![ChatToolCall {
+                    id: "portal-count-call".to_string(),
+                    name: "count_word_occurrences".to_string(),
+                    arguments_json: json!({
+                        "library": self.library_ref,
+                        "word": PORTAL_COUNT_WORD,
+                    })
+                    .to_string(),
+                }],
+                finish_reason: Some("tool_calls".to_string()),
+                completion_status: ChatCompletionStatus::Complete,
+                usage_json: json!({}),
+                reasoning_content: None,
+                responses_replay: None,
+            });
+        }
+        let tool_message = Self::tool_message(&request)?;
+        ensure!(
+            tool_message["isError"] == json!(false),
+            "the provider received a failed count tool result"
+        );
+        let structured = &tool_message["structuredContent"];
+        ensure!(
+            structured["complete"] == json!(false) && structured["total"].is_null(),
+            "the provider must receive the partial count payload without a certifying total"
+        );
+        ensure!(
+            structured["incompleteDocuments"].as_u64().unwrap_or_default() >= 1,
+            "the provider must receive at least one incomplete document"
+        );
+        ensure!(
+            structured["word"] == json!(PORTAL_COUNT_WORD),
+            "the provider received a count for a different word"
+        );
+        *self.received_partial.lock().map_err(|_| anyhow!("count receipt lock poisoned"))? =
+            Some(structured.clone());
+        self.count_received.notify_one();
+        self.release.notified().await;
+        Ok(ToolUseResponse {
+            provider_kind: std::mem::take(&mut request.provider_kind),
+            model_name: std::mem::take(&mut request.model_name),
+            output_text: PORTAL_FINAL_ANSWER.to_string(),
+            tool_calls: Vec::new(),
+            finish_reason: Some("stop".to_string()),
+            completion_status: ChatCompletionStatus::Complete,
+            usage_json: json!({}),
+            reasoning_content: None,
+            responses_replay: None,
+        })
+    }
+
+    async fn embed(&self, mut request: EmbeddingRequest) -> Result<EmbeddingResponse> {
+        Ok(EmbeddingResponse {
+            provider_kind: std::mem::take(&mut request.provider_kind),
+            model_name: std::mem::take(&mut request.model_name),
+            dimensions: EMBEDDING.len(),
+            embedding: EMBEDDING.to_vec(),
+            usage_json: json!({}),
+        })
+    }
+
+    async fn embed_many(&self, _: EmbeddingBatchRequest) -> Result<EmbeddingBatchResponse> {
+        bail!("batch embedding is not used for the portal count fixture")
+    }
+
+    async fn vision_extract(&self, _: VisionRequest) -> Result<VisionResponse> {
+        bail!("vision is not used for the portal count fixture")
+    }
+}
+
+fn portal_semantic_verdict(prompt: &str) -> Result<String> {
+    let request: Value = serde_json::from_str(prompt)?;
+    let units = request["units"].as_array().context("portal verification units")?;
+    let verdicts = units
+        .iter()
+        .map(|unit| {
+            json!({
+                "unitId": unit["unitId"],
+                "support": "no_factual_claims",
+                "assertsDocumentAbsence": false,
+                "evidence": [],
+                "mustPreservePassages": []
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "protocolVersion": request["protocolVersion"],
+        "questionSha256": request["questionSha256"],
+        "checkedAnswerSha256": request["checkedAnswerSha256"],
+        "evidenceManifestSha256": request["evidenceManifestSha256"],
+        "units": verdicts,
+        "completeness": "undetermined",
+        "missingCaveats": [],
+        "responseClassification": "unresolved_refusal"
+    })
+    .to_string())
 }
 
 fn verify_fixture_answer(prompt: &str) -> Result<String> {
@@ -878,6 +1062,211 @@ pub(super) async fn check_dispatched_stream_disconnect() -> Result<()> {
     let result = Box::pin(run_dispatched_stream_disconnect(&mut fixture)).await;
     let cleanup = fixture.cleanup().await;
     result.and(cleanup)
+}
+
+/// The portal activity stream must never carry a tool result preview, and a
+/// count-bound answer must not complete after the document read grant that
+/// authorized the count is revoked while the final model response is in
+/// flight.
+pub(super) async fn check_portal_count_tool_result_preview() -> Result<()> {
+    let mut fixture = Box::pin(QueryGroundingAppFixture::create()).await?;
+    let result = Box::pin(run_portal_count_tool_result_preview(&mut fixture)).await;
+    let cleanup = fixture.cleanup().await;
+    result.and(cleanup)
+}
+
+async fn run_portal_count_tool_result_preview(
+    fixture: &mut QueryGroundingAppFixture,
+) -> Result<()> {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    fixture.state.retrieval_intelligence.semantic_rerank.mode = SemanticRerankMode::Off;
+    let pool = &fixture.state.persistence.postgres;
+
+    let (profile_key, _provider_id) = bind_provider(&fixture).await?;
+    seed_search(&fixture, profile_key).await?;
+    // An active document without a readable revision makes the count partial:
+    // the provider can receive the evidence rows, but no certifying total or
+    // semantic witness exists.
+    content_document_repository::create_document(
+        pool,
+        &content_document_repository::NewContentDocument {
+            workspace_id: fixture.workspace_id,
+            library_id: fixture.library_id,
+            external_key: &format!("portal-count-incomplete-{}", Uuid::now_v7().simple()),
+            document_state: "active",
+            created_by_principal_id: None,
+            parent_external_key: None,
+            parent_document_id: None,
+            document_role: "primary",
+        },
+    )
+    .await?;
+
+    let library = catalog_repository::get_library_by_id(pool, fixture.library_id)
+        .await?
+        .context("portal count fixture library")?;
+    let workspace = catalog_repository::get_workspace_by_id(pool, fixture.workspace_id)
+        .await?
+        .context("portal count fixture workspace")?;
+    let library_ref = format!("{}/{}", workspace.slug, library.slug);
+
+    let plaintext = mint_plaintext_api_token();
+    let principal = iam_repository::create_api_token(
+        pool,
+        Some(fixture.workspace_id),
+        "portal-count-preview",
+        "test-token",
+        None,
+        None,
+    )
+    .await?;
+    iam_repository::create_api_token_secret(pool, principal.principal_id, &hash_token(&plaintext))
+        .await?;
+    iam_repository::upsert_workspace_membership(
+        pool,
+        fixture.workspace_id,
+        principal.principal_id,
+        "active",
+    )
+    .await?;
+    iam_repository::create_grant(
+        pool,
+        &iam_repository::NewGrant {
+            principal_id: principal.principal_id,
+            resource_kind: "workspace",
+            resource_id: fixture.workspace_id,
+            permission_kind: "query_run",
+            granted_by_principal_id: None,
+            expires_at: None,
+        },
+    )
+    .await?;
+    let document_grant = iam_repository::create_grant(
+        pool,
+        &iam_repository::NewGrant {
+            principal_id: principal.principal_id,
+            resource_kind: "workspace",
+            resource_id: fixture.workspace_id,
+            permission_kind: "document_read",
+            granted_by_principal_id: None,
+            expires_at: None,
+        },
+    )
+    .await?;
+
+    let gateway = Arc::new(CountLeakGateway::new(library_ref));
+    fixture.state.llm_gateway = gateway.clone();
+    let server = super::transport::TransportServer::start(&fixture, TIMEOUT).await?;
+    let response = server
+        .client
+        .post(format!("{}/v1/query/sessions/{}/turns", server.base, fixture.conversation_id))
+        .header(header::ACCEPT, "text/event-stream")
+        .bearer_auth(&plaintext)
+        .json(&json!({"contentText": QUESTION}))
+        .send()
+        .await?;
+    ensure!(response.status() == StatusCode::OK, "portal SSE POST failed");
+    ensure!(
+        response.headers()[header::CONTENT_TYPE] == "text/event-stream",
+        "portal turn did not return an event stream"
+    );
+    let execution_id = Uuid::parse_str(
+        response
+            .headers()
+            .get("x-ironrag-query-execution-id")
+            .context("portal SSE response omitted the execution handle")?
+            .to_str()?,
+    )?;
+
+    // The provider reaches its second tool-use request only after the product
+    // executed count_word_occurrences and appended the partial payload.
+    time::timeout(TIMEOUT, gateway.count_received.notified())
+        .await
+        .context("the provider never received the count tool result")?;
+    let receipt = gateway
+        .received_partial
+        .lock()
+        .map_err(|_| anyhow!("count receipt lock poisoned"))?
+        .clone()
+        .context("the provider count receipt was empty")?;
+    ensure!(
+        receipt["complete"] == json!(false) && receipt["total"].is_null(),
+        "the provider did not receive a partial count"
+    );
+    ensure!(
+        receipt["incompleteDocuments"].as_u64().unwrap_or_default() >= 1,
+        "the provider receipt carried no incomplete document"
+    );
+
+    let mut stream = response.bytes_stream();
+    let mut observed = String::new();
+    time::timeout(TIMEOUT, async {
+        loop {
+            let Some(chunk) = stream.next().await else {
+                bail!("portal SSE ended before the count tool activity");
+            };
+            observed.push_str(&String::from_utf8_lossy(&chunk?));
+            if observed.contains("\"type\":\"tool_call_finished\"")
+                && observed.contains("\"tool_name\":\"count_word_occurrences\"")
+            {
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .context("portal SSE did not report the count tool activity")??;
+    ensure!(
+        !observed.contains(PORTAL_COUNT_RESULT_TEXT),
+        "the partial count tool result leaked into the portal activity stream: {observed}"
+    );
+    ensure!(
+        !observed.contains("incompleteDocuments") && !observed.contains(PORTAL_COUNT_WORD),
+        "the partial count payload leaked into the portal activity stream: {observed}"
+    );
+
+    let removed = iam_repository::delete_grant(pool, document_grant.id)
+        .await?
+        .context("portal count fixture document grant disappeared")?;
+    ensure!(removed.id == document_grant.id, "wrong document grant removed");
+    gateway.release.notify_one();
+
+    time::timeout(TIMEOUT, async {
+        while let Some(chunk) = stream.next().await {
+            observed.push_str(&String::from_utf8_lossy(&chunk?));
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("portal SSE did not terminate after the provider was released")??;
+
+    let failed = observed
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|body| serde_json::from_str::<Value>(body).ok())
+        .find(|event| event["type"] == "failed")
+        .context("portal response lacked a terminal failure")?;
+    assert_eq!(
+        failed["code"], "not_found",
+        "the terminal scope check must refuse the bound result"
+    );
+    ensure!(
+        !observed.contains("\"type\":\"completed\""),
+        "revoked count produced a completed portal event: {observed}"
+    );
+    ensure!(
+        !observed.contains(PORTAL_FINAL_ANSWER) && !observed.contains("\"answerBody\""),
+        "revoked count leaked the final answer: {observed}"
+    );
+    ensure!(
+        !observed.contains(PORTAL_COUNT_RESULT_TEXT),
+        "the partial count tool result leaked in the terminal stream: {observed}"
+    );
+    println!(
+        "portal count preview regression observed; execution_id={execution_id} \
+         provider_partial=complete:false,total:null,incompleteDocuments={} stream_has_completed=false",
+        receipt["incompleteDocuments"]
+    );
+    Ok(())
 }
 
 async fn run_dispatched_stream_disconnect(fixture: &mut QueryGroundingAppFixture) -> Result<()> {

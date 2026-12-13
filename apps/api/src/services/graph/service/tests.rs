@@ -501,3 +501,121 @@ fn resolve_entity_evidence_support_prefers_matching_fact_support() {
     assert_eq!(support.evidence_kind, "entity_fact_support");
     assert_eq!(support.literal_spans.len(), 1);
 }
+
+#[tokio::test]
+async fn graph_reconcile_admission_blocks_same_library_work_until_release() {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    let library_id = Uuid::now_v7();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let first = acquire_graph_reconcile_admission(library_id, &CancellationToken::new(), deadline)
+        .await
+        .expect("first same-library admission");
+
+    // The pool transaction is opened only after admission, so this counter
+    // models the heartbeat-pool work a waiting contender must not start.
+    let opened = Arc::new(AtomicUsize::new(0));
+    let opened_in_waiter = Arc::clone(&opened);
+    let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let _admission =
+            acquire_graph_reconcile_admission(library_id, &CancellationToken::new(), deadline)
+                .await
+                .expect("second same-library admission");
+        opened_in_waiter.fetch_add(1, Ordering::SeqCst);
+        let _ = acquired_tx.send(());
+    });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut acquired_rx).await.is_err(),
+        "same-library contender must wait at admission instead of opening work"
+    );
+    assert_eq!(opened.load(Ordering::SeqCst), 0, "no pool work may start while admitted");
+
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("waiter must be admitted after release")
+        .expect("waiter task");
+    assert_eq!(opened.load(Ordering::SeqCst), 1, "admitted waiter must open its work");
+}
+
+#[tokio::test]
+async fn graph_reconcile_admission_progresses_different_libraries() {
+    use std::time::Duration;
+
+    let first_library = Uuid::now_v7();
+    let second_library = Uuid::now_v7();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let first =
+        acquire_graph_reconcile_admission(first_library, &CancellationToken::new(), deadline)
+            .await
+            .expect("first library admission");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let second = tokio::time::timeout(
+        Duration::from_secs(1),
+        acquire_graph_reconcile_admission(second_library, &CancellationToken::new(), deadline),
+    )
+    .await
+    .expect("a different library must not wait behind the first")
+    .expect("second library admission");
+
+    drop(second);
+    drop(first);
+}
+
+#[tokio::test]
+async fn graph_reconcile_admission_observes_cancellation() {
+    use std::time::Duration;
+
+    let library_id = Uuid::now_v7();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let first = acquire_graph_reconcile_admission(library_id, &CancellationToken::new(), deadline)
+        .await
+        .expect("first admission");
+
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        acquire_graph_reconcile_admission(library_id, &cancellation, deadline),
+    )
+    .await
+    .expect("cancelled admission must return");
+    assert!(matches!(result, Err(GraphServiceError::Cancelled)));
+
+    drop(first);
+}
+
+#[tokio::test]
+async fn graph_reconcile_admission_observes_stage_deadline() {
+    use std::time::Duration;
+
+    let library_id = Uuid::now_v7();
+    let first = acquire_graph_reconcile_admission(
+        library_id,
+        &CancellationToken::new(),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .expect("first admission");
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        acquire_graph_reconcile_admission(
+            library_id,
+            &CancellationToken::new(),
+            tokio::time::Instant::now() + Duration::from_millis(20),
+        ),
+    )
+    .await
+    .expect("bounded admission must return");
+    assert!(matches!(result, Err(GraphServiceError::WriteContention { .. })));
+
+    drop(first);
+}

@@ -9,9 +9,9 @@ use ironrag_contracts::assistant::semantic_verification::{
 };
 use ironrag_contracts::assistant::{
     AssistantAnswerDisposition, AssistantChunkReference, AssistantClarification,
-    AssistantExecution, AssistantExecutionDetail, AssistantPolicySummary,
-    AssistantPreparedSegmentReference, AssistantRuntimeSummary, AssistantTechnicalFactReference,
-    AssistantVerificationState,
+    AssistantContentSourceAccess, AssistantDocumentWindowReference, AssistantExecution,
+    AssistantExecutionDetail, AssistantPolicySummary, AssistantPreparedSegmentReference,
+    AssistantRuntimeSummary, AssistantTechnicalFactReference, AssistantVerificationState,
 };
 use uuid::Uuid;
 
@@ -64,6 +64,7 @@ fn base_detail() -> AssistantExecutionDetail {
         response_turn: None,
         chunk_references: Vec::new(),
         prepared_segment_references: Vec::new(),
+        document_window_references: Vec::new(),
         technical_fact_references: Vec::new(),
         entity_references: Vec::new(),
         relation_references: Vec::new(),
@@ -160,6 +161,7 @@ fn source_entry(
 
 fn unit(unit_id: &str, evidence: Vec<(&str, &str)>) -> SemanticUnitVerdict {
     SemanticUnitVerdict {
+        word_count_claims: Vec::new(),
         unit_id: unit_id.to_string(),
         support: if evidence.is_empty() {
             SemanticClaimSupport::InsufficientEvidence
@@ -191,6 +193,7 @@ fn completed_report(
         })
         .collect();
     SemanticVerificationReport {
+        word_counts: Vec::new(),
         protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
         question_sha256: "b".repeat(64),
         checked_answer_sha256: "c".repeat(64),
@@ -216,6 +219,7 @@ fn completed_report(
 
 fn not_run_report(reason: SemanticNotRunReason) -> SemanticVerificationReport {
     SemanticVerificationReport {
+        word_counts: Vec::new(),
         protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
         question_sha256: "b".repeat(64),
         checked_answer_sha256: "c".repeat(64),
@@ -524,6 +528,88 @@ fn compact_chunk_revision_comes_from_the_chunk_not_from_semantic_sources() {
         with_chunk_revision["referenceSummary"]["references"][0]["revisionId"],
         json!(authoritative_revision)
     );
+}
+
+#[test]
+fn full_payload_carries_document_windows_without_a_phantom_segment() {
+    let document_id = Uuid::from_u128(600);
+    let revision_id = Uuid::from_u128(601);
+    let mut detail = base_detail();
+    detail.document_window_references = vec![AssistantDocumentWindowReference {
+        execution_id: execution_id(),
+        document_id,
+        revision_id,
+        document_title: "Registry runbook".to_string(),
+        slice_start_offset: 7,
+        slice_end_offset: 30,
+        excerpt: "Exact canonical window.".to_string(),
+        semantic_source_id: None,
+        rank: 1,
+        source_access: Some(AssistantContentSourceAccess {
+            kind: "stored_document".to_string(),
+            href: "urn:stored:registry".to_string(),
+        }),
+    }];
+
+    let result = grounded_answer_tool_result("Grounded answer.", &detail);
+    let execution_detail = &result.structured_content["executionDetail"];
+    let window = &execution_detail["documentWindowReferences"][0];
+
+    assert_eq!(window["documentId"], json!(document_id));
+    assert_eq!(window["revisionId"], json!(revision_id));
+    assert_eq!(window["sliceStartOffset"], json!(7));
+    assert_eq!(window["sliceEndOffset"], json!(30));
+    assert_eq!(window["excerpt"], "Exact canonical window.");
+    assert!(window.get("sourceAccess").is_none());
+    assert_eq!(execution_detail["preparedSegmentReferences"], json!([]));
+}
+
+#[test]
+fn compact_claim_keeps_the_exact_document_window_at_a_one_reference_limit() {
+    let document_id = Uuid::from_u128(610);
+    let revision_id = Uuid::from_u128(611);
+    let excerpt = " абв ".repeat(100);
+    let end = 12 + excerpt.chars().count();
+    let mut detail = base_detail();
+    detail.document_window_references = vec![AssistantDocumentWindowReference {
+        execution_id: execution_id(),
+        document_id,
+        revision_id,
+        document_title: "Registry runbook".to_string(),
+        slice_start_offset: 12,
+        slice_end_offset: end,
+        excerpt: excerpt.clone(),
+        semantic_source_id: Some("window-source".to_string()),
+        rank: 1,
+        source_access: None,
+    }];
+    detail.semantic_verification = Some(completed_report(
+        vec![source_entry(
+            "window-source",
+            document_id,
+            revision_id,
+            SemanticSourceLocator::DocumentSlice { start: 17, end: 17 + excerpt.len() },
+            &excerpt,
+        )],
+        vec![unit("unit-a", vec![("window-source", " абв ")])],
+    ));
+
+    let payload = compact(&detail, 1);
+    let summary = &payload["referenceSummary"];
+    let reference = &summary["references"][0];
+
+    assert_eq!(summary["totalCount"], json!(1));
+    assert_eq!(summary["returnedCount"], json!(1));
+    assert_eq!(summary["truncated"], false);
+    assert_eq!(summary["attribution"]["projectedSourceCount"], 0);
+    assert_eq!(reference["kind"], "document_window");
+    assert_eq!(reference["documentId"], json!(document_id));
+    assert_eq!(reference["revisionId"], json!(revision_id));
+    assert_eq!(reference["sliceStartOffset"], json!(12));
+    assert_eq!(reference["sliceEndOffset"], json!(end));
+    assert_eq!(reference["excerpt"], excerpt);
+    assert_eq!(reference["claimUnitIds"], json!(["unit-a"]));
+    assert_eq!(reference["sourceIds"], json!(["window-source"]));
 }
 
 #[test]

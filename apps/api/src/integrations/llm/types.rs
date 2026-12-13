@@ -5,6 +5,8 @@ use zeroize::Zeroize as _;
 
 use crate::shared::provider_http::DispatchAuthority;
 
+use super::OpenAiResponsesReplay;
+
 #[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ChatRequest {
     pub provider_kind: String,
@@ -129,28 +131,28 @@ pub struct ChatToolCall {
     pub arguments_json: String,
 }
 
-/// Multi-turn conversation message used by answer calls and external
-/// tool-capable agents. Mirrors the `OpenAI` chat.completions message shape
-/// so the same wire format works across OpenAI-compatible runtimes.
+/// One message in a model request. An assistant message can contain only tool calls.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ChatMessage {
     /// One of: "system", "user", "assistant", "tool".
     pub role: String,
-    /// Plain text content. Optional because assistant messages can be
-    /// tool-call only.
+    /// Plain text, omitted for tool-only messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
-    /// Optional provider-emitted reasoning trace echoed back when an upstream
-    /// runtime requires it for continuation of a multi-turn tool loop.
+    /// Provider output required by some models to continue after a tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// Opaque provider state for the next round of this live tool turn only.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub responses_replay: Option<OpenAiResponsesReplay>,
     /// Tool calls produced by the assistant on its previous turn.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tool_calls: Vec<ChatToolCall>,
-    /// For role="tool" messages: the id of the call this message answers.
+    /// For a `tool` message, the ID of the call it answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    /// For role="tool" messages: the tool name (some providers want it).
+    /// Tool name, required by some providers for `tool` messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
@@ -162,6 +164,7 @@ impl ChatMessage {
             role: "system".into(),
             content: Some(content.into()),
             reasoning_content: None,
+            responses_replay: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
@@ -174,6 +177,7 @@ impl ChatMessage {
             role: "user".into(),
             content: Some(content.into()),
             reasoning_content: None,
+            responses_replay: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
@@ -186,6 +190,7 @@ impl ChatMessage {
             role: "assistant".into(),
             content: Some(content.into()),
             reasoning_content: None,
+            responses_replay: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
@@ -198,6 +203,7 @@ impl ChatMessage {
             role: "assistant".into(),
             content: None,
             reasoning_content: None,
+            responses_replay: None,
             tool_calls,
             tool_call_id: None,
             name: None,
@@ -216,6 +222,7 @@ impl ChatMessage {
             role: "assistant".into(),
             content: None,
             reasoning_content,
+            responses_replay: None,
             tool_calls,
             tool_call_id: None,
             name: None,
@@ -232,6 +239,7 @@ impl ChatMessage {
             role: "tool".into(),
             content: Some(content.into()),
             reasoning_content: None,
+            responses_replay: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             name: Some(tool_name.into()),
@@ -276,11 +284,15 @@ pub struct ToolUseResponse {
     /// `finish_reason` is "`tool_calls`".
     pub tool_calls: Vec<ChatToolCall>,
     pub finish_reason: Option<String>,
+    pub completion_status: ChatCompletionStatus,
     pub usage_json: serde_json::Value,
     /// Provider reasoning trace for runtimes that require continuity across
     /// tool-loop turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub responses_replay: Option<OpenAiResponsesReplay>,
 }
 
 #[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]

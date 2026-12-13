@@ -113,6 +113,7 @@ mod tests {
 
     fn completed_report() -> SemanticVerificationReport {
         SemanticVerificationReport {
+            word_counts: Vec::new(),
             protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
             question_sha256: "a".repeat(64),
             checked_answer_sha256: "b".repeat(64),

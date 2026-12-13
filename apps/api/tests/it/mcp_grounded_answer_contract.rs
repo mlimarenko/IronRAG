@@ -326,6 +326,7 @@ fn execution_detail_for(scenario: &Scenario, answer_text: &str) -> AssistantExec
             execution_id,
             scenario.evidence.prepared_segments,
         ),
+        document_window_references: Vec::new(),
         technical_fact_references: technical_fact_references(
             scenario.seed,
             execution_id,
@@ -535,16 +536,18 @@ fn response_shape(scenario: &Scenario, response: &Value) -> Value {
 fn citation_counts(detail: &Value) -> Value {
     let chunks = array_count(detail, "chunkReferences");
     let prepared_segments = array_count(detail, "preparedSegmentReferences");
+    let document_windows = array_count(detail, "documentWindowReferences");
     let technical_facts = array_count(detail, "technicalFactReferences");
     let entities = array_count(detail, "entityReferences");
     let relations = array_count(detail, "relationReferences");
     json!({
         "chunkReferences": chunks,
         "preparedSegmentReferences": prepared_segments,
+        "documentWindowReferences": document_windows,
         "technicalFactReferences": technical_facts,
         "entityReferences": entities,
         "relationReferences": relations,
-        "total": chunks + prepared_segments + technical_facts + entities + relations,
+        "total": chunks + prepared_segments + document_windows + technical_facts + entities + relations,
     })
 }
 

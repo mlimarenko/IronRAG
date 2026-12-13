@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::anyhow;
 use percent_encoding::percent_decode_str;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use uuid::Uuid;
 
@@ -367,6 +368,50 @@ impl ContentStorageService {
         }
     }
 
+    /// Reads a revision source through the bounded read and returns its bytes
+    /// only when they match the persisted admission identity.
+    ///
+    /// Both the exact byte length and the SHA-256 digest must match
+    /// `expected_checksum` in canonical `sha256:` form. A blob that
+    /// is shorter, longer or altered is rejected with
+    /// [`ContentServiceError::StateConflict`] before any bytes leave this
+    /// method; an absent blob keeps the backend's typed not-found error.
+    pub(crate) async fn read_verified_revision_source(
+        &self,
+        storage_key: &str,
+        expected_checksum: &str,
+        expected_size: i64,
+    ) -> Result<Vec<u8>, ContentServiceError> {
+        if !self.has_revision_source(storage_key).await? {
+            return Err(ContentServiceError::NotFound {
+                message: "stored content source not found".to_string(),
+            });
+        }
+        let Ok(expected_size) = usize::try_from(expected_size) else {
+            return Err(stored_source_identity_mismatch(
+                "stored content source size does not match the revision admission identity",
+            ));
+        };
+        let BoundedRevisionSource::Complete(bytes) =
+            self.read_revision_source_bounded(storage_key, expected_size.max(1)).await?
+        else {
+            return Err(stored_source_identity_mismatch(
+                "stored content source size does not match the revision admission identity",
+            ));
+        };
+        if bytes.len() != expected_size {
+            return Err(stored_source_identity_mismatch(
+                "stored content source size does not match the revision admission identity",
+            ));
+        }
+        if format!("sha256:{}", hex::encode(Sha256::digest(&bytes))) != expected_checksum {
+            return Err(stored_source_identity_mismatch(
+                "stored content source digest does not match the revision admission identity",
+            ));
+        }
+        Ok(bytes)
+    }
+
     /// Writes bytes to the exact `storage_key` supplied by the caller.
     ///
     /// This is used by the library snapshot import path to
@@ -494,6 +539,10 @@ impl ContentStorageService {
             ContentStorageBackend::S3(provider) => provider.stash_prefix(relative_directory).await,
         }
     }
+}
+
+fn stored_source_identity_mismatch(message: &str) -> ContentServiceError {
+    ContentServiceError::StateConflict { message: message.to_string() }
 }
 
 fn validate_graph_topology_key(
@@ -797,6 +846,69 @@ mod tests {
 
         let loaded = storage.read_revision_source(&storage_key).await.expect("read source");
         assert_eq!(loaded, bytes);
+    }
+
+    #[tokio::test]
+    async fn read_verified_revision_source_rejects_changed_bytes_at_the_same_size() {
+        use sha2::{Digest, Sha256};
+
+        let tempdir = tempdir().expect("tempdir");
+        let storage = filesystem_storage(&tempdir);
+        let storage_key = "content/test/verified-source.bin";
+        let original = b"original source bytes";
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(original)));
+        storage
+            .write_revision_source_raw(storage_key, original)
+            .await
+            .expect("persist original source");
+        let expected_size = i64::try_from(original.len()).expect("size");
+
+        let verified = storage
+            .read_verified_revision_source(storage_key, &checksum, expected_size)
+            .await
+            .expect("matching bytes are returned");
+        assert_eq!(verified, original);
+
+        let same_size_replacement = b"modified source bytes";
+        assert_eq!(same_size_replacement.len(), original.len());
+        storage
+            .write_revision_source_raw(storage_key, same_size_replacement)
+            .await
+            .expect("replace source bytes");
+        let error = storage
+            .read_verified_revision_source(storage_key, &checksum, expected_size)
+            .await
+            .expect_err("same-size changed bytes must be rejected");
+        assert!(matches!(
+            error,
+            crate::services::content::error::ContentServiceError::StateConflict { .. }
+        ));
+
+        storage
+            .write_revision_source_raw(storage_key, &original[..original.len() - 1])
+            .await
+            .expect("truncate source bytes");
+        let error = storage
+            .read_verified_revision_source(storage_key, &checksum, expected_size)
+            .await
+            .expect_err("a shorter source must be rejected");
+        assert!(matches!(
+            error,
+            crate::services::content::error::ContentServiceError::StateConflict { .. }
+        ));
+
+        let error = storage
+            .read_verified_revision_source(
+                "content/test/absent-source.bin",
+                &checksum,
+                expected_size,
+            )
+            .await
+            .expect_err("an absent source must stay a typed not-found");
+        assert!(matches!(
+            error,
+            crate::services::content::error::ContentServiceError::NotFound { .. }
+        ));
     }
 
     #[tokio::test]

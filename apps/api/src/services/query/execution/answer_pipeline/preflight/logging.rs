@@ -126,6 +126,14 @@ pub(super) fn log_library_context_skipped(library_id: Uuid, error: &anyhow::Erro
     );
 }
 
+pub(super) fn log_library_context_timeout(library_id: Uuid, timeout_ms: u64) {
+    tracing::warn!(
+        library_id = %library_id,
+        timeout_ms,
+        "skipping slow non-critical query library context enrichment"
+    );
+}
+
 pub(super) fn log_compare_context_probe(library_id: Uuid, outcome: &CompareContextProbeOutcome) {
     tracing::info!(
         stage = "answer.compare_context_probe",

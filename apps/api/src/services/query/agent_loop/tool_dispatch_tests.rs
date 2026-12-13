@@ -1,10 +1,17 @@
 use super::*;
 
 #[test]
-fn model_selected_grounded_retry_cannot_restart_the_sequence() {
-    assert!(super::tool_dispatch::grounded_call_blocked(GROUNDED_ANSWER_TOOL_NAME, false));
-    assert!(!super::tool_dispatch::grounded_call_blocked(GROUNDED_ANSWER_TOOL_NAME, true));
-    assert!(!super::tool_dispatch::grounded_call_blocked(READ_DOCUMENT_TOOL_NAME, false));
+fn model_selected_grounded_answer_call_is_dispatched_not_owned_by_the_runtime() {
+    // The ordinary portal turn authorizes `grounded_answer` like every other
+    // answer-surface tool: the model's call reaches dispatch instead of being
+    // refused as a runtime-owned sequence, and the shared duplicate/no-progress
+    // budgets still apply to a repeat.
+    let call = grounded_tool_call("call-1", "focused subquestion");
+    let mut seen = BTreeMap::new();
+    let (pending, outcomes) = prepare_focused_turn(std::slice::from_ref(&call), &mut seen);
+
+    assert_eq!(pending.len(), 1);
+    assert!(outcomes[0].is_none(), "no runtime-ownership refusal is produced for a model call");
 }
 
 /// One grounded-answer tool call under the workspace-a scope every
@@ -53,67 +60,22 @@ fn prepare_focused_turn(
     (pending, outcomes)
 }
 
-// GUARD 1 — `per_tool_call_wait` is bounded by the smaller of the remaining
-// turn deadline and the configured per-tool-call max.
 #[test]
-fn per_tool_call_wait_is_bounded_by_remaining_and_soft_target() {
-    // Synthetic soft target below the hard max, standing in for the caller's
-    // tool-collection target threaded into the turn.
-    let soft = Duration::from_secs(20);
-    assert!(soft < PER_TOOL_CALL_MAX_WAIT);
-    // Plenty of turn deadline left: the soft tool-collection target caps it.
-    assert_eq!(per_tool_call_wait(Duration::from_secs(120), Some(soft)), soft);
-    // Little turn deadline left: the remaining deadline caps it.
-    assert_eq!(per_tool_call_wait(Duration::from_secs(2), Some(soft)), Duration::from_secs(2));
-    // No soft target supplied: the hard per-call max applies.
-    assert_eq!(per_tool_call_wait(Duration::from_secs(120), None), PER_TOOL_CALL_MAX_WAIT);
-    // A misconfigured oversized soft target can never exceed the hard max.
+fn source_tool_wait_is_bounded_by_remaining_turn_time_and_per_call_max() {
     assert_eq!(
-        per_tool_call_wait(Duration::from_secs(600), Some(Duration::from_secs(300))),
+        per_tool_call_wait_for_tool(SEARCH_DOCUMENTS_TOOL_NAME, Duration::from_secs(120)),
         PER_TOOL_CALL_MAX_WAIT
+    );
+    assert_eq!(
+        per_tool_call_wait_for_tool(READ_DOCUMENT_TOOL_NAME, Duration::from_secs(2)),
+        Duration::from_secs(2)
     );
 }
 
 #[test]
-fn grounded_answer_wait_uses_remaining_turn_deadline_for_initial_authoritative_call() {
+fn grounded_answer_wait_uses_the_remaining_turn_deadline() {
     let remaining = Duration::from_secs(150);
-    let soft = Duration::from_secs(35);
-
-    let wait = per_tool_call_wait_for_tool(GROUNDED_ANSWER_TOOL_NAME, remaining, Some(soft), false);
-
-    assert_eq!(wait, remaining);
-    assert_eq!(
-        per_tool_call_wait_for_tool(
-            GROUNDED_ANSWER_TOOL_NAME,
-            Duration::from_secs(45),
-            Some(soft),
-            false,
-        ),
-        Duration::from_secs(45),
-    );
-    assert_eq!(per_tool_call_wait_for_tool("search_documents", remaining, Some(soft), false), soft,);
-    assert_eq!(
-        per_tool_call_wait_for_tool(GROUNDED_ANSWER_TOOL_NAME, remaining, Some(soft), true,),
-        GROUNDED_ANSWER_REPAIR_MAX_WAIT,
-    );
-    assert_eq!(
-        per_tool_call_wait_for_tool(
-            GROUNDED_ANSWER_TOOL_NAME,
-            Duration::from_secs(45),
-            Some(soft),
-            true,
-        ),
-        Duration::from_secs(45),
-    );
-    assert_eq!(
-        per_tool_call_wait_for_tool(
-            GROUNDED_ANSWER_TOOL_NAME,
-            Duration::from_secs(20),
-            Some(soft),
-            true,
-        ),
-        Duration::from_secs(20),
-    );
+    assert_eq!(per_tool_call_wait_for_tool(GROUNDED_ANSWER_TOOL_NAME, remaining), remaining);
 }
 
 // GUARD 1 — per-tool-call timeout.
@@ -232,15 +194,9 @@ fn replayed_outcome_is_flagged_as_replay() {
         result_text: Some("cached".to_string()),
         result_json: None,
         source_texts: Vec::new(),
-        document_reference: None,
-        grounded_answer_body: None,
-        grounded_answer_outcome: None,
-        grounded_answer_ready: false,
-        grounded_answer_completed: false,
-        grounded_answer_needs_follow_up: false,
-        grounded_answer_repair_reason: None,
-        grounded_answer_language: QueryLanguage::Auto,
-        grounded_answer_clarification_required: false,
+        document_references: Vec::new(),
+        word_count: None,
+        child_query_execution_ids: Vec::new(),
     };
     let outcome = replayed_tool_execution_outcome(payload);
     assert!(!outcome.is_error);
@@ -287,8 +243,7 @@ fn completed_effective_tool_payload_replays_cached_result() {
     success.is_error = false;
     success.message_content = "{\"answer\":\"edge service upgrade steps\"}".to_string();
     success.result_text = Some("edge service upgrade steps".to_string());
-    success.grounded_answer_ready = true;
-    success.grounded_answer_completed = true;
+    success.child_query_execution_ids = vec![Uuid::from_u128(31)];
     record_effective_tool_payload_outcome(&mut seen, fingerprint, raw_args_key, &success);
 
     let (second_pending, second_outcomes) = prepare_focused_turn(&tool_calls, &mut seen);
@@ -296,8 +251,9 @@ fn completed_effective_tool_payload_replays_cached_result() {
     assert!(second_pending.is_empty());
     let replay = second_outcomes[0].as_ref().expect("replayed outcome");
     assert!(!replay.is_error);
-    assert!(replay.grounded_answer_ready);
-    assert!(replay.grounded_answer_completed);
+    assert!(replay.is_replay);
+    assert_eq!(replay.child_query_execution_ids, success.child_query_execution_ids);
+    assert!(replay.child_runtime_execution_ids.is_empty());
     assert_eq!(replay.result_text.as_deref(), Some("edge service upgrade steps"));
     assert!(
         replay
@@ -323,19 +279,9 @@ fn completed_effective_tool_payload_tracking_is_turn_scoped() {
                 result_text: Some("cached body".to_string()),
                 result_json: None,
                 source_texts: Vec::new(),
-                document_reference: None,
-                grounded_answer_body: Some("cached body".to_string()),
-                grounded_answer_outcome: Some(AgentGroundedAnswerOutcome {
-                    source_execution_id: None,
-                    disposition: QueryAnswerDisposition::FactualReady,
-                    clarification: QueryClarification::default(),
-                }),
-                grounded_answer_ready: true,
-                grounded_answer_completed: true,
-                grounded_answer_needs_follow_up: false,
-                grounded_answer_repair_reason: None,
-                grounded_answer_language: QueryLanguage::Auto,
-                grounded_answer_clarification_required: false,
+                document_references: Vec::new(),
+                word_count: None,
+                child_query_execution_ids: Vec::new(),
             })),
         },
     );

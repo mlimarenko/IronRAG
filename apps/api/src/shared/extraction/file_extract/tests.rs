@@ -1785,6 +1785,7 @@ fn native_visual_fixture(
         selected_end: 2,
         content: "Native page one\n\n".into(),
         warnings: Vec::new(),
+        html: None,
         units: vec![
             Unit {
                 ordinal: 1,

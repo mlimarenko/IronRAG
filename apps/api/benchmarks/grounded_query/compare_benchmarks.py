@@ -61,6 +61,10 @@ from apps.api.benchmarks.lifecycle_state import (
     TREATMENT_INVARIANT_FIELDS,
     canonical_turn_payload,
 )
+from apps.api.benchmarks.dependency_identity import (
+    PINNED_ATTESTATION_MODE,
+    PINNED_DEPENDENCY_FIELDS,
+)
 
 RANK_METRIC_KEYS = ("mrr", "hit@1", "hit@3", "hit@5", "hit@10")
 LATENCY_PERCENTILE_KEYS = ("p50", "p95", "p99")
@@ -538,6 +542,11 @@ def validate_runtime_identity(
         invalid.append(f"{label}.runtimeIdentity.artifactDigest:notEndpoint")
     if not valid_artifact_digest(config_sha256):
         invalid.append(f"{label}.runtimeIdentity.versionEndpoint.resolvedConfigSha256")
+    if runtime_identity.get("attestationMode") != PINNED_ATTESTATION_MODE:
+        invalid.append(f"{label}.runtimeIdentity.attestationMode")
+    for key in PINNED_DEPENDENCY_FIELDS:
+        if not valid_artifact_digest(version_endpoint.get(key)):
+            invalid.append(f"{label}.runtimeIdentity.versionEndpoint.{key}")
 
 
 def validated_host_measurements(

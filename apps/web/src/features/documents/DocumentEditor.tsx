@@ -1,21 +1,16 @@
 import { Bold, Code2, Italic, List, Save, WrapText } from 'lucide-react'
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import type { DocumentItem } from '@/shared/types'
+import { useDiscardChanges } from '@/shared/hooks/useDiscardChanges'
 import { Badge, Button, Modal } from '@/shared/ui'
-import { createEditorBaseline, isEditorContentDirty } from './components/editor/editorBaseline'
 import {
-  isPlainTextSourceFormat,
   resolveEditorSurfaceMode,
+  type EditorSurfaceMode,
 } from './components/editor/editorSurfaceMode'
-import type { EditorSurfaceMode } from './components/editor/editorSurfaceMode'
 import { formatDocumentTypeLabel, getDocumentSourceFormat } from './model/documentAdapter'
 
-// Spelled out rather than assembled as `documents.editor.${surface}Mode`: a
-// key built from a template makes every sibling in the namespace look
-// reachable to the i18n audit. Plain text reads as prose to the author, so it
-// shares the prose label.
 const EDITOR_SURFACE_LABEL_KEYS: Readonly<Record<EditorSurfaceMode, string>> = {
   code: 'documents.editor.codeMode',
   prose: 'documents.editor.proseMode',
@@ -26,72 +21,61 @@ const EDITOR_SURFACE_LABEL_KEYS: Readonly<Record<EditorSurfaceMode, string>> = {
 type Props = {
   document: DocumentItem
   error: string | null
-  loading: boolean
-  markdown: string
-  onOpenChange: (open: boolean) => void
+  markdown: string | null
+  onClose: () => void
+  onRetry: () => Promise<void>
   onSave: (markdown: string) => Promise<void>
-  open: boolean
   readOnly: boolean
   saving: boolean
 }
 
-export function DocumentEditor(props: Readonly<Props>) {
-  const { t } = useTranslation()
-  if (props.loading)
-    return (
-      <Modal
-        open={props.open}
-        onOpenChange={props.onOpenChange}
-        wide
-        title={props.readOnly ? t('documents.editor.viewerTitle') : t('documents.editor.title')}
-        description={props.document.fileName ?? undefined}
-      >
-        <div className="state-card">
-          <strong>{t('documents.editor.loading')}</strong>
-        </div>
-      </Modal>
-    )
-  return <EditorSession key={props.document.id} {...props} />
-}
-
-// Read-only outranks the dirty flag: a viewer cannot have unsaved work.
 function editorStatus(readOnly: boolean, dirty: boolean): 'readOnly' | 'unsaved' | 'synced' {
   if (readOnly) return 'readOnly'
   return dirty ? 'unsaved' : 'synced'
 }
 
-function EditorSession({
+export function DocumentEditor({
   document,
   error,
   markdown,
-  onOpenChange,
+  onClose,
+  onRetry,
   onSave,
-  open,
   readOnly,
   saving,
 }: Readonly<Props>) {
   const { t } = useTranslation()
-  const [draft, setDraft] = useState(markdown)
-  const [baseline] = useState(() => createEditorBaseline(markdown))
+  const baseline = useMemo(
+    () => markdown?.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n') ?? '',
+    [markdown],
+  )
+  const [edits, setDraft] = useState<string | null>(null)
+  const draft = edits ?? baseline
   const [wrap, setWrap] = useState(true)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const dirty = isEditorContentDirty(baseline, draft)
+  const alertRef = useRef<HTMLDivElement>(null)
+  const errorId = useId()
+  useEffect(() => {
+    if (markdown !== null) textareaRef.current?.focus()
+  }, [markdown])
+  useEffect(() => {
+    if (error) alertRef.current?.focus()
+  }, [error])
+  const dirty = draft !== baseline
   const sourceFormat = getDocumentSourceFormat(document)
   const documentTypeLabel = formatDocumentTypeLabel(document.fileType, document.sourceKind, t, {
     sourceUri: document.sourceUri,
     fileName: document.fileName ?? undefined,
   })
   const surface = useMemo(
-    () =>
-      isPlainTextSourceFormat(sourceFormat)
-        ? 'raw_text'
-        : resolveEditorSurfaceMode({ markdown: draft, sourceFormat }),
-    [sourceFormat, draft],
+    () => resolveEditorSurfaceMode({ markdown: baseline, sourceFormat }),
+    [sourceFormat, baseline],
   )
-  const requestClose = (nextOpen: boolean) => {
-    if (!nextOpen && dirty && !window.confirm(t('documents.editor.unsavedConfirm'))) return
-    onOpenChange(nextOpen)
-  }
+  const { requestClose, confirmation } = useDiscardChanges(
+    dirty,
+    t('documents.editor.unsavedConfirm'),
+    onClose,
+  )
   const surround = (prefix: string, suffix = prefix) => {
     const textarea = textareaRef.current
     if (!textarea) return
@@ -104,99 +88,116 @@ function EditorSession({
   }
   const status = {
     readOnly: t('documents.editor.readOnly'),
-    unsaved: t('documents.editor.unsaved'),
+    unsaved: t('common.unsaved'),
     synced: t('documents.editor.synced'),
   }[editorStatus(readOnly, dirty)]
   return (
     <Modal
-      open={open}
+      open
       onOpenChange={requestClose}
+      dismissible={!saving}
       wide
       title={readOnly ? t('documents.editor.viewerTitle') : t('documents.editor.title')}
       description={document.fileName ?? undefined}
       footer={
-        <>
-          <span className={`save-state ${dirty ? '' : 'is-saved'}`}>{status}</span>
-          <Button onClick={() => requestClose(false)}>{t('common.close')}</Button>
-          {!readOnly && (
-            <Button
-              variant="primary"
-              disabled={!dirty || saving}
-              onClick={() => void onSave(draft)}
-            >
-              <Save size={15} />
-              {saving ? t('documents.editor.saving') : t('documents.editor.save')}
-            </Button>
-          )}
-        </>
+        markdown !== null && (
+          <>
+            <span className={`save-state ${dirty ? '' : 'is-saved'}`}>{status}</span>
+            {!readOnly && (
+              <Button
+                variant="default"
+                disabled={!dirty || saving}
+                onClick={() => void onSave(draft)}
+              >
+                <Save size={15} />
+                {saving ? t('documents.editor.saving') : t('documents.editor.save')}
+              </Button>
+            )}
+          </>
+        )
       }
     >
-      <div className={`editor-shell editor-shell--${surface}`}>
-        <div className="editor-meta">
-          <Badge>{t(EDITOR_SURFACE_LABEL_KEYS[surface])}</Badge>
-          <span>{documentTypeLabel}</span>
+      {confirmation}
+      {markdown === null && !error && (
+        <div className="state-card" role="status">
+          {t('documents.editor.loading')}
         </div>
-        {!readOnly && surface === 'prose' && (
-          <div className="editor-toolbar">
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={t('documents.editor.bold')}
-              onClick={() => surround('**')}
-            >
-              <Bold size={15} />
-            </Button>
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={t('documents.editor.italic')}
-              onClick={() => surround('_')}
-            >
-              <Italic size={15} />
-            </Button>
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={t('documents.editor.bullets')}
-              onClick={() => surround('- ', '')}
-            >
-              <List size={15} />
-            </Button>
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={t('documents.editor.code')}
-              onClick={() => surround('`', '`')}
-            >
-              <Code2 size={15} />
-            </Button>
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={t('documents.editor.lineWrap')}
-              aria-pressed={wrap}
-              onClick={() => setWrap((value) => !value)}
-            >
-              <WrapText size={15} />
-            </Button>
+      )}
+      {markdown === null && error && (
+        <div className="state-card" role="alert" ref={alertRef} tabIndex={-1}>
+          <strong>{error}</strong>
+          <Button onClick={() => void onRetry()}>{t('common.tryAgain')}</Button>
+        </div>
+      )}
+      {markdown !== null && (
+        <div className="editor-shell">
+          <div className="editor-meta">
+            <Badge>{t(EDITOR_SURFACE_LABEL_KEYS[surface])}</Badge>
+            <span>{documentTypeLabel}</span>
           </div>
-        )}
-        <textarea
-          ref={textareaRef}
-          className={`document-editor-surface document-editor-surface--${surface} ${wrap ? 'is-wrapped' : ''}`}
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          readOnly={readOnly}
-          disabled={saving}
-          spellCheck={surface === 'prose'}
-          aria-label={document.fileName ?? t('common.notAvailable')}
-        />
-        {error && (
-          <div className="inline-alert" role="alert">
-            {error}
-          </div>
-        )}
-      </div>
+          {!readOnly && surface === 'prose' && (
+            <fieldset className="editor-toolbar" disabled={saving}>
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label={t('documents.editor.bold')}
+                onClick={() => surround('**')}
+              >
+                <Bold size={15} />
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label={t('documents.editor.italic')}
+                onClick={() => surround('_')}
+              >
+                <Italic size={15} />
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label={t('documents.editor.bullets')}
+                onClick={() => surround('- ', '')}
+              >
+                <List size={15} />
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label={t('documents.editor.code')}
+                onClick={() => surround('`', '`')}
+              >
+                <Code2 size={15} />
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label={t('documents.editor.lineWrap')}
+                aria-pressed={wrap}
+                onClick={() => setWrap((value) => !value)}
+              >
+                <WrapText size={15} />
+              </Button>
+            </fieldset>
+          )}
+          <textarea
+            ref={textareaRef}
+            className={`document-editor-surface document-editor-surface--${surface} ${wrap ? 'is-wrapped' : ''}`}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            readOnly={readOnly}
+            disabled={saving}
+            spellCheck={surface === 'prose'}
+            aria-label={document.fileName ?? t('common.notAvailable')}
+            aria-describedby={error ? errorId : undefined}
+          />
+          {error && (
+            <div className="inline-alert" role="alert" id={errorId} ref={alertRef} tabIndex={-1}>
+              {error}
+            </div>
+          )}
+        </div>
+      )}
     </Modal>
   )
 }

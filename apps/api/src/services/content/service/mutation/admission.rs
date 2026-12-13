@@ -1,11 +1,14 @@
 use super::*;
 use sha2::{Digest as _, Sha256};
 
-pub(super) fn map_atomic_admission_error(error: AdmissionError) -> ApiError {
+pub(in crate::services::content::service) fn map_atomic_admission_error(
+    error: AdmissionError,
+) -> ApiError {
     match error {
         AdmissionError::InvalidReplacementIdentity(error) => {
             ApiError::BadRequest(error.to_string())
         }
+        error @ AdmissionError::LibraryArchived { .. } => ApiError::Conflict(error.to_string()),
         AdmissionError::IdempotencyConflict { .. } => ApiError::IdempotencyConflict(
             "idempotency key was already used for a different content request".to_string(),
         ),
@@ -19,11 +22,13 @@ pub(super) fn map_atomic_admission_error(error: AdmissionError) -> ApiError {
                 "visibility intent is not current for document {document_id}"
             ))
         }
-        AdmissionError::VisibilityBindingConflict { document_id } => {
-            ApiError::VisibilityBindingConflict(format!(
-                "replacement does not match visibility binding for document {document_id}"
-            ))
+        error @ AdmissionError::VisibilityBindingConflict { .. } => {
+            ApiError::VisibilityBindingConflict(error.to_string())
         }
+        AdmissionError::DocumentProjectionUnavailable => ApiError::service_unavailable(
+            "document projection is converging; retry the update shortly",
+            "document_projection_converging",
+        ),
         AdmissionError::TargetDocumentNotFound { document_id } => {
             ApiError::resource_not_found("document", document_id)
         }
@@ -59,7 +64,9 @@ pub(super) fn map_atomic_admission_error(error: AdmissionError) -> ApiError {
     }
 }
 
-pub(super) fn map_admission_database_error(error: sqlx::Error) -> ApiError {
+pub(in crate::services::content::service) fn map_admission_database_error(
+    error: sqlx::Error,
+) -> ApiError {
     match classify_error(&error) {
         DatabaseErrorClass::UniqueViolation => {
             ApiError::Conflict("document external key already exists".to_string())

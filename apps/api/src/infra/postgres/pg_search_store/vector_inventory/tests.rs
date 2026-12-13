@@ -20,9 +20,9 @@
 //! in the integration lane, which carries the pgvector service.
 
 use anyhow::Result;
-use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
+use super::super::temp_postgres_database::TempPostgresDatabase;
 use super::*;
 use crate::infra::repositories::{content_mutation_repository, content_revision_repository};
 use crate::services::maintenance::{
@@ -32,14 +32,6 @@ use crate::services::maintenance::{
 
 const DIMENSIONS: i64 = 2;
 const RELATION: &str = "knowledge_chunk_vector_d2";
-
-mod database_url {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/support/database_url.rs"));
-}
-mod temp_postgres_database {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/support/temp_postgres_database.rs"));
-}
-use temp_postgres_database::TempPostgresDatabase;
 
 /// `sample_global_inventory` returns a bounded [`GcErrorCode`] rather than an
 /// `Error`; the test maps it onto `anyhow` so `?` works.
@@ -53,12 +45,7 @@ async fn connect() -> Result<(TempPostgresDatabase, PgPool)> {
     let url = std::env::var("IRONRAG_DATABASE_URL")
         .context("IRONRAG_DATABASE_URL must point at the owned test postgres")?;
     let database = TempPostgresDatabase::create(&url, "vector_inventory").await?;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&database.database_url)
-        .await
-        .context("connect owned vector-inventory test postgres")?;
-    sqlx::migrate!("./migrations").run(&pool).await.context("apply migrations")?;
+    let pool = database.migrated_pool().await?;
     sqlx::query("create extension if not exists vector").execute(&pool).await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "create table {RELATION} (

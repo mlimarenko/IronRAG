@@ -242,6 +242,7 @@ fn map_contract_provider_runtime_profile(
         ),
         structured_output: map_contract_provider_structured_output_mode(value.structured_output),
         chat_path: value.chat_path.clone(),
+        tool_protocol: value.tool_protocol,
         embeddings_path: value.embeddings_path.clone(),
         models_path: value.models_path.clone(),
     }

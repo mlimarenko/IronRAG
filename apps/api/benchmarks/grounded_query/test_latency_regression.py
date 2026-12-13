@@ -193,6 +193,7 @@ def benchmark_matrix(
         "runtimeIdentity": {
             "label": "synthetic-runtime",
             "artifactDigest": artifact_digest,
+            "attestationMode": "tls-pinned",
             "versionEndpoint": {
                 "service": "ironrag-api",
                 "version": "synthetic",
@@ -1154,6 +1155,59 @@ class BenchmarkComparisonTests(unittest.TestCase):
             report["benchmarkIntegrityGate"]["mismatches"],
         )
         self.assertFalse(report["passed"])
+
+    def test_comparison_rejects_ordinary_attestation_even_with_pinned_fields(self) -> None:
+        baseline = baseline_matrix([benchmark_case("case-1", 100.0)])
+        candidate = candidate_matrix([benchmark_case("case-1", 100.0)])
+        candidate["runtimeIdentity"]["attestationMode"] = "ordinary"
+
+        report = comparison.build_comparison_report(baseline, candidate)
+
+        self.assertIn(
+            "candidate.runtimeIdentity.attestationMode",
+            report["benchmarkIntegrityGate"]["invalidCandidate"],
+        )
+        self.assertFalse(report["passed"])
+
+    def test_comparison_requires_every_dependency_tls_pin(self) -> None:
+        for key in comparison.PINNED_DEPENDENCY_FIELDS:
+            with self.subTest(key=key):
+                baseline = baseline_matrix([benchmark_case("case-1", 100.0)])
+                candidate = candidate_matrix([benchmark_case("case-1", 100.0)])
+                candidate["runtimeIdentity"]["versionEndpoint"][key] = None
+
+                report = comparison.build_comparison_report(baseline, candidate)
+
+                self.assertIn(
+                    f"candidate.runtimeIdentity.versionEndpoint.{key}",
+                    report["benchmarkIntegrityGate"]["invalidCandidate"],
+                )
+                self.assertFalse(report["passed"])
+
+    def test_pinned_attestation_mode_remains_comparable(self) -> None:
+        baseline = baseline_matrix([benchmark_case("case-1", 100.0)])
+        candidate = candidate_matrix([benchmark_case("case-1", 100.0)])
+
+        report = comparison.build_comparison_report(baseline, candidate)
+
+        self.assertTrue(report["benchmarkIntegrityGate"]["passed"])
+        self.assertTrue(report["passed"])
+
+    def test_comparison_requires_explicit_pinned_attestation_mode(self) -> None:
+        baseline = baseline_matrix([benchmark_case("case-1", 100.0)])
+        for mode in (None, "unknown"):
+            with self.subTest(mode=mode):
+                candidate = candidate_matrix([benchmark_case("case-1", 100.0)])
+                if mode is None:
+                    del candidate["runtimeIdentity"]["attestationMode"]
+                else:
+                    candidate["runtimeIdentity"]["attestationMode"] = mode
+                report = comparison.build_comparison_report(baseline, candidate)
+                self.assertIn(
+                    "candidate.runtimeIdentity.attestationMode",
+                    report["benchmarkIntegrityGate"]["invalidCandidate"],
+                )
+                self.assertFalse(report["passed"])
 
     def test_runtime_artifact_digests_are_required_and_must_be_distinct(self) -> None:
         baseline = baseline_matrix([benchmark_case("case-1", 100.0)])

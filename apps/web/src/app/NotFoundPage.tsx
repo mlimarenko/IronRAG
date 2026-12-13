@@ -11,7 +11,7 @@ export default function NotFoundPage() {
       <span>404</span>
       <h1>{t('notFound.title', { productName: getBranding().displayName })}</h1>
       <p>{t('notFound.body')}</p>
-      <Button variant="primary">
+      <Button asChild variant="default">
         <Link to="/dashboard">
           <ArrowLeft size={15} />
           {t('notFound.home')}

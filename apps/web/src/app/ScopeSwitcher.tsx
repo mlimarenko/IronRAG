@@ -1,19 +1,20 @@
-import { useEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import { useEffect, useId, useMemo, useState, type KeyboardEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Building2, Check, Library as LibraryIcon, LoaderCircle } from 'lucide-react'
+import { Check } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Catalog } from '@/shared/api'
 import { mapCatalogLibrary } from '@/shared/lib/library'
 import { unwrap } from '@/shared/api/runtime'
 import { useApp } from '@/shared/contexts/app-context'
-import { Button, ErrorState, Modal, SearchBox } from '@/shared/ui'
+import { SearchBox } from '@/components/ui'
+import { Button, ErrorState, Modal } from '@/shared/ui'
 
 const LIBRARY_PAGE_LIMIT = 20
 
 function moveScopeFocus(event: KeyboardEvent<HTMLUListElement>) {
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
   const options = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]')]
-  const current = options.findIndex((option) => option === event.target)
+  const current = options.indexOf(event.target as HTMLButtonElement)
   if (current < 0) return
 
   event.preventDefault()
@@ -102,6 +103,8 @@ export function ScopeSwitcher({
   const [librarySearch, setLibrarySearch] = useState('')
   const [debounced, setDebounced] = useState('')
   const [libraryLimit, setLibraryLimit] = useState(LIBRARY_PAGE_LIMIT)
+  const workspaceSearchId = useId()
+  const librarySearchId = useId()
 
   const handleOpenChange = (next: boolean) => {
     if (!next) {
@@ -138,19 +141,19 @@ export function ScopeSwitcher({
   })
 
   const libraryPage = libraryQuery.data
+  const hasMoreLibraries = libraryPage && libraryPage.total > libraryPage.items.length
 
   return (
     <Modal open={open} onOpenChange={handleOpenChange} title={t('shell.switchScope')} wide>
       <div className="scope-switcher">
         <section>
-          <header>
-            <Building2 size={15} aria-hidden="true" />
-            <span>{t('common.workspace')}</span>
-          </header>
+          <label htmlFor={workspaceSearchId}>{t('shell.searchWorkspaces')}</label>
           <SearchBox
+            id={workspaceSearchId}
+            aria-label={t('shell.searchWorkspaces')}
+            placeholder=""
             value={workspaceFilter}
             onChange={setWorkspaceFilter}
-            placeholder={t('shell.searchWorkspaces')}
           />
           <ScopeList
             label={t('common.workspace')}
@@ -167,46 +170,33 @@ export function ScopeSwitcher({
             }}
           />
           {visibleWorkspaces.length === 0 && (
-            <p className="scope-empty" role="status">
-              {t('common.noMatches')}
-            </p>
+            <output className="scope-empty">
+              {t(workspaceFilter ? 'common.noMatches' : 'shell.noWorkspace')}
+            </output>
           )}
         </section>
-        <section>
-          <header>
-            <LibraryIcon size={15} aria-hidden="true" />
-            <span>{t('common.library')}</span>
-          </header>
+        <section aria-busy={libraryQuery.isFetching}>
+          <label htmlFor={librarySearchId}>{t('shell.searchLibraries')}</label>
           <SearchBox
+            id={librarySearchId}
+            aria-label={t('shell.searchLibraries')}
+            placeholder=""
             value={librarySearch}
             onChange={(value) => {
               setLibrarySearch(value)
               setLibraryLimit(LIBRARY_PAGE_LIMIT)
             }}
-            placeholder={t('shell.searchLibraries')}
             disabled={!activeWorkspace}
           />
-          {libraryPage && (
-            <div className="scope-list-summary" aria-live="polite">
-              <span>
-                {t('shell.libraryCount', {
-                  shown: libraryPage.items.length,
-                  total: libraryPage.total,
-                })}
-              </span>
-              {libraryPage.total > libraryPage.items.length && (
-                <span>{t('shell.refineLibrarySearch')}</span>
-              )}
-              {libraryQuery.isFetching && (
-                <LoaderCircle className="spin" size={14} aria-label={t('common.loading')} />
-              )}
-            </div>
+          {hasMoreLibraries && (
+            <output className="scope-list-summary">
+              {t('shell.libraryCount', {
+                shown: libraryPage.items.length,
+                total: libraryPage.total,
+              })}
+            </output>
           )}
-          {libraryQuery.isLoading && (
-            <p className="scope-empty" role="status">
-              {t('common.loading')}
-            </p>
-          )}
+          {libraryQuery.isLoading && <output className="scope-empty">{t('common.loading')}</output>}
           {libraryQuery.isError && (
             <ErrorState
               title={t('shell.librariesUnavailable')}
@@ -227,11 +217,11 @@ export function ScopeSwitcher({
             />
           )}
           {libraryPage?.items.length === 0 && (
-            <p className="scope-empty" role="status">
-              {t('common.noMatches')}
-            </p>
+            <output className="scope-empty">
+              {t(debounced ? 'common.noMatches' : 'shell.noLibrary')}
+            </output>
           )}
-          {libraryPage && libraryPage.total > libraryPage.items.length && (
+          {hasMoreLibraries && (
             <Button
               size="sm"
               disabled={libraryQuery.isFetching}

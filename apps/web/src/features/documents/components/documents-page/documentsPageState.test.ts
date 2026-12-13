@@ -10,13 +10,12 @@ import {
   documentsEmptyMessageKey,
   hasRecordedSpend,
   isLibraryEmpty,
-  parseGridFilters,
   selectAllMatchingAvailable,
-  serializeGridFilters,
   useDocumentsPageUrlState,
 } from './documentsPageState'
-import { gridFacetKey } from '@/shared/data-grid'
+import { gridFacetKey, parseGridFilters, serializeGridFilters } from '@/shared/data-grid'
 import { reduceGridState } from '@/shared/data-grid/model'
+import { documentFacetDecoders } from '@/features/documents/model/documentsGrid'
 
 function urlStateAt(search: string, libraryId: string | null = 'library-one') {
   function Wrapper({ children }: Readonly<{ children: ReactNode }>) {
@@ -29,7 +28,6 @@ function urlStateAt(search: string, libraryId: string | null = 'library-one') {
         tableState: {
           pageSize: 50,
           sort: { key: 'uploaded_at', direction: 'desc' },
-          showDetailColumns: false,
         },
         setTableState: vi.fn(),
       }),
@@ -43,15 +41,14 @@ describe('document status filter vocabulary', () => {
   it('resolves the in-flight union to both of the statuses it stands for', () => {
     const state = urlStateAt('?status=inflight').result.current
 
-    expect(state.statusBucket).toBe('inflight')
-    expect([...(state.listFilter.status ?? [])].sort()).toEqual(['processing', 'queued'])
+    expect(state.gridState.filters.status).toEqual(['processing', 'queued'].map(gridFacetKey))
+    expect(state.columnFilters?.status).toEqual(['processing', 'queued'])
   })
 
   it('resolves the not-ready union to everything that is not available yet', () => {
     const state = urlStateAt('?status=notready').result.current
 
-    expect(state.statusBucket).toBe('notready')
-    expect([...(state.listFilter.status ?? [])].sort()).toEqual([
+    expect([...(state.columnFilters?.status ?? [])].sort()).toEqual([
       'canceled',
       'empty',
       'failed',
@@ -66,8 +63,7 @@ describe('document status filter vocabulary', () => {
     'resolves %s to its canonical status',
     (status) => {
       const state = urlStateAt(`?status=${status}`).result.current
-      expect(state.statusBucket).toBe(status)
-      expect(state.listFilter.status).toEqual([status])
+      expect(state.columnFilters?.status).toEqual([status])
     },
   )
 
@@ -80,11 +76,11 @@ describe('document status filter vocabulary', () => {
     (bucket, indexing) => {
       const state = urlStateAt(`?status=${bucket}`).result.current
 
-      expect(state.statusBucket).toBe(bucket)
+      expect(state.indexingBucket).toBe(bucket)
       // Indexing buckets are not lifecycle statuses: narrowing to ready would
       // hide incomplete documents that violate the selected invariant.
-      expect(state.listFilter.status).toBeUndefined()
-      expect(state.listFilter.indexing).toBe(indexing)
+      expect(state.columnFilters?.status).toBeUndefined()
+      expect(state.indexing).toBe(indexing)
     },
   )
 
@@ -94,8 +90,25 @@ describe('document status filter vocabulary', () => {
     // unnoticed for so long while quietly showing all documents.
     const state = urlStateAt('?status=processing,queued').result.current
 
-    expect(state.statusBucket).toBe('all')
-    expect(state.listFilter).toEqual({})
+    expect(state.columnFilters).toBeUndefined()
+    expect(state.indexing).toBeUndefined()
+  })
+
+  it('clears the linked lifecycle scope from the Status column without clearing other filters', () => {
+    const type = gridFacetKey('application/pdf')
+    const { result } = urlStateAt(
+      `?status=inflight&filters=${encodeURIComponent(serializeGridFilters({ file_type: [type] })!)}`,
+    )
+    expect(result.current.columnFilters).toEqual({
+      fileType: ['application/pdf'],
+      status: ['processing', 'queued'],
+    })
+    act(() =>
+      result.current.applyGridState((state) =>
+        reduceGridState(state, { type: 'clearColumnFilter', columnId: 'status' }),
+      ),
+    )
+    expect(result.current.columnFilters).toEqual({ fileType: ['application/pdf'] })
   })
 })
 
@@ -197,7 +210,7 @@ describe('duration snapshot scope', () => {
     })
     act(() => result.current.updateSearchParamState({ documentId: 'new-selection' }))
     expect(result.current.searchQuery).toBe('new')
-    expect(result.current.statusBucket).toBe('failed')
+    expect(result.current.columnFilters?.status).toEqual(['failed'])
     expect(result.current.snapshotAt).toBeNull()
     expect(result.current.selectedDocumentId).toBe('new-selection')
   })
@@ -273,13 +286,10 @@ describe('links into the filtered document list', () => {
     expect(found.size, 'no document status links found at all').toBeGreaterThan(0)
     for (const [status, file] of found) {
       const state = urlStateAt(`?status=${status}`).result.current
-      expect(state.statusBucket, `${status} (${file})`).not.toBe('all')
-      // Parsing is only half of it: a bucket that parses and asks the backend
-      // for nothing shows the whole library just as silently as an unparsed
-      // link does. Every link must narrow something.
-      expect(Object.keys(state.listFilter), `${status} (${file}) narrows nothing`).not.toHaveLength(
-        0,
-      )
+      expect(
+        state.indexing ?? state.columnFilters?.status,
+        `${status} (${file}) narrows nothing`,
+      ).toBeTruthy()
     }
   })
 })
@@ -289,7 +299,7 @@ describe('isLibraryEmpty', () => {
     loading: false,
     loadFailed: false,
     searchQuery: '',
-    statusBucket: 'all' as const,
+    hasFilters: false,
     totalCount: 0,
     loadedCount: 0,
   }
@@ -306,9 +316,9 @@ describe('isLibraryEmpty', () => {
     expect(isLibraryEmpty({ ...signals, loadFailed: true })).toBe(false)
   })
 
-  it('is not empty when a search or a status bucket narrowed the list to zero', () => {
+  it('is not empty when a search or a filter narrowed the list to zero', () => {
     expect(isLibraryEmpty({ ...signals, searchQuery: 'alpha' })).toBe(false)
-    expect(isLibraryEmpty({ ...signals, statusBucket: 'failed' })).toBe(false)
+    expect(isLibraryEmpty({ ...signals, hasFilters: true })).toBe(false)
   })
 
   it('is not empty when rows exist, even before the server total arrives', () => {
@@ -319,19 +329,18 @@ describe('isLibraryEmpty', () => {
 
 describe('the active filter empty text', () => {
   it('distinguishes an indexing gap from a true empty library', () => {
-    expect(documentsEmptyMessageKey({ searchQuery: '', statusBucket: 'all' })).toBe(
-      'documents.noDocs',
-    )
-    expect(documentsEmptyMessageKey({ searchQuery: 'alpha', statusBucket: 'all' })).toBe(
+    const unfiltered = { searchQuery: '', indexingBucket: null, hasColumnFilters: false }
+    expect(documentsEmptyMessageKey(unfiltered)).toBe('documents.noDocs')
+    expect(documentsEmptyMessageKey({ ...unfiltered, searchQuery: 'alpha' })).toBe(
       'documents.noMatchingDocs',
     )
-    expect(documentsEmptyMessageKey({ searchQuery: '', statusBucket: 'failed' })).toBe(
+    expect(documentsEmptyMessageKey({ ...unfiltered, hasColumnFilters: true })).toBe(
       'documents.noMatchingFilter',
     )
-    expect(documentsEmptyMessageKey({ searchQuery: '', statusBucket: 'vectorgap' })).toBe(
+    expect(documentsEmptyMessageKey({ ...unfiltered, indexingBucket: 'vectorgap' })).toBe(
       'documents.noVectorGaps',
     )
-    expect(documentsEmptyMessageKey({ searchQuery: '', statusBucket: 'graphgap' })).toBe(
+    expect(documentsEmptyMessageKey({ ...unfiltered, indexingBucket: 'graphgap' })).toBe(
       'documents.noGraphGaps',
     )
   })
@@ -347,17 +356,23 @@ describe('grid filter URL round trip', () => {
     }
     const encoded = serializeGridFilters(filters)
     expect(encoded).not.toBeNull()
-    expect(parseGridFilters(encoded)).toEqual(filters)
+    expect(parseGridFilters(encoded, documentFacetDecoders)).toEqual(filters)
     // The decimal cost is transported as its exact source text, not a rounded
     // number: a float would lose the tail of this value.
     expect(encoded).toContain('0.123456789012345678')
   })
 
-  it('drops an unparseable filter rather than half-applying it', () => {
-    expect(parseGridFilters('not json')).toEqual({})
-    expect(parseGridFilters('{"unknown":["string:x"]}')).toEqual({})
-    expect(parseGridFilters('{"status":["not-a-key"]}')).toEqual({})
-    expect(parseGridFilters(null)).toEqual({})
+  it('keeps only keys of the document column type in a shared link', () => {
+    const raw = JSON.stringify({
+      file_size: ['string:12', 'number:12'],
+      status: ['boolean:true', 'string:ready'],
+      cost: ['number:1', 'string:1.00'],
+    })
+    expect(parseGridFilters(raw, documentFacetDecoders)).toEqual({
+      file_size: ['number:12'],
+      status: ['string:ready'],
+      cost: ['string:1.00'],
+    })
   })
 })
 

@@ -279,6 +279,15 @@ def is_lowercase_sha256(value: str) -> bool:
     return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
 
 
+PINNED_ATTESTATION_MODE = "tls-pinned"
+PINNED_DEPENDENCY_FIELDS = (
+    "redisEndpointSha256",
+    "redisServiceSha256",
+    "databaseTlsLeafSha256",
+    "redisTlsLeafSha256",
+)
+
+
 def add_role_trust_arguments(parser: argparse.ArgumentParser) -> None:
     """Register the per-role certificate, endpoint and profile trust pins.
 

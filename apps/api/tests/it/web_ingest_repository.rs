@@ -3,7 +3,7 @@ use crate::temp_postgres_database;
 use anyhow::Context;
 use chrono::{TimeZone, Utc};
 use serde_json::json;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use ironrag_backend::{
@@ -15,7 +15,9 @@ use ironrag_backend::{
             NewWebDiscoveredPage, UpdateWebIngestRun,
             get_web_discovered_page_by_run_and_normalized_url, get_web_run_counts,
         },
+        ops_repository::{self, FanOutSettleGuard},
     },
+    services::maintenance::repair::{FanOutRepairCohort, count_fan_out_candidates},
 };
 
 struct WebIngestRepositoryFixture {
@@ -324,6 +326,7 @@ fn web_page_request(
         storage_key: format!("web-fixture/{mutation_id}/snapshot.txt"),
         requested_by_principal_id: Some(fixture.principal_id),
         priority: 100,
+        admitted_html: None,
     }
 }
 
@@ -335,15 +338,7 @@ async fn connect_postgres(
         "web_ingest_repository",
     )
     .await?;
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&temp_database.database_url)
-        .await
-        .context("failed to connect web ingest repository test postgres")?;
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await
-        .context("failed to apply migrations for web ingest repository test")?;
+    let pool = temp_database.migrated_pool().await?;
     Ok((pool, temp_database))
 }
 
@@ -429,6 +424,24 @@ async fn web_materialization_child_identity_replays_without_rebinding_parent() -
             first.revision.as_ref().map(|revision| revision.id),
             replay.revision.as_ref().map(|revision| revision.id)
         );
+        // The crawl can admit another page after all currently known pages finish.
+        sqlx::query(
+            "update ops_async_operation set status='ready', completed_at=now() where id=$1",
+        )
+        .bind(first.async_operation.id)
+        .execute(&pool)
+        .await?;
+        assert!(count_fan_out_candidates(&pool, FanOutRepairCohort::Stranded).await?.is_empty());
+        let result = ops_repository::settle_fan_out_operation_from_children(
+            &pool,
+            run.async_operation_id.context("missing run operation")?,
+            None,
+            None,
+            None,
+            FanOutSettleGuard::Stranded,
+        )
+        .await?;
+        assert!(result.is_none());
         let second_request =
             web_page_request(&fixture, run.mutation_id, "https://example.com/two", "two");
         let admission_repository::WebCaptureMaterializationAdmissionBundle::Ingested(second) =

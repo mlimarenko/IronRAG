@@ -10,12 +10,12 @@ export function useQueuedSearchParams() {
     pending.current = params
   }, [params])
   const setParams = useCallback(
-    (update: SetStateAction<URLSearchParams>) => {
+    (update: SetStateAction<URLSearchParams>, options?: { replace?: boolean }) => {
       const current = new URLSearchParams(pending.current)
       const next = typeof update === 'function' ? update(current) : update
       if (next.toString() === pending.current.toString()) return
       pending.current = new URLSearchParams(next)
-      navigate(next, { replace: true })
+      navigate(next, { replace: options?.replace ?? true })
     },
     [navigate],
   )

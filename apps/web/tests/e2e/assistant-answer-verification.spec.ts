@@ -72,6 +72,7 @@ function emptyEvidence(): Pick<
   AssistantEvidenceBundle,
   | 'chunkReferences'
   | 'clarification'
+  | 'documentWindowReferences'
   | 'entityReferences'
   | 'preparedSegmentReferences'
   | 'relationReferences'
@@ -84,6 +85,7 @@ function emptyEvidence(): Pick<
     clarification: { answerCandidates: [], question: null, required: false },
     entityReferences: [],
     preparedSegmentReferences: [],
+    documentWindowReferences: [],
     relationReferences: [],
     runtimeStageSummaries: [],
     technicalFactReferences: [],
@@ -138,11 +140,65 @@ function reportOnlyEvidence(): AssistantEvidenceBundle {
   }
 }
 
+function countEvidence(answer: string): AssistantEvidenceBundle {
+  return {
+    ...reportOnlyEvidence(),
+    answerDisposition: 'factual_ready',
+    verificationState: 'verified',
+    semanticVerification: {
+      ...completedReport(),
+      answerUnits: [{ unitId: 'count', span: { start: 0, end: answer.length }, text: answer }],
+      wordCounts: [
+        {
+          evidenceId: 'count-1',
+          libraryId: 'qa-library',
+          library: 'qa/counts',
+          word: 'Zevrin',
+          total: 0,
+          countableDocuments: 2,
+          documentGrantsOnly: false,
+          snapshotSha256: 'e'.repeat(64),
+          sourceTruthVersion: 1,
+          documents: [],
+          evidenceTruncated: false,
+        },
+      ],
+      outcome: {
+        status: 'completed',
+        assessment: {
+          claimSupport: 'supported',
+          completeness: 'complete',
+          responseClassification: 'factual_answer',
+          missingCaveats: [],
+          units: [
+            {
+              unitId: 'count',
+              support: 'supported',
+              assertsDocumentAbsence: false,
+              evidence: [],
+              wordCountClaims: [
+                {
+                  evidenceId: 'count-1',
+                  scope: 'library',
+                  documentIndex: null,
+                  occurrences: 0,
+                  assertion: answer,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+  }
+}
+
 function preparedEvidence(reportRevisionId = REVISION_ID): AssistantEvidenceBundle {
   const report = completedReport()
   return {
     ...emptyEvidence(),
     answerDisposition: 'non_terminal',
+    documentWindowReferences: [],
     preparedSegmentReferences: [
       {
         blockKind: 'paragraph',
@@ -249,6 +305,7 @@ function heldTurnDetail(): Record<string, unknown> {
       responseTurnId: 'held-answer',
     },
     preparedSegmentReferences: [],
+    documentWindowReferences: [],
     relationReferences: [],
     requestTurn: {
       contentText: HELD_QUESTION,
@@ -647,6 +704,35 @@ for (const width of [1440, 390] as const) {
   })
 }
 
+for (const { width, theme } of [
+  { width: 1440, theme: 'light' },
+  { width: 320, theme: 'dark' },
+] as const) {
+  test(`shows a complete zero count without a document quote at ${width}px`, async ({ page }) => {
+    const issues = watchBrowserIssues(page, { readOnly: true })
+    const answer = 'Total: 0 occurrences of Zevrin (library)'
+    await openSavedSession(page, countEvidence(answer), answer, { width, theme })
+
+    const control = page.getByRole('button', { name: 'Show answer assessment' })
+    await control.focus()
+    await page.keyboard.press('Enter')
+    const dialog = page.getByRole('dialog', { name: 'Answer assessment' })
+    await expect(dialog.getByRole('heading', { name: 'Whole-word count' })).toBeVisible()
+    await expect(dialog.getByText('Occurrences: 0')).toBeVisible()
+    await expect(dialog.getByText('Library: qa/counts. Texts counted: 2.')).toBeVisible()
+    await expect(dialog.getByLabel('Exact source quote')).toHaveCount(0)
+    await expectNoHorizontalOverflow(page)
+    await page.screenshot({
+      animations: 'disabled',
+      path: `test-results/e2e/assistant-word-count-${width}-${theme}.png`,
+    })
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    await expect(control).toBeFocused()
+    await issues.assertClean()
+  })
+}
+
 function recordSourceRequests(page: Page): string[] {
   const requests: string[] = []
   page.on('request', (request) => {
@@ -667,7 +753,9 @@ async function openSemanticQuote(page: Page) {
   return quote
 }
 
-test('downloads the pinned citation without navigating to the document', async ({ page }) => {
+test('shows the prepared citation without an original source action when access is unavailable', async ({
+  page,
+}) => {
   const sourceRequests = recordSourceRequests(page)
   const evidence = preparedEvidence()
   evidence.preparedSegmentReferences = evidence.preparedSegmentReferences.map((segment) => ({
@@ -679,12 +767,17 @@ test('downloads the pinned citation without navigating to the document', async (
     width: 1440,
   })
   await page.getByRole('button', { name: 'Show 1 source' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Sources · 1' })
+  await expect(dialog).toBeVisible()
   const url = page.url()
-  const downloadPromise = page.waitForEvent('download')
-  await page.getByRole('button', { name: 'Download source revision' }).click()
-  const download = await downloadPromise
-  expect(await readFile(await download.path())).toEqual(Buffer.from(PINNED_BODY))
-  expect(sourceRequests).toEqual([`GET ${PINNED_HREF}`])
+
+  await expect(dialog.getByText(SOURCE_QUOTE, { exact: true })).toBeVisible()
+  await expect(dialog.getByText('Access > Retention', { exact: true })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Download source revision' })).toHaveCount(0)
+  await expect(dialog.getByRole('link', { name: 'Open source document' })).toHaveCount(0)
+  await expect(dialog.getByRole('link', { name: 'Open source link' })).toHaveCount(0)
+  await settle(page)
+  expect(sourceRequests).toEqual([])
   expect(page.url()).toBe(url)
 })
 

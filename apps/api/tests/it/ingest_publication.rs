@@ -1115,19 +1115,9 @@ async fn visibility_contract_bound_ready_retains_intent_and_superseded_ready_is_
             .await?
             .context("head")?;
             assert_eq!(head.visibility_intent_id, Some(current_intent));
-            let visible: Option<Uuid> = sqlx::query_scalar(
-                "select revision_id from content_current_revision where document_id=$1",
-            )
-            .bind(fixture.document_id)
-            .fetch_optional(&fixture.pool)
-            .await?;
-            if scenario == "bound" {
-                assert_eq!(head.readable_revision_id, Some(fixture.revision_id));
-                assert_eq!(visible, Some(fixture.revision_id));
-            } else {
-                assert_eq!(head.readable_revision_id, None);
-                assert_eq!(visible, None);
-            }
+            let visible = scenario == "bound";
+            assert_eq!(head.readable_revision_id, visible.then_some(fixture.revision_id));
+            fixture.assert_publication_visibility(visible).await?;
             assert_eq!(
                 ingest_repository::get_ingest_job_by_id(&fixture.pool, fixture.job_id)
                     .await?
@@ -1155,37 +1145,63 @@ async fn visibility_contract_bound_ready_retains_intent_and_superseded_ready_is_
 #[ignore = "requires local postgres with the pgvector extensions"]
 async fn visibility_contract_foreign_ready_completes_without_exposure() -> Result<()> {
     let fixture = PublicationFixture::create("text_readable", false).await?;
-    let result=Box::pin(async {
-        let expected=fixture.source_truth_version().await?;
-        let intent=accept_publication_intent(&fixture,"foreign-denial").await?;
-        let denied_head=content_document_head_repository::get_document_head(&fixture.pool,fixture.document_id).await?.context("denied head")?;
-        let now=Utc::now();
-        let command=fixture.publication_command(expected,now,"ready",Some(now));
-        let outcome=ingest_repository::publish_content_ingest_success_revision_fenced_with_effects(
-            &fixture.pool,&command,&ingest_repository::ContentIngestPublicationEffects {
-                document_summary:Some("restricted B summary must not escape".to_owned()),terminal_stage_events:Vec::new(),
-            },&FixedEmbeddingProfileSource(fixture.embedding_profile_key.clone()),
-        ).await?;
-        assert!(matches!(outcome,ingest_repository::PublishContentIngestSuccessOutcome::Applied {mutation_completed:true,..}));
-        let head=content_document_head_repository::get_document_head(&fixture.pool,fixture.document_id).await?.context("head")?;
-        assert_eq!(head.visibility_intent_id,Some(intent));
-        assert_eq!(head.readable_revision_id,None);
-        assert_eq!(head.active_revision_id,None);
-        assert_eq!(head.document_summary,denied_head.document_summary);
-        let projected:(Option<Uuid>,Option<Uuid>)=sqlx::query_as("select active_revision_id,readable_revision_id from knowledge_document where document_id=$1")
-            .bind(fixture.document_id).fetch_one(&fixture.pool).await?;
-        assert_eq!(projected,(None,None));
-        let visible:Option<Uuid>=sqlx::query_scalar("select revision_id from content_current_revision where document_id=$1")
-            .bind(fixture.document_id).fetch_optional(&fixture.pool).await?;
-        assert_eq!(visible,None);
-        let job=ingest_repository::get_ingest_job_by_id(&fixture.pool,fixture.job_id).await?.context("job")?;
-        let attempt=ingest_repository::get_ingest_attempt_by_id(&fixture.pool,fixture.attempt_id).await?.context("attempt")?;
-        assert_eq!(job.queue_state,"completed"); assert_eq!(attempt.attempt_state,"succeeded");
-        let state:(String,String,String)=sqlx::query_as("select m.mutation_state::text,i.item_state::text,o.status::text from content_mutation m join content_mutation_item i on i.mutation_id=m.id join ops_async_operation o on o.id=$3 where m.id=$1 and i.id=$2")
-            .bind(fixture.mutation_id).bind(fixture.mutation_item_id).bind(fixture.async_operation_id).fetch_one(&fixture.pool).await?;
-        assert_eq!(state,("applied".to_owned(),"applied".to_owned(),"ready".to_owned()));
+    let result = Box::pin(async {
+        let expected = fixture.source_truth_version().await?;
+        let intent = accept_publication_intent(&fixture, "foreign-denial").await?;
+        let denied_head =
+            content_document_head_repository::get_document_head(&fixture.pool, fixture.document_id)
+                .await?
+                .context("denied head")?;
+        let now = Utc::now();
+        let command = fixture.publication_command(expected, now, "ready", Some(now));
+        let outcome =
+            ingest_repository::publish_content_ingest_success_revision_fenced_with_effects(
+                &fixture.pool,
+                &command,
+                &ingest_repository::ContentIngestPublicationEffects {
+                    document_summary: Some("restricted B summary must not escape".to_owned()),
+                    terminal_stage_events: Vec::new(),
+                },
+                &FixedEmbeddingProfileSource(fixture.embedding_profile_key.clone()),
+            )
+            .await?;
+        assert!(matches!(
+            outcome,
+            ingest_repository::PublishContentIngestSuccessOutcome::Applied {
+                mutation_completed: true,
+                publicly_visible: false,
+                ..
+            }
+        ));
+        let head =
+            content_document_head_repository::get_document_head(&fixture.pool, fixture.document_id)
+                .await?
+                .context("head")?;
+        assert_eq!(head.visibility_intent_id, Some(intent));
+        assert_eq!(head.readable_revision_id, None);
+        assert_eq!(head.active_revision_id, None);
+        assert_eq!(head.document_summary, denied_head.document_summary);
+        let projected: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+            "select active_revision_id, readable_revision_id
+             from knowledge_document where document_id = $1",
+        )
+        .bind(fixture.document_id)
+        .fetch_one(&fixture.pool)
+        .await?;
+        assert_eq!(projected, (None, None));
+        fixture.assert_publication_visibility(false).await?;
+        let job = ingest_repository::get_ingest_job_by_id(&fixture.pool, fixture.job_id)
+            .await?
+            .context("job")?;
+        let attempt =
+            ingest_repository::get_ingest_attempt_by_id(&fixture.pool, fixture.attempt_id)
+                .await?
+                .context("attempt")?;
+        assert_eq!(job.queue_state, "completed");
+        assert_eq!(attempt.attempt_state, "succeeded");
         Ok(())
-    }).await;
+    })
+    .await;
     fixture.cleanup().await?;
     result
 }
@@ -1260,8 +1276,8 @@ async fn ready_publication_retains_intent_and_refuses_unowned_null_head_repair()
         let intent=accept_publication_intent(&fixture,"repair-denial").await?;
         sqlx::query("update content_document_head set active_revision_id = null, readable_revision_id = null where document_id = $1")
             .bind(fixture.document_id).execute(&fixture.pool).await?;
-        let repair = ironrag_backend::infra::repositories::content_knowledge_projection_repository::repair_null_document_head_with_projection;
-        assert!(!repair(&fixture.pool, fixture.document_id).await?, "pending suppression must refuse repair");
+        let candidate = content_knowledge_projection_repository::is_null_head_candidate;
+        assert!(!candidate(&fixture.pool, fixture.document_id).await?, "pending suppression must exclude the document");
         let now = Utc::now();
         let outcome = ingest_repository::publish_content_ingest_success(
             &fixture.pool,
@@ -1290,7 +1306,7 @@ async fn ready_publication_retains_intent_and_refuses_unowned_null_head_repair()
         // A retained obligation cannot be discharged by an unowned repair candidate.
         sqlx::query("update content_document_head set active_revision_id = null, readable_revision_id = null where document_id = $1")
             .bind(fixture.document_id).execute(&fixture.pool).await?;
-        assert!(!repair(&fixture.pool, fixture.document_id).await?, "retained intent must refuse unowned repair");
+        assert!(!candidate(&fixture.pool, fixture.document_id).await?, "retained intent must exclude the document");
         let head = content_document_head_repository::get_document_head(&fixture.pool, fixture.document_id).await?.context("repaired head missing")?;
         assert_eq!(head.readable_revision_id, None);
         assert_eq!(head.visibility_intent_id,Some(intent));
@@ -2396,6 +2412,7 @@ async fn published_outcome_states(
          from content_mutation_item as item
          join content_mutation as mutation on mutation.id = item.mutation_id
          join ops_async_operation as operation on operation.id = $2
+             and operation.subject_kind = 'content_mutation' and operation.subject_id = mutation.id
          where item.id = $1",
     )
     .bind(mutation_item_id)
@@ -2405,6 +2422,33 @@ async fn published_outcome_states(
 }
 
 impl PublicationFixture {
+    async fn assert_publication_visibility(&self, visible: bool) -> Result<()> {
+        let operation =
+            ops_repository::get_async_operation_by_id(&self.pool, self.async_operation_id)
+                .await?
+                .context("publication operation missing")?;
+        assert_eq!(operation.subject_id, Some(self.mutation_id));
+        assert_eq!(
+            published_outcome_states(&self.pool, self.mutation_item_id, self.async_operation_id)
+                .await?,
+            (
+                "applied".into(),
+                "applied".into(),
+                if visible { "ready" } else { "superseded" }.into(),
+            )
+        );
+        assert_eq!(operation.failure_code.as_deref(), (!visible).then_some("publication_withheld"));
+        assert_eq!(
+            current_view_revision(&self.pool, self.document_id).await?,
+            visible.then_some(self.revision_id)
+        );
+        assert_eq!(
+            revision_ready_outbox_count(&self.pool, self.revision_id).await?,
+            i64::from(visible)
+        );
+        Ok(())
+    }
+
     fn base_publication_command(
         &self,
         completed_at: chrono::DateTime<Utc>,
@@ -3013,7 +3057,7 @@ async fn withheld_base_publication_completes_without_exposing_the_revision() -> 
         assert_eq!(head.readable_revision_id, None);
         assert_eq!(head.active_revision_id, None);
         assert_eq!(head.document_summary, before.document_summary);
-        assert_eq!(current_view_revision(&fixture.pool, fixture.document_id).await?, None);
+        fixture.assert_publication_visibility(false).await?;
         // Nothing else runs for a withheld revision, so its lifecycle closes here
         // without claiming enrichment that never happened.
         assert_eq!(

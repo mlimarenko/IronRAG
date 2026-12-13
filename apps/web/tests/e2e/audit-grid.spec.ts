@@ -52,8 +52,8 @@ const audit: NonNullable<BrowserMockConfig['audit']> = { items: auditItems }
 for (const [viewport, width, theme] of [
   ['desktop-light', 1440, 'light'],
   ['desktop-dark', 1440, 'dark'],
-  ['mobile-light', 390, 'light'],
-  ['mobile-dark', 390, 'dark'],
+  ['mobile-light', 320, 'light'],
+  ['mobile-dark', 320, 'dark'],
 ] as const) {
   test(`audit grid searches the whole set, sorts and value-filters on ${viewport}`, async ({
     page,
@@ -88,9 +88,11 @@ for (const [viewport, width, theme] of [
     // viewport, and rich audit details must leave all desktop columns visible.
     const layout = await page.evaluate(() => {
       const controls = [
-        ...document.querySelectorAll('.data-grid__toolbar input, .data-grid__toolbar select'),
-      ].filter((element) => element.getAttribute('type') !== 'checkbox')
-      const scroll = document.querySelector('.data-grid__scroll')!
+        ...document.querySelectorAll(
+          '.pui-data-table__toolbar input[type=search], .pui-data-table__toolbar [role=combobox]',
+        ),
+      ]
+      const scroll = document.querySelector('.pui-data-table__region')!
       return {
         controls: controls.map((element) => {
           const { left, right } = element.getBoundingClientRect()
@@ -100,6 +102,7 @@ for (const [viewport, width, theme] of [
         availableWidth: scroll.clientWidth,
       }
     })
+    expect(layout.controls).toHaveLength(3)
     for (const control of layout.controls) {
       expect(control.left).toBeGreaterThanOrEqual(0)
       expect(control.right).toBeLessThanOrEqual(width)
@@ -107,7 +110,7 @@ for (const [viewport, width, theme] of [
     if (width === 1440) {
       expect(layout.tableWidth).toBeLessThanOrEqual(layout.availableWidth)
     } else {
-      const scroll = page.getByRole('region', { name: 'Audit log' })
+      const scroll = page.locator('.pui-data-table__region')
       await scroll.focus()
       await page.keyboard.press('ArrowRight')
       await expect(scroll).toBeFocused()
@@ -120,6 +123,17 @@ for (const [viewport, width, theme] of [
         scroll: document.documentElement.scrollWidth,
       })),
     ).toEqual({ width, scroll: width })
+
+    const next = page.getByRole('button', { name: 'Next', exact: true })
+    const previous = page.getByRole('button', { name: 'Previous', exact: true })
+    await next.press('Enter')
+    await expect(table.getByText('Needle User')).toBeVisible()
+    await expect(page.getByText('Row 26 of 26')).toBeVisible()
+    await expect(next).toBeFocused()
+    await previous.press('Space')
+    await expect(table.locator('tbody tr')).toHaveCount(25)
+    await expect(previous).toBeFocused()
+    await expect(page.getByText('1–25 of 26')).toBeVisible()
 
     // The needle belongs to a row beyond the first 25.
     const search = page.getByRole('searchbox').first()
@@ -159,15 +173,17 @@ for (const [viewport, width, theme] of [
 
     // Every data header sorts; the header states the direction it was given.
     const actorHeader = table.getByRole('columnheader', { name: /Actor/i })
-    await actorHeader.getByRole('button').click()
-    await page.getByRole('menuitem', { name: /descending/i }).click()
+    await actorHeader.getByRole('button', { name: /Sort ascending/ }).click()
+    await actorHeader.getByRole('button', { name: /Sort descending/ }).click()
     await expect(actorHeader).toHaveAttribute('aria-sort', 'descending')
-    await page.keyboard.press('Escape')
 
     // Every data header filters by value over the whole filtered set.
-    const resultHeader = table.getByRole('columnheader', { name: /Result/i })
-    await resultHeader.getByRole('button').click()
-    await page.getByRole('menuitemcheckbox', { name: /Failed/i }).click()
+    await table.getByRole('button', { name: /^Values in Result/ }).click()
+    const failed = page
+      .getByRole('dialog', { name: 'Result' })
+      .getByRole('checkbox', { name: /^Failed/ })
+    await failed.click()
+    await expect(failed).toBeChecked()
     await page.keyboard.press('Escape')
     await expect(table.getByText('boom failure').first()).toBeVisible()
 
@@ -176,16 +192,19 @@ for (const [viewport, width, theme] of [
   })
 }
 
-test('an audit column menu is keyboard reachable and Escape returns focus to its header', async ({
+test('an audit column filter is keyboard reachable and Escape returns focus to its trigger', async ({
   page,
 }) => {
   const issues = watchBrowserIssues(page, { readOnly: true })
   await openMockedApp(page, '/admin/audit', { authenticated: true, audit })
-  const header = page.getByRole('table').getByRole('columnheader').first().getByRole('button')
-  await header.focus()
+  const trigger = page
+    .getByRole('table')
+    .getByRole('button', { name: /^Values in / })
+    .first()
+  await trigger.focus()
   await page.keyboard.press('Enter')
-  await expect(page.getByRole('menu')).toBeVisible()
+  await expect(page.getByRole('dialog')).toBeVisible()
   await page.keyboard.press('Escape')
-  await expect(header).toBeFocused()
+  await expect(trigger).toBeFocused()
   await issues.assertClean()
 })

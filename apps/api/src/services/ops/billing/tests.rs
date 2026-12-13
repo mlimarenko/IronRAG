@@ -5,10 +5,7 @@ use super::{
     service_tier_multiplier,
 };
 use crate::domains::ai::ModelPricing;
-use crate::domains::{
-    billing::{CostCoverageStatus, PricingBillingUnit},
-    provider_profiles::ProviderUsagePolicy,
-};
+use crate::domains::{billing::CostCoverageStatus, provider_profiles::ProviderUsagePolicy};
 use crate::interfaces::http::router_support::ApiError;
 use rust_decimal::Decimal;
 
@@ -73,11 +70,25 @@ fn disjoint_cache_read_and_creation_counters_are_preserved() {
 }
 
 #[test]
-fn cache_write_billing_unit_and_missing_price_status_have_stable_keys() {
-    assert_eq!(
-        PricingBillingUnit::Per1MCacheWriteInputTokens.as_str(),
-        "per_1m_cache_write_input_tokens"
-    );
+fn nested_writes_are_not_billed_again_as_ordinary_input() {
+    for (details, kind) in [
+        (serde_json::json!({"cache_write_tokens": 40}), "cache_creation_input_tokens"),
+        (
+            serde_json::json!({
+                "cache_write_tokens": 40,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 15, "ttl_12h_tokens": 20}
+            }),
+            "cache_write_unknown_ttl_tokens",
+        ),
+    ] {
+        let usage = normalize_token_usage(
+            &serde_json::json!({"input_tokens": 100, "input_tokens_details": details}),
+            ProviderUsageSemantics::CachedSubsetOfInput,
+        );
+        assert_eq!(quantity_for(&usage, "prompt_tokens"), Some(Decimal::from(60)));
+        assert_eq!(quantity_for(&usage, kind), Some(Decimal::from(40)));
+        assert_eq!(usage.rows(uuid::Uuid::nil()).len(), 2);
+    }
 }
 
 #[test]
@@ -174,6 +185,79 @@ fn known_cached_subsets_preserve_zero_remainders_and_zero_output() {
 }
 
 #[test]
+fn deepseek_cache_hit_is_the_cached_subset_of_the_reported_prompt_total() {
+    let payload = serde_json::json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 100,
+        "prompt_cache_hit_tokens": 700,
+        "prompt_cache_miss_tokens": 300
+    });
+    let semantics =
+        provider_usage_semantics_for_payload(&payload, ProviderUsageSemantics::AutoDetect);
+    assert_eq!(semantics, ProviderUsageSemantics::CachedSubsetOfInput);
+
+    let usage = normalize_token_usage(&payload, semantics);
+    // The total and the hit counter determine the ordinary part; the miss
+    // counter repeats it and must not be added again.
+    assert_eq!(quantity_for(&usage, "prompt_tokens"), Some(Decimal::from(300)));
+    assert_eq!(quantity_for(&usage, "cached_input_tokens"), Some(Decimal::from(700)));
+    assert_eq!(quantity_for(&usage, "completion_tokens"), Some(Decimal::from(100)));
+    assert_eq!(usage.context_input_tokens, Some(Decimal::from(1000)));
+    assert!(!usage.cached_input_was_clamped);
+    assert_eq!(usage.rows(uuid::Uuid::nil()).len(), 3);
+}
+
+#[test]
+fn deepseek_cache_hit_and_miss_are_disjoint_input_positions_without_a_total() {
+    let usage = normalize_token_usage(
+        &serde_json::json!({
+            "completion_tokens": 50,
+            "prompt_cache_hit_tokens": 800,
+            "prompt_cache_miss_tokens": 200
+        }),
+        ProviderUsageSemantics::CachedSubsetOfInput,
+    );
+
+    assert_eq!(quantity_for(&usage, "prompt_tokens"), Some(Decimal::from(200)));
+    assert_eq!(quantity_for(&usage, "cached_input_tokens"), Some(Decimal::from(800)));
+    assert_eq!(quantity_for(&usage, "completion_tokens"), Some(Decimal::from(50)));
+    assert_eq!(usage.context_input_tokens, Some(Decimal::from(1000)));
+    assert_eq!(usage.rows(uuid::Uuid::nil()).len(), 3);
+}
+
+#[test]
+fn deepseek_explicit_zero_cache_counters_remain_known_without_a_total() {
+    let usage = normalize_token_usage(
+        &serde_json::json!({
+            "output_tokens": 0,
+            "prompt_cache_hit_tokens": 0,
+            "prompt_cache_miss_tokens": "0"
+        }),
+        ProviderUsageSemantics::CachedSubsetOfInput,
+    );
+
+    assert_eq!(quantity_for(&usage, "prompt_tokens"), Some(Decimal::ZERO));
+    assert_eq!(quantity_for(&usage, "cached_input_tokens"), Some(Decimal::ZERO));
+    assert_eq!(quantity_for(&usage, "completion_tokens"), Some(Decimal::ZERO));
+    assert_eq!(usage.context_input_tokens, Some(Decimal::ZERO));
+    assert_eq!(usage.rows(uuid::Uuid::nil()).len(), 3);
+}
+
+#[test]
+fn deepseek_cache_miss_alone_is_ordinary_input_without_an_invented_cache_counter() {
+    let usage = normalize_token_usage(
+        &serde_json::json!({"prompt_cache_miss_tokens": 250, "completion_tokens": 10}),
+        ProviderUsageSemantics::CachedSubsetOfInput,
+    );
+
+    assert_eq!(quantity_for(&usage, "prompt_tokens"), Some(Decimal::from(250)));
+    assert_eq!(quantity_for(&usage, "cached_input_tokens"), None);
+    assert_eq!(quantity_for(&usage, "completion_tokens"), Some(Decimal::from(10)));
+    assert_eq!(usage.context_input_tokens, Some(Decimal::from(250)));
+    assert_eq!(usage.rows(uuid::Uuid::nil()).len(), 2);
+}
+
+#[test]
 fn typed_policy_and_formal_payload_shape_select_usage_semantics() {
     assert_eq!(
         configured_provider_usage_semantics(ProviderUsagePolicy::DisjointCacheCounters),
@@ -211,8 +295,8 @@ fn usd_pricing(input_price: i64, output_price: i64) -> ModelPricing {
     ModelPricing {
         currency_code: "USD".to_string(),
         input_price_per_1m: Decimal::from(input_price),
-        cached_input_price_per_1m: Decimal::from(1),
-        cache_write_input_price_per_1m: Decimal::from(3),
+        cached_input_price_per_1m: Some(Decimal::from(1)),
+        cache_write_input_price_per_1m: Some(Decimal::from(3)),
         output_price_per_1m: Decimal::from(output_price),
         long_context: None,
     }
@@ -227,13 +311,13 @@ fn the_actual_service_tier_scales_the_billed_unit_price() {
     })))
     .expect("service tier multipliers should parse");
 
-    let standard = pricing.unit_price("per_1m_input_tokens", None)
-        * service_tier_multiplier(&serde_json::json!({}), &multipliers);
-    let default = pricing.unit_price("per_1m_input_tokens", None)
+    let rate = pricing.unit_price("per_1m_input_tokens", None).expect("input rate");
+    let standard = rate * service_tier_multiplier(&serde_json::json!({}), &multipliers);
+    let default = rate
         * service_tier_multiplier(&serde_json::json!({"service_tier": "default"}), &multipliers);
-    let flex = pricing.unit_price("per_1m_input_tokens", None)
-        * service_tier_multiplier(&serde_json::json!({"service_tier": "flex"}), &multipliers);
-    let priority = pricing.unit_price("per_1m_input_tokens", None)
+    let flex =
+        rate * service_tier_multiplier(&serde_json::json!({"service_tier": "flex"}), &multipliers);
+    let priority = rate
         * service_tier_multiplier(&serde_json::json!({"service_tier": "priority"}), &multipliers);
 
     assert_eq!(standard, Decimal::from(2));
@@ -248,7 +332,7 @@ fn an_unknown_service_tier_on_a_profile_without_multipliers_prices_at_the_full_r
     let multipliers =
         parse_service_tier_multipliers(None).expect("absent multipliers should default to empty");
 
-    let price = pricing.unit_price("per_1m_output_tokens", None)
+    let price = pricing.unit_price("per_1m_output_tokens", None).expect("output rate")
         * service_tier_multiplier(&serde_json::json!({"service_tier": "flex"}), &multipliers);
 
     assert_eq!(price, Decimal::from(10));
@@ -265,7 +349,7 @@ fn derived_rollup_retries_only_transient_internal_failures() {
 #[test]
 fn a_stored_row_without_calls_is_not_a_measured_free_scope() {
     assert_eq!(
-        measured_scope_cost(true, Decimal::ZERO, "USD", 0, 0),
+        measured_scope_cost(true, Decimal::ZERO, Some("USD"), 0, 0),
         (None, None, None),
         "a stored derived row is not evidence that a price was observed"
     );
@@ -274,7 +358,7 @@ fn a_stored_row_without_calls_is_not_a_measured_free_scope() {
 #[test]
 fn an_unpriced_scope_is_unknown_and_never_a_free_zero() {
     assert_eq!(
-        measured_scope_cost(true, Decimal::ZERO, "USD", 0, 3),
+        measured_scope_cost(true, Decimal::ZERO, Some("USD"), 0, 3),
         (None, None, Some(CostCoverageStatus::Unknown)),
     );
 }
@@ -284,14 +368,14 @@ fn a_charge_observed_next_to_an_unresolved_reservation_is_partial() {
     let charged = Decimal::from_str_exact("0.5000").expect("valid decimal");
 
     assert_eq!(
-        measured_scope_cost(true, charged, "EUR", 1, 2),
+        measured_scope_cost(true, charged, Some("EUR"), 1, 2),
         (Some(charged), Some("EUR".to_string()), Some(CostCoverageStatus::Partial)),
         "an observed charge keeps the total visible and makes the scope partial, not unknown"
     );
     // 1 completed (priced) call + 1 reservation that never completed.
     let charged = Decimal::from_str_exact("0.4000").expect("valid decimal");
     assert_eq!(
-        measured_scope_cost(true, charged, "USD", 1, 1),
+        measured_scope_cost(true, charged, Some("USD"), 1, 1),
         (Some(charged), Some("USD".to_string()), Some(CostCoverageStatus::Partial)),
         "the unpriced count is not comparable with the completed count as a denominator"
     );
@@ -302,7 +386,7 @@ fn a_priced_zero_next_to_an_unresolved_reservation_has_no_provable_price() {
     // The rollup does not store the priced count, so a zero total plus an
     // unresolved observation cannot prove that a call was priced at zero.
     assert_eq!(
-        measured_scope_cost(true, Decimal::ZERO, "USD", 1, 1),
+        measured_scope_cost(true, Decimal::ZERO, Some("USD"), 1, 1),
         (None, None, Some(CostCoverageStatus::Unknown)),
     );
 }
@@ -310,7 +394,7 @@ fn a_priced_zero_next_to_an_unresolved_reservation_has_no_provable_price() {
 #[test]
 fn a_fully_priced_scope_reports_its_genuine_zero() {
     assert_eq!(
-        measured_scope_cost(true, Decimal::ZERO, "USD", 2, 0),
+        measured_scope_cost(true, Decimal::ZERO, Some("USD"), 2, 0),
         (Some(Decimal::ZERO), Some("USD".to_string()), Some(CostCoverageStatus::Complete)),
     );
 }
@@ -320,11 +404,11 @@ fn a_partially_priced_scope_reports_its_lower_bound() {
     let charged = Decimal::from_str_exact("0.2500").expect("valid decimal");
 
     assert_eq!(
-        measured_scope_cost(true, charged, "USD", 3, 1),
+        measured_scope_cost(true, charged, Some("USD"), 3, 1),
         (Some(charged), Some("USD".to_string()), Some(CostCoverageStatus::Partial)),
     );
     assert_eq!(
-        measured_scope_cost(true, Decimal::ZERO, "USD", 3, 1),
+        measured_scope_cost(true, Decimal::ZERO, Some("USD"), 3, 1),
         (None, None, Some(CostCoverageStatus::Unknown)),
         "a zero total cannot prove a priced call from rollup counts alone"
     );

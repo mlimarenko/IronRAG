@@ -86,6 +86,8 @@ class ConfluenceClient:
                     backoff_seconds=self._settings.confluence_retry_backoff_seconds,
                     max_sleep_seconds=self._settings.confluence_retry_max_sleep_seconds,
                 )
+                if response.status_code == 429:
+                    self._throttle.penalize(delay)
                 log.warning(
                     "confluence.retry",
                     status=response.status_code,

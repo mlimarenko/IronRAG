@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { DocumentItem, Library, Workspace } from '@/shared/types'
@@ -15,12 +15,14 @@ const mocks = vi.hoisted(() => {
   const app: {
     activeLibrary: Library | null
     activeWorkspace: Workspace | null
+    workspaces: Workspace[]
     libraries: Library[]
     locale: 'en'
     user: { role: 'admin' | 'operator' | 'viewer' }
   } = {
     activeLibrary: null,
     activeWorkspace: null,
+    workspaces: [],
     libraries: [],
     locale: 'en',
     user: { role: 'admin' },
@@ -37,7 +39,7 @@ vi.mock('@/shared/contexts/app-context', () => ({
   useApp: () => mocks.app,
 }))
 
-// ChooseLibraryButton admits exactly the role `AdminLayout` admits, and the
+// LibraryRequired admits exactly the role `AdminLayout` admits, and the
 // preferences provider lives in the shell this page renders without.
 vi.mock('@/app/preferences-context', () => ({
   usePreferences: () => ({ role: 'admin' }),
@@ -92,29 +94,12 @@ function buildDocument(overrides: Partial<DocumentItem> = {}): DocumentItem {
   }
 }
 
-function stubPagination() {
-  return {
-    canGoNext: false,
-    canGoPrevious: false,
-    currentPageNumber: 1,
-    goToNextPage: vi.fn(),
-    goToPage: vi.fn(),
-    goToPreviousPage: vi.fn(),
-    pageSize: 50,
-    show: false,
-    totalPages: null,
-    visibleRangeEnd: 0,
-    visibleRangeStart: 0,
-  }
-}
-
 function stubDocuments(overrides: Record<string, unknown> = {}) {
   return {
     activateListPollGrace: vi.fn(),
     clearSelectedDoc: vi.fn(),
     debouncedSearch: '',
     errorMessage: (_error: unknown, fallback: string) => fallback,
-    fetchLibraryWebIngestPolicy: vi.fn(async () => null),
     fetchSelectedDetail: vi.fn(async () => {}),
     filteredTotal: null as number | null,
     // An all-zero ledger, so the cost strip starts hidden.
@@ -122,14 +107,19 @@ function stubDocuments(overrides: Record<string, unknown> = {}) {
     libraryCostCoverage: null,
     libraryCostFreshness: null,
     libraryCostSummary: null,
-    libraryPolicyQuery: { data: undefined, isLoading: false },
     libraryUnpricedCalls: 0 as number | null,
     loadError: null as string | null,
     loadFirstPage: vi.fn(async () => {}),
     isLoading: false,
     isScopePending: false,
     items: [] as DocumentItem[],
-    pagination: stubPagination(),
+    pagination: {
+      canNext: false,
+      canPrevious: false,
+      onNext: vi.fn(),
+      onPrevious: vi.fn(),
+      shown: null,
+    },
     refreshWebRuns: vi.fn(async () => {}),
     searchDerivation: {
       search: '',
@@ -148,10 +138,8 @@ function stubDocuments(overrides: Record<string, unknown> = {}) {
     snapshotAt: null as string | null,
     sortBy: 'uploaded_at',
     sortOrder: 'desc',
-    statusCounts: null,
-    totalCount: null as number | null,
-    updateDocumentHintLocally: vi.fn(),
     webRuns: [] as Array<Record<string, unknown>>,
+    webRunsFailed: false,
     webRunsRefreshing: false,
     workspaceCost: 0 as number | null,
     workspaceCostCoverage: null,
@@ -177,7 +165,6 @@ function stubList() {
     setSelectedIds: vi.fn(),
     showSelectAllMatching: false,
     toggleAllVisible: vi.fn(),
-    toggleDetailColumns: vi.fn(),
     toggleSelection: vi.fn(),
   }
 }
@@ -187,13 +174,24 @@ function stubWebIngest() {
     openCreateDialog: vi.fn(),
     refreshWebRuns: vi.fn(async () => {}),
     webRuns: [] as Array<Record<string, unknown>>,
-    webRunsRefreshing: false,
   }
 }
 
-function renderPage() {
+function HistoryControls() {
+  const navigate = useNavigate()
+  const location = useLocation()
+  return (
+    <>
+      <button onClick={() => navigate(-1)}>Back</button>
+      <output data-testid="location">{location.search}</output>
+    </>
+  )
+}
+
+function renderPage(initialEntry = '/documents', historyControls = false) {
   return render(
-    <MemoryRouter initialEntries={['/documents']}>
+    <MemoryRouter initialEntries={[initialEntry]}>
+      {historyControls && <HistoryControls />}
       <Routes>
         <Route path="/documents" element={<DocumentsPage />} />
         <Route path="/admin/ai" element={<h1>AI settings</h1>} />
@@ -216,13 +214,15 @@ afterEach(() => {
 })
 
 describe('DocumentsPage without a library', () => {
-  it('says nothing is selected and offers the create action instead of a document list', () => {
+  it('links an administrator to Libraries instead of showing an empty document list', () => {
     renderPage()
 
     expect(screen.getByRole('heading', { level: 1, name: 'Documents' })).toBeInTheDocument()
-    expect(screen.getByText('No library selected')).toBeInTheDocument()
-    expect(screen.getByText('Select or create a library to manage documents.')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Create a library' })).toBeInTheDocument()
+    expect(screen.getByText('No libraries available')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Go to Libraries' })).toHaveAttribute(
+      'href',
+      '/admin/libraries',
+    )
     expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
   })
 })
@@ -231,23 +231,23 @@ describe('DocumentsPage for an empty library', () => {
   beforeEach(() => {
     mocks.app.activeLibrary = buildLibrary()
     mocks.app.libraries = [buildLibrary()]
-    mocks.documents = stubDocuments({ totalCount: 0, filteredTotal: 0 })
+    mocks.documents = stubDocuments({ filteredTotal: 0 })
   })
 
-  it('names the page, both tabs and the upload route out of the empty state', async () => {
+  it('opens the file picker from a single upload action above the empty list', async () => {
     const filePicker = vi.spyOn(HTMLInputElement.prototype, 'click')
     renderPage()
 
     expect(screen.getByRole('heading', { level: 1, name: 'Documents' })).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: 'Documents' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tab', { name: 'List' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByRole('tab', { name: 'Web Ingest' })).toBeInTheDocument()
     expect(screen.getByText('No documents yet')).toBeInTheDocument()
 
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Upload documents' }))
+    const upload = screen.getByRole('button', { name: 'Upload documents' })
+    expect(screen.getByRole('tabpanel').querySelector('button')).toBeNull()
+    expect(screen.getAllByRole('button')).toHaveLength(2)
+    await userEvent.setup().click(upload)
     expect(filePicker).toHaveBeenCalledTimes(1)
-
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Add content' }))
-    expect(filePicker).toHaveBeenCalledTimes(2)
 
     await userEvent.setup().click(screen.getByRole('button', { name: 'Refresh' }))
     expect(mocks.documents.loadFirstPage).toHaveBeenCalledTimes(1)
@@ -261,7 +261,7 @@ describe('DocumentsPage for an empty library', () => {
 
     expect(screen.getByText('No documents yet')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Upload documents' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Add content' })).not.toBeInTheDocument()
+    expect(screen.getAllByRole('button')).toHaveLength(1)
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeInTheDocument()
   })
 })
@@ -273,7 +273,6 @@ describe('DocumentsPage for a populated library', () => {
     mocks.documents = stubDocuments({
       filteredTotal: 1,
       items: [buildDocument()],
-      totalCount: 1,
     })
   })
 
@@ -282,11 +281,12 @@ describe('DocumentsPage for a populated library', () => {
 
     expect(screen.getByText('handbook.txt')).toBeInTheDocument()
     expect(screen.queryByText('No documents yet')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Upload documents' })).toBeEnabled()
   })
 
   it('carries the page-level cost decision into the list wrapper', () => {
     const { container } = renderPage()
-    expect(container.querySelector('.tab-panel > div')?.className).toContain(
+    expect(container.querySelector('[role="tabpanel"]:not([hidden]) > div')?.className).toContain(
       '[&>.cost-strip]:hidden',
     )
   })
@@ -294,7 +294,9 @@ describe('DocumentsPage for a populated library', () => {
   it('keeps the cost strip visible once the library reports spend', () => {
     mocks.documents.libraryCost = 12.5
     const { container } = renderPage()
-    expect(container.querySelector('.tab-panel > div')?.getAttribute('class')).toBeNull()
+    expect(container.querySelector('[role="tabpanel"]:not([hidden]) > div')).not.toHaveClass(
+      '[&>.cost-strip]:hidden',
+    )
   })
 
   it('warns that upload is unavailable and routes to the binding screen', async () => {
@@ -304,13 +306,24 @@ describe('DocumentsPage for a populated library', () => {
 
     const warning = screen.getByRole('alert')
     expect(warning).toHaveTextContent('Document upload unavailable')
-    expect(warning).toHaveTextContent(
-      'AI bindings used by the document-processing workflow are not configured.',
-    )
-    expect(screen.getByRole('button', { name: 'Add content' })).toBeDisabled()
+    expect(warning).toHaveTextContent('Choose models for document processing.')
+    expect(screen.getByRole('button', { name: 'Upload documents' })).toBeDisabled()
 
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Open AI Settings' }))
+    const configure = screen.getByRole('link', { name: 'Configure bindings' })
+    expect(configure).toHaveAttribute('href', '/admin/ai?scope=library&lib=library-1')
+    await userEvent.setup().click(configure)
     expect(screen.getByRole('heading', { name: 'AI settings' })).toBeInTheDocument()
+  })
+
+  it('explains unavailable uploads without sending operators to an admin screen', () => {
+    mocks.app.activeLibrary = buildLibrary({ ingestionReady: false })
+    mocks.app.user.role = 'operator'
+    renderPage()
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Document upload unavailable')
+    expect(screen.getByRole('button', { name: 'Upload documents' })).toBeDisabled()
+    expect(screen.getByRole('alert')).toHaveTextContent('Ask an administrator')
+    expect(screen.queryByRole('link', { name: 'Configure bindings' })).not.toBeInTheDocument()
   })
 })
 
@@ -326,12 +339,39 @@ describe('DocumentsPage web ingest tab', () => {
 
     await userEvent.setup().click(screen.getByRole('tab', { name: 'Web Ingest' }))
     expect(screen.getByRole('tab', { name: 'Web Ingest' })).toHaveAttribute('aria-selected', 'true')
-    expect(screen.queryByRole('button', { name: 'Refresh' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Upload documents' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Add link' })).toBeInTheDocument()
     expect(screen.getByText('web panel canWrite=true')).toBeInTheDocument()
 
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Refresh Runs' }))
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Refresh' }))
     expect(mocks.web.refreshWebRuns).toHaveBeenCalledTimes(1)
+    expect(mocks.documents.loadFirstPage).not.toHaveBeenCalled()
+  })
+
+  it('restores the view through the URL and Back without losing list context', async () => {
+    const user = userEvent.setup()
+    const filters = JSON.stringify({ file_type: ['string:text/plain'] })
+    const params = new URLSearchParams({ filters, snapshotAt: '2026-12-12T12:00:00Z' })
+    renderPage(`/documents?${params}`, true)
+
+    await user.click(screen.getByRole('tab', { name: 'Web Ingest' }))
+    expect(screen.getByRole('tab', { name: 'Web Ingest' })).toHaveAttribute('aria-selected', 'true')
+    let location = new URLSearchParams(screen.getByTestId('location').textContent)
+    expect(location.get('tab')).toBe('web')
+    expect(location.get('filters')).toBe(filters)
+    expect(location.get('snapshotAt')).toBe('2026-12-12T12:00:00Z')
+
+    await user.click(screen.getByRole('button', { name: 'Back' }))
+    expect(screen.getByRole('tab', { name: 'List' })).toHaveAttribute('aria-selected', 'true')
+    location = new URLSearchParams(screen.getByTestId('location').textContent)
+    expect(location.get('filters')).toBe(filters)
+    expect(location.get('snapshotAt')).toBe('2026-12-12T12:00:00Z')
+  })
+
+  it('opens a shared web ingest view directly', () => {
+    renderPage('/documents?tab=web')
+    expect(screen.getByRole('tab', { name: 'Web Ingest' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByText('web panel canWrite=true')).toBeInTheDocument()
   })
 })
 
@@ -339,7 +379,7 @@ describe('DocumentsPage upload drop target', () => {
   beforeEach(() => {
     mocks.app.activeLibrary = buildLibrary()
     mocks.app.libraries = [buildLibrary()]
-    mocks.documents = stubDocuments({ filteredTotal: 0, totalCount: 0 })
+    mocks.documents = stubDocuments({ filteredTotal: 0 })
   })
 
   it('shows the drop overlay only while files are over a ready library', () => {
@@ -370,7 +410,6 @@ describe('DocumentsPage upload drop target', () => {
     mocks.documents = stubDocuments({
       filteredTotal: 1,
       items: [buildDocument()],
-      totalCount: 1,
     })
     const { container } = renderPage()
     const page = container.querySelector('.documents-page')

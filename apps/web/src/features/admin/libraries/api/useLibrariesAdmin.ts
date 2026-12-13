@@ -24,7 +24,6 @@ import type {
   AdminLibrarySortKey,
   AdminLibrarySortOrder,
   AsyncOperationDetailResponse,
-  CatalogLibraryResponse,
 } from '@/shared/api/generated'
 import type { GridFacetPage } from '@/shared/data-grid'
 import { buildGridServerFacets } from '@/shared/data-grid'
@@ -32,7 +31,6 @@ import type { Locale } from '@/shared/types'
 import { ADMIN_LIBRARY_FACETS_QUERY_KEY } from '@/shared/api/libraries'
 import {
   adaptAdminLibrariesPage,
-  buildWebIngestFilter,
   type LibrarySettingsDraft,
 } from '@/features/admin/libraries/model/librariesAdapter'
 import {
@@ -77,7 +75,6 @@ export type RestoreSnapshotInput = {
 export type SaveLibrarySettingsInput = {
   libraryId: string
   draft: LibrarySettingsDraft
-  current: CatalogLibraryResponse
 }
 
 export type DeleteLibraryInput = {
@@ -230,40 +227,39 @@ export function useLibraryFacets({
   return { serverFacets }
 }
 
-export function useLibraryInspectorQueries(libraryId: string | null, enabled: boolean) {
-  const safeLibraryId = libraryId ?? ''
+export function useLibraryInspectorQueries(libraryId: string) {
+  const settings = {
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: false,
+  } as const
   const library = useQuery({
-    ...queries.getCatalogLibraryOptions({ path: { libraryId: safeLibraryId } }),
-    enabled: enabled && libraryId !== null,
+    ...queries.getCatalogLibraryOptions({ path: { libraryId } }),
+    ...settings,
   })
   const retrieval = useQuery({
-    ...queries.getCatalogLibraryRetrievalConfigOptions({ path: { libraryId: safeLibraryId } }),
-    enabled: enabled && libraryId !== null,
+    ...queries.getCatalogLibraryRetrievalConfigOptions({ path: { libraryId } }),
+    ...settings,
   })
   const state = useQuery({
-    ...queries.getLibraryStateOptions({ path: { libraryId: safeLibraryId } }),
-    enabled: enabled && libraryId !== null,
+    ...queries.getLibraryStateOptions({ path: { libraryId } }),
     staleTime: 15_000,
   })
   const queue = useQuery({
-    ...queries.listIngestQueueOptions({ query: { libraryId: safeLibraryId } }),
-    enabled: enabled && libraryId !== null,
+    ...queries.listIngestQueueOptions({ query: { libraryId } }),
     staleTime: 15_000,
   })
   const completedJobs = useQuery({
     ...queries.listIngestJobsOptions({
-      path: { libraryId: safeLibraryId },
+      path: { libraryId },
       query: { limit: 100, status: 'completed' },
     }),
-    enabled: enabled && libraryId !== null,
     staleTime: 30_000,
   })
   const failedJobs = useQuery({
     ...queries.listIngestJobsOptions({
-      path: { libraryId: safeLibraryId },
+      path: { libraryId },
       query: { limit: 100, status: 'failed' },
     }),
-    enabled: enabled && libraryId !== null,
     staleTime: 30_000,
   })
 
@@ -279,7 +275,12 @@ export function useLibraryAdminMutations() {
       queryClient.invalidateQueries({
         predicate: (query) => {
           const operationId = generatedOperationId(query)
-          return operationId === 'listAdminLibraries' || operationId === 'getCatalogLibrary'
+          return (
+            operationId === 'listAdminLibraries' ||
+            operationId === 'getCatalogLibrary' ||
+            operationId === 'getCatalogLibraryRetrievalConfig' ||
+            operationId === 'listCatalogLibraries'
+          )
         },
       }),
     ])
@@ -301,18 +302,7 @@ export function useLibraryAdminMutations() {
   )
 
   const saveSettings = useMutation({
-    mutationFn: async ({ libraryId, draft, current }: SaveLibrarySettingsInput) => {
-      const crawlFilter = buildWebIngestFilter(
-        draft.crawlAllowPatterns,
-        draft.crawlBlockPatterns,
-        current.webIngestPolicy.crawlFilter,
-      )
-      const materializationFilter = buildWebIngestFilter(
-        draft.materializationAllowPatterns,
-        draft.materializationBlockPatterns,
-        current.webIngestPolicy.materializationFilter,
-      )
-
+    mutationFn: async ({ libraryId, draft }: SaveLibrarySettingsInput) => {
       // Refetch only after every write settles, including late successes after
       // an early failure; otherwise onSettled can cache the pre-write facets.
       const outcomes = await Promise.allSettled([
@@ -333,7 +323,7 @@ export function useLibraryAdminMutations() {
         }).then((result) => unwrap(result)),
         Catalog.updateCatalogLibraryWebIngestPolicy({
           path: { libraryId },
-          body: { crawlFilter, materializationFilter },
+          body: draft.webIngestPolicy,
         }).then((result) => unwrap(result)),
       ])
       const failure = outcomes.find((outcome) => outcome.status === 'rejected')
@@ -345,19 +335,10 @@ export function useLibraryAdminMutations() {
   const createLibrary = useMutation({
     mutationFn: ({ workspaceId, name }: CreateLibraryInput) =>
       adminApi.createLibrary(workspaceId, name),
-    // One explicit user POST, never an automatic replay.
-    retry: false,
-    // A manual submit must not be paused while the browser is offline: a paused
-    // mutation keeps `isPending` true forever, so the dialog stays blocked and
-    // the person never learns the POST failed. Attempt it and report locally.
-    networkMode: 'always',
     // The row can commit before a later readiness read fails, so any settled
     // result is uncertain and the authoritative list has to be re-read.
     onSettled: () => {
       void invalidateLibraryQueries()
-      void queryClient.invalidateQueries({
-        predicate: (query) => generatedOperationId(query) === 'listCatalogLibraries',
-      })
     },
   })
 

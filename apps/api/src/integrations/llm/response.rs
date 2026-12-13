@@ -114,7 +114,10 @@ pub(super) fn provider_usage_json(body: &serde_json::Value) -> serde_json::Value
 pub(super) fn openai_completion_status(choice: &serde_json::Value) -> ChatCompletionStatus {
     let message = choice.get("message").or_else(|| choice.get("delta"));
     let explicit_refusal = message.is_some_and(|message| {
-        message.get("refusal").is_some_and(serde_json::Value::is_string)
+        message
+            .get("refusal")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
             || message.get("content").and_then(serde_json::Value::as_array).is_some_and(|parts| {
                 parts.iter().any(|part| {
                     part.get("type").and_then(serde_json::Value::as_str) == Some("refusal")
@@ -220,10 +223,16 @@ pub(super) fn native_chat_response(
 
 /// Parsed fields extracted from a non-streaming OpenAI-compatible
 /// chat-completions response: `(output_text, tool_calls, finish_reason,
-/// usage_json, reasoning_content)`. Bundled as a tuple alias to keep the
+/// usage_json, reasoning_content, completion_status)`. Bundled as a tuple alias to keep the
 /// parser signature legible at the call sites.
-pub(super) type ParsedToolUseResponse =
-    (String, Vec<ChatToolCall>, Option<String>, serde_json::Value, Option<String>);
+pub(super) type ParsedToolUseResponse = (
+    String,
+    Vec<ChatToolCall>,
+    Option<String>,
+    serde_json::Value,
+    Option<String>,
+    ChatCompletionStatus,
+);
 
 pub(super) fn parse_tool_use_response(
     body: &serde_json::Value,
@@ -237,6 +246,11 @@ pub(super) fn parse_tool_use_response(
         .get("message")
         .ok_or_else(|| ProviderCallError::protocol("tool-use response choice missing message"))?;
     let finish_reason = choice.get("finish_reason").and_then(|v| v.as_str()).map(str::to_string);
+    let completion_status = openai_completion_status(choice);
+    let usage_json = provider_usage_json(body);
+    if completion_status == ChatCompletionStatus::Refused {
+        return Ok((String::new(), Vec::new(), finish_reason, usage_json, None, completion_status));
+    }
 
     let output_text = message.get("content").map(extract_message_content_text).unwrap_or_default();
     let reasoning_content = message
@@ -267,6 +281,5 @@ pub(super) fn parse_tool_use_response(
         })
         .unwrap_or_default();
 
-    let usage_json = provider_usage_json(body);
-    Ok((output_text, tool_calls, finish_reason, usage_json, reasoning_content))
+    Ok((output_text, tool_calls, finish_reason, usage_json, reasoning_content, completion_status))
 }

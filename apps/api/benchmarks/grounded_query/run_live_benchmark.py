@@ -11,6 +11,7 @@ import mimetypes
 import os
 import platform
 import re
+import stat
 import sys
 import time
 import urllib.parse
@@ -19,7 +20,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, Mapping, Sequence, TypedDict, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import requests
 
@@ -35,8 +36,25 @@ from apps.api.benchmarks.lifecycle_state import (  # noqa: E402
     load_collector_document,
     validate_data_state_identity as validate_collector_data_state_identity,
 )
+from apps.api.benchmarks.dependency_identity import (  # noqa: E402
+    PINNED_ATTESTATION_MODE,
+    PINNED_DEPENDENCY_FIELDS,
+)
 from apps.api.benchmarks.tls_pinning import pinned_requests_session  # noqa: E402
 
+
+ORDINARY_TARGET_ENV = "IRONRAG_BENCHMARK_ORDINARY_TARGET"
+ORDINARY_MEDIA_TYPE = "application/vnd.ironrag.benchmark"
+ORDINARY_IDENTITY_HEADER = "x-ironrag-benchmark-identity"
+ORDINARY_NONCE_HEADER = "x-ironrag-benchmark-nonce"
+ORDINARY_ATTESTATION_MODE = "ordinary"
+ORDINARY_WITNESS_KEYS = {
+    "startupId", "identitySha256", "service", "version", "environment", "role",
+    "binarySha256", "resolvedConfigSha256", "runtimeResourcesSha256",
+    "postgres", "redis",
+}
+ORDINARY_POSTGRES_KEYS = {"deploymentId", "instanceFingerprintSha256"}
+ORDINARY_REDIS_KEYS = {"runIdSha256", "logicalDb"}
 
 DEFAULT_POLL_INTERVAL_SECONDS = 5.0
 DEFAULT_WAIT_TIMEOUT_SECONDS = 3_600.0
@@ -268,6 +286,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--runtime-label",
         default=os.environ.get("IRONRAG_BENCHMARK_RUNTIME_LABEL"),
         help="Human-readable baseline/candidate label recorded in the artifact.",
+    )
+    parser.add_argument(
+        "--ordinary-target",
+        type=Path,
+        default=os.environ.get(ORDINARY_TARGET_ENV),
+        help=(
+            "Explicit private operator evidence JSON for one ordinary deployment. "
+            "Without it the TLS-pinned runner is unchanged."
+        ),
+    )
+    parser.add_argument(
+        "--ordinary-target-sha256",
+        default=os.environ.get("IRONRAG_BENCHMARK_ORDINARY_TARGET_SHA256"),
+        help="Trusted SHA-256 from the independent ordinary deployment and executable readback.",
+    )
+    parser.add_argument(
+        "--ordinary-release-bundle",
+        type=Path,
+        default=os.environ.get("IRONRAG_BENCHMARK_ORDINARY_RELEASE_BUNDLE"),
+        help="Exact GitLab release:bundle manifest used for the ordinary executable readback.",
     )
     parser.add_argument(
         "--data-state-file",
@@ -1468,25 +1506,391 @@ def build_matrix_integrity(
     }
 
 
+class OrdinaryAttestationError(RuntimeError):
+    """The ordinary guard or process witness did not validate."""
+
+
+def _ordinary_sha256(value: Any, label: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError(f"{label} must be lowercase SHA-256")
+    return value
+
+
+def _ordinary_uuid(value: Any, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a UUID")
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        raise ValueError(f"{label} must be a UUID") from None
+    if str(parsed) != value:
+        raise ValueError(f"{label} must be a canonical UUID")
+    return value
+
+
+def _ordinary_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be non-empty text")
+    return value
+
+
+def _ordinary_release(value: Any) -> str:
+    release = _ordinary_text(value, "release")
+    if release == "unversioned-local-build":
+        raise ValueError("ordinary attestation requires an identified release")
+    return release
+
+
+def _ordinary_url(value: Any) -> str:
+    text = _ordinary_text(value, "baseUrl").strip().rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("baseUrl must be a canonical HTTPS /v1 endpoint") from None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or port == 0
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path != "/v1"
+    ):
+        raise ValueError("baseUrl must be a canonical HTTPS /v1 endpoint")
+    return text
+
+
+@dataclass(frozen=True)
+class OrdinaryTarget:
+    base_url: str
+    release_bundle_sha256: str
+    release_pipeline_id: str
+    source_commit: str
+    backend_image_digest: str
+    release: str
+    service: str
+    environment: str
+    role: str
+    executable_sha256: str
+    postgres_deployment_id: str
+    postgres_instance_fingerprint_sha256: str
+    redis_run_id_sha256: str
+    redis_logical_db: int
+
+
+def _read_pinned_ordinary_json(
+    path: Path, sha256: str, label: str, *, private: bool = False
+) -> Any:
+    max_bytes = 128 * 1024
+    try:
+        with path.open("rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"{label} must be a regular file")
+            if private and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise ValueError(f"{label} must be owner-only")
+            raw = source.read(max_bytes + 1)
+    except OSError:
+        raise ValueError(f"{label} is not readable") from None
+    if len(raw) > max_bytes or hashlib.sha256(raw).hexdigest() != sha256:
+        raise ValueError(f"{label} does not match the trusted SHA-256")
+    try:
+        return json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError(f"{label} is not valid JSON") from None
+
+
+def load_ordinary_target(
+    path: Path, target_sha256: str, release_bundle: Path
+) -> OrdinaryTarget:
+    payload = _read_pinned_ordinary_json(
+        path, target_sha256, "ordinary target", private=True
+    )
+    if not isinstance(payload, dict) or set(payload) != {
+        "baseUrl", "releaseBundleSha256", "service", "environment", "role",
+        "executableSha256", "postgres", "redis",
+    }:
+        raise ValueError("ordinary target has an unsupported schema")
+    postgres = payload.get("postgres")
+    redis = payload.get("redis")
+    if not isinstance(postgres, dict) or set(postgres) != ORDINARY_POSTGRES_KEYS:
+        raise ValueError("ordinary target postgres schema is unsupported")
+    if not isinstance(redis, dict) or set(redis) != ORDINARY_REDIS_KEYS:
+        raise ValueError("ordinary target redis schema is unsupported")
+    bundle_sha256 = _ordinary_sha256(
+        payload.get("releaseBundleSha256"), "releaseBundleSha256"
+    )
+    bundle = _read_pinned_ordinary_json(release_bundle, bundle_sha256, "release bundle")
+    if not isinstance(bundle, dict) or bundle.get("schema") != "ci-components.release/v1":
+        raise ValueError("ordinary release bundle has an unsupported schema")
+    source_commit = bundle.get("commit")
+    if not isinstance(source_commit, str) or re.fullmatch(
+        r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source_commit
+    ) is None:
+        raise ValueError("release bundle commit must be a full lowercase Git object ID")
+    pipeline_id = bundle.get("pipeline_id")
+    if not isinstance(pipeline_id, str) or re.fullmatch(r"[1-9][0-9]*", pipeline_id) is None:
+        raise ValueError("release bundle pipeline_id is invalid")
+    images = bundle.get("images")
+    if not isinstance(images, list) or not all(isinstance(image, dict) for image in images):
+        raise ValueError("release bundle images are invalid")
+    backends = [image for image in images if image.get("artifact_key") == "backend"]
+    if len(backends) != 1 or backends[0].get("build_job") != "image:backend:build":
+        raise ValueError("release bundle must identify exactly one backend build")
+    backend = backends[0]
+    backend_digest = backend.get("digest")
+    if not isinstance(backend_digest, str) or re.fullmatch(
+        r"sha256:[0-9a-f]{64}", backend_digest
+    ) is None:
+        raise ValueError("release bundle backend digest must be lowercase SHA-256")
+    repository = _ordinary_text(backend.get("repository"), "release bundle backend repository")
+    if backend.get("digest_ref") != f"{repository}@{backend_digest}":
+        raise ValueError("release bundle backend digest_ref does not match its digest")
+    logical_db = redis.get("logicalDb")
+    if isinstance(logical_db, bool) or not isinstance(logical_db, int) or logical_db < 0:
+        raise ValueError("redis.logicalDb must be a non-negative integer")
+    return OrdinaryTarget(
+        base_url=_ordinary_url(payload.get("baseUrl")),
+        release_bundle_sha256=bundle_sha256,
+        release_pipeline_id=pipeline_id,
+        source_commit=source_commit,
+        backend_image_digest=backend_digest,
+        release=_ordinary_release(bundle.get("version")),
+        service=_ordinary_text(payload.get("service"), "service"),
+        environment=_ordinary_text(payload.get("environment"), "environment"),
+        role=_ordinary_text(payload.get("role"), "role"),
+        executable_sha256=_ordinary_sha256(payload.get("executableSha256"), "executableSha256"),
+        postgres_deployment_id=_ordinary_uuid(
+            postgres.get("deploymentId"), "postgres.deploymentId"
+        ),
+        postgres_instance_fingerprint_sha256=_ordinary_sha256(
+            postgres.get("instanceFingerprintSha256"), "postgres.instanceFingerprintSha256"
+        ),
+        redis_run_id_sha256=_ordinary_sha256(redis.get("runIdSha256"), "redis.runIdSha256"),
+        redis_logical_db=logical_db,
+    )
+
+
+def validate_ordinary_witness(witness: Any, target: OrdinaryTarget) -> dict[str, Any]:
+    if not isinstance(witness, dict) or set(witness) != ORDINARY_WITNESS_KEYS:
+        raise OrdinaryAttestationError("benchmark witness schema is unsupported")
+    postgres = witness.get("postgres")
+    redis = witness.get("redis")
+    if not isinstance(postgres, dict) or set(postgres) != ORDINARY_POSTGRES_KEYS:
+        raise OrdinaryAttestationError("benchmark witness postgres schema is unsupported")
+    if not isinstance(redis, dict) or set(redis) != ORDINARY_REDIS_KEYS:
+        raise OrdinaryAttestationError("benchmark witness redis schema is unsupported")
+    try:
+        _ordinary_uuid(witness.get("startupId"), "startupId")
+        _ordinary_sha256(witness.get("identitySha256"), "identitySha256")
+        _ordinary_sha256(witness.get("binarySha256"), "binarySha256")
+        _ordinary_sha256(witness.get("resolvedConfigSha256"), "resolvedConfigSha256")
+        _ordinary_sha256(witness.get("runtimeResourcesSha256"), "runtimeResourcesSha256")
+        _ordinary_uuid(postgres.get("deploymentId"), "postgres.deploymentId")
+        _ordinary_sha256(
+            postgres.get("instanceFingerprintSha256"),
+            "postgres.instanceFingerprintSha256",
+        )
+        _ordinary_sha256(redis.get("runIdSha256"), "redis.runIdSha256")
+        if isinstance(redis.get("logicalDb"), bool) or not isinstance(
+            redis.get("logicalDb"), int
+        ) or redis["logicalDb"] < 0:
+            raise ValueError("redis.logicalDb must be a non-negative integer")
+        for key in ("service", "environment", "role"):
+            _ordinary_text(witness.get(key), key)
+        _ordinary_release(witness["version"])
+    except ValueError as error:
+        raise OrdinaryAttestationError(str(error)) from None
+    expected = {
+        "service": target.service,
+        "version": target.release,
+        "environment": target.environment,
+        "role": target.role,
+        "binarySha256": target.executable_sha256,
+    }
+    for key, value in expected.items():
+        if witness.get(key) != value:
+            raise OrdinaryAttestationError(f"benchmark witness {key} differs from ordinary target")
+    if postgres.get("deploymentId") != target.postgres_deployment_id:
+        raise OrdinaryAttestationError("benchmark witness postgres.deploymentId differs")
+    if (
+        postgres.get("instanceFingerprintSha256")
+        != target.postgres_instance_fingerprint_sha256
+    ):
+        raise OrdinaryAttestationError("benchmark witness postgres instance differs")
+    if redis.get("runIdSha256") != target.redis_run_id_sha256:
+        raise OrdinaryAttestationError("benchmark witness redis run id differs")
+    if redis.get("logicalDb") != target.redis_logical_db:
+        raise OrdinaryAttestationError("benchmark witness redis logicalDb differs")
+    return witness
+
+
+def validate_ordinary_version(version: Any, witness: Mapping[str, Any], target: OrdinaryTarget) -> dict[str, Any]:
+    if not isinstance(version, dict):
+        raise OrdinaryAttestationError("/version is not a JSON object")
+    expected = {
+        "service": target.service,
+        "version": target.release,
+        "environment": target.environment,
+        "role": target.role,
+        "deploymentId": target.postgres_deployment_id,
+        "binarySha256": target.executable_sha256,
+        "resolvedConfigSha256": witness.get("resolvedConfigSha256"),
+        "runtimeResourcesSha256": witness.get("runtimeResourcesSha256"),
+    }
+    for key, value in expected.items():
+        if version.get(key) != value:
+            raise OrdinaryAttestationError(f"/version {key} differs from the process witness")
+    for key in PINNED_DEPENDENCY_FIELDS:
+        if key not in version or version[key] is not None:
+            raise OrdinaryAttestationError(f"/version {key} must be present and null in ordinary mode")
+    return version
+
+
 class BenchmarkClient:
     def __init__(
-        self, base_url: str, session_cookie: str, trusted_certificate_sha256: str
+        self,
+        base_url: str,
+        session_cookie: str,
+        trusted_certificate_sha256: str,
+        ordinary_target: OrdinaryTarget | None = None,
     ) -> None:
-        parsed_base_url = urllib.parse.urlsplit(base_url.strip())
+        canonical_url = base_url.strip().rstrip("/")
+        invalid_url = "benchmark base URL must be a canonical HTTPS /v1 endpoint"
+        try:
+            parsed_base_url = urllib.parse.urlsplit(canonical_url)
+            host = parsed_base_url.hostname
+            port = parsed_base_url.port
+        except ValueError:
+            raise ValueError(invalid_url) from None
         if (
             parsed_base_url.scheme != "https"
-            or not parsed_base_url.hostname
+            or not host
+            or port == 0
             or parsed_base_url.username is not None
             or parsed_base_url.password is not None
             or parsed_base_url.query
             or parsed_base_url.fragment
-            or parsed_base_url.path.rstrip("/") != "/v1"
+            or parsed_base_url.path != "/v1"
         ):
-            raise ValueError("benchmark base URL must be a canonical HTTPS /v1 endpoint")
-        self.base_url = base_url.rstrip("/")
+            raise ValueError(invalid_url)
+        if ordinary_target is not None and ordinary_target.base_url != canonical_url:
+            raise ValueError("ordinary target baseUrl differs from --base-url")
+        self.base_url = canonical_url
         self.session_cookie = session_cookie
         self.trusted_certificate_sha256 = trusted_certificate_sha256
+        self.ordinary_target = ordinary_target
+        self.ordinary_witness: dict[str, Any] | None = None
+        self.ordinary_identity: str | None = None
+        self.ordinary_version: dict[str, Any] | None = None
+        self.ordinary_receipts: list[dict[str, str]] = []
+        self._ordinary_failure: str | None = None
         self.http = self._new_session()
+
+    @property
+    def ordinary_mode(self) -> bool:
+        return self.ordinary_target is not None
+
+    def _require_ordinary_transport(self) -> None:
+        if self._ordinary_failure is not None:
+            raise OrdinaryAttestationError(self._ordinary_failure)
+
+    def _ordinary_receipt_failure(self, message: str) -> OrdinaryAttestationError:
+        self._ordinary_failure = message
+        return OrdinaryAttestationError(message)
+
+    def _ordinary_guarded_request(
+        self, method: str, path: str, *, payload: Mapping[str, Any] | None = None
+    ) -> requests.Response:
+        self._require_ordinary_transport()
+        if self.ordinary_target is None or self.ordinary_identity is None:
+            raise OrdinaryAttestationError("ordinary witness is not established")
+        nonce = str(uuid4())
+        headers = {
+            ORDINARY_IDENTITY_HEADER: self.ordinary_identity,
+            ORDINARY_NONCE_HEADER: nonce,
+        }
+        data = None
+        if payload is not None:
+            headers["Content-Type"] = ORDINARY_MEDIA_TYPE
+            data = json.dumps(payload).encode("utf-8")
+        try:
+            response = self.http.request(
+                method,
+                f"{self.base_url}{path}",
+                data=data,
+                headers=headers,
+                timeout=300 if method == "POST" else 120,
+                allow_redirects=False,
+            )
+        except requests.RequestException:
+            raise self._ordinary_receipt_failure(
+                "guarded exchange produced no verifiable receipt"
+            ) from None
+        receipt_identity = response.headers.get(ORDINARY_IDENTITY_HEADER)
+        receipt_nonce = response.headers.get(ORDINARY_NONCE_HEADER)
+        if receipt_identity != self.ordinary_identity or receipt_nonce != nonce:
+            raise self._ordinary_receipt_failure(
+                "guarded response receipt is missing or does not match this request"
+            )
+        self.ordinary_receipts.append(
+            {
+                "method": method,
+                "path": path,
+                "nonce": nonce,
+                "identitySha256": self.ordinary_identity,
+            }
+        )
+        return response
+
+    def _ordinary_json(self, method: str, path: str, payload: Mapping[str, Any] | None = None) -> Any:
+        response = self._ordinary_guarded_request(method, path, payload=payload)
+        self._require_2xx(response)
+        return response.json()
+
+    def _ordinary_bytes(self, path: str) -> bytes:
+        response = self._ordinary_guarded_request("GET", path)
+        self._require_2xx(response)
+        return response.content
+
+    def preflight_ordinary(self) -> dict[str, Any]:
+        self._require_ordinary_transport()
+        if self.ordinary_target is None:
+            raise OrdinaryAttestationError("ordinary target is not configured")
+        witness_response = self.http.get(
+            f"{self.base_url}/ops/benchmark-witness",
+            timeout=120,
+            allow_redirects=False,
+        )
+        self._require_2xx(witness_response)
+        witness = validate_ordinary_witness(witness_response.json(), self.ordinary_target)
+        self.ordinary_witness = witness
+        self.ordinary_identity = witness["identitySha256"]
+        version = self._ordinary_json("GET", "/version")
+        self.ordinary_version = validate_ordinary_version(
+            version, witness, self.ordinary_target
+        )
+        return self.ordinary_version
+
+    def finalize_ordinary(self) -> None:
+        self._require_ordinary_transport()
+        if self.ordinary_target is None:
+            return
+        response = self.http.get(
+            f"{self.base_url}/ops/benchmark-witness",
+            timeout=120,
+            allow_redirects=False,
+        )
+        self._require_2xx(response)
+        final_witness = validate_ordinary_witness(response.json(), self.ordinary_target)
+        if final_witness != self.ordinary_witness:
+            raise OrdinaryAttestationError("ordinary process witness changed during the run")
+        final_version = self._ordinary_json("GET", "/version")
+        validate_ordinary_version(final_version, final_witness, self.ordinary_target)
+        if final_version != self.ordinary_version:
+            raise OrdinaryAttestationError("ordinary /version changed during the run")
 
     @staticmethod
     def _require_2xx(response: requests.Response) -> None:
@@ -1505,6 +1909,10 @@ class BenchmarkClient:
         self.http = self._new_session()
 
     def get_json(self, path: str, **kwargs: Any) -> Any:
+        if self.ordinary_mode:
+            if kwargs:
+                raise OrdinaryAttestationError("ordinary GET does not accept transport overrides")
+            return self._ordinary_json("GET", path)
         kwargs.setdefault("allow_redirects", False)
         last_error: requests.ConnectionError | None = None
         for attempt in range(3):
@@ -1521,6 +1929,8 @@ class BenchmarkClient:
         raise last_error
 
     def get_bytes(self, path: str) -> bytes:
+        if self.ordinary_mode:
+            return self._ordinary_bytes(path)
         response = self.http.get(
             f"{self.base_url}{path}",
             timeout=120,
@@ -1530,6 +1940,10 @@ class BenchmarkClient:
         return response.content
 
     def post_json(self, path: str, payload: dict[str, Any], **kwargs: Any) -> Any:
+        if self.ordinary_mode:
+            if kwargs:
+                raise OrdinaryAttestationError("ordinary POST does not accept transport overrides")
+            return self._ordinary_json("POST", path, payload=payload)
         kwargs.setdefault("allow_redirects", False)
         response = self.http.post(
             f"{self.base_url}{path}",
@@ -1541,6 +1955,8 @@ class BenchmarkClient:
         return response.json()
 
     def post_multipart(self, path: str, fields: dict[str, str], file_path: Path) -> Any:
+        if self.ordinary_mode:
+            raise OrdinaryAttestationError("ordinary benchmark does not support uploads")
         mime_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
         with file_path.open("rb") as handle:
             files = {"file": (file_path.name, handle, mime_type)}
@@ -2245,15 +2661,6 @@ def cost_decimal(value: Any) -> Decimal:
     return amount
 
 
-def cost_coverage(calls: int, unpriced: int) -> str:
-    """Complete when every provider call is priced, unknown when none is."""
-    if unpriced == 0:
-        return "complete"
-    if unpriced == calls:
-        return "unknown"
-    return "partial"
-
-
 def validate_cost_ownership(payload: dict[str, Any], execution_id: str) -> None:
     if (
         payload.get("owningExecutionKind") != "query_execution"
@@ -2268,20 +2675,28 @@ def validate_execution_cost(payload: Any, execution_id: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise TypeError("cost evidence must be an object")
     validate_cost_ownership(payload, execution_id)
-    amount = cost_decimal(payload.get("totalCost"))
-    currency = payload.get("currencyCode")
-    if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
-        raise ValueError("invalid cost currency")
     calls = payload.get("providerCallCount")
     unpriced = payload.get("unpricedProviderCallCount")
     if any(type(value) is not int or value < 0 for value in (calls, unpriced)):
         raise ValueError("invalid provider call counts")
-    if unpriced > calls:
-        raise ValueError("unpriced provider call count exceeds provider call count")
-    if payload.get("costCoverage") != cost_coverage(calls, unpriced):
-        raise ValueError("cost coverage contradicts call counts")
-    if calls == 0 and (amount != 0 or unpriced != 0):
-        raise ValueError("zero-call execution must have complete zero cost")
+    if calls == 0 and unpriced == 0:
+        raise ValueError("cost row has no observed provider calls")
+    if "totalCost" not in payload or "currencyCode" not in payload:
+        raise ValueError("missing cost fields")
+    amount, currency = payload["totalCost"], payload["currencyCode"]
+    coverage = payload.get("costCoverage")
+    if coverage == "unknown":
+        if amount is not None or currency is not None:
+            raise ValueError("unknown cost must not report amount or currency")
+    else:
+        amount = cost_decimal(amount)
+        if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
+            raise ValueError("invalid cost currency")
+        if not (
+            (coverage == "complete" and unpriced == 0)
+            or (coverage == "partial" and unpriced > 0 and amount > 0)
+        ):
+            raise ValueError("cost coverage contradicts evidence")
     return payload
 
 
@@ -2499,6 +2914,8 @@ def fetch_execution_cost(
                 raise ValueError("excessive cost lineage references")
             pending.extend((child, depth + 1) for child in children)
         validate_cost_observation(evidence, execution_id)
+    except OrdinaryAttestationError:
+        raise
     except Exception as error:  # noqa: BLE001 - cost observability must not discard the answer
         # Cost observability must not discard an otherwise evaluated answer.
         # Exception messages can contain authenticated URLs; record only the type.
@@ -2558,6 +2975,8 @@ def accumulate_cost_totals(
             continue
         included.add(identity)
         billing = component["billing"]
+        if billing["costCoverage"] == "unknown":
+            continue
         currency = billing["currencyCode"]
         with localcontext() as context:
             context.prec = 256
@@ -2575,13 +2994,15 @@ def valid_cost_case_coverage(
     """Coverage of one valid case, or None when its evidence cannot be attributed."""
     if roots[case["executionId"]] > 1 or conflicting.intersection(components):
         return None
-    calls = sum(
-        item["billing"]["providerCallCount"] for item in components.values()
-    )
-    unpriced = sum(
-        item["billing"]["unpricedProviderCallCount"] for item in components.values()
-    )
-    return cost_coverage(calls, unpriced)
+    billings = [item["billing"] for item in components.values()]
+    if all(item["costCoverage"] == "complete" for item in billings):
+        return "complete"
+    if any(
+        item["totalCost"] is not None and cost_decimal(item["totalCost"]) > 0
+        for item in billings
+    ):
+        return "partial"
+    return "unknown"
 
 
 def build_cost_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2783,6 +3204,8 @@ def run_case(
             )
             validate_actual_turn(result, case, session_id, history)
         except Exception as error:  # noqa: BLE001 - retain partial conversation evidence
+            if isinstance(error, OrdinaryAttestationError):
+                raise
             if not case.preceding_turns and not isinstance(
                 error, requests.RequestException
             ):
@@ -3504,6 +3927,32 @@ def main() -> int:
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 2
+    ordinary_target = None
+    if args.ordinary_target is not None:
+        try:
+            trusted_target_sha256 = _ordinary_sha256(
+                args.ordinary_target_sha256, "--ordinary-target-sha256"
+            )
+            if args.ordinary_release_bundle is None:
+                raise ValueError("--ordinary-release-bundle is required")
+            ordinary_target = load_ordinary_target(
+                args.ordinary_target, trusted_target_sha256, args.ordinary_release_bundle
+            )
+        except ValueError as error:
+            print(f"invalid --ordinary-target: {error}", file=sys.stderr)
+            return 2
+        if args.upload_only:
+            print("--ordinary-target is measurement-only; --upload-only is not supported.", file=sys.stderr)
+            return 2
+        if not args.skip_upload or not args.library_id:
+            print("--ordinary-target requires --skip-upload and an explicit --library-id.", file=sys.stderr)
+            return 2
+        if not args.normalize_reused_library:
+            print("--ordinary-target requires --canonicalize-reused-library.", file=sys.stderr)
+            return 2
+    elif args.ordinary_target_sha256 is not None or args.ordinary_release_bundle is not None:
+        print("Ordinary release evidence requires --ordinary-target.", file=sys.stderr)
+        return 2
     data_state_identity = None
     if args.data_state_file is not None:
         try:
@@ -3629,8 +4078,24 @@ def main() -> int:
         return 2
 
     environment_identity = build_environment_identity(host_preflight)
-    client = BenchmarkClient(args.base_url, session_cookie, args.tls_certificate_sha256)
-    runtime_version = client.get_json("/version")
+    try:
+        client = BenchmarkClient(
+            args.base_url,
+            session_cookie,
+            args.tls_certificate_sha256,
+            ordinary_target=ordinary_target,
+        )
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    if ordinary_target is not None:
+        try:
+            runtime_version = client.preflight_ordinary()
+        except (OrdinaryAttestationError, requests.RequestException) as error:
+            print(f"ordinary preflight failed: {error}", file=sys.stderr)
+            return 2
+    else:
+        runtime_version = client.get_json("/version")
     if not isinstance(runtime_version, dict) or any(
         not isinstance(runtime_version.get(key), str)
         or not runtime_version[key].strip()
@@ -3641,13 +4106,12 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+    required_version_digests = (
+        "binarySha256", "resolvedConfigSha256", "runtimeResourcesSha256",
+    ) + (() if ordinary_target is not None else PINNED_DEPENDENCY_FIELDS)
     if not all(
         valid_artifact_digest(runtime_version.get(key))
-        for key in (
-            "binarySha256", "resolvedConfigSha256", "runtimeResourcesSha256",
-            "redisEndpointSha256", "redisServiceSha256", "databaseTlsLeafSha256",
-            "redisTlsLeafSha256",
-        )
+        for key in required_version_digests
     ):
         print("IronRAG /version response is missing runtime attestation digests.", file=sys.stderr)
         return 2
@@ -3668,8 +4132,32 @@ def main() -> int:
     runtime_identity = {
         "label": args.runtime_label or runtime_version.get("version") or "unlabelled",
         "artifactDigest": runtime_version["binarySha256"],
+        "attestationMode": (
+            ORDINARY_ATTESTATION_MODE if ordinary_target is not None else PINNED_ATTESTATION_MODE
+        ),
         "versionEndpoint": runtime_version,
     }
+    if ordinary_target is not None:
+        witness = client.ordinary_witness or {}
+        runtime_identity["ordinaryAttestation"] = {
+            "startupId": witness.get("startupId"),
+            "identitySha256": witness.get("identitySha256"),
+            "operatorEvidenceSha256": args.ordinary_target_sha256,
+            "releaseBundleSha256": ordinary_target.release_bundle_sha256,
+            "releasePipelineId": ordinary_target.release_pipeline_id,
+            "sourceCommit": ordinary_target.source_commit,
+            "backendImageDigest": ordinary_target.backend_image_digest,
+            "release": ordinary_target.release,
+            "service": ordinary_target.service,
+            "environment": ordinary_target.environment,
+            "role": ordinary_target.role,
+            "executableSha256": ordinary_target.executable_sha256,
+            "postgresDeploymentId": ordinary_target.postgres_deployment_id,
+            "postgresInstanceFingerprintSha256": ordinary_target.postgres_instance_fingerprint_sha256,
+            "redisRunIdSha256": ordinary_target.redis_run_id_sha256,
+            "redisLogicalDb": ordinary_target.redis_logical_db,
+            "guardedReceipts": client.ordinary_receipts,
+        }
     created_library = None
     library_id = args.library_id
     if not library_id:
@@ -3721,7 +4209,16 @@ def main() -> int:
         return 2
 
     library_summary = fetch_library_summary(client, library_id)
-    topology_counts = fetch_topology_counts(client, library_id)
+    graph_topology = None
+    if ordinary_target is None:
+        topology_counts = fetch_topology_counts(client, library_id)
+    else:
+        topology_counts = {}
+        graph_topology = {
+            "status": "unavailable",
+            "source": "knowledge_library_summary",
+            "reason": "ordinary_does_not_run_graph_preparation",
+        }
 
     if args.upload_only:
         host_midflight = capture_host_snapshot()
@@ -3791,6 +4288,9 @@ def main() -> int:
                         args.query_top_k,
                     )
                 )
+            except OrdinaryAttestationError as error:
+                print(f"ordinary benchmark aborted: {error}", file=sys.stderr)
+                return 2
             except requests.RequestException as error:
                 print(
                     f"case {case.case_id} failed to execute: "
@@ -3848,6 +4348,12 @@ def main() -> int:
         host_postflight=host_postflight,
         busy_host_override=args.allow_busy_host,
     )
+    if ordinary_target is not None:
+        try:
+            client.finalize_ordinary()
+        except (OrdinaryAttestationError, requests.RequestException) as error:
+            print(f"ordinary final preflight failed: {error}", file=sys.stderr)
+            return 2
     release_evidence_eligible = measurement_protocol["releaseEvidenceEligible"]
     matrix_result = {
         "generatedAt": utc_now_iso(),
@@ -3892,6 +4398,8 @@ def main() -> int:
     }
     if data_state_identity is not None:
         matrix_result["dataStateIdentity"] = data_state_identity
+    if graph_topology is not None:
+        matrix_result["graphTopology"] = graph_topology
 
     if args.output:
         write_json(Path(args.output), matrix_result)

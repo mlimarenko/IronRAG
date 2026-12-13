@@ -1,176 +1,214 @@
-# IronRAG data pipeline
+# Documents: import, search and restore
 
-## Entry points
+## Check the result
 
-Content enters through:
+A successful upload means the server accepted the data. Check text, vectors
+and graph readiness separately. In `GET /v1/ingest/attempts/{attemptId}`,
+look at `readiness`:
 
-- `POST /v1/content/libraries/{libraryId}/documents` for text JSON and
-  `multipart/form-data` file uploads
-- `POST /v1/content/documents/{documentId}/revisions` to append or replace text
-  and replace a file through `multipart/form-data`
-- `POST /v1/content/web-runs` for a single page or recursive web ingestion
+| Field | What is ready |
+| --- | --- |
+| `textReady` | Revision text |
+| `vectorReady` | Search vectors |
+| `graphReady` | Graph of facts and relationships |
 
-Questions enter through `POST /v1/query/sessions/{sessionId}/turns`. The web UI
-and MCP use the same stored content and retrieval service.
+For example, `attempt.failure_code = graph_degraded` can accompany a
+`succeeded` attempt and a `completed` job. The text is readable but the graph
+is not ready. Check `readiness.graphState` and `graph_refresh` before
+reprocessing the entire document.
 
-## Ingestion and retrieval
+For a background operation, request `GET /v1/ops/operations/{operationId}`.
+Check `status` and, on failure, `failureCode`. `superseded` with
+`publication_withheld` means this replacement was not published.
 
-IronRAG normalizes documents before chunking, embedding, graph extraction, and
-retrieval. It supports Markdown, text, source code, JSON, YAML, JSONL/NDJSON,
-TOML, PDF, images, DOCX, PPTX, CSV, TSV, XLS, XLSX, XLSB, ODS, and web pages.
-Video is not supported.
+Before retrying a replacement, compare `revisionAdmission.requestFingerprint`
+with the receipt. A `null` value in `revisionAdmission.enrichmentScope` means
+the request omitted the plan. Do not send `full` instead under the same key:
+the processing is the same, but the requests differ. `text_and_embedding`
+skips the summary and graph. Without `revisionAdmission`, the response does
+not establish the original plan.
 
-All current library policies are `{"rasterImageEngine":"vision"}`.
-`IRONRAG_RECOGNITION_DEFAULT_RASTER_IMAGE_ENGINE` accepts only `vision`.
-`PUT /v1/catalog/libraries/{libraryId}/recognition-policy` accepts that singleton
-shape only; `xberg` is rejected, not treated as an alias. The library inspector
-shows a fixed Vision requirement and opens the `extract_text` binding settings.
-Image OCR, including scanned pages, uses the existing `extract_text` Vision
-binding. Missing Vision configuration fails visual work explicitly; deterministic
-native text/structure parsing does not require a Vision model.
+## Import data
 
-Xberg handles PDF, DOCX, PPTX, text, Markdown/RST, HTML, CSV/TSV and ordinary
-spreadsheets. Product-specific projections retain named XLSX Tables and typed
-JSON/JSONL/YAML/TOML record semantics.
+| Action | Request |
+| --- | --- |
+| Create a document from JSON metadata or upload a file as `multipart/form-data` | `POST /v1/content/libraries/{libraryId}/documents` |
+| Replace a file or text, or append text | `POST /v1/content/documents/{documentId}/revisions` |
+| Change or clear the document hint | `PATCH /v1/content/documents/{documentId}` |
+| Reprocess a source | `POST /v1/content/documents/{documentId}/reprocess` |
+| Reprocess a batch | `POST /v1/content/documents/batch-reprocess` |
+| Import a page or crawl a site | `POST /v1/content/web-runs` |
 
-- `IRONRAG_XBERG_PAGE_BATCH_SIZE` controls resumable page batches (default `10`).
-- `IRONRAG_XBERG_TIMEOUT_SECS` bounds each child request (default and maximum `300`).
+JSON document creation accepts metadata only. To write text, create a revision:
 
-Xberg supplies native document text/structure only. There are no local OCR model
-assets or OCR enable flags. See [capacity planning](./CAPACITY-PLANNING.md) for
-worker and host budgets.
+- `mode: "append"`: send `baseRevisionId` and `appendedText`. The server
+  copies the current hint. Do not send it in the request.
+- `mode: "replace"`: send `fileName` and `markdown`. To check for concurrent
+  edits, include `baseRevisionId` and the current `documentHint` (or `null`).
+  Without `baseRevisionId`, the server does not compare versions.
 
-PostgreSQL stores users, workspaces, libraries, documents, search data, audit
-events, and pgvector embeddings. Original source bytes use the configured
-storage backend. The knowledge graph holds typed entities and relations from
-indexed content.
+Change the hint separately. `PATCH` requires `documentHint`: a string sets
+the hint and `null` clears it. To avoid overwriting another edit, include
+the `revisionId` and `documentHint` you read in the `base` object.
+For protected replacements, the visibility intent determines the metadata.
+You cannot change it with `PATCH`.
 
-Graph degradation does not turn a readable content ingest into a failed job.
-The attempt remains `succeeded` and the job `completed`, with the non-fatal
-`failure_code` value `graph_degraded` on the attempt returned by
-`GET /v1/ingest/attempts/{attempt_id}`. Consumers do not need stage
-`details_json` to detect this outcome. A ready graph clears that code.
-Transient graph owner-record writes retry once; a proven-empty upstream 404
-also gets at most one retry per provider call. A nonempty or unread 404 does
-not qualify for that retry.
+You can edit a stored UTF-8 text file. When you save, the editor sends
+`baseRevisionId`, the file name, MIME type, title, language, source URI and
+saved hint. If there is a conflict, copy your edits from the draft
+and reopen the document.
+Extracted text from PDFs, office documents and web pages is read-only.
 
-## Retrieval configuration
+Starting a web import or requesting cancellation with
+`POST /v1/content/web-runs/{runId}/cancel` returns `202` and a `runId`.
+This confirms acceptance. Check `runState` with `GET /v1/content/web-runs/{runId}`
+for the outcome.
 
-A library has `retrieval_config`, available through
-`GET /v1/catalog/libraries/{id}/retrieval-config` and
-`PUT /v1/catalog/libraries/{id}/retrieval-config`; writing requires admin
-permission.
+For batches, send `documentIds`. The `202` response includes `batchOperationId`
+and `total`. Use that ID to check the parent operation. Its `progress` counts
+existing child operations: `total`, `completed`, `failed`, `inFlight`.
+While the server creates children, `progress.total` may be smaller than the
+batch. Zero active children does not prove completion.
 
-| Key path | Type | Default | Effect |
-|---|---|---|---|
-| `lexical.textSearchConfig` | string | `"simple"` | PostgreSQL full-text-search configuration. The name must exist in `pg_ts_config`; otherwise the API returns HTTP 400. |
+### When to retry
 
-For example, `"english"` enables English stemming, which can improve matching
-for related forms at the cost of exact-form matching.
+Check `code` in the `application/problem+json` response. Keep the same
+idempotency key and payload on retries.
 
-Answers combine lexical, vector, and graph retrieval with citations. When the
-available material cannot support an answer, IronRAG reports that limitation
-instead of presenting unsupported content as grounded.
+| Response | Action |
+| --- | --- |
+| `503 database_contention` | Wait before retrying. |
+| `409 conflicting_mutation` | Wait for the previous operation to finish. Check that the base revision and visibility intent are still current. |
+| `409 visibility_binding_conflict` | Read the document again and check the revision and hint. For a protected replacement, also check the file and metadata against the visibility intent. |
+| `409 idempotency_conflict` | Compare the request with the original. A different plan or payload needs a new key. |
+| `409 conflict` | Check whether the library is archived. For web imports, also check whether another request used the same key. |
+| `503 source_unavailable` | Restore the stored source or resync it from the upstream system. |
+| `503 web_source_unavailable` | Reprocessing could not fetch the page. Retry later. |
+| `503 document_projection_converging` | Wait for the document projection to update, then retry. |
 
-## Source visibility
+For document and web import requests, PostgreSQL waits up to 2 seconds per
+admission lock, including the storage lock before a file write. A shorter
+`lock_timeout` still applies. This is not a deadline for the entire request.
 
-Multipart CREATE can complete an unadmitted document at the same external key
-without replacing its document ID or historical revision. This requires one
-matching source-less revision, no descriptor, empty head ownership, no dependent
-work, and matching server-staged bytes, MIME and recorded source metadata. The
-normal admission creates a new source-bearing revision and queues ingestion;
-only successful worker publication makes it readable. JSON `storageKey` and
-claimed checksums do not authorize this completion. An unsafe incomplete target
-returns HTTP 409 with problem code `document_admission_incomplete`; clients retain
-their pending request and progress rather than treating it as a confirmed
-duplicate or permanent content rejection. Exact idempotent replay returns the
-original admission, and complete documents keep normal duplicate semantics.
+If the first replacement request returns `503 database_contention` or
+`409 conflicting_mutation`, the server did not accept it. If the first
+response was lost, a rejected retry cannot rule out earlier acceptance.
 
-The version response advertises `contentVisibilityContract: "visibility-intent/2"`.
-Clients must require that capability before submitting visibility-dependent work;
-its absence does not authorize an older writable policy.
+If an external key points to an incomplete record without a source, uploading
+the file again can preserve the document ID. The server checks stored metadata,
+type and file bytes. A `storageKey` or claimed checksum alone is insufficient.
+On `409 document_admission_incomplete`, retain the pending request. This is
+not a confirmed duplicate.
 
-`POST /v1/content/documents/{documentId}/visibility-intents` accepts an independent
-denial obligation even while payload processing is busy. The request contains
-`idempotencyKey`, `sourceIdentity`, an explicitly present nullable
-`materializationToken`, and the complete `replacement` descriptor: `checksum`,
-`byteSize`, `mimeType`, `fileName`, `title`, `languageCode`, `sourceUri`, and
-`documentHint`. Nullable metadata describes this replacement; it does not inherit
-the previous revision's metadata. Retransmission uses the same key and identity.
+## Formats and recognition
 
-Admission fingerprints use `v1:sha256:` and the SHA-256 digest of the complete
-normalized identity encoded as compact UTF-8 JSON with object keys sorted by
-UTF-8 bytes at every level. Arrays keep their order; schema numbers are integers.
-Stored identities must already be normalized, and their fingerprint must match
-the identity. A replay returns the original verified receipt and bundle IDs.
-Snapshots retain the original identity and fingerprint when ownership is remapped.
+IronRAG accepts text, Markdown, RST, code, JSON, JSONL/NDJSON, YAML, TOML,
+PDF, DOCX, PPTX, images, CSV, TSV, XLS, XLSX, XLSB, ODS and web pages.
+Video is unsupported. Files live on a volume or in object storage. PostgreSQL
+with pgvector stores search data and the graph.
 
-Admission withdraws the public head and captures a retained revision floor.
-Submit the matching replacement with the receipt's `visibilityIntentId`; its first
-bound payload key is immutable. Successful unrelated or superseded work cannot
-release the obligation. Only the exact bound READY item above the floor becomes
-current. Old writable `visibilityPolicy` and `visibility_policy` fields are refused.
+- Xberg extracts native text and structure, converts HTML and renders pages.
+  IronRAG selects the main web content and images. Calamine preserves the
+  boundaries of named XLSX tables.
+- The worker saves completed PDF batches and reuses matching batches after
+  an interruption. `IRONRAG_XBERG_PAGE_BATCH_SIZE` defaults to 10 pages
+  (maximum 64). `IRONRAG_XBERG_TIMEOUT_SECS` limits one request to the
+  extraction process (default and maximum 300 s).
+- Native text needs no Vision model. For scanned pages and rasters,
+  configure [the `extract_text` binding](./AI-BINDINGS.md). Xberg runs no
+  local OCR model. `IRONRAG_RECOGNITION_DEFAULT_RASTER_IMAGE_ENGINE` accepts
+  only `vision`. Send `{"rasterImageEngine":"vision"}` to
+  `PUT /v1/catalog/libraries/{libraryId}/recognition-policy`.
 
-Public source, revision, chunk, metadata, retrieval, and cached-answer reads use
-`content_current_revision`. The revision-list endpoint exposes the currently
-published revision, not withdrawn history. Source filenames come from the
-published item's immutable descriptor, never the mutable document label.
-Protected metadata updates require replacement admission rather than rewriting
-the accepted descriptor. Append requires an explicit current `baseRevisionId`.
+## Search
 
-DELETE accepts `Idempotency-Key`. Reuse of that key for another document is a
-conflict; an exact retry returns the original mutation and operation. Deletion
-clears public pointers while retaining the accepted item's base for audit.
+Submit questions to `POST /v1/query/sessions/{sessionId}/turns`. The web app
+and [MCP](./MCP.md) use the same text, vector and graph search. Follow the
+citations to check an answer against its sources.
+
+Both `GET` and `PUT` on `/v1/catalog/libraries/{libraryId}/retrieval-config`
+require library write access. `lexical.textSearchConfig` selects a PostgreSQL
+full-text search configuration. It defaults to `simple`. For example,
+`english` applies English stemming. A name missing from `pg_ts_config`
+returns HTTP 400.
+
+## Source visibility and replacement
+
+Ordinary reprocessing keeps the published revision visible until its
+replacement succeeds. The worker checks source size and SHA-256. Appending
+text requires the current `baseRevisionId`. To hide the old version
+immediately, submit a separate visibility intent:
+
+1. Check for `contentVisibilityContract: "visibility-intent/2"` in
+   `GET /v1/version`. Do not submit visibility-dependent work without it.
+2. Send `POST /v1/content/documents/{documentId}/visibility-intents`.
+   Include `idempotencyKey`, `sourceIdentity`, the required
+   `materializationToken` field (`null` is valid) and the full `replacement`
+   object: `checksum`, `byteSize`, `mimeType`, `fileName`, `title`,
+   `languageCode`, `sourceUri`, `documentHint`. Metadata does not carry over
+   from the previous revision.
+3. Acceptance hides the published revision. Send the returned `visibilityIntentId`
+   with the matching replacement. The server publishes the text once it is
+   readable, provided the revision is bound to this intent and its number
+   exceeds the recorded floor. Publication does not wait for vectors or the graph.
+
+To resume a pending file replacement, reread the source and check all copies.
+Send `visibility_intent_id`, `idempotency_key` and `pending_intent_operation_id`
+(the receipt's `asyncOperationId`) in the multipart request. Only the original
+caller can submit a new replacement this way. The operation must be `ready`,
+the intent must still be current, the document must have no active or readable
+revision, and no other active copy in the workspace may share its external key.
+
+If the response was lost, retry with the same key and payload. An exact retry
+returns the original receipt. Changing the condition or enrichment plan
+while reusing the key causes a conflict.
+
+The fingerprint is `v1:sha256:` followed by the SHA-256 of the normalized
+identity encoded as compact UTF-8 JSON. Object keys are sorted by UTF-8 bytes
+at each level, arrays keep their order and numbers are integers.
+`visibilityPolicy` and `visibility_policy` are rejected.
+
+Public reads and search use `content_current_revision`, not revision history.
+The filename comes from the published source descriptor. Protected metadata
+changes require a replacement. `DELETE` accepts `Idempotency-Key`. An exact
+retry returns the original operation; reusing the key for another document
+causes a conflict.
 
 ## Library backup and restore
 
-Export:
+Only system administrators can export and restore libraries and workspaces.
+An archive with `blobs` includes restricted and pending source files. Protect
+it like the original storage.
 
-```
+A snapshot preserves text visibility and the state of vectors and the graph,
+but not the ingest queue. Import does not resume unfinished jobs. If you need
+vectors or the graph, wait until they are ready before exporting.
+
+```http
 GET /v1/content/libraries/{libraryId}/snapshot?include=library_data,blobs
 ```
 
-The response is a compressed `.tar.zst` containing `manifest.json`, PostgreSQL
-data, and original source files when `blobs` is selected.
+Save the `.tar.zst` containing `manifest.json`, database rows and files.
+To restore, submit the archive as the raw request body, not `multipart`:
 
-Import:
-
-```
-POST /v1/content/libraries/{libraryId}/snapshot?overwrite=reject|replace
+```http
+POST /v1/content/libraries/{libraryId}/snapshot?overwrite=reject
 Content-Type: application/zstd
-Body: raw .tar.zst archive
 ```
 
-The import returns `202 Accepted` and an `operationId`. Wait for the terminal
-`ready` or `failed` status through `GET /v1/ops/operations/{operationId}`. A
-successful operation's `resultJson` includes `postgresRowsByTable` and
-`blobsRestored`; a failure provides `failureCode`.
+`reject` protects a populated library from overwrite. Use `replace` only
+to replace existing data intentionally. Restoring to a second library while
+the source exists in the same deployment fails with `snapshot_source_already_present`.
 
-An archive can restore into an empty library or back into its source library. It
-cannot restore into a second library while the source library exists in the same
-deployment; the operation fails with `snapshot_source_already_present`.
+The `202` response contains `operationId`. Wait for `ready` or `failed` at
+`GET /v1/ops/operations/{operationId}`. On success check
+`resultJson.postgresRowsByTable`, `blobsRestored`, `blobsVerified` and
+`unverifiableBlobs`. On failure inspect `failureCode`.
 
-Archive schema version 6 preserves the retained revision counter, current
-visibility intent and its floor, immutable admission request identity and
-fingerprint, payload-to-intent binding, and revision-owned publication admissions.
-The complete inventory and content-reference closure are validated before target
-writes. Malformed identities, cross-scope references, ambiguous intent lineage,
-invalid counter/floor relationships and forged readable owners refuse the import.
-No readable owner, identity or visibility decision is reconstructed from history.
-The retired `visibility_policy` column and `visibilityPolicy` identity input are
-not part of schema 6 and are rejected. Current library recognition policies accept
-only `vision`; historical extraction provenance remains opaque and unchanged.
-
-Backup is source-owned, not a public-read projection: when `blobs` is selected,
-restricted historical and pending revision bytes travel too. Restriction survives
-restore and null-head repair; only the exact bound READY item becomes current.
-Chunk-vector sections retain the current-only lifecycle and observed lane counts.
-Library and workspace archives use schema 6 exclusively; earlier versions are
-refused with `snapshot_unsupported_schema_version`, without conversion or fallback.
-Preserve each original archive and its immutable creator runtime. Restore an older
-archive with that runtime in isolation, apply the guarded native baseline
-transitions including `vision-recognition-schema`, then export schema 6 with the
-current runtime. Schema-5 Xberg policies are not silently converted. The current
-reader has no compatibility parser.
-Library and workspace exports require existing system-administrator authority;
-ordinary document/library readers and workspace administrators cannot export history.
+The reader accepts archive schema **6**. It checks the inventory, references,
+revision ownership, fingerprints and visibility rules before writing.
+Restore does not expose restricted sources. On `snapshot_unsupported_schema_version`,
+keep the original archive and the application version that created it.
+Restore with that version in isolation, apply the relevant
+[schema transitions](./CLI.md#schema-rollout) including `vision-recognition-schema`,
+then export schema 6 with the current version.

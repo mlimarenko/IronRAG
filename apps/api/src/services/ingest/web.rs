@@ -31,7 +31,6 @@ use crate::{
     },
     infra::repositories::{
         admission_repository::{self, AdmissionError, WebRunAdmissionRequest},
-        content_mutation_repository,
         ingest_repository::{
             self, UpdateWebIngestRun, WebDiscoveredPageRow, WebIngestRunRow, WebRunCountsRow,
         },
@@ -45,9 +44,7 @@ use crate::{
         ops::service::UpdateAsyncOperationCommand,
     },
     shared::{
-        extraction::html_main_content::{
-            extract_html_preferred_url, payload_looks_like_html_document,
-        },
+        database::{DatabaseErrorClass, classify_error},
         outbound_http::{
             PublicHttpUrlError, get_public_http_following_redirects, read_response_bytes_with_limit,
         },
@@ -68,9 +65,15 @@ const MAX_WEB_FETCH_BODY_BYTES: u64 = 50 * 1024 * 1024;
 
 fn map_web_admission_error(error: AdmissionError) -> ApiError {
     match error {
+        error @ AdmissionError::LibraryArchived { .. } => ApiError::Conflict(error.to_string()),
         AdmissionError::IdempotencyConflict { .. } => ApiError::Conflict(
             "idempotency key was already used for a different web ingest request".to_string(),
         ),
+        AdmissionError::Database(error)
+            if classify_error(&error) == DatabaseErrorClass::Contention =>
+        {
+            ApiError::database_contention()
+        }
         other => ApiError::internal_with_log(other, "web ingest admission failed"),
     }
 }
@@ -373,15 +376,6 @@ impl WebIngestService {
 
     async fn run_cancel_requested(&self, state: &AppState, run_id: Uuid) -> Result<bool, ApiError> {
         recursive::run_cancel_requested(self, state, run_id).await
-    }
-
-    async fn discover_outbound_links(
-        &self,
-        state: &AppState,
-        library_id: Uuid,
-        resource: &FetchedWebResource,
-    ) -> Result<Vec<String>, ApiError> {
-        recursive::discover_outbound_links(self, state, library_id, resource).await
     }
 
     async fn execute_single_page_run(

@@ -115,7 +115,7 @@ async fn store_reasoning_fixture(
             context_window: None,
             max_output_tokens: None,
             metadata_json: Some(serde_json::json!({"reasoningCapability": confirmation})),
-            pricing: zero_pricing(),
+            pricing: Some(zero_pricing()),
         },
     )
     .await?;
@@ -457,8 +457,8 @@ fn zero_pricing() -> ModelPricing {
     ModelPricing {
         currency_code: "USD".to_string(),
         input_price_per_1m: Decimal::ZERO,
-        cached_input_price_per_1m: Decimal::ZERO,
-        cache_write_input_price_per_1m: Decimal::ZERO,
+        cached_input_price_per_1m: Some(Decimal::ZERO),
+        cache_write_input_price_per_1m: Some(Decimal::ZERO),
         output_price_per_1m: Decimal::ZERO,
         long_context: None,
     }
@@ -507,7 +507,7 @@ fn model_command(
         context_window: None,
         max_output_tokens: None,
         metadata_json: serde_json::json!({}),
-        pricing: zero_pricing(),
+        pricing: Some(zero_pricing()),
     }
 }
 
@@ -751,6 +751,40 @@ async fn chat_provider_stays_bindable_on_a_decision_purpose() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires local postgres service"]
+async fn catalog_refresh_keeps_explicit_pricing_changes_including_zero_and_removal() -> Result<()> {
+    let fixture = DecisionCatalogFixture::create().await?;
+    let result = async {
+        let ai = &fixture.state.application_services.ai_catalog;
+        let models = ai.list_model_catalog(&fixture.state, None).await?;
+        for (name, price) in [("jev-latest", Some(zero_pricing())), ("gpt-5.4-nano", None)] {
+            let model = models.iter().find(|m| m.model_name == name).context("built-in model")?;
+            assert_ne!(model.pricing, price);
+            ai.update_model_catalog(
+                &fixture.state,
+                UpdateModelCatalogCommand {
+                    model_id: model.id,
+                    lifecycle_state: model.lifecycle_state.clone(),
+                    allowed_binding_purposes: model.allowed_binding_purposes.clone(),
+                    context_window: model.context_window,
+                    max_output_tokens: model.max_output_tokens,
+                    metadata_json: None,
+                    pricing: price.clone(),
+                },
+            )
+            .await?;
+            seed_clean_v1_ai_catalog(fixture.pool()).await?;
+            let reloaded = ai.get_model_catalog(&fixture.state, model.id).await?;
+            assert_eq!(reloaded.pricing, price);
+        }
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service"]
 async fn decision_provider_model_catalog_enforces_decision_only_purposes() -> Result<()> {
     let fixture = DecisionCatalogFixture::create().await?;
     let result = async {
@@ -793,7 +827,7 @@ async fn decision_provider_model_catalog_enforces_decision_only_purposes() -> Re
                     context_window: None,
                     max_output_tokens: None,
                     metadata_json: None,
-                    pricing: zero_pricing(),
+                    pricing: Some(zero_pricing()),
                 },
             )
             .await
@@ -810,7 +844,7 @@ async fn decision_provider_model_catalog_enforces_decision_only_purposes() -> Re
                     context_window: None,
                     max_output_tokens: None,
                     metadata_json: None,
-                    pricing: zero_pricing(),
+                    pricing: Some(zero_pricing()),
                 },
             )
             .await

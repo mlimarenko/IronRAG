@@ -16,11 +16,15 @@ use temp_postgres_database::TempPostgresDatabase;
 
 use ironrag_backend::{
     app::{config::Settings, seed_clean_v1_ai_catalog, state::AppState},
-    infra::repositories::{
-        catalog_repository, content_document_repository, content_revision_repository,
-        iam_repository,
+    infra::{
+        knowledge_rows::KnowledgeContextBundleRow,
+        repositories::{
+            catalog_repository, content_document_repository, content_revision_repository,
+            iam_repository, query_repository, runtime_repository,
+        },
     },
     interfaces::http::{auth::hash_token, router},
+    services::query::llm_context_debug::{LlmContextSnapshot, upsert_snapshot},
     shared::auth_tokens::mint_plaintext_api_token,
 };
 
@@ -336,6 +340,196 @@ impl McpPermissionsFixture {
         .context("failed to upsert foreign document head")?;
         Ok(document.id)
     }
+
+    async fn get_with_token(
+        &self,
+        token: &str,
+        uri: String,
+        expected: StatusCode,
+    ) -> anyhow::Result<Value> {
+        let response = self
+            .app()
+            .oneshot(
+                Request::builder()
+                    .uri(uri.as_str())
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())?,
+            )
+            .await
+            .with_context(|| format!("GET {uri} failed"))?;
+        assert_eq!(response.status(), expected, "GET {uri}");
+        if expected != StatusCode::OK {
+            return Ok(Value::Null);
+        }
+        let bytes = response.into_body().collect().await?.to_bytes();
+        serde_json::from_slice(&bytes).with_context(|| format!("decode GET {uri}"))
+    }
+
+    async fn create_conversation(
+        &self,
+        request_surface: &str,
+        title: &str,
+    ) -> anyhow::Result<Uuid> {
+        query_repository::create_conversation(
+            &self.state.persistence.postgres,
+            &query_repository::NewQueryConversation {
+                workspace_id: self.foreign_workspace_id,
+                library_id: self.foreign_library_id,
+                created_by_principal_id: None,
+                title: Some(title),
+                conversation_state: "active",
+                request_surface,
+            },
+            100,
+        )
+        .await
+        .map(|conversation| conversation.id)
+        .with_context(|| format!("failed to create {request_surface} conversation {title}"))
+    }
+
+    async fn seed_portal_execution(
+        &self,
+        conversation_id: Uuid,
+        question: &str,
+        answer: &str,
+        parent_runtime_execution_id: Option<Uuid>,
+    ) -> anyhow::Result<SeededPortalExecution> {
+        let pool = &self.state.persistence.postgres;
+        let request_turn = query_repository::create_turn(
+            pool,
+            &query_repository::NewQueryTurn {
+                conversation_id,
+                turn_kind: "user",
+                author_principal_id: None,
+                content_text: question,
+                execution_id: None,
+            },
+        )
+        .await?;
+        let execution_id = Uuid::now_v7();
+        let runtime_execution_id = Uuid::now_v7();
+        let bundle_id = Uuid::now_v7();
+        runtime_repository::create_runtime_execution(
+            pool,
+            &runtime_repository::NewRuntimeExecution {
+                id: runtime_execution_id,
+                owner_kind: "query_execution",
+                owner_id: execution_id,
+                task_kind: "query_answer",
+                surface_kind: "ui",
+                contract_name: "query_answer",
+                contract_version: "1",
+                lifecycle_state: "completed",
+                active_stage: None,
+                turn_budget: 4,
+                turn_count: 2,
+                parallel_action_limit: 1,
+                failure_code: None,
+                failure_summary_redacted: None,
+                parent_execution_id: parent_runtime_execution_id,
+            },
+        )
+        .await?;
+        query_repository::create_execution(
+            pool,
+            &query_repository::NewQueryExecution {
+                execution_id,
+                context_bundle_id: bundle_id,
+                workspace_id: self.foreign_workspace_id,
+                library_id: self.foreign_library_id,
+                conversation_id,
+                request_turn_id: Some(request_turn.id),
+                response_turn_id: None,
+                binding_id: None,
+                runtime_execution_id,
+                query_text: question,
+                failure_code: None,
+            },
+        )
+        .await?;
+        let response_turn = query_repository::create_turn(
+            pool,
+            &query_repository::NewQueryTurn {
+                conversation_id,
+                turn_kind: "assistant",
+                author_principal_id: None,
+                content_text: answer,
+                execution_id: Some(execution_id),
+            },
+        )
+        .await?;
+        query_repository::update_execution(
+            pool,
+            execution_id,
+            &query_repository::UpdateQueryExecution {
+                request_turn_id: Some(request_turn.id),
+                response_turn_id: Some(response_turn.id),
+            },
+        )
+        .await?
+        .context("missing seeded execution")?;
+        // Debug reads first validate the execution's persisted provenance.
+        let now = chrono::Utc::now();
+        self.state
+            .context_store
+            .upsert_bundle(&KnowledgeContextBundleRow {
+                bundle_id,
+                workspace_id: self.foreign_workspace_id,
+                library_id: self.foreign_library_id,
+                query_execution_id: Some(execution_id),
+                bundle_state: "ready".into(),
+                bundle_strategy: "grounded_answer".into(),
+                requested_mode: "grounded_answer".into(),
+                resolved_mode: "grounded_answer".into(),
+                selected_fact_ids: Vec::new(),
+                verification_state: "not_run".into(),
+                verification_warnings: json!([]),
+                freshness_snapshot: json!({}),
+                candidate_summary: json!({}),
+                assembly_diagnostics: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+        upsert_snapshot(
+            pool,
+            &LlmContextSnapshot {
+                execution_id,
+                library_id: self.foreign_library_id,
+                question: question.to_owned(),
+                iterations: Vec::new(),
+                total_iterations: 0,
+                final_answer: Some(answer.to_owned()),
+                captured_at: chrono::Utc::now(),
+                query_ir: None,
+                agent_loop: None,
+                spans: Vec::new(),
+            },
+        )
+        .await?;
+        Ok(SeededPortalExecution {
+            request_turn_id: request_turn.id,
+            response_turn_id: response_turn.id,
+            execution_id,
+            runtime_execution_id,
+        })
+    }
+}
+
+struct SeededPortalExecution {
+    request_turn_id: Uuid,
+    response_turn_id: Uuid,
+    execution_id: Uuid,
+    runtime_execution_id: Uuid,
+}
+
+/// One document grant in the production scope format: tag byte and UUID.
+fn document_count_scope_digest(document_id: Uuid) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    hash.update([1]);
+    hash.update(document_id.as_bytes());
+    hex::encode(hash.finalize())
 }
 
 #[tokio::test]
@@ -577,6 +771,130 @@ async fn foreign_scope_rejections_do_not_leak_library_or_document_metadata() -> 
     }
     .await;
 
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis services"]
+async fn word_count_respects_document_grants_and_reports_incomplete() -> anyhow::Result<()> {
+    let fixture = Box::pin(McpPermissionsFixture::create(Settings::from_env()?)).await?;
+    let result = async {
+        let visible = fixture.create_foreign_document("count-visible").await?;
+        let hidden = fixture.create_foreign_document("count-hidden").await?;
+        let pool = &fixture.state.persistence.postgres;
+        for (id, text) in [
+            (visible, "Событие событие СОБЫТИЕ события"),
+            (hidden, "событие событие событие событие"),
+        ] {
+            sqlx::query(
+                "update knowledge_revision set normalized_text = $2 where document_id = $1",
+            )
+            .bind(id)
+            .bind(text)
+            .execute(pool)
+            .await?;
+        }
+        let plaintext = mint_plaintext_api_token();
+        let token = iam_repository::create_api_token(
+            pool,
+            Some(fixture.foreign_workspace_id),
+            "word-count",
+            "test-token",
+            None,
+            None,
+        )
+        .await?;
+        iam_repository::create_api_token_secret(pool, token.principal_id, &hash_token(&plaintext))
+            .await?;
+        let grant = iam_repository::create_grant(
+            pool,
+            &iam_repository::NewGrant {
+                principal_id: token.principal_id,
+                resource_kind: "document",
+                resource_id: visible,
+                permission_kind: "document_read",
+                granted_by_principal_id: None,
+                expires_at: None,
+            },
+        )
+        .await?;
+        let broad = fixture
+            .create_token(
+                Some(fixture.foreign_workspace_id),
+                "workspace",
+                &["documents:read"],
+                "word-count-broad",
+            )
+            .await?;
+        let denied = fixture.bearer_token(&["documents:read"], "word-count-denied").await?;
+        let args = json!({"library": fixture.foreign_library_ref, "word": "событие"});
+        for (token, expected) in [(&plaintext, 3), (&broad, 7)] {
+            let response =
+                fixture.mcp_tool_call(token, "count_word_occurrences", args.clone()).await?;
+            let body = &response["result"]["structuredContent"];
+            assert_eq!(body["total"], json!(expected));
+            assert_eq!(body["complete"], json!(true));
+            assert_eq!(body["word"], json!("событие"));
+            assert!(body["witness"]["snapshotDigest"].is_string());
+            assert!(body["witness"]["scopeDigest"].is_string());
+            let text = response["result"]["content"][0]["text"].as_str().context("missing text")?;
+            assert!(text.contains(&format!("`событие`: {expected}")));
+            let (_, text_payload) = text.split_once('\n').context("missing text count evidence")?;
+            assert_eq!(serde_json::from_str::<Value>(text_payload)?, *body);
+            assert!(body["evidence"][0]["revisionId"].is_string());
+            if expected == 3 {
+                assert!(!serde_json::to_string(body)?.contains(&hidden.to_string()));
+            }
+        }
+        let zero_args = json!({"library": fixture.foreign_library_ref, "word": "unmatchedword"});
+        let zero_before = fixture.mcp_tool_call(&broad, "count_word_occurrences", zero_args.clone()).await?;
+        sqlx::query("update knowledge_revision set normalized_text = normalized_text || ' changed' where document_id = $1")
+            .bind(hidden).execute(pool).await?;
+        let zero_after = fixture.mcp_tool_call(&broad, "count_word_occurrences", zero_args).await?;
+        let before = &zero_before["result"]["structuredContent"];
+        let after = &zero_after["result"]["structuredContent"];
+        assert_eq!(before["total"], json!(0));
+        assert_eq!(after["total"], json!(0));
+        assert_ne!(before["witness"]["snapshotDigest"], after["witness"]["snapshotDigest"]);
+        let denied_response =
+            fixture.mcp_tool_call(&denied, "count_word_occurrences", args.clone()).await?;
+        assert_eq!(denied_response["result"]["isError"], json!(true));
+        iam_repository::delete_grant(pool, grant.id).await?.context("missing fixture grant")?;
+        let revoked =
+            fixture.mcp_tool_call(&plaintext, "count_word_occurrences", args.clone()).await?;
+        assert_eq!(revoked["result"]["isError"], json!(true));
+        assert!(revoked["result"]["structuredContent"]["total"].is_null());
+        let invalid = fixture
+            .mcp_tool_call(
+                &broad,
+                "count_word_occurrences",
+                json!({
+                    "library": fixture.foreign_library_ref, "word": "two words"
+                }),
+            )
+            .await?;
+        assert_eq!(
+            invalid["result"]["structuredContent"]["errorKind"],
+            json!("invalid_mcp_tool_call")
+        );
+        sqlx::query(
+            "update content_document_head set readable_revision_id = null where document_id = $1",
+        )
+        .bind(hidden)
+        .execute(pool)
+        .await?;
+        let incomplete = fixture.mcp_tool_call(&broad, "count_word_occurrences", args).await?;
+        let body = &incomplete["result"]["structuredContent"];
+        assert_eq!(body["total"], Value::Null);
+        assert_eq!(body["complete"], json!(false));
+        assert_eq!(body["incompleteDocuments"], json!(1));
+        assert!(body["witness"].is_null());
+        let text = incomplete["result"]["content"][0]["text"].as_str().context("missing text")?;
+        assert!(text.contains("Exact count unavailable"));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
     fixture.cleanup().await?;
     result
 }
@@ -911,6 +1229,213 @@ async fn mcp_tool_visibility_matches_token_scope() -> anyhow::Result<()> {
     }
     .await;
 
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis services"]
+async fn bound_count_execution_is_hidden_from_detail_debug_and_sessions_after_grant_revocation()
+-> anyhow::Result<()> {
+    use std::time::Duration;
+
+    const QUESTION: &str = "How often does the word событие occur?";
+    const COUNT: &str = "The exact count of `событие` is 3.";
+    const UNBOUND_ANSWER: &str = "The archive retains revisions for 30 days.";
+    use query_repository::{CountScopeBindingWriteOutcome, DeleteQueryConversationOutcome};
+
+    let fixture = Box::pin(McpPermissionsFixture::create(Settings::from_env()?)).await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let workspace_id = fixture.foreign_workspace_id;
+        let library_id = fixture.foreign_library_id;
+        let document_id = fixture.create_foreign_document("count-scope").await?;
+        let plaintext = mint_plaintext_api_token();
+        let principal = iam_repository::create_api_token(
+            pool,
+            Some(workspace_id),
+            "count-scope-portal",
+            "test-token",
+            None,
+            None,
+        )
+        .await?
+        .principal_id;
+        iam_repository::create_api_token_secret(pool, principal, &hash_token(&plaintext)).await?;
+        iam_repository::upsert_workspace_membership(pool, workspace_id, principal, "active")
+            .await?;
+        iam_repository::create_grant(
+            pool,
+            &iam_repository::NewGrant {
+                principal_id: principal,
+                resource_kind: "library",
+                resource_id: library_id,
+                permission_kind: "query_run",
+                granted_by_principal_id: None,
+                expires_at: None,
+            },
+        )
+        .await?;
+        let document_grant = iam_repository::create_grant(
+            pool,
+            &iam_repository::NewGrant {
+                principal_id: principal,
+                resource_kind: "document",
+                resource_id: document_id,
+                permission_kind: "document_read",
+                granted_by_principal_id: None,
+                expires_at: None,
+            },
+        )
+        .await?;
+        let parent_session = fixture.create_conversation("ui", "Count scope").await?;
+        let parent = fixture.seed_portal_execution(parent_session, QUESTION, COUNT, None).await?;
+        // Seed the durable binding, not a model result. The public MCP count
+        // tool and its permissions are exercised by the adjacent count test.
+        let digest = document_count_scope_digest(document_id);
+        assert_eq!(
+            query_repository::record_execution_count_scope_binding(
+                pool,
+                parent.execution_id,
+                workspace_id,
+                Uuid::now_v7(),
+                principal,
+                &digest,
+            )
+            .await?,
+            CountScopeBindingWriteOutcome::Missing
+        );
+
+        // Let a different query reader reach the debug SELECT before the
+        // execution is bound. The response must use the binding that exists
+        // after the payload is loaded, not the one at initial admission.
+        let reader = fixture
+            .create_token(Some(workspace_id), "workspace", &["query_run"], "query reader")
+            .await?;
+        let debug_uri = format!("/v1/query/executions/{}/llm-context", parent.execution_id);
+        assert_eq!(
+            fixture.get_with_token(&reader, debug_uri.clone(), StatusCode::OK).await?["finalAnswer"],
+            json!(COUNT),
+            "the query reader must be able to read an unbound snapshot"
+        );
+        let mut gate = pool.begin().await?;
+        sqlx::query("lock table query_llm_context_snapshot in access exclusive mode")
+            .execute(&mut *gate)
+            .await?;
+        let gate_pid: i32 =
+            sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *gate).await?;
+        let pending = fixture.get_with_token(&reader, debug_uri, StatusCode::NOT_FOUND);
+        tokio::pin!(pending);
+        let wait_for_snapshot_read = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut observations = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                observations.tick().await;
+                let blocked: bool = sqlx::query_scalar(
+                    "select exists(select 1 from pg_stat_activity
+                          where datname = current_database() and $1 = any(pg_blocking_pids(pid)))",
+                )
+                .bind(gate_pid)
+                .fetch_one(pool)
+                .await?;
+                if blocked {
+                    return Ok::<_, sqlx::Error>(());
+                }
+            }
+        });
+        tokio::select! {
+            response = &mut pending => {
+                response?;
+                anyhow::bail!("debug read returned before the count binding was written");
+            }
+            reached = wait_for_snapshot_read => {
+                reached.context("debug read did not reach the locked snapshot table")??;
+            }
+        }
+        assert_eq!(
+            query_repository::record_execution_count_scope_binding(
+                pool,
+                parent.execution_id,
+                workspace_id,
+                library_id,
+                principal,
+                &digest,
+            )
+            .await?,
+            CountScopeBindingWriteOutcome::Recorded
+        );
+        gate.commit().await?;
+        pending.await?;
+        let unbound = fixture
+            .seed_portal_execution(
+                parent_session,
+                "How long are revisions kept?",
+                UNBOUND_ANSWER,
+                None,
+            )
+            .await?;
+        let child_session = fixture.create_conversation("mcp", COUNT).await?;
+        let child = fixture
+            .seed_portal_execution(child_session, COUNT, COUNT, Some(parent.runtime_execution_id))
+            .await?;
+
+        let get = |uri, status| fixture.get_with_token(&plaintext, uri, status);
+        let sensitive_paths = |execution: &SeededPortalExecution| {
+            let detail = format!("/v1/query/executions/{}", execution.execution_id);
+            let snapshot = format!("{detail}/llm-context");
+            let trace = format!("/v1/runtime/executions/{}/trace", execution.runtime_execution_id);
+            [detail, snapshot, trace]
+        };
+        for execution in [&parent, &child] {
+            let [detail, snapshot, trace] = sensitive_paths(execution);
+            assert!(get(detail, StatusCode::OK).await?.to_string().contains(COUNT));
+            assert_eq!(get(snapshot, StatusCode::OK).await?["finalAnswer"], json!(COUNT));
+            get(trace, StatusCode::OK).await?;
+        }
+        let child_route = format!("/v1/query/sessions/{child_session}");
+        for suffix in
+            [String::new(), "/turns".to_owned(), format!("/turns/{}", child.request_turn_id)]
+        {
+            get(format!("{child_route}{suffix}"), StatusCode::NOT_FOUND).await?;
+        }
+        let parent_route = format!("/v1/query/sessions/{parent_session}");
+        assert!(get(parent_route.clone(), StatusCode::OK).await?.to_string().contains(COUNT));
+
+        // Only document_read is revoked; query_run still allows the real user
+        // question and unrelated execution.
+        iam_repository::delete_grant(pool, document_grant.id).await?.context("missing grant")?;
+        for uri in sensitive_paths(&parent).into_iter().chain(sensitive_paths(&child)) {
+            get(uri, StatusCode::NOT_FOUND).await?;
+        }
+        get(format!("{parent_route}/turns/{}", parent.response_turn_id), StatusCode::NOT_FOUND)
+            .await?;
+        let user =
+            get(format!("{parent_route}/turns/{}", parent.request_turn_id), StatusCode::OK).await?;
+        assert_eq!(user["contentText"], json!(QUESTION));
+        for uri in [parent_route.clone(), format!("{parent_route}/turns")] {
+            let body = get(uri, StatusCode::OK).await?.to_string();
+            assert!(body.contains(QUESTION) && body.contains(UNBOUND_ANSWER));
+            assert!(!body.contains(COUNT) && !body.contains(&parent.execution_id.to_string()));
+        }
+        let unaffected =
+            get(format!("/v1/query/executions/{}", unbound.execution_id), StatusCode::OK).await?;
+        assert!(unaffected.to_string().contains(UNBOUND_ANSWER));
+
+        assert_eq!(
+            query_repository::delete_ui_conversation(pool, parent_session, principal, true).await?,
+            DeleteQueryConversationOutcome::Deleted
+        );
+        assert!(
+            query_repository::get_execution_scope_by_id(pool, parent.execution_id).await?.is_none()
+        );
+        assert!(
+            query_repository::get_execution_scope_by_id(pool, child.execution_id).await?.is_some()
+        );
+        for uri in sensitive_paths(&child) {
+            get(uri, StatusCode::NOT_FOUND).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
     fixture.cleanup().await?;
     result
 }

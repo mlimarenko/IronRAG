@@ -316,64 +316,6 @@ async fn append_materialized_chunk_references(
     Ok(())
 }
 
-/// The persisted answer kind of the first child `grounded_answer` execution
-/// that ended as the product's deterministic system statement.
-///
-/// Read from the persisted bundle rather than a runtime field: the kind is
-/// diagnostic metadata the child finalizer wrote, and a missing bundle is not
-/// an error — it only means that child carries no typed kind.
-pub(super) async fn system_statement_kind_from_child_executions(
-    state: &AppState,
-    child_query_execution_ids: &[Uuid],
-) -> anyhow::Result<Option<AnswerKind>> {
-    for child_query_execution_id in child_query_execution_ids.iter().copied() {
-        let Some(bundle) =
-            state.context_store.get_bundle_by_query_execution(child_query_execution_id).await?
-        else {
-            continue;
-        };
-        if persisted_answer_is_system_statement(&bundle.candidate_summary) {
-            return Ok(Some(AnswerKind::MissingExplicitDocument));
-        }
-    }
-    Ok(None)
-}
-
-/// Whether a parent agent answer is the verbatim passthrough of a child's
-/// deterministic system statement.
-pub(super) fn is_system_statement_passthrough(
-    provenance: AgentAnswerProvenance,
-    child_answer_kind: Option<AnswerKind>,
-) -> bool {
-    matches!(provenance, AgentAnswerProvenance::GroundedAnswerPassthrough)
-        && child_answer_kind == Some(AnswerKind::MissingExplicitDocument)
-}
-
-/// Exact passthrough selects the actual winning child, not a union of every
-/// earlier tool call. Composed answers retain their multi-child evidence set.
-pub(super) fn selected_agent_child_execution_ids(
-    provenance: AgentAnswerProvenance,
-    outcome: Option<&AgentGroundedAnswerOutcome>,
-    observed: &[Uuid],
-) -> anyhow::Result<Vec<Uuid>> {
-    if provenance == AgentAnswerProvenance::Composed {
-        anyhow::ensure!(outcome.is_none(), "composed answer carries a child outcome");
-        return Ok(observed.to_vec());
-    }
-    let source = outcome.and_then(|outcome| outcome.source_execution_id);
-    if let Some(source) = source {
-        anyhow::ensure!(
-            observed.contains(&source),
-            "passthrough source was not observed in actual tool results"
-        );
-        Ok(vec![source])
-    } else {
-        // No identity means no receipt reuse. Existing evidence may still be
-        // independently checked by the selected-candidate semantic owner.
-        Ok(observed.to_vec())
-    }
-}
-
 /// Evidence inputs for verifying an agent answer against the tool evidence
 /// gathered during the agent loop.
 pub(super) struct AgentAnswerVerificationRequest<'a> {
@@ -430,8 +372,8 @@ pub(super) fn composed_verification_evidence(
 
 /// Same stage, but the semantic loader and the non-semantic literal probe see
 /// exactly the typed sources admitted to the agent budget before generation.
-/// `include_bundle_blocks` stays true only for typed child passthrough reuse,
-/// where the child's selected segment manifest is the trusted evidence.
+/// The controlled verifier fixture can use its prepared bundle; a live agent
+/// verifies only the sources admitted during its own calls.
 pub(super) async fn prepare_agent_verification_stage_with_manifest(
     request: AgentAnswerVerificationRequest<'_>,
     manifest: &AgentEvidenceManifest,
@@ -471,8 +413,6 @@ pub(super) async fn prepare_agent_verification_stage_with_manifest(
     // Composed synthesis may verify only the admitted primary chunks; every
     // bundle-derived text source must be cleared, or an answer could validate
     // a literal present only in an unadmitted bundle chunk/fact.
-    // Typed child passthrough is the exception and replaces this context
-    // wholesale from the trusted child report.
     if !include_bundle_blocks {
         authoritative_evidence = composed_verification_evidence(authoritative_evidence);
     }
@@ -503,52 +443,6 @@ pub(super) async fn prepare_agent_verification_stage_with_manifest(
             }),
         },
     })
-}
-
-pub(super) fn finalized_agent_answer_outcome(
-    answer_provenance: AgentAnswerProvenance,
-    grounded_answer_outcome: Option<&AgentGroundedAnswerOutcome>,
-    parent_disposition: crate::domains::query::QueryAnswerDisposition,
-) -> anyhow::Result<(crate::domains::query::QueryAnswerDisposition, QueryClarification)> {
-    match (answer_provenance, grounded_answer_outcome) {
-        (AgentAnswerProvenance::Composed, None) => {
-            Ok((parent_disposition, QueryClarification::default()))
-        }
-        (AgentAnswerProvenance::Composed, Some(_)) => {
-            anyhow::bail!("composed agent answer unexpectedly carries a child finalizer outcome")
-        }
-        (AgentAnswerProvenance::GroundedAnswerPassthrough, None) => {
-            anyhow::bail!("grounded-answer passthrough is missing its typed outcome")
-        }
-        (AgentAnswerProvenance::GroundedAnswerPassthrough, Some(outcome)) => {
-            anyhow::ensure!(
-                outcome.disposition.is_terminal(),
-                "grounded-answer passthrough carries a nonterminal outcome"
-            );
-            anyhow::ensure!(
-                matches!(
-                    outcome.disposition,
-                    crate::domains::query::QueryAnswerDisposition::Clarification
-                ) == outcome.clarification.required,
-                "grounded-answer disposition and clarification disagree"
-            );
-            if !outcome.clarification.required {
-                anyhow::ensure!(
-                    outcome.clarification == QueryClarification::default(),
-                    "non-clarification grounded-answer outcome carries clarification metadata"
-                );
-            }
-            let disposition = if matches!(
-                outcome.disposition,
-                crate::domains::query::QueryAnswerDisposition::FactualReady
-            ) {
-                parent_disposition
-            } else {
-                outcome.disposition
-            };
-            Ok((disposition, outcome.clarification.clone()))
-        }
-    }
 }
 
 pub(super) async fn ensure_agent_tool_context_bundle(

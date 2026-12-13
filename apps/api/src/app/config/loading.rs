@@ -176,6 +176,12 @@ impl Settings {
         ];
         let any_core_value_is_present = core_values.iter().any(|value| value.is_some());
         if !any_core_value_is_present {
+            if self.oidc_admin_on_first_login {
+                return Err(
+                    "IRONRAG_OIDC_ADMIN_ON_FIRST_LOGIN requires complete OIDC configuration"
+                        .to_string(),
+                );
+            }
             if nonblank_oidc_value(self.oidc_bootstrap_admin_subject.as_deref()).is_some() {
                 return Err(
                     "IRONRAG_OIDC_BOOTSTRAP_ADMIN_SUBJECT requires complete OIDC configuration"
@@ -241,6 +247,7 @@ IRONRAG_OIDC_REDIRECT_URL and IRONRAG_OIDC_REQUIRED_GROUP must be configured tog
             client_secret,
             redirect_url,
             required_group,
+            admin_on_first_login: self.oidc_admin_on_first_login,
             bootstrap_admin_subject,
         }))
     }
@@ -586,6 +593,7 @@ pub(super) fn settings_config_builder()
         .set_default("oidc_client_secret", None::<String>)?
         .set_default("oidc_redirect_url", None::<String>)?
         .set_default("oidc_required_group", None::<String>)?
+        .set_default("oidc_admin_on_first_login", false)?
         .set_default("oidc_bootstrap_admin_subject", None::<String>)?
         .set_default("ui_session_idle_ttl_hours", 72)?
         .set_default("ui_session_absolute_ttl_hours", 720)?
@@ -601,9 +609,9 @@ pub(super) fn settings_config_builder()
         .set_default("content_storage_root", "/var/lib/ironrag/content-storage")?
         .set_default("content_storage_s3_region", "us-east-1")?
         .set_default("content_storage_s3_force_path_style", true)?
-        .set_default("ingestion_max_parallel_jobs_global", 64)?
-        .set_default("ingestion_max_parallel_jobs_per_workspace", 16)?
-        .set_default("ingestion_max_parallel_jobs_per_library", 4)?
+        .set_default("ingestion_max_parallel_jobs_global", 20)?
+        .set_default("ingestion_max_parallel_jobs_per_workspace", 15)?
+        .set_default("ingestion_max_parallel_jobs_per_library", 10)?
         .set_default("ingestion_memory_soft_limit_mib", 0)?
         .set_default("ingestion_worker_lease_seconds", 300)?
         .set_default("ingestion_worker_heartbeat_interval_seconds", 15)?

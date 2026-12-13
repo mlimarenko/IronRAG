@@ -1,4 +1,4 @@
-use rust_decimal::Decimal;
+use crate::domains::ai::ModelPricing;
 use serde_json::Value;
 use sqlx::{FromRow, PgPool, Postgres};
 use uuid::Uuid;
@@ -24,29 +24,8 @@ pub struct AiModelCatalogRow {
     pub lifecycle_state: String,
     pub metadata_json: Value,
     pub allowed_binding_purposes: Vec<String>,
-    pub currency_code: String,
-    pub input_price_per_1m: Decimal,
-    pub cached_input_price_per_1m: Decimal,
-    pub cache_write_input_price_per_1m: Decimal,
-    pub output_price_per_1m: Decimal,
-    pub long_context_threshold_tokens: Option<i32>,
-    pub long_context_input_price_per_1m: Option<Decimal>,
-    pub long_context_cached_input_price_per_1m: Option<Decimal>,
-    pub long_context_output_price_per_1m: Option<Decimal>,
-}
-
-/// Pricing bind bundle for model CRUD; mirrors the pricing columns.
-#[derive(Debug, Clone)]
-pub struct ModelPricingBinds {
-    pub currency_code: String,
-    pub input_price_per_1m: Decimal,
-    pub cached_input_price_per_1m: Decimal,
-    pub cache_write_input_price_per_1m: Decimal,
-    pub output_price_per_1m: Decimal,
-    pub long_context_threshold_tokens: Option<i32>,
-    pub long_context_input_price_per_1m: Option<Decimal>,
-    pub long_context_cached_input_price_per_1m: Option<Decimal>,
-    pub long_context_output_price_per_1m: Option<Decimal>,
+    #[sqlx(flatten)]
+    pub pricing: super::ModelPricingRow,
 }
 
 type ModelCatalogQuery<'q> =
@@ -55,18 +34,19 @@ type ModelCatalogQuery<'q> =
 /// Appends the nine pricing binds in column order for the model CRUD CTEs.
 fn bind_model_pricing<'q>(
     query: ModelCatalogQuery<'q>,
-    pricing: &'q ModelPricingBinds,
+    pricing: Option<&'q ModelPricing>,
 ) -> ModelCatalogQuery<'q> {
+    let tier = pricing.and_then(|rates| rates.long_context.as_ref());
     query
-        .bind(&pricing.currency_code)
-        .bind(pricing.input_price_per_1m)
-        .bind(pricing.cached_input_price_per_1m)
-        .bind(pricing.cache_write_input_price_per_1m)
-        .bind(pricing.output_price_per_1m)
-        .bind(pricing.long_context_threshold_tokens)
-        .bind(pricing.long_context_input_price_per_1m)
-        .bind(pricing.long_context_cached_input_price_per_1m)
-        .bind(pricing.long_context_output_price_per_1m)
+        .bind(pricing.map(|rates| rates.currency_code.trim()))
+        .bind(pricing.map(|rates| rates.input_price_per_1m))
+        .bind(pricing.and_then(|rates| rates.cached_input_price_per_1m))
+        .bind(pricing.and_then(|rates| rates.cache_write_input_price_per_1m))
+        .bind(pricing.map(|rates| rates.output_price_per_1m))
+        .bind(tier.map(|rates| rates.threshold_tokens))
+        .bind(tier.map(|rates| rates.input_price_per_1m))
+        .bind(tier.map(|rates| rates.cached_input_price_per_1m))
+        .bind(tier.map(|rates| rates.output_price_per_1m))
 }
 
 /// Column list returned by the model-CRUD CTE queries, parameterized by the
@@ -506,7 +486,7 @@ pub struct NewModelCatalog<'a> {
     pub max_output_tokens: Option<i32>,
     pub lifecycle_state: &'a str,
     pub metadata_json: Value,
-    pub pricing: &'a ModelPricingBinds,
+    pub pricing: Option<&'a ModelPricing>,
     pub allowed_binding_purposes: &'a [String],
 }
 
@@ -592,7 +572,7 @@ pub struct UpdateModelCatalog<'a> {
     pub max_output_tokens: Option<i32>,
     pub lifecycle_state: &'a str,
     pub metadata_json: Value,
-    pub pricing: &'a ModelPricingBinds,
+    pub pricing: Option<&'a ModelPricing>,
     pub allowed_binding_purposes: &'a [String],
 }
 
@@ -611,6 +591,12 @@ pub async fn update_model_catalog(
                 max_output_tokens = $3,
                 lifecycle_state = $4::ai_model_lifecycle_state,
                 metadata_json = $5,
+                pricing_from_catalog = pricing_from_catalog and (
+                    currency_code, input_price_per_1m, cached_input_price_per_1m,
+                    cache_write_input_price_per_1m, output_price_per_1m, long_context_threshold_tokens,
+                    long_context_input_price_per_1m, long_context_cached_input_price_per_1m,
+                    long_context_output_price_per_1m
+                ) is not distinct from ($7, $8, $9, $10, $11, $12, $13, $14, $15),
                 currency_code = $7,
                 input_price_per_1m = $8,
                 cached_input_price_per_1m = $9,
@@ -682,20 +668,6 @@ mod tests {
 
     use super::*;
 
-    fn test_pricing_binds() -> ModelPricingBinds {
-        ModelPricingBinds {
-            currency_code: "USD".to_string(),
-            input_price_per_1m: Decimal::ZERO,
-            cached_input_price_per_1m: Decimal::ZERO,
-            cache_write_input_price_per_1m: Decimal::ZERO,
-            output_price_per_1m: Decimal::ZERO,
-            long_context_threshold_tokens: None,
-            long_context_input_price_per_1m: None,
-            long_context_cached_input_price_per_1m: None,
-            long_context_output_price_per_1m: None,
-        }
-    }
-
     fn unavailable_pool() -> PgPool {
         PgPoolOptions::new()
             .acquire_timeout(Duration::from_millis(1))
@@ -761,7 +733,7 @@ mod tests {
                     max_output_tokens: Some(2_048),
                     lifecycle_state: "active",
                     metadata_json: json!({}),
-                    pricing: &test_pricing_binds(),
+                    pricing: None,
                     allowed_binding_purposes: &purposes,
                 },
             )
@@ -777,7 +749,7 @@ mod tests {
                     max_output_tokens: Some(2_048),
                     lifecycle_state: "active",
                     metadata_json: json!({}),
-                    pricing: &test_pricing_binds(),
+                    pricing: None,
                     allowed_binding_purposes: &purposes,
                 },
             )

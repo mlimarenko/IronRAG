@@ -9,6 +9,10 @@ use crate::services::iam::{
 };
 use chrono::{DateTime, Utc};
 
+/// List service identities.
+///
+/// System administrators with an OIDC identity can list their own
+/// service identities. Set `workspaceId` to restrict the list.
 #[utoipa::path(
     get,
     path = "/v1/iam/service-identities",
@@ -35,6 +39,10 @@ pub async fn list_service_identities(
     Ok(Json(build_service_identity_responses(&state, rows).await?))
 }
 
+/// Create a service identity.
+///
+/// Choose `provisioningAuthority` or a `workspaceId` with direct library
+/// grants. Reuse an `idempotencyKey` only for an identical request.
 #[utoipa::path(
     post,
     path = "/v1/iam/service-identities",
@@ -119,6 +127,10 @@ pub async fn create_service_identity(
     }))
 }
 
+/// Get a service identity.
+///
+/// Inspect the identity's scope and direct grants. An identity owned by
+/// another user returns `404`.
 #[utoipa::path(
     get,
     path = "/v1/iam/service-identities/{serviceIdentityId}",
@@ -143,6 +155,10 @@ pub async fn get_service_identity(
     Ok(Json(single_service_identity_response(&state, row).await?))
 }
 
+/// Update a service identity.
+///
+/// Send the complete set of direct library grants and optionally change the
+/// label or expiry. The identity must be active and scoped to a workspace.
 #[utoipa::path(
     patch,
     path = "/v1/iam/service-identities/{serviceIdentityId}",
@@ -211,6 +227,10 @@ pub async fn patch_service_identity(
     Ok(Json(response))
 }
 
+/// Rotate a service identity credential.
+///
+/// Rotation invalidates the previous credential. An exact replay returns
+/// the same replacement while it remains active.
 #[utoipa::path(
     post,
     path = "/v1/iam/service-identities/{serviceIdentityId}/rotate",
@@ -264,6 +284,10 @@ pub async fn rotate_service_identity(
     }))
 }
 
+/// Revoke a service identity.
+///
+/// Revocation invalidates the credentials but leaves the identity
+/// available for inspection. Delete it separately if no longer needed.
 #[utoipa::path(
     post,
     path = "/v1/iam/service-identities/{serviceIdentityId}/revoke",
@@ -315,6 +339,10 @@ pub async fn revoke_service_identity(
     }))
 }
 
+/// Delete a revoked service identity.
+///
+/// Revoke the identity first or the request returns `409`. Successful
+/// deletion returns `204` without a body.
 #[utoipa::path(
     delete,
     path = "/v1/iam/service-identities/{serviceIdentityId}",

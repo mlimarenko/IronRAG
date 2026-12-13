@@ -192,6 +192,16 @@ function matchDurableAssistantTurn(
   return { kind: 'pending' }
 }
 
+function retryUnobservedExecution(error: unknown, observed: boolean): boolean {
+  return !observed && error instanceof ApiError && error.status === 404
+}
+
+function requireRecoverableMatch(match: DurableAssistantTurn): void {
+  if (match.kind === 'failed') {
+    throw new AssistantTurnFailedError('The execution has no verified answer', match.code)
+  }
+}
+
 async function recoverAssistantExecution(
   sessionId: string,
   executionId: string,
@@ -206,7 +216,7 @@ async function recoverAssistantExecution(
     } catch (error: unknown) {
       if (signal.aborted) return null
       // The stream headers can arrive before the execution row is committed.
-      if (!observed && error instanceof ApiError && error.status === 404) {
+      if (retryUnobservedExecution(error, observed)) {
         await delay(STREAM_RECOVERY_INTERVAL_MS)
         continue
       }
@@ -214,10 +224,8 @@ async function recoverAssistantExecution(
     }
     observed = true
     const match = matchDurableAssistantTurn(detail, sessionId, executionId)
+    requireRecoverableMatch(match)
     if (match.kind === 'answer') return match.detail
-    if (match.kind === 'failed') {
-      throw new AssistantTurnFailedError('The execution has no verified answer', match.code)
-    }
     // A terminal turn that does not carry the linked answer cannot be resolved
     // by waiting; surface the transport failure.
     if (match.kind === 'no-answer') return null
@@ -235,6 +243,20 @@ async function recoverAssistantExecution(
  */
 function canRecoverAssistantTurn(error: unknown): boolean {
   return !(error instanceof AssistantTurnFailedError) && !(error instanceof ApiError)
+}
+
+async function recoverAcceptedTurn(sessionId: string, executionId: string) {
+  try {
+    return await recoverAssistantExecution(sessionId, executionId)
+  } catch (error: unknown) {
+    if (
+      error instanceof AssistantTurnFailedError ||
+      (error instanceof ApiError && (error.status === 401 || error.status === 403))
+    ) {
+      throw error
+    }
+    throw new AssistantTurnOutcomeUnknownError(error)
+  }
 }
 
 async function createAssistantTurnStreamRequest(
@@ -300,19 +322,8 @@ export const queryApi = {
     } catch (error: unknown) {
       if (!canRecoverAssistantTurn(error)) throw error
       if (acceptedExecutionId) {
-        try {
-          const recovered = await recoverAssistantExecution(sessionId, acceptedExecutionId)
-          if (recovered) return recovered
-        } catch (readError: unknown) {
-          if (
-            readError instanceof AssistantTurnFailedError ||
-            (readError instanceof ApiError &&
-              (readError.status === 401 || readError.status === 403))
-          ) {
-            throw readError
-          }
-          throw new AssistantTurnOutcomeUnknownError(readError)
-        }
+        const recovered = await recoverAcceptedTurn(sessionId, acceptedExecutionId)
+        if (recovered) return recovered
       }
       // A lost stream is not evidence that the original POST did not run.
       throw new AssistantTurnOutcomeUnknownError(error)

@@ -46,7 +46,11 @@ class LexicalExperimentTests(unittest.TestCase):
 
     def test_prepare_is_deterministic_and_freezes_exact_file_bytes(self) -> None:
         self.assertEqual(self.manifest, experiment.prepare())
-        self.assertEqual(len(self.manifest["documents"]), 11)
+        paths, _, _ = experiment.load_suite(experiment.ROOT / "golden_hardening_suite.json")
+        self.assertCountEqual(
+            [doc["key"] for doc in self.manifest["documents"]],
+            [path.name for path in paths if path.suffix not in {".pdf", ".png"}],
+        )
         self.assertEqual(self.manifest["manifest_sha256"], experiment.manifest_digest(self.manifest))
         for doc in self.manifest["documents"]:
             data = (experiment.ROOT / doc["path"]).read_bytes()
@@ -57,16 +61,16 @@ class LexicalExperimentTests(unittest.TestCase):
 
     def test_cases_preserve_suite_queries_and_resolve_all_relevance(self) -> None:
         paths, cases, _ = experiment.load_suite(experiment.ROOT / "golden_hardening_suite.json")
+        names = {path.stem: path.name for path in paths}
         selected = {doc["key"] for doc in self.manifest["documents"]}
         prepared = {query["id"]: query for query in self.manifest["queries"]}
         skipped = {row["id"] for row in self.manifest["settings"]["excluded_cases"]}
         for case in cases:
-            expected = {path.name for path in paths
-                        if any(marker in path.name for marker in case.expected_documents_contains + case.relevant_documents)}
-            if expected <= selected and case.relevant_documents:
+            relevant = {names[key] for key in case.relevant_documents}
+            if relevant and relevant <= selected:
                 query = prepared[case.case_id]
+                self.assertNotIn(case.case_id, skipped)
                 self.assertEqual(query["query"], case.search_query)
-                relevant = {path.name for path in paths if any(marker in path.name for marker in case.relevant_documents)}
                 self.assertEqual(set(query["relevant_documents"]), relevant)
                 self.assertEqual(query["bm25_query"], experiment.ordinary_bm25(case.search_query))
             else:
@@ -84,12 +88,13 @@ class LexicalExperimentTests(unittest.TestCase):
         receipt = copy.deepcopy(self.receipt)
         first = receipt["results"][0]
         relevant = first["hits"][0]
-        distractor = next(doc for doc in self.manifest["documents"] if doc["key"] != relevant["document_key"])
+        relevant_keys = set(self.manifest["queries"][0]["relevant_documents"])
+        distractor = next(doc for doc in self.manifest["documents"] if doc["key"] not in relevant_keys)
         first["hits"] = [hit(distractor), relevant]
         output = experiment.evaluate(self.manifest, receipt)
         row = next(row for row in output["arms"][first["arm"]]["queries"] if row["query_id"] == first["query_id"])
         self.assertEqual(row["rank_metrics"], experiment.compute_rank_metrics(
-            [distractor["key"], relevant["document_key"]], {relevant["document_key"]}))
+            [distractor["key"], relevant["document_key"]], relevant_keys))
         self.assertEqual(row["rank_metrics"]["mrr"], 0.5)
         self.assertFalse(row["rank_metrics"]["hit@1"])
         self.assertTrue(row["rank_metrics"]["hit@3"])

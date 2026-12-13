@@ -1,34 +1,9 @@
 import { useCallback, useMemo } from 'react'
 
 import { useApp } from '@/shared/contexts/app-context'
-import type { User } from '@/shared/types'
+import type { Role } from '@/shared/types'
 
-/**
- * Role → capability gating for the UI shell and every feature surface.
- *
- * This is the single client-side source of truth for the owner-confirmed
- * role/capability matrix in the 0.5.0 UX plan (§8 Locked Decisions). The
- * rest of the app gates affordances off `useCan()` / `useRole()` rather than
- * re-deriving `role === 'admin'` checks inline, so the policy lives in one
- * place and stays consistent.
- *
- * IMPORTANT: these checks are presentational only — they decide what the UI
- * renders, not what the server allows. Every capability here must also be
- * enforced by the backend on the corresponding endpoint; the UI gate is a
- * usability layer, never a security boundary.
- */
-
-type Role = User['role'] // 'admin' | 'operator' | 'viewer'
-
-/**
- * Capability keys map 1:1 to rows of the §8 matrix. Grouped by domain:
- *   - `documents.*` / `graph.* ` / `assistant.*` — the read/ask surfaces
- *   - `library.*` — create/edit libraries and their content
- *   - `workspace.*` — workspace lifecycle
- *   - `admin.*` — the system/admin entry and its sub-surfaces
- *   - `users.*` — user management (admin → Users, a new surface)
- *   - `devmode.*` — who may flip developer mode
- */
+// Capabilities control which actions the UI offers. Each endpoint still enforces access.
 type Capability =
   // viewer+ (everyone authenticated)
   | 'documents.view'
@@ -80,10 +55,6 @@ const ADMIN_CAPABILITIES: readonly Capability[] = [
   'users.manage',
 ]
 
-/**
- * The derived role → capability sets. Adding a capability is a single-edit
- * change here; never branch on the raw role string elsewhere in the app.
- */
 const ROLE_CAPABILITIES: Record<Role, ReadonlySet<Capability>> = {
   viewer: new Set(VIEWER_CAPABILITIES),
   operator: new Set(OPERATOR_CAPABILITIES),

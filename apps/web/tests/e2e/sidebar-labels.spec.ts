@@ -93,16 +93,23 @@ test('keeps every Russian sidebar label inside its box with an ellipsis contract
   // The narrow layout replaces the sidebar with the mobile drawer, which is the
   // only place its labels are visible there.
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.locator('.topbar .mobile-menu').click()
-  await expect(page.locator('.mobile-drawer')).toHaveClass(/is-open/u)
-  // `.is-open` lands before the slide-in transition finishes; measure and
-  // photograph the settled drawer, not a frame of its animation.
-  await page.waitForFunction(
-    () => Math.abs(document.querySelector('.mobile-drawer')?.getBoundingClientRect().left ?? 1) < 1,
-  )
+  const menu = page.locator('.topbar .mobile-menu')
+  const drawer = page.locator('.mobile-drawer')
+  await menu.press('Enter')
+  await expect(drawer).toBeVisible()
+  await expect(drawer.getByRole('button', { name: 'Закрыть' })).toBeFocused()
   expectLabelsFit(await labelMetrics(page, '.mobile-drawer'))
   await expectNoHorizontalBodyScroll(page)
   await page.screenshot({ path: 'test-results/sidebar-qa/ru-390-mobile.png' })
+  await page.getByRole('dialog', { name: 'Меню' }).press('Escape')
+  await expect(drawer).toHaveCount(0)
+  await expect(menu).toBeFocused()
+
+  await menu.click()
+  await expect(drawer).toBeVisible()
+  await page.locator('[data-slot="dialog-overlay"]').click({ position: { x: 350, y: 80 } })
+  await expect(drawer).toHaveCount(0)
+  await expect(menu).toBeFocused()
 
   await issues.assertClean()
 })
@@ -118,6 +125,49 @@ test('keeps every English sidebar label inside its box with an ellipsis contract
   await page.screenshot({ path: 'test-results/sidebar-qa/en-1920.png' })
 
   await issues.assertClean()
+})
+
+test.describe('navigation from the brand', () => {
+  test.use({ hasTouch: true, colorScheme: 'dark', reducedMotion: 'reduce' })
+
+  test('keeps the logo and focus in place and closes the mobile menu without changing the rail', async ({
+    page,
+  }, testInfo) => {
+    const issues = watchBrowserIssues(page)
+    await openSidebar(page, 'ru', 1024, 800)
+    const toggle = page.locator('.sidebar .sidebar-brand')
+    const logo = toggle.locator('.brand-mark')
+    const position = await logo.boundingBox()
+    const route = page.url()
+    await expect(toggle).toHaveAccessibleName('Свернуть навигацию')
+    await toggle.press('Enter')
+    await expect(toggle).toBeFocused()
+    await expect(toggle).toHaveAccessibleName('Развернуть навигацию')
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await expect.poll(() => logo.boundingBox()).toEqual(position)
+    await page.screenshot({ path: testInfo.outputPath('rail-dark.png') })
+    await toggle.press('Space')
+    await expect(toggle).toBeFocused()
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    await logo.tap()
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(page.url()).toBe(route)
+
+    await page.reload()
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await page.setViewportSize({ width: 320, height: 740 })
+    const menu = page.getByRole('button', { name: 'Меню', exact: true })
+    await menu.tap()
+    const drawer = page.getByRole('dialog', { name: 'Меню' })
+    await expect(drawer.getByRole('link', { name: 'Документы' })).toHaveText('Документы')
+    await page.screenshot({ path: testInfo.outputPath('drawer-dark.png') })
+    await drawer.locator('.brand-mark').tap()
+    await expect(drawer).toBeHidden()
+    await expect(menu).toBeFocused()
+    await page.setViewportSize({ width: 1024, height: 800 })
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await issues.assertClean()
+  })
 })
 
 test('ellipsizes sidebar labels when the root font outgrows the sidebar', async ({ page }) => {
@@ -159,7 +209,9 @@ test('ellipsizes sidebar labels when the root font outgrows the sidebar', async 
   await issues.assertClean()
 })
 
-test('keeps every collapsed link named by its title with its span hidden', async ({ page }) => {
+test('keeps every collapsed link named while its custom hint carries the label', async ({
+  page,
+}) => {
   const issues = watchBrowserIssues(page)
   await page.addInitScript(() => {
     localStorage.setItem('ironrag.v1.sidebar-collapsed', 'true')
@@ -174,16 +226,30 @@ test('keeps every collapsed link named by its title with its span hidden', async
   const links = page.locator('.primary-nav a')
   expect(await links.count()).toBeGreaterThan(0)
 
-  // `title` is the only accessible name left once the span is hidden, so it is
-  // the thing a collapse change must never drop.
-  const titles = await links.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('title')))
-  expect(titles.filter((title) => title === null || title === '')).toEqual([])
+  // The hidden span cannot name the link, so the accessible name and the
+  // custom hint are the only explanations left when navigation is collapsed.
+  const labels = await links.evaluateAll((nodes) =>
+    nodes.map((node) => node.getAttribute('aria-label')),
+  )
+  expect(labels.filter((label) => label === null || label === '')).toEqual([])
+  expect(
+    await links.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('title'))),
+  ).toEqual(labels.map(() => null))
 
   const spanDisplays = await page
     .locator('.primary-nav a span')
     .evaluateAll((nodes) => nodes.map((node) => getComputedStyle(node).display))
   expect(spanDisplays.length).toBeGreaterThan(0)
   expect(spanDisplays.filter((display) => display !== 'none')).toEqual([])
+
+  const first = links.first()
+  await first.focus()
+  const hint = page.getByRole('tooltip')
+  await expect(hint).toHaveText(/[А-Яа-я]/u)
+  await expect(first).toHaveAttribute('aria-describedby', (await hint.getAttribute('id')) ?? '')
+  await page.keyboard.press('Escape')
+  await expect(hint).toHaveCount(0)
+  await expect(first).toBeFocused()
 
   await issues.assertClean()
 })

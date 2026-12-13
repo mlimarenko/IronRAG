@@ -1,14 +1,15 @@
-import { useMemo, useState } from 'react'
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { CheckboxGroup, Field, Select, TextField } from '@/components/ui'
+import { useId, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import {
-  AlertTriangle,
   Building2,
   ExternalLink,
   Plus,
   RefreshCw,
   SearchX,
   Trash2,
-  Webhook as WebhookIcon,
+  History,
+  Pencil,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -19,22 +20,39 @@ import type {
   UpdateSubscriptionRequest,
 } from '@/shared/api/generated'
 import { useApp } from '@/shared/contexts/app-context'
-import { formatRelative } from '@/shared/format'
+import {
+  DataGrid,
+  DEFAULT_GRID_PAGE_SIZE,
+  GRID_PAGE_SIZES,
+  GridCount,
+  GridPagination,
+  GridRowOpen,
+  useDataGridState,
+  useGridCursor,
+  type GridColumn,
+} from '@/shared/data-grid'
+import { formatDate } from '@/shared/format'
 import { deliveryStateLabel, webhookEventLabel } from '@/shared/lib/enumLabels'
-import { errorMessage } from '@/shared/lib/errorMessage'
 import { screenPhase } from '@/shared/lib/screenPhase'
 import {
   Badge,
   Button,
+  ConfirmDialog,
   Drawer,
   ErrorState,
+  IconButton,
   LoadingState,
   Modal,
+  NoticeState,
   PageHeader,
-  Panel,
-  SearchBox,
 } from '@/shared/ui'
-import { useWebhookMutations } from './api/webhooks'
+import { useLibraryPicker } from './api/useLibraryPicker'
+import {
+  useWebhookDeletion,
+  useWebhookDetail,
+  useWebhookMutations,
+  useWebhookSubscriptions,
+} from './api/webhooks'
 import {
   DELIVERY_STATES,
   WEBHOOK_EVENT_TYPES,
@@ -43,56 +61,54 @@ import {
   deliveryTone,
   mapWebhookDelivery,
   validateWebhookForm,
-  webhookListState,
   webhookStatus,
   WEBHOOK_STATUS_TONE,
   type WebhookStatus,
   type DeliveryState,
-  type WebhookEventType,
   type WebhookForm,
+  type WebhookFormErrors,
 } from './model/webhookModel'
 import { useAdminBreadcrumb } from './useAdminBreadcrumb'
 
-// i18n keys for the three webhook statuses, kept next to the tone map so a new
-// status cannot gain a colour without gaining a label.
 const WEBHOOK_STATUS_LABEL_KEY: Readonly<Record<WebhookStatus, string>> = {
   active: 'common.active',
   draining: 'admin.draining',
+  pending: 'admin.webhooks.deletionPending',
   paused: 'common.paused',
 }
 
-// A React list key for a header row the operator just added. `useId` cannot
-// help here — the row is created inside an event handler, not during render —
-// and `Math.random` is flagged as a weak generator wherever it appears, which
-// is noise on a DOM id and a real finding everywhere else. `randomUUID` costs
-// nothing here and keeps the warning meaningful when it fires elsewhere.
-function headerId(): string {
-  return `header-${crypto.randomUUID()}`
-}
-
 function WebhookEditor({
+  fallbackFocus,
   onClose,
+  pendingDeletion,
   subscriptionId,
   workspaceId,
-}: Readonly<{ onClose: () => void; subscriptionId: string | null; workspaceId: string }>) {
+}: Readonly<{
+  fallbackFocus: () => HTMLElement | null
+  onClose: () => void
+  pendingDeletion: string | undefined
+  subscriptionId: string | null
+  workspaceId: string
+}>) {
   const { t } = useTranslation()
+  const { libraries } = useApp()
+  const formId = useId()
+  const headersErrorId = useId()
+  const addHeader = useRef<HTMLButtonElement>(null)
   const { createWebhook, updateWebhook } = useWebhookMutations(workspaceId)
   const [formDraft, setFormDraft] = useState<WebhookForm | null>(null)
-  const detailQuery = useQuery({
-    ...queries.getWebhookSubscriptionOptions({ path: { subscriptionId: subscriptionId ?? '' } }),
-    enabled: subscriptionId !== null,
-  })
-  const librariesQuery = useQuery({
-    ...queries.listCatalogLibrariesOptions({
-      path: { workspaceId },
-      query: { limit: 200, offset: 0 },
-    }),
-    enabled: subscriptionId === null,
-  })
   const editing = subscriptionId !== null
+  const detailQuery = useWebhookDetail(workspaceId, subscriptionId)
+  const deleting =
+    pendingDeletion ??
+    (detailQuery.data?.deletionPending ? detailQuery.data.displayName : undefined)
+  const chooseLibrary = !editing && formDraft?.scope === 'library'
+  const picker = useLibraryPicker(workspaceId, chooseLibrary)
   const detailPhase = screenPhase({
-    loading: editing && detailQuery.isLoading,
-    failed: editing && detailQuery.isError,
+    loading: editing && detailQuery.isFetching,
+    failed:
+      editing &&
+      (!detailQuery.isSuccess || !detailQuery.isFetchedAfterMount || detailQuery.isPaused),
   })
   const initialForm = useMemo<WebhookForm>(() => {
     const subscription = detailQuery.data
@@ -101,25 +117,49 @@ function WebhookEditor({
       ...emptyWebhookForm(),
       active: subscription.active,
       displayName: subscription.displayName,
-      eventTypes: subscription.eventTypes.filter((event): event is WebhookEventType =>
-        WEBHOOK_EVENT_TYPES.includes(event as WebhookEventType),
-      ),
+      eventTypes: subscription.eventTypes,
       libraryId: subscription.libraryId ?? '',
       scope: subscription.libraryId ? 'library' : 'workspace',
       targetUrl: subscription.targetUrl,
     }
   }, [detailQuery.data])
   const form = formDraft ?? initialForm
+  const mutation = editing ? updateWebhook : createWebhook
   const updateForm = (update: (current: WebhookForm) => WebhookForm) => {
+    if (mutation.isError) mutation.reset()
     setFormDraft((current) => update(current ?? initialForm))
   }
-  const pending = createWebhook.isPending || updateWebhook.isPending
+  const pending = mutation.isPending
+  const selectable = picker.options.some(({ value }) => value === form.libraryId)
+  const missingLibrary = chooseLibrary && form.libraryId && picker.query.isSuccess && !selectable
   const errors = validateWebhookForm(form, { requireSecret: !editing })
-  const valid = Object.keys(errors).length === 0
+  const changed =
+    !editing ||
+    form.displayName.trim() !== initialForm.displayName ||
+    form.targetUrl !== initialForm.targetUrl ||
+    form.active !== initialForm.active ||
+    form.eventTypes.length !== initialForm.eventTypes.length ||
+    form.eventTypes.some((event) => !initialForm.eventTypes.includes(event)) ||
+    Boolean(form.secret || form.customHeaders.length)
+  const valid =
+    !deleting &&
+    detailPhase === 'ready' &&
+    changed &&
+    !Object.keys(errors).length &&
+    (!chooseLibrary || (picker.ready && selectable))
+  const [visited, setVisited] = useState<Partial<Record<keyof WebhookFormErrors, boolean>>>({})
+  const invalid = (field: keyof WebhookFormErrors) => visited[field] && Boolean(errors[field])
+  const visit = (field: keyof WebhookFormErrors) =>
+    setVisited((seen) => ({ ...seen, [field]: true }))
 
-  const save = () => {
-    if (!valid) return
+  const save = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!valid || pending) return
     const headers = customHeadersBody(form.customHeaders)
+    const onSuccess = () => {
+      toast.success(t(editing ? 'admin.webhooks.updated' : 'admin.webhooks.created'))
+      onClose()
+    }
     if (editing && subscriptionId) {
       const body: UpdateSubscriptionRequest = {
         active: form.active,
@@ -129,16 +169,7 @@ function WebhookEditor({
         ...(form.secret ? { secret: form.secret } : {}),
         ...(headers ? { customHeaders: headers } : {}),
       }
-      updateWebhook.mutate(
-        { workspaceId, subscriptionId, body },
-        {
-          onSuccess: () => {
-            toast.success(t('admin.webhooks.updated'))
-            onClose()
-          },
-          onError: (error) => toast.error(errorMessage(error, t('admin.webhooks.updateFailed'))),
-        },
-      )
+      updateWebhook.mutate({ subscriptionId, body }, { onSuccess })
       return
     }
     const body: CreateSubscriptionRequest = {
@@ -149,43 +180,46 @@ function WebhookEditor({
       ...(form.scope === 'library' ? { libraryId: form.libraryId } : {}),
       ...(headers ? { customHeaders: headers } : {}),
     }
-    createWebhook.mutate(
-      { workspaceId, body },
-      {
-        onSuccess: () => {
-          toast.success(t('admin.webhooks.created'))
-          onClose()
-        },
-        onError: (error) => toast.error(errorMessage(error, t('admin.webhooks.createFailed'))),
-      },
-    )
+    createWebhook.mutate({ body }, { onSuccess })
   }
 
-  const toggleEvent = (eventType: WebhookEventType, checked: boolean) => {
-    updateForm((current) => ({
-      ...current,
-      eventTypes: checked
-        ? [...current.eventTypes, eventType]
-        : current.eventTypes.filter((event) => event !== eventType),
-    }))
+  if (deleting) {
+    return (
+      <Modal
+        open
+        onOpenChange={onClose}
+        fallbackFocus={fallbackFocus}
+        title={t('admin.webhooks.deletionPending')}
+        description={t('admin.webhooks.editBlocked', { name: deleting })}
+      />
+    )
   }
 
   return (
     <Modal
       open
-      onOpenChange={(open) => {
-        if (!open) onClose()
-      }}
-      title={editing ? t('common.edit') : t('common.create')}
-      description={t('admin.webhooksSubtitle')}
+      onOpenChange={onClose}
+      fallbackFocus={fallbackFocus}
+      dismissible={!pending}
+      title={t(editing ? 'admin.webhooks.editAction' : 'admin.webhooks.createAction')}
       wide
       footer={
         <>
-          <Button onClick={onClose}>{t('common.cancel')}</Button>
+          {mutation.isError && (
+            <span className="pui-field__error basis-full" role="alert">
+              {t(editing ? 'admin.webhooks.updateFailed' : 'admin.webhooks.createFailed')}
+            </span>
+          )}
+          <Button disabled={pending} onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
           <Button
-            variant="primary"
-            disabled={!valid || pending || (editing && detailQuery.isLoading)}
-            onClick={save}
+            type="submit"
+            form={formId}
+            variant="default"
+            disabled={!valid}
+            aria-disabled={pending}
+            aria-busy={pending}
           >
             {pending ? t('admin.saving') : t('common.save')}
           </Button>
@@ -194,285 +228,315 @@ function WebhookEditor({
     >
       {detailPhase === 'loading' && <LoadingState />}
       {detailPhase === 'error' && (
-        <div className="state-card state-card--error">
-          <AlertTriangle size={22} />
-          <div>
-            <strong>{t('admin.webhooks.detailFailed')}</strong>
-            <Button size="sm" onClick={() => void detailQuery.refetch()}>
-              {t('common.tryAgain')}
-            </Button>
-          </div>
-        </div>
+        <ErrorState
+          title={t('admin.webhooks.detailFailed')}
+          onRetry={() => void detailQuery.refetch()}
+          retrying={detailQuery.isFetching}
+        />
       )}
       {detailPhase === 'ready' && (
-        <div className="field-grid">
-          <label className="field">
-            <span>{t('common.name')}</span>
-            <input
-              className="input"
-              value={form.displayName}
-              maxLength={128}
-              onChange={(event) =>
-                updateForm((current) => ({ ...current, displayName: event.target.value }))
+        <form className="field-grid" id={formId} onSubmit={save} inert={pending}>
+          <TextField
+            label={t('common.name')}
+            value={form.displayName}
+            maxLength={128}
+            required
+            error={invalid('displayName') && t('admin.webhooks.nameInvalid')}
+            onBlur={() => visit('displayName')}
+            onChange={(event) =>
+              updateForm((current) => ({ ...current, displayName: event.target.value }))
+            }
+          />
+          <TextField
+            label={t('admin.targetUrl')}
+            type="url"
+            value={form.targetUrl}
+            required
+            error={invalid('targetUrl') && t('admin.webhooks.urlInvalid')}
+            onBlur={() => visit('targetUrl')}
+            onChange={(event) =>
+              updateForm((current) => ({ ...current, targetUrl: event.target.value }))
+            }
+          />
+          {editing ? (
+            <TextField
+              readOnly
+              label={t('common.scope')}
+              value={
+                form.scope === 'library'
+                  ? (libraries.find(({ id }) => id === form.libraryId)?.name ?? t('common.library'))
+                  : t('admin.webhooks.entireWorkspace')
               }
             />
-            {errors.displayName && (
-              <small className="field-error">{t('admin.webhooks.nameInvalid')}</small>
-            )}
-          </label>
-          <label className="field">
-            <span>{t('admin.targetUrl')}</span>
-            <input
-              className="input"
-              type="url"
-              value={form.targetUrl}
-              onChange={(event) =>
-                updateForm((current) => ({ ...current, targetUrl: event.target.value }))
-              }
-            />
-            {errors.targetUrl && (
-              <small className="field-error">{t('admin.webhooks.urlInvalid')}</small>
-            )}
-          </label>
-          <label className="field">
-            <span>{t('common.scope')}</span>
-            <select
-              className="input"
-              disabled={editing}
-              value={form.scope}
-              onChange={(event) =>
-                updateForm((current) => ({
-                  ...current,
-                  scope: event.target.value as WebhookForm['scope'],
-                  libraryId: '',
-                }))
-              }
-            >
-              <option value="workspace">{t('admin.webhooks.entireWorkspace')}</option>
-              <option value="library">{t('common.library')}</option>
-            </select>
-          </label>
-          {form.scope === 'library' && (
-            <label className="field">
-              <span>{t('common.library')}</span>
-              <select
-                className="input"
-                disabled={editing}
-                value={form.libraryId}
-                onChange={(event) =>
-                  updateForm((current) => ({ ...current, libraryId: event.target.value }))
-                }
-              >
-                <option value="">{t('admin.webhooks.selectLibrary')}</option>
-                {(librariesQuery.data?.items ?? []).map((library) => (
-                  <option key={library.id} value={library.id}>
-                    {library.displayName}
-                  </option>
-                ))}
-              </select>
-              {errors.libraryId && (
-                <small className="field-error">{t('admin.webhooks.libraryRequired')}</small>
+          ) : (
+            <Field label={t('common.scope')}>
+              {(control) => (
+                <Select<WebhookForm['scope']>
+                  {...control}
+                  value={form.scope}
+                  options={[
+                    { value: 'workspace', label: t('admin.webhooks.entireWorkspace') },
+                    { value: 'library', label: t('common.library') },
+                  ]}
+                  onValueChange={(scope) =>
+                    updateForm((current) => ({ ...current, scope, libraryId: '' }))
+                  }
+                />
               )}
-              {librariesQuery.data &&
-                librariesQuery.data.totalCount > librariesQuery.data.items.length && (
-                  <small className="aicfg-library-limit-warning">
-                    {t('admin.libraryPicker.partial', {
-                      shown: librariesQuery.data.items.length,
-                      total: librariesQuery.data.totalCount,
-                    })}
-                  </small>
-                )}
-            </label>
+            </Field>
           )}
-          {editing && (
-            <label className="field">
-              <span>{t('common.status')}</span>
-              <select
-                className="input"
-                value={form.active ? 'active' : 'paused'}
-                onChange={(event) =>
-                  updateForm((current) => ({ ...current, active: event.target.value === 'active' }))
+          {chooseLibrary &&
+            (picker.failed ? (
+              <ErrorState
+                title={t('admin.libraries.loadFailed')}
+                onRetry={() => void picker.query.refetch()}
+                retrying={picker.query.isFetching}
+              />
+            ) : !picker.complete ? (
+              <LoadingState />
+            ) : (
+              <Field
+                label={t('common.library')}
+                required
+                error={
+                  missingLibrary
+                    ? t('admin.access.libraryUnavailable')
+                    : invalid('libraryId') && t('admin.webhooks.libraryRequired')
                 }
               >
-                <option value="active">{t('common.active')}</option>
-                <option value="paused">{t('common.paused')}</option>
-              </select>
-            </label>
-          )}
-          <div className="field field--wide">
-            <span>{t('admin.eventTypes')}</span>
-            <div className="checkbox-row">
-              {WEBHOOK_EVENT_TYPES.map((eventType) => (
-                <label key={eventType}>
-                  <input
-                    type="checkbox"
-                    checked={form.eventTypes.includes(eventType)}
-                    onChange={(event) => toggleEvent(eventType, event.target.checked)}
+                {(control) => (
+                  <Select
+                    {...control}
+                    value={selectable ? form.libraryId : ''}
+                    disabled={!picker.options.length}
+                    pending={picker.query.isFetching}
+                    placeholder={
+                      picker.options.length
+                        ? t('admin.webhooks.selectLibrary')
+                        : t('shell.noLibraries')
+                    }
+                    options={picker.options}
+                    onBlur={() => visit('libraryId')}
+                    onValueChange={(libraryId) =>
+                      updateForm((current) => ({ ...current, libraryId }))
+                    }
                   />
-                  {webhookEventLabel(eventType, t)}
-                </label>
-              ))}
-            </div>
-            {errors.eventTypes && (
-              <small className="field-error">{t('admin.webhooks.eventRequired')}</small>
+                )}
+              </Field>
+            ))}
+          {editing && (
+            <Field label={t('common.status')}>
+              {(control) => (
+                <Select
+                  {...control}
+                  value={form.active ? 'active' : 'paused'}
+                  options={[
+                    { value: 'active', label: t('common.active') },
+                    { value: 'paused', label: t('common.paused') },
+                  ]}
+                  onValueChange={(state) =>
+                    updateForm((current) => ({ ...current, active: state === 'active' }))
+                  }
+                />
+              )}
+            </Field>
+          )}
+          <CheckboxGroup
+            className="field--wide"
+            label={t('admin.eventTypes')}
+            required
+            value={form.eventTypes}
+            options={WEBHOOK_EVENT_TYPES.map((value) => ({
+              value,
+              label: webhookEventLabel(value, t),
+            }))}
+            onBlur={() => visit('eventTypes')}
+            onValueChange={(eventTypes) => updateForm((current) => ({ ...current, eventTypes }))}
+            error={invalid('eventTypes') && t('admin.webhooks.eventRequired')}
+          />
+          <TextField
+            label={t('admin.secret')}
+            fieldClassName="field--wide"
+            type="password"
+            autoComplete="new-password"
+            value={form.secret}
+            required={!editing}
+            error={invalid('secret') && t('admin.webhooks.secretInvalid')}
+            onBlur={() => visit('secret')}
+            description={editing ? t('admin.webhooks.keepSecret') : t('admin.webhooks.secretHint')}
+            onChange={(event) =>
+              updateForm((current) => ({ ...current, secret: event.target.value }))
+            }
+          />
+          <fieldset
+            className="field--wide field-group"
+            aria-describedby={invalid('customHeaders') ? headersErrorId : undefined}
+          >
+            <legend>{t('admin.customHeaders')}</legend>
+            {editing && (
+              <div className="pui-field__description">{t('admin.webhooks.writeOnlyHeaders')}</div>
             )}
-          </div>
-          <label className="field field--wide">
-            <span>{t('admin.secret')}</span>
-            <input
-              className="input"
-              type="password"
-              value={form.secret}
-              placeholder={editing ? t('admin.writeOnly') : t('admin.webhooks.secretPlaceholder')}
-              onChange={(event) =>
-                updateForm((current) => ({ ...current, secret: event.target.value }))
-              }
-            />
-            {errors.secret && (
-              <small className="field-error">{t('admin.webhooks.secretInvalid')}</small>
-            )}
-          </label>
-          <div className="field field--wide">
-            <span>{t('admin.customHeaders')}</span>
             {form.customHeaders.map((header) => (
-              <div className="header-editor" key={header.id}>
-                <input
-                  aria-label={t('admin.webhooks.headerName')}
-                  className="input"
-                  value={header.name}
-                  onChange={(event) =>
-                    updateForm((current) => ({
-                      ...current,
-                      customHeaders: current.customHeaders.map((candidate) =>
-                        candidate.id === header.id
-                          ? { ...candidate, name: event.target.value }
-                          : candidate,
-                      ),
-                    }))
-                  }
-                />
-                <input
-                  aria-label={t('admin.webhooks.headerValue')}
-                  className="input"
-                  value={header.value}
-                  onChange={(event) =>
-                    updateForm((current) => ({
-                      ...current,
-                      customHeaders: current.customHeaders.map((candidate) =>
-                        candidate.id === header.id
-                          ? { ...candidate, value: event.target.value }
-                          : candidate,
-                      ),
-                    }))
-                  }
-                />
+              <div
+                className="header-editor"
+                key={header.id}
+                onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget)) visit('customHeaders')
+                }}
+              >
+                {(['name', 'value'] as const).map((field) => (
+                  <TextField
+                    key={field}
+                    label={
+                      field === 'name'
+                        ? t('admin.webhooks.headerName')
+                        : t('admin.webhooks.headerValue')
+                    }
+                    value={header[field]}
+                    autoFocus={field === 'name'}
+                    autoComplete="off"
+                    aria-invalid={invalid('customHeaders') && !header[field].trim()}
+                    onChange={(event) =>
+                      updateForm((current) => ({
+                        ...current,
+                        customHeaders: current.customHeaders.map((candidate) =>
+                          candidate.id === header.id
+                            ? { ...candidate, [field]: event.target.value }
+                            : candidate,
+                        ),
+                      }))
+                    }
+                  />
+                ))}
                 <Button
                   size="sm"
-                  onClick={() =>
+                  onClick={() => {
                     updateForm((current) => ({
                       ...current,
                       customHeaders: current.customHeaders.filter(
                         (candidate) => candidate.id !== header.id,
                       ),
                     }))
-                  }
+                    addHeader.current?.focus()
+                  }}
                 >
                   {t('common.delete')}
                 </Button>
               </div>
             ))}
             <Button
+              ref={addHeader}
               size="sm"
               disabled={form.customHeaders.length >= 32}
-              onClick={() =>
+              onClick={() => {
+                const id = crypto.randomUUID()
                 updateForm((current) => ({
                   ...current,
-                  customHeaders: [
-                    ...current.customHeaders,
-                    { id: headerId(), name: '', value: '' },
-                  ],
+                  customHeaders: [...current.customHeaders, { id, name: '', value: '' }],
                 }))
-              }
+              }}
             >
               <Plus size={13} />
-              {t('admin.add')}
+              {t('admin.webhooks.addHeader')}
             </Button>
-            {errors.customHeaders && (
-              <small className="field-error">{t('admin.webhooks.headersInvalid')}</small>
+            {invalid('customHeaders') && (
+              <div className="pui-field__error" role="alert" id={headersErrorId}>
+                {t('admin.webhooks.headersInvalid')}
+              </div>
             )}
-            <small>{t('admin.webhooks.writeOnlyHeaders')}</small>
-          </div>
-        </div>
+          </fieldset>
+        </form>
       )}
     </Modal>
   )
 }
 
 function DeliveryDrawer({
+  fallbackFocus,
   onClose,
   subscription,
-}: Readonly<{ onClose: () => void; subscription: SubscriptionResponse }>) {
+}: Readonly<{
+  fallbackFocus: () => HTMLElement | null
+  onClose: () => void
+  subscription: SubscriptionResponse
+}>) {
   const { t } = useTranslation()
   const { locale } = useApp()
   const [state, setState] = useState<DeliveryState | 'all'>('all')
+  const [pageSize, setPageSize] = useState(DEFAULT_GRID_PAGE_SIZE)
+  const { cursor, navigation } = useGridCursor(JSON.stringify([subscription.id, state, pageSize]))
   const attemptsQuery = useQuery({
     ...queries.listWebhookDeliveryAttemptsOptions({
       path: { subscriptionId: subscription.id },
-      query: { limit: 200, ...(state === 'all' ? {} : { state }) },
+      query: { limit: pageSize, ...(cursor && { cursor }), ...(state === 'all' ? {} : { state }) },
     }),
-    placeholderData: keepPreviousData,
     select: (page) => ({ ...page, items: page.items.map(mapWebhookDelivery) }),
   })
   const attempts = attemptsQuery.data?.items ?? []
+  const page = navigation(attempts.length, attemptsQuery.data?.nextCursor)
   const deliveriesPhase = screenPhase({
     loading: attemptsQuery.isLoading,
-    failed: attemptsQuery.isError,
+    failed: attemptsQuery.isError || attemptsQuery.isPaused,
     empty: attempts.length === 0,
   })
 
   return (
     <Drawer
       open
-      onOpenChange={(open) => {
-        if (!open) onClose()
-      }}
+      onOpenChange={onClose}
+      fallbackFocus={fallbackFocus}
       title={`${t('admin.deliveries')} · ${subscription.displayName}`}
+      footer={
+        <GridPagination
+          {...page}
+          label={t('admin.deliveries')}
+          total={null}
+          pageSize={pageSize}
+          pageSizeOptions={GRID_PAGE_SIZES}
+          onPageSize={setPageSize}
+          pending={attemptsQuery.isFetching}
+        />
+      }
     >
-      <div className="toolbar">
-        <select
-          className="input"
+      <div className="toolbar delivery-filters">
+        <Select<typeof state>
+          aria-label={t('common.status')}
           value={state}
-          onChange={(event) => setState(event.target.value as DeliveryState | 'all')}
-        >
-          <option value="all">{t('common.all')}</option>
-          {DELIVERY_STATES.map((deliveryState) => (
-            <option key={deliveryState} value={deliveryState}>
-              {deliveryStateLabel(deliveryState, t)}
-            </option>
-          ))}
-        </select>
-        <Button
-          size="icon"
-          aria-label={t('common.refresh')}
-          onClick={() => void attemptsQuery.refetch()}
+          options={[
+            { value: 'all', label: t('common.all') },
+            ...DELIVERY_STATES.map((value) => ({ value, label: deliveryStateLabel(value, t) })),
+          ]}
+          onValueChange={setState}
+        />
+        <IconButton
+          label={t('common.refresh')}
+          aria-disabled={attemptsQuery.isFetching}
+          aria-busy={attemptsQuery.isFetching}
+          onClick={() => !attemptsQuery.isFetching && void attemptsQuery.refetch()}
         >
           <RefreshCw size={14} />
-        </Button>
+        </IconButton>
+        {deliveriesPhase === 'ready' && (page.canPrevious || page.canNext) && (
+          <span className="data-grid__count" aria-live="polite">
+            <GridCount total={null} shown={page.shown} />
+          </span>
+        )}
       </div>
       {deliveriesPhase === 'loading' && <LoadingState />}
       {deliveriesPhase === 'error' && (
-        <div className="state-card state-card--error">
-          <AlertTriangle size={22} />
-          <strong>{t('admin.webhooks.deliveriesFailed')}</strong>
-        </div>
+        <ErrorState
+          title={t('admin.webhooks.deliveriesFailed')}
+          onRetry={() => void attemptsQuery.refetch()}
+          retrying={attemptsQuery.isFetching}
+        />
       )}
       {deliveriesPhase === 'empty' && (
-        <div className="state-card state-card--stacked aicfg-empty-state">
-          <SearchX size={26} />
-          <div>
-            <strong>{t('admin.webhooks.noDeliveries')}</strong>
-          </div>
-        </div>
+        <NoticeState
+          icon={<SearchX size={26} aria-hidden="true" />}
+          title={t(
+            state === 'all' ? 'admin.webhooks.noDeliveries' : 'admin.webhooks.noMatchingDeliveries',
+          )}
+        />
       )}
       {deliveriesPhase === 'ready' && (
         <div className="delivery-list">
@@ -480,19 +544,32 @@ function DeliveryDrawer({
             <article key={delivery.id}>
               <div>
                 <strong>{webhookEventLabel(delivery.eventType, t)}</strong>
-                <small>{t('admin.webhooks.attempt', { number: delivery.attemptNumber })}</small>
+                <small>
+                  <span>{t('admin.webhooks.attempt', { number: delivery.attemptNumber })}</span>
+                  <time dateTime={delivery.createdAt}>
+                    {formatDate(delivery.createdAt, locale, {
+                      dateStyle: 'short',
+                      timeStyle: 'short',
+                    })}
+                  </time>
+                </small>
               </div>
-              <Badge tone={deliveryTone(delivery.deliveryState)}>
-                {deliveryStateLabel(delivery.deliveryState, t)}
-              </Badge>
-              <span>{delivery.responseStatus ? `HTTP ${delivery.responseStatus}` : '—'}</span>
-              <time>{formatRelative(delivery.createdAt, locale, t('common.justNow'))}</time>
-              {delivery.errorMessage && (
+              <div className="delivery-result">
+                <Badge tone={deliveryTone(delivery.deliveryState)}>
+                  {deliveryStateLabel(delivery.deliveryState, t)}
+                </Badge>
+                {delivery.responseStatus ? <small>HTTP {delivery.responseStatus}</small> : null}
+              </div>
+              {(delivery.errorMessage || delivery.nextAttemptAt) && (
                 <p>
                   {delivery.errorMessage}
-                  {delivery.nextAttemptAt
-                    ? ` · ${t('admin.webhooks.nextRetry', { time: formatRelative(delivery.nextAttemptAt, locale, t('common.justNow')) })}`
-                    : ''}
+                  {delivery.nextAttemptAt && (
+                    <time dateTime={delivery.nextAttemptAt}>
+                      {t('admin.webhooks.nextRetry', {
+                        time: formatDate(delivery.nextAttemptAt, locale),
+                      })}
+                    </time>
+                  )}
                 </p>
               )}
             </article>
@@ -504,70 +581,183 @@ function DeliveryDrawer({
 }
 
 export default function WebhooksAdmin() {
+  const { activeWorkspace } = useApp()
+  return <WorkspaceWebhooks key={activeWorkspace?.id} />
+}
+
+type WebhookRow = SubscriptionResponse & {
+  status: WebhookStatus
+  scopeValue: string
+  scopeLabel: string
+  scopeUnnamed?: boolean
+  events: string
+}
+
+function WorkspaceWebhooks() {
   const { t } = useTranslation()
   const adminBreadcrumb = useAdminBreadcrumb()
-  const { activeWorkspace, locale } = useApp()
+  const { activeWorkspace, libraries, locale } = useApp()
   const workspaceId = activeWorkspace?.id ?? ''
-  const { deleteWebhook } = useWebhookMutations(workspaceId)
-  // Either a subscription id or the literal 'new'; both are strings, so the
-  // union collapsed and the discriminant lived only in the reader's head.
+  const { deleteWebhook, deletions } = useWebhookDeletion(workspaceId)
   const [editor, setEditor] = useState<string | null>(null)
   const [deliveries, setDeliveries] = useState<SubscriptionResponse | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<SubscriptionResponse | null>(null)
-  const [drainingIds, setDrainingIds] = useState<Set<string>>(() => new Set())
-  const [search, setSearch] = useState('')
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'paused' | 'draining'>('all')
-  const subscriptionsQuery = useQuery({
-    ...queries.listWebhookSubscriptionsOptions({ path: { workspaceId }, query: { limit: 200 } }),
-    enabled: Boolean(workspaceId),
-    placeholderData: keepPreviousData,
-  })
-  const subscriptions = useMemo(
+  const [deleteTarget, setDeleteTarget] = useState<WebhookRow | null>(null)
+  const retrying = deleteTarget?.status === 'pending'
+  const createRef = useRef<HTMLButtonElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const deletingRow = useRef<HTMLTableRowElement | null>(null)
+  const focusList = () => searchRef.current ?? createRef.current
+  const grid = useDataGridState()
+  const subscriptionsQuery = useWebhookSubscriptions(workspaceId)
+  const shellLibraryNames = useMemo(
+    () => new Map(libraries.map((library) => [library.id, library.name])),
+    [libraries],
+  )
+  const scopedLibraries = useMemo(
     () => subscriptionsQuery.data?.items ?? [],
     [subscriptionsQuery.data],
   )
-  const filtered = useMemo(
-    () =>
-      subscriptions.filter((subscription) => {
-        const draining = drainingIds.has(subscription.id)
-        const status = webhookStatus(draining, subscription.active)
-        return (
-          (statusFilter === 'all' || status === statusFilter) &&
-          subscription.displayName.toLowerCase().includes(search.trim().toLowerCase())
-        )
-      }),
-    [drainingIds, search, statusFilter, subscriptions],
+  const shellNameCounts = new Map<string, Set<string>>()
+  for (const hook of scopedLibraries) {
+    const name = hook.libraryId ? shellLibraryNames.get(hook.libraryId) : undefined
+    if (name && hook.libraryId) {
+      const ids = shellNameCounts.get(name) ?? new Set<string>()
+      ids.add(hook.libraryId)
+      shellNameCounts.set(name, ids)
+    }
+  }
+  // The shell carries a bounded sample. Read the authorised catalog only when
+  // it cannot name a scoped library or when those names collide, so scope
+  // labels stay complete and distinguishable without a request in the ordinary
+  // case.
+  const unknownLibrary = scopedLibraries.some(
+    (hook) => hook.libraryId && !shellLibraryNames.has(hook.libraryId),
   )
-  const listPhase = screenPhase({
-    loading: subscriptionsQuery.isLoading,
-    failed: subscriptionsQuery.isError,
-  })
-  const listState = webhookListState(subscriptions.length, filtered.length)
+  const duplicateShellName = [...shellNameCounts.values()].some((ids) => ids.size > 1)
+  const libraryCatalog = useLibraryPicker(workspaceId, unknownLibrary || duplicateShellName)
+  const libraryDetails = useMemo(() => {
+    const details = new Map<string, { name: string; slug?: string }>()
+    for (const [id, name] of shellLibraryNames) details.set(id, { name })
+    if (!libraryCatalog.failed) {
+      for (const [id, { displayName, slug }] of libraryCatalog.details) {
+        details.set(id, { name: displayName, slug })
+      }
+    }
+    return details
+  }, [shellLibraryNames, libraryCatalog.failed, libraryCatalog.details])
+  const subscriptions = useMemo<WebhookRow[]>(() => {
+    const rows = scopedLibraries.map((hook) => {
+      const detail = hook.libraryId ? libraryDetails.get(hook.libraryId) : undefined
+      return {
+        ...hook,
+        status: webhookStatus(hook, deletions[hook.id]),
+        scopeValue: hook.libraryId ?? workspaceId,
+        scopeName: hook.libraryId
+          ? (detail?.name ?? t('common.library'))
+          : (activeWorkspace?.name ?? t('admin.webhooks.entireWorkspace')),
+        scopeUnnamed: Boolean(hook.libraryId && !detail?.name),
+        scopeSlug: hook.libraryId ? detail?.slug : undefined,
+        events: hook.eventTypes.map((event) => webhookEventLabel(event, t)).join(', '),
+      }
+    })
+    const nameCounts = new Map<string, Set<string>>()
+    for (const row of rows) {
+      const scopes = nameCounts.get(row.scopeName) ?? new Set<string>()
+      scopes.add(`${row.libraryId ? 'library' : 'workspace'}:${row.scopeValue}`)
+      nameCounts.set(row.scopeName, scopes)
+    }
+    return rows.map(({ scopeName, scopeSlug, scopeUnnamed, ...row }) => ({
+      ...row,
+      // A repeated name never merges two scopes: the allowed slug separates
+      // named duplicates, and an unnamed library always shows its known
+      // subscription id so the registry and filter never collapse it into the
+      // generic "Library" label.
+      scopeLabel: scopeUnnamed
+        ? `${scopeName} · ${row.scopeValue}`
+        : (nameCounts.get(scopeName)?.size ?? 0) > 1
+          ? `${scopeName} · ${scopeSlug ?? row.scopeValue}`
+          : scopeName,
+    }))
+  }, [scopedLibraries, deletions, workspaceId, libraryDetails, activeWorkspace, t])
+  const columns = useMemo<GridColumn<WebhookRow>[]>(
+    () => [
+      {
+        id: 'name',
+        label: t('common.name'),
+        value: (hook) => hook.displayName,
+        searchText: (hook) => `${hook.displayName} ${hook.targetUrl}`,
+        cell: (hook) => (
+          <div className="cell-title">
+            <GridRowOpen
+              label={`${t('admin.deliveries')} · ${hook.displayName}`}
+              hint={t('admin.deliveries')}
+              onOpen={() => setDeliveries(hook)}
+            >
+              <History size={15} aria-hidden="true" />
+              <strong>{hook.displayName}</strong>
+            </GridRowOpen>
+            <a className="webhook-url" href={hook.targetUrl} target="_blank" rel="noreferrer">
+              {hook.targetUrl}
+              <ExternalLink size={12} aria-hidden="true" />
+            </a>
+          </div>
+        ),
+      },
+      {
+        id: 'status',
+        label: t('common.status'),
+        value: (hook) => hook.status,
+        displayText: (hook) => t(WEBHOOK_STATUS_LABEL_KEY[hook.status]),
+        sortValue: (hook) => t(WEBHOOK_STATUS_LABEL_KEY[hook.status]),
+        cell: (hook) => (
+          <Badge tone={WEBHOOK_STATUS_TONE[hook.status]}>
+            {t(WEBHOOK_STATUS_LABEL_KEY[hook.status])}
+          </Badge>
+        ),
+      },
+      { id: 'events', label: t('admin.eventTypes'), value: (hook) => hook.events },
+      {
+        id: 'scope',
+        label: t('common.scope'),
+        value: (hook) => hook.scopeValue,
+        displayText: (hook) => hook.scopeLabel,
+        sortValue: (hook) => hook.scopeLabel,
+      },
+      {
+        id: 'created',
+        label: t('common.created'),
+        value: (hook) => Date.parse(hook.createdAt),
+        displayText: (hook) => formatDate(hook.createdAt, locale, { dateStyle: 'medium' }),
+      },
+    ],
+    [locale, t],
+  )
 
+  const confirmDelete = (hook: WebhookRow, row: HTMLTableRowElement | null = null) => {
+    deleteWebhook.reset()
+    deletingRow.current = row
+    setDeleteTarget(hook)
+  }
   const remove = () => {
-    if (!deleteTarget) return
+    if (!deleteTarget || deleteWebhook.isPending) return
     const target = deleteTarget
+    const notification = `webhook-delete-${target.id}`
     deleteWebhook.mutate(
       {
-        workspaceId,
         subscriptionId: target.id,
         onDraining: () => {
-          setDrainingIds((current) => new Set(current).add(target.id))
+          // The action column is now empty. Keep the name and status in view.
+          deletingRow.current?.scrollIntoView?.({ inline: 'start', block: 'nearest' })
           setDeleteTarget(null)
-          toast.warning(t('admin.draining'))
+          if (!retrying) toast.warning(t('admin.draining'), { id: notification })
         },
       },
       {
         onSuccess: () => {
-          setDrainingIds((current) => {
-            const next = new Set(current)
-            next.delete(target.id)
-            return next
-          })
           setDeleteTarget(null)
-          toast.success(t('admin.webhooks.deleted'))
+          toast.success(t('admin.webhooks.deleted'), { id: notification })
         },
-        onError: (error) => toast.error(errorMessage(error, t('admin.webhooks.deleteFailed'))),
+        onError: () => toast.dismiss(notification),
       },
     )
   }
@@ -575,173 +765,140 @@ export default function WebhooksAdmin() {
   if (!workspaceId) {
     return (
       <div>
-        <PageHeader
-          eyebrow={adminBreadcrumb}
-          title={t('admin.webhooksTitle')}
-          description={t('admin.webhooksSubtitle')}
+        <PageHeader eyebrow={adminBreadcrumb} title={t('admin.webhooksTitle')} />
+        <NoticeState
+          icon={<Building2 size={26} aria-hidden="true" />}
+          title={t('admin.webhooks.workspaceRequired')}
         />
-        <div className="state-card state-card--stacked">
-          <Building2 size={26} />
-          <div>
-            <strong>{t('admin.webhooks.workspaceRequired')}</strong>
-          </div>
-        </div>
       </div>
     )
   }
 
   return (
-    <div className="aicfg-readable-labels">
+    <div className="table-page">
       <PageHeader
         eyebrow={adminBreadcrumb}
         title={t('admin.webhooksTitle')}
-        description={t('admin.webhooksSubtitle')}
         actions={
-          <Button variant="primary" onClick={() => setEditor('new')}>
+          <Button ref={createRef} variant="default" onClick={() => setEditor('new')}>
             <Plus size={15} />
-            {t('common.create')}
+            {t('admin.webhooks.createAction')}
           </Button>
         }
       />
-      {listPhase === 'loading' && <LoadingState />}
-      {listPhase === 'error' && (
-        <ErrorState
-          title={t('admin.webhooks.loadFailed')}
-          onRetry={() => void subscriptionsQuery.refetch()}
-          retrying={subscriptionsQuery.isFetching}
-        />
-      )}
-      {listPhase === 'ready' && (
-        <>
-          <div className="toolbar">
-            <SearchBox value={search} onChange={setSearch} />
-            <select
-              className="input compact-input"
-              value={statusFilter}
-              onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}
-            >
-              <option value="all">{t('common.all')}</option>
-              <option value="active">{t('common.active')}</option>
-              <option value="paused">{t('common.paused')}</option>
-              <option value="draining">{t('admin.draining')}</option>
-            </select>
-          </div>
-          {listState === 'no-webhooks' && (
-            <div className="state-card state-card--stacked aicfg-empty-state">
-              <WebhookIcon size={28} />
-              <div>
-                <strong>{t('admin.webhooks.emptyTitle')}</strong>
-                <p>{t('admin.webhooks.emptyDescription')}</p>
-                <Button variant="primary" onClick={() => setEditor('new')}>
-                  <Plus size={14} />
-                  {t('admin.webhooks.createAction')}
-                </Button>
-              </div>
-            </div>
-          )}
-          {listState === 'no-matches' && (
-            <div className="state-card state-card--stacked aicfg-empty-state">
-              <SearchX size={26} />
-              <div>
-                <strong>{t('admin.webhooks.noMatches')}</strong>
-                <p>{t('admin.webhooks.noMatchesDescription')}</p>
-              </div>
-            </div>
-          )}
-          {listState === 'ready' && (
-            <div className="webhook-grid">
-              {filtered.map((hook) => {
-                const draining = drainingIds.has(hook.id)
-                const status = webhookStatus(draining, hook.active)
+      {subscriptionsQuery.isSuccess &&
+        subscriptions
+          .filter((hook) => deletions[hook.id] === 'interrupted')
+          .map((hook) => (
+            <ErrorState
+              key={hook.id}
+              title={t('admin.webhooks.deleteInterrupted', { name: hook.displayName })}
+              retryLabel={
+                <>
+                  {t('admin.webhooks.retryDelete')}{' '}
+                  <span className="sr-only">{`· ${hook.displayName}`}</span>
+                </>
+              }
+              onRetry={() => confirmDelete(hook)}
+              retrying={deleteWebhook.isPending}
+            />
+          ))}
+      <DataGrid
+        rows={subscriptions}
+        rowId={(hook) => hook.id}
+        columns={columns}
+        serviceColumns={[
+          {
+            id: 'actions',
+            label: t('common.actions'),
+            align: 'end',
+            cell: (hook) => {
+              if (deletions[hook.id]) return null
+              if (hook.deletionPending) {
                 return (
-                  <Panel className="webhook-card" key={hook.id}>
-                    <header>
-                      <span>
-                        <WebhookIcon size={18} />
-                      </span>
-                      <div>
-                        <strong>{hook.displayName}</strong>
-                        <a href={hook.targetUrl} target="_blank" rel="noreferrer">
-                          {hook.targetUrl}
-                          <ExternalLink size={11} />
-                        </a>
-                      </div>
-                      <Badge tone={WEBHOOK_STATUS_TONE[status]}>
-                        {t(WEBHOOK_STATUS_LABEL_KEY[status])}
-                      </Badge>
-                    </header>
-                    <div className="webhook-events">
-                      {hook.eventTypes.map((event) => (
-                        <Badge key={event}>{webhookEventLabel(event, t)}</Badge>
-                      ))}
-                    </div>
-                    <dl>
-                      <div>
-                        <dt>{t('common.scope')}</dt>
-                        <dd>{hook.libraryId ? t('common.library') : activeWorkspace?.name}</dd>
-                      </div>
-                      <div>
-                        <dt>{t('common.created')}</dt>
-                        <dd>{formatRelative(hook.createdAt, locale, t('common.justNow'))}</dd>
-                      </div>
-                    </dl>
-                    <footer>
-                      <Button size="sm" onClick={() => setDeliveries(hook)}>
-                        {t('admin.deliveries')}
-                      </Button>
-                      <Button size="sm" disabled={draining} onClick={() => setEditor(hook.id)}>
-                        {t('common.edit')}
-                      </Button>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        disabled={draining || deleteWebhook.isPending}
-                        aria-label={t('common.delete')}
-                        onClick={() => setDeleteTarget(hook)}
-                      >
-                        <Trash2 size={15} />
-                      </Button>
-                    </footer>
-                  </Panel>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={deleteWebhook.isPending}
+                    aria-label={`${t('admin.webhooks.retryDelete')} · ${hook.displayName}`}
+                    onClick={(event) => confirmDelete(hook, event.currentTarget.closest('tr'))}
+                  >
+                    {t('admin.webhooks.retryDelete')}
+                  </Button>
                 )
-              })}
-            </div>
-          )}
-        </>
-      )}
+              }
+              return (
+                <>
+                  <IconButton
+                    label={`${t('common.edit')} · ${hook.displayName}`}
+                    onClick={() => setEditor(hook.id)}
+                  >
+                    <Pencil size={15} />
+                  </IconButton>
+                  <IconButton
+                    label={`${t('common.delete')} · ${hook.displayName}`}
+                    disabled={deleteWebhook.isPending}
+                    onClick={(event) => confirmDelete(hook, event.currentTarget.closest('tr'))}
+                  >
+                    <Trash2 size={15} />
+                  </IconButton>
+                </>
+              )
+            },
+          },
+        ]}
+        onOpenRow={setDeliveries}
+        state={grid.state}
+        onStateChange={grid.setState}
+        ariaLabel={t('admin.webhooksTitle')}
+        searchPlaceholder={t('admin.webhooks.searchPlaceholder')}
+        searchRef={searchRef}
+        emptyText={t('admin.webhooks.emptyTitle')}
+        emptyDescription={t('admin.webhooks.emptyDescription')}
+        noMatchText={t('admin.webhooks.noMatches')}
+        pending={subscriptionsQuery.isPending}
+        {...(subscriptionsQuery.isError
+          ? {
+              errorText: t('admin.webhooks.loadFailed'),
+              onRetry: () => void subscriptionsQuery.refetch(),
+            }
+          : {})}
+      />
       {editor && (
         <WebhookEditor
+          fallbackFocus={focusList}
+          pendingDeletion={
+            subscriptions.find((hook) => hook.id === editor && hook.deletionPending)?.displayName
+          }
           workspaceId={workspaceId}
           subscriptionId={editor === 'new' ? null : editor}
           onClose={() => setEditor(null)}
         />
       )}
       {deliveries && (
-        <DeliveryDrawer subscription={deliveries} onClose={() => setDeliveries(null)} />
+        <DeliveryDrawer
+          fallbackFocus={focusList}
+          subscription={deliveries}
+          onClose={() => setDeliveries(null)}
+        />
       )}
-      <Modal
-        open={deleteTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null)
-        }}
-        title={t('admin.webhooks.deleteTitle')}
-        description={t('admin.webhooks.deleteDescription', {
-          name: deleteTarget?.displayName ?? '',
-        })}
-        footer={
-          <>
-            <Button onClick={() => setDeleteTarget(null)}>{t('common.cancel')}</Button>
-            <Button variant="danger" disabled={deleteWebhook.isPending} onClick={remove}>
-              {t('common.delete')}
-            </Button>
-          </>
-        }
-      >
-        <div className="inline-alert">
-          <AlertTriangle size={15} />
-          {t('admin.webhooks.deleteDrainingNote')}
-        </div>
-      </Modal>
+      {deleteTarget && (
+        <ConfirmDialog
+          label={t('admin.webhooks.deleteTitle')}
+          action={retrying ? t('admin.webhooks.retryDelete') : t('common.delete')}
+          description={t(
+            retrying ? 'admin.webhooks.retryDescription' : 'admin.webhooks.deleteDescription',
+            { name: deleteTarget.displayName },
+          )}
+          pending={deleteWebhook.isPending}
+          error={deleteWebhook.isError ? t('admin.webhooks.deleteFailed') : undefined}
+          fallbackFocus={() =>
+            subscriptions.length > 1 ? (searchRef.current ?? createRef.current) : createRef.current
+          }
+          onClose={() => setDeleteTarget(null)}
+          onConfirm={remove}
+        />
+      )}
     </div>
   )
 }

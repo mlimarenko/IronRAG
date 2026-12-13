@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { isOperation } from './api'
+import { adminApi } from '@/shared/api'
+import type { ModelCatalogEntryResponse } from '@/shared/api/generated'
+import { fetchBindingModelCard, isOperation } from './api'
 import { scopeBody } from './utils'
 
 describe('AI admin query invalidation', () => {
@@ -31,5 +33,43 @@ describe('AI admin scope requests', () => {
       workspaceId: 'workspace-1',
       libraryId: 'library-1',
     })
+  })
+})
+
+describe('binding model card reads', () => {
+  const identity = { modelId: 'model-1', providerCatalogId: 'provider-1', modelName: 'Model One' }
+  const card: ModelCatalogEntryResponse = {
+    id: identity.modelId,
+    providerCatalogId: identity.providerCatalogId,
+    modelName: identity.modelName,
+    lifecycleState: 'active',
+    allowedBindingPurposes: ['agent'],
+    availabilityState: 'available',
+    availableAccountIds: [],
+    metadataJson: {},
+    contextWindow: 131072,
+    maxOutputTokens: 8192,
+    pricing: {
+      currencyCode: 'USD',
+      inputPricePer1m: '0',
+      cachedInputPricePer1m: null,
+      cacheWriteInputPricePer1m: null,
+      outputPricePer1m: '2',
+    },
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('returns the card only when it describes the selected identity', async () => {
+    const getModel = vi.spyOn(adminApi, 'getModel').mockResolvedValue(card)
+    await expect(fetchBindingModelCard(identity)).resolves.toMatchObject({
+      lifecycleState: 'active',
+      purposes: ['agent'],
+    })
+
+    getModel.mockResolvedValue({ ...card, id: 'model-2' })
+    await expect(fetchBindingModelCard(identity)).resolves.toBeNull()
   })
 })

@@ -1,3 +1,4 @@
+use ironrag_contracts::documents::ReplacementIdentity;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -10,7 +11,11 @@ use super::{
 use crate::infra::repositories::content_mutation_repository::{
     self, ContentMutationRow, NewContentMutationItem,
 };
-use crate::infra::repositories::content_revision_repository;
+use crate::infra::repositories::{content_revision_repository, ingest_repository};
+use crate::services::ingest::service::INGEST_STAGE_EXTRACT_CONTENT;
+use crate::shared::extraction::html_main_content::{
+    HTML_EXTRACTION_KIND, matches_html_capture_source,
+};
 
 /// Duplicate skips remain owned by discovery and never acquire a revision or
 /// payload/readability authority. The caller retains commit ownership.
@@ -123,7 +128,7 @@ pub async fn admit_web_capture_materialization_with_failpoint(
     request: &WebCaptureMaterializationAdmissionRequest,
     failpoint: Option<AdmissionFailpoint>,
 ) -> Result<AdmissionOutcome<WebCaptureMaterializationAdmissionBundle>, AdmissionError> {
-    let replacement = request.replacement.clone().normalize()?;
+    let mut replacement = request.replacement.clone().normalize()?;
     if replacement.source_uri.as_deref() != Some(request.final_url.as_str()) {
         return Err(AdmissionError::InvariantViolation(
             "web snapshot source URI differs from final URL",
@@ -148,6 +153,15 @@ pub async fn admit_web_capture_materialization_with_failpoint(
     )
     .await?;
     let target = if let Some(identity) = original.as_ref() {
+        // The title is derived from the snapshot, not supplied by the caller.
+        // A replay verifies the same source but keeps the title first admitted.
+        replacement.title = identity
+            .get("replacement")
+            .and_then(|replacement| replacement.get("title"))
+            .map(|title| serde_json::from_value(title.clone()))
+            .transpose()
+            .map_err(|_| AdmissionError::InvariantViolation("invalid admitted web title"))?
+            .ok_or(AdmissionError::InvariantViolation("missing admitted web title"))?;
         replay_target(identity)?
     } else {
         ensure_open_web_parent(&parent.mutation_state, &run_state)?;
@@ -160,7 +174,8 @@ pub async fn admit_web_capture_materialization_with_failpoint(
         }
         let document_id: Option<Uuid> = sqlx::query_scalar(
             "select id from content_document where workspace_id = $1 and library_id = $2
-             and external_key = $3 and document_state = 'active' and deleted_at is null for update",
+             and external_key = $3 and document_state = 'active' and deleted_at is null
+             for no key update",
         )
         .bind(request.workspace_id)
         .bind(request.library_id)
@@ -187,7 +202,7 @@ pub async fn admit_web_capture_materialization_with_failpoint(
         target,
         revision: Some(RevisionAdmission {
             content_source_kind: "web_page".to_owned(),
-            replacement,
+            replacement: replacement.clone(),
             visibility_intent_id: None,
             base_revision_id: None,
             storage_key: Some(request.storage_key.clone()),
@@ -196,9 +211,15 @@ pub async fn admit_web_capture_materialization_with_failpoint(
         priority: request.priority,
         enrichment_scope: None,
     };
-    let outcome =
-        super::content::admit_content_in_transaction(&mut transaction, &content_request, failpoint)
-            .await?;
+    // Only the owner of the outer transaction can fail immediately before commit.
+    let child_failpoint = failpoint.filter(|point| *point != AdmissionFailpoint::BeforeCommit);
+    let outcome = super::content::admit_content_in_transaction(
+        &mut transaction,
+        &content_request,
+        super::AdmissionSource::Direct,
+        child_failpoint,
+    )
+    .await?;
     let replayed = matches!(outcome, AdmissionOutcome::Replayed(_));
     let bundle = outcome.into_bundle();
     ensure_materialization_owner(&bundle, request, parent_operation_id)?;
@@ -206,7 +227,7 @@ pub async fn admit_web_capture_materialization_with_failpoint(
         .revision
         .as_ref()
         .ok_or(AdmissionError::InvariantViolation("web child revision missing"))?;
-    ensure_materialization_revision_matches(revision, request)?;
+    ensure_materialization_revision_matches(revision, request, &replacement)?;
     let projection = sqlx::query_as::<_, MaterializationRevisionProjectionRow>(
         "select revision_id, workspace_id, library_id, document_id, revision_number,
                 revision_state, revision_kind, storage_ref, source_uri, document_hint,
@@ -230,6 +251,27 @@ pub async fn admit_web_capture_materialization_with_failpoint(
         )?;
     } else {
         ensure_revision_projection_is_pending(&projection)?;
+        if let Some(unit) = &request.admitted_html {
+            if unit.stage_name != INGEST_STAGE_EXTRACT_CONTENT
+                || unit.unit_kind != HTML_EXTRACTION_KIND
+                || (unit.unit_ordinal, unit.range_start, unit.range_end) != (1, 1, 1)
+                || !unit
+                    .source_map_json
+                    .as_ref()
+                    .is_some_and(|map| matches_html_capture_source(map, &revision.checksum))
+            {
+                return Err(AdmissionError::InvariantViolation(
+                    "HTML extraction does not match the admitted snapshot",
+                ));
+            }
+            ingest_repository::upsert_content_revision_ingest_unit_completed_with_executor(
+                &mut *transaction,
+                revision.id,
+                None,
+                unit,
+            )
+            .await?;
+        }
     }
     check_failpoint(failpoint, AdmissionFailpoint::BeforeCommit)?;
     transaction.commit().await?;
@@ -365,8 +407,8 @@ fn ensure_replay_owner_state(
 fn ensure_materialization_revision_matches(
     revision: &content_revision_repository::ContentRevisionRow,
     request: &WebCaptureMaterializationAdmissionRequest,
+    replacement: &ReplacementIdentity,
 ) -> Result<(), AdmissionError> {
-    let replacement = request.replacement.clone().normalize()?;
     if revision.workspace_id != request.workspace_id
         || revision.library_id != request.library_id
         || revision.created_by_principal_id != request.requested_by_principal_id
@@ -435,7 +477,7 @@ async fn readable_duplicate(
         "select d.id from content_document d join content_current_revision c on c.document_id = d.id
          join content_revision r on r.id = c.revision_id
          where d.workspace_id = $1 and d.library_id = $2 and r.checksum = $3
-         order by d.created_at, d.id limit 1 for update of d",
+         order by d.created_at, d.id limit 1 for no key update of d",
     ).bind(request.workspace_id).bind(request.library_id).bind(&request.replacement.checksum)
         .fetch_optional(&mut **transaction).await?)
 }
@@ -550,11 +592,18 @@ mod tests {
             storage_key: "captures/alpha".to_owned(),
             requested_by_principal_id: revision.created_by_principal_id,
             priority: 0,
+            admitted_html: None,
         };
-        assert!(ensure_materialization_revision_matches(&revision, &matching).is_ok());
+        let replacement = matching.replacement.clone().normalize().expect("fixture replacement");
+        assert!(
+            ensure_materialization_revision_matches(&revision, &matching, &replacement).is_ok()
+        );
         let foreign_workspace =
             WebCaptureMaterializationAdmissionRequest { workspace_id: Uuid::max(), ..matching };
-        assert!(ensure_materialization_revision_matches(&revision, &foreign_workspace).is_err());
+        assert!(
+            ensure_materialization_revision_matches(&revision, &foreign_workspace, &replacement)
+                .is_err()
+        );
     }
 
     #[test]

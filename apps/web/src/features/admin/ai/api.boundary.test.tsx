@@ -42,12 +42,12 @@ afterEach(() => {
 })
 
 describe('AI model catalog response boundary', () => {
-  it('reports missing pricing as a query error and recovers through the shared retry', async () => {
+  it('reports malformed pricing as a query error and recovers through the shared retry', async () => {
     const client = queryClient()
     const listModels = vi
       .spyOn(Ai, 'listAiModels')
       .mockResolvedValueOnce({
-        data: [{ ...validModel, pricing: undefined }],
+        data: [{ ...validModel, pricing: { ...validModel.pricing, inputPricePer1m: '-1' } }],
       } as never)
       .mockResolvedValue({ data: [validModel] } as never)
     vi.spyOn(Ai, 'listAiProviders').mockResolvedValue({ data: [] } as never)
@@ -61,7 +61,8 @@ describe('AI model catalog response boundary', () => {
     await waitFor(() =>
       expect(result.current.error).toMatchObject({
         name: 'ResponseContractError',
-        message: 'Model catalog entry model-alpha.pricing must be an object',
+        message:
+          'Model catalog entry model-alpha.pricing.inputPricePer1m must be a non-negative decimal string',
       }),
     )
     expect(result.current.models).toEqual([])

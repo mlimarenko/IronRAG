@@ -24,8 +24,8 @@ pub struct RuntimeGraphFilteredArtifactRow {
 pub struct RuntimeGraphNodeRow {
     pub id: Uuid,
     pub library_id: Uuid,
-    #[serde(rename = "\u{63}anonical_key")]
-    #[sqlx(rename = "\u{63}anonical_key")]
+    #[serde(rename = "canonical_key")]
+    #[sqlx(rename = "canonical_key")]
     pub identity_key: String,
     pub label: String,
     pub node_type: String,
@@ -45,8 +45,8 @@ pub struct RuntimeGraphEdgeRow {
     pub from_node_id: Uuid,
     pub to_node_id: Uuid,
     pub relation_type: String,
-    #[serde(rename = "\u{63}anonical_key")]
-    #[sqlx(rename = "\u{63}anonical_key")]
+    #[serde(rename = "canonical_key")]
+    #[sqlx(rename = "canonical_key")]
     pub identity_key: String,
     pub summary: Option<String>,
     pub weight: Option<f64>,

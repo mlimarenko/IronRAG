@@ -4,7 +4,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use tracing::{error, warn};
 use uuid::Uuid;
 
 use super::api_error::ApiError;
@@ -19,12 +18,16 @@ const PROBLEM_TYPE_PREFIX: &str = "urn:ironrag:error:";
 
 pub const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
 
-/// RFC 9457 `application/problem+json` response body. `title` is derived
-/// mechanically from `code` (stable per code, satisfying RFC 9457's "SHOULD
-/// NOT change from occurrence to occurrence" guidance) rather than hand
-/// authored per variant. `extensions` carries error-specific structured
-/// data (e.g. `existingDocumentId` on a duplicate-content conflict) as
-/// flattened top-level members, per RFC 9457 §3.2.
+/// Pass only the symbolic problem code and disposition to the access logger.
+#[derive(Clone, Copy)]
+pub(in crate::interfaces::http) struct ProblemLogFields {
+    pub code: &'static str,
+    pub expected_lookup_miss: bool,
+}
+
+/// RFC 9457 `application/problem+json` response. Use `code` to identify
+/// the error. Additional fields such as `existingDocumentId` appear at
+/// the top level.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ApiErrorBody {
     #[serde(rename = "type")]
@@ -71,8 +74,6 @@ impl IntoResponse for ApiError {
             _ => None,
         };
 
-        log_handler_failure(status, code, &message, request_id.as_deref().unwrap_or("-"));
-
         let body = ApiErrorBody {
             problem_type: format!("{PROBLEM_TYPE_PREFIX}{code}"),
             title: humanize_problem_title(code),
@@ -87,6 +88,10 @@ impl IntoResponse for ApiError {
         response
             .headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE));
+        response.extensions_mut().insert(ProblemLogFields {
+            code,
+            expected_lookup_miss: matches!(self, Self::ExternalKeyLookupMiss(_)),
+        });
 
         attach_optional_headers(response.headers_mut(), request_id.as_deref(), retry_after_seconds);
         if let Some(fault) = reportable_fault {
@@ -95,52 +100,6 @@ impl IntoResponse for ApiError {
 
         response
     }
-}
-
-/// Routes the handler-failure log line to its level, preserving the fields and
-/// message of the original branch. One tracing macro per leaf because the
-/// macro's expansion is itself counted as cognitive complexity.
-fn log_handler_failure(
-    status: axum::http::StatusCode,
-    code: &'static str,
-    message: &str,
-    request_id: &str,
-) {
-    if status.is_server_error() {
-        log_handler_server_failure(status, code, message, request_id);
-    } else {
-        log_handler_client_failure(status, code, message, request_id);
-    }
-}
-
-fn log_handler_server_failure(
-    status: axum::http::StatusCode,
-    code: &'static str,
-    message: &str,
-    request_id: &str,
-) {
-    error!(
-        %status,
-        error_kind = code,
-        error_message = %message,
-        request_id,
-        "http request failed in handler",
-    );
-}
-
-fn log_handler_client_failure(
-    status: axum::http::StatusCode,
-    code: &'static str,
-    message: &str,
-    request_id: &str,
-) {
-    warn!(
-        %status,
-        error_kind = code,
-        error_message = %message,
-        request_id,
-        "http request rejected in handler",
-    );
 }
 
 /// Attaches the request id and, when the error carries one, a `Retry-After`

@@ -231,7 +231,28 @@ fn archive4_revision_admission_binding_fails_closed() {
 }
 
 #[test]
-fn archive4_bound_admission_requires_exact_descriptor_floor_and_ready_state_without_history() {
+fn bound_text_remains_readable_independently_of_enrichment() {
+    for (vector, graph) in [
+        ("ready", "accepted"),
+        ("accepted", "accepted"),
+        ("processing", "processing"),
+        ("failed", "failed"),
+        ("ready", "graph_degraded"),
+    ] {
+        let mut fixture = ContentArchiveFixture::new(true);
+        fixture.prune_publication_history();
+        let knowledge = fixture.row_mut("knowledge_revision");
+        knowledge["vector_state"] = json!(vector);
+        knowledge["graph_state"] = json!(graph);
+        if vector != "ready" {
+            knowledge["vector_ready_at"] = Value::Null;
+        }
+        fixture.validate().unwrap();
+    }
+}
+
+#[test]
+fn archive4_bound_admission_requires_exact_descriptor_and_floor_without_history() {
     for field in ["checksum", "fileName", "documentHint"] {
         let mut fixture = ContentArchiveFixture::new(true);
         fixture.prune_publication_history();
@@ -251,10 +272,28 @@ fn archive4_bound_admission_requires_exact_descriptor_floor_and_ready_state_with
     fixture.prune_publication_history();
     fixture.row_mut("content_revision")["document_hint"] = json!("changed");
     assert!(fixture.validate().is_err());
+}
+
+#[test]
+fn bound_revision_rejects_unreadable_text_and_invalid_enrichment() {
+    for (field, value) in [
+        ("text_state", json!("accepted")),
+        ("text_readable_at", Value::Null),
+        ("vector_ready_at", Value::Null),
+        ("vector_state", json!("failed")),
+        ("vector_state", json!("pending")),
+        ("graph_state", json!("pending")),
+    ] {
+        let mut fixture = ContentArchiveFixture::new(true);
+        fixture.prune_publication_history();
+        fixture.row_mut("knowledge_revision")[field] = value;
+        assert!(fixture.validate().is_err(), "invalid {field}");
+    }
     let mut fixture = ContentArchiveFixture::new(true);
-    fixture.prune_publication_history();
-    fixture.row_mut("knowledge_revision")["graph_state"] = json!("pending");
-    assert!(fixture.validate().unwrap_err().to_string().contains("not READY"));
+    let knowledge = fixture.row_mut("knowledge_revision");
+    knowledge["vector_state"] = json!("accepted");
+    knowledge.as_object_mut().unwrap().remove("vector_ready_at");
+    assert!(fixture.validate().is_err());
 }
 
 #[test]
@@ -514,14 +553,11 @@ fn archive3_rejects_missing_and_ambiguous_intent_lineage() {
 }
 
 #[test]
-fn archive3_rejects_forged_published_owner_and_unready_projection() {
+fn archive3_rejects_forged_published_owner() {
     let mut fixture = ContentArchiveFixture::new(true);
     fixture.row_mut("content_revision")["admission_identity"]["visibilityIntentId"] =
         json!(Uuid::now_v7());
     assert!(fixture.validate().is_err());
-    let mut fixture = ContentArchiveFixture::new(true);
-    fixture.row_mut("knowledge_revision")["vector_state"] = json!("pending");
-    assert!(fixture.validate().unwrap_err().to_string().contains("not READY"));
 }
 
 #[test]

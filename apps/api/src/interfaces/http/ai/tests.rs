@@ -4,6 +4,21 @@ use super::support::configured_api_key_summary;
 use super::{AiScopeKind, CreateAiAccountRequest, UpdateAiAccountRequest};
 
 #[test]
+fn model_patch_requires_an_explicit_pricing_choice() {
+    let mut request = serde_json::json!({"lifecycleState": "active"});
+    let parse = serde_json::from_value::<super::UpdateModelCatalogRequest>;
+    assert!(parse(request.clone()).is_err());
+    request["pricing"] = serde_json::Value::Null;
+    assert!(parse(request.clone()).expect("explicit removal").pricing.is_none());
+    request["pricing"] = serde_json::json!({
+        "currencyCode": "USD", "inputPricePer1m": "0", "outputPricePer1m": "0"
+    });
+    let rates = parse(request).expect("free model").pricing.expect("explicit tariff");
+    assert_eq!(rates.input_price_per_1m, rust_decimal::Decimal::ZERO);
+    assert_eq!(rates.cached_input_price_per_1m, None);
+}
+
+#[test]
 fn account_request_debug_redacts_key_and_untrusted_base_url() {
     let create = CreateAiAccountRequest {
         scope_kind: AiScopeKind::Instance,

@@ -146,6 +146,10 @@ pub struct GraphReextractBatchResponse {
     progress: GraphReextractProgressResponse,
 }
 
+/// Check graph extraction progress.
+///
+/// Compare readable documents with current, incomplete and missing
+/// extractions. Queue counts distinguish waiting, leased and paused jobs.
 #[tracing::instrument(
     level = "info",
     name = "http.knowledge.get_graph_reextract_progress",
@@ -175,6 +179,10 @@ pub async fn get_graph_reextract_progress(
     Ok(Json(progress.into()))
 }
 
+/// Queue a batch of graph extractions.
+///
+/// Set `includeNeverExtracted` to `false` to skip documents with no prior
+/// extraction. Check `enqueued`, `skippedLiveJobs` and `failures` for the outcome.
 #[tracing::instrument(
     level = "info",
     name = "http.knowledge.enqueue_graph_reextract_batch",
@@ -226,10 +234,7 @@ pub async fn enqueue_graph_reextract_batch(
     ))
 }
 
-/// Query params shared by every knowledge list endpoint (`context-bundles`,
-/// `relations`). `cursor` is the opaque offset token from a previous page's
-/// `nextCursor`; absent = start from the top. `limit` is clamped server-side
-/// (see `DEFAULT_LIST_LIMIT`/`MAX_LIST_LIMIT`).
+/// Pagination for context bundles and relations.
 #[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
@@ -241,14 +246,7 @@ pub struct KnowledgeListPageQuery {
 pub(super) const DEFAULT_LIST_LIMIT: u32 = 50;
 pub(super) const MAX_LIST_LIMIT: u32 = 500;
 
-/// Opaque offset cursor for the in-memory-paginated knowledge list
-/// endpoints (`context-bundles`, `relations`). These lists are already
-/// materialized in full by their backing store call (bounded per-library
-/// volumes, not the unbounded-corpus case `content` documents pagination
-/// solves), so a base64-encoded offset is an honest `nextCursor` — it
-/// really does resume at that row — without building full DB-level keyset
-/// pagination for read surfaces this plan explicitly frames as
-/// verification/registration, not new query engineering.
+/// The store returns the full list, so the cursor holds an offset into it.
 pub(super) fn encode_list_offset_cursor(offset: usize) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(offset.to_string())
@@ -264,9 +262,7 @@ pub(super) fn decode_list_offset_cursor(token: &str) -> Result<usize, ApiError> 
     text.parse::<usize>().map_err(|_| ApiError::invalid_continuation_token("invalid cursor"))
 }
 
-/// One in-memory paginated slice: the page, its next opaque cursor and the
-/// full pre-pagination total. Aliased because the whole tuple nested inside
-/// `Result` exceeds clippy's type-complexity budget.
+/// Page items, next cursor and total count before pagination.
 pub(super) type OffsetPaginatedSlice<T> = (Vec<T>, Option<String>, i64);
 
 pub(super) fn paginate_offset_slice<T>(
@@ -390,7 +386,7 @@ struct KnowledgeEvidenceSupportRelationEdgeRow {
 struct RuntimeKnowledgeEntityRow {
     entity_id: Uuid,
     library_id: Uuid,
-    #[serde(rename = "\u{63}anonicalLabel")]
+    #[serde(rename = "canonicalLabel")]
     primary_label: String,
     aliases: Vec<String>,
     entity_type: String,
@@ -442,10 +438,7 @@ struct RuntimeKnowledgeEvidenceRow {
     updated_at: DateTime<Utc>,
 }
 
-/// Wire-facing projection of [`KnowledgeChunkRow`] used for
-/// `mentionedChunks` (camelCase, no `workspace_id` — the same convention
-/// `search.rs`'s `KnowledgeSearch*` DTOs follow for the hybrid search
-/// response).
+/// A document passage that mentions the entity.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct KnowledgeMentionedChunkRow {
@@ -508,6 +501,10 @@ impl From<KnowledgeChunkRow> for KnowledgeMentionedChunkRow {
     }
 }
 
+/// Prepare the published graph for download.
+///
+/// A `202` means preparation is in progress. A `200` returns a terminal
+/// status, which may indicate failure or expiry rather than a ready graph.
 #[utoipa::path(
     post,
     path = "/v1/knowledge/libraries/{libraryId}/graph/preparations",
@@ -545,6 +542,10 @@ pub async fn create_graph_preparation(
     Ok((status, [(header::CACHE_CONTROL, "no-store")], Json(descriptor)).into_response())
 }
 
+/// Check graph preparation status.
+///
+/// Use `retryAfterMs` to schedule the next check. When `status` is `ready`,
+/// download the result before `expiresAt`.
 #[utoipa::path(
     get,
     path = "/v1/knowledge/libraries/{libraryId}/graph/preparations/{preparationId}",
@@ -573,6 +574,10 @@ pub async fn get_graph_preparation(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(descriptor)).into_response())
 }
 
+/// Download the prepared graph as NDJSON.
+///
+/// A `409` means the result is not ready or a newer graph has replaced it.
+/// Request a new preparation if the result has expired (`410`).
 #[utoipa::path(
     get,
     path = "/v1/knowledge/libraries/{libraryId}/graph/preparations/{preparationId}/result",
@@ -630,6 +635,10 @@ fn preparation_api_error(error: PreparationError) -> ApiError {
     }
 }
 
+/// Inspect a graph entity.
+///
+/// Returns the passages that mention the entity, supporting evidence
+/// and the technical facts linked to it.
 #[tracing::instrument(
     level = "info",
     name = "http.get_entity",
@@ -663,9 +672,9 @@ pub async fn get_entity(
             .await
             .map_err(|error| ApiError::internal_with_log(error, "graph snapshot lookup failed"))?
             .ok_or_else(|| ApiError::resource_not_found("knowledge_entity", entity_id))?;
-    let selected_projection =
-        crate::services::knowledge::runtime_read::selected_graph_projection(&snapshot)
-            .map_err(ApiError::from)?;
+    let readable = crate::services::knowledge::runtime_read::readable_graph_projection(&snapshot)
+        .map_err(ApiError::from)?;
+    let selected_projection = readable.identity;
     let entity = repositories::get_runtime_graph_node_by_id(
         &state.persistence.postgres,
         library_id,
@@ -689,23 +698,26 @@ pub async fn get_entity(
         build_runtime_entity_evidence_support_edges(entity_id, &supporting_evidence);
     let supporting_typed_facts = Vec::new();
     let graph_evidence_summary = summarize_runtime_graph_evidence(&supporting_evidence, 0);
-    if !repositories::content_fingerprint_repository::graph_target_is_current(
-        &state.persistence.postgres,
-        library_id,
-        entity_id,
-        "node",
-    )
-    .await
-    .map_err(|error| ApiError::internal_with_log(error, "graph visibility lookup failed"))?
+    if !readable.stale
+        && !repositories::content_fingerprint_repository::graph_target_is_current(
+            &state.persistence.postgres,
+            library_id,
+            entity_id,
+            "node",
+        )
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "graph visibility lookup failed"))?
     {
         return Err(ApiError::resource_not_found("knowledge_entity", entity_id));
     }
-    crate::services::knowledge::runtime_read::ensure_selected_graph_current(
-        &state,
-        selected_projection,
-    )
-    .await
-    .map_err(ApiError::from)?;
+    if !readable.stale {
+        crate::services::knowledge::runtime_read::ensure_selected_graph_current(
+            &state,
+            selected_projection,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    }
 
     Ok(Json(KnowledgeEntityDetailResponse {
         entity: map_runtime_graph_node_to_entity_row(entity, library_id),
@@ -728,9 +740,10 @@ pub struct KnowledgeRelationListResponse {
     total: Option<i64>,
 }
 
-/// Paginated parent collection for the restored relation item read below.
-/// Slim rows only (no per-relation evidence expansion) — callers that need
-/// the full detail follow up with `GET .../relations/{relationId}`.
+/// List relations in the library graph.
+///
+/// The page omits supporting evidence. Request a relation by ID to see
+/// the facts and sources behind it.
 #[tracing::instrument(
     level = "info",
     name = "http.knowledge.list_relations",
@@ -764,9 +777,9 @@ pub async fn list_relations(
         repositories::get_runtime_graph_snapshot(&state.persistence.postgres, library_id)
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-    let selected_projection = snapshot
+    let readable = snapshot
         .as_ref()
-        .map(crate::services::knowledge::runtime_read::selected_graph_projection)
+        .map(crate::services::knowledge::runtime_read::readable_graph_projection)
         .transpose()
         .map_err(ApiError::from)?;
     let edges = match snapshot {
@@ -787,17 +800,23 @@ pub async fn list_relations(
         .collect();
     let (items, next_cursor, total) = paginate_offset_slice(relations, &query)?;
     span.record("item_count", items.len());
-    if let Some(selected_projection) = selected_projection {
-        crate::services::knowledge::runtime_read::ensure_selected_graph_current(
-            &state,
-            selected_projection,
-        )
-        .await
-        .map_err(ApiError::from)?;
+    if let Some(readable) = readable {
+        if !readable.stale {
+            crate::services::knowledge::runtime_read::ensure_selected_graph_current(
+                &state,
+                readable.identity,
+            )
+            .await
+            .map_err(ApiError::from)?;
+        }
     }
     Ok(Json(KnowledgeRelationListResponse { items, next_cursor, total: Some(total) }))
 }
 
+/// Inspect a graph relation.
+///
+/// Returns the relation, the technical facts that support it and a
+/// summary of the source evidence.
 #[tracing::instrument(
     level = "info",
     name = "http.get_relation",
@@ -831,9 +850,9 @@ pub async fn get_relation(
             .await
             .map_err(|error| ApiError::internal_with_log(error, "graph snapshot lookup failed"))?
             .ok_or_else(|| ApiError::resource_not_found("knowledge_relation", relation_id))?;
-    let selected_projection =
-        crate::services::knowledge::runtime_read::selected_graph_projection(&snapshot)
-            .map_err(ApiError::from)?;
+    let readable = crate::services::knowledge::runtime_read::readable_graph_projection(&snapshot)
+        .map_err(ApiError::from)?;
+    let selected_projection = readable.identity;
     let relation = repositories::get_runtime_graph_edge_by_id(
         &state.persistence.postgres,
         library_id,
@@ -855,23 +874,26 @@ pub async fn get_relation(
     let supporting_typed_facts = Vec::new();
     let graph_evidence_summary = summarize_runtime_graph_evidence(&supporting_evidence, 0);
 
-    if !repositories::content_fingerprint_repository::graph_target_is_current(
-        &state.persistence.postgres,
-        library_id,
-        relation_id,
-        "edge",
-    )
-    .await
-    .map_err(|error| ApiError::internal_with_log(error, "graph visibility lookup failed"))?
+    if !readable.stale
+        && !repositories::content_fingerprint_repository::graph_target_is_current(
+            &state.persistence.postgres,
+            library_id,
+            relation_id,
+            "edge",
+        )
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "graph visibility lookup failed"))?
     {
         return Err(ApiError::resource_not_found("knowledge_relation", relation_id));
     }
-    crate::services::knowledge::runtime_read::ensure_selected_graph_current(
-        &state,
-        selected_projection,
-    )
-    .await
-    .map_err(ApiError::from)?;
+    if !readable.stale {
+        crate::services::knowledge::runtime_read::ensure_selected_graph_current(
+            &state,
+            selected_projection,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    }
     Ok(Json(KnowledgeRelationDetailResponse {
         relation: map_runtime_graph_edge_to_relation_row(library_id, relation),
         supporting_evidence_edges,

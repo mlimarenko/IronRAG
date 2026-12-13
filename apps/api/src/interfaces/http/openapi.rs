@@ -15,6 +15,9 @@ pub fn router() -> Router<crate::app::state::AppState> {
     Router::new().route("/openapi/ironrag.openapi.yaml", get(get_openapi_spec))
 }
 
+/// Download the public OpenAPI contract.
+///
+/// The YAML uses the configured public API origin or `/` for same-origin requests.
 #[utoipa::path(
     get,
     path = "/v1/openapi/ironrag.openapi.yaml",

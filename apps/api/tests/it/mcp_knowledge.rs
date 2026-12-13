@@ -1024,11 +1024,10 @@ async fn upload_status_and_grounded_search_read_share_authoritative_knowledge_tr
         let readable_revision_id =
             uploaded_read["result"]["structuredContent"]["latestRevisionId"].clone();
         assert!(readable_revision_id.is_string());
-        assert!(
-            uploaded_read["result"]["structuredContent"]["content"]
-                .as_str()
-                .is_some_and(|content| content.contains("Shared async operation proof for MCP knowledge tests."))
-        );
+        let current_text = uploaded_read["result"]["structuredContent"]["content"]
+            .as_str()
+            .context("uploaded read must include prepared text")?;
+        assert!(current_text.contains("Shared async operation proof for MCP knowledge tests."));
         let uploaded_chunk_refs = uploaded_read["result"]["structuredContent"]["chunkReferences"]
             .as_array()
             .context("uploaded read chunk references must be an array")?;
@@ -1037,7 +1036,7 @@ async fn upload_status_and_grounded_search_read_share_authoritative_knowledge_tr
         let mut uploaded_search = json!({});
         let mut uploaded_hit = None;
         for _attempt in 0..60 {
-            uploaded_search = fixture
+            let response = fixture
                 .mcp_call(
                     &token,
                     "tools/call",
@@ -1052,17 +1051,37 @@ async fn upload_status_and_grounded_search_read_share_authoritative_knowledge_tr
                     }),
                 )
                 .await?;
-            assert_eq!(uploaded_search["result"]["isError"], json!(false));
-            let uploaded_hits = uploaded_search["result"]["structuredContent"]["hits"]
+            // Search can be transiently degraded while its projection catches up.
+            if response["result"]["isError"] == json!(true)
+                && response["result"]["structuredContent"]["errorKind"] == json!("retrieval_degraded")
+            {
+                uploaded_search = response;
+                sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            assert_eq!(
+                response["result"]["isError"],
+                json!(false),
+                "unexpected search response: {response:#}"
+            );
+            let uploaded_hits = response["result"]["structuredContent"]["hits"]
                 .as_array()
                 .context("uploaded search hits must be an array")?;
-            uploaded_hit =
-                uploaded_hits.iter().find(|hit| hit["documentId"] == json!(receipt_document_id));
+            uploaded_hit = uploaded_hits
+                .iter()
+                .find(|hit| hit["documentId"] == json!(receipt_document_id))
+                .cloned();
+            uploaded_search = response;
             if uploaded_hit.is_some() {
                 break;
             }
             sleep(Duration::from_millis(250)).await;
         }
+        assert_eq!(
+            uploaded_search["result"]["isError"],
+            json!(false),
+            "settled search response: {uploaded_search:#}"
+        );
         let uploaded_hit = uploaded_hit.context(
             "uploaded search hit must include the uploaded document after search-view catch-up",
         )?;
@@ -1080,6 +1099,34 @@ async fn upload_status_and_grounded_search_read_share_authoritative_knowledge_tr
             .as_array()
             .context("uploaded search chunk references must be an array")?;
         assert!(!uploaded_hit_chunk_refs.is_empty());
+
+        let check_navigation_hit = |hit: &Value, matched_metadata: &str| -> Result<()> {
+            assert_eq!(hit["libraryId"], json!(fixture.library_id));
+            assert_eq!(hit["workspaceId"], json!(fixture.workspace_id));
+            assert_eq!(hit["readabilityState"], json!("readable"));
+            assert_eq!(hit["latestRevisionId"], readable_revision_id);
+            let excerpt = hit["excerpt"].as_str().context("missing search excerpt")?;
+            match hit["excerptKind"].as_str() {
+                Some("metadata") => {
+                    assert!(excerpt.contains(matched_metadata));
+                    assert!(hit["excerptStartOffset"].is_null());
+                    assert!(hit["excerptEndOffset"].is_null());
+                }
+                Some("document_content") => {
+                    let start = usize::try_from(
+                        hit["excerptStartOffset"].as_u64().context("missing excerpt start")?,
+                    )?;
+                    let end = usize::try_from(
+                        hit["excerptEndOffset"].as_u64().context("missing excerpt end")?,
+                    )?;
+                    assert!(start < end && end <= current_text.chars().count());
+                    let exact: String = current_text.chars().skip(start).take(end - start).collect();
+                    assert_eq!(excerpt, exact);
+                }
+                other => anyhow::bail!("unexpected search excerpt kind: {other:?}"),
+            }
+            Ok(())
+        };
 
         let mut filename_search = json!({});
         let mut filename_hit = None;
@@ -1111,16 +1158,7 @@ async fn upload_status_and_grounded_search_read_share_authoritative_knowledge_tr
         }
         let filename_hit = filename_hit
             .context("metadata filename search must include the uploaded document")?;
-        assert_eq!(filename_hit["libraryId"], json!(fixture.library_id));
-        assert_eq!(filename_hit["workspaceId"], json!(fixture.workspace_id));
-        assert_eq!(filename_hit["readabilityState"], json!("readable"));
-        assert_eq!(filename_hit["latestRevisionId"], readable_revision_id);
-        assert!(
-            filename_hit["excerpt"]
-                .as_str()
-                .is_some_and(|excerpt| excerpt.contains("mcp-knowledge-upload.txt")),
-            "filename search excerpt must expose the matching metadata: {filename_hit:#}",
-        );
+        check_navigation_hit(filename_hit, "mcp-knowledge-upload.txt")?;
 
         let mut title_search = json!({});
         let mut title_hit = None;
@@ -1151,15 +1189,7 @@ async fn upload_status_and_grounded_search_read_share_authoritative_knowledge_tr
         }
         let title_hit =
             title_hit.context("metadata title search must include the uploaded document")?;
-        assert_eq!(title_hit["libraryId"], json!(fixture.library_id));
-        assert_eq!(title_hit["workspaceId"], json!(fixture.workspace_id));
-        assert_eq!(title_hit["readabilityState"], json!("readable"));
-        assert_eq!(title_hit["latestRevisionId"], readable_revision_id);
-        assert!(
-            title_hit["excerpt"]
-                .as_str()
-                .is_some_and(|excerpt| excerpt.contains("Upload Proof"))
-        );
+        check_navigation_hit(title_hit, "Upload Proof")?;
 
         Ok(())
     }

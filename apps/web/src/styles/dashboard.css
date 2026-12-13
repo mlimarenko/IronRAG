@@ -1,70 +1,69 @@
 .dashboard-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 1px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--border);
   margin-bottom: 16px;
 }
 .dashboard-refresh-warning {
   color: var(--warning);
   font-size: 0.75rem;
 }
-.dashboard-metrics .metric-card {
-  color: inherit;
-  border-top: 3px solid var(--metric-color, var(--border));
-}
-.dashboard-metrics .metric-card--link {
-  cursor: pointer;
-  transition: border-color 0.16s ease;
-}
-.dashboard-metrics .metric-card--link::before {
-  content: '↗';
-  position: absolute;
-  top: 15px;
-  right: 17px;
-  z-index: 1;
+.dashboard-metrics > * {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  min-height: 48px;
+  padding: 8px 16px;
+  gap: 2px 12px;
+  overflow-wrap: anywhere;
+  background: var(--surface);
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: 0.875rem;
 }
-.dashboard-metrics .metric-card--link:hover {
-  border-color: var(--accent);
+.dashboard-metrics > :first-child {
+  border-radius: var(--radius) 0 0 var(--radius);
 }
-.dashboard-metrics .metric-card--link:hover::before {
+.dashboard-metrics > :last-child {
+  border-radius: 0 var(--radius) var(--radius) 0;
+}
+.dashboard-metrics strong {
+  color: var(--text);
+  font-size: 1.125rem;
+  font-variant-numeric: tabular-nums;
+}
+.dashboard-metrics small {
+  flex-basis: 100%;
+}
+.dashboard-metrics a > span {
   color: var(--accent);
+  font-weight: 500;
 }
-.dashboard-metrics .metric-card--link:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+.dashboard-metrics a:hover {
+  background: var(--surface-2);
 }
-.dashboard-metrics .metric-card > svg {
-  position: absolute;
-  right: 18px;
-  bottom: 18px;
-  color: var(--metric-color, var(--muted));
+.dashboard-metrics a:hover span {
+  text-decoration: underline;
 }
-.metric-card--materials {
-  --metric-color: var(--accent);
+.dashboard-metrics a:active {
+  background: var(--surface-3);
 }
-.metric-card--ready {
-  --metric-color: var(--ready);
-}
-.metric-card--processing {
-  --metric-color: var(--processing);
-}
-.metric-card--warning {
-  --metric-color: var(--warning);
-}
-.metric-card--failed {
-  --metric-color: var(--failed);
+.dashboard-metrics a:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 .dashboard-skeleton {
   /* <output> is inline by default; the skeleton's children are grids. */
   display: block;
 }
-.dashboard-skeleton__metric {
-  gap: 17px;
-}
 .dashboard-skeleton__metric .skeleton-line {
-  width: min(100%, 220px);
+  width: 60%;
 }
 .dashboard-skeleton__metric .skeleton-line:last-child {
-  margin-top: auto;
+  width: 18%;
 }
 .dashboard-skeleton__panel {
   min-height: 240px;
@@ -79,18 +78,21 @@
 .dashboard-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.55fr) minmax(310px, 0.75fr);
-  /* Stretching both panels to the taller one left a blank half-screen under
-     the collapsed technical details, which reads as content that failed to
-     load. Each panel is as tall as what it holds. */
+  grid-template-rows: auto 1fr;
   align-items: start;
   gap: 16px;
   margin-bottom: 16px;
 }
+@media (min-width: 1051px) {
+  .dashboard-grid:has(.recent-panel) .memory-status-panel {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+}
 .coverage-body {
   display: grid;
-  grid-template-columns: 128px minmax(0, 1fr);
-  gap: 16px;
-  align-items: center;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
 }
 .coverage-panel .panel-heading {
   flex-wrap: wrap;
@@ -102,75 +104,147 @@
   overflow: visible;
   text-overflow: clip;
 }
-.coverage-list__hint {
-  margin: 12px 0 4px;
-  color: var(--muted);
-  font-size: 0.75rem;
-}
-.coverage-orbit {
-  --coverage-percent: 0%;
-  width: 128px;
-  height: 128px;
+.dashboard-distribution-trigger,
+.dashboard-distribution-empty {
   display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: conic-gradient(
-    var(--ready) 0 var(--coverage-percent),
-    var(--surface-3) var(--coverage-percent) 100%
-  );
-  position: relative;
-}
-.coverage-orbit::after {
-  content: '';
-  position: absolute;
-  inset: 8px;
-  border-radius: 50%;
-  background: var(--surface);
-}
-.coverage-orbit > div {
-  width: calc(100% - 24px);
-  text-align: center;
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-.coverage-orbit strong {
-  font-size: 1.5rem;
-  letter-spacing: -0.04em;
-}
-.coverage-orbit span {
-  color: var(--muted);
-  font-size: 0.75rem;
-}
-.coverage-list {
-  display: flex;
-  flex-direction: column;
-}
-.coverage-list .coverage-row {
-  min-height: 36px;
-  display: grid;
-  grid-template-columns: 8px minmax(0, 1.5fr) minmax(40px, 1fr) 45px;
-  align-items: center;
-  gap: 9px;
-  border-bottom: 1px solid var(--border);
-  font-size: 0.8125rem;
-}
-.coverage-list .coverage-row:last-child {
+  gap: 6px;
+  min-width: 0;
+  padding: 8px;
   border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
 }
-.coverage-list strong {
-  text-align: right;
+.dashboard-distribution-trigger {
+  cursor: pointer;
+}
+.dashboard-distribution-trigger:hover,
+.dashboard-distribution-trigger[data-state='open'],
+.dashboard-distribution-details a:hover,
+.dashboard-distribution-shortcut:hover {
+  background: var(--surface-2);
+}
+.dashboard-distribution-trigger:active,
+.dashboard-distribution-details a:active {
+  background: var(--surface-3);
+}
+.dashboard-distribution-label,
+.dashboard-distribution-label > span {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   font-variant-numeric: tabular-nums;
 }
-.coverage-list a.coverage-list__inflight {
-  display: block;
-  min-height: 0;
-  padding-top: 8px;
-  border: 0;
+.dashboard-distribution-label {
+  justify-content: space-between;
+}
+.dashboard-distribution-label svg {
+  color: var(--accent);
+}
+.dashboard-distribution-track {
+  display: flex;
+  height: 10px;
+  border-radius: 3px;
+  overflow: clip;
+}
+.dashboard-distribution-segment {
+  background: var(--muted);
+}
+.dashboard-distribution-segment[data-status='ready'] {
+  background: var(--ready);
+}
+.dashboard-distribution-segment[data-status='graphready'] {
+  background: var(--accent);
+}
+.dashboard-distribution-segment[data-status='processing'] {
+  background: var(--processing);
+}
+.dashboard-distribution-segment[data-status='graphgap'],
+.dashboard-distribution-segment[data-status='paused'] {
+  background: var(--warning);
+}
+.dashboard-distribution-segment[data-status='failed'] {
+  background: var(--failed);
+}
+.dashboard-distribution-segment[data-status='pending_materialization'] {
+  background: var(--sparse);
+}
+.dashboard-distribution-track > span + span {
+  box-shadow: inset 1px 0 var(--surface);
+}
+@media (forced-colors: active) {
+  .dashboard-distribution-segment {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  .dashboard-distribution-segment:is([data-status='ready'], [data-status='graphready']) {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+}
+.dashboard-distribution-popover {
+  width: min(25rem, var(--radix-popover-content-available-width));
+  max-height: var(--radix-popover-content-available-height);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}
+.dashboard-distribution-popover p {
   color: var(--muted);
-  font-size: 0.75rem;
+  margin: 6px 6px 0;
+  font-size: 0.8125rem;
+}
+.dashboard-distribution-empty span {
+  color: var(--muted);
+  margin: 0 0 6px;
+}
+.dashboard-distribution-details {
+  container-type: inline-size;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.dashboard-distribution-details a,
+.dashboard-distribution-shortcut {
+  display: grid;
+  min-height: 44px;
+  padding: 6px;
+  align-items: center;
+  color: var(--text);
+  border-radius: var(--radius-sm);
+}
+.dashboard-distribution-details a {
+  grid-template-columns: 8px minmax(0, 1fr) minmax(0, auto) minmax(0, 4.5em);
+  column-gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.dashboard-distribution-details .dashboard-distribution-segment {
+  height: 8px;
+  border-radius: 2px;
+}
+.dashboard-distribution-share {
+  color: var(--muted);
+  text-align: right;
+}
+@container (max-width: 22em) {
+  .dashboard-distribution-details a {
+    grid-template-columns: 8px minmax(0, 1fr) minmax(0, auto);
+    row-gap: 2px;
+  }
+  .dashboard-distribution-details a > span:nth-child(2) {
+    grid-column: 2 / -1;
+  }
+  .dashboard-distribution-details strong {
+    grid-column: 2;
+  }
+}
+.dashboard-distribution-shortcut {
+  border-top: 1px solid var(--border);
+  color: var(--accent);
 }
 .status-dot {
   width: 7px;
@@ -181,27 +255,19 @@
 .status-dot--ready {
   background: var(--ready);
 }
-.status-dot--enhanced {
-  background: var(--accent);
-}
-.status-dot--processing {
-  background: var(--processing);
-}
-.status-dot--sparse {
-  background: var(--sparse);
-}
 .coverage-stats {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  /* The typed-fact row disappears when it repeats the coverage count, so the
+     remaining stats must fill the row instead of leaving a gap. */
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   border-top: 1px solid var(--border);
   padding-top: 16px;
 }
 .coverage-stats > * {
   padding: 0 14px;
-  display: grid;
-  grid-template-columns: auto 1fr;
-  align-items: center;
-  gap: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   border-right: 1px solid var(--border);
 }
 .coverage-stats > :last-child {
@@ -210,12 +276,8 @@
 .coverage-stats span {
   color: var(--muted);
   font-size: 0.75rem;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
 }
 .coverage-stats strong {
-  grid-column: 2;
   font-size: 1.25rem;
   letter-spacing: -0.03em;
 }
@@ -225,7 +287,7 @@
   border-top: 1px solid var(--border);
 }
 .technical-details summary {
-  min-height: 40px;
+  min-height: 44px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -238,6 +300,13 @@
 .technical-details summary::-webkit-details-marker {
   display: none;
 }
+.technical-details summary:focus-visible {
+  /* Keyboard focus uses the product focus token, not the browser's orange
+     platform ring, so the disclosure matches every other control. */
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
 .technical-details summary::after {
   content: '+';
   color: var(--accent);
@@ -249,11 +318,6 @@
 .technical-details summary span {
   color: var(--text);
   font-weight: 600;
-}
-.technical-details summary small {
-  margin-left: auto;
-  color: var(--faint);
-  font-size: 0.75rem;
 }
 .technical-details__status {
   padding: 12px 0;
@@ -271,10 +335,7 @@
 .attention-list {
   padding: 8px;
 }
-/* The attention tile points here with an in-page link. The panel is usually
-   already on screen, so the scroll is a no-op and the click looked dead;
-   focusing the list is what actually shows the reader where they landed. */
-.attention-list:focus-visible {
+.attention-list:focus {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: var(--radius-lg);
@@ -346,12 +407,6 @@
 .memory-status-ok strong {
   font-size: 0.8125rem;
 }
-.memory-status-ok p {
-  margin: 3px 0 0;
-  color: var(--muted);
-  font-size: 0.75rem;
-  line-height: 1.45;
-}
 .web-run {
   padding: 14px 20px 17px;
   border-top: 1px solid var(--border);
@@ -391,12 +446,12 @@
 }
 .recent-docs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .recent-docs > a {
   min-height: 72px;
   display: grid;
-  grid-template-columns: 34px 1fr auto;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
   grid-template-rows: 1fr auto;
   gap: 5px 10px;
   align-items: center;
@@ -404,10 +459,11 @@
   border-right: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
 }
-.recent-docs > a:nth-child(3n) {
+.recent-docs > a:nth-child(2n) {
   border-right: 0;
 }
-.recent-docs > a:nth-last-child(-n + 3) {
+.recent-docs > a:last-child,
+.recent-docs > a:nth-last-child(2):nth-child(odd) {
   border-bottom: 0;
 }
 .recent-docs > a:hover {
@@ -448,31 +504,22 @@
 
 @media (max-width: 1050px) {
   .dashboard-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+  }
+}
+@media (max-width: 64rem) {
+  .dashboard-metrics {
     grid-template-columns: 1fr;
   }
-  .recent-docs {
-    grid-template-columns: repeat(2, 1fr);
+  .dashboard-metrics > :first-child {
+    border-radius: var(--radius) var(--radius) 0 0;
   }
-  .recent-docs > a:nth-child(3n) {
-    border-right: 1px solid var(--border);
-  }
-  .recent-docs > a:nth-child(2n) {
-    border-right: 0;
-  }
-  .recent-docs > a:nth-last-child(-n + 3) {
-    border-bottom: 1px solid var(--border);
-  }
-  .recent-docs > a:nth-last-child(-n + 2) {
-    border-bottom: 0;
+  .dashboard-metrics > :last-child {
+    border-radius: 0 0 var(--radius) var(--radius);
   }
 }
 @media (max-width: 600px) {
-  .coverage-body {
-    grid-template-columns: 1fr;
-  }
-  .coverage-orbit {
-    margin: 0 auto;
-  }
   .coverage-stats {
     grid-template-columns: 1fr;
     gap: 12px;
@@ -481,7 +528,7 @@
     border-right: 0;
   }
   .recent-docs {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .recent-docs > a {
     border-right: 0 !important;

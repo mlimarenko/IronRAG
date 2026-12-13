@@ -246,6 +246,8 @@ def _settings() -> BaseConnectorSettings:
         ironrag_base_url="http://ironrag.example.com",
         ironrag_api_token="token",
         request_timeout_seconds=60.0,
+        ironrag_retry_backoff_seconds=0.0,
+        ironrag_retry_max_sleep_seconds=0.0,
         operation_poll_interval_seconds=0.05,
         operation_poll_budget_seconds=1.0,
     )
@@ -1446,13 +1448,17 @@ async def test_create_revision_uses_the_revision_create_timeout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_revision_replace_multipart_file() -> None:
+@pytest.mark.parametrize("guard", [None, LIB_2])
+async def test_create_revision_replace_multipart_file(guard: UUID | None) -> None:
     bodies: list[bytes] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.headers["content-type"].startswith("multipart/form-data")
         bodies.append(request.content)
-        return httpx.Response(202, json=_payload_receipt())
+        receipt = _payload_receipt()
+        if guard is not None:
+            receipt["visibilityIntentId"] = str(OP)
+        return httpx.Response(202, json=receipt)
 
     client = _client(httpx.MockTransport(handle))
     handle_result = await client.create_revision(
@@ -1460,11 +1466,18 @@ async def test_create_revision_replace_multipart_file() -> None:
         mode="replace",
         file=RevisionFile(name="page.md", mime_type="text/markdown", data=b"new bytes"),
         idempotency_key="idem-2",
+        visibility_intent_id=OP if guard else None,
+        pending_intent_operation_id=guard,
     )
     await client.aclose()
 
     assert handle_result.operation_id == OP
     assert b'name="idempotency_key"' in bodies[0]
+    field = b'name="pending_intent_operation_id"'
+    if guard is None:
+        assert field not in bodies[0]
+    else:
+        assert field + b"\r\n\r\n" + str(guard).encode() + b"\r\n" in bodies[0]
 
 
 @pytest.mark.asyncio
@@ -1709,6 +1722,35 @@ async def test_get_operation_parses_flattened_response_not_nested() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [None, "full", "text_and_embedding"])
+async def test_operation_preserves_admitted_wire_plan(scope: str | None) -> None:
+    body = _operation_body(
+        "ready",
+        operationKind="content_mutation",
+        subjectKind="content_mutation",
+        subjectId=str(DOC),
+        revisionAdmission={"requestFingerprint": "opaque", "enrichmentScope": scope},
+    )
+    client = _client(httpx.MockTransport(lambda _: httpx.Response(200, json=body)))
+    status = await client.get_operation(OP)
+    await client.aclose()
+    assert status.subject_id == DOC and status.subject_kind == "content_mutation"
+    assert status.revision_admission is not None
+    assert status.revision_admission.request_fingerprint == "opaque"
+    assert status.revision_admission.enrichment_scope == scope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan", [{}, {"enrichmentScope": "unrecognized"}])
+async def test_operation_rejects_missing_or_unknown_plan(plan: dict[str, str]) -> None:
+    body = _operation_body("ready", revisionAdmission={"requestFingerprint": "opaque", **plan})
+    client = _client(httpx.MockTransport(lambda _: httpx.Response(200, json=body)))
+    with pytest.raises(IronRagError, match="malformed operation"):
+        await client.get_operation(OP)
+    await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_wait_for_operation_polls_until_terminal() -> None:
     responses = iter(["accepted", "processing", "ready"])
 
@@ -1840,6 +1882,42 @@ async def test_repeated_429_is_never_content_unsupported() -> None:
     await client.aclose()
 
     assert type(caught.value).__name__ != "IronRagContentUnsupportedError"
+    assert client.rate_limited_responses >= 1
+
+
+@pytest.mark.asyncio
+async def test_ironrag_client_retries_429_and_succeeds() -> None:
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "0"},
+                json=_problem("rate_limited", status=429),
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": str(OP),
+                "workspaceId": str(WS),
+                "operationKind": "content_mutation",
+                "status": "ready",
+                "createdAt": "2026-12-07T00:00:00Z",
+                "progress": {"total": 1, "completed": 1, "failed": 0, "inFlight": 0},
+                "failureCode": None,
+            },
+        )
+
+    client = _client(httpx.MockTransport(handle))
+    status_obj = await client.get_operation(OP)
+    await client.aclose()
+
+    assert status_obj.status is OperationStatusValue.READY
+    assert calls == 3
+    assert client.rate_limited_responses == 2
 
 
 # ---------------------------------------------------------------------------

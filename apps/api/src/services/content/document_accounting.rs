@@ -23,42 +23,35 @@ use billing::{
 };
 use stage_events::{merge_stages, sort_attempt_entries_latest_first};
 
-/// Document-wide cost fields.
-///
-/// Nothing measured stays absent: a coalesced `0` with an invented currency was
-/// indistinguishable from a document whose provider calls were never priced.
-/// `total_cost`/`currency_code` are therefore `Some` only when the ledger
-/// priced at least one call, and `cost_coverage` describes the pricing
-/// completeness of everything else that was recorded.
 fn lifecycle_cost_fields(
     call_counts: PipelineCallCounts,
     charged_total: Decimal,
     charged_currency: Option<&str>,
 ) -> (Option<Decimal>, Option<String>, Option<CostCoverageStatus>) {
-    let total_cost = call_counts.measured_cost(charged_total);
-    (total_cost, total_cost.and(charged_currency.map(str::to_owned)), call_counts.coverage())
+    crate::services::ops::billing::measured_scope_cost(
+        true,
+        charged_total,
+        charged_currency,
+        call_counts.provider_call_count,
+        call_counts.unpriced_provider_call_count,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentLifecycleDetail {
-    /// Cost measured by the provider-call ledger. `None` when no call in this
-    /// document carries a catalog price — never a substituted zero.
+    /// Confirmed charges, or `null` without measurements or with `unknown` coverage.
     pub total_cost: Option<Decimal>,
     pub currency_code: Option<String>,
-    /// Calls whose call state is `completed`. Usage and price may still be
-    /// absent; see `unpricedProviderCallCount`.
+    /// Completed calls, including any without a confirmed price.
     pub provider_call_count: Option<i64>,
-    /// Calls whose liability no charge proves: completed calls without a price
-    /// plus every reservation that never completed.
+    /// Calls with incomplete charges or usage, including unresolved attempts.
     pub unpriced_provider_call_count: Option<i64>,
-    /// Reservations terminated as `failed` or `canceled`. The state proves no
-    /// settled usage, not that the provider billed nothing.
+    /// Failed or canceled calls. The provider may still have billed them.
     pub failed_provider_call_count: Option<i64>,
     /// Reservations still `started` when this document was read.
     pub unsettled_provider_call_count: Option<i64>,
-    /// Pricing completeness of every call above. `None` when the ledger
-    /// recorded no call for this document at all.
+    /// Pricing coverage, or `null` when the document has no measured calls.
     pub cost_coverage: Option<CostCoverageStatus>,
     pub attempts: Vec<DocumentAttempt>,
 }
@@ -73,8 +66,7 @@ pub struct DocumentAttempt {
     /// Stage the worker reported when the attempt ended or was updated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_stage: Option<String>,
-    /// Durable typed failure class written by the ingest worker, e.g.
-    /// `provider` or `worker_aborted`. `None` while the attempt has not failed.
+    /// Failure category, such as `provider` or `worker_aborted`. Omitted unless recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_class: Option<String>,
     /// Stable machine-readable failure code for this attempt.
@@ -85,22 +77,18 @@ pub struct DocumentAttempt {
     pub failure_message: Option<String>,
     /// Whether the bounded retry contract allows another attempt.
     pub retryable: bool,
-    /// Cost attributed to this attempt's own provider calls; `None` when none of
-    /// them carries a catalog price.
+    /// Confirmed charges for this attempt only. `null` does not mean zero.
     pub total_cost: Option<Decimal>,
     pub currency_code: Option<String>,
     pub queue_started_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub total_elapsed_ms: Option<i64>,
-    /// Calls whose call state is `completed`; a settled observation, not proof
-    /// that a price was observed.
+    /// Completed calls, including any without a confirmed price.
     pub provider_call_count: Option<i64>,
-    /// Calls whose liability no charge proves, including reservations that never
-    /// completed.
+    /// Calls with incomplete charges or usage, including unfinished attempts.
     pub unpriced_provider_call_count: Option<i64>,
-    /// Reservations terminated as `failed` or `canceled`: no settled usage, and
-    /// no proof the provider billed nothing.
+    /// Failed or canceled calls. The provider may still have billed them.
     pub failed_provider_call_count: Option<i64>,
     pub unsettled_provider_call_count: Option<i64>,
     pub cost_coverage: Option<CostCoverageStatus>,
@@ -120,11 +108,11 @@ pub struct DocumentStageEvent {
     pub prompt_tokens: Option<i32>,
     pub completion_tokens: Option<i32>,
     pub total_tokens: Option<i32>,
-    /// Cost measured for this stage by the provider-call ledger.
+    /// Confirmed charges for this stage, or the worker's estimate if available.
+    /// `null` does not mean zero.
     pub estimated_cost: Option<Decimal>,
     pub currency_code: Option<String>,
-    /// Diff-aware ingest: number of chunks whose extraction output was reused
-    /// from a previous revision because the chunk text was unchanged.
+    /// Unchanged chunks whose extraction results came from a previous revision.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reused_chunks: Option<i64>,
     /// Number of entity contributions copied from the previous revision.
@@ -142,8 +130,7 @@ pub struct DocumentStageEvent {
     pub priced_provider_call_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unpriced_provider_call_count: Option<i64>,
-    /// Reservations terminated as `failed` or `canceled`: no settled usage, and
-    /// no proof the provider billed nothing.
+    /// Failed or canceled calls. The provider may still have billed them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_provider_call_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,13 +234,16 @@ pub async fn load_document_lifecycle(
         }
         if let Some(attempt_billing) = billing.total_by_attempt.get(attempt_id) {
             let counts = attempt_billing.call_counts;
-            attempt.total_cost = counts.measured_cost(attempt_billing.cost);
-            attempt.currency_code = attempt.total_cost.and(attempt_billing.currency.clone());
+            (attempt.total_cost, attempt.currency_code, attempt.cost_coverage) =
+                lifecycle_cost_fields(
+                    counts,
+                    attempt_billing.cost,
+                    attempt_billing.currency.as_deref(),
+                );
             attempt.provider_call_count = Some(counts.provider_call_count);
             attempt.unpriced_provider_call_count = Some(counts.unpriced_provider_call_count);
             attempt.failed_provider_call_count = Some(counts.failed_provider_call_count);
             attempt.unsettled_provider_call_count = Some(counts.unsettled_provider_call_count);
-            attempt.cost_coverage = counts.coverage();
         }
     }
 

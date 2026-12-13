@@ -1,302 +1,280 @@
-import { CheckCircle2, Compass, FileText, HelpCircle, XCircle } from 'lucide-react'
-import { useEffect, useMemo } from 'react'
-import type { ReactNode } from 'react'
+import { Field, Select, TextField } from '@/components/ui'
+import { useQuery } from '@tanstack/react-query'
+import { ChevronRight } from 'lucide-react'
+import { useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import type { TFunction } from 'i18next'
 
-import type { WebIngestMode } from '@/shared/api'
-import { Badge, Button, Modal } from '@/shared/ui'
+import type { WebIngestPolicy, WebIngestUrlFilter } from '@/shared/api/generated'
+import { Badge, Button, ErrorState, LoadingState, Modal } from '@/shared/ui'
+import { WebIngestRuleFields } from '@/shared/WebIngestRuleFields'
+import { useFormErrors } from '@/shared/hooks/useFormErrors'
+import { isSubdomainBoundaryAvailableForSeed } from '../../model/webIngestBoundary'
 import {
-  isSubdomainBoundaryAvailableForSeed,
-  isWebBoundaryPolicy,
-} from '../../model/webIngestBoundary'
-import {
-  buildWebIngestUrlFilter,
-  evaluateWebIngestUrlFilter,
-  formatWebIngestPattern,
-  type WebIngestFilterEvaluation,
-} from '../../model/webIngestPatterns'
+  initialWebIngestForm,
+  validateWebIngestForm,
+  WEB_INGEST_LIMITS,
+  webRulesChanged,
+  type WebIngestFormError,
+  type WebIngestFormValues,
+} from '../../model/webIngestForm'
+import { formatWebIngestPattern, PatternError } from '@/shared/lib/webIngestPatterns'
+import { evaluateWebIngestUrlFilter } from '../../model/webIngestPreview'
 import type { WebIngestController } from './useWebIngestController'
 
 export function WebIngestDialog({ controller }: Readonly<{ controller: WebIngestController }>) {
   const { t } = useTranslation()
-  const {
-    crawlAllowPatternsText,
-    crawlBlockPatternsText,
-    errorMessage,
-    materializationAllowPatternsText,
-    materializationBlockPatternsText,
-  } = controller
-  const recursive = controller.crawlMode === 'recursive_crawl'
-  const subdomainsAvailable = isSubdomainBoundaryAvailableForSeed(controller.seedUrl)
-  const filters = useMemo(() => {
-    try {
-      return {
-        ok: true as const,
-        crawl: buildWebIngestUrlFilter(crawlAllowPatternsText, crawlBlockPatternsText),
-        materialization: buildWebIngestUrlFilter(
-          materializationAllowPatternsText,
-          materializationBlockPatternsText,
-        ),
-      }
-    } catch (error) {
-      return { ok: false as const, error: errorMessage(error, t('common.error')) }
-    }
-  }, [
-    crawlAllowPatternsText,
-    crawlBlockPatternsText,
-    errorMessage,
-    materializationAllowPatternsText,
-    materializationBlockPatternsText,
-    t,
-  ])
-  useEffect(() => {
-    if (!subdomainsAvailable && controller.boundaryPolicy === 'same_host_and_subdomains')
-      controller.setBoundaryPolicy('same_host')
-  }, [controller, subdomainsAvailable])
-  const testUrl = controller.ruleTestUrl.trim()
-  const crawlResult =
-    filters.ok && testUrl ? evaluateWebIngestUrlFilter(testUrl, filters.crawl) : null
-  const materializationResult =
-    filters.ok && testUrl ? evaluateWebIngestUrlFilter(testUrl, filters.materialization) : null
-
+  const formId = useId()
+  const { closeDialog, webIngestLoading } = controller
+  const library = useQuery({
+    ...controller.libraryOptions,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: false,
+  })
+  const policy =
+    library.isSuccess && library.isFetchedAfterMount ? library.data.webIngestPolicy : null
   return (
     <Modal
-      open={controller.addLinkOpen}
-      onOpenChange={controller.setAddLinkOpen}
+      open
+      onOpenChange={(open) => {
+        if (!open) closeDialog()
+      }}
       wide
-      title={t('documents.addWebContent')}
-      description={t('documents.addWebContentDesc')}
+      title={t('documents.addLink')}
       footer={
         <>
-          <Button onClick={() => controller.setAddLinkOpen(false)}>{t('common.cancel')}</Button>
-          <Button
-            variant="primary"
-            disabled={
-              !controller.seedUrl.trim() ||
-              controller.webIngestLoading ||
-              controller.webIngestPolicyLoading ||
-              !filters.ok
-            }
-            onClick={() => void controller.startWebIngest()}
-          >
-            {controller.webIngestLoading ? t('documents.starting') : t('documents.startIngest')}
+          <Button onClick={closeDialog}>
+            {webIngestLoading ? t('common.close') : t('common.cancel')}
           </Button>
+          {library.isError ? (
+            <Button
+              variant="default"
+              disabled={library.isFetching}
+              onClick={() => void library.refetch()}
+            >
+              {t('common.tryAgain')}
+            </Button>
+          ) : (
+            <Button
+              variant="default"
+              type="submit"
+              form={formId}
+              disabled={!policy || webIngestLoading}
+            >
+              {webIngestLoading ? t('documents.starting') : t('documents.startIngest')}
+            </Button>
+          )}
         </>
       }
     >
-      <div className="web-ingest-form">
-        <label className="field field--wide">
-          <span>{t('documents.seedUrl')}</span>
-          <input
-            className="input"
-            value={controller.seedUrl}
-            onChange={(event) => controller.setSeedUrl(event.target.value)}
-            placeholder={t('documents.seedUrlPlaceholder')}
-          />
-        </label>
-        <label className="field">
-          <span>{t('documents.mode')}</span>
-          <select
-            className="input"
-            value={controller.crawlMode}
-            onChange={(event) => controller.setCrawlMode(event.target.value as WebIngestMode)}
-          >
-            <option value="single_page">{t('documents.singlePage')}</option>
-            <option value="recursive_crawl">{t('documents.recursiveCrawl')}</option>
-          </select>
-        </label>
-        <label className="field">
-          <span>{t('documents.boundary')}</span>
-          <select
-            className="input"
-            value={controller.boundaryPolicy}
-            onChange={(event) => {
-              if (isWebBoundaryPolicy(event.target.value))
-                controller.setBoundaryPolicy(event.target.value)
-            }}
-          >
-            <option value="same_host">{t('documents.sameHost')}</option>
-            <option value="same_host_and_subdomains" disabled={!subdomainsAvailable}>
-              {t('documents.sameHostAndSubdomains')}
-            </option>
-            <option value="allow_external">{t('documents.allowExternal')}</option>
-          </select>
-        </label>
-        {recursive && (
-          <>
-            <label className="field">
-              <span>{t('documents.maxDepth')}</span>
-              <input
-                className="input"
-                type="number"
-                min={1}
-                max={100}
-                value={controller.maxDepth}
-                onChange={(event) => controller.setMaxDepth(event.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span>{t('documents.maxPages')}</span>
-              <input
-                className="input"
-                type="number"
-                min={1}
-                max={10000}
-                value={controller.maxPages}
-                onChange={(event) => controller.setMaxPages(event.target.value)}
-              />
-            </label>
-          </>
-        )}
-        {recursive && (
-          <FilterEditor
-            icon={<Compass size={16} />}
-            title={t('documents.crawlFilterTitle')}
-            allow={controller.crawlAllowPatternsText}
-            block={controller.crawlBlockPatternsText}
-            onAllow={controller.setCrawlAllowPatternsText}
-            onBlock={controller.setCrawlBlockPatternsText}
-          />
-        )}
-        <FilterEditor
-          icon={<FileText size={16} />}
-          title={t('documents.materializationFilterTitle')}
-          allow={controller.materializationAllowPatternsText}
-          block={controller.materializationBlockPatternsText}
-          onAllow={controller.setMaterializationAllowPatternsText}
-          onBlock={controller.setMaterializationBlockPatternsText}
-        />
-        <section className="rule-tester field--wide">
-          <strong>{t('documents.ruleTesterTitle')}</strong>
-          <input
-            className="input"
-            value={controller.ruleTestUrl}
-            onChange={(event) => controller.setRuleTestUrl(event.target.value)}
-            placeholder={t('documents.ruleTesterPlaceholder')}
-          />
-          {!filters.ok && (
-            <p className="failure-text">
-              {t('documents.ruleTesterRulesInvalid', { error: filters.error })}
-            </p>
-          )}
-          <div>
-            {recursive && (
-              <RuleResult title={t('documents.crawlFilterTitle')} result={crawlResult} />
-            )}
-            <RuleResult
-              title={t('documents.materializationFilterTitle')}
-              result={materializationResult}
-            />
-          </div>
-        </section>
-      </div>
+      {policy ? (
+        <WebIngestForm controller={controller} policy={policy} id={formId} />
+      ) : library.isError ? (
+        <ErrorState title={t('documents.webIngestPolicyLoadFailed')} />
+      ) : (
+        <LoadingState />
+      )}
     </Modal>
   )
 }
 
-function FilterEditor({
-  allow,
-  block,
-  icon,
-  onAllow,
-  onBlock,
-  title,
+function fieldError(error: WebIngestFormError | undefined, t: TFunction) {
+  if (!error) return undefined
+  if (error instanceof PatternError)
+    return t(`documents.patternError.${error.code}`, { line: error.line })
+  if (error.code === 'webLimitRange')
+    return t('documents.webLimitRange', { min: error.min, max: error.max })
+  return t(`documents.${error.code}`)
+}
+
+function WebIngestForm({
+  controller,
+  policy,
+  id,
 }: Readonly<{
-  allow: string
-  block: string
-  icon: ReactNode
-  onAllow: (value: string) => void
-  onBlock: (value: string) => void
-  title: string
+  controller: WebIngestController
+  policy: WebIngestPolicy
+  id: string
 }>) {
   const { t } = useTranslation()
+  const [values, setValues] = useState(() => initialWebIngestForm(policy, controller.initialRun))
+  const [testUrl, setTestUrl] = useState('')
+  const { form, showErrors, reportErrors } = useFormErrors()
+  const recursive = values.mode === 'recursive_crawl'
+  const { errors, rules, request, boundaryPolicy } = useMemo(
+    () => validateWebIngestForm(values, policy),
+    [values, policy],
+  )
+  function update(patch: Partial<WebIngestFormValues>) {
+    setValues((current) => ({ ...current, ...patch }))
+  }
+  function error(field: keyof WebIngestFormValues) {
+    return showErrors || (testUrl.trim() && errors[field] instanceof PatternError)
+      ? fieldError(errors[field], t)
+      : undefined
+  }
+
+  const ruleGroups = recursive
+    ? (['crawl', 'materialization'] as const)
+    : (['materialization'] as const)
+  const summary = ruleGroups.flatMap((group) => {
+    const filter = rules?.[`${group}Filter`]
+    if (!filter || (!filter.allowPatterns.length && !filter.blockPatterns.length)) return []
+    return t(`documents.${group}RuleCounts`, {
+      allow: filter.allowPatterns.length,
+      block: filter.blockPatterns.length,
+    })
+  })
   return (
-    <section className="web-filter-editor field--wide">
-      <h3>
-        {icon}
-        {title}
-      </h3>
-      <div>
-        <label className="field">
-          <span>{t('documents.filterAllowPatterns')}</span>
-          <textarea
-            className="input"
-            value={allow}
-            onChange={(event) => onAllow(event.target.value)}
-            placeholder={t('documents.filterAllowPatternsPlaceholder')}
+    <form
+      id={id}
+      ref={form}
+      noValidate
+      className="web-ingest-form"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (controller.webIngestLoading) return
+        if (!request) reportErrors()
+        else controller.startWebIngest({ request, policy })
+      }}
+    >
+      <TextField
+        fieldClassName="web-ingest-field--wide"
+        label={t('documents.seedUrl')}
+        description={t('documents.seedUrlHelp')}
+        error={error('seedUrl')}
+        type="url"
+        autoFocus
+        required
+        autoComplete="url"
+        spellCheck={false}
+        value={values.seedUrl}
+        onChange={(event) => update({ seedUrl: event.target.value })}
+        placeholder={t('documents.seedUrlPlaceholder')}
+      />
+      <Field className={recursive ? '' : 'web-ingest-field--wide'} label={t('documents.mode')}>
+        {(control) => (
+          <Select<WebIngestFormValues['mode']>
+            {...control}
+            value={values.mode}
+            options={[
+              { value: 'single_page', label: t('documents.singlePage') },
+              { value: 'recursive_crawl', label: t('documents.recursiveCrawl') },
+            ]}
+            onValueChange={(mode) => update({ mode })}
           />
-        </label>
-        <label className="field">
-          <span>{t('documents.filterBlockPatterns')}</span>
-          <textarea
-            className="input"
-            value={block}
-            onChange={(event) => onBlock(event.target.value)}
-            placeholder={t('documents.filterBlockPatternsPlaceholder')}
+        )}
+      </Field>
+      {recursive && (
+        <>
+          <Field label={t('documents.boundary')}>
+            {(control) => (
+              <Select<WebIngestFormValues['boundaryPolicy']>
+                {...control}
+                value={boundaryPolicy}
+                options={[
+                  { value: 'same_host', label: t('documents.sameHost') },
+                  {
+                    value: 'same_host_and_subdomains',
+                    label: t('documents.sameHostAndSubdomains'),
+                    disabled: !isSubdomainBoundaryAvailableForSeed(values.seedUrl),
+                  },
+                  { value: 'allow_external', label: t('documents.allowExternal') },
+                ]}
+                onValueChange={(boundaryPolicy) => update({ boundaryPolicy })}
+              />
+            )}
+          </Field>
+          {(['maxDepth', 'maxPages'] as const).map((field) => (
+            <TextField
+              key={field}
+              label={t(`documents.${field}`)}
+              description={t(`documents.${field}Help`)}
+              error={error(field)}
+              required
+              type="number"
+              {...WEB_INGEST_LIMITS[field]}
+              value={values[field]}
+              onChange={(event) => update({ [field]: event.target.value })}
+            />
+          ))}
+        </>
+      )}
+      <details className="web-ingest-rules">
+        <summary className="web-ingest-rules__summary">
+          <ChevronRight className="web-ingest-rules__chevron" size={16} aria-hidden="true" />
+          <span>{t('documents.webRulesTitle')}</span>
+          <span className="web-ingest-rules__facts">
+            {rules
+              ? summary.join(' ') || t('documents.webRulesNone')
+              : t('documents.webRulesInvalid')}
+          </span>
+        </summary>
+        <div className="web-ingest-rules__body">
+          <WebIngestRuleFields
+            groups={ruleGroups}
+            values={values}
+            error={error}
+            onChange={update}
           />
-        </label>
-      </div>
-    </section>
+          <TextField
+            label={t('documents.ruleTesterTitle')}
+            description={t('documents.ruleTesterHint')}
+            type="url"
+            spellCheck={false}
+            value={testUrl}
+            onChange={(event) => setTestUrl(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.preventDefault()
+            }}
+            placeholder={t('documents.seedUrlPlaceholder')}
+          />
+          {rules && testUrl.trim() && (
+            <div className="rule-tester__results" aria-live="polite">
+              {ruleGroups.map((group) => (
+                <RuleResult
+                  key={group}
+                  title={t(`documents.${group}FilterTitle`)}
+                  url={testUrl}
+                  filter={rules[`${group}Filter`]}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      </details>
+      <p
+        className="web-ingest-field--wide web-ingest-rules__note"
+        data-changed={!!rules && webRulesChanged(policy, rules)}
+        role="status"
+      >
+        {t('documents.webRulesDescription')}
+      </p>
+    </form>
   )
 }
 
-// Three outcomes, not two: "no result yet" is a distinct state from a rule
-// that ran and rejected the URL, and rendering them the same made an
-// un-evaluated tester look like a failing one.
-type RuleOutcome = 'unknown' | 'pass' | 'fail'
-
-const RULE_OUTCOME_TONE: Readonly<Record<RuleOutcome, string>> = {
-  fail: 'failed',
-  pass: 'ready',
-  unknown: 'neutral',
-}
-
-function ruleOutcome(result: WebIngestFilterEvaluation | null): RuleOutcome {
-  if (!result) return 'unknown'
-  return result.passes ? 'pass' : 'fail'
-}
-
 function RuleResult({
-  result,
+  url,
+  filter,
   title,
-}: Readonly<{
-  result: WebIngestFilterEvaluation | null
-  title: string
-}>) {
+}: Readonly<{ url: string; filter: WebIngestUrlFilter; title: string }>) {
   const { t } = useTranslation()
-  const outcome = ruleOutcome(result)
-  let label = t('documents.ruleTesterWaiting')
-  let detail = t('documents.ruleTesterEmpty')
-  if (result?.status === 'invalid_url') {
-    label = t('documents.ruleTesterInvalidBadge')
-    detail = t('documents.ruleTesterInvalid')
-  } else if (result?.status === 'blocked') {
-    label = t('documents.ruleTesterFail')
-    detail = t('documents.ruleTesterMatchedBlock', {
-      pattern: result.matchedPattern ? formatWebIngestPattern(result.matchedPattern) : '',
-    })
-  } else if (result?.status === 'no_allow_match') {
-    label = t('documents.ruleTesterNoAllowBadge')
-    detail = t('documents.ruleTesterNoAllowMatch')
-  } else if (result?.status === 'allowed') {
-    label = t('documents.ruleTesterPass')
-    detail = t('documents.ruleTesterMatchedAllow', {
-      pattern: result.matchedPattern ? formatWebIngestPattern(result.matchedPattern) : '',
-    })
-  } else if (result?.status === 'allowed_without_rules') {
-    label = t('documents.ruleTesterPass')
-    detail = t('documents.ruleTesterNoRules')
+  const result = evaluateWebIngestUrlFilter(url, filter)
+  const labels = {
+    invalid_url: t('documents.ruleTesterInvalidBadge'),
+    no_allow_match: t('documents.ruleTesterNoAllowBadge'),
+    allowed_without_rules: t('documents.ruleTesterPass'),
+    allowed: t('documents.ruleTesterPass'),
+    blocked: t('documents.ruleTesterFail'),
   }
   return (
     <div className="rule-result">
-      {outcome === 'unknown' && <HelpCircle size={15} />}
-      {outcome === 'pass' && <CheckCircle2 size={15} />}
-      {outcome === 'fail' && <XCircle size={15} />}
       <span>
         <strong>{title}</strong>
-        <small>{detail}</small>
+        {result.matchedPattern && <small>{formatWebIngestPattern(result.matchedPattern)}</small>}
       </span>
-      <Badge tone={RULE_OUTCOME_TONE[outcome]}>{label}</Badge>
+      <Badge tone={result.passes ? 'ready' : 'failed'}>{labels[result.status]}</Badge>
     </div>
   )
 }

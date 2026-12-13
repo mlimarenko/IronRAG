@@ -1,5 +1,9 @@
 use super::*;
 
+/// Create a visibility intent.
+///
+/// Hides the current revision without starting an ingest job. An exact
+/// replay returns the original receipt without changing visibility again.
 #[utoipa::path(
     post,
     path = "/v1/content/documents/{documentId}/visibility-intents",
@@ -14,7 +18,8 @@ use super::*;
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the document"),
         (status = 404, description = "Document not found"),
-        (status = 409, description = "Complete identity conflicts with the existing key"),
+        (status = 409, description = "Conflicting idempotency key, changed document scope or archived library", body = ApiErrorBody, content_type = "application/problem+json"),
+        (status = 503, description = "database_contention: retry the same request and idempotency key after a delay", body = ApiErrorBody, content_type = "application/problem+json"),
     ),
 )]
 pub async fn create_visibility_intent(
@@ -52,11 +57,9 @@ pub async fn create_visibility_intent(
     Ok((status, Json(outcome.into_bundle().receipt)).into_response())
 }
 
-/// Creates a new revision of a document. Content-negotiated on
-/// `Content-Type`, mirroring `create_document`'s pattern: `application/json`
-/// with `{mode:"append"|"replace", appendedText|markdown}` covers text
-/// changes; `multipart/form-data` replaces the underlying file bytes. One
-/// creation door for revisions, async (202 + Location to the tracked operation).
+/// Append text or replace the document source.
+///
+/// Use the operation URL in `Location` to check processing status.
 #[tracing::instrument(level = "info", name = "http.create_revision", skip_all, fields(document_id = %document_id))]
 #[utoipa::path(
     post,
@@ -69,15 +72,17 @@ pub async fn create_visibility_intent(
             (CreateRevisionRequest = "application/json"),
             (CreateRevisionMultipartRequest = "multipart/form-data"),
         ),
-        description = "JSON body for a text append/replace, OR multipart/form-data to replace the file",
+        description = "Append or replace text with JSON. To replace a file, use multipart/form-data.",
     ),
     responses(
         (status = 202, description = "Revision admitted for async processing", body = ContentMutationDetailResponse),
         (status = 400, description = "Invalid request payload"),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the document"),
-        (status = 404, description = "Document not found"),
+        (status = 404, description = "Document or base revision not found"),
+        (status = 409, description = "Conflicting mutation, idempotency key, base revision, visibility intent or archived library. Check code before retrying.", body = ApiErrorBody, content_type = "application/problem+json"),
         (status = 415, description = "Content-Type is neither application/json nor multipart/form-data"),
+        (status = 503, description = "database_contention: retry the same request and idempotency key after a delay", body = ApiErrorBody, content_type = "application/problem+json"),
     ),
 )]
 pub async fn create_revision(
@@ -109,11 +114,13 @@ pub async fn create_revision(
                     workspace_id: document.workspace_id,
                     library_id: document.library_id,
                     document_id,
+                    base_revision_id: None,
                     idempotency_key: payload.idempotency_key,
                     requested_by_principal_id: Some(auth.principal_id),
                     request_surface: "rest".to_string(),
                     source_identity: None,
                     visibility_intent_id: payload.visibility_intent_id,
+                    pending_intent_operation_id: payload.pending_intent_operation_id,
                     file_name: payload.file_name,
                     title: payload.title,
                     language_code: payload.language_code,
@@ -199,11 +206,13 @@ pub async fn create_revision(
                             workspace_id: document.workspace_id,
                             library_id: document.library_id,
                             document_id,
+                            base_revision_id: payload.base_revision_id,
                             idempotency_key: payload.idempotency_key,
                             requested_by_principal_id: Some(auth.principal_id),
                             request_surface: "rest".to_string(),
                             source_identity: None,
                             visibility_intent_id: payload.visibility_intent_id,
+                            pending_intent_operation_id: None,
                             file_name: payload.file_name.ok_or_else(|| {
                                 ApiError::BadRequest(
                                     "fileName is required for replacement".to_owned(),
@@ -245,6 +254,9 @@ pub async fn create_revision(
     skip_all,
     fields(document_id = %document_id, item_count)
 )]
+/// List document revisions.
+///
+/// Returns the current published revision, or the newest admitted revision if none is published, when available for inspection.
 #[utoipa::path(
     get,
     path = "/v1/content/documents/{documentId}/revisions",
@@ -252,7 +264,7 @@ pub async fn create_revision(
     operation_id = "listContentRevisions",
     params(("documentId" = uuid::Uuid, Path, description = "Document identifier")),
     responses(
-        (status = 200, description = "Currently published revision for the document; withdrawn history is not exposed", body = [ContentRevision]),
+        (status = 200, description = "Current published revision, or the newest admitted revision for a document that has not been published", body = [ContentRevision]),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the document"),
     ),
@@ -263,25 +275,18 @@ pub async fn list_revisions(
     Path(document_id): Path<Uuid>,
 ) -> Result<Json<Vec<ContentRevision>>, ApiError> {
     let span = tracing::Span::current();
-    let _ = load_content_document_and_authorize(&auth, &state, document_id, POLICY_DOCUMENTS_READ)
-        .await?;
-    let revision =
-        state.application_services.content.get_current_revision(&state, document_id).await?;
-    let revisions = match revision {
-        Some(revision)
-            if crate::infra::repositories::content_fingerprint_repository::revision_is_current(
-                &state.persistence.postgres,
-                document_id,
-                revision.id,
-            )
-            .await
-            .map_err(|error| {
-                ApiError::internal_with_log(error, "revision visibility lookup failed")
-            })? =>
-        {
-            vec![revision]
-        }
-        _ => Vec::new(),
+    let document =
+        load_content_document_and_authorize(&auth, &state, document_id, POLICY_DOCUMENTS_READ)
+            .await?;
+    let revisions: Vec<_> = if let Some(snapshot) =
+        load_inspection_snapshot(&state, &document).await?
+        && let Some(revision) =
+            state.application_services.content.get_inspection_revision(&state, &snapshot).await?
+        && inspection_snapshot_is_current(&state, &snapshot).await?
+    {
+        vec![revision]
+    } else {
+        Vec::new()
     };
     span.record("item_count", revisions.len());
     Ok(Json(revisions))
@@ -298,6 +303,9 @@ pub async fn list_revisions(
     skip_all,
     fields(document_id = %document_id)
 )]
+/// Reprocess a document.
+///
+/// Returns a mutation describing the reprocess; archived libraries and conflicting mutations are rejected.
 #[utoipa::path(
     post,
     path = "/v1/content/documents/{documentId}/reprocess",
@@ -307,9 +315,12 @@ pub async fn list_revisions(
     request_body = ReprocessDocumentRequest,
     responses(
         (status = 200, description = "Mutation describing the reprocess", body = ContentMutationDetailResponse),
+        (status = 400, description = "Invalid source metadata or rejected web source"),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the document"),
         (status = 404, description = "Document not found"),
+        (status = 409, description = "Conflicting mutation, idempotency key, base revision, visibility intent or archived library. Check code before retrying.", body = ApiErrorBody, content_type = "application/problem+json"),
+        (status = 503, description = "For source_unavailable, restore or resync the source. For web_source_unavailable, database_contention or document_projection_converging, retry later with the same key.", body = ApiErrorBody, content_type = "application/problem+json"),
     ),
 )]
 pub async fn reprocess_document(

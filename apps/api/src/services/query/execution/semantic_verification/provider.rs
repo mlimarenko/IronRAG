@@ -144,7 +144,11 @@ pub(super) fn build_verification_request(
     let mut seed = binding.chat_request_seed();
     protect_semantic_wire_controls(&mut seed.extra_parameters_json)?;
     // Generation-specific operator prose cannot replace this machine protocol.
-    seed.system_prompt = Some(SYSTEM_PROMPT.to_string());
+    seed.system_prompt = Some(if prepared.word_counts.is_empty() {
+        SYSTEM_PROMPT.to_owned()
+    } else {
+        format!("{SYSTEM_PROMPT}\n{}", super::word_count::WORD_COUNT_INSTRUCTIONS)
+    });
     seed.max_output_tokens_override = Some(max_tokens);
     disable_bounded_answer_reasoning(&binding.provider_kind, &mut seed.extra_parameters_json);
     let request = build_structured_chat_request(seed, prompt, response_format);

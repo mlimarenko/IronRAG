@@ -1,5 +1,6 @@
 import {
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   CirclePause,
   CirclePlay,
@@ -12,7 +13,14 @@ import type { SetStateAction } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 
-import { DataGrid, type GridServiceColumn, type GridState } from '@/shared/data-grid'
+import {
+  DataGrid,
+  GRID_PAGE_SIZES,
+  parseGridSort,
+  serializeGridFilters,
+  type GridServiceColumn,
+  type GridState,
+} from '@/shared/data-grid'
 import { useApp } from '@/shared/contexts/app-context'
 import { useQueuedSearchParams } from '@/shared/hooks/useQueuedSearchParams'
 import { humanizeDocumentStage } from '@/shared/lib/document-processing'
@@ -20,21 +28,18 @@ import { queueStateLabel, stageStatusLabel } from '@/shared/lib/enumLabels'
 import { formatRelative } from '@/shared/format'
 import { errorMessage } from '@/shared/lib/errorMessage'
 import { screenPhase } from '@/shared/lib/screenPhase'
-import { Badge, Button, Drawer, PageHeader, Panel } from '@/shared/ui'
+import { ActionGroup, Badge, Button, Drawer, IconButton, PageHeader } from '@/shared/ui'
 
 import { useIngestQueue, useQueueLibrary, useQueueInspector, useQueueMutations } from './queue/api'
 import {
-  parseQueueSort,
   queueBucketFor,
-  queueBucketKeys,
+  queueFacetDecoders,
   queueFiltersFromUrl,
   queueGridColumns,
   QueueResponseError,
   queueScreenPhase,
   resolveQueueRoute,
-  serializeQueueFilters,
   type QueueItem,
-  type QueueStateFilter,
 } from './queue/model'
 
 /**
@@ -47,7 +52,6 @@ function queueErrorText(error: unknown, fallback: string): string {
   return error instanceof QueueResponseError ? fallback : errorMessage(error, fallback)
 }
 
-const QUEUE_PAGE_SIZE_OPTIONS = [25, 50, 100] as const
 const DEFAULT_QUEUE_PAGE_SIZE = 50
 
 function queueGridState(params: URLSearchParams): GridState {
@@ -56,12 +60,10 @@ function queueGridState(params: URLSearchParams): GridState {
   const { stateFilter } = resolveQueueRoute(params, undefined, undefined)
   return {
     search: params.get('q') ?? '',
-    sort: parseQueueSort(params.get('sort')),
+    sort: parseGridSort(params.get('sort'), queueFacetDecoders),
     filters: queueFiltersFromUrl(stateFilter, params.get('filters')),
     page: Number.isInteger(page) && page > 0 ? page : 1,
-    pageSize: (QUEUE_PAGE_SIZE_OPTIONS as readonly number[]).includes(size)
-      ? size
-      : DEFAULT_QUEUE_PAGE_SIZE,
+    pageSize: GRID_PAGE_SIZES.includes(size) ? size : DEFAULT_QUEUE_PAGE_SIZE,
   }
 }
 
@@ -94,7 +96,7 @@ function QueueInspector({
   const attempts = inspector.attemptsQuery.data ?? []
   const attemptsPhase = screenPhase({
     loading: inspector.attemptsQuery.isLoading,
-    failed: false,
+    failed: Boolean(inspector.attemptsQuery.error),
     empty: attempts.length === 0,
   })
   const timelinePhase = screenPhase({
@@ -105,30 +107,32 @@ function QueueInspector({
 
   return (
     <div className="job-inspector">
-      <div className="job-heading">
-        <Badge tone={item.queueState}>{queueStateLabel(item.queueState, t)}</Badge>
-        <code>{item.jobId}</code>
-      </div>
-      <div className="node-metrics">
+      <dl className="detail-facts">
         <div>
-          <span>{t('common.workspace')}</span>
-          <strong>{item.workspaceName}</strong>
+          <dt>{t('common.status')}</dt>
+          <dd>
+            <Badge tone={item.queueState}>{queueStateLabel(item.queueState, t)}</Badge>
+          </dd>
         </div>
         <div>
-          <span>{t('common.library')}</span>
-          <strong>{item.libraryName}</strong>
+          <dt>{t('common.workspace')}</dt>
+          <dd>{item.workspaceName}</dd>
         </div>
         <div>
-          <span>{t('admin.attempt')}</span>
-          <strong>
+          <dt>{t('common.library')}</dt>
+          <dd>{item.libraryName}</dd>
+        </div>
+        <div>
+          <dt>{t('admin.attempt')}</dt>
+          <dd>
             {inspector.attemptQuery.data?.attempt.attempt_number ?? item.attemptNumber ?? '—'}
-          </strong>
+          </dd>
         </div>
-      </div>
+      </dl>
 
       <section>
         <h3>{t('admin.queueControls')}</h3>
-        <div className="node-actions">
+        <ActionGroup>
           <Button size="sm" disabled={movePending} onClick={() => onMove('top')}>
             <ArrowUp size={14} />
             {t('admin.queueMoveTop')}
@@ -144,12 +148,20 @@ function QueueInspector({
           <Button size="sm" disabled={movePending} onClick={() => onMove('bottom')}>
             {t('admin.queueMoveBottom')}
           </Button>
-        </div>
+        </ActionGroup>
       </section>
 
       <section>
         <h3>{t('admin.queueAttempts')}</h3>
         {attemptsPhase === 'loading' && <small>{t('common.loading')}</small>}
+        {attemptsPhase === 'error' && (
+          <div className="failure-card" role="alert">
+            <strong>{t('common.error')}</strong>
+            <Button size="sm" onClick={() => void inspector.attemptsQuery.refetch()}>
+              {t('admin.activity.retry')}
+            </Button>
+          </div>
+        )}
         {attemptsPhase === 'empty' && <small>{t('admin.queueInspectorNoAttempt')}</small>}
         {attemptsPhase === 'ready' && (
           <div className="queue-attempts">
@@ -200,24 +212,22 @@ function QueueInspector({
       {inspector.attemptQuery.data ? (
         <section>
           <h3>{t('admin.queueAttemptDetails')}</h3>
-          <div className="node-metrics">
+          <dl className="detail-facts">
             <div>
-              <span>{t('common.status')}</span>
-              <strong>
-                {queueStateLabel(inspector.attemptQuery.data.attempt.attempt_state, t)}
-              </strong>
+              <dt>{t('common.status')}</dt>
+              <dd>{queueStateLabel(inspector.attemptQuery.data.attempt.attempt_state, t)}</dd>
             </div>
             <div>
-              <span>{t('admin.queueStage')}</span>
-              <strong>
+              <dt>{t('admin.queueStage')}</dt>
+              <dd>
                 {humanizeDocumentStage(inspector.attemptQuery.data.attempt.current_stage, t) ?? '—'}
-              </strong>
+              </dd>
             </div>
             <div>
-              <span>{t('admin.queueInspectorProgress')}</span>
-              <strong>{inspector.attemptQuery.data.attempt.progress_percent}%</strong>
+              <dt>{t('admin.queueInspectorProgress')}</dt>
+              <dd>{inspector.attemptQuery.data.attempt.progress_percent}%</dd>
             </div>
-          </div>
+          </dl>
         </section>
       ) : null}
 
@@ -247,60 +257,52 @@ function QueueItemActions({
   return (
     <div className="row-actions queue-item-actions">
       {item.canPause ? (
-        <Button
-          size="icon"
-          variant="ghost"
+        <IconButton
+          label={t('admin.queuePauseJob')}
           disabled={mutations.pauseState.isPending}
           onClick={(event) => {
             event.stopPropagation()
             mutations.pause(item.jobId)
           }}
-          title={t('admin.queuePauseJob')}
         >
           <CirclePause size={15} />
-        </Button>
+        </IconButton>
       ) : null}
       {item.canResume ? (
-        <Button
-          size="icon"
-          variant="ghost"
+        <IconButton
+          label={t('admin.queueResumeJob')}
           disabled={mutations.resumeState.isPending}
           onClick={(event) => {
             event.stopPropagation()
             mutations.resume(item.jobId)
           }}
-          title={t('admin.queueResumeJob')}
         >
           <CirclePlay size={15} />
-        </Button>
+        </IconButton>
       ) : null}
       {item.canCancel ? (
-        <Button
-          size="icon"
-          variant="ghost"
+        <IconButton
+          label={t('admin.queueCancelJob')}
           disabled={mutations.cancelState.isPending}
           onClick={(event) => {
             event.stopPropagation()
             mutations.cancel(item.jobId)
           }}
-          title={t('admin.queueCancelJob')}
         >
           <Square size={14} />
-        </Button>
+        </IconButton>
       ) : null}
       {item.canRetryRequeue || item.hasStaleQueueLease ? (
-        <Button
-          size="icon"
-          variant="ghost"
+        <IconButton
+          label={t('admin.queueRetryRequeueJob')}
           disabled={mutations.retryState.isPending}
           onClick={(event) => {
             event.stopPropagation()
             mutations.retry(item.jobId)
           }}
-          title={t('admin.queueRetryRequeueJob')}
         >
           <RotateCcw size={14} />
-        </Button>
+        </IconButton>
       ) : null}
     </div>
   )
@@ -366,7 +368,7 @@ function QueueBulkBar({
       {cancelIds.length > 0 ? (
         <Button
           size="sm"
-          variant="danger"
+          variant="destructive"
           disabled={mutations.bulkState.isPending}
           onClick={() => mutations.bulk('cancel', cancelIds)}
         >
@@ -378,26 +380,6 @@ function QueueBulkBar({
         {t('admin.queueClearSelection')}
       </Button>
     </div>
-  )
-}
-
-function QueuePageHeader({ libraryName }: Readonly<{ libraryName: string | undefined }>) {
-  const { t } = useTranslation()
-  return (
-    <>
-      <PageHeader
-        eyebrow={t('admin.librariesTitle')}
-        title={t('admin.queueTitle')}
-        description={
-          libraryName
-            ? t('admin.queueLibrarySubtitle', { name: libraryName })
-            : t('admin.queueSubtitle')
-        }
-      />
-      <Link to="/admin/libraries" className="table-link">
-        {t('admin.queueBackToLibraries')}
-      </Link>
-    </>
   )
 }
 
@@ -414,7 +396,7 @@ export default function QueueAdmin() {
   const { t } = useTranslation()
   const { activeLibrary, activeWorkspace } = useApp()
   const [params, setParams] = useQueuedSearchParams()
-  const { explicitLibraryId, scope, stateFilter } = resolveQueueRoute(
+  const { explicitLibraryId, scope } = resolveQueueRoute(
     params,
     activeLibrary?.id,
     activeWorkspace?.id,
@@ -463,7 +445,7 @@ export default function QueueAdmin() {
         }
         put('q', next.search)
         put('sort', next.sort ? `${next.sort.columnId}:${next.sort.direction}` : null)
-        put('filters', serializeQueueFilters(nextFilters))
+        put('filters', serializeGridFilters(nextFilters))
         put('status', status === 'all' ? null : status)
         put('pageSize', next.pageSize === DEFAULT_QUEUE_PAGE_SIZE ? null : String(next.pageSize))
         put('page', next.page > 1 ? String(next.page) : null)
@@ -472,15 +454,6 @@ export default function QueueAdmin() {
     },
     [setParams],
   )
-
-  const setStateFilter = (bucket: QueueStateFilter) => {
-    applyGridState((current) => {
-      const nextFilters = { ...current.filters }
-      if (bucket === 'all') delete nextFilters.queue_state
-      else nextFilters.queue_state = queueBucketKeys(bucket)
-      return { ...current, filters: nextFilters, page: 1 }
-    })
-  }
 
   const toggleChecked = (jobId: string) => {
     setCheckedJobIds((current) => {
@@ -526,15 +499,13 @@ export default function QueueAdmin() {
     }
   }
 
-  const columns = useMemo(
-    () => queueGridColumns({ onOpen: (item) => setSelectedJobId(item.jobId), t }),
-    [setSelectedJobId, t],
-  )
+  const openJob = useCallback((item: QueueItem) => setSelectedJobId(item.jobId), [setSelectedJobId])
+  const columns = useMemo(() => queueGridColumns({ onOpen: openJob, t }), [openJob, t])
   const serviceColumns = useMemo<GridServiceColumn<QueueItem>[]>(
     () => [
       {
         id: 'actions',
-        label: t('admin.queueActions'),
+        label: t('common.actions'),
         align: 'end',
         cell: (item) => renderQueueItemActions(item, mutations),
       },
@@ -542,39 +513,20 @@ export default function QueueAdmin() {
     [mutations, t],
   )
 
-  const failedCount = items.filter((item) => item.queueState === 'failed').length
-  const summary = queue.data?.summary
-
   return (
-    <div className="admin-ops-page">
-      <QueuePageHeader libraryName={library.data?.displayName} />
-      {queuePhase === 'ready' && (
-        <div className="queue-summary">
-          {(
-            [
-              {
-                count: summary?.running ?? 0,
-                filter: 'running',
-                label: t('admin.queueStateRunning'),
-              },
-              { count: summary?.queued ?? 0, filter: 'queued', label: t('admin.queueStateQueued') },
-              { count: summary?.paused ?? 0, filter: 'paused', label: t('admin.queueStatePaused') },
-              { count: failedCount, filter: 'failed', label: t('admin.queueFailure') },
-              { count: summary?.total ?? 0, filter: 'all', label: t('common.all') },
-            ] satisfies Array<{ count: number; filter: QueueStateFilter; label: string }>
-          ).map((bucket) => (
-            <button
-              className={stateFilter === bucket.filter ? 'is-active' : ''}
-              key={bucket.filter}
-              onClick={() => setStateFilter(bucket.filter)}
-              type="button"
-            >
-              <span>{bucket.label}</span>
-              <strong>{bucket.count}</strong>
-            </button>
-          ))}
-        </div>
-      )}
+    <div className="admin-ops-page table-page">
+      <PageHeader
+        title={t('admin.queueTitle')}
+        description={library.data?.displayName}
+        actions={
+          <Button asChild>
+            <Link to="/admin/libraries">
+              <ArrowLeft aria-hidden="true" />
+              {t('admin.queueBackToLibraries')}
+            </Link>
+          </Button>
+        }
+      />
       {queuePhase === 'ready' && mutationError ? (
         <div className="queue-inline-error" role="alert">
           {errorMessage(mutationError, t('common.error'))}
@@ -591,68 +543,67 @@ export default function QueueAdmin() {
           selectedCount={checkedJobIds.size}
         />
       ) : null}
-      <Panel>
-        <DataGrid<QueueItem>
-          rows={items}
-          rowId={(item) => item.jobId}
-          columns={columns}
-          serviceColumns={serviceColumns}
-          // Selection controls render only from a validated response, like the
-          // inspector: a stale payload must not let an operator touch rows the
-          // view no longer trusts. The selection itself survives a bad poll.
-          {...(queuePhase === 'ready'
-            ? {
-                selection: {
-                  mode: 'multiple' as const,
-                  selectedIds: checkedJobIds,
-                  onToggle: (item: QueueItem) => toggleChecked(item.jobId),
-                  onToggleAll: (checked: boolean, rows: QueueItem[]) =>
-                    toggleAllVisible(checked, rows),
-                  headerLabel: t('admin.queueSelectAll'),
-                  rowLabel: (item: QueueItem) =>
-                    t('admin.queueSelectJob', { name: item.documentName }),
-                },
-              }
-            : {})}
-          state={gridState}
-          onStateChange={applyGridState}
-          ariaLabel={t('admin.queueTitle')}
-          searchPlaceholder={t('admin.queueSearchPlaceholder')}
-          emptyText={t('admin.queueEmpty')}
-          noMatchText={t('admin.queueNoMatches')}
-          {...(queuePhase === 'error'
-            ? {
-                errorText: queueErrorText(queue.error ?? library.error, t('admin.loadQueueFailed')),
-                onRetry: () => {
-                  void queue.refetch()
-                  void library.refetch()
-                },
-              }
-            : {})}
-          pending={queuePhase === 'loading'}
-          pageSizeOptions={QUEUE_PAGE_SIZE_OPTIONS}
-          toolbarExtras={
-            <>
-              {queue.isFetching && !manualRefreshPending ? (
-                <LoaderCircle
-                  aria-label={t('common.loading')}
-                  className="queue-polling-indicator spin"
-                  size={15}
-                />
-              ) : null}
-              <Button disabled={manualRefreshPending} onClick={() => void refreshManually()}>
-                {t('common.refresh')}
-              </Button>
-            </>
-          }
-        />
-      </Panel>
+      <DataGrid<QueueItem>
+        rows={items}
+        rowId={(item) => item.jobId}
+        columns={columns}
+        serviceColumns={serviceColumns}
+        // Selection controls render only from a validated response, like the
+        // inspector: a stale payload must not let an operator touch rows the
+        // view no longer trusts. The selection itself survives a bad poll.
+        {...(queuePhase === 'ready'
+          ? {
+              onOpenRow: openJob,
+              selection: {
+                mode: 'multiple' as const,
+                selectedIds: checkedJobIds,
+                onToggle: (item: QueueItem) => toggleChecked(item.jobId),
+                onToggleAll: (checked: boolean, rows: QueueItem[]) =>
+                  toggleAllVisible(checked, rows),
+                headerLabel: t('admin.queueSelectAll'),
+                rowLabel: (item: QueueItem) =>
+                  t('admin.queueSelectJob', { name: item.documentName }),
+              },
+            }
+          : {})}
+        state={gridState}
+        onStateChange={applyGridState}
+        ariaLabel={t('admin.queueTitle')}
+        searchPlaceholder={t('admin.queueSearchPlaceholder')}
+        emptyText={t('admin.queueEmpty')}
+        noMatchText={t('admin.queueNoMatches')}
+        {...(queuePhase === 'error'
+          ? {
+              errorText: queueErrorText(queue.error ?? library.error, t('admin.loadQueueFailed')),
+              onRetry: () => {
+                void queue.refetch()
+                void library.refetch()
+              },
+            }
+          : {})}
+        pending={queuePhase === 'loading'}
+        toolbarExtras={
+          <>
+            {queue.isFetching && !manualRefreshPending ? (
+              <LoaderCircle
+                aria-label={t('common.loading')}
+                className="queue-polling-indicator spin"
+                size={15}
+              />
+            ) : null}
+            <Button disabled={manualRefreshPending} onClick={() => void refreshManually()}>
+              {t('common.refresh')}
+            </Button>
+          </>
+        }
+      />
       <Drawer
         open={Boolean(inspectorItem)}
         onOpenChange={(open) => {
           if (!open) setSelectedJobId(null)
         }}
         title={inspectorItem?.documentName ?? t('admin.queueInspectorTitle')}
+        description={inspectorItem ? <code>{inspectorItem.jobId}</code> : undefined}
       >
         {inspectorItem ? (
           <QueueInspector

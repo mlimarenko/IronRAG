@@ -17,10 +17,8 @@ use uuid::Uuid;
 
 use crate::integrations::llm::ChatMessage;
 
-/// Snapshot of a single answer iteration: the messages vector handed
-/// to the provider, the provider's raw response text, optional raw
-/// tool-call metadata for external compatibility, and the usage block
-/// if the provider returned one.
+/// Messages sent to the model, its response, tool calls and reported usage
+/// for one iteration.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmIterationDebug {
@@ -31,21 +29,12 @@ pub struct LlmIterationDebug {
     pub response_text: Option<String>,
     pub response_tool_calls: Vec<ResponseToolCallDebug>,
     pub usage: serde_json::Value,
-    /// Wall-clock the model spent on this iteration — request sent to
-    /// response received ("model think time"). `None` on records written
-    /// before timing capture existed.
+    /// Time from provider request to response in milliseconds, or `null` if not recorded.
     pub duration_ms: Option<u64>,
-    /// Runtime execution IDs spawned by tool calls in this iteration.
-    /// Populated on tool-use turns when a tool such as
-    /// `grounded_answer` creates its own query execution and debug
-    /// snapshot. Empty on iterations whose tools do not spawn child
-    /// query executions and on single-shot grounded-answer turns.
+    /// Runtime IDs of child executions started by tools in this iteration.
     pub child_runtime_execution_ids: Vec<Uuid>,
-    /// Query-execution IDs of the child executions spawned by this
-    /// iteration's tool calls. These are the IDs the execution-detail /
-    /// llm-context endpoints accept, so the debug inspector can drill
-    /// into a child `grounded_answer` execution. (The runtime IDs above
-    /// key a different table and are not directly fetchable.)
+    /// Use these query IDs, not `childRuntimeExecutionIds`, to fetch a child
+    /// execution's details or `llm-context`.
     pub child_query_execution_ids: Vec<Uuid>,
 }
 
@@ -63,8 +52,7 @@ pub struct ResponseToolCallDebug {
     pub result_text: Option<String>,
     pub result_json: Option<serde_json::Value>,
     pub is_error: bool,
-    /// Wall-clock the tool ran ("tool wait time" the model blocked on).
-    /// `None` on records written before timing capture existed.
+    /// Tool duration in milliseconds, or `null` if not recorded.
     pub duration_ms: Option<u64>,
 }
 
@@ -107,8 +95,7 @@ pub enum AgentStopReason {
     Unknown,
 }
 
-/// Full debug snapshot for one assistant turn — one execution_id.
-/// The UI can render `iterations` as a stacked timeline.
+/// Model calls and timings for one assistant turn.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmContextSnapshot {
@@ -119,19 +106,11 @@ pub struct LlmContextSnapshot {
     pub total_iterations: usize,
     pub final_answer: Option<String>,
     pub captured_at: chrono::DateTime<chrono::Utc>,
-    /// Compiled `QueryIR` produced by `QueryCompilerService` before the
-    /// answer stage ran. Surfaced to the debug panel as a JSON tree so
-    /// operators see act / scope / target_types / literal_constraints /
-    /// confidence that actually drove routing and verification. `None`
-    /// on records written by older code paths.
+    /// Compiled query used for routing and verification, or `null` if not recorded.
     pub query_ir: Option<serde_json::Value>,
-    /// Tool-use loop metadata. `None` for single-shot grounded-answer turns;
-    /// `Some` when tool-use execution drove this turn.
+    /// Tool loop limits and stop reason. `null` for a single-pass answer.
     pub agent_loop: Option<AgentLoopMetadata>,
-    /// Fine-grained timed sub-operations recorded during this execution
-    /// (individual DB queries, retrieval lanes, …) so the inspector can
-    /// surface where time went and operators can catch heavy sections. Empty
-    /// on records written before span capture existed.
+    /// Timed steps such as database queries and searches. Empty if not recorded.
     pub spans: Vec<crate::services::query::turn_spans::TurnSpan>,
 }
 

@@ -104,24 +104,10 @@ impl PgDocumentStore {
         &self,
         library_id: Uuid,
     ) -> anyhow::Result<u64> {
-        let count = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*)::bigint
-             FROM knowledge_chunk c
-             JOIN knowledge_document d
-               ON d.document_id = c.document_id
-              AND d.library_id = c.library_id
-              AND d.readable_revision_id = c.revision_id
-              AND d.document_state = 'active'
-              AND d.deleted_at IS NULL
-             JOIN knowledge_structured_revision r
-               ON r.revision_id = c.revision_id
-              AND r.workspace_id = c.workspace_id
-              AND r.library_id = c.library_id
-              AND r.document_id = c.document_id
-              AND r.preparation_state = 'prepared'
-             WHERE c.library_id = $1
-               AND c.chunk_state = 'ready'",
-        )
+        let count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "with selected_revisions as materialized ({CURRENT_LIBRARY_PREPARED_REVISIONS_SQL})
+             select count(*)::bigint {CURRENT_LIBRARY_READY_CHUNKS_SQL}"
+        )))
         .bind(library_id)
         .fetch_one(&self.pool)
         .await

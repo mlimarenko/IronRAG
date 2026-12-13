@@ -1332,15 +1332,16 @@ async fn processing_documents_with_extracted_text_surface_as_readable_hits() -> 
 
     let result = async {
         let token = fixture.bearer_token(&["documents:read"], "search-early-readable").await?;
+        let passage = "status-signal extracted memory is already readable";
+        let prefix = format!("{}\n", "предисловие ".repeat(30));
+        let canonical = format!("{prefix}{passage} before graph extraction finishes");
         let (document_id, revision_id) = fixture
             .create_document_state(
                 fixture.primary_library_id,
                 "processing-readable-beacon",
                 "processing",
-                Some(
-                    "status-signal extracted memory is already readable before graph extraction finishes",
-                ),
-                &["status-signal extracted memory is already readable"],
+                Some(&canonical),
+                &[passage],
             )
             .await?;
 
@@ -1375,9 +1376,25 @@ async fn processing_documents_with_extracted_text_surface_as_readable_hits() -> 
             hit["statusReason"],
             json!("document text is readable, but structured preparation and graph extraction are still processing"),
         );
-        assert!(hit["excerpt"].as_str().is_some_and(|excerpt| excerpt.contains("status-signal")));
-        assert!(hit["excerptStartOffset"].as_i64().is_some());
-        assert!(hit["excerptEndOffset"].as_i64().is_some());
+        assert_eq!(hit["excerptKind"], json!("document_content"));
+        assert_eq!(hit["excerpt"], json!(passage));
+        assert_eq!(hit["excerptStartOffset"], json!(prefix.chars().count()));
+        assert_eq!(hit["suggestedStartOffset"], hit["excerptStartOffset"]);
+        assert_eq!(hit["excerptEndOffset"], json!(prefix.chars().count() + passage.chars().count()));
+        let read = fixture
+            .mcp_tool_call(
+                &token,
+                "read_document",
+                json!({
+                    "documentId": document_id,
+                    "expectedRevisionId": revision_id,
+                    "mode": "excerpt",
+                    "startOffset": hit["excerptStartOffset"],
+                    "length": passage.chars().count()
+                }),
+            )
+            .await?;
+        assert_eq!(read["result"]["structuredContent"]["content"], hit["excerpt"]);
 
         Ok(())
     }
@@ -1553,6 +1570,13 @@ async fn extracted_text_matches_are_searchable_without_chunk_rows_and_after_grap
             ready_hit["excerpt"]
                 .as_str()
                 .is_some_and(|excerpt| excerpt.contains("search-direct-anchor"))
+        );
+        assert_eq!(ready_hit["excerptKind"], json!("document_content"));
+        let start = ready_hit["excerptStartOffset"].as_u64().context("missing block start")? as usize;
+        let end = ready_hit["excerptEndOffset"].as_u64().context("missing block end")? as usize;
+        assert_eq!(
+            ready_hit["excerpt"],
+            json!(ready_text.chars().skip(start).take(end - start).collect::<String>())
         );
 
         let failed_hit = hits

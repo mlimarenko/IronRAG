@@ -20,10 +20,7 @@ use crate::shared::web::ingest::{
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct McpCapabilitySnapshot {
-    /// Omitted from the `initialize` response because agents never
-    /// need the raw token UUID — it would only bloat the LLM context.
-    /// Still populated for the HTTP capabilities endpoint used by
-    /// admin dashboards.
+    /// Token ID for the HTTP capabilities endpoint. Omitted from MCP `initialize`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_id: Option<Uuid>,
     pub token_kind: String,
@@ -31,19 +28,12 @@ pub struct McpCapabilitySnapshot {
     pub workspace_scope: Option<Uuid>,
     pub visible_workspace_count: usize,
     pub visible_library_count: usize,
-    /// The full tool name list is already in the `tools/list` response.
-    /// Repeating it in `initialize` doubles the context cost for zero
-    /// information gain. Skipped when empty.
+    /// Visible tool names. For MCP, call `tools/list` after `initialize`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
-    /// Version of the required hash framing used for the visible MCP
-    /// tool contract. Consumers compare this together with
-    /// `tool_contract_hash`; a future incompatible normalization can
-    /// increment the version without making old hashes ambiguous.
+    /// Compare `toolContractHash` only between matching versions.
     pub tool_contract_version: u32,
-    /// SHA-256 over the ordered visible tool names, descriptions, and
-    /// declared input schemas. The in-process UI agent and external MCP
-    /// transport derive this value from the same descriptors.
+    /// SHA-256 of the ordered tool names, descriptions and input schemas visible to the caller.
     pub tool_contract_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generated_at: Option<DateTime<Utc>>,
@@ -249,12 +239,21 @@ pub struct McpContentSourceAccess {
 pub struct McpTechnicalFactReference {
     pub fact_id: Uuid,
     pub fact_kind: String,
-    #[serde(rename = "\u{63}anonicalValue")]
+    #[serde(rename = "canonicalValue")]
     pub normalized_value: String,
     pub display_value: String,
     pub rank: i32,
     pub score: f64,
     pub inclusion_reason: Option<String>,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSearchExcerptKind {
+    Metadata,
+    DocumentContent,
 }
 
 /// One search hit returned to an agent. Every optional/empty field is
@@ -272,11 +271,16 @@ pub struct McpDocumentHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt_kind: Option<McpSearchExcerptKind>,
+    /// For `document_content`, an inclusive character offset in the published
+    /// revision; for `metadata`, the offset is local to the matched field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt_start_offset: Option<usize>,
+    /// Exclusive end in the same coordinate space as `excerpt_start_offset`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt_end_offset: Option<usize>,
     /// Character offset for the first `read_document` window that should
-    /// contain the best-matching chunk inside the full normalized document.
+    /// contain the matched passage inside the full normalized document.
     /// Callers should pass this back to `read_document` as `startOffset`
     /// so the very first read window already lands on real content instead
     /// of the document's table of contents / front matter. `None` means
@@ -326,6 +330,42 @@ pub struct McpSearchDocumentsResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpWordCountResponse {
+    pub library: String,
+    pub word: String,
+    pub complete: bool,
+    pub total: Option<u64>,
+    pub countable_documents: u64,
+    pub incomplete_documents: u64,
+    /// True if the population is limited to individual document grants.
+    pub document_grants_only: bool,
+    pub evidence: Vec<ironrag_contracts::assistant::semantic_verification::WordCountDocument>,
+    pub evidence_truncated: bool,
+    /// Present only for a complete observation; includes nonmatching documents.
+    pub witness: Option<McpWordCountWitness>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpWordCountWitness {
+    pub principal_id: Uuid,
+    pub workspace_id: Uuid,
+    pub library_id: Uuid,
+    pub word: String,
+    pub scope_digest: String,
+    pub snapshot_digest: String,
+    pub source_truth_version: i64,
+}
+
+impl McpWordCountResponse {
+    /// An incomplete observation never certifies a total, including zero.
+    pub(crate) fn exact_total(&self) -> Option<u64> {
+        self.total.filter(|_| self.complete && self.incomplete_documents == 0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum McpReadMode {
     Full,
@@ -336,6 +376,8 @@ pub enum McpReadMode {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpReadDocumentRequest {
     pub document_id: Option<Uuid>,
+    /// Require the readable revision observed by the caller; never selects history.
+    pub expected_revision_id: Option<Uuid>,
     pub mode: Option<McpReadMode>,
     pub start_offset: Option<usize>,
     pub length: Option<usize>,

@@ -25,7 +25,7 @@ use crate::{
 };
 
 use super::{
-    ChatRequest, LlmGateway, UnifiedGateway,
+    ChatMessage, ChatRequest, ChatToolDef, LlmGateway, ToolUseRequest, UnifiedGateway,
     chat::NativeChatCall,
     request::{NativeChatRequest, native_chat_request_body},
     response::native_chat_response,
@@ -141,6 +141,105 @@ fn test_gateway(
         retry_policy: RetryPolicy::no_retry(),
         admission: Arc::new(crate::integrations::provider_admission::UnqualifiedTestAdmission),
     }
+}
+
+#[tokio::test]
+async fn openai_responses_tool_turn_keeps_wire_identity_and_guarded_chat_refuses_it() {
+    use crate::infra::repositories::ai_repository::{
+        FinancialRequestEnvelope, pricing::envelope_admits_body,
+    };
+    use serde_json::{Value, json};
+
+    let gateway =
+        test_gateway(ProviderBudgetConfig::unlimited(), ProviderBudgetRegistryOptions::default());
+    let mut profile = local_openai_profile();
+    profile["_providerProfile"]["runtime"]["toolProtocol"] = json!("openai_responses");
+    let request = |base_url: String, messages, tools| ToolUseRequest {
+        provider_kind: "local-openai".into(),
+        model_name: "sample-model".into(),
+        api_key_override: None,
+        base_url_override: Some(base_url.clone()),
+        temperature: None,
+        top_p: None,
+        max_output_tokens_override: Some(512),
+        messages,
+        tools,
+        extra_parameters_json: profile.clone(),
+        require_tool_call: false,
+        dispatch: Some(crate::shared::provider_http::DispatchAuthority::runtime_binding(
+            "local-openai",
+            uuid::Uuid::nil(),
+            None,
+            "sample-model",
+            base_url,
+            None,
+        )),
+    };
+    let read_body = |bytes: Vec<u8>| {
+        let http = String::from_utf8(bytes).expect("HTTP request");
+        let (header, body) = http.split_once("\r\n\r\n").expect("HTTP request body");
+        assert!(header.starts_with("POST /responses HTTP/"));
+        serde_json::from_str::<Value>(body).expect("Responses body")
+    };
+    let (url, first) = native_chat_test_server(
+        &json!({
+            "status": "completed",
+            "output": [
+                {"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":"opaque"},
+                {"type":"function_call","status":"completed","call_id":"call_fixture","name":"read","arguments":"{}"}
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "service_tier": "default"
+        }).to_string(),
+    ).await;
+    let user = ChatMessage::user("Which revision?");
+    let response = gateway
+        .generate_with_tools(request(
+            url,
+            vec![user.clone()],
+            vec![ChatToolDef {
+                name: "read".into(),
+                description: "Read a revision".into(),
+                parameters: json!({"type":"object","properties":{}}),
+            }],
+        ))
+        .await
+        .expect("Responses tool round");
+    let first_body = read_body(first.await.expect("tool provider request"));
+    assert_eq!(first_body["tool_choice"], "auto");
+    assert_eq!(first_body["store"], false);
+    assert_eq!(response.tool_calls[0].id, "call_fixture");
+    assert_eq!(response.usage_json["service_tier"], "default");
+    let envelope = FinancialRequestEnvelope::Chat {
+        allowed_service_tiers: vec!["default".into()],
+        max_input_bytes: 16_384,
+        max_output_tokens: 512,
+        max_input_tokens: 10_000,
+        media: None,
+    };
+    assert!(!envelope_admits_body(&envelope, "sample-model", &first_body));
+
+    let mut assistant = ChatMessage::assistant_with_tool_calls(response.tool_calls);
+    assistant.responses_replay = response.responses_replay;
+    let (url, last) = native_chat_test_server(
+        r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Revision A"}]}],"usage":{"input_tokens":17,"output_tokens":2}}"#,
+    ).await;
+    let response = gateway
+        .generate_with_tools(request(
+            url,
+            vec![user, assistant, ChatMessage::tool_result("call_fixture", "read", "Revision A")],
+            Vec::new(),
+        ))
+        .await
+        .expect("Responses terminal round");
+    let last_body = read_body(last.await.expect("terminal provider request"));
+    assert!(last_body.get("tools").is_none());
+    assert_eq!(last_body["input"][1]["encrypted_content"], "opaque");
+    assert_eq!(last_body["input"][2]["call_id"], "call_fixture");
+    assert_eq!(last_body["input"][3]["call_id"], "call_fixture");
+    assert_eq!(response.output_text, "Revision A");
+    assert!(response.tool_calls.is_empty());
+    assert!(!envelope_admits_body(&envelope, "sample-model", &last_body));
 }
 
 #[tokio::test]
@@ -366,6 +465,7 @@ async fn native_anthropic_chat_executes_the_bounded_http_path() {
         embeddings_path: None,
         models_path: Some("/models".to_string()),
         score_criteria: Vec::new(),
+        tool_protocol: None,
     };
 
     let (output, usage, _) = gateway

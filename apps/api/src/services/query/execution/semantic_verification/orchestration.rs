@@ -1,13 +1,19 @@
-use super::super::types::AnswerVerificationStage;
+use super::super::{
+    types::AnswerVerificationStage,
+    verification::{AnswerVerificationRequest, reconcile_checked_evidence},
+};
 use super::{
     SEMANTIC_PROVIDER_TIMEOUT, SemanticPreparationError, apply_semantic_report,
     execute_semantic_verification, load_semantic_sources, preparation_failure_report, prepare,
     receipt_matches,
 };
+use crate::domains::query_ir::{QueryAct, VerificationLevel};
 use crate::{
     agent_runtime::tasks::query_answer::QueryProviderCall,
     app::state::AppState,
     domains::query::QueryVerificationWarning,
+    interfaces::http::auth::{AuthContext, reload_request_authority},
+    services::mcp::access::{word_count_scope_matches, word_count_witness_is_current},
     services::query::{
         llm_context_debug::LlmIterationDebug, provider_billing::QueryProviderExecutionContext,
     },
@@ -24,6 +30,8 @@ pub(crate) struct SemanticCandidateContext<'a> {
     pub(crate) execution: QueryProviderExecutionContext,
     pub(crate) question: &'a str,
     pub(crate) reuse: Option<&'a SemanticVerificationReport>,
+    pub(crate) verification_level: VerificationLevel,
+    pub(crate) count_authority: Option<&'a AuthContext>,
 }
 
 pub(crate) async fn verify_selected_candidate(
@@ -32,18 +40,33 @@ pub(crate) async fn verify_selected_candidate(
     calls: &mut Vec<QueryProviderCall>,
     iterations: &mut Vec<LlmIterationDebug>,
 ) -> anyhow::Result<()> {
-    let SemanticCandidateContext { state, execution, question, reuse } = context;
-    let preparation_started = std::time::Instant::now();
-    let sources = load_semantic_sources(
+    let SemanticCandidateContext {
         state,
         execution,
-        &stage.generation.primary_answer_chunks,
-        &stage.generation.authoritative_evidence,
-        &stage.generation.assistant_grounding,
-    )
-    .await;
-    let prepared = match sources
-        .and_then(|sources| prepare(question, &stage.generation.answer, sources))
+        question,
+        reuse,
+        verification_level,
+        count_authority,
+    } = context;
+    // Lenient queries are descriptive answers covered by the deterministic
+    // literal/claim/conflict verifier. Their semantic pass is the single
+    // largest latency cost and is not required for factual readiness at this
+    // level; exact-value and comparison queries stay on the full verifier.
+    let query_act = stage.generation.query_ir.act;
+    if !should_verify_semantically(verification_level, query_act) {
+        tracing::info!(
+            execution_id = %execution.query_execution_id,
+            ?verification_level,
+            "semantic verification skipped for a lenient query"
+        );
+        return Ok(());
+    }
+    let preparation_started = std::time::Instant::now();
+    let observations = &stage.generation.assistant_grounding.word_counts;
+    let word_counts =
+        authorized_word_counts(state, execution, count_authority, observations).await?;
+    let prepared = match prepare_candidate(state, execution, question, stage, word_counts.clone())
+        .await
     {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -80,15 +103,24 @@ pub(crate) async fn verify_selected_candidate(
     .await?;
     // A head swap during provider I/O must not turn a paid response into a
     // current-readable verification. Retain the response and its exact usage.
-    let refreshed = load_semantic_sources(
-        state,
-        execution,
-        &stage.generation.primary_answer_chunks,
-        &stage.generation.authoritative_evidence,
-        &stage.generation.assistant_grounding,
-    )
-    .await
-    .and_then(|sources| prepare(question, &stage.generation.answer, sources));
+    if let Some(auth) = count_authority.filter(|_| !word_counts.is_empty()) {
+        // The post-provider scan must prove the same complete corpus and exact total,
+        // not only the positive rows still visible in the model's breakdown.
+        let current_auth = reload_request_authority(state, auth).await?;
+        for observation in observations {
+            anyhow::ensure!(
+                word_count_witness_is_current(
+                    &current_auth,
+                    state,
+                    &observation.library,
+                    observation
+                )
+                .await?,
+                "computed evidence changed during answer verification"
+            );
+        }
+    }
+    let refreshed = prepare_candidate(state, execution, question, stage, word_counts).await;
     if !refreshed.as_ref().is_ok_and(|fresh| receipt_matches(fresh, &report)) {
         report = prepared.failed(
             SemanticFailureCode::InvalidProvenance,
@@ -96,8 +128,92 @@ pub(crate) async fn verify_selected_candidate(
             report.provider_call_id,
         );
     }
+    reconcile_checked_evidence(
+        AnswerVerificationRequest {
+            question,
+            answer: &stage.generation.answer,
+            intent_profile: &stage.generation.intent_profile,
+            evidence: &stage.generation.authoritative_evidence,
+            chunks: &stage.generation.primary_answer_chunks,
+            assistant_grounding: &stage.generation.assistant_grounding,
+        },
+        &mut stage.verification,
+        &report,
+    );
     apply_semantic_report(&mut stage.verification, report);
     Ok(())
+}
+
+async fn authorized_word_counts(
+    state: &AppState,
+    execution: QueryProviderExecutionContext,
+    auth: Option<&AuthContext>,
+    observations: &[crate::mcp_types::McpWordCountResponse],
+) -> anyhow::Result<Vec<ironrag_contracts::assistant::semantic_verification::SemanticWordCount>> {
+    if observations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let auth = reload_request_authority(
+        state,
+        auth.ok_or_else(|| anyhow::anyhow!("word count evidence has no request authority"))?,
+    )
+    .await?;
+    observations
+        .iter()
+        .map(|observation| {
+            anyhow::ensure!(
+                observation
+                    .witness
+                    .as_ref()
+                    .is_some_and(|witness| witness.workspace_id == execution.workspace_id
+                        && witness.library_id == execution.library_id)
+                    && word_count_scope_matches(&auth, observation),
+                "computed evidence is outside the current authorized scope"
+            );
+            super::word_count::project(observation)
+                .ok_or_else(|| anyhow::anyhow!("invalid complete word count evidence"))
+        })
+        .collect()
+}
+
+async fn prepare_candidate(
+    state: &AppState,
+    execution: QueryProviderExecutionContext,
+    question: &str,
+    stage: &AnswerVerificationStage,
+    word_counts: Vec<ironrag_contracts::assistant::semantic_verification::SemanticWordCount>,
+) -> Result<super::PreparedSemanticVerification, SemanticPreparationError> {
+    let sources = load_semantic_sources(
+        state,
+        execution,
+        &stage.generation.primary_answer_chunks,
+        &stage.generation.authoritative_evidence,
+        &stage.generation.assistant_grounding,
+    )
+    .await;
+    if word_counts.is_empty() {
+        return prepare(question, &stage.generation.answer, sources?);
+    }
+    let sources = match sources {
+        Err(SemanticPreparationError::NoEvidence) => Vec::new(),
+        sources => sources?,
+    };
+    super::preparation::prepare_with_word_counts(
+        question,
+        &stage.generation.answer,
+        sources,
+        word_counts,
+    )
+}
+
+/// Semantic verification is mandatory where formal checks cannot bound the
+/// answer: exact-value, comparison, enumeration and procedural queries keep the
+/// full verifier. Only descriptive and meta questions, which the deterministic
+/// literal/claim/conflict verifier covers at `Lenient`, skip the paid pass.
+#[must_use]
+pub(crate) const fn should_verify_semantically(level: VerificationLevel, act: QueryAct) -> bool {
+    !matches!(level, VerificationLevel::Lenient)
+        || !matches!(act, QueryAct::Describe | QueryAct::Meta)
 }
 
 /// Typed diagnostics for a refused preparation: bound, measured size, limit and
@@ -178,4 +294,19 @@ where
         anyhow::bail!("semantic usage completion failed after paid response: {error}");
     }
     Ok(attempt.report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lenient_descriptive_and_meta_queries_skip_the_semantic_provider() {
+        assert!(!should_verify_semantically(VerificationLevel::Lenient, QueryAct::Describe));
+        assert!(!should_verify_semantically(VerificationLevel::Lenient, QueryAct::Meta));
+        assert!(should_verify_semantically(VerificationLevel::Lenient, QueryAct::ConfigureHow));
+        assert!(should_verify_semantically(VerificationLevel::Lenient, QueryAct::Enumerate));
+        assert!(should_verify_semantically(VerificationLevel::Moderate, QueryAct::Describe));
+        assert!(should_verify_semantically(VerificationLevel::Strict, QueryAct::Meta));
+    }
 }

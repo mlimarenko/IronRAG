@@ -7,17 +7,27 @@ impl QueryService {
     /// Exercises native document-read provenance in the database visibility fixture.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
-    pub async fn semantic_sources_from_native_read_for_test(
+    pub async fn semantic_report_from_native_read_for_test(
         &self,
         state: &AppState,
         execution_id: Uuid,
         native_structured_content: serde_json::Value,
-    ) -> anyhow::Result<Vec<ironrag_contracts::assistant::semantic_verification::SemanticSourceEntry>>
-    {
+    ) -> anyhow::Result<
+        ironrag_contracts::assistant::semantic_verification::SemanticVerificationReport,
+    > {
+        use anyhow::Context;
+        use ironrag_contracts::assistant::semantic_verification::SemanticFailureCode;
+
         let execution =
             query_repository::get_execution_by_id(&state.persistence.postgres, execution_id)
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("test execution missing"))?;
+                .context("test execution missing")?;
+        let response = query_repository::get_turn_by_id(
+            &state.persistence.postgres,
+            execution.response_turn_id.context("test response turn missing")?,
+        )
+        .await?
+        .context("test response turn unavailable")?;
         let result = crate::interfaces::http::mcp::McpToolResult {
             content: Vec::new(),
             structured_content: native_structured_content,
@@ -29,6 +39,7 @@ impl QueryService {
         )
         .ok_or_else(|| anyhow::anyhow!("native read reference missing"))?;
         let grounding = crate::services::query::assistant_grounding::AssistantGroundingEvidence {
+            word_counts: Vec::new(),
             verification_corpus: Vec::new(),
             document_references: vec![reference],
         };
@@ -37,7 +48,7 @@ impl QueryService {
                 state,
                 execution: &execution,
                 context_bundle_id: execution.context_bundle_id,
-                answer_text: "Candidate",
+                answer_text: &response.content_text,
                 assistant_grounding: &grounding,
             },
         )
@@ -58,10 +69,12 @@ impl QueryService {
             .await?;
         let prepared = crate::services::query::execution::semantic_verification::prepare(
             &execution.query_text,
-            "Candidate",
+            &response.content_text,
             sources,
         )?;
-        Ok(prepared.sources().to_vec())
+        let mut report = prepared.failed(SemanticFailureCode::ProviderError, 0, None);
+        report.visible_answer_sha256 = Some(report.checked_answer_sha256.clone());
+        Ok(report)
     }
 
     /// Builds a valid synthetic failure snapshot for native read-visibility
@@ -245,10 +258,24 @@ impl QueryService {
             response_turn.as_ref().map(|turn| turn.content_text.as_str()),
             &prepared_reference_context.segment_revision_info,
         );
-        prepared_segment_references.extend(build_assistant_document_references(
-            execution.id,
-            &prepared_reference_context.assistant_document_references,
-        ));
+        // Stored grounding windows are canonical document slices, never
+        // prepared segments. Reconstructing them proves the current readable
+        // revision and the canonical character range; a failed proof drops the
+        // window instead of advertising stale metadata.
+        let mut document_window_references = tokio::time::timeout(
+            REFERENCE_CONTEXT_HYDRATION_TIMEOUT,
+            load_document_window_references(
+                state,
+                &execution,
+                &prepared_reference_context.assistant_document_references,
+                semantic_verification.as_ref().map_or(&[], |report| report.sources.as_slice()),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            log_document_windows_timed_out(execution.id);
+            Vec::new()
+        });
         let mut technical_fact_references = build_technical_fact_references(
             prepared_reference_context.bundle_refs.as_ref(),
             &prepared_reference_context.technical_fact_rows,
@@ -274,6 +301,7 @@ impl QueryService {
             is_system_statement,
             &mut chunk_references,
             &mut prepared_segment_references,
+            &mut document_window_references,
             &mut technical_fact_references,
             &mut graph_node_references,
             &mut graph_edge_references,
@@ -292,8 +320,12 @@ impl QueryService {
         .await;
         if answer_disposition.is_factual_ready()
             && !is_system_statement
+            && !semantic_verification.as_ref().is_some_and(
+                crate::services::query::execution::semantic_verification::has_checked_counts,
+            )
             && chunk_references.is_empty()
             && prepared_segment_references.is_empty()
+            && document_window_references.is_empty()
             && technical_fact_references.is_empty()
             && graph_node_references.is_empty()
             && graph_edge_references.is_empty()
@@ -305,17 +337,19 @@ impl QueryService {
 
         // Reports expose canonical source text even when response persistence
         // failed. Their visibility cannot depend on a response-turn pointer.
-        let exposes_source_data =
-            semantic_verification.as_ref().is_some_and(|report| !report.sources.is_empty())
-                || [
-                    chunk_references.len(),
-                    prepared_segment_references.len(),
-                    technical_fact_references.len(),
-                    graph_node_references.len(),
-                    graph_edge_references.len(),
-                ]
-                .into_iter()
-                .any(|count| count > 0);
+        let exposes_source_data = semantic_verification
+            .as_ref()
+            .is_some_and(|report| !report.sources.is_empty() || !report.word_counts.is_empty())
+            || [
+                chunk_references.len(),
+                prepared_segment_references.len(),
+                document_window_references.len(),
+                technical_fact_references.len(),
+                graph_node_references.len(),
+                graph_edge_references.len(),
+            ]
+            .into_iter()
+            .any(|count| count > 0);
         if (exposes_source_data || (response_turn.is_some() && !is_system_statement))
             && !query_result_cache_repository::execution_sources_are_current(
                 &state.persistence.postgres,
@@ -341,6 +375,7 @@ impl QueryService {
             response_turn,
             chunk_references,
             prepared_segment_references,
+            document_window_references,
             technical_fact_references,
             graph_node_references,
             graph_edge_references,
@@ -418,6 +453,14 @@ fn log_prepared_references_timed_out(execution_id: Uuid) {
         execution_id = %execution_id,
         timeout_ms = REFERENCE_CONTEXT_HYDRATION_TIMEOUT.as_millis(),
         "timed out resolving prepared references for query execution detail"
+    );
+}
+
+fn log_document_windows_timed_out(execution_id: Uuid) {
+    warn!(
+        execution_id = %execution_id,
+        timeout_ms = REFERENCE_CONTEXT_HYDRATION_TIMEOUT.as_millis(),
+        "timed out reconstructing document windows for query execution detail"
     );
 }
 
@@ -500,19 +543,21 @@ pub(super) fn should_backfill_graph_entity_references(
 
 /// Clear every retrieval reference vector when the persisted answer is the
 /// product's own system statement. Pure so it is testable without a database.
-pub(super) fn clear_references_for_system_statement<A, B, C, D, E>(
+pub(super) fn clear_references_for_system_statement<A, B, C, D, E, F>(
     is_system_statement: bool,
     chunk_references: &mut Vec<A>,
     prepared_segment_references: &mut Vec<B>,
-    technical_fact_references: &mut Vec<C>,
-    graph_node_references: &mut Vec<D>,
-    graph_edge_references: &mut Vec<E>,
+    document_window_references: &mut Vec<C>,
+    technical_fact_references: &mut Vec<D>,
+    graph_node_references: &mut Vec<E>,
+    graph_edge_references: &mut Vec<F>,
 ) {
     if !is_system_statement {
         return;
     }
     chunk_references.clear();
     prepared_segment_references.clear();
+    document_window_references.clear();
     technical_fact_references.clear();
     graph_node_references.clear();
     graph_edge_references.clear();

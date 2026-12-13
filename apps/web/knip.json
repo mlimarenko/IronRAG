@@ -1,7 +1,7 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "entry": ["scripts/*.mjs"],
-  "project": ["src/**/*.{ts,tsx}", "scripts/*.mjs"],
+  "entry": ["*.html", "scripts/*.mjs"],
+  "project": ["src/**/*.{js,ts,tsx}", "scripts/*.mjs"],
   "ignoreDependencies": ["tailwindcss", "tw-animate-css"],
   "ignoreIssues": {
     "src/shared/api/generated/**": ["exports", "types"]

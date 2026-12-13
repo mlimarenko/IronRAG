@@ -34,12 +34,11 @@ describe('DocumentEditor', () => {
       <DocumentEditor
         document={webDocument}
         error={null}
-        loading={false}
         markdown="Содержимое страницы"
-        onOpenChange={vi.fn()}
+        onClose={vi.fn()}
+        onRetry={vi.fn()}
         onSave={vi.fn()}
-        open
-        readOnly={false}
+        readOnly
         saving={false}
       />,
     )

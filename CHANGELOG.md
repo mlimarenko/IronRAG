@@ -1,5 +1,120 @@
 # Changelog
 
+## 0.6.6
+
+### Added
+
+- The BookStack connector can poll public books without a BookStack API token
+  and sync their visible pages and public files into IronRAG.
+
+### Fixed
+
+- Changing pages in a table now scrolls back to the first row. Page numbers
+  and column headers stay visible while you browse long lists.
+- The backend image build fetches the pinned SQLite package from the Debian
+  archive and verifies its checksum even after it leaves the active mirror.
+- User deletion reports the last-administrator restriction only when the server
+  refuses the action.
+- Published connector documents can be reprocessed from their saved source
+  without hiding the readable revision. The Documents page shows why a retry
+  was refused when there is a known action to take.
+- Stale library graphs queue a rebuild after source publications settle,
+  instead of waiting for the garbage collection cooldown.
+- MCP `search_documents` now reserves its query embedding as a
+  knowledge-search provider call, so provider admission attributes the send
+  instead of refusing it with `dispatch_attribution`.
+- The create-library dialog no longer reports an empty workspace list when
+  refreshing that list fails.
+- Offline comparison of visible answers reports missing `preserveSpans` once
+  per surface and still marks the comparison incomplete.
+- The AI settings catalog restores the selected tab when navigating back or
+  forward in the browser.
+- The chat send button keeps its compact size beside a multi-line draft.
+- The Libraries activity panel shows paused jobs in each library's queue row.
+- Updating an existing document looks up graph evidence for each changed node
+  and edge instead of rescanning the whole batch for each source document.
+- Graph updates from the same process now queue per library before opening a
+  database transaction, rather than repeatedly polling the library lock.
+- Connectors retry an existing source document whose head has no readable
+  revision even when its source change token is unchanged, instead of treating
+  a failed initial materialization as a current copy.
+- YouTrack articles are published as soon as their snapshot is read, before
+  the longer issue sweep, so article updates no longer wait for issue comment
+  and link expansion.
+- Assistant queries fall back to text and vector evidence when the library's
+  graph snapshot is stale or unpublished instead of failing the whole turn.
+- Stale graph snapshots with a valid projection identity load in the graph
+  workbench and graph MCP tools with an explicit `stale` status instead of a
+  409 conflict, and their topology preparation builds from the stored
+  projection instead of failing its currentness gate.
+- Query turns bound the optional library-summary read to 500 ms for content
+  questions (5 s when the summary is the answer source) and source coverage
+  enrichment to 1 s, so slow dashboard or chunk reads cannot hold the answer
+  behind an ingest burst.
+- Descriptive and meta questions use the deterministic literal, claim and
+  conflict verifier and skip the paid semantic pass; exact-value and comparison
+  queries keep full semantic verification.
+- Extraction accepts embedded architecture diagrams up to 64 megapixels, so
+  large Confluence page images no longer fail with `pixel_limit`.
+- Images larger than 2048 pixels on a side are downscaled before Vision with
+  their aspect ratio preserved, so large diagrams no longer fail the provider
+  request.
+- Chunks over the embedding byte bound split even when their normalized text
+  differs from the source text, so transformed tables and prose keep ingesting
+  instead of failing permanently with `chunk_input_unsupported`.
+- Null-head repair accepts the durable mutation reference when the transient
+  payload row has already been purged, unlocking stored documents whose head
+  was previously skipped forever.
+- Reprocessing a document that has no readable revision now materializes it
+  from its stored source, preserving any pending visibility intent; documents
+  with only a remote source report that connector resync is required.
+- Revisions created before admission snapshots derive their immutable
+  replacement identity from the single durable mutation item that names them.
+- Query evidence from chunks, technical facts, entities and relations loads in
+  one parallel step instead of four serial store waits.
+- Extracted text and its line-hint offsets have NUL bytes removed before
+  checksum, chunking and storage, so documents containing them no longer fail
+  PostgreSQL's UTF-8 check or structured chunking.
+- Materialization reconstructs a legacy revision's replacement identity from
+  its stored blob key and immutable revision fields when both the admission
+  snapshot and transient mutation payload are gone.
+- Bulk materialization publishes readable text and vectors first; the periodic
+  graph repair enriches those revisions afterwards instead of blocking the
+  repair wave on the slow graph stage.
+- Graph re-extract progress and candidate reads answer within a second on a
+  17k-document library: the read transaction disables the nested-loop plan that
+  the collapsed CTE estimates produced, so the endpoints no longer time out.
+- Document detail reads resolve the document's execution keys before joining
+  provider calls, so opening a document no longer scans every billing and
+  graph-extraction table.
+- Downloading the source of a document that never became readable resolves its
+  newest admitted revision instead of failing with 404, so a failed upload can
+  be retrieved and re-uploaded.
+- Opening a document whose extraction never produced a knowledge row now serves
+  its content-plane summary and newest admitted revision, so the inspector
+  shows the failed pipeline and the stored source instead of a 404.
+- Documents with a pending visibility intent or a deleted lifecycle stay closed
+  to source download, revision listing and detail reads; only failed documents
+  without an intent become inspectable.
+- Concurrent index drops ship as one migration per index: sqlx sends a
+  migration file as a single query, and PostgreSQL refuses `DROP INDEX
+  CONCURRENTLY` inside the implicit transaction of a multi-statement query, so
+  the previous single migration failed the startup job.
+
+### Changed
+
+- Search and navigation controls now work consistently across tables, the
+  graph workbench and conversation history.
+- API tokens retain the selected libraries and cannot grant access beyond
+  their configured scope.
+- The backend drops six indexes on `knowledge_chunk` and
+  `runtime_graph_evidence` that production statistics report unused across the
+  database lifetime, removing about 11 GiB and the maintenance every chunk and
+  evidence insert paid for them.
+- MCP graph topology counts evaluate the current-revision lineage once per
+  library instead of once per node and edge, so an 81k-node library answers in
+  seconds instead of timing out the tool.
+
 ## 0.6.5
 
 ### Added
@@ -37,6 +152,12 @@
 
 ### Fixed
 
+- Query compilation honors `Retry-After` only when the wait fits within the
+  remaining provider deadline. Exhausted quota and authorization failures stop
+  retries.
+- When a preflight draft adds an unsupported exact claim, the earlier draft can
+  be kept only after it passes formal checks against the selected preflight
+  sources. Semantic verification still applies.
 - Graphs load when ingestion workers are disabled. If the network briefly
   interrupts a graph status check, the page resumes the same preparation.
 - If the answer stream is interrupted and the result cannot be confirmed, the

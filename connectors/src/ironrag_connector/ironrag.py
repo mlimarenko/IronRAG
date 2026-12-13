@@ -83,8 +83,11 @@ from pydantic import (
 )
 
 from .config import BaseConnectorSettings
+from .http_retry import RequestThrottle, retry_delay
 from .observability import get_logger
 from .routing import ResolvedLibraryTarget, normalize_library_ref
+
+_IRONRAG_RETRYABLE_STATUS = frozenset({429})
 
 log = get_logger(__name__)
 
@@ -420,6 +423,13 @@ class OperationProgress(BaseModel):
     in_flight: int = Field(default=0, alias="inFlight")
 
 
+class RevisionAdmission(BaseModel):
+    """The original request omitted the scope only when the server returns null."""
+
+    request_fingerprint: StrictStr = Field(alias="requestFingerprint", min_length=1)
+    enrichment_scope: Literal["full", "text_and_embedding"] | None = Field(alias="enrichmentScope")
+
+
 class OperationStatus(BaseModel):
     """``GET /v1/ops/operations/{operationId}`` response body.
 
@@ -438,6 +448,9 @@ class OperationStatus(BaseModel):
     workspace_id: UUID = Field(alias="workspaceId")
     library_id: UUID | None = Field(default=None, alias="libraryId")
     operation_kind: str = Field(alias="operationKind")
+    subject_kind: str | None = Field(default=None, alias="subjectKind")
+    subject_id: UUID | None = Field(default=None, alias="subjectId")
+    revision_admission: RevisionAdmission | None = Field(default=None, alias="revisionAdmission")
     status: OperationStatusValue
     failure_code: str | None = Field(default=None, alias="failureCode")
     # Kept as a plain string, not the enum: a server that introduces a new
@@ -448,6 +461,18 @@ class OperationStatus(BaseModel):
     created_at: datetime = Field(alias="createdAt")
     completed_at: datetime | None = Field(default=None, alias="completedAt")
     progress: OperationProgress
+
+    def matches_content_mutation(
+        self, operation_id: UUID, mutation_id: UUID, workspace_id: UUID, library_id: UUID
+    ) -> bool:
+        return (
+            self.id == operation_id
+            and self.workspace_id == workspace_id
+            and self.library_id == library_id
+            and self.operation_kind == "content_mutation"
+            and self.subject_kind == "content_mutation"
+            and self.subject_id == mutation_id
+        )
 
 
 class OperationHandle(BaseModel):
@@ -524,6 +549,10 @@ class IronRagProblemError(IronRagError):
 
 class IronRagNotFoundError(IronRagProblemError):
     """404 -- the referenced resource does not exist."""
+
+
+class IronRagAdmissionContentionError(IronRagProblemError):
+    """The database rejected this admission request before commit."""
 
 
 class IronRagDuplicateContentError(IronRagProblemError):
@@ -710,6 +739,12 @@ def _parse_problem(response: httpx.Response) -> ProblemDetails:
 
 def _raise_for_problem(response: httpx.Response, *, content_admission: bool = False) -> None:
     problem = _parse_problem(response)
+    if (
+        content_admission
+        and response.status_code == problem.status == 503
+        and problem.code == "database_contention"
+    ):
+        raise IronRagAdmissionContentionError(problem)
     # The synchronous counterpart of the operation disposition. Only a caller
     # that actually submitted content for admission (create_document /
     # create_revision) may turn an HTTP 400 carrying the explicit server proof
@@ -900,6 +935,8 @@ class IronRagClient:
         self._visibility_contract_verified = False
         self._default_poll_interval = settings.operation_poll_interval_seconds
         self._default_poll_budget = settings.operation_poll_budget_seconds
+        self._throttle = RequestThrottle(settings.ironrag_min_request_interval_seconds)
+        self._rate_limited_responses = 0
         self._client = client or httpx.AsyncClient(
             base_url=settings.ironrag_base_url.rstrip("/"),
             timeout=settings.request_timeout_seconds,
@@ -908,6 +945,40 @@ class IronRagClient:
                 "Accept": "application/json",
             },
         )
+
+    @property
+    def rate_limited_responses(self) -> int:
+        """Cumulative count of HTTP 429 responses observed by this client."""
+        return self._rate_limited_responses
+
+    async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """Throttle requests and retry HTTP 429 responses."""
+        retry_max = self._settings.ironrag_retry_max
+        for attempt in range(retry_max + 1):
+            async with self._throttle:
+                response = await self._client.request(method, url, **kwargs)
+            if response.status_code == 429:
+                self._rate_limited_responses += 1
+            if response.status_code not in _IRONRAG_RETRYABLE_STATUS or attempt >= retry_max:
+                return response
+            delay = retry_delay(
+                response.headers,
+                attempt,
+                backoff_seconds=self._settings.ironrag_retry_backoff_seconds,
+                max_sleep_seconds=self._settings.ironrag_retry_max_sleep_seconds,
+            )
+            if response.status_code == 429:
+                self._throttle.penalize(delay)
+            log.warning(
+                "ironrag.retry",
+                method=method,
+                url=url,
+                status=response.status_code,
+                attempt=attempt,
+                delay_seconds=delay,
+            )
+            await asyncio.sleep(delay)
+        return response  # pragma: no cover - loop always returns on attempt >= retry_max
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -927,7 +998,7 @@ class IronRagClient:
         """
         if self._visibility_contract_verified:
             return
-        response = await self._client.get("/v1/version")
+        response = await self._request("GET", "/v1/version")
         if response.status_code >= 400:
             _raise_for_problem(response)
         try:
@@ -958,7 +1029,8 @@ class IronRagClient:
         """
         target = UUID(str(document_id))
         await self.ensure_visibility_contract()
-        response = await self._client.post(
+        response = await self._request(
+            "POST",
             f"/v1/content/documents/{target}/visibility-intents",
             json=request.model_dump(mode="json", by_alias=True),
         )
@@ -1161,7 +1233,7 @@ class IronRagClient:
         resource: str,
         params: Mapping[str, Any] | None = None,
     ) -> Any:
-        response = await self._client.get(path, params=dict(params) if params else None)
+        response = await self._request("GET", path, params=dict(params) if params else None)
         if response.status_code >= 400:
             raise IronRagCatalogError(
                 f"IronRAG catalog {resource} -> {response.status_code}: {response.text[:400]}"
@@ -1184,7 +1256,8 @@ class IronRagClient:
         """
         if not external_key:
             raise ValueError("external_key must not be empty")
-        response = await self._client.get(
+        response = await self._request(
+            "GET",
             f"/v1/content/libraries/{library_id}/documents/by-external-key",
             params={"externalKey": external_key},
         )
@@ -1235,8 +1308,8 @@ class IronRagClient:
             if cursor:
                 params["cursor"] = cursor
 
-            response = await self._client.get(
-                f"/v1/content/libraries/{library_id}/documents", params=params
+            response = await self._request(
+                "GET", f"/v1/content/libraries/{library_id}/documents", params=params
             )
             if response.status_code >= 400:
                 _raise_for_problem(response)
@@ -1280,8 +1353,8 @@ class IronRagClient:
             params: dict[str, Any] = {"limit": limit}
             if cursor:
                 params["cursor"] = cursor
-            response = await self._client.get(
-                f"/v1/content/libraries/{library_id}/documents", params=params
+            response = await self._request(
+                "GET", f"/v1/content/libraries/{library_id}/documents", params=params
             )
             if response.status_code >= 400:
                 _raise_for_problem(response)
@@ -1296,7 +1369,7 @@ class IronRagClient:
                 return
 
     async def get_document(self, document_id: UUID | str) -> DocumentResource | None:
-        response = await self._client.get(f"/v1/content/documents/{document_id}")
+        response = await self._request("GET", f"/v1/content/documents/{document_id}")
         if response.status_code == 404:
             return None
         if response.status_code >= 400:
@@ -1354,7 +1427,8 @@ class IronRagClient:
                 data["parent_external_key"] = parent_external_key
             if enrichment_scope is not None:
                 data["enrichment_scope"] = enrichment_scope
-            response = await self._client.post(
+            response = await self._request(
+                "POST",
                 f"/v1/content/libraries/{library_id}/documents",
                 data=data,
                 files=files,
@@ -1369,7 +1443,8 @@ class IronRagClient:
                 json_body["parentExternalKey"] = parent_external_key
             if enrichment_scope is not None:
                 json_body["enrichmentScope"] = enrichment_scope
-            response = await self._client.post(
+            response = await self._request(
+                "POST",
                 f"/v1/content/libraries/{library_id}/documents",
                 json=json_body,
             )
@@ -1411,6 +1486,7 @@ class IronRagClient:
         file: RevisionFile | None = None,
         idempotency_key: str,
         visibility_intent_id: UUID | str | None = None,
+        pending_intent_operation_id: UUID | None = None,
         base_revision_id: UUID | str | None = None,
         title: str | None = None,
         provenance: RevisionProvenance = _EMPTY_REVISION_PROVENANCE,
@@ -1432,6 +1508,10 @@ class IronRagClient:
             )
         if file is not None and file.data is not None and mode != "replace":
             raise ValueError("file replacement requires mode='replace'")
+        if pending_intent_operation_id is not None and (
+            file is None or file.data is None or visibility_intent_id is None or not idempotency_key
+        ):
+            raise ValueError("a pending intent requires a bound file replacement with a key")
         await self.ensure_visibility_contract()
         metadata = {
             "title": title,
@@ -1452,9 +1532,12 @@ class IronRagClient:
             data.update({key: value for key, value in metadata.items() if value is not None})
             if visibility_intent_id is not None:
                 data["visibility_intent_id"] = str(UUID(str(visibility_intent_id)))
+            if pending_intent_operation_id is not None:
+                data["pending_intent_operation_id"] = str(pending_intent_operation_id)
             if enrichment_scope is not None:
                 data["enrichment_scope"] = enrichment_scope
-            response = await self._client.post(
+            response = await self._request(
+                "POST",
                 f"/v1/content/documents/{document_id}/revisions",
                 data=data,
                 files=files,
@@ -1485,7 +1568,8 @@ class IronRagClient:
                 json_body["visibilityIntentId"] = str(UUID(str(visibility_intent_id)))
             if enrichment_scope is not None:
                 json_body["enrichmentScope"] = enrichment_scope
-            response = await self._client.post(
+            response = await self._request(
+                "POST",
                 f"/v1/content/documents/{document_id}/revisions",
                 json=json_body,
                 timeout=self._settings.revision_create_timeout_seconds,
@@ -1524,7 +1608,7 @@ class IronRagClient:
         """
         await self.ensure_visibility_contract()
         log.info("ironrag.delete_document.start", document_id=str(document_id))
-        response = await self._client.request(
+        response = await self._request(
             "DELETE",
             f"/v1/content/documents/{document_id}",
             headers={"Idempotency-Key": idempotency_key},
@@ -1579,10 +1663,13 @@ class IronRagClient:
         return execution
 
     async def get_operation(self, operation_id: UUID | str) -> OperationStatus:
-        response = await self._client.get(f"/v1/ops/operations/{operation_id}")
+        response = await self._request("GET", f"/v1/ops/operations/{operation_id}")
         if response.status_code >= 400:
             _raise_for_problem(response)
-        return OperationStatus.model_validate(response.json())
+        try:
+            return OperationStatus.model_validate(response.json())
+        except ValueError as exc:
+            raise IronRagError("IronRAG returned a malformed operation") from exc
 
     async def wait_for_operation(
         self,

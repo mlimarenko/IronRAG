@@ -125,10 +125,7 @@ pub(super) async fn prepare_conversation_turn(
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
 
     conversation = refresh_conversation_title(state, conversation, &content_text).await?;
-    let conversation_turns =
-        query_repository::list_turns_by_conversation(&state.persistence.postgres, conversation.id)
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+    let conversation_turns = load_replayable_history_turns(state, conversation.id).await?;
     let conversation_context = conversation_runtime_context(
         &conversation_turns,
         request_turn.id,
@@ -156,6 +153,27 @@ pub(super) async fn prepare_conversation_turn(
         readable_content_identity,
         readable_content_coverage,
     })
+}
+
+/// A new execution gets past user questions, not previously computed counts.
+/// Tool-generated questions live in transient sessions and never enter a new
+/// portal turn's history.
+async fn load_replayable_history_turns(
+    state: &AppState,
+    conversation_id: Uuid,
+) -> Result<Vec<query_repository::QueryTurnRow>, ApiError> {
+    let mut turns =
+        query_repository::list_turns_by_conversation(&state.persistence.postgres, conversation_id)
+            .await
+            .map_err(|error| {
+                ApiError::internal_with_log(error, "conversation history lookup failed")
+            })?;
+    let execution_ids = turns.iter().filter_map(|turn| turn.execution_id).collect::<Vec<_>>();
+    let excluded =
+        crate::services::mcp::access::non_replayable_count_execution_ids(state, &execution_ids)
+            .await?;
+    turns.retain(|turn| turn.execution_id.is_none_or(|id| !excluded.contains(&id)));
+    Ok(turns)
 }
 
 fn conversation_runtime_context(

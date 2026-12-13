@@ -36,6 +36,10 @@ fn require_expected_principal(expected: uuid::Uuid, actual: uuid::Uuid) -> Resul
     }
 }
 
+/// Get account preferences.
+///
+/// Requires a browser session. A `null` consent value means the user has
+/// not yet chosen whether to share telemetry.
 #[utoipa::path(
     get,
     path = "/v1/iam/preferences",
@@ -60,6 +64,10 @@ pub(crate) async fn get_iam_preferences(
     Ok(Json(map_preference(row)))
 }
 
+/// Update account preferences.
+///
+/// Saves telemetry consent for the signed-in user. A different
+/// `expectedPrincipalId` returns `409` without changing the preference.
 #[utoipa::path(
     put,
     path = "/v1/iam/preferences",
@@ -99,6 +107,10 @@ pub(crate) async fn update_iam_preferences(
     Ok(Json(map_preference(Some(row))))
 }
 
+/// Set an initial telemetry preference.
+///
+/// If the user has already chosen, returns that choice without replacing
+/// it. `expectedPrincipalId` must match the signed-in account.
 #[utoipa::path(
     post,
     path = "/v1/iam/preferences/seed",

@@ -100,11 +100,15 @@ export function buildModelPickerOptions({
       ...(model.maxOutputTokens === undefined
         ? numberOrNothing('maxOutputTokens', listed?.maxOutputTokens)
         : { maxOutputTokens: model.maxOutputTokens }),
-      price: {
-        currencyCode: model.pricing.currencyCode,
-        input: model.pricing.inputPricePer1m,
-        output: model.pricing.outputPricePer1m,
-      },
+      ...(model.pricing
+        ? {
+            price: {
+              currencyCode: model.pricing.currencyCode,
+              input: model.pricing.inputPricePer1m,
+              output: model.pricing.outputPricePer1m,
+            },
+          }
+        : {}),
       inputModalities: listed?.inputModalities ?? [],
     }
     const inactive = model.lifecycleState === 'deprecated' || model.lifecycleState === 'disabled'

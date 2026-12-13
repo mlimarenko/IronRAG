@@ -584,6 +584,7 @@ async fn read_source(
         .bind(manifest.workspace_id).bind(manifest.library_id).fetch_one(&state.persistence.postgres).await?;
     ensure!(audits == 1, "native full-read audit not retained exactly once");
     Ok(AssistantGroundingEvidence {
+        word_counts: Vec::new(),
         verification_corpus: Vec::new(),
         document_references: vec![reference],
     })
@@ -905,6 +906,8 @@ async fn observe_inner(input: Observation<'_>) -> Result<()> {
                 execution: context,
                 question: &case.question,
                 reuse: None,
+                verification_level: stage.generation.query_ir.verification_level(),
+                count_authority: None,
             },
             &mut stage,
             &mut calls,

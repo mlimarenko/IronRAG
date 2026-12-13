@@ -78,7 +78,7 @@ fn catalog_model(
         allowed_binding_purposes,
         context_window: None,
         max_output_tokens: None,
-        pricing: free_test_pricing(),
+        pricing: Some(free_test_pricing()),
     }
 }
 
@@ -86,8 +86,8 @@ fn free_test_pricing() -> crate::domains::ai::ModelPricing {
     crate::domains::ai::ModelPricing {
         currency_code: "USD".to_string(),
         input_price_per_1m: rust_decimal::Decimal::ZERO,
-        cached_input_price_per_1m: rust_decimal::Decimal::ZERO,
-        cache_write_input_price_per_1m: rust_decimal::Decimal::ZERO,
+        cached_input_price_per_1m: Some(rust_decimal::Decimal::ZERO),
+        cache_write_input_price_per_1m: Some(rust_decimal::Decimal::ZERO),
         output_price_per_1m: rust_decimal::Decimal::ZERO,
         long_context: None,
     }
@@ -156,15 +156,7 @@ fn sample_model_row(
         lifecycle_state: lifecycle_state.to_string(),
         metadata_json,
         allowed_binding_purposes: vec!["extract_graph".to_string(), "query_answer".to_string()],
-        currency_code: "USD".to_string(),
-        input_price_per_1m: rust_decimal::Decimal::ZERO,
-        cached_input_price_per_1m: rust_decimal::Decimal::ZERO,
-        cache_write_input_price_per_1m: rust_decimal::Decimal::ZERO,
-        output_price_per_1m: rust_decimal::Decimal::ZERO,
-        long_context_threshold_tokens: None,
-        long_context_input_price_per_1m: None,
-        long_context_cached_input_price_per_1m: None,
-        long_context_output_price_per_1m: None,
+        pricing: Default::default(),
     }
 }
 
@@ -231,6 +223,7 @@ fn sample_provider(provider_kind: &str) -> ProviderCatalogEntry {
         embeddings_path: Some("/embeddings".to_string()),
         models_path: Some("/models".to_string()),
         score_criteria: Vec::new(),
+        tool_protocol: None,
     };
     let capability_flags_json = bootstrap_capability_flags(provider_kind);
     let ui_hints =
@@ -244,6 +237,7 @@ fn sample_provider(provider_kind: &str) -> ProviderCatalogEntry {
         request_policy: ProviderRequestPolicy::default(),
         usage_policy: ProviderUsagePolicy::default(),
         service_tier_multipliers: std::collections::BTreeMap::new(),
+        catalog_cache_write_multipliers: None,
         financial_admission: None,
         purpose_gaps: Vec::new(),
         ui_hints: ui_hints.clone(),
@@ -455,6 +449,7 @@ fn typesafe_test_provider(base_url: &str) -> ProviderCatalogEntry {
         chat_path: "/v1/systemone".to_string(),
         embeddings_path: None,
         models_path: Some("/v1/models".to_string()),
+        tool_protocol: None,
         score_criteria: vec![
             "not relevant to the query".to_string(),
             "directly relevant to the query".to_string(),

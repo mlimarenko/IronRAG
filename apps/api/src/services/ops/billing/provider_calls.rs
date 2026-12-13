@@ -1,6 +1,26 @@
 use super::*;
 use crate::infra::repositories::ai_repository;
 
+/// Emit only this call's persisted USD charges, after the transaction commits.
+struct ProviderCallSpend {
+    model_name: String,
+    usd: Decimal,
+}
+
+impl ProviderCallSpend {
+    fn record(self, call_kind: &str) {
+        if self.usd > Decimal::ZERO
+            && let Some(usd) = rust_decimal::prelude::ToPrimitive::to_f64(&self.usd)
+        {
+            crate::observability::metrics::record_provider_cost_usd(
+                call_kind,
+                &self.model_name,
+                usd,
+            );
+        }
+    }
+}
+
 /// Validates the terminal state an operator or reconciliation path may write
 /// for a reservation that produced no usage.
 fn reserved_terminal_call_state(call_state: &str) -> Result<(), ApiError> {
@@ -217,12 +237,13 @@ impl BillingService {
             )));
         }
 
-        self.persist_provider_call_usage_in_transaction(
-            &mut transaction,
-            &provider_call,
-            usage_json,
-        )
-        .await?;
+        let spend = self
+            .persist_provider_call_usage_in_transaction(
+                &mut transaction,
+                &provider_call,
+                usage_json,
+            )
+            .await?;
         billing_repository::update_provider_call_state(
             &mut *transaction,
             provider_call_id,
@@ -240,6 +261,7 @@ impl BillingService {
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         transaction.commit().await.map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+        spend.record(&provider_call.call_kind);
         Ok(provider_call)
     }
 
@@ -421,13 +443,15 @@ impl BillingService {
         )
         .await
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        self.persist_provider_call_usage_in_transaction(
-            &mut transaction,
-            &provider_call,
-            &command.usage_json,
-        )
-        .await?;
+        let spend = self
+            .persist_provider_call_usage_in_transaction(
+                &mut transaction,
+                &provider_call,
+                &command.usage_json,
+            )
+            .await?;
         transaction.commit().await.map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+        spend.record(&provider_call.call_kind);
         // A captured provider call is terminal and completed. Rate-limited
         // calls never reach this point, so the retry layer counts them (IRG-204).
         crate::observability::metrics::record_provider_call(
@@ -435,32 +459,20 @@ impl BillingService {
             &command.model_name,
             crate::observability::metrics::ProviderCallStatus::Completed,
         );
-        let rollup = self
-            .roll_up_execution_cost_with_retry(
-                state,
-                execution_owner_kind_key(owning_execution_kind),
-                command.owning_execution_id,
-            )
-            .await?;
-        if let Some(cost) = &rollup
-            && cost.currency_code == "USD"
-            && let Some(usd) = rust_decimal::prelude::ToPrimitive::to_f64(&cost.total_cost)
-        {
-            crate::observability::metrics::record_provider_cost_usd(
-                &command.call_kind,
-                &command.model_name,
-                usd,
-            );
-        }
-        Ok(rollup)
+        self.roll_up_execution_cost_with_retry(
+            state,
+            execution_owner_kind_key(owning_execution_kind),
+            command.owning_execution_id,
+        )
+        .await
     }
 
-    pub(super) async fn persist_provider_call_usage_in_transaction(
+    async fn persist_provider_call_usage_in_transaction(
         &self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         provider_call: &billing_repository::BillingProviderCallRow,
         usage_json: &Value,
-    ) -> Result<(), ApiError> {
+    ) -> Result<ProviderCallSpend, ApiError> {
         let provider_profile = ai_repository::get_provider_billing_usage_profile(
             &mut **transaction,
             provider_call.provider_catalog_id,
@@ -482,34 +494,37 @@ impl BillingService {
         let normalized_usage = normalize_token_usage(usage_json, usage_semantics);
         warn_if_cached_input_clamped(provider_call, &normalized_usage);
         let request_input_tokens = normalized_usage.context_input_tokens.and_then(decimal_to_i32);
-        // Pricing is part of the model row, so every usage row prices in the
-        // same transaction. A missing model row would mean the provider-call
-        // foreign key was violated — fail loudly instead of recording an
-        // unpriced charge gap.
-        let pricing =
+        let model =
             ai_repository::get_model_pricing(&mut **transaction, provider_call.model_catalog_id)
                 .await
-                .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-                .ok_or_else(|| {
-                    ApiError::internal_with_log(
-                        anyhow::anyhow!(
-                            "model {} vanished while pricing provider call {}",
-                            provider_call.model_catalog_id,
-                            provider_call.id
-                        ),
-                        "internal",
-                    )
-                })?;
+                .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+        let pricing =
+            model.pricing.into_pricing().map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+        let write_multipliers = provider_profile
+            .as_ref()
+            .filter(|_| model.pricing_from_catalog)
+            .and_then(|profile| profile.catalog_cache_write_multipliers.as_deref());
+        let mut spend = ProviderCallSpend { model_name: model.model_name, usd: Decimal::ZERO };
         let usages = normalized_usage.rows(provider_call.id);
         let tier_multiplier = service_tier_multiplier(usage_json, &service_tier_multipliers);
         for usage in usages {
             let usage_row = billing_repository::create_usage(&mut **transaction, &usage)
                 .await
                 .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-            let unit_price =
-                pricing.unit_price(&usage_row.billing_unit, request_input_tokens) * tier_multiplier;
+            let Some(pricing) = &pricing else { continue };
+            let Some(rate) =
+                usage_rate(pricing, &usage_row, request_input_tokens, write_multipliers)
+            else {
+                continue;
+            };
+            let Some(unit_price) = rate
+                .checked_mul(tier_multiplier)
+                .filter(|value| crate::domains::ai::ModelPricing::accepts_rate(*value))
+            else {
+                continue;
+            };
             let total_price = unit_price * usage_row.quantity / Decimal::from(1_000_000u64);
-            let _ = billing_repository::create_charge(
+            let charge = billing_repository::create_charge(
                 &mut **transaction,
                 &billing_repository::NewBillingCharge {
                     usage_id: usage_row.id,
@@ -521,8 +536,11 @@ impl BillingService {
             )
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+            if charge.currency_code == "USD" {
+                spend.usd += charge.total_price;
+            }
         }
-        Ok(())
+        Ok(spend)
     }
 
     /// Recomputes the rolled-up billing cost for an execution after provider usage changes.
@@ -567,62 +585,33 @@ impl BillingService {
         )
         .await
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        // The rollup records settled (completed) observations. A reservation
-        // that never completed proves neither a dispatch nor a free attempt, so
-        // it stays out of this count and remains visible through the unpriced
-        // count as unknown liability.
-        let provider_call_count = billing_repository::count_settled_provider_calls_by_execution(
+        let rollup = billing_repository::execution_cost_rollup(
             &mut *transaction,
             execution_kind_key,
             execution_id,
         )
         .await
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        let unpriced_provider_call_count =
-            billing_repository::count_unpriced_provider_calls_by_execution(
-                &mut *transaction,
-                execution_kind_key,
-                execution_id,
-            )
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        let rollups = billing_repository::list_execution_cost_rollups(
-            &mut *transaction,
-            execution_kind_key,
-            execution_id,
-        )
-        .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        let (total_cost, currency_code) = match rollups.as_slice() {
-            [] => (Decimal::ZERO, "USD".to_string()),
-            [rollup] => (rollup.total_cost, rollup.currency_code.clone()),
-            _ => {
-                let terminal_acknowledged =
-                    billing_repository::acknowledge_execution_cost_rollup_terminal_error(
-                        &mut *transaction,
-                        execution_kind_key,
-                        execution_id,
-                        rollup_state.dirty_generation,
-                        MIXED_CURRENCY_TERMINAL_ERROR_CODE,
-                    )
-                    .await
-                    .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-                if !terminal_acknowledged {
-                    return Err(ApiError::service_unavailable(
-                        "billing execution changed while its cost was being reconciled",
-                        "billing_rollup_raced",
-                    ));
-                }
-                transaction
-                    .commit()
-                    .await
-                    .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-                return Err(mixed_currency_billing_scope("execution", execution_id));
+        if rollup.mixed_currency {
+            let terminal_acknowledged =
+                billing_repository::acknowledge_execution_cost_rollup_terminal_error(
+                    &mut *transaction,
+                    execution_kind_key,
+                    execution_id,
+                    rollup_state.dirty_generation,
+                    MIXED_CURRENCY_TERMINAL_ERROR_CODE,
+                )
+                .await
+                .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+            if !terminal_acknowledged {
+                return Err(ApiError::service_unavailable(
+                    "billing execution changed while its cost was being reconciled",
+                    "billing_rollup_raced",
+                ));
             }
-        };
-        let provider_call_count = i32::try_from(provider_call_count).unwrap_or(i32::MAX);
-        let unpriced_provider_call_count =
-            i32::try_from(unpriced_provider_call_count).unwrap_or(i32::MAX);
+            transaction.commit().await.map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+            return Err(mixed_currency_billing_scope("execution", execution_id));
+        }
         let row = billing_repository::upsert_execution_cost(
             &mut *transaction,
             &billing_repository::UpsertBillingExecutionCost {
@@ -631,10 +620,11 @@ impl BillingService {
                 workspace_id: scope.workspace_id,
                 library_id: scope.library_id,
                 knowledge_document_id: scope.knowledge_document_id,
-                total_cost,
-                currency_code: &currency_code,
-                provider_call_count,
-                unpriced_provider_call_count,
+                total_cost: rollup.total_cost,
+                currency_code: rollup.currency_code.as_deref(),
+                provider_call_count: i32::try_from(rollup.provider_call_count).unwrap_or(i32::MAX),
+                unpriced_provider_call_count: i32::try_from(rollup.unpriced_provider_call_count)
+                    .unwrap_or(i32::MAX),
             },
         )
         .await

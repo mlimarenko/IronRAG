@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Row, Transaction, postgres::PgRow};
 use uuid::Uuid;
 
+use super::{CURRENT_LIBRARY_PREPARED_REVISIONS_SQL, CURRENT_LIBRARY_READY_CHUNKS_SQL};
 use crate::infra::repositories::{catalog_repository, ingest_repository};
 use crate::infra::{
     knowledge_plane::{

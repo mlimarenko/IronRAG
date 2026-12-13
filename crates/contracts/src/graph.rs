@@ -103,7 +103,7 @@ pub struct GraphNode {
     /// Stable node identifier within the library graph.
     pub id: Uuid,
     /// Normalized identity used to converge equivalent extracted mentions.
-    #[serde(rename = "\u{63}anonicalKey")]
+    #[serde(rename = "canonicalKey")]
     pub identity_key: String,
     /// Primary human-readable node label.
     pub label: String,
@@ -126,7 +126,7 @@ pub struct GraphEdge {
     /// Stable relation identifier within the library graph.
     pub id: Uuid,
     /// Normalized identity used to converge equivalent extracted relations.
-    #[serde(rename = "\u{63}anonicalKey")]
+    #[serde(rename = "canonicalKey")]
     pub identity_key: String,
     /// Origin node of the directed relation.
     pub source: Uuid,

@@ -1,6 +1,82 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatRelative, formatCost, formatDocumentSize } from './format'
+import i18n from '@/shared/i18n'
+import {
+  formatRelative,
+  formatCost,
+  formatCostParts,
+  formatDocumentSize,
+  formatUnpricedCalls,
+} from './format'
+
+const unpriced = (locale: 'en' | 'ru', count: number) =>
+  formatUnpricedCalls(count, i18n.getFixedT(locale), locale)
+
+describe('formatUnpricedCalls', () => {
+  it('selects the Russian grammatical number for the displayed count', () => {
+    expect(unpriced('ru', 1)).toBe('1 вызов без цены')
+    expect(unpriced('ru', 2)).toBe('2 вызова без цены')
+    expect(unpriced('ru', 5)).toBe('5 вызовов без цены')
+    expect(unpriced('ru', 11)).toBe('11 вызовов без цены')
+    expect(unpriced('ru', 21)).toBe('21 вызов без цены')
+    expect(unpriced('ru', 171)).toBe('171 вызов без цены')
+  })
+
+  it('selects the English singular and plural for the displayed count', () => {
+    for (const count of [2, 5, 11, 21, 171]) {
+      expect(unpriced('en', count)).toBe(`${count} unpriced calls`)
+    }
+    expect(unpriced('en', 1)).toBe('1 unpriced call')
+  })
+
+  it('groups the displayed count with the locale separator', () => {
+    expect(unpriced('en', 12_567)).toBe('12,567 unpriced calls')
+    expect(unpriced('ru', 12_567)).toMatch(/^12[\s\u00a0\u202f]567 вызовов без цены$/u)
+  })
+})
+
+describe('formatCostParts', () => {
+  it('separates the amount from the partial-coverage note', () => {
+    const parts = formatCostParts(
+      {
+        costCoverage: 'partial',
+        costRollupFreshness: 'current',
+        totalCost: '720.45',
+        currencyCode: 'USD',
+        providerCallCount: 875_740,
+        unpricedProviderCallCount: 12_567,
+      },
+      'unknown',
+      (count) => formatUnpricedCalls(count, i18n.getFixedT('en'), 'en'),
+      'en',
+    )
+    expect(parts.amount).toBe('\u2265 USD 720.45')
+    expect(parts.note).toBe('12,567 unpriced calls')
+    expect(parts.unknown).toBe(false)
+  })
+
+  it('has no note when the coverage is complete or unknown', () => {
+    const complete = formatCostParts(
+      {
+        costCoverage: 'complete',
+        costRollupFreshness: 'current',
+        totalCost: '1.5',
+        currencyCode: 'USD',
+        providerCallCount: 1,
+        unpricedProviderCallCount: 0,
+      },
+      'unknown',
+      (count) => `${count} unpriced`,
+      'en',
+    )
+    expect(complete).toEqual({ amount: 'USD 1.50', note: null, unknown: false })
+    expect(formatCostParts(null, 'unknown', (count) => `${count} unpriced`, 'en')).toEqual({
+      amount: 'unknown',
+      note: null,
+      unknown: true,
+    })
+  })
+})
 
 describe('formatDocumentSize', () => {
   it.each([null, undefined])('renders absent size %s without claiming zero bytes', (size) => {
@@ -25,7 +101,7 @@ describe('formatCost decimal source', () => {
           unpricedProviderCallCount: 0,
         },
         'unknown',
-        'unpriced',
+        (count: number) => `${count} unpriced`,
         'en',
       ),
     ).toBe('USD 9,007,199,254,740,993.01')
@@ -42,7 +118,7 @@ describe('formatCost decimal source', () => {
         unpricedProviderCallCount: 0,
       },
       'unknown',
-      'unpriced',
+      (count: number) => `${count} unpriced`,
       'ru',
     )
     expect(formatted).not.toContain('\u00a0')
@@ -61,7 +137,7 @@ describe('formatCost decimal source', () => {
           unpricedProviderCallCount: null,
         },
         'unknown',
-        'unpriced',
+        (count: number) => `${count} unpriced`,
         'en',
       ),
     ).toBe('unknown')

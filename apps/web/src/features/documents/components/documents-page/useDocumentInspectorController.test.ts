@@ -83,7 +83,6 @@ function renderController(queryClient = new QueryClient(), selectedDocument = do
         fetchSelectedDetail: async () => undefined,
         loadFirstPage: async () => undefined,
         onClose: () => undefined,
-        onDocumentHintUpdated: () => undefined,
         section: 'pipeline',
         t: ((key: string) => key) as never,
       }),

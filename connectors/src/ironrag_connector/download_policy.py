@@ -109,6 +109,7 @@ async def fetch_within_origin(
     *,
     send: SendOnce,
     max_redirects: int = MAX_REDIRECTS,
+    follow_redirects: bool = True,
 ) -> httpx.Response:
     """GET ``path_or_url`` with ``send``, refusing to leave ``base_url``'s origin.
 
@@ -125,6 +126,8 @@ async def fetch_within_origin(
         require_same_origin(origin, str(response.request.url))
         if not response.has_redirect_location:
             return response
+        if not follow_redirects:
+            raise DownloadPolicyError("redirect is not allowed for this download")
         # httpx has already canonicalised Location into next_request; the raw
         # header is what decides whether the reference was ambiguous.
         _reject_ambiguous(response.headers["location"])

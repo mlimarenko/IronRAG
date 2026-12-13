@@ -315,6 +315,16 @@ async fn single_page_worker_runs_web_capture_through_authoritative_pipeline() ->
             .list_stage_events(&fixture.state, attempt_id)
             .await
             .context("failed to list authoritative ingest stage events")?;
+        let extract_details = &stage_events
+            .iter()
+            .find(|event| event.stage_name == "extract_content" && event.stage_state == "completed")
+            .context("missing completed extraction stage")?
+            .details_json;
+        assert_eq!(
+            extract_details["source"],
+            "admitted_html_unit",
+            "HTML publication must reuse the snapshot's admitted conversion",
+        );
         let completed_graph_details = &stage_events
             .iter()
             .find(|event| event.stage_name == "extract_graph" && event.stage_state == "completed")

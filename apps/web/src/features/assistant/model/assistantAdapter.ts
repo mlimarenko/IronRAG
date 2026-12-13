@@ -72,6 +72,10 @@ export function mapAssistantTurnToEvidence(
         relevance: r.score ?? 0,
       }
     }),
+    documentWindowRefs: resp.documentWindowReferences.map((reference) => ({
+      ...reference,
+      sourceAccess: mapSourceAccess(reference.sourceAccess) ?? null,
+    })),
     factRefs: resp.technicalFactReferences.map((r) => ({
       factKind: r.factKind,
       value: r.displayValue || r['\u0063anonicalValue'],
@@ -107,16 +111,7 @@ export function mapAssistantTurnToEvidence(
         },
       })),
     },
-    runtimeSummary: {
-      totalSegments: resp.preparedSegmentReferences.length,
-      totalFacts: resp.technicalFactReferences.length,
-      totalEntities: resp.entityReferences.length,
-      totalRelations: resp.relationReferences.length,
-      stages: resp.runtimeStageSummaries.map((s) => ({
-        stage: s.stageKind,
-        durationMs: s.durationMs ?? 0,
-      })),
-    },
+    runtimeStageSummaries: resp.runtimeStageSummaries,
   }
 }
 
@@ -153,7 +148,12 @@ export function mapAssistantMessage(m: AssistantConversationMessage): AssistantM
     role,
     content: failureCode ? '' : content,
     timestamp: m.timestamp,
-    ...(m.elapsedMs != null ? { elapsedMs: m.elapsedMs } : {}),
+    ...(m.elapsedMs != null
+      ? {
+          elapsedMs: m.elapsedMs,
+          stopwatchStartMs: performance.now() - m.elapsedMs,
+        }
+      : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
     executionId,
     ...(pending ? { pending: true } : {}),

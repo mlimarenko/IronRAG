@@ -251,23 +251,10 @@ pub(super) fn limit_i64(limit: usize) -> i64 {
 
 pub(super) fn active_chunks_by_library_page_sql() -> String {
     format!(
-        "SELECT {QUALIFIED_CHUNK_COLUMNS}
-         FROM knowledge_chunk c
-         JOIN knowledge_document d
-           ON d.document_id = c.document_id
-          AND d.library_id = c.library_id
-          AND d.readable_revision_id = c.revision_id
-          AND d.document_state = 'active'
-          AND d.deleted_at IS NULL
-         JOIN knowledge_structured_revision r
-           ON r.revision_id = c.revision_id
-          AND r.workspace_id = c.workspace_id
-          AND r.library_id = c.library_id
-          AND r.document_id = c.document_id
-          AND r.preparation_state = 'prepared'
-         WHERE c.library_id = $1
-           AND c.chunk_state = 'ready'
-           AND (
+        "WITH selected_revisions AS ({CURRENT_LIBRARY_PREPARED_REVISIONS_SQL})
+          SELECT {QUALIFIED_CHUNK_COLUMNS}
+          {CURRENT_LIBRARY_READY_CHUNKS_SQL}
+            AND (
              $2::integer IS NULL
              OR (c.chunk_index, c.chunk_id) > ($2::integer, $3::uuid)
            )

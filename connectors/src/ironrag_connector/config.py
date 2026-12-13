@@ -79,6 +79,10 @@ class BaseConnectorSettings(BaseSettings):
     ironrag_base_url: str
     ironrag_api_token: str
     request_timeout_seconds: float = Field(60.0, ge=1.0)
+    ironrag_retry_max: int = Field(default=5, ge=0)
+    ironrag_retry_backoff_seconds: float = Field(default=1.0, ge=0.0)
+    ironrag_retry_max_sleep_seconds: float = Field(default=30.0, ge=0.0)
+    ironrag_min_request_interval_seconds: float = Field(default=0.0, ge=0.0)
     revision_create_timeout_seconds: float = Field(default=300.0, ge=1.0)
     """Budget for a synchronous revision-create POST (:meth:`create_revision`).
 
@@ -141,6 +145,10 @@ class BaseConnectorSettings(BaseSettings):
     sync_item_timeout_seconds: float = Field(default=300.0, ge=1.0)
     """Maximum wall-clock time for one source ref, including dependents."""
     sync_item_retry_timeout_seconds: float = Field(default=30.0, ge=1.0)
+    sync_target_duration_seconds: float = Field(default=7200.0, ge=1.0)
+    """Target wall-clock SLO for one full sweep (default 2 hours, IRG-512)."""
+    sync_progress_interval_seconds: float = Field(default=60.0, ge=1.0)
+    """Cadence of periodic ``sync.progress`` structured logs during a sweep."""
     """Per-item budget for a ref that is timing out on consecutive sweeps.
 
     A ref that timed out at the full budget is usually stuck behind a vendor

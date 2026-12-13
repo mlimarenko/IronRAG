@@ -16,7 +16,8 @@ use crate::{
     app::state::AppState,
     domains::ai::AiBindingPurpose,
     infra::{
-        knowledge_plane::ActiveEmbeddingProfileSource, knowledge_rows::KNOWLEDGE_CHUNK_VECTOR_KIND,
+        knowledge_plane::{ActiveEmbeddingProfileSource, ChunkVectorInventoryScope},
+        knowledge_rows::KNOWLEDGE_CHUNK_VECTOR_KIND,
         repositories::catalog_repository,
     },
     services::{
@@ -52,10 +53,9 @@ const PROFILE_INVENTORY_CACHE_MAX_ENTRIES: usize = 512;
 
 /// Exact vector-inventory state for the active embedding execution profile.
 ///
-/// `Empty` is a healthy lexical-only state: there is no current readable
-/// chunk to vectorize and therefore query-time code must not call the
-/// embedding provider or an ANN relation. `Ready` guarantees one non-zero
-/// dimension and one active vector for every current readable chunk.
+/// `Empty` means the inspected scope has no expected chunks. At query time,
+/// skip the embedding provider and ANN. `Ready` means every expected chunk has
+/// a vector in one exact-profile dimension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmbeddingProfileIndexState {
     Empty,

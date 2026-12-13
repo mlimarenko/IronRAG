@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import tomllib
 import zipfile
 
 from supervision import run_owned
@@ -24,6 +25,10 @@ class NativeCases:
     def __init__(self, args):
         self.args = args
         self.results = []
+        with (Path(__file__).resolve().parents[4] / "Cargo.lock").open("rb") as lockfile:
+            packages = tomllib.load(lockfile)["package"]
+        (xberg,) = (package for package in packages if package["name"] == "xberg")
+        self.engine = f"xberg/{xberg['version']}"
         args.output.mkdir(parents=True, exist_ok=False)
 
     def invoke(self, name, filename, *, operation="extract", start=None, end=None,
@@ -44,9 +49,9 @@ class NativeCases:
         (directory / "receipt.json").write_text(json.dumps({**receipt, "request": request}, indent=2) + "\n")
         assert not receipt["timeout"] and receipt["scratchRemoved"] and receipt["processGroupGone"], receipt
         payload = json.loads((directory / "stdout.json").read_text())
-        assert payload["contract"] == "ironrag-extraction/3", payload
+        assert payload["contract"] == "ironrag-extraction/4", payload
         assert payload["profile"] == "native-formats/vision-inputs/1", payload
-        assert payload["engine"] == "xberg/1.3.11+git.b27b2d848048df778bf32be96fa2cfcccbf3d6ce", payload
+        assert payload["engine"] == self.engine, payload
         if expected_error:
             assert receipt["exit"] != 0 and payload["status"] == "error" and payload.get("result") is None, payload
             return payload

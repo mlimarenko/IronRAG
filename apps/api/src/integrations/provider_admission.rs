@@ -22,6 +22,7 @@ use crate::{
     infra::repositories::{
         ai_repository::{FinancialAdmissionError, RequiredFinancialScope},
         billing_repository::{self, ProviderSendAdmissionError},
+        query_repository,
     },
     shared::{
         provider_http::{
@@ -136,6 +137,21 @@ impl ProviderDispatchAdmission for FinancialDispatchAdmission {
             .ok_or(ProviderDispatchRefusal::Attribution)?;
         if attribution.provider_catalog_id != context.provider_catalog_id() {
             return Err(ProviderDispatchRefusal::Attribution);
+        }
+        // A detached query call must not lose the request authority that its
+        // durable count scope requires. Unbound standalone MCP calls stay valid.
+        if attribution.owning_execution_kind == "query_execution"
+            && !crate::services::query::provider_billing::has_portal_count_dispatch()
+            && query_repository::list_execution_count_scopes(
+                &self.postgres,
+                &[attribution.owning_execution_id],
+            )
+            .await
+            .map_err(|_| ProviderDispatchRefusal::Caller)?
+            .iter()
+            .any(|scope| scope.principal_id.is_some() || scope.scope_digest.is_some())
+        {
+            return Err(ProviderDispatchRefusal::Caller);
         }
         let provider_call_id =
             provider_send::claim_current_send_row().map_err(|error| match error {

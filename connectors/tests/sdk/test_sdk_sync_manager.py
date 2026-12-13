@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 import time
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -12,6 +12,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+import structlog
 from sdk_dependent_fixtures import (
     LIB2,
     DependentPageAdapter,
@@ -22,6 +23,8 @@ from sdk_dependent_fixtures import (
     router_to,
     seed_document,
 )
+from structlog.contextvars import bound_contextvars, get_contextvars, merge_contextvars
+from structlog.testing import LogCapture
 from test_sdk_orchestrator import FakeIronRag as RichIronRag
 from test_sdk_orchestrator import PolicyFailureIronRag
 
@@ -67,6 +70,18 @@ from ironrag_connector.sync import (
 WS = UUID("00000000-0000-0000-0000-000000000099")
 LIB = UUID("00000000-0000-0000-0000-000000000000")
 LIB_HISTORICAL = UUID("00000000-0000-0000-0000-000000000001")
+
+
+@pytest.fixture
+def sync_logs(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    capture = LogCapture()
+    logger = structlog.wrap_logger(
+        structlog.ReturnLogger(),
+        processors=[merge_contextvars, capture],
+        wrapper_class=structlog.BoundLogger,
+    )
+    monkeypatch.setattr("ironrag_connector.sync.log", logger)
+    return capture.entries
 
 
 class EmptyBlockingAdapter:
@@ -501,6 +516,7 @@ async def test_run_once_rejects_overlapping_sweeps(tmp_path: Path) -> None:
 
     first = asyncio.create_task(manager.run_once(reason="first"))
     await asyncio.wait_for(started.wait(), timeout=1)
+    assert manager.status_snapshot()["active"]["reason"] == "first"
 
     with pytest.raises(SyncAlreadyRunningError):
         await manager.run_once(reason="second")
@@ -508,6 +524,9 @@ async def test_run_once_rejects_overlapping_sweeps(tmp_path: Path) -> None:
     release.set()
     report = await asyncio.wait_for(first, timeout=1)
     assert report.errors == 0
+    status = manager.status_snapshot()
+    assert status["active"] is None
+    assert status["last_report"]["slo_met"] is True
 
 
 @pytest.mark.asyncio
@@ -576,6 +595,8 @@ async def test_run_once_cancellation_cancels_item_tasks(tmp_path: Path) -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     await asyncio.wait_for(cancelled.wait(), timeout=1)
+    assert manager.status_snapshot()["active"] is None
+    assert manager.status_snapshot()["last_report"] is None
 
 
 @pytest.mark.asyncio
@@ -594,6 +615,7 @@ async def test_item_timeout_is_counted_separately_from_errors(tmp_path: Path) ->
     assert report.items_seen == 1
     assert report.item_timeouts == 1
     assert report.errors == 0
+    assert not report.slo_met
     await asyncio.wait_for(cancelled.wait(), timeout=1)
 
     second = await manager.run_once(reason="after-timeout")
@@ -1006,6 +1028,24 @@ async def test_unknown_backend_error_still_counts_as_an_error(tmp_path: Path) ->
     assert report.errors == 1
     assert report.skipped_unsupported == 0
     assert report.item_timeouts == 0
+    assert not report.slo_met
+
+
+def test_sweep_duration_target_includes_the_deadline_but_not_deferred_work() -> None:
+    now = datetime.now(tz=UTC)
+    report = SyncReport(
+        started_at=now,
+        finished_at=now + timedelta(seconds=10),
+        target_duration_seconds=10,
+        census_complete=True,
+        dependent_census_complete=True,
+    )
+    assert report.slo_met
+    report.deferred = 1
+    assert not report.slo_met
+    report.deferred = 0
+    report.finished_at += timedelta(microseconds=1)
+    assert not report.slo_met
 
 
 def test_report_as_dict_exposes_separated_item_counters() -> None:
@@ -1039,9 +1079,33 @@ async def test_reaper_list_timeout_releases_run_lock(tmp_path: Path) -> None:
     assert report.items_seen == 1
     assert report.errors == 0
     assert ironrag.started.is_set()
+    assert not report.slo_met
 
     second = await asyncio.wait_for(manager.run_once(reason="after-reaper"), timeout=1)
     assert second.items_seen == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_routing_reload_leaves_no_active_progress(tmp_path: Path) -> None:
+    reloader = CountingReloader()
+    manager = _manager(
+        tmp_path,
+        adapter=OneRefAdapter(asyncio.Event(), asyncio.Event()),
+        orchestrator=NoopOrchestrator(),
+        routing_reloader=reloader,
+    )
+    previous = await manager.run_once(reason="first")
+    before = asyncio.all_tasks()
+    with (
+        patch.object(reloader, "reload_if_changed", side_effect=ValueError("invalid route")),
+        pytest.raises(ValueError, match="invalid route"),
+    ):
+        await manager.run_once(reason="bad-route")
+    status = manager.status_snapshot()
+    assert status["running"] is False
+    assert status["active"] is None
+    assert status["last_report"] == previous.as_dict()
+    assert not asyncio.all_tasks() - before
 
 
 @pytest.mark.asyncio
@@ -1502,8 +1566,10 @@ async def test_incomplete_reaper_scan_retains_cursor_and_location(
         state=state,
     )
 
-    await manager.run_once(reason=f"list-{failure}")
+    report = await manager.run_once(reason=f"list-{failure}")
 
+    assert not report.slo_met
+    assert report.as_dict()["reap_list_failures"] == 1
     assert state.get("page", "gone") is not None
     assert len(state.locations_for("page", "gone")) == 1
 
@@ -1928,12 +1994,13 @@ class _SlowRecordingOrchestrator(RecordingReaperOrchestrator):
     "failure",
     [
         pytest.param(IncompleteCensusError("one scope unreadable", scopes=("b",)), id="typed"),
-        pytest.param(RuntimeError("listing exploded"), id="generic"),
+        pytest.param(RuntimeError("private upstream body"), id="generic"),
     ],
 )
 async def test_incomplete_census_pushes_enumerated_items_but_never_reaps(
     tmp_path: Path,
     failure: Exception,
+    sync_logs: list[dict[str, Any]],
 ) -> None:
     state = StateStore(tmp_path / "state.sqlite")
     state.upsert(
@@ -1958,11 +2025,27 @@ async def test_incomplete_census_pushes_enumerated_items_but_never_reaps(
 
     report = await manager.run_once(reason="incomplete-census")
 
+    if not isinstance(failure, IncompleteCensusError):
+        events = [event for event in sync_logs if event["event"] == "sync.enumeration_error"]
+        assert len(events) == 1
+        assert events[0]["error_type"] == "RuntimeError"
+        assert len(events[0]["error_fingerprint"]) == 16
+        assert events[0]["run_id"] == next(
+            e["run_id"] for e in sync_logs if e["event"] == "sync.start"
+        )
+        assert "error" not in events[0]
+        assert "private upstream body" not in str(events[0])
+
     assert orchestrator.pushed == ["1"], "enumerated items are pushed before the sweep returns"
     assert report.items_seen == 1
     assert report.errors == 1
     assert report.census_complete is False
     assert report.as_dict()["census_complete"] is False
+    assert manager.status_snapshot()["last_report"]["slo_met"] is False
+    breach = next(e for e in sync_logs if e["event"] == "sync.slo_breached")
+    assert breach["census_complete"] is False
+    assert breach["errors"] == 1
+    assert not next(e for e in sync_logs if e["event"] == "sync.done")["slo_met"]
     assert report.reaped == 0
     assert ironrag.list_calls == []
     assert orchestrator.reap_calls == []
@@ -1970,6 +2053,44 @@ async def test_incomplete_census_pushes_enumerated_items_but_never_reaps(
     assert state.get("page", "unseen") == cursor_before
     assert state.locations_for("page", "unseen") == locations_before
     assert not manager._run_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_failed_sweep_preflight_has_its_own_correlation_id(
+    tmp_path: Path, sync_logs: list[dict[str, Any]]
+) -> None:
+    class VisibilityFailure(FakeIronRag):
+        async def ensure_visibility_contract(self) -> None:
+            raise IronRagProblemError(
+                ProblemDetails(
+                    type="urn:ironrag:error:unavailable",
+                    title="Unavailable",
+                    status=503,
+                    code="unavailable",
+                    detail="private upstream body",
+                )
+            )
+
+    manager = _manager(
+        tmp_path,
+        adapter=_EmptyAdapter(),
+        orchestrator=RecordingReaperOrchestrator(),
+        ironrag=VisibilityFailure(),
+    )
+    with bound_contextvars(run_id="outer"):
+        for _ in range(2):
+            with pytest.raises(IronRagProblemError):
+                await manager.run_once(reason="startup")
+            assert get_contextvars()["run_id"] == "outer"
+
+    assert len(sync_logs) == 2
+    assert {e["event"] for e in sync_logs} == {"sync.sweep_failed"}
+    assert {e["reason"] for e in sync_logs} == {"startup"}
+    assert {e["upstream_status"] for e in sync_logs} == {503}
+    assert len({e["run_id"] for e in sync_logs}) == 2
+    assert all(e["run_id"] != "outer" for e in sync_logs)
+    assert sync_logs[0]["error_fingerprint"] == sync_logs[1]["error_fingerprint"]
+    assert "private upstream body" not in str(sync_logs)
 
 
 @pytest.mark.asyncio
@@ -2177,9 +2298,20 @@ async def test_primary_failure_counts_completed_dependents_but_incomplete_phase_
         server.revision_conflicts.add(str(DOC_IMAGE))
     _, manager = _dependent_sweep(tmp_path, adapter, state=state, ironrag=server)
 
-    report = await manager.run_once(reason="failed-primary-incomplete-dependent")
+    with patch("ironrag_connector.sync.log.error") as error_log:
+        report = await manager.run_once(reason="failed-primary-incomplete-dependent")
 
     assert report.errors == (2 if dependent_failure == "error" else 1)
+    (event,) = [call for call in error_log.call_args_list if call.args[0] == "sync.item_error"]
+    assert event.kwargs["operation_id"]
+    assert event.kwargs["error_type"] == "IronRagOperationFailedError"
+    assert "error" not in event.kwargs
+    dependent = event.kwargs["dependent_error"]
+    if dependent_failure == "error":
+        assert dependent["error_fingerprint"]
+        assert "error" not in dependent
+    else:
+        assert dependent is None
     assert report.created == 1
     assert report.dependent_census_complete is False
     assert state.parent_census("page", "1") is None
@@ -2383,6 +2515,7 @@ async def test_unsupported_primary_keeps_its_owning_dependents_unproven(
     assert report.skipped_unsupported == 1
     assert report.errors == 0
     assert report.dependent_census_complete is False
+    assert not report.slo_met
     assert state.parent_census("page", "1") is None
     assert state.has_claims("image", "img-1", str(LIB)) is True
     assert (LIB, "echo:image:img-1") in ironrag.documents
@@ -3022,7 +3155,7 @@ async def test_item_error_logs_only_safe_timeout_request_context(
         if with_request
         else None
     )
-    exc = httpx.ReadTimeout("timed out", request=request)
+    exc = httpx.ReadTimeout("private provider response body", request=request)
     manager = _manager(
         tmp_path,
         adapter=OneRefAdapter(asyncio.Event(), asyncio.Event()),
@@ -3034,6 +3167,10 @@ async def test_item_error_logs_only_safe_timeout_request_context(
     event = next(call for call in error_log.call_args_list if call.args[0] == "sync.item_error")
     fields = event.kwargs
     assert report.errors == 1
+    assert fields["error_type"] == "ReadTimeout"
+    assert fields["error_fingerprint"]
+    assert "error" not in fields
+    assert "private provider response body" not in repr(fields)
     if with_request:
         assert fields["request_method"] == "GET"
         assert fields["request_host"] == "example.com"
@@ -3045,12 +3182,21 @@ async def test_item_error_logs_only_safe_timeout_request_context(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("request_id", ["request-123", None])
+@pytest.mark.parametrize(
+    ("request_id", "expected_upstream_id"),
+    [("request-123", "request-123"), (None, None), ("private request metadata", None)],
+)
 async def test_item_error_logs_native_problem_context(
-    tmp_path: Path, request_id: str | None
+    tmp_path: Path, request_id: str | None, expected_upstream_id: str | None
 ) -> None:
     exc = await _list_problem_failure(
-        _problem_body(code="mutation_in_flight", requestId=request_id), status=409
+        _problem_body(
+            status=409,
+            code="mutation_in_flight",
+            requestId=request_id,
+            detail="private provider response body",
+        ),
+        status=409,
     )
     assert isinstance(exc, IronRagProblemError)
     manager = _manager(
@@ -3058,16 +3204,26 @@ async def test_item_error_logs_native_problem_context(
         adapter=OneRefAdapter(asyncio.Event(), asyncio.Event()),
         orchestrator=RaisingOrchestrator(exc),
     )
-    with patch("ironrag_connector.sync.log.error") as error_log:
+    contexts: list[dict[str, Any]] = []
+    with patch(
+        "ironrag_connector.sync.log.error",
+        side_effect=lambda *_, **__: contexts.append(get_contextvars()),
+    ) as error_log:
         report = await manager.run_once(reason="problem-context")
 
-    event = next(call for call in error_log.call_args_list if call.args[0] == "sync.item_error")
+    (event,) = [call for call in error_log.call_args_list if call.args[0] == "sync.item_error"]
     assert report.errors == 1
     assert event.kwargs["problem_code"] == "mutation_in_flight"
-    if request_id is None:
-        assert "request_id" not in event.kwargs
-    else:
-        assert event.kwargs["request_id"] == request_id
+    assert event.kwargs["upstream_status"] == 409
+    assert event.kwargs.get("upstream_request_id") == expected_upstream_id
+    assert "request_id" not in event.kwargs
+    assert "error" not in event.kwargs
+    assert "private provider response body" not in repr(event.kwargs)
+    assert "private request metadata" not in repr(event.kwargs)
+    (context,) = contexts
+    assert context["connector"] == "blocking"
+    assert UUID(hex=context["request_id"]).version == 4
+    assert context["run_id"] != context["request_id"]
     assert "request_method" not in event.kwargs
     assert "request_host" not in event.kwargs
 
@@ -3089,10 +3245,18 @@ async def test_malformed_problem_disposition_in_the_reap_listing_does_not_abort_
         ironrag=client,
     )
     try:
-        report = await manager.run_once(reason="malformed-problem-reap")
+        with patch("ironrag_connector.sync.log.warning") as warning_log:
+            report = await manager.run_once(reason="malformed-problem-reap")
     finally:
         await client.aclose()
 
+    (event,) = [
+        call for call in warning_log.call_args_list if call.args[0] == "sync.reap.list_error"
+    ]
+    assert event.kwargs["upstream_status"] == 400
+    assert event.kwargs["error_fingerprint"]
+    assert "error" not in event.kwargs
+    assert "synthetic admission rejection" not in repr(event.kwargs)
     assert report.items_seen == 1
     assert report.census_complete is True
     assert report.errors == 0

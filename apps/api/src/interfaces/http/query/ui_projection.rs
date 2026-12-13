@@ -1,14 +1,13 @@
 use std::collections::HashMap;
 
 use ironrag_contracts::assistant::semantic_verification::{
-    SemanticClaimSupport, SemanticSourceLocator, SemanticVerificationOutcome,
-    SemanticVerificationReport,
+    SemanticClaimSupport, SemanticVerificationOutcome, SemanticVerificationReport,
 };
-use uuid::Uuid;
 
 use crate::services::query::reference_selection::{
-    ReferenceSelectionCandidate, chunk_group_key, document_group_key, entity_group_key,
-    relation_group_key, revision_group_key, segment_group_key, select_reference_indices,
+    ClaimReferenceIdentity, ReferenceSelectionCandidate, chunk_group_key, document_group_key,
+    entity_group_key, relation_group_key, revision_group_key, segment_group_key,
+    select_reference_indices,
 };
 
 use super::*;
@@ -19,6 +18,7 @@ pub(super) struct UiReferenceProjection {
     chunk_references: Vec<ironrag_contracts::assistant::AssistantChunkReference>,
     prepared_segment_references:
         Vec<ironrag_contracts::assistant::AssistantPreparedSegmentReference>,
+    document_window_references: Vec<ironrag_contracts::assistant::AssistantDocumentWindowReference>,
     technical_fact_references: Vec<ironrag_contracts::assistant::AssistantTechnicalFactReference>,
     entity_references: Vec<ironrag_contracts::assistant::AssistantEntityReference>,
     relation_references: Vec<ironrag_contracts::assistant::AssistantRelationReference>,
@@ -28,15 +28,10 @@ pub(super) struct UiReferenceProjection {
 enum UiRankedReference {
     Chunk(ironrag_contracts::assistant::AssistantChunkReference),
     PreparedSegment(ironrag_contracts::assistant::AssistantPreparedSegmentReference),
+    DocumentWindow(ironrag_contracts::assistant::AssistantDocumentWindowReference),
     TechnicalFact(ironrag_contracts::assistant::AssistantTechnicalFactReference),
     Entity(ironrag_contracts::assistant::AssistantEntityReference),
     Relation(ironrag_contracts::assistant::AssistantRelationReference),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum UiReferenceIdentity {
-    Chunk(Uuid),
-    Segment(Uuid),
 }
 
 /// The reference arrays of one evidence bundle or execution detail, before the
@@ -45,6 +40,8 @@ pub(super) struct UiReferenceArrays {
     pub(super) chunk_references: Vec<ironrag_contracts::assistant::AssistantChunkReference>,
     pub(super) prepared_segment_references:
         Vec<ironrag_contracts::assistant::AssistantPreparedSegmentReference>,
+    pub(super) document_window_references:
+        Vec<ironrag_contracts::assistant::AssistantDocumentWindowReference>,
     pub(super) technical_fact_references:
         Vec<ironrag_contracts::assistant::AssistantTechnicalFactReference>,
     pub(super) entity_references: Vec<ironrag_contracts::assistant::AssistantEntityReference>,
@@ -59,6 +56,7 @@ pub(super) fn project_ui_reference_arrays(
     let UiReferenceArrays {
         chunk_references,
         prepared_segment_references,
+        document_window_references,
         technical_fact_references,
         entity_references,
         relation_references,
@@ -66,6 +64,7 @@ pub(super) fn project_ui_reference_arrays(
     let visible_count = chunk_references
         .len()
         .saturating_add(prepared_segment_references.len())
+        .saturating_add(document_window_references.len())
         .saturating_add(technical_fact_references.len())
         .saturating_add(entity_references.len())
         .saturating_add(relation_references.len());
@@ -76,7 +75,7 @@ pub(super) fn project_ui_reference_arrays(
 
     for reference in chunk_references {
         let index = references.len();
-        identities.insert(UiReferenceIdentity::Chunk(reference.chunk_id), index);
+        identities.insert(ClaimReferenceIdentity::Chunk(reference.chunk_id), index);
         candidates.push(ReferenceSelectionCandidate {
             rank: reference.rank,
             kind_order: 0,
@@ -90,7 +89,7 @@ pub(super) fn project_ui_reference_arrays(
     }
     for reference in prepared_segment_references {
         let index = references.len();
-        identities.insert(UiReferenceIdentity::Segment(reference.segment_id), index);
+        identities.insert(ClaimReferenceIdentity::Segment(reference.segment_id), index);
         candidates.push(ReferenceSelectionCandidate {
             rank: reference.rank,
             kind_order: 1,
@@ -101,6 +100,21 @@ pub(super) fn project_ui_reference_arrays(
             document_backed: true,
         });
         references.push(Some(UiRankedReference::PreparedSegment(reference)));
+    }
+    for reference in document_window_references {
+        if let Some(source_id) = &reference.semantic_source_id {
+            identities.insert(
+                ClaimReferenceIdentity::DocumentWindow(source_id.clone()),
+                references.len(),
+            );
+        }
+        candidates.push(ReferenceSelectionCandidate {
+            rank: reference.rank,
+            kind_order: 1,
+            group: document_group_key(reference.document_id),
+            document_backed: true,
+        });
+        references.push(Some(UiRankedReference::DocumentWindow(reference)));
     }
     for reference in technical_fact_references {
         candidates.push(ReferenceSelectionCandidate {
@@ -130,9 +144,8 @@ pub(super) fn project_ui_reference_arrays(
         references.push(Some(UiRankedReference::Relation(reference)));
     }
 
-    // DocumentSlice evidence has no typed UI reference. Such a unit stays
-    // unresolved here; the retained `semantic_verification` report remains the
-    // authoritative coverage signal instead of a fabricated reference.
+    // A report-only slice stays in the report. Only hydrated windows with a
+    // matching source identity participate in the ranked references.
     let claim_units =
         semantic_verification.map(|report| ui_claim_units(report, &identities)).unwrap_or_default();
     let selection = select_reference_indices(&candidates, &claim_units, UI_VISIBLE_REFERENCE_LIMIT);
@@ -140,6 +153,7 @@ pub(super) fn project_ui_reference_arrays(
     let mut projected = UiReferenceProjection {
         chunk_references: Vec::new(),
         prepared_segment_references: Vec::new(),
+        document_window_references: Vec::new(),
         technical_fact_references: Vec::new(),
         entity_references: Vec::new(),
         relation_references: Vec::new(),
@@ -158,6 +172,9 @@ pub(super) fn project_ui_reference_arrays(
             UiRankedReference::PreparedSegment(reference) => {
                 projected.prepared_segment_references.push(reference);
             }
+            UiRankedReference::DocumentWindow(reference) => {
+                projected.document_window_references.push(reference);
+            }
             UiRankedReference::TechnicalFact(reference) => {
                 projected.technical_fact_references.push(reference);
             }
@@ -170,7 +187,7 @@ pub(super) fn project_ui_reference_arrays(
 
 fn ui_claim_units(
     report: &SemanticVerificationReport,
-    identities: &HashMap<UiReferenceIdentity, usize>,
+    identities: &HashMap<ClaimReferenceIdentity, usize>,
 ) -> Vec<Vec<usize>> {
     let SemanticVerificationOutcome::Completed { assessment } = &report.outcome else {
         return Vec::new();
@@ -190,15 +207,7 @@ fn ui_claim_units(
                 let Some(source) = sources.get(evidence.source_id.as_str()).copied() else {
                     continue;
                 };
-                let index = match &source.locator {
-                    SemanticSourceLocator::Chunk { chunk_id } => {
-                        identities.get(&UiReferenceIdentity::Chunk(*chunk_id)).copied()
-                    }
-                    SemanticSourceLocator::Segment { segment_id } => {
-                        identities.get(&UiReferenceIdentity::Segment(*segment_id)).copied()
-                    }
-                    SemanticSourceLocator::DocumentSlice { .. } => None,
-                };
+                let index = identities.get(&ClaimReferenceIdentity::from(source)).copied();
                 if let Some(index) = index
                     && !indices.contains(&index)
                 {
@@ -216,6 +225,7 @@ pub(super) fn project_ui_evidence_bundle(
     let ironrag_contracts::assistant::AssistantEvidenceBundle {
         chunk_references,
         prepared_segment_references,
+        document_window_references,
         technical_fact_references,
         entity_references,
         relation_references,
@@ -232,6 +242,7 @@ pub(super) fn project_ui_evidence_bundle(
         UiReferenceArrays {
             chunk_references,
             prepared_segment_references,
+            document_window_references,
             technical_fact_references,
             entity_references,
             relation_references,
@@ -242,6 +253,7 @@ pub(super) fn project_ui_evidence_bundle(
     ironrag_contracts::assistant::AssistantEvidenceBundle {
         chunk_references: projection.chunk_references,
         prepared_segment_references: projection.prepared_segment_references,
+        document_window_references: projection.document_window_references,
         technical_fact_references: projection.technical_fact_references,
         entity_references: projection.entity_references,
         relation_references: projection.relation_references,
@@ -268,6 +280,7 @@ pub(super) fn project_ui_execution_detail(
         response_turn,
         chunk_references,
         prepared_segment_references,
+        document_window_references,
         technical_fact_references,
         entity_references,
         relation_references,
@@ -282,6 +295,7 @@ pub(super) fn project_ui_execution_detail(
         UiReferenceArrays {
             chunk_references,
             prepared_segment_references,
+            document_window_references,
             technical_fact_references,
             entity_references,
             relation_references,
@@ -298,6 +312,7 @@ pub(super) fn project_ui_execution_detail(
         response_turn,
         chunk_references: projection.chunk_references,
         prepared_segment_references: projection.prepared_segment_references,
+        document_window_references: projection.document_window_references,
         technical_fact_references: projection.technical_fact_references,
         entity_references: projection.entity_references,
         relation_references: projection.relation_references,

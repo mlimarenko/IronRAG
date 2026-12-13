@@ -1,11 +1,8 @@
 import type { AdminLibraryPageResponse, CatalogLibraryResponse } from '@/shared/api/generated'
-import { formatCost } from '@/shared/format'
-import {
-  adaptAdminLibrariesPage,
-  adaptLibrarySettings,
-  buildWebIngestFilter,
-  parsePatternLine,
-} from './librariesAdapter'
+import i18n from '@/shared/i18n'
+import { formatCost, formatUnpricedCalls } from '@/shared/format'
+import { ruleText, validateWebRules } from '@/shared/lib/webIngestPatterns'
+import { adaptAdminLibrariesPage, adaptLibrarySettings } from './librariesAdapter'
 
 const library: CatalogLibraryResponse = {
   id: 'lib-1',
@@ -59,6 +56,7 @@ describe('libraries adapter', () => {
           displayName: 'Manuals',
           lifecycleState: 'active',
           includeDocumentHintInMcpAnswers: true,
+          documentCount: 17,
           queuedJobCount: 9,
           ingestionReadiness: { ready: true, missingBindingPurposes: [] },
           workspace: { id: 'ws-1', slug: 'main', displayName: 'Main' },
@@ -68,8 +66,11 @@ describe('libraries adapter', () => {
       facets: { activeCount: 1, readyCount: 1, workspaceCount: 1 },
     }
 
-    expect(adaptAdminLibrariesPage(response).items[0]?.costSummary).toBeNull()
-    expect(adaptAdminLibrariesPage(response).items[0]?.queuedJobCount).toBe(9)
+    expect(adaptAdminLibrariesPage(response).items[0]).toMatchObject({
+      costSummary: null,
+      documentCount: 17,
+      queuedJobCount: 9,
+    })
   })
 
   it('formats partial and unknown coverage explicitly', () => {
@@ -84,71 +85,38 @@ describe('libraries adapter', () => {
           unpricedProviderCallCount: 3,
         },
         'Cost unknown',
-        'unpriced calls',
+        (count) => formatUnpricedCalls(count, i18n.getFixedT('en'), 'en'),
         'en',
       ),
     ).toContain('3 unpriced calls')
-    expect(formatCost(null, 'Cost unknown', 'unpriced calls', 'en')).toBe('Cost unknown')
+    expect(
+      formatCost(
+        null,
+        'Cost unknown',
+        (count) => formatUnpricedCalls(count, i18n.getFixedT('en'), 'en'),
+        'en',
+      ),
+    ).toBe('Cost unknown')
   })
 
   it('adapts settings and preserves pattern provenance on an unchanged rule', () => {
     const draft = adaptLibrarySettings(library, library.retrievalConfig)
-    const filter = buildWebIngestFilter(
-      draft.crawlAllowPatterns,
-      draft.crawlBlockPatterns,
-      library.webIngestPolicy.crawlFilter,
-    )
+    const policy = draft.webIngestPolicy
+    const { rules } = validateWebRules(ruleText(policy), policy, true)
 
     expect(draft).not.toHaveProperty('recognitionEngine')
-    expect(draft.chunkingTemplate).toBe('naive')
-    expect(filter.allowPatterns[0]?.source).toBe('import')
+    expect(draft).not.toHaveProperty('chunkingTemplate')
+    expect(rules?.crawlFilter.allowPatterns[0]?.source).toBe('import')
   })
 
   it('rejects unsupported pattern kinds', () => {
-    expect(() =>
-      buildWebIngestFilter('regex:^/private', '', {
-        allowPatterns: [],
-        blockPatterns: [],
-      }),
-    ).toThrow('regex is not a supported pattern kind')
-  })
-})
-
-describe('parsePatternLine', () => {
-  it('infers the kind when the line does not name one', () => {
-    expect(parsePatternLine('https://docs.example.test/a')).toEqual({
-      kind: 'url_prefix',
-      value: 'https://docs.example.test/a',
-    })
-    expect(parsePatternLine('/manuals')).toEqual({ kind: 'path_prefix', value: '/manuals' })
-    expect(parsePatternLine('**/*.pdf')).toEqual({ kind: 'glob', value: '**/*.pdf' })
-  })
-
-  it('reads an explicit kind but never mistakes a URL scheme for one', () => {
-    expect(parsePatternLine('glob: **/*.md')).toEqual({ kind: 'glob', value: '**/*.md' })
-    expect(parsePatternLine('http://a.test/x')).toEqual({
-      kind: 'url_prefix',
-      value: 'http://a.test/x',
-    })
-  })
-
-  it('rejects an unsupported kind', () => {
-    expect(() => parsePatternLine('regex:^/private')).toThrow(/not a supported pattern kind/)
-  })
-
-  it('rejects an empty value', () => {
-    expect(() => parsePatternLine('glob:   ')).toThrow(/value is empty/)
-  })
-
-  it('rejects a value beyond the length ceiling', () => {
-    expect(() => parsePatternLine(`glob:${'a'.repeat(2049)}`)).toThrow(/longer than 2048/)
-  })
-
-  it('demands a leading slash from a path prefix', () => {
-    expect(() => parsePatternLine('path_prefix:manuals')).toThrow(/must start with \//)
-  })
-
-  it('demands an absolute URL from a url prefix', () => {
-    expect(() => parsePatternLine('url_prefix:not-a-url')).toThrow(/must be an absolute URL/)
+    const policy = library.webIngestPolicy
+    const { rules, errors } = validateWebRules(
+      { ...ruleText(policy), crawlAllow: 'regex:^/private' },
+      policy,
+      true,
+    )
+    expect(rules).toBeNull()
+    expect(errors.crawlAllow).toMatchObject({ code: 'kind', line: 1 })
   })
 })

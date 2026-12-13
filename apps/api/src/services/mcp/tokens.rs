@@ -1,8 +1,8 @@
 //! Read-continuation tokens for the `read_document` MCP tool: encoding a
 //! resumable `(document, run, offset, window)` cursor into an opaque,
 //! token-bound-proofed string, and normalizing an incoming request (either
-//! a fresh `documentId`/offset pair, or a continuation token) into one
-//! shape the tool handler consumes.
+//! a fresh document read, or a continuation token) into one shape the
+//! tool handler consumes.
 //!
 //! Split out of the former `services/mcp/support.rs` god-file (plan
 //! §6.4): this domain has exactly one caller,
@@ -73,6 +73,11 @@ pub(crate) fn normalize_read_request(
                 "continuation document does not match",
             ));
         }
+        if request.expected_revision_id.is_some_and(|revision_id| revision_id != payload.run_id) {
+            return Err(ApiError::invalid_continuation_token(
+                "continuation revision does not match",
+            ));
+        }
         return Ok(NormalizedReadRequest {
             document_id: payload.document_id,
             expected_revision_id: Some(payload.run_id),
@@ -90,7 +95,7 @@ pub(crate) fn normalize_read_request(
 
     Ok(NormalizedReadRequest {
         document_id,
-        expected_revision_id: None,
+        expected_revision_id: request.expected_revision_id,
         read_mode,
         start_offset: request.start_offset.unwrap_or(0),
         window_chars,

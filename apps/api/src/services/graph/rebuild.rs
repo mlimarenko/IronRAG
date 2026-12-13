@@ -28,6 +28,7 @@ use crate::{
     infra::repositories::{
         self, ChunkRow, DocumentRow, RuntimeGraphSnapshotRow, content_chunk_repository,
         content_document_head_repository, content_document_repository, content_revision_repository,
+        runtime_graph_repository::RuntimeGraphRebuildCoordination,
     },
     services::{
         graph::backfill::{
@@ -49,6 +50,7 @@ use crate::{
             GraphProjectionOutcome, GraphProjectionScope, admit_topology_preparation,
             next_projection_version, project_rebuild_normalized_graph_with_connection,
         },
+        graph::service::GraphRebuildRecovery,
         graph::summary::PendingGraphSummaryRefresh,
         ingest::cancellation::ensure_not_cancelled,
     },
@@ -74,15 +76,16 @@ enum RebuildTransactionOutcome {
 pub(crate) async fn rebuild_library_graph(
     state: &AppState,
     library_id: Uuid,
-    recovery_policy: super::service::GraphRebuildRecovery,
+    recovery_policy: GraphRebuildRecovery,
 ) -> Result<GraphProjectionOutcome, GraphServiceError> {
+    let coordination = match recovery_policy {
+        GraphRebuildRecovery::DerivedOnly(coordination) => coordination,
+        GraphRebuildRecovery::AdmitReextraction => RuntimeGraphRebuildCoordination::Optimistic,
+    };
     let mut guard = match repositories::acquire_runtime_library_graph_rebuild_guard(
         &state.persistence.postgres,
         library_id,
-        match recovery_policy {
-            super::service::GraphRebuildRecovery::DerivedOnlyWithWriterFence { deadline } => repositories::runtime_graph_repository::RuntimeGraphRebuildCoordination::FenceWriters { deadline },
-            super::service::GraphRebuildRecovery::DerivedOnly | super::service::GraphRebuildRecovery::AdmitReextraction => repositories::runtime_graph_repository::RuntimeGraphRebuildCoordination::Optimistic,
-        },
+        coordination,
     )
     .await
     .context("failed to acquire atomic runtime graph rebuild guard")?
@@ -98,10 +101,9 @@ pub(crate) async fn rebuild_library_graph(
         }
     };
 
-    let transaction_result =
-        rebuild_library_graph_in_transaction(state, library_id, guard.connection()).await;
-    match transaction_result {
-        Ok(RebuildTransactionOutcome::Published(outcome)) => {
+    let transaction_result = async {
+        let result = rebuild_library_graph_in_transaction(state, library_id, guard.connection()).await?;
+        if matches!(result, RebuildTransactionOutcome::Published(_)) {
             let published = repositories::get_runtime_graph_snapshot_with_executor(
                 &mut *guard.connection(),
                 library_id,
@@ -115,11 +117,17 @@ pub(crate) async fn rebuild_library_graph(
             )
             .await?
             {
-                guard.rollback().await.context("roll back unpublished rebuilt graph")?;
                 return Err(GraphServiceError::PersistenceIntegrity {
                     message: "rebuilt graph does not match its published sources and topology".to_owned(),
                 });
             }
+            // Validate the full evidence set before taking the catalog write lock.
+            guard.advance_source_truth().await?;
+        }
+        Ok(result)
+    }.await;
+    match transaction_result {
+        Ok(RebuildTransactionOutcome::Published(outcome)) => {
             guard.commit().await.context("failed to commit atomic runtime graph rebuild")?;
             admit_topology_preparation(state, library_id).await;
             Ok(outcome)
@@ -127,9 +135,8 @@ pub(crate) async fn rebuild_library_graph(
         Ok(RebuildTransactionOutcome::CoverageRejected(failure)) => {
             guard.rollback().await.context("failed to roll back rejected runtime graph rebuild")?;
             let recovery = match recovery_policy {
-                super::service::GraphRebuildRecovery::DerivedOnly
-                | super::service::GraphRebuildRecovery::DerivedOnlyWithWriterFence { .. } => None,
-                super::service::GraphRebuildRecovery::AdmitReextraction => Some(
+                GraphRebuildRecovery::DerivedOnly(_) => None,
+                GraphRebuildRecovery::AdmitReextraction => Some(
                     enqueue_graph_reextract_jobs(state, library_id, &failure.recovery_candidates)
                         .await,
                 ),

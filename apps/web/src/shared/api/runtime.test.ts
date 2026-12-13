@@ -8,11 +8,22 @@ import {
   isDeniedQueryError,
   ResponseContractError,
   getApiProblem,
+  readApiErrorBody,
   retryContractViolation,
   unwrap,
   validateQueryResponse,
 } from './runtime'
 import { createClient, createConfig } from './generated/client'
+import { listIngestQueueQueryKey } from './generated/@tanstack/react-query.gen'
+
+describe('generated query keys', () => {
+  it('distinguishes an explicit same-origin base URL from the client default', () => {
+    const client = createClient(createConfig({ baseUrl: 'https://example.test' }))
+
+    expect(listIngestQueueQueryKey({ client })[0].baseUrl).toBe('https://example.test')
+    expect(listIngestQueueQueryKey({ client, baseUrl: '' })[0].baseUrl).toBe('')
+  })
+})
 
 describe('validated query responses', () => {
   it('keeps malformed data out of the cache and recovers with the original wire value', async () => {
@@ -266,6 +277,29 @@ describe('query denial', () => {
   })
 })
 
+describe('readApiErrorBody', () => {
+  it('keeps problem extensions and uses the HTTP status', async () => {
+    const problem = {
+      code: 'duplicate_content',
+      title: 'Duplicate Content',
+      detail: 'Document already exists',
+      type: 'https://example.test/problems/duplicate-content',
+      request_id: 'request-1',
+      existingDocumentId: 'document-1',
+    }
+    const response = Response.json({ ...problem, status: 400 }, { status: 409 })
+    await expect(readApiErrorBody(response)).resolves.toEqual({ ...problem, status: 409 })
+  })
+
+  it('discards invalid problem fields without dropping extensions', async () => {
+    const response = Response.json(
+      { code: 123, detail: {}, title: [], type: false, request_id: 1, remaining: 0 },
+      { status: 503 },
+    )
+    await expect(readApiErrorBody(response)).resolves.toEqual({ status: 503, remaining: 0 })
+  })
+})
+
 describe('unwrap', () => {
   it('preserves an Error message from a generated-client failure', () => {
     expect(() => unwrap({ error: new Error('transport unavailable') })).toThrow(
@@ -281,7 +315,7 @@ describe('unwrap', () => {
           code: 'invalid_request',
           title: 'Bad Request',
           type: 'https://example.test/problems/invalid-request',
-          requestId: 'request-1',
+          request_id: 'request-1',
           existingDocumentId: 'document-1',
           status: 400,
         },
@@ -296,7 +330,7 @@ describe('unwrap', () => {
         code: 'invalid_request',
         title: 'Bad Request',
         type: 'https://example.test/problems/invalid-request',
-        requestId: 'request-1',
+        request_id: 'request-1',
         existingDocumentId: 'document-1',
         status: 400,
       })

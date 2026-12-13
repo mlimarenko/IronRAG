@@ -13,12 +13,17 @@ import { ResponseContractError } from '@/shared/api'
 import {
   gridFacetKey,
   gridFacetValue,
+  GridRowOpen,
+  numberFacet,
+  parseGridFilters,
+  textFacet,
   type GridColumn,
   type GridState,
   type GridValue,
 } from '@/shared/data-grid'
 import { humanizeDocumentFailure, humanizeDocumentStage } from '@/shared/lib/document-processing'
 import { humanizeToken, queueStateLabel } from '@/shared/lib/enumLabels'
+import { Tooltip } from '@/shared/Tooltip'
 import { Badge, Progress } from '@/shared/ui'
 import { screenPhase } from '@/shared/lib/screenPhase'
 
@@ -275,62 +280,14 @@ export function queueScreenPhase(
   })
 }
 
-/**
- * The online data columns of the queue table. Ids are the row's own field
- * names (`queuePosition`, `documentName`, `libraryName`, `currentStage`,
- * `queueState`, `progressPercent`, `attemptNumber`) so a column id is at once
- * the sort/filter key, the facet column and the row field a reader points at.
- */
-const QUEUE_GRID_COLUMNS = [
-  'queue_position',
-  'document_name',
-  'library_name',
-  'current_stage',
-  'queue_state',
-  'progress_percent',
-  'attempt_number',
-] as const
-
-const GRID_COLUMN_IDS = new Set<string>(QUEUE_GRID_COLUMNS)
-
-function isFilterKey(key: string): boolean {
-  try {
-    gridFacetValue(key)
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
- * Decode the `filters` URL parameter. One JSON object per grid keeps a null
- * bucket and a value containing a separator intact; a comma-joined raw
- * encoding would lose both. Invalid JSON yields no filters; unknown columns and
- * malformed typed keys are ignored.
- */
-export function parseQueueFilters(raw: string | null | undefined): GridState['filters'] {
-  if (!raw) return {}
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return {}
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-  const filters: GridState['filters'] = {}
-  for (const [columnId, keys] of Object.entries(parsed as Record<string, unknown>)) {
-    if (!GRID_COLUMN_IDS.has(columnId) || !Array.isArray(keys)) continue
-    const valid = keys.filter((key): key is string => typeof key === 'string' && isFilterKey(key))
-    if (valid.length > 0) filters[columnId] = valid
-  }
-  return filters
-}
-
-/** Encode the grid filters for the URL; null when nothing is selected. */
-export function serializeQueueFilters(filters: GridState['filters']): string | null {
-  const entries = Object.entries(filters).filter(([, keys]) => keys.length > 0)
-  if (entries.length === 0) return null
-  return JSON.stringify(Object.fromEntries(entries))
+export const queueFacetDecoders = {
+  queue_position: numberFacet,
+  document_name: textFacet,
+  library_name: textFacet,
+  current_stage: textFacet,
+  queue_state: textFacet,
+  progress_percent: numberFacet,
+  attempt_number: numberFacet,
 }
 
 /**
@@ -343,20 +300,11 @@ export function queueFiltersFromUrl(
   status: QueueStateFilter,
   filtersParam: string | null | undefined,
 ): GridState['filters'] {
-  const filters = parseQueueFilters(filtersParam)
+  const filters = parseGridFilters(filtersParam, queueFacetDecoders)
   if (!filters.queue_state && status !== 'all') {
     filters.queue_state = queueBucketKeys(status)
   }
   return filters
-}
-
-/** Decode the `sort` URL parameter into a grid sort, or null. */
-export function parseQueueSort(raw: string | null | undefined): GridState['sort'] {
-  if (!raw) return null
-  const [columnId, direction] = raw.split(':')
-  if (!columnId || (direction !== 'asc' && direction !== 'desc')) return null
-  if (!GRID_COLUMN_IDS.has(columnId)) return null
-  return { columnId, direction }
 }
 
 export interface QueueGridColumnOptions {
@@ -400,19 +348,12 @@ export function queueGridColumns({ t, onOpen }: QueueGridColumnOptions): GridCol
       label: t('documents.name'),
       value: (item) => item.documentName,
       cell: (item) => (
-        <button
-          type="button"
-          className="table-link queue-row-open"
-          // The row toggles selection; opening the inspector is a distinct
-          // action and must not also select.
-          onClick={(event) => {
-            event.stopPropagation()
-            onOpen(item)
-          }}
-        >
-          <strong>{item.documentName}</strong>
-          <small>{humanizeToken(item.jobKind)}</small>
-        </button>
+        <GridRowOpen onOpen={() => onOpen(item)}>
+          <span className="cell-title">
+            <strong>{item.documentName}</strong>
+            <small>{humanizeToken(item.jobKind)}</small>
+          </span>
+        </GridRowOpen>
       ),
       searchText: (item) => `${item.documentName} ${humanizeToken(item.jobKind)}`,
     },
@@ -450,9 +391,9 @@ export function queueGridColumns({ t, onOpen }: QueueGridColumnOptions): GridCol
             <Badge tone={item.queueState}>{queueStateLabel(item.queueState, t)}</Badge>
             {item.hasStaleQueueLease ? <Badge tone="warning">{t('admin.staleLease')}</Badge> : null}
             {failure ? (
-              <small className="failure-text" title={item.failureCode ?? ''}>
-                {failure}
-              </small>
+              <Tooltip content={item.failureCode ?? ''}>
+                <small className="failure-text">{failure}</small>
+              </Tooltip>
             ) : null}
           </div>
         )

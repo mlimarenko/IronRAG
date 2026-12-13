@@ -41,7 +41,7 @@ impl BootstrapStackFixture {
         let mut settings =
             Settings::from_env().context("failed to load settings for bootstrap-stack test")?;
         let temp_database =
-            TempPostgresDatabase::create(&settings.database_url, "bootstrap_stack").await?;
+            TempPostgresDatabase::create_empty(&settings.database_url, "bootstrap_stack").await?;
         settings.database_url = temp_database.database_url.clone();
         settings.destructive_fresh_bootstrap_required = true;
         settings.credential_master_key =

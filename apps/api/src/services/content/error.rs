@@ -92,7 +92,6 @@ impl From<ApiError> for ContentServiceError {
             | ApiError::StaleRevision(message)
             | ApiError::ConflictingMutation(message)
             | ApiError::IdempotencyConflict(message)
-            | ApiError::MissingPrice(message)
             | ApiError::KnowledgeNotReady(message)
             | ApiError::GraphWriteContention(message)
             | ApiError::GraphPersistenceIntegrity(message)

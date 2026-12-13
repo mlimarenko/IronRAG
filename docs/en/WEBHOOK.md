@@ -1,98 +1,52 @@
-<div align="center">
+# Outbound webhooks
 
-# IronRAG Webhooks
+IronRAG sends a signed HTTP POST when it publishes a revision or deletes a
+document. To import events from another system, use a
+[connector](../../connectors/README.md) or the [document API](./PIPELINE.md).
 
-### Outbound webhooks: broadcast revision-ready and document-deleted events to subscribers
+## Create a subscription
 
-[Overview](./README.md) | [Webhooks (RU)](../ru/WEBHOOK.md) | [Credential encryption](./CREDENTIAL-ENCRYPTION.md) | [MCP](./MCP.md) | [IAM](./IAM.md) | [CLI](./CLI.md)
+You need `workspace_admin` in the workspace. This example subscribes to all
+its libraries (`libraryId: null`):
 
-</div>
-
-## Overview
-
-IronRAG sends outbound webhooks to notify external systems about state changes. Inbound processing of vendor events (Confluence, MediaWiki, Notion, etc.) is the responsibility of an external middleware layer that calls IronRAG's existing upload/replace/delete HTTP API directly.
-
-**Outbound** — `webhook_subscription` registers HTTP(S) endpoints that receive HMAC-signed events about IronRAG state changes (`revision.ready`, `document.deleted`). Delivery is durable: every send is an `ingest_job` with `job_kind=webhook_delivery`, and the existing worker pool handles lease/heartbeat/retry semantics. Failures are retried with exponential backoff up to 8 attempts (maximum delay 128 minutes), then marked `abandoned`.
-
-## Subscription model
-
-`webhook_subscription` rows describe HTTP destinations that receive IronRAG events.
-
-```
-POST /v1/webhooks/workspaces/<workspace_uuid>/subscriptions
-Authorization: Bearer <api-token with workspace_admin>
+```http
+POST /v1/webhooks/workspaces/{workspaceId}/subscriptions
 Content-Type: application/json
 
 {
-  "libraryId": "<uuid or null for workspace-wide>",
-  "displayName": "Downstream index",
+  "libraryId": null,
+  "displayName": "Search index",
   "targetUrl": "https://hooks.example.com/ironrag-events",
-  "secret": "<at least 32 bytes of random material>",
-  "eventTypes": ["revision.ready", "document.deleted"],
-  "customHeaders": {
-    "Authorization": "Bearer <receiver-token>"
-  }
+  "secret": "<signing key from protected storage>",
+  "eventTypes": ["revision.ready", "document.deleted"]
 }
 ```
 
-| Field | Notes |
-|-------|-------|
-| Path `workspace_uuid` | Scope. Only events from this workspace are dispatched |
-| `libraryId` | Optional. If set, only events from this library; null = all libraries in the workspace |
-| `eventTypes` | Non-empty array of 1–8 distinct supported event names |
-| `secret` | HMAC-SHA256 key for outgoing signatures |
-| `customHeaders` | Up to 32 validated string headers, encrypted at rest. Hop-by-hop, body-framing, signature, and trace-context headers are reserved |
-| `active` | Defaults to `true`; set `false` to pause |
+Use a library UUID for a single library. Supply an HMAC-SHA256 key of at
+least 32 bytes and 1 to 8 distinct supported event names. `customHeaders`
+accepts up to 32 string headers. Transport, signature and tracing headers
+are reserved. IronRAG [encrypts the key and header values](./CREDENTIAL-ENCRYPTION.md).
 
-Each workspace supports at most 100 active subscriptions. A workspace-scoped database trigger serializes create/reactivation at the
-transaction boundary, so concurrent requests share the same fanout bound;
-inactive subscriptions do not consume it. Active and inactive rows combined are
-limited to 1,000 per workspace. IronRAG never silently age-purges inactive
-subscriptions because their delivery rows are operational audit evidence;
-delete inactive subscriptions explicitly before creating more.
+New subscriptions are active. A workspace can have 100 active subscriptions
+and 1000 total. Inactive subscriptions are not automatically deleted.
 
-CRUD endpoints:
+| Action | Request |
+| --- | --- |
+| List subscriptions | `GET /v1/webhooks/workspaces/{workspaceId}/subscriptions` |
+| Read settings | `GET /v1/webhooks/subscriptions/{subscriptionId}` |
+| Update or pause (`active: false`) | `PATCH /v1/webhooks/subscriptions/{subscriptionId}` |
+| Inspect attempts | `GET /v1/webhooks/subscriptions/{subscriptionId}/attempts` |
+| Delete | `DELETE /v1/webhooks/subscriptions/{subscriptionId}` |
 
-- `GET    /v1/webhooks/workspaces/{workspaceId}/subscriptions`
-- `GET    /v1/webhooks/subscriptions/{subscriptionId}`
-- `POST   /v1/webhooks/workspaces/{workspaceId}/subscriptions`
-- `PATCH  /v1/webhooks/subscriptions/{subscriptionId}`
-- `DELETE /v1/webhooks/subscriptions/{subscriptionId}`
-- `GET    /v1/webhooks/subscriptions/{subscriptionId}/attempts`
+Lists return `items`. Pass `cursor=<nextCursor>` unchanged for the next page.
+Subscriptions are oldest first (default 100), attempts newest first (200).
+Both cap `limit` at 200. Missing and inaccessible subscriptions return `404`.
 
-Both list endpoints use bounded `(createdAt, id)` keyset pagination and return
-an object with `items` and, when another page exists, opaque `nextCursor`.
-Subscription pages default to 100 items; delivery-attempt pages default to 200;
-both clamp `limit` to 200. To continue, pass `cursor=<nextCursor>` unchanged.
-Subscriptions retain oldest-first ordering; attempts retain newest-first
-ordering. Management projections never load signing secrets,
-custom-header ciphertext, signed event payloads, response bodies, queue job
-identifiers, or delivery lease tokens.
+## Receive an event
 
-Global subscription UUID routes are filtered by the caller's authorized
-workspace scope in SQL. A missing subscription and a subscription in another
-tenant both return the same `404`, including GET, PATCH, DELETE, and the attempt
-list, so UUIDs cannot be used for tenant enumeration.
-
-`DELETE` returns `204` only after no claimed delivery owner remains. If a POST
-is already owned, the first call durably tombstones the subscription and returns
-`202 Accepted`; retry the same DELETE until it returns `204`. A tombstoned
-subscription cannot be reactivated through PATCH. Lease age alone is not proof
-that an external HTTP side effect has stopped.
-
-Delivery is at least once: a worker can lose its database lease after the
-remote endpoint accepted a POST but before the result was persisted. Receivers
-must deduplicate idempotently by `X-IronRAG-Event-Id` (the same value as
-`event_id` in the body). Database lease tokens fence stale result writes; they
-cannot make an external HTTP side effect exactly once. A crashed draining owner
-therefore requires the explicit operator command
-`ironrag-maintenance repair webhook-delivery-abandon --subscription <uuid> --acknowledge-duplicate-delivery-risk`; ordinary DELETE never infers acknowledgement from lease age.
-
-## Event catalog
-
-### `revision.ready`
-
-Fired after the ingest pipeline finishes a revision and promotes it to readable. Sent for every successful upload, replace, append, or edit.
+`revision.ready` means a revision became readable. A `publication_withheld`
+outcome does not produce this event. Check vector and graph
+[readiness separately](./PIPELINE.md).
 
 ```json
 {
@@ -106,190 +60,106 @@ Fired after the ingest pipeline finishes a revision and promotes it to readable.
 }
 ```
 
-### `document.deleted`
+`document.deleted` becomes eligible for delivery after the deletion commits.
+It has the same fields except `revision_id`. Its `event_id` is
+`document.deleted:<document_uuid>:<deleted_at_unix_microseconds>`.
 
-Recorded atomically with the persisted soft-delete transition and becomes
-eligible for delivery only after that transaction commits. Projection cleanup
-is independent and cannot make the durable lifecycle event disappear.
-
-```json
-{
-  "event_type": "document.deleted",
-  "event_id": "document.deleted:<document_uuid>:<deleted_at_unix_microseconds>",
-  "occurred_at": "2026-04-25T12:32:10Z",
-  "workspace_id": "<uuid>",
-  "library_id": "<uuid>",
-  "document_id": "<uuid>"
-}
-```
-
-## Outgoing signature scheme
-
-Every outbound POST carries:
-
-```
+```http
 Content-Type: application/json
 X-Ironrag-Signature: t=<unix_seconds>,v1=<hex_hmac_sha256>
 X-Ironrag-Event-Type: revision.ready
 X-Ironrag-Event-Id: revision.ready:<uuid>
 ```
 
-Plus any `customHeaders` configured on the subscription.
+### Verify the signature
 
-The raw signed body is the flat JSON object shown in the event catalog. IronRAG
-overwrites `event_type`, `event_id`, `occurred_at`, `workspace_id`, and
-`library_id` with persisted metadata before enqueueing, so a producer
-payload cannot spoof routing or deduplication fields.
-
-The signature input is `<ts_unix_seconds>.<raw body bytes>` — the `.` is literal. The HMAC key is `subscription.secret`.
-
-### Verifying received events (receiver side)
+Verify **before parsing JSON**. Sign the timestamp in seconds, a literal `.`
+and the original bytes. Reject deliveries outside a five-minute window.
 
 ```python
-import hmac, hashlib, time
+import hashlib
+import hmac
+import re
+import time
 
-def verify(secret: bytes, header: str, body: bytes, window_seconds: int = 300) -> bool:
-    try:
-        parts = dict(p.split("=", 1) for p in header.split(","))
-        ts = int(parts["t"])
-        received_mac = parts["v1"]
-    except (KeyError, ValueError):
+def verify(secret: bytes, header: str, body: bytes) -> bool:
+    match = re.fullmatch(r"t=([0-9]{1,12}),v1=([0-9a-f]{64})", header)
+    if not match:
         return False
-    if abs(time.time() - ts) > window_seconds:
-        return False  # replay window exceeded
-    expected = hmac.new(secret, f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, received_mac)
+    timestamp, signature = match.groups()
+    if abs(time.time() - int(timestamp)) > 300:
+        return False
+    message = timestamp.encode("ascii") + b"." + body
+    expected = hmac.new(secret, message, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
 ```
 
-**Do not re-serialize the body** between receiving and verifying; bytes must match exactly.
+The same POST can arrive more than once. Deduplicate using the signed
+`event_id`, which matches `X-Ironrag-Event-Id`. Acknowledge an already
+processed event with a successful status.
 
-## Retry policy
+| Receiver outcome | IronRAG action |
+| --- | --- |
+| HTTP 2xx | Mark `delivered` |
+| HTTP 408, 429, 5xx, network error or timeout | Retry after 2, 4, 8, 16, 32, 64 and 128 minutes. Mark `abandoned` after the eighth failure |
+| Any other status, including 3xx and other 4xx | Mark `failed` without retrying |
 
-| Outcome | Behaviour |
-|---------|-----------|
-| HTTP 2xx | Delivery marked `delivered`, `delivered_at` set |
-| HTTP 5xx, 429, network/timeout | `attempt_number++`; attempts 1–7 schedule delays of 2, 4, 8, 16, 32, 64, and 128 minutes. Attempt 8 → `abandoned` |
-| HTTP 4xx (other) | Marked `failed`, no retry |
+## Delete a subscription or library
 
-Replay protection: receivers SHOULD reject deliveries whose `t=` is outside ±5 minutes of their clock.
+If a delivery is in progress, subscription `DELETE` returns `202`. Retry the
+same request until it returns `204`. `PATCH` cannot reactivate it. If the
+worker crashed, check the outcome with the receiver. An expired lease does
+not prove that the request failed to arrive. Only after checking and
+accounting for duplicate delivery risk, use
+`ironrag-maintenance repair webhook-delivery-abandon --subscription <uuid> --acknowledge-duplicate-delivery-risk`.
 
-## Catalog deletion safety contract
+The following block library and workspace deletion:
 
-Library and workspace deletion are fail-closed around durable webhook work. A library delete
-locks its `catalog_library` row. A workspace delete locks the `catalog_workspace` row and every
-child library row. The transaction then refuses to delete while either of these conditions is
-true anywhere in the deletion scope:
+- `webhook_lifecycle_outbox` events in `pending`, `dispatching` or `dead_letter`;
+- `webhook_delivery` jobs in any state except `completed` and `canceled`;
+- `pending`, `delivering` or retryable `failed` attempts without an active job.
 
-- a `webhook_lifecycle_outbox` row in scope is `pending`, `dispatching`, or
-  `dead_letter`; explicit terminal states `dispatched` and `resolved` do not
-  block deletion; or
-- a `webhook_delivery` ingest job in scope is `queued`, `leased`, `paused`, or `failed`; or
-- a delivery attempt is still `pending`/`delivering`, or is retryable `failed`,
-  but has no matching active queue job.
-
-Only after those rows are drained does the same transaction perform the catalog delete. The parent
-locks also fence concurrent FK-backed library/outbox/job inserts: an insert cannot slip between the
-guard and the cascading delete and silently erase an event. A blocked execution maps to a typed
-catalog conflict (`409` on synchronous surfaces). The REST catalog delete route is admitted
-asynchronously with `202`; if work becomes blocked before its worker executes, the async operation finishes as
-failed and deletion can be retried after the outbox/job is drained. In particular, a
-`dead_letter` event requires an explicit operator choice and is never discarded merely by deleting
-its library or workspace. A `resolved` row is non-blocking, while its redacted global audit event
-survives the subsequent catalog cascade.
-
-For the current `ingest_queue_state` enum, only `completed` and `canceled` webhook-delivery jobs
-are non-blocking. `abandoned` is a delivery-attempt state, not an ingest-job queue state. Any future
-or otherwise unrecognized queue state is treated as unresolved and blocks deletion by default.
+Synchronous conflicts return `409`. If the REST API already accepted deletion
+(`202`), check the operation result. A blocker causes `failed`. Finish delivery
+or settle the queue before retrying deletion. `abandoned` describes an attempt,
+not a job.
 
 ## Lifecycle outbox dead-letter operations
 
-Use the bounded maintenance audit instead of querying secret-bearing webhook tables directly:
+Inspect events without reading secrets or payloads:
 
-```bash
-ironrag-maintenance audit webhook-outbox --state dead-letter --limit 100
-ironrag-maintenance audit webhook-outbox --state dead-letter --library <library-uuid> --json
+```sh
+ironrag-maintenance audit webhook-outbox --state dead-letter --limit 100 --json
 ```
 
-Valid state filters are `pending`, `dispatching`, `dispatched`, `dead-letter`, and `resolved`; the default is
-`dead-letter`, and the command rejects limits outside `1..=500`. Output is deliberately limited to
-outbox identity, event type, workspace/library scope, state/attempt counters, typed failure and
-resolution reason codes, and timestamps. It
-never emits event payloads, event IDs, endpoint URLs, signing secrets, custom headers, lease
-identities/tokens, or raw failure text.
+States are `pending`, `dispatching`, `dispatched`, `dead-letter` (default)
+and `resolved`. Use `--library <uuid>` to filter and `--limit` from 1 to 500.
+When `has_more=true`, keep the filters and pass both cursor values:
+`--before-created-at <next_cursor.created_at> --before-id <next_cursor.id>`.
 
-When another page exists, JSON includes `has_more=true` and a `next_cursor` object; human output
-prints the exact continuation flags. Continue with both keyset components and the same filters:
+If delivery is still required, fix the cause and return the specific UUID
+from `dead_letter` to `pending`:
 
-```bash
-ironrag-maintenance audit webhook-outbox --state dead-letter \
-  --before-created-at <next_cursor.created_at> --before-id <next_cursor.id>
+```sh
+ironrag-maintenance repair webhook-outbox-dead-letter --outbox "$OUTBOX_ID" --json
 ```
 
-This stable keyset pagination lets operators inspect every row without unbounded reads; supplying
-only one cursor component is rejected.
+This resets attempts, error and lease fields. The worker sends the event.
+If the row is missing or its state has changed, the command leaves it alone
+and exits with a nonzero code.
 
-After diagnosing and fixing the receiver or configuration, requeue one exact outbox UUID:
+If delivery is no longer required, record the decision **without sending**:
 
-```bash
-ironrag-maintenance repair webhook-outbox-dead-letter --outbox <outbox-uuid> --json
-```
-
-This is an atomic compare-and-set from `dead_letter` to `pending`. It resets attempts, lease fields,
-raw error state, and makes the row immediately available. The command performs no HTTP request;
-the normal worker loop delivers it later. Missing rows and rows whose state changed are left
-untouched and produce a non-zero exit. Audit output includes only a stable typed `last_error_code`;
-payloads and raw transport errors are never loaded into the maintenance process.
-
-If delivery is permanently unnecessary, resolve the exact dead-letter without pretending that the
-remote endpoint received it:
-
-```bash
+```sh
 ironrag-maintenance repair webhook-outbox-dead-letter-resolve \
-  --outbox <outbox-uuid> --reason-code receiver_retired \
+  --outbox "$OUTBOX_ID" --reason-code receiver_retired \
   --acknowledge-not-delivered --json
 ```
 
-This is a separate atomic compare-and-set from `dead_letter` to `resolved`. The reason must be a
-bounded lowercase `snake_case` machine code (1–64 ASCII bytes); free-form text is rejected so the
-operator cannot accidentally persist a URL, credential, or response body. The row records
-`resolution_reason_code` and database-clock `resolved_at`, and the same statement appends a
-redacted `webhook.lifecycle_outbox.dead_letter_resolved` audit event. It never changes a
-`dispatched` row and never claims that delivery succeeded. Requeue remains the correct choice when
-delivery should still happen. The explicit `--acknowledge-not-delivered` flag is mandatory.
+Use a lowercase `snake_case` reason (1–64 ASCII bytes). This sets `resolved`
+and records `webhook.lifecycle_outbox.dead_letter_resolved` in the audit log.
+It does not confirm delivery. Neither `resolved` nor `dispatched` blocks deletion.
 
-## Image-only change detection
-
-When a PDF, DOCX, or PPTX swaps an embedded picture without changing OCR-extractable text, the existing `text_checksum` would be unchanged and the standard chunk-reuse plan would skip re-embedding. To correct this, IronRAG also computes a revision-level `image_checksum` (sorted extracted image bytes, then SHA-256). When `parent.image_checksum != new.image_checksum`, the chunk-reuse plan is bypassed and embeddings + graph extraction recompute fully for that revision. `text_checksum` semantics are preserved (text-only).
-
-## Operational notes
-
-- **Secrets** and serialized **custom header values** are stored as separate authenticated, row-bound `ironrag:enc:v3` AEAD envelopes in `webhook_subscription.secret` and `webhook_subscription.custom_headers_json`. They are decrypted only inside delivery. Each envelope authenticates its purpose, subscription UUID, and key ID. Credential encryption is mandatory and the master key is required at startup. Master-key rotation requires a three-phase overlapping keyring. Follow the complete [credential encryption runbook](./CREDENTIAL-ENCRYPTION.md); an unknown key ID or failed authentication is always fail-closed.
-- **Job queue** is shared with the ingest pipeline. `job_kind=webhook_delivery` competes with `content_mutation`, `web_discovery`, and `web_materialize_page` for worker leases. Heavy outbound load can throttle ingest; tune `IRONRAG_INGESTION_WORKER_POOL_SIZE` accordingly.
-- **Lifecycle relay lease**: the relay leases only one outbox row at a time and renews its five-minute lease every 60 seconds with a PostgreSQL-clock, token-fenced CAS. Losing the lease or the renewal query cancels the remaining recipient fanout; deterministic per-recipient dedupe makes the next owner converge safely.
-- **Observability**: every outbound attempt is recorded in `webhook_delivery_attempt` and queryable via SQL for forensics. Workers emit `tracing` spans on stage `webhook_delivery`. OTLP metrics include `ironrag.webhook.lifecycle_outbox.event_age_seconds`, `drain_duration_seconds`, `lease_conflicts`, `lease_renewals`, and `outcomes`.
-
-## Reference: outbound example
-
-IronRAG fires `revision.ready` when a document finishes ingesting. A subscriber forwards the event to a downstream search index:
-
-```python
-import hmac, hashlib, time, json, requests
-
-def verify_and_forward(secret: bytes, header: str, body: bytes):
-    # Verify IronRAG signature
-    parts = dict(p.split("=", 1) for p in header.split(","))
-    ts = int(parts["t"])
-    expected = hmac.new(secret, f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
-    assert hmac.compare_digest(expected, parts["v1"]), "bad signature"
-    assert abs(time.time() - ts) < 300, "replay window exceeded"
-
-    event = json.loads(body)
-    if event["event_type"] == "revision.ready":
-        requests.post(
-            "https://search.internal/ingest",
-            json={"document_id": event["document_id"], "library_id": event["library_id"]},
-            timeout=10,
-        )
-```
-
-For vendor inbound (Confluence page updated → IronRAG document replaced), see the external middleware project — IronRAG's upload/replace/delete API is the entry point.
+For delays, check attempts and [shared worker capacity](./CAPACITY-PLANNING.md#connections-and-concurrency).
+Metrics under `ironrag.webhook.lifecycle_outbox.` include `event_age_seconds`,
+`drain_duration_seconds`, `lease_conflicts`, `lease_renewals` and `outcomes`.

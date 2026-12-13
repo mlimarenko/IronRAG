@@ -116,7 +116,7 @@ pub struct TechnicalFactQualifier {
 pub struct TechnicalFactConflict {
     pub conflict_group_id: String,
     pub fact_kind: TechnicalFactKind,
-    #[serde(rename = "\u{63}anonicalValues")]
+    #[serde(rename = "canonicalValues")]
     pub normalized_values: Vec<String>,
     pub fact_ids: Vec<Uuid>,
 }

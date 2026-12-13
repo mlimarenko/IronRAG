@@ -43,6 +43,27 @@ pub struct RevisionReadinessUpdate<'a> {
     pub superseded_by_revision_id: Option<Uuid>,
 }
 
+impl RevisionReadinessUpdate<'static> {
+    /// A completed extraction can establish text readability. Only the stored
+    /// channel state attests to published vectors and graph data.
+    pub(crate) fn after_failure(revision: &KnowledgeRevisionRow, extract_completed: bool) -> Self {
+        let now = Utc::now();
+        let text = revision.text_state == "text_readable" || extract_completed;
+        let vectors = revision.vector_state == "ready";
+        let graph = revision.graph_state == "ready";
+        Self {
+            revision_id: revision.revision_id,
+            text_state: if text { "text_readable" } else { "failed" },
+            vector_state: if vectors { "ready" } else { "failed" },
+            graph_state: if graph { "ready" } else { "failed" },
+            text_readable_at: text.then(|| revision.text_readable_at.unwrap_or(now)),
+            vector_ready_at: vectors.then(|| revision.vector_ready_at.unwrap_or(now)),
+            graph_ready_at: graph.then(|| revision.graph_ready_at.unwrap_or(now)),
+            superseded_by_revision_id: revision.superseded_by_revision_id,
+        }
+    }
+}
+
 /// Document revision tree, structured prep, chunks, and technical facts.
 ///
 /// Owns the `knowledge_document` / `knowledge_revision` /
@@ -101,11 +122,6 @@ pub trait DocumentStore: Send + Sync {
         document: &KnowledgeDocumentRow,
         revision: &KnowledgeRevisionRow,
     ) -> anyhow::Result<IngestAttemptMutationOutcome<KnowledgeRevisionRow>>;
-    async fn update_revision_document_hint(
-        &self,
-        revision_id: Uuid,
-        document_hint: Option<&str>,
-    ) -> anyhow::Result<Option<KnowledgeRevisionRow>>;
     async fn get_revision(&self, revision_id: Uuid)
     -> anyhow::Result<Option<KnowledgeRevisionRow>>;
     async fn list_revisions_by_ids(

@@ -3,6 +3,7 @@ mod embeddings;
 mod gateway;
 mod gateway_impl;
 mod openai_compatible;
+mod openai_responses;
 mod provider;
 mod request;
 mod response;
@@ -11,6 +12,7 @@ mod types;
 
 pub(crate) use embeddings::embedding_request_parameters;
 pub use gateway::UnifiedGateway;
+pub use openai_responses::OpenAiResponsesReplay;
 pub(crate) use provider::{disable_bounded_answer_reasoning, provider_auth_header_for_binding};
 pub(crate) use request::provider_system_prompt;
 pub use types::{

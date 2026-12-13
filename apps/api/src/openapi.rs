@@ -1,12 +1,6 @@
-//! `OpenAPI` document construction (utoipa code-first).
-//!
-//! Single source of truth for the `IronRAG` HTTP contract. [`ApiDoc`] carries
-//! the shared metadata and security schemes; DTOs register via
-//! `#[derive(ToSchema)]` and handlers via `#[utoipa::path(...)]` +
-//! `OpenApiRouter::routes`. [`ApiDoc::openapi`] yields the served surface,
-//! emitted to `apps/api/contracts/openapi.gen.yaml`.
+//! [`ApiDoc`] defines the public HTTP contract. Register annotated handlers
+//! in `paths(...)` and additional schemas in `components(schemas(...))`.
 
-use utoipa::openapi::path::{Operation, PathItem};
 use utoipa::{
     Modify, OpenApi,
     openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme},
@@ -14,130 +8,8 @@ use utoipa::{
 
 const API_TITLE: &str = "IronRAG API";
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");
-const API_DESCRIPTION: &str = concat!(
-    "Public HTTP API for the IronRAG service ",
-    "(`apps/api/src/interfaces/http`). Operation paths include the `/v1` ",
-    "prefix. `servers.url` is the API origin without the `/v1` suffix.",
-);
-
-const OPERATION_PURPOSES: &[(&[&str], &str)] = &[
-    (
-        &["AiAccount"],
-        "Manages stored AI provider accounts used by runtime bindings. Use these endpoints from the admin UI or automation when registering, rotating, or listing provider secrets without exposing secret material in responses.",
-    ),
-    (
-        &["AiLibraryBinding", "Binding"],
-        "Manages library-level AI runtime bindings. A binding assigns an account and model to a purpose (embedding, query answering, graph extraction, and other AI purposes) for one library, with tuning parameters (system prompt, temperature, top-p, output token budget) stored inline.",
-    ),
-    (
-        &["AiModel", "AiProvider"],
-        "Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model.",
-    ),
-    (
-        &["Billing", "Cost", "Charges"],
-        "Reads billing and cost attribution data collected from runtime executions. Use these endpoints for dashboards, audits, and per-execution/provider-call cost inspection.",
-    ),
-    (
-        &["CatalogWorkspace", "Workspace"],
-        "Manages catalog workspaces. Workspaces group libraries, IAM scope, billing summaries, and administrative ownership boundaries.",
-    ),
-    (
-        &["CatalogLibrary", "Library"],
-        "Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness.",
-    ),
-    (
-        &["ContentWebIngest", "WebIngest"],
-        "Manages web-ingest runs. These endpoints submit seed URLs, inspect crawl/materialization results, list candidate pages, and cancel active web ingestion.",
-    ),
-    (
-        &["ContentDocument", "Document", "Chunks"],
-        "Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics.",
-    ),
-    (
-        &["IamToken", "Token"],
-        "Manages API tokens and token lifecycle. Operators use these endpoints to mint, list, revoke, or delete bearer tokens for users, services, and MCP clients.",
-    ),
-    (
-        &["IamSession", "Bootstrap", "login", "logout"],
-        "Manages browser authentication and bootstrap state. The web shell uses these endpoints for login, logout, session restore, first-admin setup, and access-label resolution.",
-    ),
-    (
-        &["Ingest", "Stage", "Job"],
-        "Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures.",
-    ),
-    (
-        &["Knowledge", "Graph", "Entity", "Relation", "ContextBundle"],
-        "Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs.",
-    ),
-    (
-        &["Runtime"],
-        "Reads runtime execution traces. Use these endpoints to inspect lifecycle state, stages, actions, policy decisions, failures, and child work for asynchronous operations.",
-    ),
-    (
-        &["Audit"],
-        "Reads immutable audit events. Security and operations teams use this endpoint to inspect who performed sensitive actions and which resources were affected.",
-    ),
-    (
-        &["Webhook"],
-        "Manages outbound webhook subscriptions and delivery attempts. External systems use these subscriptions to receive document and revision lifecycle notifications.",
-    ),
-    (
-        &["AdminLibrary"],
-        "Returns the bounded, searchable library page rendered by the administration console.",
-    ),
-    (
-        &["OpenApi"],
-        "Returns the generated OpenAPI 3.1 contract served by the running backend. Swagger UI and API clients use it as the HTTP contract source.",
-    ),
-];
-
-const PATH_USAGES: &[(&str, &str, &str)] = &[
-    (
-        "GET",
-        "/source",
-        "Call it when the UI or an integration needs the original stored source file rather than extracted text or derived metadata.",
-    ),
-    (
-        "GET",
-        "/snapshot",
-        "Call it to export a portable library archive for backup, migration, or offline inspection.",
-    ),
-    (
-        "POST",
-        "/snapshot",
-        "Call it to import a previously exported library archive into the selected library scope.",
-    ),
-    (
-        "POST",
-        "/upload",
-        "Call it for multipart or direct document uploads; ingestion continues asynchronously after the document record is accepted.",
-    ),
-    (
-        "POST",
-        "batch",
-        "Call it from bulk-action UI flows; the response describes accepted items and any per-item admission failures.",
-    ),
-    (
-        "GET",
-        "/dashboard",
-        "Call it to hydrate dashboards with one server-computed view instead of issuing many smaller requests.",
-    ),
-];
-
-const OPERATION_ID_USAGES: &[(&str, &str)] = &[
-    (
-        "list",
-        "Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.",
-    ),
-    (
-        "search",
-        "Call it when the caller has a query and needs ranked candidates before reading or drilling into a specific resource.",
-    ),
-    (
-        "get",
-        "Call it when the caller already has the resource identifier and needs the latest authorized server view.",
-    ),
-];
+const API_DESCRIPTION: &str =
+    "Paths already include `/v1`. Set `servers.url` to the API origin without that suffix.";
 
 #[derive(OpenApi)]
 #[openapi(
@@ -210,6 +82,7 @@ const OPERATION_ID_USAGES: &[(&str, &str)] = &[
         crate::interfaces::http::ingestion::get_attempt,
         crate::interfaces::http::ingestion::list_stage_events,
         crate::interfaces::http::ingestion::list_ingest_queue,
+        crate::interfaces::http::ingestion::get_ingest_activity,
         crate::interfaces::http::billing::list_provider_calls,
         crate::interfaces::http::billing::list_charges,
         crate::interfaces::http::billing::get_execution_cost,
@@ -372,174 +245,45 @@ impl Modify for ContractDocAddon {
                 HttpBuilder::new().scheme(HttpAuthScheme::Bearer).bearer_format("JWT").build(),
             ),
         );
-        describe_operations(openapi);
     }
-}
-
-fn describe_operations(openapi: &mut utoipa::openapi::OpenApi) {
-    for (path, item) in &mut openapi.paths.paths {
-        for (method, operation) in operations_mut(item) {
-            if operation.summary.as_ref().is_none_or(|summary| summary.trim().is_empty()) {
-                operation.summary = Some(operation_summary(operation));
-            }
-            if operation
-                .description
-                .as_ref()
-                .is_none_or(|description| description.trim().is_empty())
-            {
-                operation.description = Some(operation_description(path, method, operation));
-            }
-        }
-    }
-}
-
-fn operations_mut(item: &mut PathItem) -> Vec<(&'static str, &mut Operation)> {
-    let mut operations = Vec::new();
-    if let Some(operation) = item.get.as_mut() {
-        operations.push(("GET", operation));
-    }
-    if let Some(operation) = item.put.as_mut() {
-        operations.push(("PUT", operation));
-    }
-    if let Some(operation) = item.post.as_mut() {
-        operations.push(("POST", operation));
-    }
-    if let Some(operation) = item.patch.as_mut() {
-        operations.push(("PATCH", operation));
-    }
-    if let Some(operation) = item.delete.as_mut() {
-        operations.push(("DELETE", operation));
-    }
-    if let Some(operation) = item.options.as_mut() {
-        operations.push(("OPTIONS", operation));
-    }
-    if let Some(operation) = item.head.as_mut() {
-        operations.push(("HEAD", operation));
-    }
-    if let Some(operation) = item.trace.as_mut() {
-        operations.push(("TRACE", operation));
-    }
-    operations
-}
-
-fn operation_summary(operation: &Operation) -> String {
-    let operation_id = operation.operation_id.as_deref().unwrap_or("apiOperation");
-    match operation_id {
-        "getHealth" => "Check backend liveness.".to_string(),
-        "getReadiness" => "Check backend readiness.".to_string(),
-        "getVersion" => "Get running service version.".to_string(),
-        "getReleaseUpdate" => "Check for an available release update.".to_string(),
-        "getOpenApiContract" => "Download the OpenAPI contract.".to_string(),
-        _ => humanize_operation_id(operation_id),
-    }
-}
-
-fn humanize_operation_id(operation_id: &str) -> String {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    for char in operation_id.chars() {
-        if char.is_uppercase() && !current.is_empty() {
-            words.push(current);
-            current = String::new();
-        }
-        current.push(char.to_ascii_lowercase());
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    let mut summary = words.join(" ");
-    if let Some(first) = summary.get_mut(0..1) {
-        first.make_ascii_uppercase();
-    }
-    summary.push('.');
-    summary
-}
-
-fn operation_description(path: &str, method: &str, operation: &Operation) -> String {
-    let operation_id = operation.operation_id.as_deref().unwrap_or("apiOperation");
-    let tag = operation.tags.as_ref().and_then(|tags| tags.first()).map(String::as_str);
-    let purpose = operation_purpose(operation_id, tag);
-    let usage = operation_usage(path, method, operation_id, tag);
-    format!("{purpose} {usage}")
-}
-
-fn operation_purpose(operation_id: &str, tag: Option<&str>) -> &'static str {
-    OPERATION_PURPOSES
-        .iter()
-        .find(|(identifiers, _)| {
-            identifiers.iter().any(|identifier| operation_id.contains(identifier))
-        })
-        .map_or_else(|| operation_purpose_fallback(operation_id, tag), |(_, purpose)| *purpose)
-}
-
-fn operation_purpose_fallback(_operation_id: &str, tag: Option<&str>) -> &'static str {
-    if matches!(tag, Some("system")) {
-        return "Reads service health, readiness, version, or release metadata. Monitoring systems and the UI shell use these endpoints before calling heavier APIs.";
-    }
-    "Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema."
-}
-
-fn operation_usage(
-    path: &str,
-    method: &str,
-    operation_id: &str,
-    tag: Option<&str>,
-) -> &'static str {
-    if let Some((_, _, usage)) = PATH_USAGES.iter().find(|(usage_method, path_fragment, _)| {
-        method == *usage_method && path.contains(path_fragment)
-    }) {
-        return usage;
-    }
-    if let Some(usage) = operation_health_usage(path) {
-        return usage;
-    }
-    if let Some(usage) = OPERATION_ID_USAGES
-        .iter()
-        .find(|(prefix, _)| operation_id.starts_with(prefix))
-        .map(|(_, usage)| *usage)
-    {
-        return usage;
-    }
-    operation_usage_by_method(method, operation_id, tag)
-}
-
-fn operation_health_usage(path: &str) -> Option<&'static str> {
-    if path.contains("/ready") {
-        return Some(
-            "Call it from load balancers, deploy checks, and UI startup gates; it reports whether dependencies and required bootstrap state are usable.",
-        );
-    }
-    path.contains("/health").then_some(
-        "Call it for cheap liveness checks; it does not prove that downstream stores or AI bindings are ready.",
-    )
-}
-
-fn operation_usage_by_method(method: &str, operation_id: &str, tag: Option<&str>) -> &'static str {
-    if operation_id.starts_with("create") || operation_id.starts_with("post") || method == "POST" {
-        return "Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.";
-    }
-    if operation_id.starts_with("update")
-        || operation_id.starts_with("patch")
-        || matches!(method, "PUT" | "PATCH")
-    {
-        return "Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.";
-    }
-    if operation_id.starts_with("delete")
-        || operation_id.starts_with("revoke")
-        || method == "DELETE"
-    {
-        return "Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.";
-    }
-    if matches!(tag, Some("automation")) {
-        return "Call it from agents or automation clients after checking the token's visible capability set.";
-    }
-    "Use the documented parameters and request body schema to call it from the web UI, automation, or service integrations."
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiDoc, operation_purpose, operation_usage};
+    use super::ApiDoc;
     use utoipa::OpenApi;
+
+    #[test]
+    fn graph_properties_and_web_reasons_match_serialized_responses() {
+        use crate::shared::web::ingest::WebClassificationReason;
+        use ironrag_contracts::graph::GraphEdge;
+        use uuid::Uuid;
+
+        let contract = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
+        let schemas = &contract["components"]["schemas"];
+        let edge = serde_json::to_value(GraphEdge {
+            id: Uuid::nil(),
+            identity_key: "a-b".into(),
+            source: Uuid::nil(),
+            target: Uuid::nil(),
+            relation_type: "links".into(),
+            support_count: 1,
+            filtered_artifact: false,
+        })
+        .expect("graph edge serializes");
+        let schema = &schemas["GraphEdge"];
+        for key in edge.as_object().expect("graph edge object").keys() {
+            assert!(schema["properties"].get(key).is_some(), "missing GraphEdge.{key}");
+        }
+        for key in schema["required"].as_array().expect("required graph edge fields") {
+            assert!(edge.get(key.as_str().expect("field name")).is_some(), "missing {key}");
+        }
+        let reasons = schemas["WebClassificationReason"]["enum"].as_array().expect("web reasons");
+        for reason in WebClassificationReason::ALL {
+            let value = serde_json::to_value(reason).expect("web reason serializes");
+            assert!(reasons.contains(&value), "missing web classification reason {value}");
+        }
+    }
 
     #[test]
     fn visibility_contract_intent_operation_and_required_nullable_token() {
@@ -603,81 +347,6 @@ mod tests {
         let replacement = &schemas["CreateRevisionMultipartRequest"]["properties"];
         assert!(replacement.get("visibility_intent_id").is_some());
         assert!(schemas.get("AdmissionVisibilityPolicy").is_none());
-    }
-
-    #[test]
-    fn operation_purpose_preserves_precedence_and_fallbacks() {
-        let cases = [
-            ("getAiAccountLibrary", None, "Manages stored AI provider accounts"),
-            ("getContentWebIngestDocument", None, "Manages web-ingest runs"),
-            ("getIamSessionIngest", None, "Manages browser authentication"),
-            ("getKnowledgeRuntime", None, "Reads the knowledge model"),
-            ("unknownOperation", Some("system"), "Reads service health"),
-            ("unknownOperation", Some("other"), "Executes an IronRAG HTTP API operation"),
-        ];
-
-        for (operation_id, tag, expected_prefix) in cases {
-            assert!(
-                operation_purpose(operation_id, tag).starts_with(expected_prefix),
-                "unexpected purpose for {operation_id}",
-            );
-        }
-    }
-
-    #[test]
-    fn operation_usage_preserves_precedence_and_fallbacks() {
-        let cases = [
-            (
-                "/v1/items/source",
-                "GET",
-                "listItems",
-                Some("automation"),
-                "Call it when the UI or an integration needs the original stored source file",
-            ),
-            (
-                "/v1/items/snapshot",
-                "POST",
-                "createSnapshot",
-                None,
-                "Call it to import a previously exported library archive",
-            ),
-            ("/v1/ready", "GET", "listReadiness", None, "Call it from load balancers"),
-            (
-                "/v1/items",
-                "POST",
-                "listItems",
-                None,
-                "Call it for paginated or filtered table views",
-            ),
-            (
-                "/v1/items",
-                "DELETE",
-                "updateItem",
-                None,
-                "Call it to replace or partially update server-owned configuration",
-            ),
-            (
-                "/v1/items",
-                "GET",
-                "executeItem",
-                Some("automation"),
-                "Call it from agents or automation clients",
-            ),
-            (
-                "/v1/items",
-                "GET",
-                "executeItem",
-                Some("other"),
-                "Use the documented parameters and request body schema",
-            ),
-        ];
-
-        for (path, method, operation_id, tag, expected_prefix) in cases {
-            assert!(
-                operation_usage(path, method, operation_id, tag).starts_with(expected_prefix),
-                "unexpected usage for {method} {path} ({operation_id})",
-            );
-        }
     }
 
     #[test]

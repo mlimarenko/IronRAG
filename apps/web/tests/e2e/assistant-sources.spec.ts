@@ -18,6 +18,9 @@ const executionId = 'citation-execution'
 const sourceHref = '/v1/content/documents/retention-policy/source?revisionId=revision-4'
 const longTitle = 'retention-policy-revision-'.repeat(9)
 const longExcerpt = 'devicePolicyIdentifier'.repeat(11)
+const documentId = '00000000-0000-7000-8000-00000000000e'
+const revisionId = '00000000-0000-7000-8000-00000000000f'
+const canonicalExcerpt = 'Retention applies to all profiles.\n  Preserve the policy ID.'
 const evidence: AssistantEvidenceBundle = {
   answerDisposition: 'non_terminal',
   verificationState: 'partially_supported',
@@ -27,6 +30,19 @@ const evidence: AssistantEvidenceBundle = {
   technicalFactReferences: [],
   runtimeStageSummaries: [],
   verificationWarnings: [],
+  documentWindowReferences: [
+    {
+      executionId,
+      documentId,
+      revisionId,
+      documentTitle: 'Published policy excerpt',
+      sliceStartOffset: 24,
+      sliceEndOffset: 24 + Array.from(canonicalExcerpt).length,
+      excerpt: canonicalExcerpt,
+      rank: 1,
+      sourceAccess: null,
+    },
+  ],
   preparedSegmentReferences: [
     {
       blockKind: 'paragraph',
@@ -64,6 +80,74 @@ const evidence: AssistantEvidenceBundle = {
     turnCount: 1,
   },
 }
+
+test.describe('citation pagination on touch screens', () => {
+  test.use({ hasTouch: true, viewport: { width: 320, height: 800 } })
+  test('focuses newly shown references and resets the list between answers', async ({
+    page,
+  }, testInfo) => {
+    const issues = watchBrowserIssues(page, { readOnly: true })
+    const citations: AssistantEvidenceBundle = {
+      ...evidence,
+      preparedSegmentReferences: [],
+      documentWindowReferences: [],
+      chunkReferences: Array.from({ length: 15 }, (_, index) => ({
+        ...evidence.chunkReferences[0]!,
+        chunkId: `reference-${index}`,
+        documentTitle: `Reference ${index + 1}`,
+        excerpt: 'Retention period for profiles.',
+        rank: index + 1,
+      })),
+      referenceSummary: { returnedCount: 15, totalCount: 27, truncated: true },
+    }
+    await openMockedApp(page, '/assistant', {
+      authenticated: true,
+      telemetryConsent: 'denied',
+      querySessions: [session],
+      queryConversations: {
+        [session.id]: {
+          session,
+          messages: [citations, evidence].map((bundle, index) => ({
+            id: `answer-${index}`,
+            role: 'assistant' as const,
+            content: `Retention policy ${index + 1}`,
+            timestamp,
+            executionId: `execution-${index}`,
+            evidence: bundle,
+          })),
+        },
+      },
+    })
+    await selectAssistantConversation(page, session.title)
+    await page.addStyleTag({ content: 'html {font-size:200% !important}' })
+    const open = page.getByRole('button', { name: 'Show 15 sources' })
+    const drawer = page.getByRole('dialog', { name: 'Sources · 27' })
+    await open.tap()
+    await expect(drawer.getByRole('article')).toHaveCount(12)
+    const more = drawer.getByRole('button', { name: 'Show more' })
+    expect((await more.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+    await more.tap()
+    await expect(drawer.getByRole('article').nth(12)).toBeFocused()
+    await expect(drawer.getByRole('article').nth(12)).toBeInViewport()
+    await expect(drawer.getByText('Shown 15 of 27')).toBeVisible()
+    await expect(more).toHaveCount(0)
+    expect(
+      await drawer.evaluate((node) => node.scrollWidth - node.clientWidth),
+    ).toBeLessThanOrEqual(1)
+    await page.screenshot({ path: testInfo.outputPath('citations-expanded.png') })
+    await page.keyboard.press('Escape')
+    await expect(open).toBeFocused()
+    await page.getByRole('button', { name: 'Show 3 sources' }).tap()
+    const other = page.getByRole('dialog', { name: 'Sources · 3' })
+    await expect(other.getByRole('article')).toHaveCount(3)
+    await expect(other.getByRole('link')).toHaveAttribute('href', sourceHref)
+    await other.getByRole('button', { name: 'Close' }).tap()
+    await open.tap()
+    await expect(drawer.getByRole('article')).toHaveCount(12)
+    await expect(drawer.getByRole('button', { name: 'Close' })).toBeFocused()
+    await issues.assertClean()
+  })
+})
 
 for (const [width, theme] of [
   [1440, 'light'],
@@ -105,32 +189,32 @@ for (const [width, theme] of [
     })
 
     const mobile = width <= 390
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
     await selectAssistantConversation(page, session.title)
-    const opener = page.getByRole('button', { name: 'Show 2 sources' })
+    const opener = page.getByRole('button', { name: 'Show 3 sources' })
     await opener.focus()
     await page.keyboard.press('Enter')
 
-    const drawer = page.getByRole('dialog', { name: 'Sources · 2' })
+    const drawer = page.getByRole('dialog', { name: 'Sources · 3' })
     await expect(drawer).toBeVisible()
     await expect(drawer.getByRole('button', { name: 'Close' })).toBeFocused()
     const summary = drawer.locator('dl.evidence-summary')
-    await expect(summary.locator('dt')).toHaveText([
-      'Chunk',
-      'Segment',
-      'Fact',
-      'Entity',
-      'Relation',
-    ])
-    await expect(summary.locator('dd')).toHaveText(['1', '1', '0', '0', '0'])
+    await expect(summary.locator('dt')).toHaveText(['Excerpt', 'Segment', 'Chunk'])
+    await expect(summary.locator('dd')).toHaveText(['1', '1', '1'])
     const rowCount = await summary
       .locator(':scope > div')
       .evaluateAll((cells) => new Set(cells.map((cell) => cell.getBoundingClientRect().top)).size)
-    expect(rowCount).toBe(mobile ? 2 : 1)
+    expect(rowCount).toBe(1)
+    await expect(drawer.getByText('Shown 3 of 3')).toHaveCount(0)
     expect(
-      await drawer.getByText(longTitle, { exact: true }).evaluate((title) => {
+      await drawer.getByText('Published policy excerpt', { exact: true }).evaluate((title) => {
         return title.getBoundingClientRect().top < window.innerHeight / 3
       }),
     ).toBe(true)
+    const windowRow = drawer.getByRole('article').filter({ hasText: 'Published policy excerpt' })
+    await expect(windowRow.getByText(`${documentId}@${revisionId}`, { exact: true })).toBeVisible()
+    await expect(windowRow.getByRole('link')).toHaveCount(0)
+    expect(await windowRow.locator('.evidence-exact-text').textContent()).toBe(canonicalExcerpt)
     const sourceLink = drawer.getByRole('link', { name: 'Open source document' })
     await page.keyboard.press('Tab')
     await expect(sourceLink).toBeFocused()

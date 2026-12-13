@@ -1,136 +1,111 @@
-# Billing and cost reporting
+# Model costs
 
-How a provider call becomes a reported cost, and what a reported number means.
+Check `costRollupFreshness` first. If it is `current`, read `costCoverage`
+alongside the sum of recorded charges, `totalCost`:
 
-## 1. The four stages
+| `costCoverage` | How to interpret the total |
+| --- | --- |
+| `complete` | All recorded calls are priced at catalog rates. The total can be zero |
+| `partial` | Positive charges and unresolved calls exist. The total is a lower bound |
+| `unknown` | Unresolved calls exist without positive charges. Cost is unknown |
 
-| Stage | Table | Written when |
-|---|---|---|
-| Reservation | `billing_provider_call` | before each paid physical request is issued (state `started`) |
-| Usage | `billing_usage` | after the provider responds, one row per billing unit (input / output / cached input tokens) |
-| Charge | `billing_charge` | after usage is recorded; reads the applicable rate from the model row and always writes |
-| Rollup | `billing_execution_cost` | recomputed per execution after usage changes |
+With `unknown` coverage, amount and currency are `null`. If the summary is
+pending or there were no calls, coverage is also `null`. The execution cost
+endpoint returns `404` for an execution without calls. The API returns `409`
+instead of adding amounts in different currencies.
 
-The reservation exists before the request so an ambiguous timeout can always
-be reconciled. One reservation is one physical request: a retried send owns its
-own row, and a superseded attempt is terminalized before the next attempt
-starts. The row is created in the same transaction that debits the financial
-allowance counter, so the recorded sends and the consumed allowance cannot
-drift apart. Usage is committed before any terminal query outcome. For new
-calls, model validation guarantees the pricing needed to write charges.
+In the admin library list, `costSummary.totalCost` holds the exact amount.
+The list displays and filters by `costValue.amount`, rounded to two decimal
+places. IronRAG adds up the exact amounts before rounding the total.
 
-## 2. Models carry pricing
+The Documents column (`documentCount`) counts all documents currently in
+the library, including those still processing. It stays visible while costs
+update. `costSummary.documentCount` counts documents in the billing history,
+including deleted ones.
 
-Pricing is part of each `ai_model_catalog` row. It contains `currencyCode`
-and per-one-million-token rates for input, cached input, cache-write input,
-and output. A model may also define a long-context tier with
-`thresholdTokens` and input, cached-input, and output rates. Model create and
-update requests require pricing, so a missing applicable price is
-structurally impossible for new calls.
+## Why calls can lack a price
 
-Every seeded model carries real vendor rates. Startup refreshes seeded model
-rows from the seed, so operator price edits to those rows are overwritten on
-restart. Models created by an operator retain their configured values.
+`providerCallCount` counts only `completed` calls. `unpricedProviderCallCount`
+includes attempts whose full cost could not be established:
 
-**Prices apply at capture time.** `billing_charge` copies `unit_price` from
-the model pricing in effect when usage is captured and does not reference a
-separate pricing row. Changing a model price never rewrites charge history.
-Historical repricing would require an explicit backfill that dirties the
-affected rollups; there is none today.
+- `started`, `failed` or `canceled`: a provider charge cannot be ruled out;
+- `completed` without token usage;
+- no charges or a missing rate for some of the tokens used;
+- missing required usage: MCP image description requires input and output
+  tokens, while knowledge search embedding requires input.
 
-## 3. What a reported cost means
+A call counts at most once in each counter but can appear in both.
+**Do not subtract one counter from the other.** If the input rate is known
+but the rate for a cache read is missing, both the summary and document
+details include the input charge. The call stays in `unpricedProviderCallCount`.
 
-Every cost read (`BillingExecutionCost`, `DocumentCostSummary`,
-`LibraryCostSummary`, `WorkspaceCostSummary`) carries three numbers that
-must be read together:
+## While costs are updating
 
-- `totalCost` — sum of charges actually written.
-- `providerCallCount` — all calls in scope, counted from
-  `billing_provider_call`, priced or not.
-- `unpricedProviderCallCount` — historical calls that recorded usage with at
-  least one unit that had no price. A partially priced call counts once, so
-  this number is comparable with `providerCallCount`.
+Wait if `costRollupFreshness` is `reconciling`. Summaries withhold values.
+The document cost page returns no rows, cursor or count. One pending library
+also delays the workspace summary. Other libraries can still be checked
+individually.
 
-`costCoverage` (`CostCoverageStatus`) derives from the last two and is the
-field a client should branch on. New calls are always `complete`; stored
-calls with missing prices use `partial` or `unknown`:
+On document lists, `scopePending` means the requested result set is not
+ready. Cost sorts, cost filters and global text search need current costs.
+Metadata can still be listed without them. An empty cell does not mean zero.
 
-| Coverage | Meaning | What a UI must show |
-|---|---|---|
-| `complete` | every call priced (or no calls at all) | the total |
-| `partial` | some calls priced, some not | the total, marked as a lower bound with the unpriced count |
-| `unknown` | calls exist, none priced | "cost unknown", never `$0.00` |
+## How charges are calculated
 
-A send that produced no reply — a canceled or failed attempt — is counted as an
-unresolved observation, not as a free call. Its provider-side charge, if any,
-cannot be recovered from the response the ledger never received.
+Each send, including a retry, starts with a `billing_provider_call` row.
+IronRAG records reported units in `billing_usage`, the applied rate and amount
+in `billing_charge`, then updates `billing_execution_cost`. Without a rate,
+IronRAG records usage without a charge. Editing `ai_model_catalog` does not
+reprice past calls.
 
-### Control-plane exception and its coverage limit
+For each token category, the charge is
+`quantity × rate per million × service tier multiplier / 1,000,000`.
+For example, OpenAI uses 0.5 for `flex` and 2 for `priority`. Check
+`currencyCode` and rates for input, cache reads, cache writes and output.
+Above `longContext.thresholdTokens`, long-context rates apply. If the input
+length is unknown, IronRAG leaves units that depend on the tier unpriced.
 
-Account creation and update may validate a proposed provider credential with a
-chat round trip before the account or any binding exists. That probe is a
-control-plane operation, not a product execution: it has no owning execution and
-no workspace, and `billing_provider_call` requires a workspace. Outside an
-active incident scope it keeps its existing narrow authorization and runs
-without a ledger row or a counter debit, so **its cost is not represented by
-this ledger and must not be reported as zero**. Under an active incident scope
-it is refused before any provider I/O.
+IronRAG subtracts cached input from total input. For example, if DeepSeek
+reports `prompt_tokens: 1000`, `prompt_cache_hit_tokens: 700` and
+`prompt_cache_miss_tokens: 300`, the ordinary rate applies to 300 tokens
+and the cache read rate to 700. Anthropic reports ordinary input, cache
+writes and cache reads separately. Their sum determines the context tier.
 
-The exception is keyed on the dispatch authority that only the crate-visible
-catalog constructors can set. A runtime binding or ordinary-vision send can
-never carry it, and every such send still requires exact per-send attribution.
+[OpenAI Responses](https://developers.openai.com/api/docs/guides/prompt-caching)
+includes both cache reads and writes in `input_tokens`. With 12,000 input
+tokens, 4,000 reads and 7,000 writes, only 1,000 tokens use the ordinary rate.
+At [OpenAI rates](https://developers.openai.com/api/docs/pricing), a 12-hour
+write costs twice as much as a 30-minute write. Long context doubles both
+rates. If the lifetime counts
+do not add up to `cache_write_tokens`, IronRAG records the writes without
+charging them. A manually configured tariff uses one flat write rate.
 
-A zero total alone is ambiguous and must never be rendered as "free".
+`pricing: null` means no rate is configured, as with TypeSafe Jev. Zero is
+an explicit rate, as with local Ollama. Leave unpublished cache read and
+write rates blank. Do not enter zero for an unknown price.
 
-### Retiring a closed financial grant
+Startup refreshes built-in rates until you edit or remove a model's price.
+In `PATCH`, send `pricing` with the rates or `null` to remove them. Omitting
+the field is an error.
 
-Set `financial.dispatchMode: ordinary` in Helm (or
-`IRONRAG_FINANCIAL_DISPATCH_MODE=ordinary` directly) and unset all three
-`IRONRAG_FINANCIAL_REQUIRED_*` settings. Startup validates the retained closed
-policy and its history; a prepared, active, or invalid policy blocks startup.
-Omitting the mode is only valid without a stored policy or with a complete
-required scope. Ordinary sends still write one ledger row per physical attempt
-and do not debit the retired grant.
+After upgrading, check old zero rates: the previous form may have filled them
+in automatically. For the unmodified TypeSafe Jev catalog entry, IronRAG keeps
+the original zero records but excludes them from charges and updates coverage.
+Amounts for other calls stay unchanged.
 
-Before preparing a successor grant, replace all ordinary processes sharing the
-database with processes configured for the new required scope. The dispatch
-mode is resolved at startup.
+Creating or updating an account may send a chat request to validate a key
+before a binding exists. This probe has no workspace or execution and is not
+included in the ledger. An active incident scope blocks it before dispatch.
 
-## 4. Rollup consistency rules
+## Retire a closed financial grant
 
-- The unpriced count is computed inside the same transaction and advisory
-  lock as the charge aggregate, then written with the rest of the rollup, so
-  a reader never mixes counts from two generations.
-- Document lists and facets read rollup health, rows and counts in one
-  read-only repeatable-read snapshot, even when there are no matching rows.
-  Their required `scopePending` field describes query availability separately
-  from `costRollupFreshness`. A metadata-only scope stays available while its
-  cost cells are withheld. Cost sorting, effective cost filters and global
-  text search require current costs; while reconciling they return a pending
-  scope with no rows, exact counts or continuation. Facets exclude their own
-  column filter before deciding cost dependence. A cost facet always depends
-  on current costs. The client restarts a pending cost cursor chain on the
-  first page without resetting the pinned clock.
-- The billing cost-summary and document-costs reads do not 503 on a dirty
-  generation. They answer with an explicit, coverage-independent
-  `costRollupFreshness`: `current` means every committed provider call is
-  folded into the rollup; `reconciling` means at least one owning execution
-  lags. A `reconciling` summary withholds every value field (`null`, never a
-  fake zero or a stale total), and a reconciling document-cost page returns an
-  empty list with no cursor and no count. A workspace aggregate is
-  `reconciling` when any of its libraries is; a clean library stays `current`.
-  A terminal mixed-currency rollup is still a 409.
-- Unpriced usage is not a currency conflict. The mixed-currency guard stays
-  about disagreement among actual charge currencies; a scope with no charges
-  reports the placeholder `USD` and its coverage status dominates rendering.
-- An execution with no rollup row captured no billable call at all, so its
-  zero total is `complete`. Executions whose calls exist but have no price
-  do have a rollup row, and that row reports the unpriced calls.
+Set `financial.dispatchMode: ordinary` in Helm or
+`IRONRAG_FINANCIAL_DISPATCH_MODE=ordinary` in the environment. Unset all three
+`IRONRAG_FINANCIAL_REQUIRED_*` settings. Startup validates the closed grant
+and its history. A prepared, active or invalid grant prevents startup.
+Omitting the mode requires either no stored policy or a fully configured
+required scope.
 
-## 5. Stored unpriced calls
-
-Stored unpriced calls retain their coverage and rollup handling during migrations
-and maintenance. Report partially priced usage as a lower bound and wholly
-unpriced usage as unknown cost, never as free usage. New charge paths
-must treat an absent model rate as an invariant violation, not as a reason to
-skip a charge.
+Ordinary sends are still recorded but do not debit the retired grant. Before
+preparing a successor, restart every process sharing the database with the
+new required scope. The dispatch mode is read at startup.

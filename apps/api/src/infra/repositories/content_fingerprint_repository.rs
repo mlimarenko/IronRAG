@@ -13,18 +13,6 @@ pub async fn get_current_revision_id(
         .await
 }
 
-/// Revalidates an exact revision immediately before returning stored content.
-pub async fn get_current_source_file_name(
-    postgres: &PgPool,
-    document_id: Uuid,
-    revision_id: Uuid,
-) -> Result<Option<String>, sqlx::Error> {
-    let filename: Option<Option<String>> = sqlx::query_scalar(
-        "select source_file_name from content_current_revision where document_id=$1 and revision_id=$2",
-    ).bind(document_id).bind(revision_id).fetch_optional(postgres).await?;
-    Ok(filename.flatten())
-}
-
 pub async fn revision_is_current(
     postgres: &PgPool,
     document_id: Uuid,

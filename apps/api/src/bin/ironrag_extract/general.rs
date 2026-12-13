@@ -1,5 +1,8 @@
 //! Native, model-free byte extraction. Product projections remain in the library.
 use ironrag_backend::integrations::extraction_protocol::{Extraction, Operation, Request, Unit};
+use ironrag_backend::shared::extraction::html_main_content::{
+    configure_html_conversion, prepare_html_main_content,
+};
 use xberg::{ExtractInput, ExtractionConfig};
 
 pub(super) fn mime(request: &Request, extension: &str) -> anyhow::Result<&'static str> {
@@ -63,7 +66,7 @@ pub(super) async fn extract(
     bytes: &[u8],
     mime: &str,
 ) -> anyhow::Result<Extraction> {
-    let config = ExtractionConfig {
+    let mut config = ExtractionConfig {
         use_cache: false,
         ocr: None,
         disable_ocr: true,
@@ -82,10 +85,8 @@ pub(super) async fn extract(
         std::str::from_utf8(bytes)?;
     }
     let html = if mime == "text/html" {
-        Some(ironrag_backend::shared::extraction::html_main_content::prepare_html_main_content(
-            bytes,
-            Some(&request.mime),
-        )?)
+        configure_html_conversion(&mut config);
+        Some(prepare_html_main_content(bytes, Some(&request.mime))?)
     } else {
         None
     };
@@ -111,6 +112,12 @@ pub(super) async fn extract(
         );
     }
     let spreadsheet = mime.starts_with("application/vnd.");
+    let mut warnings = document
+        .processing_warnings
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut html_metadata = None;
     let mut units = if spreadsheet {
         let pages =
             document.pages.as_ref().ok_or_else(|| anyhow::anyhow!("sheet_pages_missing"))?;
@@ -131,6 +138,11 @@ pub(super) async fn extract(
         // paragraph model intentionally normalizes. It performs no second parse.
         let content = if mime == "text/plain" {
             std::str::from_utf8(bytes)?.to_owned()
+        } else if let Some(html) = html {
+            let (content, metadata, html_warnings) = html.finish(&document);
+            html_metadata = Some(metadata);
+            warnings.extend(html_warnings.into_iter().map(serde_json::Value::String));
+            content
         } else {
             document.content.clone()
         };
@@ -166,10 +178,7 @@ pub(super) async fn extract(
         content: if request.operation == Operation::Count { String::new() } else { content },
         units: if request.operation == Operation::Count { Vec::new() } else { units },
         visual_inputs: Vec::new(),
-        warnings: document
-            .processing_warnings
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<Result<Vec<_>, _>>()?,
+        warnings,
+        html: if request.operation == Operation::Count { None } else { html_metadata },
     })
 }

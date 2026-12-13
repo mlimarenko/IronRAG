@@ -59,7 +59,6 @@ type ListIngestQueueParams = NonNullable<ListIngestQueueData['query']>
 type AiScopeParams = NonNullable<ListAiAccountsData['query']>
 
 export type ListModelsParams = NonNullable<ListAiModelsData['query']>
-export type { WebIngestPattern, WebIngestUrlFilter } from './generated'
 export type {
   CatalogLibraryResponse,
   CatalogWorkspaceResponse,
@@ -91,11 +90,10 @@ const MODEL_AVAILABILITY_STATE: Record<ModelAvailabilityState, true> = {
 }
 
 const PROVIDER_CAPABILITY_STATES = new Set(['supported', 'unsupported', 'unknown'])
-const MODEL_PRICING_RATE_FIELDS = [
-  'inputPricePer1m',
+const MODEL_PRICING_RATE_FIELDS = ['inputPricePer1m', 'outputPricePer1m'] as const
+const MODEL_NULLABLE_PRICING_RATE_FIELDS = [
   'cachedInputPricePer1m',
   'cacheWriteInputPricePer1m',
-  'outputPricePer1m',
 ] as const
 const MODEL_LONG_CONTEXT_RATE_FIELDS = [
   'inputPricePer1m',
@@ -149,8 +147,9 @@ function assertPricingRate(pricing: Record<string, unknown>, fieldName: string, 
 function assertModelPricing(entry: Record<string, unknown>, modelId: string) {
   const fieldPath = `Model catalog entry ${modelId}.pricing`
   const pricing = entry.pricing
+  if (pricing == null) return
   if (!isRecord(pricing)) {
-    throw new TypeError(`${fieldPath} must be an object`)
+    throw new TypeError(`${fieldPath} must be an object or null`)
   }
 
   if (typeof pricing.currencyCode !== 'string' || !/^[A-Z]{3}$/.test(pricing.currencyCode)) {
@@ -158,6 +157,14 @@ function assertModelPricing(entry: Record<string, unknown>, modelId: string) {
   }
   for (const fieldName of MODEL_PRICING_RATE_FIELDS) {
     assertPricingRate(pricing, fieldName, fieldPath)
+  }
+  for (const fieldName of MODEL_NULLABLE_PRICING_RATE_FIELDS) {
+    if (pricing[fieldName] === undefined) {
+      throw new TypeError(
+        `${fieldPath}.${fieldName} must be present, null when the provider does not publish it`,
+      )
+    }
+    if (pricing[fieldName] !== null) assertPricingRate(pricing, fieldName, fieldPath)
   }
 
   const longContext = pricing.longContext
@@ -288,6 +295,12 @@ export const adminApi = {
     }),
   listModels: (params: ListModelsParams = {}) =>
     Ai.listAiModels({ query: params }).then((result) => parseModelCatalogResponse(unwrap(result))),
+  getModel: (modelId: string) =>
+    Ai.getAiModel({ path: { modelId }, cache: 'no-store' }).then((result) => {
+      const [model] = parseModelCatalogResponse([unwrap<ModelCatalogEntryResponse>(result)])
+      if (!model) throw new TypeError('Model catalog response must contain the requested model')
+      return model
+    }),
   createModel: (data: CreateModelRequest) =>
     Ai.createAiModel({
       body: toGeneratedRequest<GeneratedCreateModelRequest>(data),

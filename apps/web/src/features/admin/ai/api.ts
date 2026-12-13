@@ -21,6 +21,7 @@ import {
   visibleScopeQuery,
   type AiScopeContext,
 } from '../model/aiConfig'
+import { bindingModelCard, type BindingModelCard, type BindingModelIdentity } from './bindingForm'
 
 type QueryLike = { queryKey: readonly unknown[] }
 
@@ -149,13 +150,20 @@ export function useAiAdminData(selectedScope: AIScopeKind, scopeContext: AiScope
   }
 }
 
+const editorQuery = {
+  retry: retryContractViolation,
+  staleTime: 0,
+  refetchOnMount: 'always',
+  refetchOnWindowFocus: false,
+} as const
+
 export function useProviderDetail(providerId: string | null) {
   const options = queries.getAiProviderOptions({ path: { providerId: providerId ?? '' } })
   return useQuery({
     ...options,
     queryFn: validateQueryResponse(options.queryFn, (raw) => mapProviderList([raw])[0]),
     enabled: Boolean(providerId),
-    retry: retryContractViolation,
+    ...editorQuery,
     select: (raw) => mapProviderList([raw])[0],
   })
 }
@@ -166,7 +174,7 @@ export function useModelDetail(modelId: string | null) {
     ...options,
     queryFn: validateQueryResponse(options.queryFn, (raw) => mapModelList([raw])[0]),
     enabled: Boolean(modelId),
-    retry: retryContractViolation,
+    ...editorQuery,
     select: (raw) => mapModelList([raw])[0],
   })
 }
@@ -183,11 +191,22 @@ export function useAccountDetail(
       (raw) => mapAccountList([raw], providerList)[0],
     ),
     enabled: Boolean(accountId),
-    retry: retryContractViolation,
-    staleTime: 0,
-    refetchOnMount: 'always',
+    ...editorQuery,
     select: (raw) => mapAccountList([raw], providerList)[0],
   })
+}
+
+/**
+ * The current model card at the moment a binding is saved. The list the dialog
+ * opened with can be old, and extending a purpose rewrites every mutable field
+ * on the model, so the write starts from a fresh read instead. The response is
+ * parsed by the shared catalog validator before use, and must still describe
+ * the exact model and provider the operator picked.
+ */
+export async function fetchBindingModelCard(
+  identity: BindingModelIdentity,
+): Promise<BindingModelCard | null> {
+  return bindingModelCard(await adminApi.getModel(identity.modelId), identity)
 }
 
 export function useBindingDetail(bindingId: string | null) {
@@ -196,7 +215,7 @@ export function useBindingDetail(bindingId: string | null) {
     ...options,
     queryFn: validateQueryResponse(options.queryFn, (raw) => mapBindingList([raw])[0]),
     enabled: Boolean(bindingId),
-    retry: retryContractViolation,
+    ...editorQuery,
     select: (raw) => mapBindingList([raw])[0],
   })
 }
@@ -233,7 +252,10 @@ export function useBindingValidation(bindingId: string | null, validationId: str
       path: { bindingId: bindingId ?? '', validationId: validationId ?? '' },
     }),
     enabled: Boolean(bindingId && validationId),
-    refetchInterval: (query) => (query.state.data?.validationState === 'pending' ? 1_200 : false),
+    refetchInterval: (query) =>
+      query.state.status !== 'error' && query.state.data?.validationState === 'pending'
+        ? 1_200
+        : false,
   })
 }
 

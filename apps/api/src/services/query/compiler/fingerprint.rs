@@ -147,6 +147,7 @@ pub fn query_ir_runtime_fingerprint() -> &'static str {
         hasher.update(include_str!("tests/cache.rs").as_bytes());
         hasher.update(include_str!("tests/fallback_and_prompt.rs").as_bytes());
         hasher.update(include_str!("tests/provider_behavior.rs").as_bytes());
+        hasher.update(include_str!("../effective_query.rs").as_bytes());
         hasher.update(include_str!("../latest_versions.rs").as_bytes());
         hasher.update(include_str!("../../../domains/query_ir.rs").as_bytes());
         hasher.update(include_str!("../../../domains/query_ir/schema.rs").as_bytes());

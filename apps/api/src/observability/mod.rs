@@ -18,6 +18,7 @@ use opentelemetry_semantic_conventions::{
     attribute::DEPLOYMENT_ENVIRONMENT_NAME,
     resource::{SERVICE_NAME, SERVICE_VERSION},
 };
+use sqlx::Row as _;
 use tracing::{Span, info, warn};
 use tracing_opentelemetry::MetricsLayer;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
@@ -57,7 +58,7 @@ const IRONRAG_SERVICE_ROLE: &str = "IRONRAG_SERVICE_ROLE";
 const IRONRAG_ENVIRONMENT: &str = "IRONRAG_ENVIRONMENT";
 const HOSTNAME_ENV: &str = "HOSTNAME";
 const IRONRAG_LOG_FILTER: &str = "IRONRAG_LOG_FILTER";
-/// Bounded queue depth of the non-blocking stdout appender. Once full, further
+/// Bounded queue depth of the non-blocking log appender. Once full, further
 /// `tracing` events are dropped instead of blocking the emitting thread.
 const LOG_APPENDER_BUFFER_LINES: usize = 8192;
 
@@ -75,7 +76,7 @@ pub fn deployment_id() -> Option<&'static str> {
 static TRACER_PROVIDER: OnceLock<Mutex<Option<SdkTracerProvider>>> = OnceLock::new();
 static METER_PROVIDER: OnceLock<Mutex<Option<SdkMeterProvider>>> = OnceLock::new();
 static LOGGER_PROVIDER: OnceLock<Mutex<Option<SdkLoggerProvider>>> = OnceLock::new();
-/// Keeps the non-blocking stdout writer thread alive for the process lifetime,
+/// Keeps the non-blocking log writer thread alive for the process lifetime,
 /// and hands it to `shutdown_tracing` for a bounded final flush.
 static LOG_APPENDER_GUARD: OnceLock<Mutex<Option<tracing_appender::non_blocking::WorkerGuard>>> =
     OnceLock::new();
@@ -136,15 +137,14 @@ where
         .finish(sink)
 }
 
-/// Initializes process tracing.
-///
-/// Without the explicit flag-plus-endpoint opt-in this installs only the existing formatted
-/// tracing subscriber. After opt-in it adds the configured OpenTelemetry export layers to the
-/// same subscriber; log export still requires its signal-specific opt-in.
+/// The service logs to stdout. The maintenance CLI reserves stdout for reports.
 ///
 /// # Errors
 /// Returns an error when the subscriber or OTLP exporter cannot be installed.
-pub fn init_tracing(deployment_id: Option<String>) -> anyhow::Result<()> {
+pub fn init_tracing(
+    deployment_id: Option<String>,
+    sink: impl std::io::Write + Send + 'static,
+) -> anyhow::Result<()> {
     error_tracking::install_panic_hook();
     let filter = env_string(IRONRAG_LOG_FILTER).unwrap_or_else(|| DEFAULT_LOG_FILTER.to_string());
     let env_filter = crate::shared::telemetry::compose_env_filter(&filter);
@@ -155,7 +155,7 @@ pub fn init_tracing(deployment_id: Option<String>) -> anyhow::Result<()> {
     // evidence collector prove that it benchmarked the intended database.
     let _ = DEPLOYMENT_ID.set(deployment_id);
 
-    let (log_writer, log_guard) = lossy_non_blocking_writer(std::io::stdout());
+    let (log_writer, log_guard) = lossy_non_blocking_writer(sink);
 
     let Some(endpoint) = endpoint.filter(|_| enabled) else {
         return init_without_exporter(env_filter, log_writer, log_guard, enabled);
@@ -194,9 +194,6 @@ pub fn init_tracing(deployment_id: Option<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Installs the formatted stdout subscriber when OTLP export is off or the
-/// endpoint is absent. Kept separate so [`init_tracing`] reads as a decision
-/// between two installation paths rather than one long branch.
 fn init_without_exporter(
     env_filter: EnvFilter,
     log_writer: tracing_appender::non_blocking::NonBlocking,
@@ -205,7 +202,7 @@ fn init_without_exporter(
 ) -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(stdout_log_layer(log_writer))
+        .with(formatted_log_layer(log_writer))
         .try_init()
         .context("failed to initialize tracing subscriber")?;
     store_log_appender(log_guard)?;
@@ -266,7 +263,7 @@ fn install_otlp_subscriber(
 
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(stdout_log_layer(log_writer))
+        .with(formatted_log_layer(log_writer))
         .with(tracer_layer)
         .with(metrics_layer)
         .with(logs_layer)
@@ -407,13 +404,7 @@ pub fn current_trace_id() -> Option<String> {
     current_span_context().map(|(trace_id, _)| trace_id)
 }
 
-/// Wraps the stdout event formatter with the current trace identity.
-///
-/// The OTLP log exporter attaches `trace_id`/`span_id` to the records it
-/// ships, but the stdout line that operators and the plain log pipeline read
-/// carried neither, so a log line could not be joined to its trace. The ids
-/// are appended after the formatted event, keeping the existing line prefix
-/// byte-identical for parsers and saved queries.
+/// Append the trace identity without changing the prefix used by log parsers.
 struct TraceContextFormat<F>(F);
 
 impl Default for TraceContextFormat<tracing_subscriber::fmt::format::Format> {
@@ -444,9 +435,7 @@ where
     }
 }
 
-/// The stdout log layer used by both installation paths: bounded, lossy,
-/// non-blocking, target-less, and carrying the current trace identity.
-fn stdout_log_layer<S>(
+fn formatted_log_layer<S>(
     log_writer: tracing_appender::non_blocking::NonBlocking,
 ) -> impl tracing_subscriber::Layer<S>
 where
@@ -778,6 +767,42 @@ fn resolved_deployment_environment() -> String {
         .unwrap_or_else(|| DEFAULT_DEPLOYMENT_ENVIRONMENT.to_string())
 }
 
+/// One physical PostgreSQL connection's server-side identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DatabaseInstanceIdentity {
+    pub(crate) deployment_id: String,
+    pub(crate) server_address: Option<String>,
+    pub(crate) server_port: Option<i32>,
+    pub(crate) postmaster_started_at: Option<String>,
+}
+
+/// Telemetry and the benchmark witness use the same deployment identity.
+pub(crate) async fn read_database_instance_identity<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+) -> anyhow::Result<DatabaseInstanceIdentity> {
+    let row = sqlx::query(
+        "SELECT system_identifier::text AS system_identifier, \
+                oid::bigint AS database_oid, datname::text AS database_name, \
+                inet_server_addr()::text AS server_address, \
+                inet_server_port() AS server_port, \
+                pg_postmaster_start_time()::text AS postmaster_started_at \
+         FROM pg_control_system(), pg_database WHERE datname = current_database()",
+    )
+    .fetch_one(executor)
+    .await
+    .context("read PostgreSQL instance identity")?;
+    let system_identifier: String = row.try_get("system_identifier")?;
+    let database_oid: i64 = row.try_get("database_oid")?;
+    let database_name: String = row.try_get("database_name")?;
+    let deployment_id = derive_deployment_id(&(system_identifier, database_oid, database_name));
+    Ok(DatabaseInstanceIdentity {
+        deployment_id,
+        server_address: row.try_get("server_address")?,
+        server_port: row.try_get("server_port")?,
+        postmaster_started_at: row.try_get("postmaster_started_at")?,
+    })
+}
+
 /// Resolves the stable per-deployment telemetry identity before `init_tracing`.
 ///
 /// The identity is a `UUIDv5` derived from the Postgres cluster
@@ -786,26 +811,26 @@ fn resolved_deployment_environment() -> String {
 /// Database failures remain non-fatal for normal service startup; lifecycle
 /// evidence collection rejects a runtime where the identity is absent.
 pub async fn resolve_deployment_id(postgres: &sqlx::PgPool) -> Option<String> {
-    let identity =
-        match tokio::time::timeout(Duration::from_secs(8), read_pg_system_identifier(postgres))
-            .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                warn!(
-                    "observability: deployment id resolution timed out; attribution will omit it"
-                );
-                return None;
-            }
-        };
+    let identity = match tokio::time::timeout(
+        Duration::from_secs(8),
+        read_database_instance_identity(postgres),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            warn!("observability: deployment id resolution timed out; attribution will omit it");
+            return None;
+        }
+    };
     deployment_id_from_database_result(identity)
 }
 
 fn deployment_id_from_database_result(
-    identity: anyhow::Result<(String, i64, String)>,
+    identity: anyhow::Result<DatabaseInstanceIdentity>,
 ) -> Option<String> {
     match identity {
-        Ok(database_identity) => Some(derive_deployment_id(&database_identity)),
+        Ok(database_identity) => Some(database_identity.deployment_id),
         Err(error) => {
             warn!(
                 error = %error,
@@ -819,18 +844,6 @@ fn deployment_id_from_database_result(
 #[cfg(test)]
 const fn is_otel_export_requested(enabled: bool, endpoint: Option<&str>) -> bool {
     enabled && endpoint.is_some()
-}
-
-async fn read_pg_system_identifier(
-    postgres: &sqlx::PgPool,
-) -> anyhow::Result<(String, i64, String)> {
-    sqlx::query_as::<_, (String, i64, String)>(
-        "SELECT system_identifier::text, oid::bigint, datname::text \
-         FROM pg_control_system(), pg_database WHERE datname = current_database()",
-    )
-    .fetch_one(postgres)
-    .await
-    .context("read PostgreSQL cluster and database identity")
 }
 
 fn derive_deployment_id(
@@ -1103,11 +1116,15 @@ mod tests {
 
     #[test]
     fn deployment_identity_is_omitted_only_on_database_error() {
-        let identity = ("test-cluster".to_owned(), 16_384, "test-database".to_owned());
-        assert_eq!(
-            deployment_id_from_database_result(Ok(identity.clone())),
-            Some(derive_deployment_id(&identity)),
-        );
+        let id =
+            derive_deployment_id(&("test-cluster".to_owned(), 16_384, "test-database".to_owned()));
+        let identity = DatabaseInstanceIdentity {
+            deployment_id: id.clone(),
+            server_address: None,
+            server_port: None,
+            postmaster_started_at: None,
+        };
+        assert_eq!(deployment_id_from_database_result(Ok(identity)), Some(id));
         assert_eq!(deployment_id_from_database_result(Err(anyhow!("database unavailable"))), None);
     }
 

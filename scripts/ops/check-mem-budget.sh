@@ -1,15 +1,9 @@
 #!/usr/bin/env bash
 # Regression guard for the docker-compose memory budget.
 #
-# The shipped defaults must stay within the documented local memory envelope.
-# On a swapless host the steady-state sum of `memory` LIMITS is the only real
-# containment lever (Compose does not enforce `reservations`, and cgroup v2 lets
-# the sum of caps exceed physical RAM — a combined RSS above physical RAM trips
-# the kernel global OOM killer). This guard fails the build if a future edit to
-# docker-compose.yml pushes the steady-state limit sum past the ceiling, so the
-# default stack cannot silently become more memory-hungry. The one-shot
-# `startup` migrator is excluded: it exits before steady state and never
-# co-resides under load.
+# Check the sum of hard limits separately for steady state and a cold start.
+# The one-shot migrator exits before the application starts, but runs alongside
+# PostgreSQL and Redis. Opt-in profiles and replica overrides are not checked.
 #
 # Each anchor's memory limit is env-overridable as
 # `memory: ${IRONRAG_*_MEMORY_LIMIT:-<default>}` (CPU likewise via
@@ -18,12 +12,12 @@
 # here.
 #
 # Usage: scripts/ops/check-mem-budget.sh [compose-file] [ceiling-MiB]
-#   defaults: docker-compose.yml, 7208 MiB (8 GiB less 12% host headroom)
+#   defaults: docker-compose.yml, 5406 MiB (6 GiB less 12% host headroom)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 COMPOSE_FILE="${1:-${ROOT_DIR}/docker-compose.yml}"
-CEILING_MIB="${2:-7208}"
+CEILING_MIB="${2:-5406}"
 
 if [[ ! -f "${COMPOSE_FILE}" ]]; then
   echo "check-mem-budget: compose file not found: ${COMPOSE_FILE}" >&2
@@ -47,14 +41,13 @@ ceiling_mib = int(os.environ["CEILING_MIB"])
 with open(compose_file, encoding="utf-8") as fh:
     lines = fh.readlines()
 
-# One-shot services that exit before steady state and never co-reside.
-EXCLUDED = {"startup"}
+STARTUP_SERVICES = {"postgres", "redis", "startup"}
 
 
 def compose_default(raw: str) -> str:
     """Resolve a docker-compose interpolation to its baseline default.
 
-    `memory: ${IRONRAG_DB_MEMORY_LIMIT:-1024M}` carries the baseline in the
+    `memory: ${IRONRAG_DB_MEMORY_LIMIT:-2048M}` carries the baseline in the
     `:-<default>` clause; the guard sizes against that, not the operator's env
     override. A plain literal (`memory: 1024M`) passes through unchanged. An
     interpolation without a default is unparseable — a future edit must keep a
@@ -166,8 +159,12 @@ if not service_anchor:
           "out of sync with docker-compose.yml", file=sys.stderr)
     sys.exit(2)
 
-# ── Compute the steady-state sum. ───────────────────────────────────────────
-total = 0
+missing = STARTUP_SERVICES - set(service_anchor)
+if missing:
+    sys.exit(f"check-mem-budget: no resource anchor for {', '.join(sorted(missing))}")
+
+steady = 0
+startup = 0
 rows = []
 for svc in sorted(service_anchor):
     anchor = service_anchor[svc]
@@ -176,13 +173,14 @@ for svc in sorted(service_anchor):
         print(f"check-mem-budget: service {svc!r} references unknown anchor "
               f"{anchor!r}", file=sys.stderr)
         sys.exit(2)
-    if svc in EXCLUDED:
-        reason = "one-shot, excluded"
-    elif svc in profiled:
+    if svc in profiled:
         reason = "profile, excluded"
     else:
-        reason = None
-        total += mib
+        reason = "one-shot, startup only" if svc == "startup" else None
+        if svc != "startup":
+            steady += mib
+        if svc in STARTUP_SERVICES:
+            startup += mib
     rows.append((svc, anchor, mib, reason))
 
 width = max(len(r[0]) for r in rows)
@@ -191,12 +189,13 @@ for svc, anchor, mib, reason in rows:
     note = f"  ({reason})" if reason else ""
     print(f"  {svc:<{width}}  {mib:>5} MiB  [{anchor}]{note}")
 print(f"  {'─' * (width + 2)}")
-print(f"  steady-state Σ = {total} MiB = {total / 1024:.2f} GiB"
-      f"  (ceiling {ceiling_mib} MiB = {ceiling_mib / 1024:.2f} GiB)")
+print(f"  steady-state: {steady} MiB; cold startup: {startup} MiB; ceiling: {ceiling_mib} MiB")
 
-if total > ceiling_mib:
-    over = total - ceiling_mib
-    print(f"\nFAIL: steady-state memory limit sum exceeds the budget ceiling by "
+peak = max(steady, startup)
+if peak > ceiling_mib:
+    phase = "cold startup" if startup > steady else "steady state"
+    over = peak - ceiling_mib
+    print(f"\nFAIL: {phase} memory limit sum exceeds the budget ceiling by "
           f"{over} MiB ({over / 1024:.2f} GiB).\n"
           f"On a swapless host this risks the kernel global OOM killer. "
           f"Lower a service cap or raise this documented baseline intentionally; "

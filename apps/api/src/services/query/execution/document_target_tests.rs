@@ -12,7 +12,7 @@ use super::{
 };
 use crate::domains::query_ir::{
     ConversationRefKind, DocumentHint, EntityMention, EntityRole, LiteralKind, LiteralSpan,
-    QueryAct, QueryIR, QueryLanguage, QueryScope, UnresolvedRef,
+    QueryAct, QueryIR, QueryLanguage, QueryScope, QueryTargetKind, UnresolvedRef,
 };
 use crate::services::query::effective_query::{
     EFFECTIVE_QUERY_QUESTION_PREFIX, EFFECTIVE_QUERY_SCOPE_PREFIX,
@@ -393,6 +393,71 @@ fn describe_concept_query_ir_does_not_enable_document_focus_scope() {
     assert!(
         !query_ir_allows_document_focus_scope(&ir),
         "open-content descriptions must preserve source coverage unless the IR explicitly targets a document"
+    );
+}
+
+#[test]
+fn describe_named_artifact_pins_only_the_unique_exact_document() {
+    let target = Uuid::now_v7();
+    let related = Uuid::now_v7();
+    let mut index = scoped_document_index([
+        (target, "guide.md", Some("\"Настройка очереди\""), "guide"),
+        (related, "guide-v2.md", Some("Настройка очереди на другом стенде"), "guide-v2"),
+    ]);
+    let question = "Что известно про «\"Настройка очереди\"» (Артефакт) в этой библиотеке?";
+    let mut ir = scoped_query_ir(
+        QueryScope::SingleDocument,
+        Some("Настройка очереди"),
+        &["Настройка очереди"],
+    );
+    ir.act = QueryAct::Describe;
+    ir.target_types = vec![QueryTargetKind::Artifact];
+    ir.retrieval_query = Some("Настройка очереди".to_owned());
+
+    assert_eq!(
+        resolve_scoped_target_document_ids(question, Some(&ir), &index),
+        BTreeSet::from([target])
+    );
+    ir.retrieval_query = Some(question.to_owned());
+    assert!(
+        resolve_scoped_target_document_ids("Расскажи о работе очередей.", Some(&ir), &index)
+            .is_empty()
+    );
+    assert!(
+        resolve_scoped_target_document_ids(
+            "Что известно про «Настройка очереди на другом стенде»?",
+            Some(&ir),
+            &index,
+        )
+        .is_empty()
+    );
+
+    ir.scope = QueryScope::MultiDocument;
+    assert!(resolve_scoped_target_document_ids(question, Some(&ir), &index).is_empty());
+    ir.scope = QueryScope::SingleDocument;
+    ir.act = QueryAct::Enumerate;
+    assert!(resolve_scoped_target_document_ids(question, Some(&ir), &index).is_empty());
+    ir.act = QueryAct::Describe;
+    ir.conversation_refs
+        .push(UnresolvedRef {
+            surface: "о нём".to_owned(), kind: ConversationRefKind::Deictic
+        });
+    assert!(resolve_scoped_target_document_ids(question, Some(&ir), &index).is_empty());
+    ir.conversation_refs.clear();
+    index.get_mut(&related).unwrap().title = Some("Настройка очереди".to_owned());
+    assert!(resolve_scoped_target_document_ids(question, Some(&ir), &index).is_empty());
+}
+
+#[test]
+fn punctuation_does_not_make_an_artifact_title_multi_word() {
+    let index = scoped_document_index([(Uuid::now_v7(), "guide.md", Some("Очередь ..."), "guide")]);
+    let mut ir = scoped_query_ir(QueryScope::SingleDocument, Some("Очередь ..."), &["Очередь ..."]);
+    ir.act = QueryAct::Describe;
+    ir.target_types = vec![QueryTargetKind::Artifact];
+
+    assert!(
+        resolve_scoped_target_document_ids("Что известно про «Очередь ...»?", Some(&ir), &index)
+            .is_empty()
     );
 }
 

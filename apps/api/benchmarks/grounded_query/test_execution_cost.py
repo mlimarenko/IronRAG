@@ -30,19 +30,22 @@ def snapshot(execution_id=EXECUTION_ID, children=None):
 
 
 def evidence(amount="0.1", currency="USD", calls=2, unpriced=0):
+    coverage = (
+        "complete"
+        if unpriced == 0
+        else "partial"
+        if amount and float(amount) > 0
+        else "unknown"
+    )
     return {
         "id": "cost-id",
         "owningExecutionKind": "query_execution",
         "owningExecutionId": EXECUTION_ID,
-        "totalCost": amount,
-        "currencyCode": currency,
+        "totalCost": None if coverage == "unknown" else amount,
+        "currencyCode": None if coverage == "unknown" else currency,
         "providerCallCount": calls,
         "unpricedProviderCallCount": unpriced,
-        "costCoverage": "complete"
-        if unpriced == 0
-        else "unknown"
-        if unpriced >= calls
-        else "partial",
+        "costCoverage": coverage,
         "updatedAt": "2026-10-22T00:00:00Z",
     }
 
@@ -124,7 +127,7 @@ def component(execution_id=EXECUTION_ID, children=None, payload=None):
 class ExecutionCostTests(unittest.TestCase):
     def test_native_zero_iteration_snapshot_is_valid_for_leaf_and_child(self):
         child = "00000000-0000-4000-8000-000000000014"
-        for payload in (evidence("0", calls=0), evidence("0.00157591")):
+        for payload in (evidence("0", calls=1), evidence("0.00157591")):
             for nested in (False, True):
                 with self.subTest(payload=payload, nested=nested):
                     leaf_id = child if nested else EXECUTION_ID
@@ -133,7 +136,7 @@ class ExecutionCostTests(unittest.TestCase):
                     components = {leaf_id: leaf}
                     if nested:
                         components[EXECUTION_ID] = component(
-                            children=[child], payload=evidence("0", calls=0)
+                            children=[child], payload=evidence("0", calls=1)
                         )
                     observation = benchmark.fetch_execution_cost(
                         CostClient(components), EXECUTION_ID
@@ -158,7 +161,7 @@ class ExecutionCostTests(unittest.TestCase):
         ]
         components = {
             EXECUTION_ID: component(
-                children=[left, left, right], payload=evidence("0", calls=0)
+                children=[left, left, right], payload=evidence("0", calls=1)
             ),
             left: component(left, [leaf], evidence("0.1")),
             right: component(right, [leaf], evidence("1.25", "EUR")),
@@ -253,7 +256,7 @@ class ExecutionCostTests(unittest.TestCase):
         for index, mutate in enumerate(mutations):
             rows = {
                 EXECUTION_ID: component(
-                    children=[child], payload=evidence("0", calls=0)
+                    children=[child], payload=evidence("0", calls=1)
                 ),
                 child: component(child),
             }
@@ -312,7 +315,7 @@ class ExecutionCostTests(unittest.TestCase):
     def test_comparator_recomputes_native_components_and_lineage(self):
         child = "00000000-0000-4000-8000-000000000011"
         rows = {
-            EXECUTION_ID: component(children=[child], payload=evidence("0", calls=0)),
+            EXECUTION_ID: component(children=[child], payload=evidence("0", calls=1)),
             child: component(child),
         }
         record = dict(
@@ -365,9 +368,11 @@ class ExecutionCostTests(unittest.TestCase):
         for unpriced in (1, 2):
             rows = {
                 EXECUTION_ID: component(
-                    children=[child], payload=evidence("0", calls=0)
+                    children=[child], payload=evidence("0", calls=1)
                 ),
-                child: component(child, payload=evidence("0", unpriced=unpriced)),
+                child: component(
+                    child, payload=evidence("0.1" if unpriced == 1 else "0", unpriced=unpriced)
+                ),
             }
             record = dict(
                 case(),
@@ -399,7 +404,7 @@ class ExecutionCostTests(unittest.TestCase):
                 if path.startswith("/billing/"):
                     result = evidence(
                         "0" if execution_id == EXECUTION_ID else "0.00157591",
-                        calls=0 if execution_id == EXECUTION_ID else 6,
+                        calls=1 if execution_id == EXECUTION_ID else 6,
                     )
                     result["owningExecutionId"] = execution_id
                     return result
@@ -416,12 +421,12 @@ class ExecutionCostTests(unittest.TestCase):
         self.assertEqual(summary["observedTotalsByCurrency"], {"USD": "0.00157591"})
         self.assertTrue(summary["complete"])
 
-    def test_native_coverage_including_zero_call(self):
+    def test_native_coverage(self):
         for payload in (
             evidence(),
             evidence(unpriced=1),
             evidence("0", unpriced=2),
-            evidence("0", calls=0),
+            evidence("0", calls=1),
         ):
             with self.subTest(payload=payload):
                 summary = benchmark.build_cost_summary([case(payload)])
@@ -445,31 +450,83 @@ class ExecutionCostTests(unittest.TestCase):
             },
         )
 
-    def test_excess_unpriced_calls_are_unavailable_and_fail_opt_in_gate(self):
-        class Client:
-            def get_json(self, path):
-                return evidence("0", calls=2, unpriced=3)
-
-        observation = benchmark.fetch_execution_cost(Client(), EXECUTION_ID)
-        self.assertEqual(observation["status"], "unavailable")
-        self.assertIsNone(observation["evidence"])
-        self.assertEqual(observation["error"], "ValueError")
-
-        historical_case = case(evidence("0", calls=2, unpriced=3))
-        summary = benchmark.build_cost_summary([historical_case])
-        self.assertEqual(summary["coverageCounts"]["unavailable"], 1)
-        self.assertEqual(summary["coverageCounts"]["unknown"], 0)
-        self.assertEqual(summary["observedTotalsByCurrency"], {})
-        self.assertFalse(summary["complete"])
-        self.assertEqual(summary["invalidCaseIds"], ["one"])
-        for baseline, candidate in (
-            (matrix([case()]), matrix([historical_case])),
-            (matrix([historical_case]), matrix([case()])),
+    def test_unpriced_calls_can_exceed_completed_calls(self):
+        for payload in (
+            evidence("0", calls=0, unpriced=3),
+            evidence("0.1", calls=1, unpriced=2),
         ):
-            with self.subTest(baseline=baseline):
-                report = comparison.build_cost_comparison(baseline, candidate, "10")
-                self.assertFalse(report["comparable"])
-                self.assertFalse(report["passed"])
+            observation = benchmark.fetch_execution_cost(
+                CostClient({EXECUTION_ID: component(payload=payload)}), EXECUTION_ID
+            )
+            summary = benchmark.build_cost_summary(
+                [dict(case(), executionCost=observation)]
+            )
+            self.assertEqual(observation["status"], "measured")
+            self.assertEqual(summary["coverageCounts"][payload["costCoverage"]], 1)
+            self.assertFalse(summary["complete"])
+
+    def test_unknown_nested_and_shared_components_preserve_lower_bounds(self):
+        child = "00000000-0000-4000-8000-000000000011"
+        other = "00000000-0000-4000-8000-000000000012"
+        rows = {
+            EXECUTION_ID: component(children=[child, child], payload=evidence("0", calls=1)),
+            other: component(other, [child], evidence("2", "EUR")),
+            child: component(child, payload=evidence("0", calls=2, unpriced=1)),
+        }
+        records = [
+            dict(
+                case(case_id=name),
+                executionId=root,
+                executionCost=benchmark.fetch_execution_cost(CostClient(rows), root),
+            )
+            for name, root in (("one", EXECUTION_ID), ("two", other))
+        ]
+        summary = benchmark.build_cost_summary(records)
+        self.assertEqual(summary["coverageCounts"]["unknown"], 1)
+        self.assertEqual(summary["coverageCounts"]["partial"], 1)
+        self.assertEqual(summary["observedTotalsByCurrency"], {"EUR": "2", "USD": "0"})
+        report = comparison.build_cost_comparison(matrix(records), matrix(records), "0")
+        self.assertFalse(report["comparable"])
+        self.assertFalse(report["passed"])
+
+    def test_contradictory_cost_rows_and_missing_billing_are_unavailable(self):
+        invalid = []
+        for changes in (
+            {
+                "totalCost": "0",
+                "currencyCode": "USD",
+                "costCoverage": "partial",
+                "unpricedProviderCallCount": 1,
+            },
+            {"totalCost": "0", "currencyCode": "USD", "costCoverage": "unknown"},
+            {"totalCost": None, "currencyCode": "USD", "costCoverage": "unknown"},
+            {"providerCallCount": 0, "unpricedProviderCallCount": 0, "totalCost": "0"},
+            {"costCoverage": "complete", "unpricedProviderCallCount": 1},
+        ):
+            payload = evidence()
+            payload.update(changes)
+            invalid.append(payload)
+        for payload in invalid:
+            with self.subTest(payload=payload):
+                observation = benchmark.fetch_execution_cost(
+                    CostClient({EXECUTION_ID: component(payload=payload)}), EXECUTION_ID
+                )
+                self.assertEqual(observation["status"], "unavailable")
+                summary = benchmark.build_cost_summary(
+                    [dict(case(), executionCost=observation)]
+                )
+                self.assertEqual(summary["observedTotalsByCurrency"], {})
+                self.assertFalse(summary["complete"])
+        rows = {EXECUTION_ID: component()}
+        rows[EXECUTION_ID]["billing"] = RuntimeError("404")
+        observation = benchmark.fetch_execution_cost(CostClient(rows), EXECUTION_ID)
+        self.assertEqual(observation["status"], "unavailable")
+        self.assertEqual(
+            benchmark.build_cost_summary([dict(case(), executionCost=observation)])[
+                "observedTotalsByCurrency"
+            ],
+            {},
+        )
 
     def test_currency_separation_and_exact_decimal_sum(self):
         summary = benchmark.build_cost_summary(

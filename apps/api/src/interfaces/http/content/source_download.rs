@@ -14,11 +14,10 @@ use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+use super::{inspection_snapshot_is_current, load_inspection_snapshot};
 use crate::{
     app::state::AppState,
-    domains::content::{
-        ContentDocumentSummary, ContentRevision, ContentSourceAccess, ContentSourceAccessKind,
-    },
+    domains::content::{ContentRevision, ContentSourceAccess, ContentSourceAccessKind},
     interfaces::http::{
         auth::AuthContext,
         authorization::{POLICY_DOCUMENTS_READ, load_content_document_and_authorize},
@@ -46,6 +45,9 @@ pub enum SourceRepresentation {
     skip_all,
     fields(document_id = %document_id)
 )]
+/// Download a document source.
+///
+/// Returns original source bytes for the inspection revision; document read permission is required.
 #[utoipa::path(
     get,
     path = "/v1/content/documents/{documentId}/source",
@@ -68,11 +70,20 @@ pub async fn download_document_source(
     Path(document_id): Path<Uuid>,
     Query(query): Query<SourceDownloadQuery>,
 ) -> Result<Response, ApiError> {
-    let _ = load_content_document_and_authorize(&auth, &state, document_id, POLICY_DOCUMENTS_READ)
-        .await?;
-    let summary = state.application_services.content.get_document(&state, document_id).await?;
-    let revision =
-        resolve_source_download_revision(&state, document_id, &summary, query.revision_id).await?;
+    let document =
+        load_content_document_and_authorize(&auth, &state, document_id, POLICY_DOCUMENTS_READ)
+            .await?;
+    let missing = || ApiError::resource_not_found("document source", document_id);
+    let snapshot = load_inspection_snapshot(&state, &document).await?.ok_or_else(missing)?;
+    if query.revision_id.is_some() && query.revision_id != snapshot.inspection_revision_id {
+        return Err(missing());
+    }
+    let revision = &state
+        .application_services
+        .content
+        .get_inspection_revision(&state, &snapshot)
+        .await?
+        .ok_or_else(missing)?;
     let mut descriptor = describe_content_source(
         revision.document_id,
         Some(revision.id),
@@ -81,33 +92,16 @@ pub async fn download_document_source(
             source_uri: revision.source_uri.as_deref(),
             storage_key: revision.storage_key.as_deref(),
             title: revision.title.as_deref(),
-            external_key: &summary.document.external_key,
+            external_key: &snapshot.external_key,
         },
     );
+    let file_name = snapshot.inspection_source_file_name.as_deref().ok_or_else(missing)?;
     descriptor.file_name =
-        crate::infra::repositories::content_fingerprint_repository::get_current_source_file_name(
-            &state.persistence.postgres,
-            document_id,
-            revision.id,
-        )
-        .await
-        .map_err(|error| ApiError::internal_with_log(error, "source identity lookup failed"))?
-        .ok_or_else(|| ApiError::resource_not_found("document source", document_id))?;
-    descriptor.file_name = crate::services::content::source_access::sanitize_download_file_name(
-        &descriptor.file_name,
-        "download",
-    );
+        crate::services::content::source_access::sanitize_download_file_name(file_name, "download");
 
-    let response = render_document_source(&state, &revision, &descriptor, &query).await?;
-    if !crate::infra::repositories::content_fingerprint_repository::revision_is_current(
-        &state.persistence.postgres,
-        document_id,
-        revision.id,
-    )
-    .await
-    .map_err(|error| ApiError::internal_with_log(error, "source visibility lookup failed"))?
-    {
-        return Err(ApiError::resource_not_found("document source", document_id));
+    let response = render_document_source(&state, revision, &descriptor, &query).await?;
+    if !inspection_snapshot_is_current(&state, &snapshot).await? {
+        return Err(missing());
     }
     Ok(response)
 }
@@ -196,37 +190,6 @@ fn text_file_name(file_name: &str, extension: &str) -> String {
     let stem = file_name.rsplit_once('.').map_or(file_name, |(stem, _)| stem).trim();
     let stem = if stem.is_empty() { "document" } else { stem };
     format!("{stem}.{extension}")
-}
-
-async fn resolve_source_download_revision(
-    state: &AppState,
-    document_id: Uuid,
-    summary: &ContentDocumentSummary,
-    requested_revision_id: Option<Uuid>,
-) -> Result<ContentRevision, ApiError> {
-    let revision_id =
-        crate::infra::repositories::content_fingerprint_repository::get_current_revision_id(
-            &state.persistence.postgres,
-            document_id,
-        )
-        .await
-        .map_err(|error| ApiError::internal_with_log(error, "source visibility lookup failed"))?
-        .filter(|current| requested_revision_id.is_none_or(|requested| requested == *current))
-        .ok_or_else(|| ApiError::resource_not_found("document source", document_id))?;
-
-    if let Some(active_revision) = summary.active_revision.as_ref()
-        && active_revision.id == revision_id
-    {
-        return Ok(active_revision.clone());
-    }
-
-    state
-        .application_services
-        .content
-        .get_current_revision(state, document_id)
-        .await?
-        .filter(|revision| revision.id == revision_id)
-        .ok_or_else(|| ApiError::resource_not_found("revision", revision_id))
 }
 
 async fn download_editor_markdown_source(

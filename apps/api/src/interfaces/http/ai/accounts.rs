@@ -1,5 +1,9 @@
 use super::*;
 
+/// List AI accounts.
+///
+/// Set `scopeKind` to list accounts defined at that scope. Omit it to
+/// include accounts visible from the selected workspace or library.
 #[utoipa::path(
     get,
     path = "/v1/ai/accounts",
@@ -46,6 +50,9 @@ pub async fn list_accounts(
     Ok(Json(entries.into_iter().map(map_account_summary).collect()))
 }
 
+/// Get an AI account.
+///
+/// `apiKeySummary` indicates whether a key is configured without returning it.
 #[utoipa::path(
     get,
     path = "/v1/ai/accounts/{accountId}",
@@ -77,6 +84,10 @@ pub async fn get_account(
     Ok(Json(map_account(account)))
 }
 
+/// List available provider models for an AI account.
+///
+/// Queries the provider with this account's credentials. The provider
+/// may list a model without publishing its price.
 #[utoipa::path(
     get,
     path = "/v1/ai/accounts/{account_id}/available-models",
@@ -119,6 +130,10 @@ pub async fn list_available_provider_models(
     Ok(Json(entries.into_iter().map(map_available_provider_model).collect()))
 }
 
+/// Create an AI account.
+///
+/// Stores the provider credentials in the requested scope and returns the
+/// new account with its secret redacted.
 #[utoipa::path(
     post,
     path = "/v1/ai/accounts",
@@ -233,6 +248,10 @@ pub async fn create_account(
     Ok(created_response(&format!("/v1/ai/accounts/{account_id}"), map_account(entry)))
 }
 
+/// Update an AI account.
+///
+/// Send the last `updatedAt` as `expectedUpdatedAt`. If another edit
+/// changed the account, reload it after the `409` before saving again.
 #[tracing::instrument(
     level = "info",
     name = "http.update_account",
@@ -311,6 +330,9 @@ pub async fn update_account(
     Ok(Json(map_account(entry)))
 }
 
+/// Delete an AI account.
+///
+/// Remove or reassign all bindings first. An account still in use returns `409`.
 #[tracing::instrument(
     level = "info",
     name = "http.delete_account",

@@ -9,9 +9,14 @@ import type { EvidenceBundle } from '@/shared/types'
 import { Badge, Button } from '@/shared/ui'
 import { downloadSourceRevision, hasSourceRevision } from './sourceRevision'
 
+type QuoteSource = Pick<
+  EvidenceBundle['segmentRefs'][number],
+  'documentId' | 'revisionId' | 'sourceAccess'
+>
+
 type ReportProps = Readonly<{
   report: SemanticVerificationReport
-  segments: Readonly<EvidenceBundle['segmentRefs']>
+  sourceReferences: readonly QuoteSource[]
 }>
 
 type DetailsProps = ReportProps & Readonly<{ showTitle?: boolean }>
@@ -35,9 +40,10 @@ function keyedCaveats(caveats: readonly SemanticMissingCaveat[]) {
 function SourceQuotes({
   evidence,
   report,
-  segments,
+  sourceReferences,
 }: ReportProps & Readonly<{ evidence: SemanticEvidenceLink[] }>) {
   const { t } = useTranslation()
+  if (evidence.length === 0) return null
   return (
     <ul className="semantic-quotes">
       {evidence.map((link) => {
@@ -47,11 +53,11 @@ function SourceQuotes({
           typeof source.documentId === 'string' &&
           typeof source.documentRevisionId === 'string' &&
           hasSourceRevision(source.documentId, source.documentRevisionId) &&
-          segments.some(
-            (segment) =>
-              segment.documentId === source.documentId &&
-              segment.revisionId === source.documentRevisionId &&
-              segment.sourceAccess?.kind === 'stored_document',
+          sourceReferences.some(
+            (reference) =>
+              reference.documentId === source.documentId &&
+              reference.revisionId === source.documentRevisionId &&
+              reference.sourceAccess?.kind === 'stored_document',
           )
         return (
           <li key={`${link.sourceId}:${link.span.start}:${link.span.end}`}>
@@ -88,14 +94,23 @@ function SourceQuotes({
   )
 }
 
-export function SemanticVerificationDetails({ report, segments, showTitle = true }: DetailsProps) {
-  const { t } = useTranslation()
+export function SemanticVerificationDetails({
+  report,
+  sourceReferences,
+  showTitle = true,
+}: DetailsProps) {
+  const { t, i18n } = useTranslation()
   const headingId = useId()
   const { outcome } = report
   const differentCandidate =
     report.visibleAnswerSha256 != null && report.visibleAnswerSha256 !== report.checkedAnswerSha256
   const assessment = outcome.status === 'completed' ? outcome.assessment : null
   const caveats = keyedCaveats(assessment?.missingCaveats ?? [])
+  const countClaims = assessment?.units.flatMap((unit) => unit.wordCountClaims ?? []) ?? []
+  const counts = (report.wordCounts ?? []).filter((count) =>
+    countClaims.some((claim) => claim.evidenceId === count.evidenceId),
+  )
+  const numbers = new Intl.NumberFormat(i18n.resolvedLanguage)
 
   return (
     <section className="semantic-verification" aria-labelledby={showTitle ? headingId : undefined}>
@@ -128,13 +143,70 @@ export function SemanticVerificationDetails({ report, segments, showTitle = true
               <dd>{t(`assistant.semantic.response.${assessment.responseClassification}`)}</dd>
             </div>
           </dl>
+          {counts.length > 0 ? (
+            <div className="semantic-caveats">
+              <h4>{t('assistant.semantic.wordCount.title')}</h4>
+              <dl className="semantic-assessment">
+                {counts.map((count) => {
+                  const usedRows = new Set(
+                    countClaims
+                      .filter((claim) => claim.evidenceId === count.evidenceId)
+                      .map((claim) => claim.documentIndex),
+                  )
+                  const documents = count.documents.filter((_, index) => usedRows.has(index))
+                  return (
+                    <div key={count.evidenceId}>
+                      <dt>
+                        <bdi>{count.word}</bdi>
+                      </dt>
+                      <dd>
+                        {t('assistant.semantic.wordCount.occurrences', {
+                          value: numbers.format(count.total),
+                        })}
+                      </dd>
+                      <dd>
+                        {t(
+                          `assistant.semantic.wordCount.${count.documentGrantsOnly ? 'restricted' : 'library'}`,
+                          {
+                            library: count.library,
+                            documents: numbers.format(count.countableDocuments),
+                          },
+                        )}
+                      </dd>
+                      {documents.length > 0 ? (
+                        <dd>
+                          <ul className="semantic-quotes">
+                            {documents.map((document) => (
+                              <li key={document.documentId}>
+                                {t('assistant.semantic.wordCount.contribution', {
+                                  document: document.documentTitle ?? document.documentId,
+                                  value: numbers.format(document.count),
+                                })}
+                              </li>
+                            ))}
+                          </ul>
+                        </dd>
+                      ) : null}
+                      {count.evidenceTruncated ? (
+                        <dd>{t('assistant.semantic.wordCount.truncated')}</dd>
+                      ) : null}
+                    </div>
+                  )
+                })}
+              </dl>
+            </div>
+          ) : null}
           {caveats.length > 0 ? (
             <div className="semantic-caveats">
               <h4>{t('assistant.semantic.missingCaveats')}</h4>
               {caveats.map(({ caveat, key }) => (
                 <article key={key}>
                   <p className="semantic-exact-text">{caveat.description}</p>
-                  <SourceQuotes evidence={caveat.evidence} report={report} segments={segments} />
+                  <SourceQuotes
+                    evidence={caveat.evidence}
+                    report={report}
+                    sourceReferences={sourceReferences}
+                  />
                 </article>
               ))}
             </div>
@@ -161,7 +233,11 @@ export function SemanticVerificationDetails({ report, segments, showTitle = true
                   <p>{t('assistant.semantic.assertsAbsence')}</p>
                 ) : null}
                 {verdict ? (
-                  <SourceQuotes evidence={verdict.evidence} report={report} segments={segments} />
+                  <SourceQuotes
+                    evidence={verdict.evidence}
+                    report={report}
+                    sourceReferences={sourceReferences}
+                  />
                 ) : null}
               </details>
             )

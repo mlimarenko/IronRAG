@@ -12,7 +12,7 @@ use crate::{
     infra::{
         knowledge_plane::{IngestAttemptMutationOutcome, IngestRevisionWriteAuthority},
         knowledge_rows::KnowledgeRevisionRow,
-        repositories::ingest_repository,
+        repositories::{content_revision_repository, ingest_repository},
     },
     integrations::xberg,
     services::content::service::ContentService,
@@ -20,8 +20,10 @@ use crate::{
         ExtractionOutput, ExtractionSourceMetadata,
         document_summary::{DocumentSummaryBlock, build_document_summary_from_blocks},
         file_extract::{
-            ExtractionFailureClass, build_inline_text_extraction_plan, xberg_failure_class,
+            ExtractionFailureClass, FileExtractionPlan, build_inline_text_extraction_plan,
+            build_plan_from_html_capture, xberg_failure_class,
         },
+        html_main_content::{HTML_EXTRACTION_KIND, matches_html_capture_source},
     },
 };
 
@@ -59,6 +61,80 @@ fn persisted_revision_file_name(revision: &KnowledgeRevisionRow) -> String {
         .unwrap_or_else(|| format!("revision-{}", revision.revision_id))
 }
 
+async fn load_admitted_html_plan(
+    state: &AppState,
+    authority: IngestRevisionWriteAuthority,
+    revision: &KnowledgeRevisionRow,
+    stored_bytes: &[u8],
+) -> Result<IngestAttemptMutationOutcome<Option<FileExtractionPlan>>, ContentExtractionError> {
+    let rows = ingest_repository::list_content_revision_ingest_units_fenced(
+        &state.persistence.postgres,
+        authority,
+        INGEST_STAGE_EXTRACT_CONTENT,
+    )
+    .await
+    .map_err(|error| {
+        ContentExtractionError::extraction_failed("extract_unit_read_failed", error.to_string())
+    })?;
+    let IngestAttemptMutationOutcome::Applied(mut rows) = rows else {
+        return Ok(IngestAttemptMutationOutcome::AuthorityLost);
+    };
+    let Some(row) = rows.pop() else {
+        return Ok(IngestAttemptMutationOutcome::Applied(None));
+    };
+    let content = row.content_text.ok_or_else(unsafe_checkpoint_error)?;
+    let source_map = row.source_map_json.ok_or_else(unsafe_checkpoint_error)?;
+    let source_checksum = format!("sha256:{}", hex::encode(Sha256::digest(stored_bytes)));
+    if !rows.is_empty()
+        || row.revision_id != revision.revision_id
+        || row.unit_kind != HTML_EXTRACTION_KIND
+        || row.unit_state != "completed"
+        || (row.unit_ordinal, row.range_start, row.range_end) != (1, 1, 1)
+        || row.content_checksum.as_deref() != Some(sha256_text(&content).as_str())
+        || revision.checksum != source_checksum
+        || !matches_html_capture_source(&source_map, &source_checksum)
+    {
+        return Err(unsafe_checkpoint_error());
+    }
+    let warnings =
+        serde_json::from_value(row.warnings_json).map_err(|_| unsafe_checkpoint_error())?;
+    let plan = build_plan_from_html_capture(&content, source_map, warnings);
+    Ok(IngestAttemptMutationOutcome::Applied(Some(plan)))
+}
+
+/// Returns the immutable source identity of a visibility-bound revision.
+///
+/// The identity is read from the exact persisted revision admission, never from
+/// the document's current head. `Some` means extraction must consume only the
+/// verified saved bytes named by that admission; ordinary revisions return
+/// `None` and keep the unprotected extraction path.
+async fn protected_revision_admission(
+    state: &AppState,
+    revision_id: Uuid,
+) -> Result<Option<ironrag_contracts::documents::ReplacementIdentity>, ContentExtractionError> {
+    let admission = content_revision_repository::get_revision_admission_identity(
+        &state.persistence.postgres,
+        revision_id,
+    )
+    .await
+    .map_err(|error| {
+        ContentExtractionError::extraction_failed(
+            "extract_admission_identity_read_failed",
+            format!(
+                "failed to read revision admission identity for revision {revision_id}: {error}"
+            ),
+        )
+    })?;
+    Ok(match admission {
+        Some(ironrag_contracts::documents::RevisionAdmissionIdentity::Mutation {
+            visibility_intent_id: Some(_),
+            replacement,
+            ..
+        }) => Some(replacement),
+        _ => None,
+    })
+}
+
 pub(super) async fn resolve_ingest_content(
     state: &AppState,
     job: &ingest_repository::IngestJobRow,
@@ -67,9 +143,10 @@ pub(super) async fn resolve_ingest_content(
     cancellation_token: &CancellationToken,
 ) -> Result<IngestAttemptMutationOutcome<ExtractedContent>, ContentExtractionError> {
     ensure_extraction_not_cancelled(cancellation_token, revision.revision_id)?;
+    let protected_admission = protected_revision_admission(state, revision.revision_id).await?;
     let storage_ref =
         match revision.storage_ref.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-            Some(storage_ref) => storage_ref.to_string(),
+            Some(storage_ref) => Some(storage_ref.to_string()),
             None => Box::pin(await_with_extraction_cancellation(
                 cancellation_token,
                 revision.revision_id,
@@ -82,16 +159,29 @@ pub(super) async fn resolve_ingest_content(
             .map_err(|_| {
                 ContentExtractionError::missing_stored_source(job.id, revision.revision_id)
             })?
-            .unwrap_or_default(),
+            .filter(|value| !value.trim().is_empty()),
         };
-    if !storage_ref.is_empty() {
-        let stored_bytes = await_with_extraction_cancellation(
-            cancellation_token,
-            revision.revision_id,
-            state.content_storage.read_revision_source(&storage_ref),
-        )
-        .await?
-        .map_err(|error| ContentExtractionError::stored_source_read(&storage_ref, error))?;
+    if let Some(storage_ref) = storage_ref {
+        let stored_bytes = match &protected_admission {
+            Some(replacement) => await_with_extraction_cancellation(
+                cancellation_token,
+                revision.revision_id,
+                state.content_storage.read_verified_revision_source(
+                    &storage_ref,
+                    &replacement.checksum,
+                    replacement.byte_size,
+                ),
+            )
+            .await?
+            .map_err(|_| ContentExtractionError::stored_source_unavailable(revision.revision_id))?,
+            None => await_with_extraction_cancellation(
+                cancellation_token,
+                revision.revision_id,
+                state.content_storage.read_revision_source(&storage_ref),
+            )
+            .await?
+            .map_err(|error| ContentExtractionError::stored_source_read(&storage_ref, error))?,
+        };
         let file_name = persisted_revision_file_name(revision);
         if is_pdf_revision(revision, &file_name) {
             return resolve_resumable_pdf_extract_content(
@@ -107,23 +197,40 @@ pub(super) async fn resolve_ingest_content(
             )
             .await;
         }
-        // Let a bounded in-flight provider call return its receipts before honoring
-        // cancellation. Dropping this future would lose paid empty-attempt usage.
-        let result = ContentService::build_runtime_extraction_plan(
-            state,
-            crate::services::content::service::RuntimeExtractionUpload {
-                library_id: revision.library_id,
-                authority,
-                file_name: &file_name,
-                mime_type: Some(revision.mime_type.as_str()),
-                file_bytes: &stored_bytes,
-            },
-            cancellation_token,
-        )
-        .await;
+        let admitted_plan = if revision.revision_kind == "web_page" {
+            match Box::pin(load_admitted_html_plan(state, authority, revision, &stored_bytes))
+                .await?
+            {
+                IngestAttemptMutationOutcome::Applied(plan) => plan,
+                IngestAttemptMutationOutcome::AuthorityLost => {
+                    return Ok(IngestAttemptMutationOutcome::AuthorityLost);
+                }
+            }
+        } else {
+            None
+        };
+        let (plan, stage_source) = if let Some(plan) = admitted_plan {
+            (plan, "admitted_html_unit")
+        } else {
+            // Let a bounded in-flight provider call return its receipts before honoring cancellation.
+            let result = ContentService::build_runtime_extraction_plan(
+                state,
+                crate::services::content::service::RuntimeExtractionUpload {
+                    library_id: revision.library_id,
+                    authority,
+                    file_name: &file_name,
+                    mime_type: Some(revision.mime_type.as_str()),
+                    file_bytes: &stored_bytes,
+                },
+                cancellation_token,
+            )
+            .await;
+            ensure_extraction_not_cancelled(cancellation_token, revision.revision_id)?;
+            let plan = result
+                .map_err(|rejection| ContentExtractionError::from_upload_rejection(&rejection))?;
+            (plan, "content_storage")
+        };
         ensure_extraction_not_cancelled(cancellation_token, revision.revision_id)?;
-        let plan = result
-            .map_err(|rejection| ContentExtractionError::from_upload_rejection(&rejection))?;
         // Move `plan` into the result rather than cloning: for a large PDF
         // with hundreds of images the payload can be 150+ MB, and cloning
         // multiplies peak RSS by the library job parallelism limit.
@@ -137,7 +244,7 @@ pub(super) async fn resolve_ingest_content(
             "lineCount": plan.source_format_metadata.line_count,
             "pageCount": plan.source_format_metadata.page_count,
             "normalizationProfile": plan.normalization_profile,
-            "source": "content_storage",
+            "source": stage_source,
             "storageRef": storage_ref,
         });
         return Ok(IngestAttemptMutationOutcome::Applied(ExtractedContent {
@@ -147,6 +254,13 @@ pub(super) async fn resolve_ingest_content(
             extraction_plan: plan,
             stage_details,
         }));
+    }
+
+    // A visibility-bound admission is proven only by its saved source bytes.
+    // Without a storage reference there is nothing to verify, and normalized
+    // text must never stand in for the approved bytes.
+    if protected_admission.is_some() {
+        return Err(ContentExtractionError::stored_source_unavailable(revision.revision_id));
     }
 
     if let Some(text) = revision
@@ -382,7 +496,7 @@ async fn current_pdf_extraction_identity(
         .map_err(|_| unsafe_checkpoint_error())?;
     Ok(serde_json::json!({
         "source_sha256": hex::encode(Sha256::digest(bytes)),
-        "contract":xberg::CONTRACT,"producer":xberg::PRODUCER,"engine":xberg::ENGINE,"profile":xberg::PROFILE,
+        "contract":xberg::CONTRACT,"producer":xberg::PRODUCER,"engine":xberg::engine_identity(),"profile":xberg::PROFILE,
         "policy":policy,"vision_binding":binding,
         "visual_policy":"vision_only/1","render_strategy":"native-visual-inputs/1",
         "text_byte_limit":crate::integrations::extraction_protocol::MAX_TEXT,
@@ -1223,7 +1337,7 @@ mod checkpoint_tests {
 
     fn identity() -> serde_json::Value {
         serde_json::json!({"source_sha256":"a".repeat(64),"contract":xberg::CONTRACT,
-            "producer":xberg::PRODUCER,"engine":xberg::ENGINE,"profile":xberg::PROFILE,
+            "producer":xberg::PRODUCER,"engine":xberg::engine_identity(),"profile":xberg::PROFILE,
             "visual_policy":"vision_only/1","policy":{"rasterImageEngine":"vision"},
             "vision_binding":{"binding_id":"test"},"render_strategy":"native-visual-inputs/1",
             "text_byte_limit":crate::integrations::extraction_protocol::MAX_TEXT,

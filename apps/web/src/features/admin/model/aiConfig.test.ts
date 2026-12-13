@@ -13,6 +13,7 @@ import {
   aiReadinessStage,
   reachableAiScope,
   recommendAiConfigSection,
+  resolveBindingForPurpose,
   summarizeAiReadiness,
   suggestBindingSelection,
 } from './aiConfig'
@@ -150,7 +151,61 @@ function summaryInput(
   }
 }
 
+describe('resolveBindingForPurpose', () => {
+  it('selects the first active scope while preserving the local record', () => {
+    const local = binding('query_answer', { id: 'library', scopeKind: 'library' })
+    const workspace = binding('query_answer', { id: 'workspace', scopeKind: 'workspace' })
+    const instance = binding('query_answer', { id: 'instance' })
+    const resolve = (
+      localState: AIBinding['state'],
+      workspaceState: AIBinding['state'],
+      instanceState: AIBinding['state'],
+    ) =>
+      resolveBindingForPurpose({
+        purpose: 'query_answer',
+        selectedScope: 'library',
+        bindingsForScope: [{ ...local, state: localState }],
+        workspaceBindings: [{ ...workspace, state: workspaceState }],
+        instanceBindings: [{ ...instance, state: instanceState }],
+      })
+
+    expect(resolve('active', 'active', 'active')).toMatchObject({
+      localBinding: { id: 'library' },
+      effectiveBinding: { id: 'library' },
+      sourceKind: 'library',
+    })
+    expect(resolve('disabled', 'active', 'active')).toMatchObject({
+      localBinding: { id: 'library' },
+      effectiveBinding: { id: 'workspace' },
+      sourceKind: 'workspace',
+    })
+    expect(resolve('disabled', 'invalid', 'active')).toMatchObject({
+      localBinding: { id: 'library' },
+      effectiveBinding: { id: 'instance' },
+      sourceKind: 'instance',
+    })
+    expect(resolve('invalid', 'disabled', 'invalid')).toMatchObject({
+      localBinding: { id: 'library' },
+      effectiveBinding: null,
+      sourceKind: null,
+    })
+  })
+})
+
 describe('summarizeAiReadiness', () => {
+  it('uses the active parent when the local binding is disabled', () => {
+    const summary = summarizeAiReadiness(
+      summaryInput({
+        selectedScope: 'library',
+        bindingsForScope: [binding('query_answer', { scopeKind: 'library', state: 'disabled' })],
+        workspaceBindings: [binding('query_answer', { scopeKind: 'workspace', state: 'invalid' })],
+        instanceBindings: [binding('query_answer')],
+      }),
+    )
+    expect(summary.executableEffectiveBindings).toBe(1)
+    expect(summary.localBindingCount).toBe(1)
+    expect(summary.missingPurposes).not.toContain('query_answer')
+  })
   it('counts effective inherited runtime bindings for child scopes', () => {
     const summary = summarizeAiReadiness(
       summaryInput({

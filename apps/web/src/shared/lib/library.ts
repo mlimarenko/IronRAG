@@ -13,21 +13,18 @@ const QUERY_READY_PURPOSES = new Set<AiBindingPurpose>([
   'agent',
 ])
 
+export function isQueryPurpose(purpose: AiBindingPurpose) {
+  return QUERY_READY_PURPOSES.has(purpose)
+}
+
+export function libraryBindingsPath(libraryId: string) {
+  return `/admin/ai?scope=library&lib=${encodeURIComponent(libraryId)}`
+}
+
 function localizedLibraryName(slug: string, fallbackName: string, locale: Locale): string {
   return slug === 'default-library'
     ? i18n.t('shell.defaultLibraryLabel', { lng: locale })
     : fallbackName
-}
-
-function isLibraryQueryReady(
-  ingestionReady: boolean,
-  queryReady: boolean | null | undefined,
-  missingBindingPurposes: AiBindingPurpose[],
-): boolean {
-  return (
-    queryReady ??
-    (ingestionReady && !missingBindingPurposes.some((purpose) => QUERY_READY_PURPOSES.has(purpose)))
-  )
 }
 
 export function mapShellLibrary(library: LibrarySummary, locale: Locale): Library {
@@ -39,11 +36,7 @@ export function mapShellLibrary(library: LibrarySummary, locale: Locale): Librar
     createdAt: '',
     includeDocumentHintInMcpAnswers: true,
     ingestionReady: library.ingestionReady,
-    queryReady: isLibraryQueryReady(
-      library.ingestionReady,
-      library.queryReady,
-      missingBindingPurposes,
-    ),
+    queryReady: library.queryReady ?? !missingBindingPurposes.some(isQueryPurpose),
     missingBindingPurposes,
   }
 }
@@ -57,11 +50,7 @@ export function mapCatalogLibrary(library: CatalogLibraryResponse, locale: Local
     createdAt: '',
     includeDocumentHintInMcpAnswers: library.includeDocumentHintInMcpAnswers,
     ingestionReady: library.ingestionReadiness.ready,
-    queryReady: isLibraryQueryReady(
-      library.ingestionReadiness.ready,
-      undefined,
-      missingBindingPurposes,
-    ),
+    queryReady: !missingBindingPurposes.some(isQueryPurpose),
     missingBindingPurposes,
   }
 }

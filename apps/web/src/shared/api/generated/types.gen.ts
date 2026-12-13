@@ -7,24 +7,20 @@ export type ClientOptions = {
 /**
  * Multi-value filters for each library grid column.
  *
- * A nullable array per column: an absent key, whole-key `null` or `[]` means
- * "no constraint"; a `null` element
- * selects the column's own NULL bucket; several values are OR within the column
- * and AND across columns. Values are the canonical displayed values, so a
- * decimal cost keeps its source text and a blocked cost's documents/calls stay
- * a real NULL rather than a fabricated zero.
+ * An absent key, `null` or `[]` leaves a column unrestricted. A `null` element
+ * selects unavailable values. Values within a column use OR; columns use AND.
  */
 export type AdminLibraryColumnFilters = {
     /**
-     * Billed provider call counts; `null` is the blocked-rollup bucket.
+     * Completed provider calls. Use `[null]` to select unavailable counts.
      */
     calls?: Array<number | null> | null;
     /**
      * Billed cost values as `{amount, currencyCode, coverage, unpricedCallCount}`.
      */
-    cost?: Array<null | AdminLibraryCostValue> | null;
+    cost?: Array<AdminLibraryCostValue | null> | null;
     /**
-     * Billed document counts; `null` is the blocked-rollup bucket.
+     * Current document counts. An empty library has zero documents.
      */
     documents?: Array<number | null> | null;
     /**
@@ -50,7 +46,7 @@ export type AdminLibraryColumnFilters = {
 };
 
 /**
- * Billing coverage rendered for an administration library row.
+ * How much of the library's usage has a confirmed price.
  */
 export type AdminLibraryCostCoverage = 'complete' | 'partial' | 'unknown';
 
@@ -63,7 +59,7 @@ export type AdminLibraryCostSearch = {
      * Exact rounded display amount, when the term names one.
      */
     amount?: string | null;
-    coverage?: null | AdminLibraryCostCoverage;
+    coverage?: AdminLibraryCostCoverage | null;
     /**
      * Displayed ISO currency code, when present in the term.
      */
@@ -75,7 +71,7 @@ export type AdminLibraryCostSearch = {
 };
 
 /**
- * Billed usage rendered for one administration library row.
+ * Recorded provider calls and confirmed charges.
  */
 export type AdminLibraryCostSummary = {
     /**
@@ -83,38 +79,34 @@ export type AdminLibraryCostSummary = {
      */
     costCoverage: AdminLibraryCostCoverage;
     /**
-     * ISO currency code shared by the priced calls.
+     * Currency code, or `null` if there is no confirmed amount.
      */
-    currencyCode: string;
+    currencyCode?: string | null;
     /**
-     * Documents represented by the billing rollup.
+     * Documents with recorded usage, including those since deleted.
      */
     documentCount: number;
     /**
-     * Provider calls represented by the billing rollup.
+     * Completed calls, including ones with incomplete charges.
      */
     providerCallCount: number;
     /**
-     * Decimal cost encoded as a string to preserve precision.
+     * Unrounded decimal string, or `null` when coverage is `unknown`.
      */
-    totalCost: string;
+    totalCost?: string | null;
     /**
-     * Provider calls for which no price was configured.
+     * Calls with incomplete charges or usage, including unresolved attempts.
      */
     unpricedProviderCallCount: number;
 };
 
 /**
- * Displayed cost identity shared by cells, facets, filters, search and sorting.
- *
- * `amount` is the rounded display decimal (two fraction digits by default),
- * kept as source text
- * so no float ever touches it, and `currency_code` scopes it so an amount never
- * silently matches another currency's row.
+ * The library list displays and filters by the rounded `amount` and
+ * `currencyCode`. Use `costSummary.totalCost` for the unrounded amount.
  */
 export type AdminLibraryCostValue = {
     /**
-     * Rounded display amount, exact decimal source string.
+     * Rounded amount as a decimal string.
      */
     amount: string;
     /**
@@ -122,37 +114,29 @@ export type AdminLibraryCostValue = {
      */
     coverage: AdminLibraryCostCoverage;
     /**
-     * ISO 4217 code of the single currency the amount is denominated in.
+     * ISO 4217 currency code.
      */
     currencyCode: string;
     /**
-     * Provider calls for which no price was configured.
+     * Calls with incomplete charges or usage, including unresolved attempts.
      */
     unpricedCallCount: number;
 };
 
 /**
- * Columns the administration library grid can sort, filter and facet on. Ids
- * are the server's own vocabulary: the grid column id, the sort key and the
- * facet column all agree on one name.
+ * Column names for sorting, filtering and listing filter values.
  */
 export type AdminLibraryFacetColumn = 'library' | 'workspace' | 'documents' | 'queue' | 'cost' | 'calls' | 'readiness' | 'lifecycle';
 
 /**
- * One distinct facet value with its row count.
- *
- * Exactly the typed slots the column owns are present: `text` for
- * library/workspace/lifecycle, `number`
- * for documents/queue/calls, and `decimal` + `currencyCode` + `coverage` +
- * `unpricedCallCount` for cost. `flag` is readiness. The
- * column's NULL bucket carries none of them.
+ * One distinct value and its row count. A missing value has only `count`.
  */
 export type AdminLibraryFacetValue = {
     /**
-     * Libraries carrying this value within the self-excluded filter set.
+     * Matching libraries after excluding this column's filter.
      */
     count: number;
-    coverage?: null | AdminLibraryCostCoverage;
+    coverage?: AdminLibraryCostCoverage | null;
     /**
      * The cost amount's single ISO currency code.
      */
@@ -216,7 +200,7 @@ export type AdminLibraryFacetsResponse = {
 };
 
 /**
- * Ingestion binding state rendered for an administration library row.
+ * Model bindings needed to ingest documents.
  */
 export type AdminLibraryIngestionReadiness = {
     /**
@@ -230,15 +214,19 @@ export type AdminLibraryIngestionReadiness = {
 };
 
 /**
- * Narrow library row rendered by the administration list.
+ * Library status, current document count and recorded usage.
  */
 export type AdminLibraryListItem = {
-    costSummary?: null | AdminLibraryCostSummary;
-    costValue?: null | AdminLibraryCostValue;
+    costSummary?: AdminLibraryCostSummary | null;
+    costValue?: AdminLibraryCostValue | null;
     /**
      * Human-readable library name.
      */
     displayName: string;
+    /**
+     * Current, non-deleted documents in all processing states, including those without usage.
+     */
+    documentCount: number;
     /**
      * Library identifier.
      */
@@ -256,7 +244,7 @@ export type AdminLibraryListItem = {
      */
     lifecycleState: string;
     /**
-     * Ingest jobs waiting in this library's queue (`queue_state = 'queued'`).
+     * Ingest jobs in the `queued` state.
      */
     queuedJobCount: number;
     /**
@@ -270,10 +258,10 @@ export type AdminLibraryListItem = {
 };
 
 /**
- * Bounded administration library page.
+ * One page of libraries with totals for all matching libraries.
  */
 export type AdminLibraryPageResponse = {
-    aggregateCostSummary?: null | AdminLibraryCostSummary;
+    aggregateCostSummary?: AdminLibraryCostSummary | null;
     /**
      * Counts for the current server-side filter set.
      */
@@ -289,14 +277,8 @@ export type AdminLibraryPageResponse = {
 };
 
 /**
- * Typed alternatives to literal whole-table search.
- *
- * Hints derived from the term the operator typed: the canonical numbers a
- * formatted documents/queue/calls
- * label spells, the canonical rounded decimals a cost label carries, whether
- * the term names the unavailable/unknown label, and the readiness / lifecycle
- * values whose localized label matches. Each present group is an OR
- * alternative to the literal text search, never a lexicon.
+ * Numeric values and localized labels that match a library search term.
+ * A row matches if it satisfies the literal search or any supplied hint.
  */
 export type AdminLibrarySearchHints = {
     /**
@@ -326,7 +308,7 @@ export type AdminLibrarySortKey = 'library' | 'workspace' | 'documents' | 'queue
 export type AdminLibrarySortOrder = 'asc' | 'desc';
 
 /**
- * Workspace identity rendered beside an administration library row.
+ * Workspace that owns the library.
  */
 export type AdminLibraryWorkspaceSummary = {
     /**
@@ -402,13 +384,24 @@ export type AiBindingResponse = {
 export type AiScopeKind = 'instance' | 'workspace' | 'library';
 
 /**
- * One typed disambiguation choice the answer pipeline surfaced alongside a
- * clarifying answer.
- *
- * `kind` reuses the existing typed vocabulary where it applies — a graph
- * `node_type` for entity probes, `"document"` for a document-derived variant
- * — so agents can route a follow-up without parsing the prose answer body.
- * `confidence` is `None` when the branch has no ranking signal to expose.
+ * RFC 9457 `application/problem+json` response. Use `code` to identify
+ * the error. Additional fields such as `existingDocumentId` appear at
+ * the top level.
+ */
+export type ApiErrorBody = ({
+    [key: string]: unknown;
+} | null) & {
+    code: string;
+    detail: string;
+    request_id?: string | null;
+    status: number;
+    title: string;
+    type: string;
+};
+
+/**
+ * One possible interpretation of an ambiguous question. `kind` identifies
+ * the graph node type or `document`. Unranked candidates omit `confidence`.
  */
 export type AssistantAnswerCandidate = {
     /**
@@ -416,7 +409,7 @@ export type AssistantAnswerCandidate = {
      */
     confidence?: number | null;
     /**
-     * Typed candidate category used for follow-up routing.
+     * Determines how the assistant handles a follow-up.
      */
     kind: string;
     /**
@@ -430,14 +423,8 @@ export type AssistantAnswerCandidate = {
 };
 
 /**
- * Structured provenance for a single answer candidate.
- *
- * Every field is optional because the clarify branches surface candidates
- * derived from different evidence shapes: a graph-entity probe carries an
- * `entity_id`, a document-derived variant carries a `document_id`, and a
- * label-only variant (e.g. a grouped-reference title) carries none.
- * Callers treat a present id as a stable handle for a follow-up tool call
- * and a missing id as "label only".
+ * Use the available IDs to look up a candidate's sources. A candidate
+ * identified only by its label has no IDs.
  */
 export type AssistantAnswerCandidateProvenance = {
     /**
@@ -455,12 +442,8 @@ export type AssistantAnswerCandidateProvenance = {
 };
 
 /**
- * Finalizer-owned disposition of the public answer body.
- *
- * This is intentionally separate from [`AssistantVerificationState`]: a
- * strict safe fallback is terminal but non-factual, while ordinary grounded
- * prose may be factual-ready even when literal verification was not
- * applicable.
+ * What the user received, independent of evidence verification.
+ * A `safe_fallback` ends the turn without a factual answer.
  */
 export type AssistantAnswerDisposition = 'non_terminal' | 'factual_ready' | 'safe_fallback' | 'clarification';
 
@@ -494,9 +477,7 @@ export type AssistantChunkReference = {
      */
     rank: number;
     /**
-     * Immutable document revision the chunk was extracted from, hydrated from
-     * the chunk row at read time. Absent for historical references and for
-     * chunks whose document no longer exists.
+     * Source revision ID. Can be `null` for older citations or deleted documents.
      */
     revisionId?: string | null;
     /**
@@ -510,12 +491,8 @@ export type AssistantChunkReference = {
 };
 
 /**
- * Typed clarification metadata attached to a grounded-answer turn.
- *
- * The prose answer body stays authoritative for humans; this object is
- * additive machine-readable metadata for agent callers. `required` is
- * `true` only when the turn returned a clarifying answer; otherwise the
- * candidate list is empty and `question` is `None`.
+ * When `required` is true, ask the user to clarify. Otherwise `question`
+ * is omitted and `answerCandidates` is empty.
  */
 export type AssistantClarification = {
     /**
@@ -547,7 +524,7 @@ export type AssistantContentSourceAccess = {
 };
 
 /**
- * Hydrated message presented in assistant conversation history.
+ * A message from the conversation history.
  */
 export type AssistantConversationMessage = {
     /**
@@ -558,7 +535,7 @@ export type AssistantConversationMessage = {
      * Server-observed elapsed processing time for an active execution.
      */
     elapsedMs?: number | null;
-    evidence?: null | AssistantEvidenceBundle;
+    evidence?: AssistantEvidenceBundle | null;
     /**
      * Execution associated with the message, when applicable.
      */
@@ -575,6 +552,50 @@ export type AssistantConversationMessage = {
      * Time at which the message was recorded.
      */
     timestamp: string;
+};
+
+/**
+ * Exact excerpt sent to the model. Offsets in `[sliceStartOffset, sliceEndOffset)`
+ * count Unicode scalar values in the recorded revision, not UTF-8 bytes.
+ */
+export type AssistantDocumentWindowReference = {
+    /**
+     * Canonical document the window belongs to.
+     */
+    documentId: string;
+    /**
+     * Display title of the source document.
+     */
+    documentTitle: string;
+    /**
+     * Exact canonical excerpt emitted for this window.
+     */
+    excerpt: string;
+    /**
+     * Execution that selected the window.
+     */
+    executionId: string;
+    /**
+     * Position assigned by evidence ranking.
+     */
+    rank: number;
+    /**
+     * Immutable document revision containing the window.
+     */
+    revisionId: string;
+    /**
+     * `sourceId` in the semantic report when it covers this exact window.
+     */
+    semanticSourceId?: string | null;
+    /**
+     * Exclusive canonical character offset of the window.
+     */
+    sliceEndOffset: number;
+    /**
+     * Inclusive canonical character offset of the window.
+     */
+    sliceStartOffset: number;
+    sourceAccess?: AssistantContentSourceAccess | null;
 };
 
 /**
@@ -616,7 +637,7 @@ export type AssistantEntityReference = {
  */
 export type AssistantEvidenceBundle = {
     /**
-     * Finalizer-owned outcome of the public answer body.
+     * Outcome of the answer shown to the user.
      */
     answerDisposition?: AssistantAnswerDisposition;
     /**
@@ -624,11 +645,13 @@ export type AssistantEvidenceBundle = {
      */
     chunkReferences: Array<AssistantChunkReference>;
     /**
-     * Typed terminal clarification and its structured choices. This is
-     * included on history evidence so a page reload preserves the same
-     * machine-readable outcome as the live execution response.
+     * Clarifying question and choices saved with this turn.
      */
     clarification: AssistantClarification;
+    /**
+     * Exact passages from the source documents.
+     */
+    documentWindowReferences: Array<AssistantDocumentWindowReference>;
     /**
      * Graph entities cited by the answer.
      */
@@ -637,7 +660,7 @@ export type AssistantEvidenceBundle = {
      * Prepared document segments used as structured answer evidence.
      */
     preparedSegmentReferences: Array<AssistantPreparedSegmentReference>;
-    referenceSummary?: null | AssistantReferenceSummary;
+    referenceSummary?: AssistantReferenceSummary | null;
     /**
      * Graph relations cited by the answer.
      */
@@ -650,9 +673,9 @@ export type AssistantEvidenceBundle = {
      * Agent-runtime state associated with the answer.
      */
     runtimeSummary: AssistantRuntimeSummary;
-    semanticVerification?: null | SemanticVerificationReport;
+    semanticVerification?: SemanticVerificationReport | null;
     /**
-     * Typed facts selected from the evidence plane for this answer.
+     * Extracted facts cited by the answer.
      */
     technicalFactReferences: Array<AssistantTechnicalFactReference>;
     /**
@@ -666,7 +689,7 @@ export type AssistantEvidenceBundle = {
 };
 
 /**
- * Persisted execution that resolves one assistant request.
+ * One assistant request, its state and start time.
  */
 export type AssistantExecution = {
     /**
@@ -706,11 +729,11 @@ export type AssistantExecution = {
      */
     queryText: string;
     /**
-     * User turn that initiated the execution, when persisted.
+     * ID of the user's message, if recorded.
      */
     requestTurnId?: string | null;
     /**
-     * Assistant turn produced by the execution, when persisted.
+     * ID of the assistant's reply, if recorded.
      */
     responseTurnId?: string | null;
     /**
@@ -728,23 +751,19 @@ export type AssistantExecution = {
 };
 
 /**
- * Complete persisted evidence and turn context for one execution.
+ * Request, reply, sources and verification results for one execution.
  */
 export type AssistantExecutionDetail = {
     /**
-     * Finalizer-owned typed outcome. Historical rows created before this
-     * field existed deserialize conservatively as `non_terminal`.
+     * Older turns without a recorded outcome return `non_terminal`.
      */
     answerDisposition?: AssistantAnswerDisposition;
     /**
-     * Chunk citations persisted with this execution record.
+     * Cited text chunks.
      */
     chunkReferences: Array<AssistantChunkReference>;
     /**
-     * Typed clarification metadata for this turn. Defaults to
-     * `required: false` with no candidates for ordinary answers and for
-     * historical rows created before typed clarification persistence; a
-     * clarify turn populates `question` and `answer_candidates`.
+     * If `required` is true, show `question` and the choices in `answerCandidates`.
      */
     clarification?: AssistantClarification;
     /**
@@ -752,7 +771,11 @@ export type AssistantExecutionDetail = {
      */
     contextBundleId: string;
     /**
-     * Entity citations retained for execution inspection and replay.
+     * Exact passages from the source documents.
+     */
+    documentWindowReferences: Array<AssistantDocumentWindowReference>;
+    /**
+     * Cited graph entities.
      */
     entityReferences: Array<AssistantEntityReference>;
     /**
@@ -760,16 +783,16 @@ export type AssistantExecutionDetail = {
      */
     execution: AssistantExecution;
     /**
-     * Structured segment citations persisted with this execution record.
+     * Cited document segments.
      */
     preparedSegmentReferences: Array<AssistantPreparedSegmentReference>;
-    referenceSummary?: null | AssistantReferenceSummary;
+    referenceSummary?: AssistantReferenceSummary | null;
     /**
-     * Relation citations retained for execution inspection and replay.
+     * Cited graph relations.
      */
     relationReferences: Array<AssistantRelationReference>;
-    requestTurn?: null | AssistantTurn;
-    responseTurn?: null | AssistantTurn;
+    requestTurn?: AssistantTurn | null;
+    responseTurn?: AssistantTurn | null;
     /**
      * Ordered summaries of runtime stages observed during execution.
      */
@@ -778,9 +801,9 @@ export type AssistantExecutionDetail = {
      * Agent-runtime state associated with the execution.
      */
     runtimeSummary: AssistantRuntimeSummary;
-    semanticVerification?: null | SemanticVerificationReport;
+    semanticVerification?: SemanticVerificationReport | null;
     /**
-     * Typed fact citations persisted with this execution record.
+     * Cited facts.
      */
     technicalFactReferences: Array<AssistantTechnicalFactReference>;
     /**
@@ -788,7 +811,7 @@ export type AssistantExecutionDetail = {
      */
     verificationState: AssistantVerificationState;
     /**
-     * Structured verification limitations stored with the execution.
+     * Warnings about limits on verification.
      */
     verificationWarnings: Array<AssistantVerificationWarning>;
 };
@@ -798,7 +821,7 @@ export type AssistantExecutionDetail = {
  */
 export type AssistantHydratedConversation = {
     /**
-     * Hydrated messages in conversation order.
+     * Messages in conversation order.
      */
     messages: Array<AssistantConversationMessage>;
     /**
@@ -903,15 +926,12 @@ export type AssistantPreparedSegmentReference = {
      * Referenced prepared-segment identifier.
      */
     segmentId: string;
-    sourceAccess?: null | AssistantContentSourceAccess;
+    sourceAccess?: AssistantContentSourceAccess | null;
 };
 
 /**
- * Cardinality metadata for a user-facing projection of assistant evidence.
- *
- * Query execution storage and operator debug endpoints retain the complete
- * evidence set. Interactive UI surfaces may return a deterministic bounded
- * projection and use this summary to report how much durable evidence exists.
+ * Compare `returnedCount` with `totalCount` to see how many references
+ * the response omits. The execution retains the full set.
  */
 export type AssistantReferenceSummary = {
     /**
@@ -963,8 +983,7 @@ export type AssistantRelationReference = {
  */
 export type AssistantRuntimeStageSummary = {
     /**
-     * Total wall-clock spent in this pipeline stage across its attempts.
-     * `None` for executions recorded before stage timing existed.
+     * Elapsed milliseconds across all attempts. Omitted if not recorded.
      */
     durationMs?: number | null;
     /**
@@ -990,7 +1009,7 @@ export type AssistantRuntimeSummary = {
      */
     activeStage?: string | null;
     /**
-     * Terminal completion time, or `None` while still active.
+     * Completion time, or `null` while still active.
      */
     completedAt?: string | null;
     /**
@@ -1068,18 +1087,15 @@ export type AssistantSessionListItem = {
 export type AssistantSystemPromptResponse = {
     libraryId?: string | null;
     /**
-     * Template rendered with the `<workspace>/<library>` ref
-     * of the requested `libraryId`, when one was passed. Same text the
-     * public MCP clients should use for that library.
+     * Prompt with the `<workspace>/<library>` reference, or `null` if
+     * `libraryId` was omitted.
      */
     rendered?: string | null;
     /**
-     * Raw template with the `{LIBRARY_REF}` placeholder. This is what
-     * transport-agnostic external MCP clients should paste into their
-     * own system prompt when attaching `IronRAG`'s MCP server. Documented
-     * clients include Claude Desktop, Claude Code, Cursor, Codex, VS Code
-     * with Continue/Cline/Roo, Zed, and Hermes, so every agent — in-app
-     * or external — shares the same grounding discipline.
+     * Use this transport-agnostic system prompt in MCP clients such as
+     * Claude Desktop, Claude Code, Cursor, Codex, VS Code with Continue/Cline/Roo,
+     * Zed or Hermes. Replace `{LIBRARY_REF}` with `<workspace>/<library>`
+     * or use `rendered` for the requested library.
      */
     template: string;
 };
@@ -1105,7 +1121,7 @@ export type AssistantTechnicalFactReference = {
      */
     factId: string;
     /**
-     * Typed category assigned during fact extraction.
+     * Fact type identified during extraction.
      */
     factKind: string;
     /**
@@ -1123,7 +1139,7 @@ export type AssistantTechnicalFactReference = {
 };
 
 /**
- * Persisted, ordered message within an assistant conversation.
+ * A message and its position in the conversation.
  */
 export type AssistantTurn = {
     /**
@@ -1193,15 +1209,12 @@ export type AssistantVerificationWarning = {
 };
 
 /**
- * Shared async-operation polling payload. Exposes the raw parent row
- * plus aggregated child-operation counts, so any batch endpoint (batch
- * rerun, batch delete, future batch annotate, …) can be polled via the
- * same response shape. `progress` is populated whenever at least one child
- * operation references this row via `parent_async_operation_id`; for
- * non-batch operations it reports zeros across the board.
+ * Operation status and progress of admitted children. With no children,
+ * all `progress` counts are zero.
  */
 export type AsyncOperationDetailResponse = OpsAsyncOperation & {
     progress: OpsAsyncOperationProgress;
+    revisionAdmission?: RevisionAdmissionResponse | null;
 };
 
 export type AuditActorPrincipalResponse = {
@@ -1216,7 +1229,7 @@ export type AuditActorPrincipalResponse = {
 
 export type AuditAssistantCallResponse = {
     conversationId?: string | null;
-    costCoverage?: null | CostCoverageStatus;
+    costCoverage?: CostCoverageStatus | null;
     currencyCode?: string | null;
     models: Array<AuditAssistantModelResponse>;
     providerCallCount: number;
@@ -1265,9 +1278,9 @@ export type AuditEventPageResponse = {
 
 export type AuditEventResponse = {
     actionKind: string;
-    actorPrincipal?: null | AuditActorPrincipalResponse;
+    actorPrincipal?: AuditActorPrincipalResponse | null;
     actorPrincipalId?: string | null;
-    assistantCall?: null | AuditAssistantCallResponse;
+    assistantCall?: AuditAssistantCallResponse | null;
     createdAt: string;
     id: string;
     internalMessage?: string | null;
@@ -1301,7 +1314,7 @@ export type AuditEventSubjectResponse = {
 export type AuditSearchHintsInput = {
     actionKinds?: Array<string>;
     actorNull?: boolean;
-    createdAtRange?: null | AuditCreatedAtRangeInput;
+    createdAtRange?: AuditCreatedAtRangeInput | null;
     resultKinds?: Array<string>;
     surfaceKinds?: Array<string>;
 };
@@ -1325,10 +1338,7 @@ export type AuthenticatedSession = {
 };
 
 /**
- * One model the provider reports as reachable with an account, and the
- * catalog row that already represents it when there is one. A router's chat
- * set is seeded from one listing and may lag it, so this live listing is
- * where the operator sees what the account reaches now.
+ * A model the account can access now, even if it is not in the catalog.
  */
 export type AvailableProviderModelResponse = {
     contextWindow?: number | null;
@@ -1339,7 +1349,7 @@ export type AvailableProviderModelResponse = {
      */
     modelCatalogId?: string | null;
     modelName: string;
-    pricing?: null | ModelPricing;
+    pricing?: ModelPricing | null;
 };
 
 export type BatchCancelRequest = {
@@ -1364,13 +1374,8 @@ export type BatchDeleteRequest = {
 };
 
 /**
- * Standard 202 Accepted response for async batch document operations.
- *
- * The batch is executed on a background task; callers poll
- * `GET /v1/ops/operations/{batchOperationId}` to observe progress and the
- * final aggregated status. All child per-document mutations are linked back
- * to the parent via `parent_async_operation_id`, so child counts can be
- * aggregated with a single indexed query.
+ * A `202` acknowledges the batch, not its completion. Poll
+ * `GET /v1/ops/operations/{batchOperationId}` for progress and final status.
  */
 export type BatchDocumentOperationAcceptedResponse = {
     batchOperationId: string;
@@ -1400,12 +1405,15 @@ export type BillingChargePage = {
 
 export type BillingExecutionCost = {
     costCoverage: CostCoverageStatus;
-    currencyCode: string;
+    currencyCode?: string | null;
     id: string;
     owningExecutionId: string;
     owningExecutionKind: BillingExecutionOwnerKind;
     providerCallCount: number;
-    totalCost: string;
+    /**
+     * Confirmed cost or a positive lower bound. Unknown cost has no amount or currency.
+     */
+    totalCost?: string | null;
     unpricedProviderCallCount: number;
     updatedAt: string;
 };
@@ -1424,7 +1432,7 @@ export type BillingProviderCall = {
     owningExecutionKind: BillingExecutionOwnerKind;
     providerCatalogId: string;
     runtimeExecutionId?: string | null;
-    runtimeTaskKind?: null | RuntimeTaskKind;
+    runtimeTaskKind?: RuntimeTaskKind | null;
     startedAt: string;
     workspaceId: string;
 };
@@ -1562,7 +1570,7 @@ export type BootstrapSetupAiRequest = {
 };
 
 export type BootstrapSetupRequest = {
-    aiSetup?: null | BootstrapSetupAiRequest;
+    aiSetup?: BootstrapSetupAiRequest | null;
     displayName?: string | null;
     email: string;
     login: string;
@@ -1573,16 +1581,14 @@ export type BootstrapSetupRequest = {
  * Current requirement and options for initial system setup.
  */
 export type BootstrapStatus = {
-    aiSetup?: null | BootstrapAiSetup;
+    aiSetup?: BootstrapAiSetup | null;
     /**
      * Whether an owner account must still be created.
      */
     setupRequired: boolean;
     /**
-     * Whether the deployment has a complete, validated `OpenID` Connect sign-in configuration.
-     *
-     * This is intentionally an availability signal only. `IdP` group membership
-     * authorizes entry to the application, but never grants an application role.
+     * Whether OpenID Connect sign-in is configured. Identity provider groups
+     * can allow sign-in but do not grant application roles.
      */
     ssoAvailable: boolean;
 };
@@ -1643,23 +1649,19 @@ export type CatalogWorkspaceResponse = {
 };
 
 /**
- * Multi-turn conversation message used by answer calls and external
- * tool-capable agents. Mirrors the `OpenAI` chat.completions message shape
- * so the same wire format works across OpenAI-compatible runtimes.
+ * One message in a model request. An assistant message can contain only tool calls.
  */
 export type ChatMessage = {
     /**
-     * Plain text content. Optional because assistant messages can be
-     * tool-call only.
+     * Plain text, omitted for tool-only messages.
      */
     content?: string | null;
     /**
-     * For role="tool" messages: the tool name (some providers want it).
+     * Tool name, required by some providers for `tool` messages.
      */
     name?: string | null;
     /**
-     * Optional provider-emitted reasoning trace echoed back when an upstream
-     * runtime requires it for continuation of a multi-turn tool loop.
+     * Provider output required by some models to continue after a tool call.
      */
     reasoning_content?: string | null;
     /**
@@ -1667,7 +1669,7 @@ export type ChatMessage = {
      */
     role: string;
     /**
-     * For role="tool" messages: the id of the call this message answers.
+     * For a `tool` message, the ID of the call it answers.
      */
     tool_call_id?: string | null;
     /**
@@ -1707,18 +1709,18 @@ export type ContentDocument = {
 };
 
 export type ContentDocumentDetailResponse = {
-    activeRevision?: null | ContentRevision;
+    activeRevision?: ContentRevision | null;
     document: ContentDocument;
     fileName: string | null;
-    head?: null | ContentDocumentHead;
-    lifecycle?: null | DocumentLifecycleDetail;
+    head?: ContentDocumentHead | null;
+    lifecycle?: DocumentLifecycleDetail | null;
     pipeline: ContentDocumentPipelineState;
     preparedSegmentCount?: number | null;
-    readiness?: null | ContentRevisionReadiness;
-    readinessSummary?: null | DocumentReadinessSummary;
-    sourceAccess?: null | ContentSourceAccess;
+    readiness?: ContentRevisionReadiness | null;
+    readinessSummary?: DocumentReadinessSummary | null;
+    sourceAccess?: ContentSourceAccess | null;
     technicalFactCount?: number | null;
-    webPageProvenance?: null | WebPageProvenance;
+    webPageProvenance?: WebPageProvenance | null;
 };
 
 export type ContentDocumentHead = {
@@ -1733,30 +1735,21 @@ export type ContentDocumentHead = {
 };
 
 /**
- * One row of the library document collection.
- *
- * `visibilityIntentId` and `readableRevisionId` are shared with the
- * by-external-key lookup used for reconciliation. They stay on this type
- * deliberately: a dedicated response type would be a larger public contract
- * change, the identifiers are opaque, and only a caller already authorized for
- * the library can reach this row.
+ * Document status and publication details. A non-null `visibilityIntentId`
+ * with a null `readableRevisionId` means the replacement is still hidden.
  */
 export type ContentDocumentListItem = {
     /**
-     * Summed cost across every billable execution attributed to this
-     * document (ingest + graph extraction). Serialized as a decimal
-     * string to avoid IEEE-754 rounding in the browser. `null` while the
-     * owning rollup reconciles — the amount is unknown, not zero — with
-     * `costCurrencyCode` also `null`.
+     * Confirmed ingest and graph extraction charges as a decimal string.
+     * While costs are recalculated, both `cost` and `costCurrencyCode` are
+     * `null`. Do not treat a missing amount as zero.
      */
     cost?: string | null;
     costCurrencyCode?: string | null;
     documentHint?: string | null;
     documentState: string;
     /**
-     * Persisted connector identity (`content_document.external_key`).
-     * Connectors use the exact external-key lookup to decide whether to
-     * upload or replace.
+     * Exact key for looking up this document within its library.
      */
     externalKey: string;
     failureCode?: string | null;
@@ -1775,7 +1768,7 @@ export type ContentDocumentListItem = {
      */
     readiness: DocumentReadiness;
     retryable: boolean;
-    sourceAccess?: null | ContentSourceAccess;
+    sourceAccess?: ContentSourceAccess | null;
     sourceKind?: string | null;
     sourceUri?: string | null;
     stage?: string | null;
@@ -1807,8 +1800,8 @@ export type ContentDocumentPipelineJob = {
 };
 
 export type ContentDocumentPipelineState = {
-    latest_job?: null | ContentDocumentPipelineJob;
-    latest_mutation?: null | ContentMutation;
+    latest_job?: ContentDocumentPipelineJob | null;
+    latest_mutation?: ContentMutation | null;
 };
 
 export type ContentMutation = {
@@ -1890,22 +1883,14 @@ export type ContentSourceAccess = {
 export type ContentSourceAccessKind = 'stored_document' | 'external_url';
 
 /**
- * Whether a reported cost covers every provider call in its scope.
- *
- * A price catalog entry is operator-configured, so a call can produce usage
- * with no charge. Without this status a caller cannot tell an execution that
- * genuinely cost nothing from one whose price was never configured — both
- * report a zero total.
+ * `complete` includes every call and can be zero. `partial` is a positive
+ * lower bound. With `unknown`, the amount and currency are `null`.
  */
 export type CostCoverageStatus = 'complete' | 'partial' | 'unknown';
 
 /**
- * Whether a cost read reflects every committed provider call in its scope.
- *
- * Independent of [`CostCoverageStatus`], which is a *pricing* fact: a scope
- * can be fully priced yet still be reconciling a provider call that has not
- * been folded into its rollup, and the reverse. A `Reconciling` read withholds
- * its cost fields instead of serving a stale aggregate as exact.
+ * `reconciling` withholds costs until recalculation finishes. `current`
+ * includes all recorded calls, even if some have no confirmed price.
  */
 export type CostRollupFreshness = 'current' | 'reconciling';
 
@@ -1923,9 +1908,7 @@ export type CreateAiBindingRequest = {
     accountId: string;
     bindingPurpose: AiBindingPurpose;
     /**
-     * `active` (default) or `disabled`. An operator may store a
-     * decision-provider binding `disabled` and activate it later; omitting the
-     * field keeps the historical active default.
+     * Defaults to `active`. Set `disabled` to save the binding for later activation.
      */
     bindingState?: string | null;
     extraParametersJson?: unknown;
@@ -1951,14 +1934,12 @@ export type CreateCatalogWorkspaceRequest = {
 };
 
 /**
- * Multipart form for a file-backed document admission.
- *
- * The names intentionally remain snake_case because multipart field names are
- * protocol literals parsed directly by `parse_upload_multipart`.
+ * Upload a document with `multipart/form-data`. Include a filename on the
+ * `file` part and use snake_case field names.
  */
 export type CreateDocumentMultipartRequest = {
     document_hint?: string | null;
-    enrichment_scope?: null | EnrichmentScope;
+    enrichment_scope?: EnrichmentScope | null;
     external_key?: string | null;
     file: Blob | File;
     idempotency_key?: string | null;
@@ -1971,7 +1952,7 @@ export type CreateDocumentRequest = {
     checksum?: string | null;
     contentSourceKind?: string | null;
     documentHint?: string | null;
-    enrichmentScope?: null | EnrichmentScope;
+    enrichmentScope?: EnrichmentScope | null;
     externalKey?: string | null;
     /**
      * Explicit source filename, required when admitting replacement metadata.
@@ -1981,10 +1962,8 @@ export type CreateDocumentRequest = {
     languageCode?: string | null;
     mimeType?: string | null;
     /**
-     * Optional connector-declared structural parent identity
-     * (`content_document.external_key` of the parent document). When the
-     * parent already exists in the library it is resolved at admission;
-     * otherwise the deferred resolver reconciles it later.
+     * Parent document's external key in this library. If the parent does not
+     * exist yet, the server resolves the link later.
      */
     parentExternalKey?: string | null;
     sourceUri?: string | null;
@@ -2019,7 +1998,7 @@ export type CreateModelCatalogRequest = {
     maxOutputTokens?: number | null;
     metadataJson?: unknown;
     modelName: string;
-    pricing: ModelPricing;
+    pricing?: ModelPricing | null;
     providerCatalogId: string;
 };
 
@@ -2033,33 +2012,41 @@ export type CreateProviderCatalogRequest = {
 };
 
 /**
- * Multipart form for a file-backed document revision.
+ * Replace a file with `multipart/form-data`. Include a filename on the `file` part.
  */
 export type CreateRevisionMultipartRequest = {
     document_hint?: string | null;
-    enrichment_scope?: null | EnrichmentScope;
+    enrichment_scope?: EnrichmentScope | null;
     file: Blob | File;
     idempotency_key?: string | null;
     language_code?: string | null;
+    /**
+     * To resume a pending replacement, send the original visibility receipt's
+     * `asyncOperationId` with `visibility_intent_id` and `idempotency_key`.
+     * Only the original caller can submit a new replacement, while the intent
+     * is current, the operation is `ready`, the document has no active or
+     * readable revision and no other active copy exists in this workspace.
+     */
+    pending_intent_operation_id?: string | null;
     source_uri?: string | null;
     title?: string | null;
     visibility_intent_id?: string | null;
 };
 
 /**
- * JSON body for `POST /v1/content/documents/{documentId}/revisions`.
- * `mode = "append"` requires `appendedText`; `mode = "replace"` requires
- * `markdown`. Replacing the underlying file bytes instead of markdown text
- * uses `multipart/form-data` on the same endpoint, not this shape.
+ * `mode = "append"` requires `baseRevisionId` and `appendedText`.
+ * `mode = "replace"` requires `fileName` and `markdown`.
  */
 export type CreateRevisionRequest = {
     appendedText?: string | null;
     /**
-     * Required for append; the exact immutable source revision.
+     * Required for append, optional for replace. If supplied, must match the
+     * readable revision. When replacing unprotected text with a base,
+     * send the current `documentHint` too. Change it via PATCH.
      */
     baseRevisionId?: string | null;
     documentHint?: string | null;
-    enrichmentScope?: null | EnrichmentScope;
+    enrichmentScope?: EnrichmentScope | null;
     fileName?: string | null;
     idempotencyKey?: string | null;
     languageCode?: string | null;
@@ -2077,7 +2064,7 @@ export type CreateServiceIdentityRequest = {
     label: string;
     libraryIds?: Array<string>;
     permissionKinds?: Array<IamPermissionKind>;
-    provisioningAuthority?: null | IamProvisioningAuthority;
+    provisioningAuthority?: IamProvisioningAuthority | null;
     workspaceId?: string | null;
 };
 
@@ -2113,29 +2100,30 @@ export type CreateUserRequest = {
 };
 
 /**
- * Denial is admitted separately from replacement work, including when payload is busy.
+ * Hide the current revision before sending its replacement. This request
+ * does not upload content or start an ingest job.
  */
 export type CreateVisibilityIntentRequest = {
     /**
-     * Required durable key reused only for retransmission of this observation.
+     * Reuse this key only to retry the same request.
      */
     idempotencyKey: string;
     /**
-     * Required even when null. The backend compares opaque tokens only for equality.
+     * Required even when `null`. Tokens are compared for equality, not ordered.
      */
     materializationToken: string | null;
     /**
-     * Complete SAFE replacement descriptor expected by this obligation.
+     * File and metadata expected on the next replacement.
      */
     replacement: ReplacementIdentity;
     /**
-     * Required opaque source identity, preserved without rewriting.
+     * Nonblank source identifier, stored as supplied.
      */
     sourceIdentity: string;
 };
 
 export type CreateWebIngestRunRequest = {
-    boundaryPolicy?: null | WebBoundaryPolicy;
+    boundaryPolicy?: WebBoundaryPolicy | null;
     crawlFilter: WebIngestUrlFilter;
     idempotencyKey?: string | null;
     libraryId: string;
@@ -2255,20 +2243,18 @@ export type DeploymentReadinessSnapshot = {
 export type DocumentAttempt = {
     attemptKind: string;
     attemptNo: number;
-    costCoverage?: null | CostCoverageStatus;
+    costCoverage?: CostCoverageStatus | null;
     currencyCode?: string | null;
     /**
      * Stage the worker reported when the attempt ended or was updated.
      */
     currentStage?: string | null;
     /**
-     * Reservations terminated as `failed` or `canceled`: no settled usage, and
-     * no proof the provider billed nothing.
+     * Failed or canceled calls. The provider may still have billed them.
      */
     failedProviderCallCount?: number | null;
     /**
-     * Durable typed failure class written by the ingest worker, e.g.
-     * `provider` or `worker_aborted`. `None` while the attempt has not failed.
+     * Failure category, such as `provider` or `worker_aborted`. Omitted unless recorded.
      */
     failureClass?: string | null;
     /**
@@ -2282,8 +2268,7 @@ export type DocumentAttempt = {
     finishedAt?: string | null;
     jobId: string;
     /**
-     * Calls whose call state is `completed`; a settled observation, not proof
-     * that a price was observed.
+     * Completed calls, including any without a confirmed price.
      */
     providerCallCount?: number | null;
     queueStartedAt: string;
@@ -2295,14 +2280,12 @@ export type DocumentAttempt = {
     startedAt?: string | null;
     status: string;
     /**
-     * Cost attributed to this attempt's own provider calls; `None` when none of
-     * them carries a catalog price.
+     * Confirmed charges for this attempt only. `null` does not mean zero.
      */
     totalCost?: string | null;
     totalElapsedMs?: number | null;
     /**
-     * Calls whose liability no charge proves, including reservations that never
-     * completed.
+     * Calls with incomplete charges or usage, including unfinished attempts.
      */
     unpricedProviderCallCount?: number | null;
     unsettledProviderCallCount?: number | null;
@@ -2315,15 +2298,14 @@ export type DocumentColumnFilters = {
     fileType?: Array<string | null> | null;
     finishedAt?: Array<string | null> | null;
     pipelineTime?: Array<number | null> | null;
-    status?: Array<null | DocumentStatus> | null;
+    status?: Array<DocumentStatus | null> | null;
     uploadedAt?: Array<string | null> | null;
 };
 
 export type DocumentCostPage = {
     /**
-     * Freshness of the owning library rollup. While `reconciling` `items` is
-     * empty, `nextCursor` is absent and `total` is absent: a per-document
-     * cost is never ordered, paginated or counted from a stale aggregate.
+     * While `reconciling`, `items` is empty and the response omits
+     * `nextCursor` and `total`.
      */
     costRollupFreshness: CostRollupFreshness;
     items: Array<DocumentCostSummary>;
@@ -2332,23 +2314,19 @@ export type DocumentCostPage = {
 };
 
 export type DocumentCostSummary = {
-    costCoverage?: null | CostCoverageStatus;
+    costCoverage?: CostCoverageStatus | null;
     currencyCode?: string | null;
     documentId: string;
     /**
-     * Calls whose call state is `completed`: a settled observation, not proof
-     * that a price was observed.
+     * Completed calls, including any without a confirmed price.
      */
     providerCallCount: number;
     /**
-     * Cost measured by this document's ledger charges. `None` when the document
-     * has no derived cost row or when no call in it carries a price;
-     * `cost_coverage` distinguishes the two.
+     * Confirmed charges, or `null` without measurements or with `unknown` coverage.
      */
     totalCost?: string | null;
     /**
-     * Calls whose liability no charge proves, including reservations that never
-     * completed.
+     * Calls with incomplete charges or usage, including unfinished attempts.
      */
     unpricedProviderCallCount: number;
 };
@@ -2371,10 +2349,7 @@ export type DocumentFacetValue = {
 export type DocumentFacetsResponse = {
     column: DocumentFacetColumn;
     /**
-     * Freshness of the library billing rollup. `reconciling` means the facet
-     * could not be resolved exactly if it reads cost: `values` is empty and
-     * `nextCursor` is absent (not "no values"), so a cost-dependent facet is
-     * never an arbitrary stale distribution. Independent of pricing coverage.
+     * During `reconciling`, facets independent of cost still return values.
      */
     costRollupFreshness: CostRollupFreshness;
     /**
@@ -2382,23 +2357,23 @@ export type DocumentFacetsResponse = {
      */
     nextCursor?: string | null;
     /**
-     * Whether this facet result was withheld because it reads cost while the
-     * library rollup reconciles. `true` means the cost-dependent facet could
-     * not be answered exactly — the facet column is `cost`, or the scope
-     * carries an effective cost filter or literal/normalized search — so
-     * `values` is empty and `nextCursor` is absent. A non-cost facet on a
-     * dirty rollup is `false` with real values and a truthful reconciling
-     * freshness.
+     * `true` if the column, filter or search needs costs that are being
+     * recalculated. Retry later: `values` is empty and `nextCursor` is `null`.
      */
     scopePending: boolean;
     snapshotAt: string;
     values: Array<DocumentFacetValue>;
 };
 
+export type DocumentHintBase = {
+    documentHint: string | null;
+    revisionId: string;
+};
+
 /**
- * Indexing invariants the documents list can filter on. Each value resolves to
- * an exact document set the dashboard already counts, so the notice and the
- * list it opens cannot disagree.
+ * `graph_ready` selects ready documents covered by the graph. `graph_gap`
+ * selects the rest of the ready documents, including those still awaiting
+ * enrichment. `vector_gap` selects vector-ready revisions with chunks but no vectors.
  */
 export type DocumentIndexingFilter = 'graph_gap' | 'graph_ready' | 'vector_gap';
 
@@ -2413,26 +2388,22 @@ export type DocumentIntRange = {
 
 export type DocumentLifecycleDetail = {
     attempts: Array<DocumentAttempt>;
-    costCoverage?: null | CostCoverageStatus;
+    costCoverage?: CostCoverageStatus | null;
     currencyCode?: string | null;
     /**
-     * Reservations terminated as `failed` or `canceled`. The state proves no
-     * settled usage, not that the provider billed nothing.
+     * Failed or canceled calls. The provider may still have billed them.
      */
     failedProviderCallCount?: number | null;
     /**
-     * Calls whose call state is `completed`. Usage and price may still be
-     * absent; see `unpricedProviderCallCount`.
+     * Completed calls, including any without a confirmed price.
      */
     providerCallCount?: number | null;
     /**
-     * Cost measured by the provider-call ledger. `None` when no call in this
-     * document carries a catalog price — never a substituted zero.
+     * Confirmed charges, or `null` without measurements or with `unknown` coverage.
      */
     totalCost?: string | null;
     /**
-     * Calls whose liability no charge proves: completed calls without a price
-     * plus every reservation that never completed.
+     * Calls with incomplete charges or usage, including unresolved attempts.
      */
     unpricedProviderCallCount?: number | null;
     /**
@@ -2443,22 +2414,16 @@ export type DocumentLifecycleDetail = {
 
 export type DocumentListPageResponse = {
     /**
-     * Freshness of the library billing rollup this page was read against.
-     * `reconciling` means every row's cost is withheld (`cost: null`) and a
-     * cost-dependent read would return no rows. Independent of pricing
-     * coverage; a clean library stays `current`.
+     * During `reconciling`, queries independent of cost still return
+     * documents with `cost: null`. Freshness does not imply full pricing coverage.
      */
     costRollupFreshness: CostRollupFreshness;
     items: Array<ContentDocumentListItem>;
     nextCursor?: string | null;
     /**
-     * Whether this query result was withheld because it reads cost while the
-     * library rollup reconciles — distinct from `cost_rollup_freshness`, which
-     * describes the rollup itself. `true` means the cost-dependent query
-     * (cost sort, cost filter, literal/normalized text search) could not be
-     * answered exactly: `items` is empty, `nextCursor` and `totalCount` are
-     * absent. A metadata read on a dirty rollup is `false` with real rows, a
-     * real total and a truthful `reconciling` freshness.
+     * `true` while costs needed for sorting, filtering or text search
+     * are being recalculated. Retry later: `items` is empty and the
+     * response omits `nextCursor` and `totalCount`.
      */
     scopePending: boolean;
     /**
@@ -2466,7 +2431,7 @@ export type DocumentListPageResponse = {
      * endpoint so facet counts agree with this page's pipeline durations.
      */
     snapshotAt: string;
-    statusCounts?: null | DocumentListStatusCounts;
+    statusCounts?: DocumentListStatusCounts | null;
     totalCount?: number | null;
 };
 
@@ -2511,9 +2476,9 @@ export type DocumentReadinessSummary = {
 };
 
 export type DocumentSearchRanges = {
-    date?: null | DocumentDateRange;
-    fileSize?: null | DocumentIntRange;
-    pipelineTime?: null | DocumentIntRange;
+    date?: DocumentDateRange | null;
+    fileSize?: DocumentIntRange | null;
+    pipelineTime?: DocumentIntRange | null;
 };
 
 export type DocumentStageEvent = {
@@ -2522,17 +2487,17 @@ export type DocumentStageEvent = {
      */
     chunksProcessed?: number | null;
     completionTokens?: number | null;
-    costCoverage?: null | CostCoverageStatus;
+    costCoverage?: CostCoverageStatus | null;
     currencyCode?: string | null;
     details?: unknown;
     elapsedMs?: number | null;
     /**
-     * Cost measured for this stage by the provider-call ledger.
+     * Confirmed charges for this stage, or the worker's estimate if available.
+     * `null` does not mean zero.
      */
     estimatedCost?: string | null;
     /**
-     * Reservations terminated as `failed` or `canceled`: no settled usage, and
-     * no proof the provider billed nothing.
+     * Failed or canceled calls. The provider may still have billed them.
      */
     failedProviderCallCount?: number | null;
     finishedAt?: string | null;
@@ -2546,8 +2511,7 @@ export type DocumentStageEvent = {
     providerCallCount?: number | null;
     providerKind?: string | null;
     /**
-     * Diff-aware ingest: number of chunks whose extraction output was reused
-     * from a previous revision because the chunk text was unchanged.
+     * Unchanged chunks whose extraction results came from a previous revision.
      */
     reusedChunks?: number | null;
     /**
@@ -2567,7 +2531,9 @@ export type DocumentStageEvent = {
 };
 
 /**
- * Operational lifecycle of a document ingestion attempt.
+ * Document status. `ready` means the text is readable, not necessarily
+ * that vectors or a graph are available. `pending_materialization` means
+ * a visibility intent hides the old text until its replacement is published.
  */
 export type DocumentStatus = 'queued' | 'processing' | 'ready' | 'failed' | 'canceled' | 'empty' | 'paused' | 'pending_materialization';
 
@@ -2646,12 +2612,8 @@ export type DocumentSummary = {
 };
 
 /**
- * Which enrichment the admitted mutation asked for.
- *
- * `Full` is the behaviour every existing request has: base publication,
- * embedding, document summary and graph extraction. `TextAndEmbedding` is an
- * explicit bounded plan: base publication, embedding and execution-profile
- * validation only, with no summary, graph or provider-backed enrichment.
+ * `full` (default) publishes text, computes embeddings, summarizes the
+ * document and extracts a graph. `text_and_embedding` skips the last two steps.
  */
 export type EnrichmentScope = 'full' | 'text_and_embedding';
 
@@ -2796,7 +2758,7 @@ export type GraphReadinessSummary = {
      * Documents represented by too little graph evidence for full readiness.
      */
     graphSparseDocumentCount: number;
-    latestGeneration?: null | GraphGenerationSummary;
+    latestGeneration?: GraphGenerationSummary | null;
     /**
      * Library whose source revisions were counted.
      */
@@ -2857,7 +2819,7 @@ export type GraphStatus = 'empty' | 'building' | 'rebuilding' | 'ready' | 'parti
  * Topology, readiness, and diagnostics required by the graph viewer.
  */
 export type GraphSurface = {
-    convergenceStatus?: null | GraphConvergenceStatus;
+    convergenceStatus?: GraphConvergenceStatus | null;
     /**
      * Total directed edges available in the active view.
      */
@@ -2886,7 +2848,7 @@ export type GraphSurface = {
      * Nodes included in the current topology response.
      */
     nodes: Array<GraphNode>;
-    readinessSummary?: null | GraphReadinessSummary;
+    readinessSummary?: GraphReadinessSummary | null;
     /**
      * Number of distinct relation classes in the active view.
      */
@@ -2930,7 +2892,7 @@ export type IamMe = {
      * Core principal record.
      */
     principal: PrincipalProfile;
-    user?: null | UserProfile;
+    user?: UserProfile | null;
     /**
      * Workspace memberships held by the principal.
      */
@@ -2940,7 +2902,7 @@ export type IamMe = {
 export type IamPermissionKind = 'iam_admin' | 'workspace_admin' | 'workspace_read' | 'library_read' | 'library_write' | 'document_read' | 'document_write' | 'connector_admin' | 'credential_admin' | 'binding_admin' | 'query_run' | 'ops_read' | 'audit_read';
 
 export type IamPreferencesResponse = {
-    telemetryConsent?: null | IamTelemetryConsent;
+    telemetryConsent?: IamTelemetryConsent | null;
 };
 
 export type IamPrincipalKind = 'user' | 'api_token' | 'worker' | 'bootstrap';
@@ -2952,6 +2914,37 @@ export type IamProvisioningAuthority = 'integration';
  * represented as `null` in responses, never as a third stored value.
  */
 export type IamTelemetryConsent = 'granted' | 'denied';
+
+export type IngestActivityLibraryResponse = {
+    libraryId: string;
+    libraryName: string;
+    paused: number;
+    queued: number;
+    running: number;
+    stages: Array<IngestActivityStageResponse>;
+};
+
+/**
+ * Active jobs and outcomes over the last 15 minutes for visible libraries.
+ * `oldestQueuedSeconds` measures elapsed wait, not time to completion.
+ */
+export type IngestActivityResponse = {
+    averageSecondsLast15Minutes?: number | null;
+    completedLast15Minutes: number;
+    failedLast15Minutes: number;
+    generatedAt: string;
+    libraries: Array<IngestActivityLibraryResponse>;
+    oldestQueuedSeconds?: number | null;
+    paused: number;
+    queued: number;
+    running: number;
+    stages: Array<IngestActivityStageResponse>;
+};
+
+export type IngestActivityStageResponse = {
+    count: number;
+    stage: string;
+};
 
 export type IngestAttempt = {
     attempt_number: number;
@@ -2978,7 +2971,7 @@ export type IngestAttemptListPageResponse = {
 };
 
 export type IngestAttemptResponse = {
-    asyncOperation?: null | OpsAsyncOperation;
+    asyncOperation?: OpsAsyncOperation | null;
     attempt: IngestAttempt;
     job: IngestJob;
     readiness: IngestReadinessResponse;
@@ -3008,9 +3001,9 @@ export type IngestJobListPageResponse = {
 };
 
 export type IngestJobResponse = {
-    asyncOperation?: null | OpsAsyncOperation;
+    asyncOperation?: OpsAsyncOperation | null;
     job: IngestJob;
-    latestAttempt?: null | IngestAttempt;
+    latestAttempt?: IngestAttempt | null;
     readiness: IngestReadinessResponse;
 };
 
@@ -3092,7 +3085,7 @@ export type IngestStageEvent = {
 };
 
 export type IngestStageTimelineResponse = {
-    asyncOperation?: null | OpsAsyncOperation;
+    asyncOperation?: OpsAsyncOperation | null;
     attempt: IngestAttempt;
     job: IngestJob;
     readiness: IngestReadinessResponse;
@@ -3292,7 +3285,7 @@ export type KnowledgeLibrarySummaryResponse = {
      * Effective publication status, including denial before derived cleanup.
      */
     graphStatus: GraphStatus;
-    latestGeneration?: null | KnowledgeLibraryGeneration;
+    latestGeneration?: KnowledgeLibraryGeneration | null;
     libraryId: string;
     /**
      * Last stored count; only usable when graphStatus is ready, partial or empty.
@@ -3303,10 +3296,7 @@ export type KnowledgeLibrarySummaryResponse = {
 };
 
 /**
- * Wire-facing projection of [`KnowledgeChunkRow`] used for
- * `mentionedChunks` (camelCase, no `workspace_id` — the same convention
- * `search.rs`'s `KnowledgeSearch*` DTOs follow for the hybrid search
- * response).
+ * A document passage that mentions the entity.
  */
 export type KnowledgeMentionedChunkRow = {
     chunkId: string;
@@ -3364,8 +3354,7 @@ export type KnowledgeRetrievalTraceRow = {
 };
 
 /**
- * Wire-facing projection of [`KnowledgeChunkSearchRow`] (camelCase, no
- * `workspace_id`).
+ * Matching passage with its original text, normalized text and score.
  */
 export type KnowledgeSearchChunkHit = {
     chunkId: string;
@@ -3397,9 +3386,8 @@ export type KnowledgeSearchDocumentHit = {
 };
 
 /**
- * Wire-facing projection of [`KnowledgeDocumentRow`]: camelCase and without
- * the internal `workspace_id` tenancy column, which the raw infra row
- * carries only for storage-layer scoping.
+ * Source and revision IDs for a matching document. The active revision
+ * can differ from the one available to readers.
  */
 export type KnowledgeSearchDocumentSummary = {
     activeRevisionId?: string | null;
@@ -3421,8 +3409,7 @@ export type KnowledgeSearchDocumentSummary = {
 };
 
 /**
- * Wire-facing projection of [`KnowledgeEntitySearchRow`] (camelCase, no
- * `workspace_id`).
+ * Matching entity with its label, type and score.
  */
 export type KnowledgeSearchEntityHit = {
     canonicalLabel: string;
@@ -3434,8 +3421,7 @@ export type KnowledgeSearchEntityHit = {
 };
 
 /**
- * Wire-facing projection of [`KnowledgeEvidenceRow`] (camelCase, no
- * `workspace_id`).
+ * Supporting quote and its location in the source revision.
  */
 export type KnowledgeSearchEvidenceSample = {
     blockId?: string | null;
@@ -3459,8 +3445,7 @@ export type KnowledgeSearchEvidenceSample = {
 };
 
 /**
- * Wire-facing projection of [`KnowledgeRelationSearchRow`] (camelCase, no
- * `workspace_id`).
+ * Matching relation with its predicate, normalized assertion and score.
  */
 export type KnowledgeSearchRelationHit = {
     libraryId: string;
@@ -3472,16 +3457,20 @@ export type KnowledgeSearchRelationHit = {
 };
 
 /**
- * JSON body for `POST /v1/knowledge/libraries/{libraryId}/search` — the
- * single hybrid lexical+vector search interface (plan §1.5.1: the one
- * sanctioned `POST`-that-reads exception in the whole redesign, because
- * free-text query input does not fit a query string safely/practically).
- * `text` replaces the former `query` field name to match the plan's wire
- * contract.
+ * Search text must not be empty.
  */
 export type KnowledgeSearchRequest = {
+    /**
+     * Matching passages per document. Defaults to 10, minimum 1.
+     */
     chunkHitLimitPerDocument?: number | null;
+    /**
+     * Evidence samples per document. Defaults to 5. Set to 0 to omit samples.
+     */
     evidenceSampleLimit?: number | null;
+    /**
+     * Maximum document hits. Defaults to 10, minimum 1.
+     */
     limit?: number | null;
     text: string;
 };
@@ -3502,9 +3491,7 @@ export type KnowledgeSearchRevisionSummary = {
 };
 
 /**
- * Wire-facing projection of [`KnowledgeChunkVectorSearchRow`] (camelCase, no
- * `workspace_id`). Shared by the per-document hit and the top-level
- * response, mirroring the single raw row it wraps.
+ * Vector match for a passage, with the embedding model and score.
  */
 export type KnowledgeSearchVectorChunkHit = {
     chunkId: string;
@@ -3518,8 +3505,7 @@ export type KnowledgeSearchVectorChunkHit = {
 };
 
 /**
- * Wire-facing projection of [`KnowledgeEntityVectorSearchRow`] (camelCase,
- * no `workspace_id`).
+ * Vector match for an entity, with the embedding model and score.
  */
 export type KnowledgeSearchVectorEntityHit = {
     embeddingModelKey: string;
@@ -3550,58 +3536,29 @@ export type LibraryAccessEntryRequest = {
 };
 
 export type LibraryCostSummary = {
-    costCoverage?: null | CostCoverageStatus;
+    costCoverage?: CostCoverageStatus | null;
     /**
-     * Freshness of the owning library rollup, independent of `costCoverage`
-     * (pricing). While `reconciling` every value field below is `null`: a
-     * stale aggregate is never served as exact and a fake zero is never
-     * substituted.
+     * While `reconciling`, all other fields are `null`.
      */
     costRollupFreshness: CostRollupFreshness;
     currencyCode?: string | null;
     documentCount?: number | null;
     providerCallCount?: number | null;
     /**
-     * Charged cost of the library. `None` when no execution in it has a
-     * derived cost row, or when every dispatchable call is unpriced:
-     * `cost_coverage` distinguishes unmeasured from unknown.
+     * Confirmed charges, or `null` without measurements or with `unknown` coverage.
      */
     totalCost?: string | null;
     unpricedProviderCallCount?: number | null;
 };
 
 /**
- * Per-library document metrics — one authoritative shape for all surfaces.
+ * Each document has one status. `total` is the sum of `ready`, `processing`,
+ * `queued`, `paused`, `failed`, `canceled`, `pendingMaterialization` and `empty`.
+ * Count work in flight as `processing + queued`.
  *
- * Every surface (`/ops/libraries/{id}/dashboard`,
- * `/content/libraries/{id}/documents?includeTotal=true`,
- * `/knowledge/libraries/{id}/summary`) MUST read from this shape.
- *
- * Invariants enforced by the shared aggregator:
- *
- * * Every document has exactly one operational bucket. The total equals
- * `ready + processing + queued + paused + failed + canceled + pending_materialization + empty`.
- * * `graph_ready + graph_sparse <= ready`. Both graph numbers describe the
- * current revision's channel state: `graph_ready` is a readable-and-ready
- * document with a complete graph (`graph_state = 'ready'`) whose active
- * projection carries a node with evidence from that exact revision, and
- * `graph_sparse` is a graph-capable document without such full coverage —
- * a `graph_degraded` graph (with or without a node) or a complete graph the
- * projection does not cover. The two never overlap. A ready document whose
- * current revision has no graph capability yet — vectors still pending or
- * failed, graph not extracted — is neither number; it is not a gap and must
- * never be produced by complementary arithmetic. The document-list `graph
- * gap` selector is the broader `ready - graph_ready` deficit, which does
- * include those still-enriching documents.
- * * `ready <= readable <= total`. `readable` is a separate fact — readable
- * text exists in the current revision — and is not an operational status,
- * a graph-coverage number, or the configured `ingestionReadiness.ready`
- * binding/config flag. Optional enrichment may still be pending or
- * degraded behind it.
- *
- * `in_flight` is intentionally NOT a field on this struct — it is a
- * derived value `processing + queued`. Adding it would invite the
- * same kind of double-counting drift we just finished removing.
+ * Readability and graph coverage are separate: `ready <= readable <= total`
+ * and `graphReady + graphSparse <= ready`. The graph gap (`ready - graphReady`)
+ * also includes documents still waiting for vectors or graph extraction.
  */
 export type LibraryDocumentMetrics = {
     /**
@@ -3609,9 +3566,7 @@ export type LibraryDocumentMetrics = {
      */
     canceled: number;
     /**
-     * Documents with no content, no work pending and no pending
-     * publication commitment — admitted with no revision, no readable
-     * revision, and no active mutation.
+     * Documents with no readable revision, active mutation or pending intent.
      */
     empty: number;
     /**
@@ -3619,30 +3574,22 @@ export type LibraryDocumentMetrics = {
      */
     failed: number;
     /**
-     * Ready documents with full graph readiness (`vector_state = 'ready'` and
-     * `graph_state = 'ready'`) whose active projection carries a document node
-     * with evidence from the exact current readable revision. A
-     * `graph_degraded` revision never counts here, even with a node.
+     * Ready documents with complete vectors and graph data, and a published
+     * node backed by evidence from the current readable revision.
      */
     graphReady: number;
     /**
-     * Ready documents whose graph capability is partial or whose complete
-     * graph the projection does not cover — disjoint from `graph_ready`. A
-     * `graph_degraded` revision is sparse even with a projection node; never
-     * `ready - graph_ready`, which additionally names documents still waiting
-     * for capability.
+     * Ready documents with degraded graph data, even if a node exists,
+     * or with a complete graph missing from the current projection.
      */
     graphSparse: number;
     /**
-     * Documents whose newest work is held by an operator pause — not
-     * waiting for a worker and not running. Distinct from `queued`.
+     * Documents paused by an operator. These do not count as queued.
      */
     paused: number;
     /**
-     * Documents with an accepted publication commitment (visibility
-     * intent) and no current readable revision yet. Connector phase is
-     * owned by the connector journal, so this bucket never claims a
-     * running ingest.
+     * Documents with an accepted visibility intent but no readable revision yet.
+     * The replacement may not have reached the ingest queue.
      */
     pendingMaterialization: number;
     /**
@@ -3654,15 +3601,12 @@ export type LibraryDocumentMetrics = {
      */
     queued: number;
     /**
-     * Documents with a current readable revision, whatever their
-     * operational bucket. Presence of readable content is observed
-     * independently of status, graph coverage and binding readiness, so a
-     * failed or held re-ingest never hides material a reader can still use.
+     * Documents with readable text, including those whose reprocessing
+     * has paused or failed while a prior revision remains available.
      */
     readable: number;
     /**
-     * Documents whose current readable revision is published and whose
-     * latest work carries no blocking failure: the ingestable population.
+     * Documents with published text and no blocking failure in their latest work.
      */
     ready: number;
     /**
@@ -3722,62 +3666,43 @@ export type LibrarySummary = {
 };
 
 /**
- * Full debug snapshot for one assistant turn — one execution_id.
- * The UI can render `iterations` as a stacked timeline.
+ * Model calls and timings for one assistant turn.
  */
 export type LlmContextSnapshot = {
-    agentLoop?: null | AgentLoopMetadata;
+    agentLoop?: AgentLoopMetadata | null;
     capturedAt: string;
     executionId: string;
     finalAnswer?: string | null;
     iterations: Array<LlmIterationDebug>;
     libraryId: string;
     /**
-     * Compiled `QueryIR` produced by `QueryCompilerService` before the
-     * answer stage ran. Surfaced to the debug panel as a JSON tree so
-     * operators see act / scope / target_types / literal_constraints /
-     * confidence that actually drove routing and verification. `None`
-     * on records written by older code paths.
+     * Compiled query used for routing and verification, or `null` if not recorded.
      */
     queryIr?: unknown;
     question: string;
     /**
-     * Fine-grained timed sub-operations recorded during this execution
-     * (individual DB queries, retrieval lanes, …) so the inspector can
-     * surface where time went and operators can catch heavy sections. Empty
-     * on records written before span capture existed.
+     * Timed steps such as database queries and searches. Empty if not recorded.
      */
     spans: Array<TurnSpan>;
     totalIterations: number;
 };
 
 /**
- * Snapshot of a single answer iteration: the messages vector handed
- * to the provider, the provider's raw response text, optional raw
- * tool-call metadata for external compatibility, and the usage block
- * if the provider returned one.
+ * Messages sent to the model, its response, tool calls and reported usage
+ * for one iteration.
  */
 export type LlmIterationDebug = {
     /**
-     * Query-execution IDs of the child executions spawned by this
-     * iteration's tool calls. These are the IDs the execution-detail /
-     * llm-context endpoints accept, so the debug inspector can drill
-     * into a child `grounded_answer` execution. (The runtime IDs above
-     * key a different table and are not directly fetchable.)
+     * Use these query IDs, not `childRuntimeExecutionIds`, to fetch a child
+     * execution's details or `llm-context`.
      */
     childQueryExecutionIds: Array<string>;
     /**
-     * Runtime execution IDs spawned by tool calls in this iteration.
-     * Populated on tool-use turns when a tool such as
-     * `grounded_answer` creates its own query execution and debug
-     * snapshot. Empty on iterations whose tools do not spawn child
-     * query executions and on single-shot grounded-answer turns.
+     * Runtime IDs of child executions started by tools in this iteration.
      */
     childRuntimeExecutionIds: Array<string>;
     /**
-     * Wall-clock the model spent on this iteration — request sent to
-     * response received ("model think time"). `None` on records written
-     * before timing capture existed.
+     * Time from provider request to response in milliseconds, or `null` if not recorded.
      */
     durationMs?: number | null;
     iteration: number;
@@ -3797,30 +3722,20 @@ export type LoginSessionRequest = {
 export type McpCapabilitySnapshot = {
     generatedAt?: string | null;
     /**
-     * Omitted from the `initialize` response because agents never
-     * need the raw token UUID — it would only bloat the LLM context.
-     * Still populated for the HTTP capabilities endpoint used by
-     * admin dashboards.
+     * Token ID for the HTTP capabilities endpoint. Omitted from MCP `initialize`.
      */
     tokenId?: string | null;
     tokenKind: string;
     /**
-     * SHA-256 over the ordered visible tool names, descriptions, and
-     * declared input schemas. The in-process UI agent and external MCP
-     * transport derive this value from the same descriptors.
+     * SHA-256 of the ordered tool names, descriptions and input schemas visible to the caller.
      */
     toolContractHash: string;
     /**
-     * Version of the required hash framing used for the visible MCP
-     * tool contract. Consumers compare this together with
-     * `tool_contract_hash`; a future incompatible normalization can
-     * increment the version without making old hashes ambiguous.
+     * Compare `toolContractHash` only between matching versions.
      */
     toolContractVersion: number;
     /**
-     * The full tool name list is already in the `tools/list` response.
-     * Repeating it in `initialize` doubles the context cost for zero
-     * information gain. Skipped when empty.
+     * Visible tool names. For MCP, call `tools/list` after `initialize`.
      */
     tools?: Array<string>;
     visibleLibraryCount: number;
@@ -3832,13 +3747,10 @@ export type MeResponse = {
     effectiveGrants: Array<GrantResponse>;
     principal: PrincipalResponse;
     /**
-     * The authenticated browser session row this request proved, present only
-     * for cookie-session callers. It is the value the financial caller fence
-     * admits as `IamSession`, so a client can register itself without reading
-     * or echoing its cookie. An API-token caller has no session and omits it.
+     * Browser session ID. Omitted for API tokens.
      */
     sessionId?: string | null;
-    user?: null | UserResponse;
+    user?: UserResponse | null;
     workspaceMemberships: Array<WorkspaceMembershipResponse>;
 };
 
@@ -3871,13 +3783,12 @@ export type ModelCatalogEntryResponse = {
     lifecycleState: string;
     maxOutputTokens?: number | null;
     /**
-     * Carries `seedSource` on rows this build seeded. Its absence is what
-     * tells a client the row came from an operator, whose purpose list is a
-     * record of what has been bound rather than a statement of capability.
+     * `seedSource` identifies built-in models. For manually added models,
+     * the purpose list reflects bindings, not all supported capabilities.
      */
     metadataJson: unknown;
     modelName: string;
-    pricing: ModelPricing;
+    pricing?: ModelPricing | null;
     providerCatalogId: string;
 };
 
@@ -3893,17 +3804,14 @@ export type ModelLongContextPricing = {
 };
 
 /**
- * Vendor rates carried by every model row, in the model's currency per one
- * million tokens. Zero is an honest price (local models, embedding output);
- * an absent price is unrepresentable, which is the point: the separate
- * price-catalog entity rotted apart from the models actually in use.
+ * Rates per million tokens. A missing rate is unknown, not free.
  */
 export type ModelPricing = {
-    cacheWriteInputPricePer1m: string;
-    cachedInputPricePer1m: string;
+    cacheWriteInputPricePer1m?: string | null;
+    cachedInputPricePer1m?: string | null;
     currencyCode: string;
     inputPricePer1m: string;
-    longContext?: null | ModelLongContextPricing;
+    longContext?: ModelLongContextPricing | null;
     outputPricePer1m: string;
 };
 
@@ -3936,22 +3844,20 @@ export type OperatorWarning = {
 export type OpsAsyncOperation = {
     completedAt?: string | null;
     createdAt: string;
+    /**
+     * Snapshot imports report `snapshot_target_populated`,
+     * `snapshot_source_already_present`, `snapshot_unsupported_schema_version`
+     * or `snapshot_archive_invalid`. Other import errors use `snapshot_import_failed`.
+     */
     failureCode?: string | null;
-    failureDisposition?: null | OpsFailureDisposition;
+    failureDisposition?: OpsFailureDisposition | null;
     id: string;
     libraryId?: string | null;
     operationKind: string;
     parentAsyncOperationId?: string | null;
     /**
-     * What the operation produced, for the kinds that produce something a
-     * caller cannot reconstruct afterwards.
-     *
-     * A poller that is told `ready` otherwise learns only that the work
-     * stopped. For a snapshot import that is not enough: a restore that moved
-     * every row and one that silently moved none settle identically. The shape
-     * is per `operation_kind` and deliberately untyped here — the kind that
-     * writes it owns the schema — and `null` is the honest answer for every
-     * kind that publishes nothing and for every operation still in flight.
+     * Result by `operationKind`, or `null` if no result has been published.
+     * For snapshot imports, check this report for the number of rows restored.
      */
     resultJson?: {
         [key: string]: unknown;
@@ -3964,9 +3870,8 @@ export type OpsAsyncOperation = {
 };
 
 /**
- * Aggregated child-operation counts for a parent batch `OpsAsyncOperation`.
- * Returned alongside the parent row so polling clients can render
- * "completed / total" progress in a single response.
+ * Counts for admitted child operations. `total` can grow as the server
+ * accepts more children. Use the parent status to detect completion.
  */
 export type OpsAsyncOperationProgress = {
     completed: number;
@@ -3978,23 +3883,12 @@ export type OpsAsyncOperationProgress = {
 export type OpsAsyncOperationStatus = 'accepted' | 'processing' | 'ready' | 'failed' | 'superseded' | 'canceled';
 
 /**
- * Server-authoritative terminal disposition of a failed operation.
+ * Final classification of an ingest failure.
  *
- * Only the operation finalisation that owns an authoritative ingest failure
- * classification writes this: `fail_content_ingest_attempt` maps the
- * already-computed `ContentIngestFailureClassification` into it. `null` on the
- * row is the honest answer whenever the server holds no terminal proof — an
- * older row created before the column existed, an operation that has not
- * settled, or an operation kind whose failure path is out of scope (web runs,
- * deletes, query executions).
- *
- * `content_unsupported` is the only value a connector may treat as
- * `skipped_unsupported`: it marks a deterministic content admission/rejection
- * (a byte-level `UnsupportedBinary`, `InvalidUtf8` or malformed local content
- * — never the `upload_extraction_failed` code as a whole, which now also
- * carries operational failures). A retryable failure that exhausted its
- * attempt budget is `retry_exhausted`; any other terminal storage,
- * configuration or worker failure is `operational_terminal`.
+ * Only `content_unsupported` permits a connector to report `skipped_unsupported`.
+ * The code `upload_extraction_failed` alone can also indicate an operational
+ * failure. `retry_exhausted` means no retries remain; `operational_terminal`
+ * covers other terminal storage, configuration or worker errors.
  */
 export type OpsFailureDisposition = 'content_unsupported' | 'retry_exhausted' | 'operational_terminal';
 
@@ -4033,7 +3927,11 @@ export type OverallReadiness = 'ready' | 'degraded' | 'blocked';
 export type OverwriteMode = 'reject' | 'replace';
 
 export type PatchDocumentMetadataRequest = {
-    documentHint?: string | null;
+    base?: DocumentHintBase | null;
+    /**
+     * Send null to clear the hint. Omitting the field is invalid.
+     */
+    documentHint: string | null;
 };
 
 export type PatchServiceIdentityRequest = {
@@ -4044,16 +3942,11 @@ export type PatchServiceIdentityRequest = {
 };
 
 /**
- * Partial update for `PATCH /iam/tokens/{tokenId}`. Only `label` and
- * `expiresAt` are mutable post-mint — the permission scope
- * (`permissionKinds`/`libraryIds`) is immutable once a token is minted, so
- * that the audit invariant "this plaintext was created with exactly these
- * permissions" always holds; changing scope means minting a new token and
- * deleting the old one, not patching this one.
+ * Only `label` and `expiresAt` can change. To change permissions or
+ * libraries, issue a replacement token and delete the old one.
  *
- * `expiresAt` distinguishes three states: omitted (leave untouched),
- * `null` (clear the expiry, making the token non-expiring), and a
- * timestamp (set the expiry).
+ * Omit `expiresAt` to keep the expiry, send `null` to remove it or send
+ * a timestamp to set a new expiry.
  */
 export type PatchTokenRequest = {
     expiresAt?: string | null;
@@ -4072,9 +3965,9 @@ export type PreparedSegmentDetail = {
     normalizedText: string;
     parentBlockId?: string | null;
     segment: PreparedSegmentListItem;
-    sourceSpan?: null | StructuredSourceSpan;
+    sourceSpan?: StructuredSourceSpan | null;
     supportChunkIds: Array<string>;
-    tableCoordinates?: null | StructuredTableCoordinates;
+    tableCoordinates?: StructuredTableCoordinates | null;
     text: string;
 };
 
@@ -4170,10 +4063,7 @@ export type ProviderCapabilities = {
      */
     chat: ProviderCapabilityState;
     /**
-     * Typed decision-model availability (`TypeSafe` System One). Defaults to
-     * `Unsupported` so a persisted row written before this capability
-     * existed deserializes as "this provider is not a decision provider"
-     * rather than failing to parse.
+     * Decision model support (TypeSafe System One). Defaults to `unsupported`.
      */
     decision?: ProviderCapabilityState;
     /**
@@ -4181,8 +4071,7 @@ export type ProviderCapabilities = {
      */
     embeddings: ProviderCapabilityState;
     /**
-     * Whether the endpoint accepts `service_tier: "flex"`, the half-price
-     * tier for latency-tolerant work. Defaults to `Unsupported`.
+     * Whether the endpoint accepts `service_tier: "flex"`. Defaults to `unsupported`.
      */
     flexTier?: ProviderCapabilityState;
     /**
@@ -4267,9 +4156,7 @@ export type ProviderModelCapabilityKind = 'chat' | 'embedding' | 'decision';
  */
 export type ProviderModelDiscovery = {
     /**
-     * Currency the provider's listing quotes its rates in, when it is known.
-     * The listing itself carries a bare number, so a rouble-priced router and
-     * a dollar-priced one are indistinguishable without this.
+     * Currency of the published rates, or `null` if unknown.
      */
     listedPricingCurrency?: string | null;
     /**
@@ -4303,8 +4190,7 @@ export type ProviderModelDiscoveryPath = {
 
 export type ProviderPurposeGap = {
     /**
-     * Stable code a client localises. `reason` is the English fallback for
-     * callers with no catalogue of their own.
+     * Use this code to translate the explanation in `reason`.
      */
     code?: string;
     kind: ProviderPurposeGapKind;
@@ -4313,10 +4199,8 @@ export type ProviderPurposeGap = {
 };
 
 /**
- * Why a purpose has no seeded model. The distinction is load-bearing: a
- * provider that cannot embed is a dead end the operator must route around,
- * while a router with no seeded chat model serves chat perfectly well as soon
- * as a model is chosen from its live listing.
+ * For `provider_cannot`, choose another provider. For `operator_supplies`,
+ * select a model for this purpose from the provider's listing.
  */
 export type ProviderPurposeGapKind = 'provider_cannot' | 'operator_supplies';
 
@@ -4352,6 +4236,7 @@ export type ProviderRuntimeProfile = {
      * Request field used to express an output-token limit.
      */
     tokenLimitParameter: ProviderTokenLimitParameter;
+    toolProtocol?: ProviderToolProtocol | null;
 };
 
 /**
@@ -4363,6 +4248,11 @@ export type ProviderStructuredOutputMode = 'json_schema' | 'json_object' | 'prom
  * Request field used by a provider to limit generated tokens.
  */
 export type ProviderTokenLimitParameter = 'max_completion_tokens' | 'max_tokens';
+
+/**
+ * Provider-specific protocol for a tool round.
+ */
+export type ProviderToolProtocol = 'openai_responses';
 
 export type ProvisionedKeyIdentity = {
     credentialPrefix: string;
@@ -4442,12 +4332,12 @@ export type RenameAssistantSessionRequest = {
 };
 
 /**
- * Complete semantic descriptor of replacement bytes and request metadata.
- * Storage paths and inherited document metadata are deliberately excluded.
+ * File and metadata the replacement must match. Omitted metadata becomes
+ * `null`; it is not copied from the previous revision.
  */
 export type ReplacementIdentity = {
     /**
-     * Exact nonnegative length of replacement bytes.
+     * File size in bytes.
      */
     byteSize: number;
     /**
@@ -4455,27 +4345,27 @@ export type ReplacementIdentity = {
      */
     checksum: string;
     /**
-     * Complete replacement extraction hint.
+     * Extraction hint, up to 1,024 characters after trimming.
      */
     documentHint?: string | null;
     /**
-     * Request filename, not a generated storage path.
+     * Filename supplied with the replacement.
      */
     fileName: string;
     /**
-     * Complete replacement language declaration.
+     * Document language.
      */
     languageCode?: string | null;
     /**
-     * Replacement media type, normalized independently of prior content.
+     * Media type, trimmed and converted to lowercase.
      */
     mimeType: string;
     /**
-     * Complete replacement source URI.
+     * Original source URI.
      */
     sourceUri?: string | null;
     /**
-     * Complete replacement title; null does not inherit an older title.
+     * Document title.
      */
     title?: string | null;
 };
@@ -4491,8 +4381,7 @@ export type ResponseToolCallDebug = {
      */
     argumentsJson: string;
     /**
-     * Wall-clock the tool ran ("tool wait time" the model blocked on).
-     * `None` on records written before timing capture existed.
+     * Tool duration in milliseconds, or `null` if not recorded.
      */
     durationMs?: number | null;
     id: string;
@@ -4508,34 +4397,39 @@ export type ResponseToolCallDebug = {
 };
 
 /**
- * Top-level per-library retrieval configuration persisted as the
- * `catalog_library.retrieval_config` JSONB column.
+ * Search settings for one library.
  */
 export type RetrievalConfig = {
     /**
-     * Persisted configuration must supply every field explicitly.
+     * Supply the full lexical configuration when saving changes.
      */
     lexical: RetrievalLexicalConfig;
 };
 
 /**
- * Lexical-lane knobs sourced by the Postgres search store when rendering the
- * full-text-search SQL.
+ * PostgreSQL full-text search settings.
  */
 export type RetrievalLexicalConfig = {
     /**
-     * Name of the Postgres text-search configuration (`regconfig`) used by the
-     * `to_tsquery` / `websearch_to_tsquery` constructors in the lexical lane.
-     * Validated against the live `pg_ts_config` catalog at write time.
+     * Text search configuration name. It must exist in `pg_ts_config` when saved.
      */
     textSearchConfig: string;
 };
 
 /**
- * Discriminates the two JSON revision shapes on `POST .../revisions`. File
- * replacement is a third, mutually exclusive shape carried over
- * `multipart/form-data` instead — see `create_revision`'s content
- * negotiation, mirroring `create_document`'s pattern.
+ * The plan and fingerprint recorded on a `replace` content mutation.
+ */
+export type RevisionAdmissionResponse = {
+    enrichmentScope: EnrichmentScope | null;
+    /**
+     * The stored non-empty fingerprint, after proving it is the digest of the
+     * stored identity.
+     */
+    requestFingerprint: string;
+};
+
+/**
+ * JSON revisions can append or replace text. Multipart requests always replace a file.
  */
 export type RevisionMode = 'append' | 'replace';
 
@@ -4566,7 +4460,7 @@ export type RuntimeExecutionOwnerKind = 'query_execution' | 'graph_extraction_at
 
 export type RuntimeExecutionResponse = {
     acceptedAt: string;
-    activeStage?: null | RuntimeStageKind;
+    activeStage?: RuntimeStageKind | null;
     completedAt?: string | null;
     contractName: string;
     contractVersion: string;
@@ -4592,8 +4486,8 @@ export type RuntimeExecutionTraceResponse = {
 };
 
 export type RuntimeKnowledgeEntityRow = {
-    canonicalLabel: string;
     aliases: Array<string>;
+    canonicalLabel: string;
     confidence?: number | null;
     createdAt: string;
     entityId: string;
@@ -4931,6 +4825,10 @@ export type SemanticUnitVerdict = {
      * Identifier of exactly one prepared answer unit.
      */
     unitId: string;
+    /**
+     * Computed evidence used for exact count assertions in this unit.
+     */
+    wordCountClaims?: Array<SemanticWordCountClaim>;
 };
 
 /**
@@ -4981,7 +4879,7 @@ export type SemanticVerificationReport = {
      * Semantic or operational result.
      */
     outcome: SemanticVerificationOutcome;
-    preparationLimit?: null | SemanticPreparationLimit;
+    preparationLimit?: SemanticPreparationLimit | null;
     /**
      * Version of the preparation and validation protocol.
      */
@@ -5004,7 +4902,92 @@ export type SemanticVerificationReport = {
      * This never replaces the identity of the checked raw candidate.
      */
     visibleAnswerSha256?: string | null;
+    /**
+     * Structured observations, kept separate from canonical source text.
+     */
+    wordCounts?: Array<SemanticWordCount>;
 };
+
+/**
+ * Complete whole-word count across the caller's authorized current text.
+ */
+export type SemanticWordCount = {
+    /**
+     * Number of complete current texts examined, including zero-match documents.
+     */
+    countableDocuments: number;
+    /**
+     * True if only documents covered by individual read grants were examined.
+     */
+    documentGrantsOnly: boolean;
+    /**
+     * Bounded list of positive contributors, ordered by document identity.
+     */
+    documents: Array<WordCountDocument>;
+    /**
+     * Stable identifier derived from this complete observation.
+     */
+    evidenceId: string;
+    /**
+     * True if positive contributors were omitted; the total is still exact.
+     */
+    evidenceTruncated: boolean;
+    /**
+     * Qualified workspace/library reference shown to the agent.
+     */
+    library: string;
+    /**
+     * Canonical library identity for the counted scope.
+     */
+    libraryId: string;
+    /**
+     * SHA-256 of the entire counted text snapshot, not of the displayed rows.
+     */
+    snapshotSha256: string;
+    /**
+     * Library source version observed in the same database snapshot.
+     */
+    sourceTruthVersion: number;
+    /**
+     * Exact number of occurrences across the authorized population.
+     */
+    total: number;
+    /**
+     * Exact requested word, matched with Unicode simple case folding.
+     */
+    word: string;
+};
+
+/**
+ * An exact number asserted by an answer unit and checked against one observation.
+ */
+export type SemanticWordCountClaim = {
+    /**
+     * Exact occurrence assertion within its answer unit.
+     */
+    assertion: string;
+    /**
+     * Zero-based row within the observed positive breakdown. Null means the scope total.
+     */
+    documentIndex?: number | null;
+    /**
+     * Identifier of the exact count observation used to check the assertion.
+     */
+    evidenceId: string;
+    /**
+     * Occurrence count asserted by the answer unit.
+     */
+    occurrences: number;
+    /**
+     * Scope asserted by the answer, not the scope the verifier expects.
+     */
+    scope: SemanticWordCountClaimScope;
+};
+
+/**
+ * Scope of one exact-count assertion.
+ */
+export type SemanticWordCountClaimScope = 'library' | 'authorized_documents' | 'document';
 
 export type ServiceIdentityCredentialResponse = {
     credential: string;
@@ -5056,7 +5039,7 @@ export type SessionResolveResponse = {
      * Locale selected for the UI.
      */
     locale: UiLocale;
-    me?: null | IamMe;
+    me?: IamMe | null;
     /**
      * Optional user-facing explanation of the resolved state.
      */
@@ -5065,8 +5048,8 @@ export type SessionResolveResponse = {
      * Resolved authentication state.
      */
     mode: SessionMode;
-    session?: null | AuthenticatedSession;
-    shellBootstrap?: null | ShellBootstrap;
+    session?: AuthenticatedSession | null;
+    shellBootstrap?: ShellBootstrap | null;
 };
 
 export type SessionResponse = {
@@ -5105,12 +5088,8 @@ export type SessionUserResponse = {
 };
 
 /**
- * Declarative target state for a user's workspace + library access.
- *
- * The handler reconciles the user's existing workspace/library grants against
- * this set: grants not present here are revoked, missing ones are created, and
- * matching ones are left untouched. Other grant kinds (system, document, etc.)
- * are not touched by this endpoint.
+ * Complete set of workspace and library grants for this user. Omitted
+ * grants in these scopes are revoked. Other scopes are unchanged.
  */
 export type SetUserAccessRequest = {
     libraries?: Array<LibraryAccessEntryRequest>;
@@ -5142,10 +5121,8 @@ export type ShellBootstrap = {
      */
     effectiveGrants: Array<TokenGrant>;
     /**
-     * A bounded sample of the active workspace's libraries, with the pinned
-     * active library first. This is deliberately NOT the complete set — use
-     * `library_total_count` for the size and the catalog library search for
-     * anything beyond what the shell renders immediately.
+     * A subset of the workspace's libraries, active library first. Check
+     * `libraryTotalCount` and search the catalog for libraries not listed here.
      */
     libraries: Array<LibrarySummary>;
     /**
@@ -5273,6 +5250,10 @@ export type SubscriptionListPageResponse = {
 export type SubscriptionResponse = {
     active: boolean;
     createdAt: string;
+    /**
+     * Deletion was accepted but has not finished. Retry DELETE to complete it.
+     */
+    deletionPending: boolean;
     displayName: string;
     eventTypes: Array<string>;
     id: string;
@@ -5283,10 +5264,8 @@ export type SubscriptionResponse = {
 };
 
 /**
- * System role assigned to a user principal (viewer < operator < admin).
- *
- * Authoritative source for the UI shell's capability gating. Mirrors the
- * `public.iam_system_role` PG enum and the `ShellRole` shell-bootstrap field.
+ * A `viewer` has read-only access. An `operator` can write within granted
+ * scopes. An `admin` can manage the entire installation.
  */
 export type SystemRole = 'viewer' | 'operator' | 'admin';
 
@@ -5349,11 +5328,11 @@ export type TokenGrant = {
 };
 
 export type TokenGrantSummaryResponse = {
-    library?: null | TokenLibrarySummaryResponse;
+    library?: TokenLibrarySummaryResponse | null;
     permissionKind: IamPermissionKind;
     resourceId: string;
     resourceKind: IamGrantResourceKind;
-    workspace?: null | TokenWorkspaceSummaryResponse;
+    workspace?: TokenWorkspaceSummaryResponse | null;
 };
 
 export type TokenIssuerResponse = {
@@ -5370,7 +5349,7 @@ export type TokenLibrarySummaryResponse = {
 export type TokenResponse = {
     expiresAt?: string | null;
     grants: Array<TokenGrantSummaryResponse>;
-    issuer?: null | TokenIssuerResponse;
+    issuer?: TokenIssuerResponse | null;
     label: string;
     lastUsedAt?: string | null;
     principalId: string;
@@ -5385,7 +5364,7 @@ export type TokenScopeKind = 'workspace' | 'library';
 export type TokenScopeResponse = {
     kind: TokenScopeKind;
     libraries: Array<TokenLibrarySummaryResponse>;
-    workspace?: null | TokenWorkspaceSummaryResponse;
+    workspace?: TokenWorkspaceSummaryResponse | null;
 };
 
 export type TokenWorkspaceSummaryResponse = {
@@ -5476,10 +5455,7 @@ export type UpdateCatalogLibraryRequest = {
 };
 
 /**
- * Partial update for a workspace. Every field is optional (true PATCH
- * semantics, unlike [`UpdateCatalogLibraryRequest`] below which still
- * requires `displayName`) — an absent field leaves the current value
- * unchanged.
+ * Send only the workspace fields to change. Omitted fields keep their values.
  */
 export type UpdateCatalogWorkspaceRequest = {
     displayName?: string | null;
@@ -5510,7 +5486,7 @@ export type UpdateModelCatalogRequest = {
     lifecycleState: string;
     maxOutputTokens?: number | null;
     metadataJson?: unknown;
-    pricing: ModelPricing;
+    pricing: ModelPricing | null;
 };
 
 export type UpdateProviderCatalogRequest = {
@@ -5619,47 +5595,48 @@ export type VersionResponse = {
 };
 
 /**
- * Visibility acceptance receipt, not a revision/job receipt or a currentness promise.
+ * Confirms the intent was accepted. An exact retry returns the original
+ * receipt even if another intent has since replaced it.
  */
 export type VisibilityIntentReceipt = {
     /**
-     * Ready visibility operation; no ingest job is implied.
+     * ID of the completed visibility operation. It does not track the upload.
      */
     asyncOperationId: string;
     /**
-     * Document bound by this obligation.
+     * Document to replace.
      */
     documentId: string;
     /**
-     * Original opaque materialization token; equality only.
+     * Token supplied in the request, or `null`.
      */
     materializationToken?: string | null;
     /**
-     * Independent accepted visibility mutation, not the payload owner.
+     * ID of the visibility change, not the subsequent upload.
      */
     mutationId: string;
     /**
-     * Applied null-result visibility item.
+     * ID of the mutation item that hid the document.
      */
     mutationItemId: string;
     /**
-     * Original normalized expected replacement.
+     * File and metadata after normalization.
      */
     replacement: ReplacementIdentity;
     /**
-     * Backend digest of the immutable semantic request.
+     * Digest of the normalized request.
      */
     requestFingerprint: string;
     /**
-     * Retained revision high-water value captured at acceptance.
+     * The replacement must have a higher revision number.
      */
     revisionFloor: number;
     /**
-     * Original opaque source identity.
+     * Source identifier supplied in the request.
      */
     sourceIdentity: string;
     /**
-     * Visibility item identifier; equal to `mutation_item_id`.
+     * Send this ID with the replacement. It equals `mutationItemId`.
      */
     visibilityIntentId: string;
 };
@@ -5669,11 +5646,11 @@ export type WebBoundaryPolicy = 'same_host' | 'same_host_and_subdomains' | 'allo
 export type WebClassificationReason = 'seed_accepted' | 'duplicate_canonical_url' | 'duplicate_content' | 'outside_boundary_policy' | 'exceeded_max_depth' | 'exceeded_max_pages' | 'url_filter' | 'unsupported_scheme' | 'invalid_url' | 'inaccessible' | 'unsupported_content' | 'cancel_requested';
 
 export type WebDiscoveredPage = {
-    canonicalUrl?: string | null;
     candidateId: string;
     candidateState: string;
+    canonicalUrl?: string | null;
     classificationDetail?: string | null;
-    classificationReason?: null | WebClassificationReason;
+    classificationReason?: WebClassificationReason | null;
     contentType?: string | null;
     depth: number;
     discoveredAt: string;
@@ -5722,7 +5699,7 @@ export type WebIngestRun = {
     completedAt?: string | null;
     counts: WebRunCounts;
     crawlFilter: WebIngestUrlFilter;
-    failureCode?: null | WebRunFailureCode;
+    failureCode?: WebRunFailureCode | null;
     lastActivityAt?: string | null;
     libraryId: string;
     materializationFilter: WebIngestUrlFilter;
@@ -5743,7 +5720,7 @@ export type WebIngestRunReceipt = {
     asyncOperationId?: string | null;
     cancelRequestedAt?: string | null;
     counts: WebRunCounts;
-    failureCode?: null | WebRunFailureCode;
+    failureCode?: WebRunFailureCode | null;
     libraryId: string;
     mode: string;
     runId: string;
@@ -5824,8 +5801,8 @@ export type WebIngestUrlFilter = {
 };
 
 export type WebPageProvenance = {
-    canonicalUrl?: string | null;
     candidateId?: string | null;
+    canonicalUrl?: string | null;
     runId?: string | null;
     sourceUri?: string | null;
 };
@@ -5879,6 +5856,33 @@ export type WebRunCounts = {
 export type WebRunFailureCode = 'inaccessible' | 'invalid_url' | 'unsupported_content' | 'web_discovery_failed' | 'web_snapshot_persist_failed' | 'web_snapshot_missing' | 'web_snapshot_missing_final_url' | 'web_snapshot_unavailable' | 'web_capture_materialization_failed' | 'recursive_crawl_failed';
 
 /**
+ * One positive contribution to an exact count, not a document quotation.
+ */
+export type WordCountDocument = {
+    /**
+     * Whole-word occurrences in that revision, not the number of messages.
+     */
+    count: number;
+    /**
+     * Authorized document contributing a nonzero count.
+     */
+    documentId: string;
+    /**
+     * Current revision title, when available. It is an identity label, not evidence text.
+     */
+    documentTitle?: string | null;
+    /**
+     * Current readable revision whose text was counted.
+     */
+    revisionId: string;
+    /**
+     * True when no other authorized document in the complete counted snapshot
+     * shares this title; only then may the title identify this document.
+     */
+    titleUniqueInScope: boolean;
+};
+
+/**
  * Desired workspace access entry in a `PUT /iam/users/{id}/access` request.
  */
 export type WorkspaceAccessEntryRequest = {
@@ -5887,10 +5891,9 @@ export type WorkspaceAccessEntryRequest = {
 };
 
 export type WorkspaceCostSummary = {
-    costCoverage?: null | CostCoverageStatus;
+    costCoverage?: CostCoverageStatus | null;
     /**
-     * Freshness of the owning workspace rollup: any one dirty library makes
-     * the workspace aggregate stale. See [`LibraryCostSummary`].
+     * While any library is `reconciling`, all other workspace fields are `null`.
      */
     costRollupFreshness: CostRollupFreshness;
     currencyCode?: string | null;
@@ -5898,8 +5901,7 @@ export type WorkspaceCostSummary = {
     libraryCount?: number | null;
     providerCallCount?: number | null;
     /**
-     * Charged cost of the workspace. `None` under the same rule as
-     * [`LibraryCostSummary::total_cost`].
+     * Confirmed charges, or `null` without measurements or with `unknown` coverage.
      */
     totalCost?: string | null;
     unpricedProviderCallCount?: number | null;
@@ -5972,29 +5974,31 @@ export type ListAdminLibrariesData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Search text, up to 200 characters.
+         */
         search?: string;
         /**
-         * An Intl-derived canonical spelling of `search`, OR'd over the same text
-         * columns; no server-side language dictionary is involved.
+         * Alternative spelling of `search` to match against the same fields.
          */
         normalizedSearch?: string;
         /**
-         * Typed generic search hints (`AdminLibrarySearchHints`) the client derived
-         * from the term: the numbers a formatted documents/queue/calls label
-         * spells, the exact decimals a cost label carries, and the readiness /
-         * lifecycle values whose localized label matches. Each is an OR
-         * alternative to the text search.
+         * JSON object with `numbers`, `costs`, `unavailable`, `readiness` or
+         * `lifecycle`. A row can match the search text or any of these hints.
          */
         searchHints?: string;
         /**
-         * JSON object of the grid's typed per-column filters, one nullable array
-         * per column id (`library`/`workspace`/`documents`/`queue`/`cost`/`calls`/
-         * `readiness`/`lifecycle`). Absent means no constraint.
+         * JSON object with an array per column: `library`, `workspace`, `documents`,
+         * `queue`, `cost`, `calls`, `readiness` or `lifecycle`. Limit: 200 values
+         * per column, 64 KiB total.
          */
         filters?: string;
         sortBy?: AdminLibrarySortKey;
         sortOrder?: AdminLibrarySortOrder;
         offset?: number;
+        /**
+         * Libraries per page. Defaults to 50, clamped to 1–100.
+         */
         limit?: number;
     };
     url: '/v1/admin/libraries';
@@ -6029,35 +6033,36 @@ export type ListAdminLibraryFacetsData = {
          */
         facetColumn: AdminLibraryFacetColumn;
         /**
-         * The same typed per-column filters the list carries; the selected column's
-         * own filter is self-excluded before counting.
+         * Column filters from the list. Counts ignore the selected column's filter.
          */
         filters?: string;
         /**
-         * The same whole-table search the list carries.
+         * Search text from the library list.
          */
         search?: string;
         /**
-         * The same Intl-normalized spelling the list carries.
+         * Alternative spelling of `search`.
          */
         normalizedSearch?: string;
         /**
-         * The same typed generic search hints the list carries.
+         * JSON search hints from the library list.
          */
         searchHints?: string;
         /**
-         * Substring the operator typed inside this column's menu.
+         * Substring to match within this column.
          */
         facetSearch?: string;
         /**
-         * Typed hints for the selected column's displayed labels, independent of
-         * the whole-table search. Hints belonging to other columns are rejected.
+         * Search hints for this column only. Hints for other columns return HTTP 400.
          */
         facetSearchHints?: string;
         /**
          * Opaque keyset cursor returned by the previous facet page.
          */
         facetCursor?: string;
+        /**
+         * Values per page. Defaults to 50, clamped to 1–200.
+         */
         facetLimit?: number;
     };
     url: '/v1/admin/libraries/facets';
@@ -7097,7 +7102,7 @@ export type GetBillingExecutionCostErrors = {
 
 export type GetBillingExecutionCostResponses = {
     /**
-     * Total billing cost for the execution
+     * Execution cost, pricing coverage and provider call counts
      */
     200: BillingExecutionCost;
 };
@@ -7141,7 +7146,7 @@ export type ListBillingChargesErrors = {
 
 export type ListBillingChargesResponses = {
     /**
-     * Page of aggregated billing charges for the execution
+     * Charges for individual usage records
      */
     200: BillingChargePage;
 };
@@ -7185,7 +7190,7 @@ export type ListBillingProviderCallsErrors = {
 
 export type ListBillingProviderCallsResponses = {
     /**
-     * Page of provider calls billed against the execution
+     * Provider calls attributed to the execution
      */
     200: BillingProviderCallPage;
 };
@@ -7797,11 +7802,11 @@ export type ExportCatalogWorkspaceSnapshotData = {
 
 export type ExportCatalogWorkspaceSnapshotErrors = {
     /**
-     * Caller is not authenticated
+     * System administrator access is required
      */
     401: unknown;
     /**
-     * Caller is not authorized for the workspace
+     * Request policy forbids snapshot export
      */
     403: unknown;
     /**
@@ -7832,7 +7837,7 @@ export type ImportCatalogWorkspaceSnapshotData = {
     };
     query?: {
         /**
-         * 'reject' (default) or 'replace'
+         * `reject` (default) or `replace`. Recorded in the report; neither replaces an existing library.
          */
         onConflict?: OverwriteMode;
     };
@@ -7841,11 +7846,11 @@ export type ImportCatalogWorkspaceSnapshotData = {
 
 export type ImportCatalogWorkspaceSnapshotErrors = {
     /**
-     * Caller is not authenticated
+     * System administrator access is required
      */
     401: unknown;
     /**
-     * Caller is not authorized for the workspace
+     * Request policy forbids snapshot import
      */
     403: unknown;
     /**
@@ -7856,7 +7861,7 @@ export type ImportCatalogWorkspaceSnapshotErrors = {
 
 export type ImportCatalogWorkspaceSnapshotResponses = {
     /**
-     * Workspace snapshot import accepted; poll /v1/ops/operations/{operationId} until it is terminal. A failed bundle deletes the libraries it created, and its `failureCode` names the reason (`snapshot_target_populated`, `snapshot_source_already_present`, `snapshot_unsupported_schema_version`, `snapshot_archive_invalid`, or `snapshot_import_failed`)
+     * Import accepted. Poll the operation in `Location` for `status`. Check `resultJson` on success or `failureCode` on failure.
      */
     202: WorkspaceSnapshotImportAcceptedResponse;
 };
@@ -7993,6 +7998,10 @@ export type DeleteContentDocumentData = {
 
 export type DeleteContentDocumentErrors = {
     /**
+     * Invalid Idempotency-Key header
+     */
+    400: unknown;
+    /**
      * Caller is not authenticated
      */
     401: unknown;
@@ -8005,10 +8014,16 @@ export type DeleteContentDocumentErrors = {
      */
     404: unknown;
     /**
-     * Idempotency key belongs to a different deletion request
+     * Conflicting idempotency key, document state or archived library
      */
-    409: unknown;
+    409: ApiErrorBody;
+    /**
+     * database_contention or document_projection_converging: retry with the same Idempotency-Key after a delay
+     */
+    503: ApiErrorBody;
 };
+
+export type DeleteContentDocumentError = DeleteContentDocumentErrors[keyof DeleteContentDocumentErrors];
 
 export type DeleteContentDocumentResponses = {
     /**
@@ -8069,7 +8084,7 @@ export type PatchContentDocumentMetadataData = {
 
 export type PatchContentDocumentMetadataErrors = {
     /**
-     * Patch payload is invalid
+     * Malformed JSON or invalid hint length
      */
     400: unknown;
     /**
@@ -8085,10 +8100,20 @@ export type PatchContentDocumentMetadataErrors = {
      */
     404: unknown;
     /**
-     * Protected metadata requires an accepted replacement intent
+     * The revision or hint changed, a mutation is pending, the library is archived, or the document is protected.
      */
-    409: unknown;
+    409: ApiErrorBody;
+    /**
+     * A required field is missing or has the wrong type
+     */
+    422: unknown;
+    /**
+     * The projection is not ready or a database lock timed out.
+     */
+    503: ApiErrorBody;
 };
+
+export type PatchContentDocumentMetadataError = PatchContentDocumentMetadataErrors[keyof PatchContentDocumentMetadataErrors];
 
 export type PatchContentDocumentMetadataResponses = {
     /**
@@ -8188,6 +8213,10 @@ export type ReprocessContentDocumentData = {
 
 export type ReprocessContentDocumentErrors = {
     /**
+     * Invalid source metadata or rejected web source
+     */
+    400: unknown;
+    /**
      * Caller is not authenticated
      */
     401: unknown;
@@ -8199,7 +8228,17 @@ export type ReprocessContentDocumentErrors = {
      * Document not found
      */
     404: unknown;
+    /**
+     * Conflicting mutation, idempotency key, base revision, visibility intent or archived library. Check code before retrying.
+     */
+    409: ApiErrorBody;
+    /**
+     * For source_unavailable, restore or resync the source. For web_source_unavailable, database_contention or document_projection_converging, retry later with the same key.
+     */
+    503: ApiErrorBody;
 };
+
+export type ReprocessContentDocumentError = ReprocessContentDocumentErrors[keyof ReprocessContentDocumentErrors];
 
 export type ReprocessContentDocumentResponses = {
     /**
@@ -8235,7 +8274,7 @@ export type ListContentRevisionsErrors = {
 
 export type ListContentRevisionsResponses = {
     /**
-     * Currently published revision for the document; withdrawn history is not exposed
+     * Current published revision, or the newest admitted revision for a document that has not been published
      */
     200: Array<ContentRevision>;
 };
@@ -8244,7 +8283,7 @@ export type ListContentRevisionsResponse = ListContentRevisionsResponses[keyof L
 
 export type CreateContentRevisionData = {
     /**
-     * JSON body for a text append/replace, OR multipart/form-data to replace the file
+     * Append or replace text with JSON. To replace a file, use multipart/form-data.
      */
     body: CreateRevisionRequest;
     path: {
@@ -8271,14 +8310,24 @@ export type CreateContentRevisionErrors = {
      */
     403: unknown;
     /**
-     * Document not found
+     * Document or base revision not found
      */
     404: unknown;
+    /**
+     * Conflicting mutation, idempotency key, base revision, visibility intent or archived library. Check code before retrying.
+     */
+    409: ApiErrorBody;
     /**
      * Content-Type is neither application/json nor multipart/form-data
      */
     415: unknown;
+    /**
+     * database_contention: retry the same request and idempotency key after a delay
+     */
+    503: ApiErrorBody;
 };
+
+export type CreateContentRevisionError = CreateContentRevisionErrors[keyof CreateContentRevisionErrors];
 
 export type CreateContentRevisionResponses = {
     /**
@@ -8399,10 +8448,16 @@ export type CreateContentVisibilityIntentErrors = {
      */
     404: unknown;
     /**
-     * Complete identity conflicts with the existing key
+     * Conflicting idempotency key, changed document scope or archived library
      */
-    409: unknown;
+    409: ApiErrorBody;
+    /**
+     * database_contention: retry the same request and idempotency key after a delay
+     */
+    503: ApiErrorBody;
 };
+
+export type CreateContentVisibilityIntentError = CreateContentVisibilityIntentErrors[keyof CreateContentVisibilityIntentErrors];
 
 export type CreateContentVisibilityIntentResponses = {
     /**
@@ -8428,59 +8483,49 @@ export type ListContentDocumentsData = {
     query?: {
         includeDeleted?: boolean;
         cursor?: string;
+        /**
+         * Documents per page. Defaults to 50, clamped to 1–1000.
+         */
         limit?: number;
         search?: string;
         sortBy?: DocumentListSortKey;
         sortOrder?: DocumentListSortOrder;
         includeTotal?: boolean;
         /**
-         * Comma-separated list of status buckets to keep. Accepted values:
-         * `canceled`, `failed`, `processing`, `queued`, `ready`. Empty or
-         * absent = no filter. Matches the `derived_status` column
-         * in the list CTE and the 5 status pills on the documents page.
+         * Comma-separated `DocumentStatus` values, for example `paused,pending_materialization`.
+         * An empty value includes all statuses. Unknown values return HTTP 400.
          */
         status?: string;
         /**
-         * Comma-separated list of document ids to keep. Absent = no filter;
-         * an explicit empty list is rejected. Resolves documents (e.g. a deep link
-         * carrying `documentId`) through the same shared list derivation
-         * that powers the table, instead of a divergent per-id detail mapper.
+         * Comma-separated document UUIDs. Omit to include all IDs. An empty list returns HTTP 400.
          */
         ids?: string;
         /**
-         * Restricts the page to documents an indexing invariant is broken for.
-         * Orthogonal to `status`: a document whose chunk vectors are missing is
-         * `ready` by every `derived_status` rule, so this cannot be a status
-         * value. Absent = no filter.
+         * Filter by graph coverage or missing vectors. Documents must also match `ids` and `status`.
          */
         indexing?: DocumentIndexingFilter;
         /**
-         * Strictly typed per-column grid filters as a JSON object of
-         * `DocumentColumnFilters`. Unknown keys, wrong types, malformed
-         * timestamps/decimals and oversized payloads are a 400.
+         * JSON object with up to 200 values per column and 64 KiB total.
+         * Values within a column are alternatives. All filtered columns must match.
+         * Use `[null]` to select missing values and `[]` to clear a filter.
          */
         filters?: string;
         /**
-         * Finite comma-separated derived-status buckets a literal search matches,
-         * OR'd alongside the text search over every canonical field.
+         * Comma-separated statuses that match in addition to the search text.
          */
         searchStatus?: string;
         /**
-         * Intl-normalized variant of `search`, OR'd over the same canonical
-         * fields. The backend does not implement a language dictionary.
+         * Alternative spelling of `search` to match against the same fields.
          */
         normalizedSearch?: string;
         /**
-         * Snapshot instant captured once for the cursor chain. Optional on the
-         * first page; on a cursor page it must equal the cursor's snapshot
-         * exactly, so a facet count and the page it opens agree. A valid RFC3339
-         * UTC instant; a mismatch is a 400.
+         * RFC 3339 timestamp shared by the list and its facets. If supplied with a
+         * cursor, it must match the cursor's timestamp or the server returns HTTP 400.
          */
         snapshotAt?: string;
         /**
-         * Typed range hints as a JSON object of `DocumentSearchRanges`. OR
-         * alternatives to the text/status search; a malformed, reversed,
-         * negative, over-`i64` or oversized payload is a 400.
+         * JSON ranges for `fileSize`, `pipelineTime` or `date`, up to 8 KiB.
+         * Each `[min, max)` range is an alternative to the text and status search.
          */
         searchRanges?: string;
     };
@@ -8509,7 +8554,7 @@ export type ListContentDocumentsResponse = ListContentDocumentsResponses[keyof L
 
 export type CreateContentDocumentData = {
     /**
-     * JSON body for a metadata/inline-text document, OR multipart/form-data for a file upload
+     * Document metadata as JSON or a file as multipart/form-data
      */
     body: CreateDocumentRequest;
     path: {
@@ -8536,14 +8581,24 @@ export type CreateContentDocumentErrors = {
      */
     403: unknown;
     /**
-     * An active document with this external key already exists
+     * Library not found
      */
-    409: unknown;
+    404: unknown;
+    /**
+     * Duplicate file or external key, incomplete admission, conflicting idempotency key or archived library
+     */
+    409: ApiErrorBody;
     /**
      * Content-Type is neither application/json nor multipart/form-data
      */
     415: unknown;
+    /**
+     * database_contention: retry the same request and idempotency key after a delay
+     */
+    503: ApiErrorBody;
 };
+
+export type CreateContentDocumentError = CreateContentDocumentErrors[keyof CreateContentDocumentErrors];
 
 export type CreateContentDocumentResponses = {
     /**
@@ -8605,33 +8660,34 @@ export type ListContentDocumentFacetsData = {
         searchStatus?: string;
         normalizedSearch?: string;
         /**
-         * The list page's status pill, forwarded verbatim so the facet keeps the
-         * same pill scope while still self-excluding the grid's own `status`
-         * column filter.
+         * Comma-separated `DocumentStatus` values. This restriction still applies
+         * when the status facet excludes its own column filter.
          */
         status?: string;
         ids?: string;
         indexing?: DocumentIndexingFilter;
         /**
-         * Snapshot instant. Optional on the first page; on a cursor page it must
-         * equal the cursor's snapshot exactly.
+         * Reuse `snapshotAt` from the document list. If supplied with a cursor,
+         * it must match the cursor's timestamp.
          */
         snapshotAt?: string;
         /**
-         * Typed range hints (same canonical `DocumentSearchRanges` as the list).
+         * Same JSON ranges as `searchRanges` on the document list.
          */
         searchRanges?: string;
         /**
-         * Typed hint that matches this facet column's OWN value (OR with
-         * `facetSearch`): Size/Duration/Uploaded/Finished ranges.
+         * Size, duration or date ranges for this column, as alternatives to `facetSearch`.
          */
         facetSearchRanges?: string;
         /**
-         * Exact derived-status buckets a Status-facet value hint matches.
+         * Comma-separated statuses to match in the status facet.
          */
         facetSearchStatus?: string;
         facetSearch?: string;
         facetCursor?: string;
+        /**
+         * Values per page. Defaults to 50, clamped to 1–200.
+         */
         facetLimit?: number;
     };
     url: '/v1/content/libraries/{libraryId}/documents/facets';
@@ -8675,11 +8731,11 @@ export type ExportLibrarySnapshotData = {
 
 export type ExportLibrarySnapshotErrors = {
     /**
-     * Caller is not authenticated
+     * System administrator access is required
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * Request policy forbids snapshot export
      */
     403: unknown;
     /**
@@ -8723,11 +8779,11 @@ export type ImportLibrarySnapshotErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * System administrator access is required
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * Request policy forbids snapshot import
      */
     403: unknown;
     /**
@@ -8738,7 +8794,7 @@ export type ImportLibrarySnapshotErrors = {
 
 export type ImportLibrarySnapshotResponses = {
     /**
-     * Snapshot import accepted; poll /v1/ops/operations/{operationId} until it is terminal. The restore runs after this response, so every refusal — a populated target under overwrite=reject (`snapshot_target_populated`), an archive whose identities already live here (`snapshot_source_already_present`), an unsupported archive version (`snapshot_unsupported_schema_version`), a malformed archive (`snapshot_archive_invalid`) — surfaces as that operation's `failureCode`, never as a status on this request
+     * Import accepted. Poll `GET /v1/ops/operations/{operationId}` for `status`. Check `resultJson` on success or `failureCode` on failure.
      */
     202: SnapshotImportAcceptedResponse;
 };
@@ -8749,13 +8805,12 @@ export type ListContentWebIngestRunsData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Required. Omission returns HTTP 400.
+         */
         libraryId?: string;
         /**
-         * Upper bound on returned runs (newest first). Defaults to
-         * `DEFAULT_WEB_RUNS_LIMIT`, clamped to `[1, MAX_WEB_RUNS_LIMIT]`.
-         * The endpoint is surface-only; once a user needs deeper history
-         * the supported approach is cursor pagination rather than raising the
-         * cap further.
+         * Number of recent runs, newest first. Defaults to 50, clamped to 1–200.
          */
         limit?: number;
     };
@@ -8791,6 +8846,10 @@ export type CreateContentWebIngestRunData = {
 
 export type CreateContentWebIngestRunErrors = {
     /**
+     * Invalid seed URL, crawl settings or filters
+     */
+    400: unknown;
+    /**
      * Caller is not authenticated
      */
     401: unknown;
@@ -8798,13 +8857,27 @@ export type CreateContentWebIngestRunErrors = {
      * Caller is not authorized for the library
      */
     403: unknown;
+    /**
+     * Library not found
+     */
+    404: unknown;
+    /**
+     * Archived library or idempotency key used for a different request
+     */
+    409: ApiErrorBody;
+    /**
+     * database_contention: retry the same request and idempotency key after a delay
+     */
+    503: ApiErrorBody;
 };
+
+export type CreateContentWebIngestRunError = CreateContentWebIngestRunErrors[keyof CreateContentWebIngestRunErrors];
 
 export type CreateContentWebIngestRunResponses = {
     /**
-     * Newly created web ingest run
+     * Web ingest run accepted
      */
-    200: WebIngestRunReceipt;
+    202: WebIngestRunReceipt;
 };
 
 export type CreateContentWebIngestRunResponse = CreateContentWebIngestRunResponses[keyof CreateContentWebIngestRunResponses];
@@ -8874,9 +8947,9 @@ export type CancelContentWebIngestRunErrors = {
 
 export type CancelContentWebIngestRunResponses = {
     /**
-     * Run cancellation receipt
+     * Run cancellation accepted
      */
-    200: WebIngestRunReceipt;
+    202: WebIngestRunReceipt;
 };
 
 export type CancelContentWebIngestRunResponse = CancelContentWebIngestRunResponses[keyof CancelContentWebIngestRunResponses];
@@ -8984,7 +9057,7 @@ export type GetIamContextData = {
 
 export type GetIamContextResponses = {
     /**
-     * Composite session view (mode + session + me + shell bootstrap + bootstrap status). Always 200 — the UI shell calls this on every navigation.
+     * Setup status and session context, including the current user when signed in
      */
     200: SessionResolveResponse;
 };
@@ -9407,8 +9480,10 @@ export type DeleteIamSessionResponses = {
     /**
      * Session revoked; clears the session cookie
      */
-    200: unknown;
+    204: void;
 };
+
+export type DeleteIamSessionResponse = DeleteIamSessionResponses[keyof DeleteIamSessionResponses];
 
 export type GetIamSessionData = {
     body?: never;
@@ -9455,7 +9530,7 @@ export type CreateIamSessionResponses = {
     /**
      * Login succeeded; sets the UI session cookie
      */
-    200: SessionResponse;
+    201: SessionResponse;
 };
 
 export type CreateIamSessionResponse = CreateIamSessionResponses[keyof CreateIamSessionResponses];
@@ -9803,7 +9878,7 @@ export type GetIamUserAccessErrors = {
 
 export type GetIamUserAccessResponses = {
     /**
-     * The user's workspace and library access grants. Carries an `ETag` header (a hash of the current grant set) for optimistic concurrency on the paired PUT.
+     * Workspace and library grants with the current `ETag` header
      */
     200: UserAccessResponse;
 };
@@ -9847,12 +9922,39 @@ export type SetIamUserAccessErrors = {
 
 export type SetIamUserAccessResponses = {
     /**
-     * The user's access after reconciliation. Carries a fresh `ETag` header.
+     * Updated grants with the new `ETag` header
      */
     200: UserAccessResponse;
 };
 
 export type SetIamUserAccessResponse = SetIamUserAccessResponses[keyof SetIamUserAccessResponses];
+
+export type GetIngestActivityData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/v1/ingest/activity';
+};
+
+export type GetIngestActivityErrors = {
+    /**
+     * Caller is not authenticated
+     */
+    401: unknown;
+    /**
+     * Caller is not authorized to read operations
+     */
+    403: unknown;
+};
+
+export type GetIngestActivityResponses = {
+    /**
+     * Live ingest activity for authorized libraries
+     */
+    200: IngestActivityResponse;
+};
+
+export type GetIngestActivityResponse = GetIngestActivityResponses[keyof GetIngestActivityResponses];
 
 export type GetIngestAttemptData = {
     body?: never;
@@ -10066,11 +10168,11 @@ export type ListIngestQueueData = {
 
 export type ListIngestQueueErrors = {
     /**
-     * Caller is not authenticated
+     * Authentication or queue read access is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized to read operations
+     * Request policy forbids reading the queue
      */
     403: unknown;
 };
@@ -10224,7 +10326,7 @@ export type ListKnowledgeLibraryGenerationsErrors = {
 
 export type ListKnowledgeLibraryGenerationsResponses = {
     /**
-     * Knowledge generation history for the library
+     * Current library generation, if available
      */
     200: KnowledgeLibraryGenerationListResponse;
 };
@@ -10721,7 +10823,7 @@ export type BulkIngestQueueActionData = {
 
 export type BulkIngestQueueActionErrors = {
     /**
-     * Caller is not authenticated
+     * Authentication or queue read access is missing
      */
     401: unknown;
 };
@@ -10753,11 +10855,11 @@ export type CancelIngestQueueJobErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication, queue read access or library write access is missing
      */
     401: unknown;
     /**
-     * Caller cannot mutate the job's library
+     * Request policy forbids queue changes
      */
     403: unknown;
     /**
@@ -10793,11 +10895,11 @@ export type ExecuteIngestQueueJobErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication or library write access is missing
      */
     401: unknown;
     /**
-     * Caller cannot mutate the job's library
+     * Request policy forbids job execution
      */
     403: unknown;
     /**
@@ -10837,11 +10939,11 @@ export type MoveIngestQueueJobErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication, queue read access or library write access is missing
      */
     401: unknown;
     /**
-     * Caller cannot mutate the job's library
+     * Request policy forbids queue changes
      */
     403: unknown;
     /**
@@ -10877,11 +10979,11 @@ export type PauseIngestQueueJobErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication, queue read access or library write access is missing
      */
     401: unknown;
     /**
-     * Caller cannot mutate the job's library
+     * Request policy forbids queue changes
      */
     403: unknown;
     /**
@@ -10917,11 +11019,11 @@ export type ResumeIngestQueueJobErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication, queue read access or library write access is missing
      */
     401: unknown;
     /**
-     * Caller cannot mutate the job's library
+     * Request policy forbids queue changes
      */
     403: unknown;
     /**
@@ -10957,11 +11059,11 @@ export type RetryIngestQueueJobErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication, queue read access or library write access is missing
      */
     401: unknown;
     /**
-     * Caller cannot mutate the job's library
+     * Request policy forbids queue changes
      */
     403: unknown;
     /**
@@ -11515,7 +11617,7 @@ export type DeleteQuerySessionErrors = {
      */
     404: unknown;
     /**
-     * Session has active work or retained replay provenance
+     * Work is still running or another session needs an execution for replay
      */
     409: unknown;
 };
@@ -11567,7 +11669,7 @@ export type GetQuerySessionResponse = GetQuerySessionResponses[keyof GetQuerySes
 
 export type RenameQuerySessionData = {
     /**
-     * New durable session title.
+     * New session title.
      */
     body: RenameAssistantSessionRequest;
     path: {
@@ -11582,7 +11684,7 @@ export type RenameQuerySessionData = {
 
 export type RenameQuerySessionErrors = {
     /**
-     * Title is empty or exceeds the contract limit
+     * Title is empty or exceeds 72 characters
      */
     400: unknown;
     /**
@@ -11601,7 +11703,7 @@ export type RenameQuerySessionErrors = {
 
 export type RenameQuerySessionResponses = {
     /**
-     * Renamed assistant session in the same shape session lists use
+     * Renamed session with its current turn count
      */
     200: AssistantSessionListItem;
 };

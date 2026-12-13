@@ -49,8 +49,7 @@ fn chunk_vector_similarity_sql_with_order(
           and exists (select 1 from content_current_revision current_revision
                       where current_revision.document_id = d.document_id
                         and current_revision.revision_id = v.revision_id
-                        and current_revision.vector_state = 'ready'
-                        and current_revision.vector_ready_at is not null)
+                         and {PUBLISHED_VECTOR_CHANNEL_SQL})
           and d.document_state = 'active'
           and d.deleted_at is null
          join knowledge_structured_revision sr
@@ -106,8 +105,7 @@ pub(super) fn chunk_vector_document_rescue_sql(relation: &str, cast_type: &str) 
              and exists (select 1 from content_current_revision current_revision
                          where current_revision.document_id = d.document_id
                            and current_revision.revision_id = v.revision_id
-                           and current_revision.vector_state = 'ready'
-                           and current_revision.vector_ready_at is not null)
+                            and {PUBLISHED_VECTOR_CHANNEL_SQL})
              and d.document_state = 'active'
              and d.deleted_at is null
             join knowledge_structured_revision sr
@@ -212,12 +210,27 @@ pub(super) fn active_chunk_vector_count_sql(relation: &str) -> String {
 }
 
 /// Count live active vectors across all candidate dimension shards in one
-/// set-based database call. This avoids trusting manifest `row_count`, which
-/// deliberately includes legacy rows used by broad maintenance APIs, without
-/// adding one client round trip per historical dimension.
-pub(super) fn active_chunk_vector_dimension_counts_sql(
+/// set-based database call. The expected count and every dimension use the
+/// same eligible chunk set, not the manifest's historical row count.
+pub(super) fn chunk_vector_inventory_sql(
     manifest_rows: &[(i32, String)],
-) -> anyhow::Result<Option<String>> {
+    scope: ChunkVectorInventoryScope,
+) -> anyhow::Result<String> {
+    let readiness = match scope {
+        ChunkVectorInventoryScope::Published => format!(" and {PUBLISHED_VECTOR_CHANNEL_SQL}"),
+        ChunkVectorInventoryScope::Rebuild => String::new(),
+    };
+    let selected_revisions = format!(
+        "selected_revisions as materialized ({CURRENT_LIBRARY_PREPARED_REVISIONS_SQL}{readiness})"
+    );
+    if manifest_rows.is_empty() {
+        return Ok(format!(
+            "with {selected_revisions}
+             select count(*)::bigint, array[]::integer[], array[]::bigint[]
+             {CURRENT_LIBRARY_READY_CHUNKS_SQL}"
+        ));
+    }
+
     let mut branches = Vec::with_capacity(manifest_rows.len());
     for (dim, relation_name) in manifest_rows {
         anyhow::ensure!(*dim > 0, "chunk vector manifest dimension must be positive");
@@ -233,37 +246,24 @@ pub(super) fn active_chunk_vector_dimension_counts_sql(
         let relation = quote_identifier(relation_name)?;
         branches.push(format!(
             "select {dim}::integer as dim, count(*)::bigint as active_count
-             from knowledge_chunk c
-             join knowledge_document d
-               on d.document_id = c.document_id
-              and d.workspace_id = c.workspace_id
-              and d.library_id = c.library_id
-              and exists (select 1 from content_current_revision current_revision
-                          where current_revision.document_id = d.document_id
-                            and current_revision.revision_id = c.revision_id)
-              and d.document_state = 'active'
-              and d.deleted_at is null
-             join knowledge_structured_revision sr
-               on sr.revision_id = c.revision_id
-              and sr.document_id = c.document_id
-              and sr.workspace_id = c.workspace_id
-              and sr.library_id = c.library_id
-              and sr.preparation_state = 'prepared'
-             where c.library_id = $1
-               and c.chunk_state = 'ready'
-               and exists (
-                 select 1
-                 from {relation} v
-                 where v.chunk_id = c.chunk_id
-                   and v.revision_id = c.revision_id
-                   and v.workspace_id = c.workspace_id
-                   and v.library_id = c.library_id
-                   and v.embedding_model_key = $2
-                   and v.vector_kind = $3
-               )"
+             from (
+                 select chunk_id, revision_id, workspace_id from eligible
+                 intersect
+                 select chunk_id, revision_id, workspace_id from {relation}
+                 where library_id = $1 and embedding_model_key = $2 and vector_kind = $3
+             ) represented"
         ));
     }
-    Ok((!branches.is_empty()).then(|| branches.join(" union all ")))
+    let counts = branches.join(" union all ");
+    Ok(format!(
+        "with {selected_revisions}, eligible as materialized (
+             select c.chunk_id, c.revision_id, c.workspace_id
+             {CURRENT_LIBRARY_READY_CHUNKS_SQL}
+         ), profile_counts as ({counts})
+         select (select count(*)::bigint from eligible),
+                array_agg(dim order by dim), array_agg(active_count order by dim)
+         from profile_counts"
+    ))
 }
 
 pub(super) fn rank_active_chunk_vector_dimensions(
@@ -286,6 +286,7 @@ pub(super) fn rank_active_chunk_vector_dimensions(
 }
 
 pub(super) fn chunk_vector_profile_inventory(
+    expected_chunk_count: i64,
     active_counts: Vec<(i32, i64)>,
 ) -> anyhow::Result<ChunkVectorProfileInventory> {
     let active_vector_count =
@@ -294,6 +295,8 @@ pub(super) fn chunk_vector_profile_inventory(
             total.checked_add(count).context("active chunk vector count overflowed")
         })?;
     Ok(ChunkVectorProfileInventory {
+        expected_chunk_count: u64::try_from(expected_chunk_count)
+            .context("expected chunk count was negative")?,
         dimensions: rank_active_chunk_vector_dimensions(active_counts)?,
         active_vector_count,
     })

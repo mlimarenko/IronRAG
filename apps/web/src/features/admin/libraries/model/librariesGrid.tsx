@@ -1,20 +1,25 @@
 import type { TFunction } from 'i18next'
-import { Download, MoreHorizontal, Settings2, Trash2, Upload } from 'lucide-react'
+import { Download, Settings2, Trash2, Upload } from 'lucide-react'
+import { Link } from 'react-router-dom'
 
 import type { AdminLibraryColumnFilters, AdminLibraryFacetColumn } from '@/shared/api'
 import type { AdminLibraryCostValue } from '@/shared/api/generated'
 import {
+  GridRowOpen,
   gridFacetKey,
   gridFacetValue,
+  numberFacet,
+  textFacet,
   type GridColumn,
   type GridFacetOption,
   type GridServiceColumn,
   type GridState,
 } from '@/shared/data-grid'
-import { formatCost, formatNumber } from '@/shared/format'
+import { formatCost, formatNumber, formatUnpricedCalls } from '@/shared/format'
 import { libraryLifecycleStateLabel } from '@/shared/lib/enumLabels'
+import { libraryBindingsPath } from '@/shared/lib/library'
 import type { Locale } from '@/shared/types'
-import { Badge, Button } from '@/shared/ui'
+import { Badge, Button, IconButton } from '@/shared/ui'
 import {
   LibraryQueueLink,
   MissingBindingPurposeLabels,
@@ -35,107 +40,77 @@ export type LibraryGridColumnId = AdminLibraryFacetColumn
 export function libraryActionsColumn({
   t,
   onOpen,
-  onConfigureAi,
   onBackup,
   onRestore,
   onDelete,
-  onDetails,
   deleting,
 }: {
   t: TFunction
   onOpen: (row: AdminLibraryRow) => Promise<void>
-  onConfigureAi: (row: AdminLibraryRow) => void
   onBackup: (row: AdminLibraryRow) => void
   onRestore: (row: AdminLibraryRow) => void
-  onDelete: (row: AdminLibraryRow) => Promise<void>
-  onDetails: (row: AdminLibraryRow) => void
+  onDelete: (row: AdminLibraryRow) => void
   deleting: boolean
 }): GridServiceColumn<AdminLibraryRow> {
   return {
     id: 'actions',
-    label: t('admin.libraries.actions'),
+    label: t('common.actions'),
     align: 'end',
     cell: (row) => (
       <div className="row-actions">
         <Button size="sm" variant="ghost" onClick={() => void onOpen(row)}>
-          {t('common.open')}
+          {t('nav.goToDocuments')}
         </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          title={t('admin.libraries.configureAi')}
-          onClick={() => onConfigureAi(row)}
-        >
-          <Settings2 size={14} />
-        </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          title={t('admin.snapshot.export')}
-          onClick={() => onBackup(row)}
-        >
+        <IconButton label={t('nav.configureBindings')} asChild>
+          <Link to={libraryBindingsPath(row.id)}>
+            <Settings2 size={14} aria-hidden="true" />
+          </Link>
+        </IconButton>
+        <IconButton label={t('admin.snapshot.export')} onClick={() => onBackup(row)}>
           <Download size={14} />
-        </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          title={t('admin.snapshot.import')}
-          onClick={() => onRestore(row)}
-        >
+        </IconButton>
+        <IconButton label={t('admin.snapshot.import')} onClick={() => onRestore(row)}>
           <Upload size={14} />
-        </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          title={t('common.delete')}
-          disabled={deleting}
-          onClick={() => void onDelete(row)}
-        >
+        </IconButton>
+        <IconButton label={t('common.delete')} disabled={deleting} onClick={() => onDelete(row)}>
           <Trash2 size={14} />
-        </Button>
-        <Button size="icon" variant="ghost" onClick={() => onDetails(row)}>
-          <MoreHorizontal size={15} />
-        </Button>
+        </IconButton>
       </div>
     ),
   }
 }
 
-function textValues(keys: readonly string[]): Array<string | null> {
-  return keys.map((key) => {
-    const value = gridFacetValue(key)
-    return value === null ? null : String(value)
-  })
+function countFacet(key: string) {
+  const value = numberFacet(key)
+  if (value === null || (Number.isSafeInteger(value) && value >= 0)) return value
+  throw new Error('Invalid count facet value')
 }
 
-function numberValues(keys: readonly string[]): Array<number | null> {
-  return keys.map((key) => {
-    const value = gridFacetValue(key)
-    return value === null ? null : Number(value)
-  })
+function readinessFacet(key: string) {
+  const value = gridFacetValue(key)
+  if (value === null || typeof value === 'boolean') return value
+  throw new Error('Invalid readiness facet value')
 }
 
-function booleanValues(keys: readonly string[]): Array<boolean | null> {
-  return keys.map((key) => {
-    const value = gridFacetValue(key)
-    return value === null ? null : value === true || value === 'true'
-  })
+function costFacet(key: string): AdminLibraryCostValue | null {
+  const value = gridFacetValue(key)
+  if (value === null) return null
+  const cost = typeof value === 'string' && decodeCostValueKey(value)
+  if (!cost) throw new Error('Invalid cost facet value')
+  return cost
 }
 
-/**
- * A cost grid selection -> the canonical cost values the compound filter takes.
- * Each key is decoded and validated; a key that is not a canonical cost object
- * is dropped rather than sent as a guess.
- */
-function costValues(keys: readonly string[]): Array<AdminLibraryCostValue | null> {
-  return keys.map((key) => {
-    const value = gridFacetValue(key)
-    if (value === null) return null
-    if (typeof value !== 'string') throw new Error('Invalid cost facet value')
-    const cost = decodeCostValueKey(value)
-    if (!cost) throw new Error('Invalid cost facet value')
-    return cost
-  })
+export const libraryFacetDecoders = {
+  library: textFacet,
+  workspace: textFacet,
+  documents: countFacet,
+  queue: countFacet,
+  cost: costFacet,
+  calls: countFacet,
+  readiness: readinessFacet,
+  lifecycle: textFacet,
+} satisfies {
+  [K in LibraryGridColumnId]: (key: string) => NonNullable<AdminLibraryColumnFilters[K]>[number]
 }
 
 /**
@@ -146,41 +121,11 @@ function costValues(keys: readonly string[]): Array<AdminLibraryCostValue | null
 export function librariesColumnFilters(
   filters: GridState['filters'],
 ): AdminLibraryColumnFilters | undefined {
-  const result: AdminLibraryColumnFilters = {}
-  let any = false
-  for (const [columnId, keys] of Object.entries(filters)) {
-    if (keys.length === 0) continue
-    switch (columnId as LibraryGridColumnId) {
-      case 'library':
-        result.library = textValues(keys)
-        break
-      case 'workspace':
-        result.workspace = textValues(keys)
-        break
-      case 'documents':
-        result.documents = numberValues(keys)
-        break
-      case 'queue':
-        result.queue = numberValues(keys)
-        break
-      case 'cost':
-        result.cost = costValues(keys)
-        break
-      case 'calls':
-        result.calls = numberValues(keys)
-        break
-      case 'readiness':
-        result.readiness = booleanValues(keys)
-        break
-      case 'lifecycle':
-        result.lifecycle = textValues(keys)
-        break
-      default:
-        continue
-    }
-    any = true
-  }
-  return any ? result : undefined
+  const entries = Object.entries(libraryFacetDecoders).flatMap(([column, decode]) => {
+    const keys = filters[column]
+    return keys?.length ? [[column, keys.map((key) => decode(key))]] : []
+  })
+  return entries.length ? Object.fromEntries(entries) : undefined
 }
 
 /** The typed facet slots the server returns for one cost value. */
@@ -237,14 +182,13 @@ export function costFacetOption(
       : formatCost(
           costValueToSummary(value),
           t('common.costUnknown'),
-          t('documents.unpriced'),
+          (count) => formatUnpricedCalls(count, t, locale),
           locale,
         )
   return {
     key: gridFacetKey(value === null ? null : costValueKey(value)),
     value: value === null ? null : costValueKey(value),
     label,
-    ...(value === null ? {} : { title: label }),
     count,
   }
 }
@@ -257,7 +201,7 @@ export function libraryFacetLabel(
   locale: Locale,
 ): string {
   if (value === null) {
-    if (column === 'documents' || column === 'calls') return t('common.notAvailable')
+    if (column === 'calls') return t('common.notAvailable')
     return t('dataGrid.nullValue')
   }
   switch (column) {
@@ -294,7 +238,6 @@ export function libraryFacetOptions(
       key: gridFacetKey(value),
       value,
       label: libraryFacetLabel(column, value, t, locale),
-      ...(value === null ? {} : { title: String(value) }),
       count,
     }))
 }
@@ -312,7 +255,7 @@ export function librarySelectedFacets(
   for (const [columnId, keys] of Object.entries(filters)) {
     if (keys.length === 0) continue
     if (columnId === 'cost') {
-      result[columnId] = costValues(keys).map((value) => costFacetOption(value, -1, t, locale))
+      result[columnId] = keys.map((key) => costFacetOption(costFacet(key), -1, t, locale))
       continue
     }
     result[columnId] = keys.map((key) => {
@@ -342,7 +285,7 @@ function costCell(row: AdminLibraryRow, t: TFunction, locale: Locale): string {
   return formatCost(
     costValueToSummary(value),
     t('common.costUnknown'),
-    t('documents.unpriced'),
+    (count) => formatUnpricedCalls(count, t, locale),
     locale,
   )
 }
@@ -360,10 +303,10 @@ export function libraryGridColumns({
       value: (row) => row.displayName,
       displayText: (row) => row.displayName,
       cell: (row) => (
-        <button className="table-link" type="button" onClick={() => onOpen(row)}>
+        <GridRowOpen className="table-link" onOpen={() => onOpen(row)}>
           <strong>{row.displayName}</strong>
           <small>{row.slug}</small>
-        </button>
+        </GridRowOpen>
       ),
     },
     {
@@ -376,15 +319,9 @@ export function libraryGridColumns({
       id: 'documents',
       label: t('dashboard.documents'),
       align: 'end',
-      value: (row) => row.costSummary?.documentCount ?? null,
-      cell: (row) =>
-        row.costSummary
-          ? formatNumber(row.costSummary.documentCount, locale)
-          : t('common.notAvailable'),
-      displayText: (row) =>
-        row.costSummary
-          ? formatNumber(row.costSummary.documentCount, locale)
-          : t('common.notAvailable'),
+      value: (row) => row.documentCount,
+      cell: (row) => formatNumber(row.documentCount, locale),
+      displayText: (row) => formatNumber(row.documentCount, locale),
     },
     {
       id: 'queue',

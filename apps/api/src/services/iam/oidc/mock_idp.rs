@@ -203,6 +203,7 @@ impl MockOidcProvider {
             redirect_url: "http://frontend.example.test/v1/iam/oidc/callback".to_string(),
             required_group: MOCK_REQUIRED_GROUP.to_string(),
             bootstrap_admin_subject: None,
+            admin_on_first_login: false,
         }
     }
 

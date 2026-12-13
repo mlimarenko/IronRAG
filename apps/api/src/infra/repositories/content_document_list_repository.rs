@@ -1,8 +1,191 @@
 use std::future::Future;
 
 use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
+use sha2::{Digest, Sha256};
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
+
+/// A positive count tied to the canonical revision seen in the query snapshot.
+#[derive(Debug)]
+pub struct ExactWordEvidence {
+    pub document_id: Uuid,
+    pub revision_id: Uuid,
+    pub document_title: Option<String>,
+    /// The title identifies no other authorized document in the complete snapshot.
+    pub title_unique_in_scope: bool,
+    pub count: u64,
+}
+
+#[derive(Debug)]
+pub struct ExactWordCount {
+    /// Absent if any active document in scope lacks admissible complete text.
+    pub total: Option<u64>,
+    pub incomplete_documents: u64,
+    pub countable_documents: u64,
+    pub evidence: Vec<ExactWordEvidence>,
+    /// More positive documents exist than fit in `evidence`.
+    pub evidence_truncated: bool,
+    /// SHA-256 over every ordered document, current revision and full text.
+    /// Present only when the scan is complete.
+    pub snapshot_digest: Option<String>,
+    pub source_truth_version: i64,
+}
+
+#[derive(FromRow)]
+struct ExactWordRow {
+    source_truth_version: i64,
+    document_id: Option<Uuid>,
+    revision_id: Option<Uuid>,
+    document_title: Option<String>,
+    normalized_text: Option<String>,
+}
+
+/// One literal Unicode word, compiled once for the repository scan.
+pub struct ExactWord {
+    literal: String,
+    pattern: regex::Regex,
+}
+
+impl ExactWord {
+    pub fn parse(word: &str) -> Result<Self, &'static str> {
+        if word.is_empty()
+            || word.len() > 256
+            || !regex::Regex::new(r"^\w+$").expect("constant regex").is_match(word)
+        {
+            return Err("word must be a single Unicode word of at most 256 UTF-8 bytes");
+        }
+        regex::Regex::new(&format!(r"(?i:\b{}\b)", regex::escape(word)))
+            .map(|pattern| Self { literal: word.to_string(), pattern })
+            .map_err(|_| "word cannot be compiled")
+    }
+
+    #[must_use]
+    pub fn literal(&self) -> &str {
+        &self.literal
+    }
+
+    #[must_use]
+    pub fn matches(&self, text: &str) -> bool {
+        self.pattern.is_match(text)
+    }
+}
+
+/// Count a single Unicode word using regex's Unicode simple case folding and
+/// Unicode `\w` boundaries. The caller must authorize the library and resolve
+/// document grants before calling: `None` grants the library, `Some` only the
+/// listed IDs, including the empty set. All rows come from one SQL snapshot.
+pub async fn count_exact_word(
+    postgres: &PgPool,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    authorized_document_ids: Option<&[Uuid]>,
+    word: &ExactWord,
+) -> Result<ExactWordCount, sqlx::Error> {
+    if authorized_document_ids.is_some_and(|ids| ids.len() > 10_000) {
+        return Err(sqlx::Error::Protocol("authorized document scope exceeds 10000".into()));
+    }
+    let mut rows = sqlx::query_as::<_, ExactWordRow>(
+        "select coalesce(l.source_truth_version, 1) as source_truth_version,
+                d.id as document_id, current_revision.revision_id, kr.title as document_title,
+                kr.normalized_text
+         from catalog_library l
+         join catalog_workspace w on w.id = l.workspace_id
+         left join content_document d on d.workspace_id = l.workspace_id and d.library_id = l.id
+           and d.document_state = 'active' and d.deleted_at is null
+           and (not $3::bool or d.id = any($4::uuid[]))
+         left join content_current_revision current_revision
+           on current_revision.document_id = d.id
+          and current_revision.workspace_id = d.workspace_id
+          and current_revision.library_id = d.library_id
+         left join knowledge_revision kr
+           on kr.revision_id = current_revision.revision_id
+          and kr.document_id = d.id and kr.workspace_id = d.workspace_id
+          and kr.library_id = d.library_id
+         where l.workspace_id = $1 and l.id = $2
+           and l.lifecycle_state = 'active' and w.lifecycle_state = 'active'
+           and not exists (
+             select 1 from ops_async_operation op
+             where op.status in ('accepted', 'processing') and (
+               (op.subject_kind = 'catalog_library' and op.subject_id = l.id and op.operation_kind = 'delete_library')
+               or (op.subject_kind = 'catalog_workspace' and op.subject_id = w.id and op.operation_kind = 'delete_workspace')
+             )
+           )
+         order by d.id",
+    )
+    .bind(workspace_id)
+    .bind(library_id)
+    .bind(authorized_document_ids.is_some())
+    .bind(authorized_document_ids.unwrap_or(&[]))
+    .fetch(postgres);
+
+    let mut total = 0_u64;
+    let mut incomplete_documents = 0_u64;
+    let mut countable_documents = 0_u64;
+    let mut evidence = Vec::new();
+    let mut evidence_truncated = false;
+    let mut source_truth_version = None;
+    let mut snapshot = Sha256::new();
+    // Title identity comes from the complete authorized snapshot, including
+    // zero-count documents. Accumulating while the existing single scan streams
+    // avoids a second pass or a window that materializes all text just for titles.
+    let mut title_occurrences = std::collections::HashMap::<String, u64>::new();
+    while let Some(row) = rows.try_next().await? {
+        source_truth_version = Some(row.source_truth_version);
+        tokio::task::yield_now().await;
+        let Some(document_id) = row.document_id else { continue };
+        if let Some(title) = row.document_title.as_deref() {
+            *title_occurrences.entry(title.to_owned()).or_insert(0) += 1;
+        }
+        let (Some(revision_id), Some(text)) = (row.revision_id, row.normalized_text) else {
+            incomplete_documents += 1;
+            continue;
+        };
+        if text.trim().is_empty() {
+            incomplete_documents += 1;
+            continue;
+        }
+        snapshot.update(document_id.as_bytes());
+        snapshot.update(revision_id.as_bytes());
+        snapshot.update((text.len() as u64).to_be_bytes());
+        snapshot.update(text.as_bytes());
+        countable_documents += 1;
+        let count = u64::try_from(word.pattern.find_iter(&text).count())
+            .map_err(|_| sqlx::Error::Protocol("word count overflow".into()))?;
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| sqlx::Error::Protocol("word count overflow".into()))?;
+        if count > 0 {
+            if evidence.len() < 100 {
+                evidence.push(ExactWordEvidence {
+                    document_id,
+                    revision_id,
+                    document_title: row.document_title,
+                    title_unique_in_scope: false,
+                    count,
+                });
+            } else {
+                evidence_truncated = true;
+            }
+        }
+    }
+    for item in &mut evidence {
+        item.title_unique_in_scope = incomplete_documents == 0
+            && item
+                .document_title
+                .as_deref()
+                .is_some_and(|title| title_occurrences.get(title) == Some(&1));
+    }
+    Ok(ExactWordCount {
+        total: (incomplete_documents == 0).then_some(total),
+        incomplete_documents,
+        countable_documents,
+        evidence,
+        evidence_truncated,
+        snapshot_digest: (incomplete_documents == 0).then(|| hex::encode(snapshot.finalize())),
+        source_truth_version: source_truth_version.ok_or(sqlx::Error::RowNotFound)?,
+    })
+}
 
 /// Shared CASE expression that derives the eight status buckets the
 /// documents surface exposes (`canceled` / `empty` / `failed` /

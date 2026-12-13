@@ -5,58 +5,33 @@ import { Button } from '@/shared/ui'
 
 import type { DocumentsPageTab } from './documentsPageState'
 
-/**
- * The documents page header buttons. Which of the four appear depends on the
- * open tab and on two separate permissions, and holding that decision inside
- * the page put a third of its branching into one JSX attribute.
- */
 export function DocumentsPageActions({
-  canIngest,
-  canUpload,
+  canAdd,
   ingestionReady,
-  onAddLink,
-  onPickFiles,
-  onRefreshDocuments,
-  onRefreshWebRuns,
+  onAdd,
+  onRefresh,
+  refreshing,
   tab,
-  webRunsRefreshing,
 }: Readonly<{
-  canIngest: boolean
-  canUpload: boolean
+  canAdd: boolean
   ingestionReady: boolean
-  onAddLink: () => void
-  onPickFiles: () => void
-  onRefreshDocuments: () => void
-  onRefreshWebRuns: () => void
+  onAdd: () => void
+  onRefresh: () => void
+  refreshing: boolean
   tab: DocumentsPageTab
-  webRunsRefreshing: boolean
 }>) {
   const { t } = useTranslation()
-  const onDocuments = tab === 'documents'
+  const AddIcon = tab === 'documents' ? FilePlus2 : Link2
   return (
     <>
-      {onDocuments && (
-        <Button onClick={onRefreshDocuments}>
-          <RefreshCw size={15} />
-          {t('common.refresh')}
-        </Button>
-      )}
-      {!onDocuments && (
-        <Button onClick={onRefreshWebRuns} disabled={webRunsRefreshing}>
-          <RefreshCw className={webRunsRefreshing ? 'spin' : ''} size={15} />
-          {t('documents.refreshRuns')}
-        </Button>
-      )}
-      {canUpload && onDocuments && (
-        <Button variant="primary" disabled={!ingestionReady} onClick={onPickFiles}>
-          <FilePlus2 size={15} />
-          {t('documents.addContent')}
-        </Button>
-      )}
-      {canIngest && !onDocuments && (
-        <Button variant="primary" disabled={!ingestionReady} onClick={onAddLink}>
-          <Link2 size={15} />
-          {t('documents.addLink')}
+      <Button onClick={onRefresh} disabled={refreshing}>
+        <RefreshCw className={refreshing ? 'spin' : ''} size={15} />
+        {t('common.refresh')}
+      </Button>
+      {canAdd && (
+        <Button variant="default" disabled={!ingestionReady} onClick={onAdd}>
+          <AddIcon size={15} />
+          {tab === 'documents' ? t('documents.uploadDocuments') : t('documents.addLink')}
         </Button>
       )}
     </>

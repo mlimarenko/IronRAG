@@ -37,6 +37,10 @@ pub fn router() -> Router<AppState> {
         .route("/billing/workspaces/{workspace_id}/cost-summary", get(get_workspace_cost_summary))
 }
 
+/// List provider calls for an execution.
+///
+/// Each call records its model, state and timing. A recorded call does
+/// not by itself confirm a charge.
 #[utoipa::path(
     get,
     path = "/v1/billing/executions/{executionKind}/{executionId}/provider-calls",
@@ -48,7 +52,7 @@ pub fn router() -> Router<AppState> {
         BillingPageQuery,
     ),
     responses(
-        (status = 200, description = "Page of provider calls billed against the execution", body = BillingProviderCallPage),
+        (status = 200, description = "Provider calls attributed to the execution", body = BillingProviderCallPage),
         (status = 400, description = "Invalid cursor"),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the execution's library"),
@@ -96,6 +100,10 @@ pub async fn list_provider_calls(
     Ok(Json(BillingProviderCallPage { items: page.items, next_cursor, total: page.total }))
 }
 
+/// List billing charges for an execution.
+///
+/// Each charge links a usage record to its unit price, total and currency.
+/// Set `includeTotal=true` to request a row count.
 #[utoipa::path(
     get,
     path = "/v1/billing/executions/{executionKind}/{executionId}/charges",
@@ -107,7 +115,7 @@ pub async fn list_provider_calls(
         BillingPageQuery,
     ),
     responses(
-        (status = 200, description = "Page of aggregated billing charges for the execution", body = BillingChargePage),
+        (status = 200, description = "Charges for individual usage records", body = BillingChargePage),
         (status = 400, description = "Invalid cursor"),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the execution's library"),
@@ -155,6 +163,10 @@ pub async fn list_charges(
     Ok(Json(BillingChargePage { items: page.items, next_cursor, total: page.total }))
 }
 
+/// Get the cost of an execution.
+///
+/// `partial` includes only confirmed charges. With `unknown`, `totalCost`
+/// and `currencyCode` are `null`. Mixed currencies return HTTP 409.
 #[utoipa::path(
     get,
     path = "/v1/billing/executions/{executionKind}/{executionId}",
@@ -165,7 +177,7 @@ pub async fn list_charges(
         ("executionId" = uuid::Uuid, Path, description = "Execution identifier"),
     ),
     responses(
-        (status = 200, description = "Total billing cost for the execution", body = BillingExecutionCost),
+        (status = 200, description = "Execution cost, pricing coverage and provider call counts", body = BillingExecutionCost),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the execution's library"),
         (status = 404, description = "No measured provider-call evidence for the execution"),
@@ -196,6 +208,10 @@ pub async fn get_execution_cost(
     Ok(Json(cost))
 }
 
+/// List per-document cost summaries for a library.
+///
+/// While `costRollupFreshness` is `reconciling`, the page is empty.
+/// Charges in different currencies for the same document return HTTP 409.
 #[utoipa::path(
     get,
     path = "/v1/billing/libraries/{libraryId}/document-costs",
@@ -249,6 +265,10 @@ pub async fn list_library_document_costs(
     }))
 }
 
+/// Get the cost of a library.
+///
+/// Wait for `costRollupFreshness: current` before reading the total.
+/// Mixed currencies return HTTP 409.
 #[utoipa::path(
     get,
     path = "/v1/billing/libraries/{libraryId}/cost-summary",
@@ -280,6 +300,10 @@ pub async fn get_library_cost_summary(
     Ok(Json(summary))
 }
 
+/// Get the cost of a workspace.
+///
+/// The summary covers all libraries in the workspace. Confirmed charges
+/// in different currencies cannot be added and return `409`.
 #[utoipa::path(
     get,
     path = "/v1/billing/workspaces/{workspaceId}/cost-summary",

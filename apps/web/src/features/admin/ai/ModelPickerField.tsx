@@ -3,22 +3,15 @@ import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 
 import { DataGrid, useDataGridState, type GridColumn } from '@/shared/data-grid'
-import { Badge } from '@/shared/ui'
+import { Badge, Segmented } from '@/shared/ui'
 import type { ModelPickerOption } from '../model/modelPicker'
 
 type ModelPickerFieldProps = Readonly<{
   options: ModelPickerOption[]
   value: string
   onChange: (key: string) => void
-  loading: boolean
 }>
 
-/**
- * Which models a filter chip keeps. `serves` is the one an operator wants
- * nine times out of ten: a router lists hundreds of models and only some can
- * take the job being bound. These are capability predicates, not column values,
- * so they stay the grid's caller-owned quick filters.
- */
 type Facet = 'all' | 'serves' | 'vision' | 'in_catalog'
 
 const FACETS: readonly Facet[] = ['serves', 'all', 'vision', 'in_catalog']
@@ -42,23 +35,9 @@ function formatTokens(value: number | undefined, locale: string): string {
   return new Intl.NumberFormat(locale).format(value)
 }
 
-/**
- * A rate per million tokens. Trailing zeros come from a decimal column and say
- * nothing, so they go; a genuine zero stays as `0`, which is an honest price
- * for a model running on the operator's own hardware.
- */
-function formatRate(value: string): string {
-  if (!value.includes('.')) return value
-  let end = value.length
-  while (end > 0 && value[end - 1] === '0') end -= 1
-  if (end > 0 && value[end - 1] === '.') end -= 1
-  const trimmed = value.slice(0, end)
-  return trimmed === '' ? '0' : trimmed
-}
-
 const modelOptionKey = (option: ModelPickerOption) => option.key
 
-function modelNameCell(option: ModelPickerOption, t: TFunction) {
+function modelNameCell(option: ModelPickerOption, t: TFunction, mixedCatalog: boolean) {
   return (
     <span className="model-picker-field__name">
       <strong>{option.modelName}</strong>
@@ -67,51 +46,39 @@ function modelNameCell(option: ModelPickerOption, t: TFunction) {
           {t(`admin.aiPanel.modelNotes.${option.note}`)}
         </Badge>
       )}
-      {option.modelCatalogId && (
-        <span className="model-picker-field__mark" title={t('admin.aiPanel.facets.in_catalog')}>
-          {t('admin.aiPanel.facets.in_catalog')}
-        </span>
+      {mixedCatalog && option.modelCatalogId && (
+        <Badge>{t('admin.aiPanel.facets.in_catalog')}</Badge>
       )}
     </span>
   )
 }
 
-/**
- * The model chooser.
- *
- * A native `<select>` could not do this job: a router offers four hundred
- * models, and a flat list of names with a sentence appended to each is
- * unreadable and unsortable. It is the shared `DataGrid` — sortable and
- * filterable columns, one whole-table search, self-excluding value menus — the
- * same table every other screen uses. The capability chips above it narrow the
- * declared list before the grid sees it; an entry that cannot be chosen stays
- * visible, greyed, with the reason on its row.
- */
-export function ModelPickerField({ options, value, onChange, loading }: ModelPickerFieldProps) {
+export function ModelPickerField({ options, value, onChange }: ModelPickerFieldProps) {
   const { t, i18n } = useTranslation()
   const grid = useDataGridState({ pageSize: 10 })
   const [facet, setFacet] = useState<Facet>('serves')
   const selected = options.find((option) => option.key === value)
 
-  const counts = useMemo(
+  const facets = useMemo(
     () =>
-      Object.fromEntries(
-        FACETS.map((entry) => [
-          entry,
-          options.filter((option) => matchesFacet(option, entry)).length,
-        ]),
-      ) as Record<Facet, number>,
+      FACETS.filter(
+        (entry) =>
+          entry === 'all' ||
+          (options.some((option) => matchesFacet(option, entry)) &&
+            options.some((option) => !matchesFacet(option, entry))),
+      ),
     [options],
   )
-  // An account with no compatible models still shows the reasons on its rows.
-  const activeFacet = facet === 'serves' && counts.serves === 0 ? 'all' : facet
+  const mixedCatalog = facets.includes('in_catalog')
+  const activeFacet = facets.includes(facet) ? facet : 'all'
   const rows = useMemo(
     () => options.filter((option) => matchesFacet(option, activeFacet)),
     [options, activeFacet],
   )
 
-  const columns = useMemo(
-    (): GridColumn<ModelPickerOption>[] => [
+  const columns = useMemo((): GridColumn<ModelPickerOption>[] => {
+    const rate = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 8 })
+    return [
       {
         id: 'model',
         label: t('admin.model'),
@@ -122,9 +89,9 @@ export function ModelPickerField({ options, value, onChange, loading }: ModelPic
             option.note && option.note !== 'not_in_catalog'
               ? t(`admin.aiPanel.modelNotes.${option.note}`)
               : '',
-            option.modelCatalogId ? t('admin.aiPanel.facets.in_catalog') : '',
+            mixedCatalog && option.modelCatalogId ? t('admin.aiPanel.facets.in_catalog') : '',
           ].join(' '),
-        cell: (option) => modelNameCell(option, t),
+        cell: (option) => modelNameCell(option, t, mixedCatalog),
       },
       {
         id: 'context',
@@ -145,14 +112,16 @@ export function ModelPickerField({ options, value, onChange, loading }: ModelPic
         label: t('admin.aiPanel.columns.inputPrice'),
         align: 'end',
         value: (option) => (option.price ? Number(option.price.input) : null),
-        displayText: (option) => (option.price ? formatRate(option.price.input) : '—'),
+        displayText: (option) =>
+          option.price ? rate.format(option.price.input as unknown as number) : '—',
       },
       {
         id: 'outputPrice',
         label: t('admin.aiPanel.columns.outputPrice'),
         align: 'end',
         value: (option) => (option.price ? Number(option.price.output) : null),
-        displayText: (option) => (option.price ? formatRate(option.price.output) : '—'),
+        displayText: (option) =>
+          option.price ? rate.format(option.price.output as unknown as number) : '—',
       },
       {
         id: 'currency',
@@ -160,41 +129,34 @@ export function ModelPickerField({ options, value, onChange, loading }: ModelPic
         value: (option) => option.price?.currencyCode ?? null,
         displayText: (option) => option.price?.currencyCode ?? '—',
       },
-    ],
-    [t, i18n.language],
-  )
+    ]
+  }, [t, i18n.language, mixedCatalog])
   // Entirely absent metadata is not a useful comparison column. Keep every
   // populated column and its shared search/sort/filter behaviour intact.
   const visibleColumns = columns.filter(
     (column) => column.id === 'model' || options.some((option) => column.value(option) !== null),
   )
 
-  const capabilityChips = (
-    <fieldset className="model-picker-field__facets">
-      <legend className="visually-hidden">{t('admin.aiPanel.facets.label')}</legend>
-      {FACETS.filter((entry) => entry === 'all' || counts[entry] > 0).map((entry) => (
-        <button
-          key={entry}
-          type="button"
-          className={activeFacet === entry ? 'is-active' : ''}
-          aria-pressed={activeFacet === entry}
-          onClick={() => {
-            setFacet(entry)
-            grid.setState((current) => ({ ...current, page: 1 }))
-          }}
-        >
-          {t(`admin.aiPanel.facets.${entry}`)}
-          <span>{counts[entry]}</span>
-        </button>
-      ))}
-    </fieldset>
-  )
+  const capabilities =
+    facets.length > 1 ? (
+      <Segmented
+        value={activeFacet}
+        label={t('admin.aiPanel.facets.label')}
+        items={facets.map((entry) => ({ value: entry, label: t(`admin.aiPanel.facets.${entry}`) }))}
+        onChange={(entry) => {
+          setFacet(entry)
+          grid.setState((current) => ({ ...current, page: 1 }))
+        }}
+      />
+    ) : null
 
   return (
     <div className="model-picker-field">
-      <output className="model-picker-field__selection" aria-label={t('admin.model')}>
-        {selected ? modelNameCell(selected, t) : <strong>{t('admin.aiPanel.selectColumn')}</strong>}
-      </output>
+      {selected && (
+        <output className="model-picker-field__selection" aria-label={t('admin.model')}>
+          {t('admin.model')}: {modelNameCell(selected, t, mixedCatalog)}
+        </output>
+      )}
       <DataGrid<ModelPickerOption>
         rows={rows}
         rowId={modelOptionKey}
@@ -211,15 +173,11 @@ export function ModelPickerField({ options, value, onChange, loading }: ModelPic
         state={grid.state}
         onStateChange={grid.setState}
         ariaLabel={t('admin.model')}
-        emptyText={
-          loading
-            ? t('admin.aiPanel.messages.loadingProviderModels')
-            : t('admin.aiPanel.messages.noModelMatchesFilter')
-        }
+        searchPlaceholder={t('admin.modelSearchPlaceholder')}
+        emptyText={t('admin.aiPanel.messages.providerHasNoModels')}
         noMatchText={t('admin.aiPanel.messages.noModelMatchesFilter')}
-        pending={loading && options.length === 0}
         pageSizeOptions={[10, 25, 50]}
-        toolbarExtras={capabilityChips}
+        toolbarExtras={capabilities}
       />
     </div>
   )

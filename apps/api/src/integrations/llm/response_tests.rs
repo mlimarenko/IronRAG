@@ -167,20 +167,42 @@ fn parse_tool_use_response_returns_final_text_when_tool_calls_are_absent() {
             "finish_reason": "stop",
             "message": {
                 "role": "assistant",
-                "content": "Use the grounded answer fallback."
+                "content": "The release channel is stable."
             }
         }],
         "usage": {"prompt_tokens": 3, "completion_tokens": 5}
     });
 
-    let (output_text, tool_calls, finish_reason, usage_json, reasoning_content) =
+    let (output_text, tool_calls, finish_reason, usage_json, reasoning_content, status) =
         parse_tool_use_response(&body).expect("tool-call-less response should parse");
 
-    assert_eq!(output_text, "Use the grounded answer fallback.");
+    assert_eq!(output_text, "The release channel is stable.");
     assert!(tool_calls.is_empty());
     assert_eq!(finish_reason.as_deref(), Some("stop"));
     assert_eq!(usage_json["completion_tokens"], 5);
     assert!(reasoning_content.is_none());
+    assert_eq!(status, super::ChatCompletionStatus::Complete);
+}
+
+#[test]
+fn tool_use_refusal_preserves_paid_usage_without_exposing_a_tool_call() {
+    let body = serde_json::json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {
+                "content": null,
+                "refusal": "provider policy refused the turn",
+                "tool_calls": [{"id":"call_1", "function":{"name":"search_documents","arguments":"{}"}}]
+            }
+        }],
+        "usage": {"completion_tokens": 2}
+    });
+    let (text, calls, _, usage, reasoning, status) = parse_tool_use_response(&body).unwrap();
+    assert_eq!(status, super::ChatCompletionStatus::Refused);
+    assert_eq!(usage["completion_tokens"], 2);
+    assert!(text.is_empty());
+    assert!(calls.is_empty());
+    assert!(reasoning.is_none());
 }
 
 #[test]
@@ -198,7 +220,7 @@ fn real_tool_response_reasoning_roundtrips_without_becoming_answer_text() {
             }
         }]
     });
-    let (text, calls, _, _, reasoning) = parse_tool_use_response(&body).unwrap();
+    let (text, calls, _, _, reasoning, _) = parse_tool_use_response(&body).unwrap();
     assert!(text.is_empty());
     let assistant = super::ChatMessage::assistant_with_reasoning_and_tool_calls(reasoning, calls);
     let messages =
@@ -222,7 +244,7 @@ fn real_tool_response_reasoning_roundtrips_without_becoming_answer_text() {
             "reasoning_content": "more private reasoning"
         }
     }]});
-    let (answer, calls, _, _, reasoning) = parse_tool_use_response(&final_body).unwrap();
+    let (answer, calls, _, _, reasoning, _) = parse_tool_use_response(&final_body).unwrap();
     assert_eq!(answer, "Public answer [chunk:123]");
     assert!(calls.is_empty());
     assert_eq!(reasoning.as_deref(), Some("more private reasoning"));
@@ -253,7 +275,7 @@ fn tool_use_response_usage_keeps_the_actual_service_tier() {
         "service_tier": "flex"
     });
 
-    let (_, _, _, usage_json, _) =
+    let (_, _, _, usage_json, _, _) =
         parse_tool_use_response(&body).expect("service-tiered response should parse");
 
     assert_eq!(usage_json["service_tier"], "flex");

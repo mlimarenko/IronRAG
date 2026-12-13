@@ -23,11 +23,12 @@ fn warn_deleted_revision_artifact_cleanup_failure(
 }
 
 impl ContentService {
-    pub async fn converge_document_technical_facts(
+    // Publication must retain every revision's facts with its structured
+    // projection. Historical projection GC removes them with the revision.
+    pub(crate) async fn delete_document_technical_facts(
         &self,
         state: &AppState,
         document_id: Uuid,
-        retained_revision_id: Option<Uuid>,
     ) -> Result<(), ApiError> {
         let revisions = content_revision_repository::list_revisions_by_document(
             &state.persistence.postgres,
@@ -36,9 +37,6 @@ impl ContentService {
         .await
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         for revision in revisions {
-            if Some(revision.id) == retained_revision_id {
-                continue;
-            }
             if let Err(error) =
                 state.document_store.delete_technical_facts_by_revision(revision.id).await
             {

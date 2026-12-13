@@ -98,20 +98,6 @@ async fn account_update_rejects_a_stale_editor_timestamp() -> Result<()> {
     result
 }
 
-fn zero_pricing_binds() -> ai_repository::ModelPricingBinds {
-    ai_repository::ModelPricingBinds {
-        currency_code: "USD".to_string(),
-        input_price_per_1m: rust_decimal::Decimal::ZERO,
-        cached_input_price_per_1m: rust_decimal::Decimal::ZERO,
-        cache_write_input_price_per_1m: rust_decimal::Decimal::ZERO,
-        output_price_per_1m: rust_decimal::Decimal::ZERO,
-        long_context_threshold_tokens: None,
-        long_context_input_price_per_1m: None,
-        long_context_cached_input_price_per_1m: None,
-        long_context_output_price_per_1m: None,
-    }
-}
-
 async fn create_library_agent_binding(
     pool: &PgPool,
     workspace_id: Uuid,
@@ -226,7 +212,7 @@ async fn batched_agent_vision_query_matches_per_library_resolution() -> Result<(
             max_output_tokens: None,
             lifecycle_state: "active",
             metadata_json: serde_json::json!({}),
-            pricing: &zero_pricing_binds(),
+            pricing: None,
             allowed_binding_purposes: &["agent".to_string(), "extract_text".to_string()],
         },
     )
@@ -240,7 +226,7 @@ async fn batched_agent_vision_query_matches_per_library_resolution() -> Result<(
             max_output_tokens: None,
             lifecycle_state: "active",
             metadata_json: serde_json::json!({}),
-            pricing: &zero_pricing_binds(),
+            pricing: None,
             allowed_binding_purposes: &["agent".to_string()],
         },
     )
@@ -354,7 +340,7 @@ async fn catalog_and_binding_repositories_preserve_catalog_and_binding_invariant
             max_output_tokens: Some(512),
             lifecycle_state: "active",
             metadata_json: serde_json::json!({"synthetic": true}),
-            pricing: &zero_pricing_binds(),
+            pricing: None,
             allowed_binding_purposes: &allowed_purposes,
         },
     )
@@ -381,7 +367,7 @@ async fn catalog_and_binding_repositories_preserve_catalog_and_binding_invariant
             max_output_tokens: Some(1_024),
             lifecycle_state: "disabled",
             metadata_json: serde_json::json!({"replaced": true}),
-            pricing: &zero_pricing_binds(),
+            pricing: None,
             allowed_binding_purposes: &updated_purposes,
         },
     )
@@ -412,7 +398,7 @@ async fn catalog_and_binding_repositories_preserve_catalog_and_binding_invariant
                 max_output_tokens: None,
                 lifecycle_state: "active",
                 metadata_json: serde_json::json!({}),
-                pricing: &zero_pricing_binds(),
+                pricing: None,
                 allowed_binding_purposes: &updated_purposes,
             }
         )
@@ -445,7 +431,7 @@ async fn catalog_and_binding_repositories_preserve_catalog_and_binding_invariant
             max_output_tokens: Some(1_024),
             lifecycle_state: "active",
             metadata_json: serde_json::json!({"replaced": true}),
-            pricing: &zero_pricing_binds(),
+            pricing: None,
             allowed_binding_purposes: &allowed_purposes,
         },
     )

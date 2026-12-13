@@ -552,30 +552,12 @@ async fn publish_rebuilt_graph_projection(
     .await
     .context("failed to publish rebuilt graph snapshot")?;
 
-    advance_source_truth_after_rebuild(connection, scope).await?;
-
     Ok(GraphProjectionOutcome {
         projection_version: scope.projection_version,
         node_count,
         edge_count,
         graph_status: graph_status.to_string(),
     })
-}
-
-/// Advances the library source-truth version when the rebuild owns publication.
-async fn advance_source_truth_after_rebuild(
-    connection: &mut PgConnection,
-    scope: &GraphProjectionScope,
-) -> Result<(), GraphServiceError> {
-    if scope.source_truth_publication == GraphSourceTruthPublication::Immediate {
-        repositories::catalog_repository::touch_library_source_truth_version_with_executor(
-            &mut *connection,
-            scope.library_id,
-        )
-        .await
-        .context("failed to advance source truth after rebuilt graph publication")?;
-    }
-    Ok(())
 }
 
 #[must_use]
@@ -912,6 +894,12 @@ async fn project_targeted_normalized_graph(
     })
 }
 
+/// Total time a publication waits for the per-library graph lock before
+/// failing as contention. The wait never holds an open transaction.
+const PROJECTION_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// Pause between non-blocking lock attempts.
+const PROJECTION_LOCK_RETRY: Duration = Duration::from_millis(100);
+
 async fn execute_projection_write_with_guard<F, Fut>(
     state: &AppState,
     scope: &GraphProjectionScope,
@@ -922,12 +910,32 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<(), GraphViewWriteError>>,
 {
-    let mut projection_lock = repositories::acquire_runtime_library_graph_lock(
-        &state.persistence.postgres,
-        scope.library_id,
-    )
-    .await
-    .context("failed to acquire graph projection advisory lock")?;
+    // Never block on the advisory lock while holding a pooled transaction:
+    // reconcile callers keep row locks on the projection tables until their
+    // transaction ends, so a blocking wait here can outlive the competing
+    // publisher's write and deadlock the whole library. Retry a non-blocking
+    // acquisition instead; each failed attempt rolls back before the pause.
+    let deadline = std::time::Instant::now() + PROJECTION_LOCK_WAIT;
+    let mut projection_lock = loop {
+        if let Some(transaction) = repositories::try_acquire_runtime_library_graph_lock(
+            &state.persistence.postgres,
+            scope.library_id,
+        )
+        .await
+        .context("failed to acquire graph projection advisory lock")?
+        {
+            break transaction;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "graph projection publication lock stayed busy for {}s for library {} projection {}",
+                PROJECTION_LOCK_WAIT.as_secs(),
+                scope.library_id,
+                scope.projection_version
+            ));
+        }
+        sleep(PROJECTION_LOCK_RETRY).await;
+    };
     let build_is_current = repositories::runtime_graph_snapshot_build_is_current(
         &mut *projection_lock,
         scope.library_id,

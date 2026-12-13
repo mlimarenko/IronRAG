@@ -23,6 +23,7 @@ export { authApi } from './auth'
 export type {
   CatalogLibraryResponse,
   DashboardSurface,
+  DocumentHintBase,
   DocumentLifecycleDetail,
   WebBoundaryPolicy,
   WebIngestMode,

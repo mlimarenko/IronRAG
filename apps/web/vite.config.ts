@@ -4,9 +4,9 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
-const packageJson = JSON.parse(readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as {
-  version?: string
-}
+const packageJson = JSON.parse(
+  readFileSync(new URL('./package.json', import.meta.url), 'utf8'),
+) as { version?: string }
 
 const normalizeBuildVersion = (value?: string) => {
   const trimmed = value?.trim()
@@ -47,8 +47,7 @@ const vendorChunk = (id: string) => {
 
   // zod is reached eagerly: App.tsx imports LoginPage statically, and the
   // bootstrap form validates with zod. Splitting it into its own chunk keeps
-  // validation weight out of index-*.js, which carries a 150 KB gzip ceiling
-  // enforced by scripts/check-bundle-budget.mjs and the size-limit config.
+  // validation weight out of the main entry measured by Size Limit.
   if (normalizedId.includes('/node_modules/zod/')) {
     return 'vendor-zod'
   }
@@ -91,6 +90,10 @@ export default defineConfig({
     // live in package.json and catch real regressions.
     chunkSizeWarningLimit: 600,
     rolldownOptions: {
+      input: [
+        path.resolve(import.meta.dirname, 'index.html'),
+        path.resolve(import.meta.dirname, 'swagger.html'),
+      ],
       output: {
         codeSplitting: {
           includeDependenciesRecursively: true,
@@ -107,7 +110,7 @@ export default defineConfig({
   plugins: [tailwindcss(), react()],
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, './src'),
+      '@': path.resolve(import.meta.dirname, './src'),
     },
     dedupe: [
       'react',

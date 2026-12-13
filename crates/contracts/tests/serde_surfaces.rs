@@ -461,10 +461,11 @@ fn assistant_admin_api_and_diagnostics_surfaces_serialize() -> TestResult {
                 ready: true,
                 missing_binding_purposes: Vec::new(),
             },
+            document_count: 5,
             queued_job_count: 3,
             cost_summary: Some(AdminLibraryCostSummary {
-                total_cost: "1.25".to_string(),
-                currency_code: "USD".to_string(),
+                total_cost: Some("1.25".to_string()),
+                currency_code: Some("USD".to_string()),
                 document_count: 4,
                 provider_call_count: 8,
                 unpriced_provider_call_count: 0,
@@ -480,8 +481,8 @@ fn assistant_admin_api_and_diagnostics_surfaces_serialize() -> TestResult {
         total_count: 1,
         facets: AdminLibraryFacets { workspace_count: 1, ready_count: 1, active_count: 1 },
         aggregate_cost_summary: Some(AdminLibraryCostSummary {
-            total_cost: "1.25".to_string(),
-            currency_code: "USD".to_string(),
+            total_cost: Some("1.25".to_string()),
+            currency_code: Some("USD".to_string()),
             document_count: 4,
             provider_call_count: 8,
             unpriced_provider_call_count: 0,
@@ -490,6 +491,8 @@ fn assistant_admin_api_and_diagnostics_surfaces_serialize() -> TestResult {
     };
     let admin_value = serde_json::to_value(&admin)?;
     assert_eq!(admin_value["items"][0]["workspace"]["displayName"], "Primary");
+    assert_eq!(admin_value["items"][0]["documentCount"], 5);
+    assert_eq!(admin_value["items"][0]["costSummary"]["documentCount"], 4);
     assert_eq!(admin_value["items"][0]["queuedJobCount"], 3);
     assert_eq!(admin_value["items"][0]["costSummary"]["totalCost"], "1.25");
     assert_eq!(admin_value["items"][0]["costValue"]["amount"], "1.25");

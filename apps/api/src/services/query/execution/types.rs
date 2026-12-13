@@ -994,6 +994,7 @@ mod preserved_span_tests {
         source_text: &str,
     ) -> SemanticVerificationReport {
         SemanticVerificationReport {
+            word_counts: Vec::new(),
             protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
             question_sha256: "a".repeat(64),
             checked_answer_sha256: "b".repeat(64),
@@ -1030,6 +1031,7 @@ mod preserved_span_tests {
                     missing_caveats: Vec::new(),
                     response_classification: SemanticResponseClassification::FactualAnswer,
                     units: vec![SemanticUnitVerdict {
+                        word_count_claims: Vec::new(),
                         unit_id: "u1".to_string(),
                         support,
                         asserts_document_absence: false,

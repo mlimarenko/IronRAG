@@ -482,6 +482,7 @@ async fn webhook_subscription_crud_round_trip() -> Result<()> {
         let subscription_id = Uuid::parse_str(sub_id).context("created subscription id is UUID")?;
         assert_eq!(create_resp["displayName"], "Alpha Suite Subscription");
         assert_eq!(create_resp["active"], true);
+        assert_eq!(create_resp["deletionPending"], false);
         assert_eq!(create_resp["eventTypes"].as_array().map(|a| a.len()), Some(2));
         assert!(
             create_resp.get("customHeaders").is_none(),
@@ -551,6 +552,7 @@ async fn webhook_subscription_crud_round_trip() -> Result<()> {
         assert_eq!(patch_status, StatusCode::OK, "PATCH should return 200; body={patch_resp}");
         assert_eq!(patch_resp["displayName"], "Alpha Suite Subscription Updated");
         assert_eq!(patch_resp["active"], false);
+        assert_eq!(patch_resp["deletionPending"], false);
 
         // DELETE
         let delete_status =
@@ -699,6 +701,33 @@ async fn webhook_management_lists_use_bounded_keysets_and_minimal_projections() 
         .await?;
         assert_eq!(attempt_second_status, StatusCode::OK, "body={attempt_second_body}");
         assert_eq!(attempt_second_body["items"].as_array().map(Vec::len), Some(1));
+
+        sqlx::query(
+            "update webhook_delivery_attempt
+             set delivery_state = 'delivering', delivery_lease_token = $2
+             where id = $1",
+        )
+        .bind(attempt_ids[0])
+        .bind(Uuid::now_v7())
+        .execute(fixture.pool())
+        .await?;
+        let url = format!("/v1/webhooks/subscriptions/{subscription_id}");
+        let token = &fixture.admin_token;
+        assert_eq!(http_delete(fixture.app(), &url, token).await?, StatusCode::ACCEPTED);
+        let (status, detail) = http_get_json(fixture.app(), &url, token).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["active"], false);
+        assert_eq!(detail["deletionPending"], true);
+        let (status, page) = http_get_json(
+            fixture.app(),
+            &format!("/v1/webhooks/workspaces/{}/subscriptions", fixture.workspace_id),
+            token,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let rows = page["items"].as_array().context("missing subscriptions after 202")?;
+        assert!(rows.contains(&detail));
+        assert_eq!(rows.iter().filter(|row| row["deletionPending"] == true).count(), 1);
 
         Ok(())
     }

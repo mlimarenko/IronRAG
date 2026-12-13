@@ -1,20 +1,30 @@
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import * as Dialog from '@radix-ui/react-dialog'
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+  DialogTrigger,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui'
 import {
   AlertTriangle,
   BarChart3,
+  BookText,
   ChevronsUpDown,
-  ExternalLink,
-  Command,
-  Languages,
+  GitBranch,
   LogOut,
   Menu,
-  Moon,
   PanelLeftClose,
-  PanelLeftOpen,
-  Sun,
+  Search,
   UserRound,
   X,
 } from 'lucide-react'
@@ -29,13 +39,15 @@ import {
   type TelemetryConsentState,
 } from '@/shared/lib/telemetry/consent'
 import { requestTelemetryConsent } from '@/shared/lib/telemetry/accountConsent'
-import { Badge, Button, IconButton } from '@/shared/ui'
+import { ActionGroup, Badge, Button, IconButton } from '@/shared/ui'
+import { Tooltip } from '@/shared/Tooltip'
 import { Brand } from './Brand'
+import { getBranding } from './branding'
 import { CommandPalette } from './CommandPalette'
 import { adminNav, mainNav } from './navigation'
 import { ScopeSwitcher } from './ScopeSwitcher'
 import { ScopeSwitcherContext } from './scope-switcher-context'
-import { usePreferences } from './preferences-context'
+import { themeLabelKeys, usePreferences } from './preferences-context'
 
 const REMEMBERED_RELEASE_MS = 12 * 60 * 60 * 1000
 const REPOSITORY_URL = 'https://github.com/mlimarenko/IronRAG'
@@ -89,12 +101,18 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
   })
   const latestVersion = release.data?.latestVersion?.trim()
 
-  const initials = (user?.displayName ?? user?.login ?? '?')
+  const workspaceName = activeWorkspace?.name ?? t('shell.noWorkspace')
+  const libraryName = activeLibrary?.name ?? t('shell.noLibrary')
+  const scopeName = `${workspaceName} / ${libraryName}`
+  const identity = user?.displayName ?? user?.login
+  const initials = identity
+    ?.trim()
     .split(/\s+/)
     .map((part) => part[0])
     .slice(0, 2)
     .join('')
     .toUpperCase()
+  const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
 
   useEffect(() => {
     const desktop = window.matchMedia('(min-width: 768px)')
@@ -107,193 +125,202 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault()
-        setPaletteOpen(true)
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.shiftKey ||
+        mobileOpen ||
+        scopeOpen ||
+        paletteOpen ||
+        !(event.metaKey || event.ctrlKey) ||
+        event.key.toLowerCase() !== 'k'
+      )
+        return
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.closest(
+          'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="menu"]',
+        )
+      ) {
+        return
       }
+      event.preventDefault()
+      setPaletteOpen(true)
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [])
+  }, [mobileOpen, paletteOpen, scopeOpen])
 
+  const { sidebarCollapsed } = prefs
+  const toggleLabel = t(sidebarCollapsed ? 'shell.expand' : 'shell.collapse')
   const navigation = (compact: boolean) => (
-    <>
-      <div className="sidebar-brand">
-        <Brand compact={compact} />
-      </div>
-      <nav className="primary-nav" aria-label={t('shell.navigation')}>
-        {mainNav.map(([href, label, Icon]) => (
-          <NavLink key={href} to={href} title={t(label)} onClick={() => setMobileOpen(false)}>
+    <nav className="primary-nav" aria-label={t('shell.navigation')}>
+      {mainNav.map(([href, label, Icon]) => (
+        <Tooltip key={href} content={t(label)} disabled={!compact}>
+          <NavLink to={href} aria-label={t(label)} onClick={() => setMobileOpen(false)}>
             <Icon size={16} aria-hidden="true" />
             <span>{t(label)}</span>
           </NavLink>
-        ))}
-        {isAdmin &&
-          adminNav.map(([groupLabel, items]) => (
-            <Fragment key={groupLabel}>
-              <div className="nav-label">{!compact && t(groupLabel)}</div>
-              {items.map(([href, label, Icon]) => (
-                <NavLink key={href} to={href} title={t(label)} onClick={() => setMobileOpen(false)}>
+        </Tooltip>
+      ))}
+      {isAdmin &&
+        adminNav.map(([groupLabel, items]) => (
+          <Fragment key={groupLabel}>
+            <div className="nav-label">{!compact && t(groupLabel)}</div>
+            {items.map(([href, label, Icon]) => (
+              <Tooltip key={href} content={t(label)} disabled={!compact}>
+                <NavLink to={href} aria-label={t(label)} onClick={() => setMobileOpen(false)}>
                   <Icon size={16} aria-hidden="true" />
                   <span>{t(label)}</span>
                 </NavLink>
-              ))}
-            </Fragment>
-          ))}
-      </nav>
-      <div className="sidebar-footer">
-        <button
-          type="button"
-          className="collapse-button"
-          aria-label={t(prefs.sidebarCollapsed ? 'shell.expand' : 'shell.collapse')}
-          title={t(prefs.sidebarCollapsed ? 'shell.expand' : 'shell.collapse')}
-          onClick={() => prefs.setSidebarCollapsed(!prefs.sidebarCollapsed)}
-        >
-          {prefs.sidebarCollapsed ? (
-            <PanelLeftOpen size={16} aria-hidden="true" />
-          ) : (
-            <PanelLeftClose size={16} aria-hidden="true" />
-          )}
-          <span>{t(prefs.sidebarCollapsed ? 'shell.expand' : 'shell.collapse')}</span>
-        </button>
-      </div>
-    </>
+              </Tooltip>
+            ))}
+          </Fragment>
+        ))}
+    </nav>
   )
 
   return (
-    <Dialog.Root open={mobileOpen} onOpenChange={setMobileOpen}>
-      <div className={`app-shell ${prefs.sidebarCollapsed ? 'app-shell--collapsed' : ''}`}>
+    <Dialog open={mobileOpen} onOpenChange={setMobileOpen}>
+      <div className={`app-shell ${sidebarCollapsed ? 'app-shell--collapsed' : ''}`}>
         <a className="skip-link" href="#main-content">
           {t('shell.skipToContent')}
         </a>
-        <aside className="sidebar">{navigation(prefs.sidebarCollapsed)}</aside>
-        <Dialog.Portal>
-          <Dialog.Overlay asChild>
+        <aside className="sidebar">
+          <Tooltip content={`${getBranding().displayName}: ${toggleLabel}`}>
             <button
               type="button"
-              className="mobile-overlay"
-              aria-label={t('common.close')}
-              onClick={() => setMobileOpen(false)}
-            />
-          </Dialog.Overlay>
-          <Dialog.Content asChild aria-describedby={undefined}>
-            <aside className="mobile-drawer is-open">
-              <Dialog.Title className="sr-only">{t('shell.menu')}</Dialog.Title>
-              <Dialog.Close asChild>
-                <IconButton label={t('common.close')} onClick={() => setMobileOpen(false)}>
-                  <X size={19} />
-                </IconButton>
-              </Dialog.Close>
-              {navigation(false)}
-            </aside>
-          </Dialog.Content>
-        </Dialog.Portal>
+              className="sidebar-brand"
+              aria-label={toggleLabel}
+              aria-expanded={!sidebarCollapsed}
+              onClick={() => prefs.setSidebarCollapsed(!sidebarCollapsed)}
+            >
+              <Brand compact={sidebarCollapsed} hint={false} />
+              {!sidebarCollapsed && <PanelLeftClose size={16} aria-hidden="true" />}
+            </button>
+          </Tooltip>
+          {navigation(sidebarCollapsed)}
+        </aside>
+        <DialogContent className="mobile-drawer" aria-describedby={undefined}>
+          <DialogTitle className="sr-only">{t('shell.menu')}</DialogTitle>
+          <DialogClose asChild>
+            <button type="button" className="sidebar-brand" aria-label={t('common.close')}>
+              <Brand />
+              <X size={19} aria-hidden="true" />
+            </button>
+          </DialogClose>
+          {navigation(false)}
+        </DialogContent>
         <div className="app-main">
           <header className="topbar">
-            <Dialog.Trigger asChild>
-              <IconButton
-                className="mobile-menu"
-                label={t('shell.menu')}
-                onClick={() => setMobileOpen(true)}
-              >
+            <DialogTrigger asChild>
+              <IconButton className="mobile-menu" label={t('shell.menu')}>
                 <Menu size={20} />
               </IconButton>
-            </Dialog.Trigger>
-            <button type="button" className="context-switcher" onClick={() => setScopeOpen(true)}>
-              <span className="context-kicker">
-                {activeWorkspace?.name ?? t('shell.noWorkspace')}
-              </span>
-              <span className="context-divider" aria-hidden="true">
-                /
-              </span>
-              <strong>{activeLibrary?.name ?? t('shell.noLibrary')}</strong>
-              <ChevronsUpDown size={16} />
-            </button>
-            <button type="button" className="command-trigger" onClick={() => setPaletteOpen(true)}>
-              <Command size={16} />
-              <span>{t('shell.command')}</span>
-              <kbd>⌘ K</kbd>
-            </button>
-            <div className="topbar-actions">
-              <Button
-                size="icon"
-                variant="ghost"
-                onClick={() => prefs.setTheme(prefs.theme === 'dark' ? 'light' : 'dark')}
-                aria-label={t('common.theme')}
+            </DialogTrigger>
+            <Tooltip content={scopeName}>
+              <button
+                type="button"
+                className="context-switcher"
+                aria-label={scopeName}
+                aria-haspopup="dialog"
+                aria-expanded={scopeOpen}
+                onClick={() => setScopeOpen(true)}
               >
-                {prefs.theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
-              </Button>
-              <Button
-                size="icon"
-                variant="ghost"
-                onClick={() => prefs.setLocale(prefs.locale === 'en' ? 'ru' : 'en')}
-                aria-label={t('common.language')}
-              >
-                <Languages size={17} />
-              </Button>
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger asChild>
-                  <button className="user-chip" type="button" aria-label={t('shell.userMenu')}>
-                    <span>{initials}</span>
-                    <strong>{user?.displayName ?? user?.login}</strong>
-                  </button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content className="user-menu" align="end" sideOffset={8}>
-                    <DropdownMenu.Label className="user-menu__label">
-                      <strong>{user?.displayName ?? user?.login}</strong>
-                      <span>{user?.accessLabel ?? user?.role}</span>
-                    </DropdownMenu.Label>
-                    <DropdownMenu.Separator className="user-menu__separator" />
-                    {isAdmin && (
-                      <DropdownMenu.Item
-                        className="user-menu__item"
-                        onSelect={() => {
-                          void navigate('/admin/users')
-                        }}
-                      >
-                        <UserRound size={16} />
-                        {t('nav.users')}
-                      </DropdownMenu.Item>
+                <span className="context-kicker">{workspaceName}</span>
+                <strong>{libraryName}</strong>
+                <ChevronsUpDown size={16} aria-hidden="true" />
+              </button>
+            </Tooltip>
+            <ActionGroup className="topbar-actions" role="group" aria-label={t('shell.actions')}>
+              <Tooltip content={t('shell.command')}>
+                <Button
+                  size="sm"
+                  className="command-trigger"
+                  aria-label={t('shell.command')}
+                  aria-haspopup="dialog"
+                  aria-expanded={paletteOpen}
+                  aria-keyshortcuts="Control+K Meta+K"
+                  onClick={() => setPaletteOpen(true)}
+                >
+                  <Search size={16} aria-hidden="true" />
+                  <span className="command-label">{t('common.search')}</span>
+                  <kbd aria-hidden="true">{shortcut}</kbd>
+                </Button>
+              </Tooltip>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <IconButton
+                    label={t('shell.userMenu')}
+                    size="icon-sm"
+                    className="account-trigger"
+                  >
+                    {initials ? (
+                      <span className="account-avatar" aria-hidden="true">
+                        {initials}
+                      </span>
+                    ) : (
+                      <UserRound size={16} aria-hidden="true" />
                     )}
-                    <DropdownMenu.Item
-                      className="user-menu__item"
-                      onSelect={() => prefs.setTheme(prefs.theme === 'dark' ? 'light' : 'dark')}
-                    >
-                      {prefs.theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
-                      {t('common.theme')}
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="user-menu__item"
-                      onSelect={() => prefs.setLocale(prefs.locale === 'en' ? 'ru' : 'en')}
-                    >
-                      <Languages size={16} />
-                      {t('common.language')}
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="user-menu__item"
-                      disabled={!telemetryAvailable}
-                      onSelect={() =>
-                        void requestTelemetryConsent(telemetryEnabled ? 'denied' : 'granted')
-                      }
-                    >
-                      <BarChart3 size={16} />
-                      {telemetryLabel}
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Separator className="user-menu__separator" />
-                    <DropdownMenu.Item
-                      className="user-menu__item user-menu__item--danger"
-                      onSelect={() => {
-                        void logout()
-                      }}
-                    >
-                      <LogOut size={16} />
-                      {t('shell.logout')}
-                    </DropdownMenu.Item>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
-            </div>
+                  </IconButton>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent className="account-menu" align="end">
+                  <DropdownMenuLabel className="account-identity">
+                    <strong>{identity}</strong>
+                    {user?.role && (
+                      <span>
+                        {t('common.role')}: {t(`admin.users.roles.${user.role}`)}
+                      </span>
+                    )}
+                  </DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel>{t('common.theme')}</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup aria-label={t('common.theme')} value={prefs.theme}>
+                    {(['system', 'light', 'dark'] as const).map((theme) => (
+                      <DropdownMenuRadioItem
+                        key={theme}
+                        value={theme}
+                        onSelect={() => prefs.setTheme(theme)}
+                      >
+                        {t(themeLabelKeys[theme])}
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel>{t('common.language')}</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup aria-label={t('common.language')} value={prefs.locale}>
+                    <DropdownMenuRadioItem value="ru" onSelect={() => prefs.setLocale('ru')}>
+                      Русский
+                    </DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="en" onSelect={() => prefs.setLocale('en')}>
+                      English
+                    </DropdownMenuRadioItem>
+                  </DropdownMenuRadioGroup>
+                  <DropdownMenuSeparator />
+                  {isAdmin && (
+                    <DropdownMenuItem onSelect={() => void navigate('/admin/users')}>
+                      <UserRound size={16} aria-hidden="true" />
+                      {t('nav.users')}
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem
+                    disabled={!telemetryAvailable}
+                    onSelect={() =>
+                      void requestTelemetryConsent(telemetryEnabled ? 'denied' : 'granted')
+                    }
+                  >
+                    <BarChart3 size={16} aria-hidden="true" />
+                    {telemetryLabel}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem className="account-logout" onSelect={() => void logout()}>
+                    <LogOut size={16} aria-hidden="true" />
+                    {t('shell.logout')}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </ActionGroup>
           </header>
           {sessionError && (
             <output className="degraded-banner">
@@ -309,13 +336,11 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
             </div>
           </main>
           <footer className="shell-footer">
-            <div className="shell-footer__version" aria-live="polite">
-              <a className="shell-footer__tag" href={RELEASES_URL} target="_blank" rel="noreferrer">
-                {BUILD_VERSION_TAG}
-                <ExternalLink size={12} aria-hidden="true" />
-              </a>
+            <div className="shell-footer__meta" aria-live="polite">
+              <span className="shell-footer__build">{BUILD_VERSION_TAG}</span>
               {!release.isError && release.data?.status === 'update_available' && latestVersion && (
                 <a
+                  className="shell-footer__link"
                   href={releaseDestination(release.data.releaseUrl)}
                   target="_blank"
                   rel="noreferrer"
@@ -326,12 +351,30 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                 </a>
               )}
             </div>
-            <a href="/swagger.html">{t('shell.apiDocs')}</a>
+            <span className="shell-footer__divider" aria-hidden="true">
+              ·
+            </span>
+            <a
+              className="shell-footer__link"
+              href={REPOSITORY_URL}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <GitBranch size={12} aria-hidden="true" />
+              {t('shell.github')}
+            </a>
+            <span className="shell-footer__divider" aria-hidden="true">
+              ·
+            </span>
+            <a className="shell-footer__link" href="/swagger.html">
+              <BookText size={12} aria-hidden="true" />
+              {t('shell.apiDocs')}
+            </a>
           </footer>
         </div>
         <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
         <ScopeSwitcher open={scopeOpen} onOpenChange={setScopeOpen} />
       </div>
-    </Dialog.Root>
+    </Dialog>
   )
 }

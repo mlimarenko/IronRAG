@@ -1,4 +1,6 @@
-use super::{CONTRACT, ENGINE, PRODUCER, PROFILE, XbergExtractionError as Error, XbergSource};
+use super::{
+    CONTRACT, PRODUCER, PROFILE, XbergExtractionError as Error, XbergSource, engine_identity,
+};
 use crate::{
     integrations::extraction_protocol::{
         Extraction, MAX_PIXELS, Operation, Request, Response, VisualInputKind,
@@ -22,7 +24,7 @@ fn validate_response_identity(response: &Response) -> Result<(), Error> {
     require(
         response.contract == CONTRACT
             && response.producer == PRODUCER
-            && response.engine == ENGINE
+            && response.engine == engine_identity()
             && response.profile == PROFILE,
         "producer contract/engine/profile identity mismatch",
     )
@@ -107,11 +109,19 @@ pub fn validate_response(response: Response, request: &Request) -> Result<Extrac
     )?;
     if request.operation == Operation::Count {
         require(
-            output.units.is_empty() && output.content.is_empty() && output.visual_inputs.is_empty(),
+            output.units.is_empty()
+                && output.content.is_empty()
+                && output.visual_inputs.is_empty()
+                && output.html.is_none(),
             "count returned extraction content",
         )?;
         return Ok(output);
     }
+    let html_mime = matches!(
+        request.mime.split(';').next().unwrap_or_default().trim(),
+        "text/html" | "application/xhtml+xml"
+    );
+    require(html_mime == output.html.is_some(), "HTML metadata differs from requested MIME")?;
     require(
         end - start < request.limits.units && output.units.len() == (end - start + 1) as usize,
         "unit cardinality exceeds budget or selected range",
@@ -449,7 +459,7 @@ pub(super) fn build_output(
     // Vision has already joined its results into the ordered native units.
     // Persist identity only; encoded bytes never re-enter generic image recognition.
     let source_map = serde_json::json!({
-        "adapter":"xberg", "contract":CONTRACT, "producer":PRODUCER, "engine":ENGINE, "profile":PROFILE,
+        "adapter":"xberg", "contract":CONTRACT, "producer":PRODUCER, "engine":engine_identity(), "profile":PROFILE,
         "source_sha256":payload.source_sha256, "text_byte_limit":payload.text_byte_limit,
         "text_semantics":super::TEXT_SEMANTICS, "input_file_name":source.file_name, "mime_type":source.mime_type,
         "source_format":source.source_format, "unit_kind":payload.unit_kind, "selected_start":payload.selected_start, "selected_end":payload.selected_end,

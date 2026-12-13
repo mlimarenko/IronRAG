@@ -6,21 +6,23 @@ use tracing::Instrument as _;
 use crate::{
     domains::provider_profiles::{
         ANTHROPIC_MESSAGES_RUNTIME_KIND, GEMINI_GENERATE_CONTENT_RUNTIME_KIND,
-        OPENAI_COMPATIBLE_RUNTIME_KIND,
+        OPENAI_COMPATIBLE_RUNTIME_KIND, ProviderToolProtocol,
     },
     integrations::retry::{ProviderCallError, provider_status_error_from_read, with_retry},
 };
 
 use super::{
-    ChatRequest, ChatResponse, EmbeddingBatchRequest, EmbeddingBatchResponse, EmbeddingRequest,
-    EmbeddingResponse, LlmGateway, ToolUseRequest, ToolUseResponse, UnifiedGateway, VisionRequest,
-    VisionResponse,
+    ChatCompletionStatus, ChatRequest, ChatResponse, EmbeddingBatchRequest, EmbeddingBatchResponse,
+    EmbeddingRequest, EmbeddingResponse, LlmGateway, ToolUseRequest, ToolUseResponse,
+    UnifiedGateway, VisionRequest, VisionResponse,
     chat::{NativeChatCall, chat_span},
     embeddings::{EmbeddingsCall, validate_embedding_inputs},
     openai_compatible::{
         OpenAiCompatibleContentPart, OpenAiCompatibleImageUrl, OpenAiCompatibleMessage,
         OpenAiCompatibleMessageContent,
     },
+    openai_responses,
+    provider::ResolvedProviderRuntime,
     request::{
         OpenAiCompatibleRequestOptions, chat_request_controls, openai_compatible_request,
         tool_use_request_payload,
@@ -31,6 +33,15 @@ use super::{
     },
     streaming::drain_tool_use_stream,
 };
+
+fn uses_responses_tool_protocol(
+    request: &ToolUseRequest,
+    resolved: &ResolvedProviderRuntime,
+) -> bool {
+    resolved.runtime.tool_protocol == Some(ProviderToolProtocol::OpenAiResponses)
+        && (!request.tools.is_empty()
+            || request.messages.iter().any(|message| message.responses_replay.is_some()))
+}
 
 #[async_trait]
 impl LlmGateway for UnifiedGateway {
@@ -172,7 +183,7 @@ impl LlmGateway for UnifiedGateway {
         })
     }
 
-    async fn generate_with_tools(&self, mut request: ToolUseRequest) -> Result<ToolUseResponse> {
+    async fn generate_with_tools(&self, request: ToolUseRequest) -> Result<ToolUseResponse> {
         let resolved = Self::resolve_provider_attested(
             &request.provider_kind,
             request.api_key_override.as_deref(),
@@ -191,14 +202,21 @@ impl LlmGateway for UnifiedGateway {
             );
         }
 
-        let payload = tool_use_request_payload(&request, &resolved, false);
-        let request_body =
-            serde_json::to_vec(&payload).context("failed to serialize tool-use request body")?;
-
+        let responses = uses_responses_tool_protocol(&request, &resolved);
+        let (path, request_body) = if responses {
+            (openai_responses::TOOL_PATH, openai_responses::request_body(&request, &resolved)?)
+        } else {
+            let payload = tool_use_request_payload(&request, &resolved, false);
+            (
+                resolved.runtime.chat_path.as_str(),
+                serde_json::to_vec(&payload)
+                    .context("failed to serialize tool-use request body")?,
+            )
+        };
         let (endpoint_url, target) =
-            self.open_chat_endpoint(&request.provider_kind, &resolved).await?;
+            self.open_provider_endpoint(&request.provider_kind, &resolved, path).await?;
 
-        let (output_text, tool_calls, finish_reason, usage_json, reasoning_content) = with_retry(
+        with_retry(
             || async {
                 let _provider_guard =
                     self.begin_provider_attempt(&request.provider_kind, &resolved.base_url).await?;
@@ -241,22 +259,38 @@ impl LlmGateway for UnifiedGateway {
                 let body =
                     parse_provider_json_body(&body_bytes, &request.provider_kind, "tool-use")?;
 
-                parse_tool_use_response(&body)
+                if responses {
+                    return openai_responses::parse_response(
+                        &body,
+                        &request.provider_kind,
+                        &request.model_name,
+                    );
+                }
+                let (
+                    output_text,
+                    tool_calls,
+                    finish_reason,
+                    usage_json,
+                    reasoning_content,
+                    completion_status,
+                ) = parse_tool_use_response(&body)?;
+                Ok(ToolUseResponse {
+                    provider_kind: request.provider_kind.clone(),
+                    model_name: request.model_name.clone(),
+                    output_text,
+                    tool_calls,
+                    finish_reason,
+                    completion_status,
+                    usage_json,
+                    reasoning_content,
+                    responses_replay: None,
+                })
             },
             self.retry_policy,
         )
         .instrument(chat_span(&request.provider_kind, &request.model_name))
-        .await?;
-
-        Ok(ToolUseResponse {
-            provider_kind: std::mem::take(&mut request.provider_kind),
-            model_name: std::mem::take(&mut request.model_name),
-            output_text,
-            tool_calls,
-            finish_reason,
-            usage_json,
-            reasoning_content,
-        })
+        .await
+        .map_err(Into::into)
     }
 
     async fn generate_with_tools_stream(
@@ -273,12 +307,20 @@ impl LlmGateway for UnifiedGateway {
             request.dispatch.as_ref(),
         )?;
 
+        if uses_responses_tool_protocol(&request, &resolved) {
+            let response = self.generate_with_tools(request).await?;
+            if !response.output_text.is_empty() {
+                on_text_delta(response.output_text.clone());
+            }
+            return Ok(response);
+        }
         let payload = tool_use_request_payload(&request, &resolved, true);
         let request_body = serde_json::to_vec(&payload)
             .context("failed to serialize streaming tool-use request body")?;
 
-        let (endpoint_url, target) =
-            self.open_chat_endpoint(&request.provider_kind, &resolved).await?;
+        let (endpoint_url, target) = self
+            .open_provider_endpoint(&request.provider_kind, &resolved, &resolved.runtime.chat_path)
+            .await?;
 
         // The streaming tool-use path assembles its request here rather than in
         // `chat`, so the chat span opens around the retry loop and the delta
@@ -329,6 +371,8 @@ impl LlmGateway for UnifiedGateway {
             permit.fail_send();
         }
         let stream_state = drained?;
+        let completion_status =
+            stream_state.completion_status.unwrap_or(ChatCompletionStatus::Unknown);
         let (output_text, finish_reason, usage_json, tool_calls) = stream_state.finalize();
         Ok(ToolUseResponse {
             provider_kind: std::mem::take(&mut request.provider_kind),
@@ -336,12 +380,14 @@ impl LlmGateway for UnifiedGateway {
             output_text,
             tool_calls,
             finish_reason,
+            completion_status,
             usage_json,
             // Streaming path does not yet capture `reasoning_content`.
             // The non-streaming gateway is the primary tool-use path; streaming
             // is reserved for direct provider passthroughs that do not echo
             // reasoning back to the model.
             reasoning_content: None,
+            responses_replay: None,
         })
     }
 

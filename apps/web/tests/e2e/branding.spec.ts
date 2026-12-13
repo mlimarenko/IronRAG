@@ -35,16 +35,28 @@ test('uses deployment branding in shell, translations and browser metadata', asy
     'src',
     '/favicon.svg?brand=logo',
   )
-  // IRG-328 reduced the footer to the clickable version tag on purpose; the
-  // deployment display name is asserted on the shell, not in the footer.
-  const footerTag = page.locator('.shell-footer__tag')
-  await expect(footerTag).toHaveText(/^v\d+\.\d+\.\d+/)
-  await expect(footerTag).toHaveAttribute('href', 'https://github.com/mlimarenko/IronRAG/releases')
+  // IRG-517 mirrors the Piping status bar: plain build version, then the
+  // GitHub and API-docs links. The deployment display name is asserted on the
+  // shell, not in the footer.
+  const footerBuild = page.locator('.shell-footer__build')
+  await expect(footerBuild).toHaveText(/^v\d+\.\d+\.\d+/)
+  await expect(page.locator('.shell-footer__link', { hasText: 'GitHub' })).toHaveAttribute(
+    'href',
+    'https://github.com/mlimarenko/IronRAG',
+  )
+  await expect(page.locator('.shell-footer__link', { hasText: 'API docs' })).toHaveAttribute(
+    'href',
+    '/swagger.html',
+  )
   await expect(page.locator('link[rel="icon"]')).toHaveAttribute(
     'href',
     '/favicon.svg?brand=favicon',
   )
-  await page.locator('.sidebar .collapse-button').click()
+  await page.locator('.sidebar .brand-mark').click()
+  await expect(page.getByRole('button', { name: 'Expand navigation' })).toHaveAttribute(
+    'aria-expanded',
+    'false',
+  )
   await expect(page.locator('.sidebar .brand-mark')).toHaveAttribute(
     'src',
     '/favicon.svg?brand=icon',
@@ -101,7 +113,11 @@ test('truncates long deployment names without pushing the shell beyond its viewp
   })
   await expect(page.locator('.dashboard-metrics')).toBeVisible()
   const label = page.locator('.sidebar .brand-type')
-  await expect(label).toHaveAttribute('title', longName)
+  await expect(label).not.toHaveAttribute('title')
+  await label.hover()
+  await expect(page.getByRole('tooltip')).toHaveText(`${longName}: Collapse navigation`)
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('tooltip')).toHaveCount(0)
   const boundaries = await label.evaluate((element) => ({
     labelRight: element.getBoundingClientRect().right,
     containerRight: element.closest('.sidebar-brand')!.getBoundingClientRect().right,
@@ -116,7 +132,7 @@ test('truncates long deployment names without pushing the shell beyond its viewp
   await expect(page.locator('.mobile-drawer')).toBeVisible()
   const drawer = await page.locator('.mobile-drawer').evaluate((element) => ({
     labelRight: element.querySelector('.brand-type')!.getBoundingClientRect().right,
-    closeLeft: element.querySelector(':scope > .button')!.getBoundingClientRect().left,
+    closeLeft: element.querySelector('.sidebar-brand > svg')!.getBoundingClientRect().left,
   }))
   expect(drawer.labelRight).toBeLessThanOrEqual(drawer.closeLeft - 8)
   await page.keyboard.press('Escape')

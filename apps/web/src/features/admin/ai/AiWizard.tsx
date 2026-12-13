@@ -1,121 +1,143 @@
-import { ArrowLeft, ArrowRight } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { Field, Select } from '@/components/ui'
 import type { AiBindingPurpose } from '@/shared/api/generated'
-import { formatCost } from '@/shared/format'
-import type { AIAccount, AIProvider, AIScopeKind } from '@/shared/types'
+import type { AIScopeKind } from '@/shared/types'
 import { Button, Modal, Segmented } from '@/shared/ui'
-import type { AdminModelOption } from '../model/aiAdapter'
 import {
   BINDING_PURPOSES,
+  modelSupportsBindingPurpose,
+  providerServesPurpose,
   purposeDescription,
   purposeLabel,
   type AiScopeContext,
 } from '../model/aiConfig'
+import { buildModelPickerOptions } from '../model/modelPicker'
+import { ModelPickerField } from './ModelPickerField'
+import { AccountFields, type AccountInput } from './AccountsSection'
+import { AiScopeField, DataBoundary } from './common'
 import { aiScopeLabel } from './labels'
-import { useAiAdminMutations } from './api'
-import { errorText, scopeBody } from './utils'
+import { useAiAdminMutations, type useAiAdminData } from './api'
+import { errorText, providerBaseUrlIsEditable, scopeBody } from './utils'
 
 type AccountMode = 'existing' | 'new'
 
-function formatPrice(amount: string, currencyCode: string, locale: string) {
-  return formatCost(
-    {
-      costRollupFreshness: 'current',
-      totalCost: amount,
-      currencyCode,
-      providerCallCount: 0,
-      unpricedProviderCallCount: 0,
-      costCoverage: 'complete',
-    },
-    '',
-    '',
-    locale,
-    6,
-  )
-}
-
-// The step list marks exactly one step active; everything before it is done
-// and everything after it carries no state class at all.
-function wizardStepClass(index: number, step: number): string {
-  if (index === step) return 'is-active'
-  return index < step ? 'is-done' : ''
-}
+const STEPS = ['purpose', 'scope', 'account', 'model'] as const
+const EMPTY_ACCOUNT: AccountInput = { providerId: '', label: '', apiKey: '', baseUrl: '' }
 
 export function AiWizard({
-  open,
+  data,
   onOpenChange,
   selectedScope,
   onScopeChange,
   scopeContext,
-  accounts,
-  providers,
-  models,
 }: Readonly<{
-  open: boolean
+  data: Pick<
+    ReturnType<typeof useAiAdminData>,
+    'availableAccounts' | 'providers' | 'models' | 'isLoading' | 'error' | 'refetch'
+  >
   onOpenChange: (open: boolean) => void
   selectedScope: AIScopeKind
   onScopeChange: (scope: AIScopeKind) => void
   scopeContext: AiScopeContext
-  accounts: AIAccount[]
-  providers: AIProvider[]
-  models: AdminModelOption[]
 }>) {
-  const { t, i18n } = useTranslation()
+  const { t } = useTranslation()
   const mutations = useAiAdminMutations()
   const [step, setStep] = useState(0)
   const [purpose, setPurpose] = useState<AiBindingPurpose>('query_answer')
+  const [draftScope, setDraftScope] = useState(selectedScope)
   const [mode, setMode] = useState<AccountMode>('existing')
   const [accountId, setAccountId] = useState('')
-  const [providerId, setProviderId] = useState('')
-  const [label, setLabel] = useState('')
-  const [apiKey, setApiKey] = useState('')
-  const [baseUrl, setBaseUrl] = useState('')
+  const [draft, setDraft] = useState(EMPTY_ACCOUNT)
+  const { providerId, label, apiKey, baseUrl } = draft
   const [modelId, setModelId] = useState('')
   const [error, setError] = useState('')
+  const currentStep = STEPS[step]!
+  const purposeId = useId()
+  const heading = useRef<HTMLHeadingElement>(null)
+  const providers = data.providers.filter(
+    (entry) => entry.lifecycleState === 'active' && providerServesPurpose(entry, purpose),
+  )
+  const accounts = data.availableAccounts.filter(
+    (entry) => entry.state === 'active' && providerServesPurpose(entry.provider, purpose),
+  )
   const provider = providers.find((entry) => entry.id === providerId)
   const account = accounts.find((entry) => entry.id === accountId)
-  const targetProviderId = mode === 'existing' ? account?.providerId : providerId
-  const modelOptions = models.filter(
-    (model) =>
-      model.allowedBindingPurposes.includes(purpose) &&
-      model.providerCatalogId === targetProviderId &&
-      model.availabilityState !== 'unavailable' &&
-      (mode === 'new' || model.availableAccountIds.includes(accountId)),
-  )
-  const canContinue = [
-    Boolean(purpose),
+  const modelOptions = useMemo(() => {
+    const targetProviderId = mode === 'existing' ? account?.providerId : provider?.id
+    if (currentStep !== 'model' || !targetProviderId) return []
+    return buildModelPickerOptions({
+      purpose,
+      catalog: data.models.filter(
+        (model) =>
+          model.providerCatalogId === targetProviderId &&
+          modelSupportsBindingPurpose(model, purpose) &&
+          model.availabilityState !== 'unavailable' &&
+          (mode === 'new' || model.availableAccountIds.includes(accountId)),
+      ),
+      discovered: [],
+    })
+  }, [account, accountId, currentStep, data.models, mode, provider, purpose])
+  const pending = mutations.bindingCreate.isPending || mutations.accountCreate.isPending
+  const validScope =
     selectedScope === 'instance' ||
-      (Boolean(scopeContext.workspaceId) &&
-        (selectedScope !== 'library' || Boolean(scopeContext.libraryId))),
+    (Boolean(scopeContext.workspaceId) &&
+      (selectedScope !== 'library' || Boolean(scopeContext.libraryId)))
+  const validAccount =
     mode === 'existing'
-      ? Boolean(accountId)
+      ? Boolean(account)
       : Boolean(
-          provider && label.trim() && (!provider.credentialPolicy.apiKeyRequired || apiKey.trim()),
-        ),
-    Boolean(modelId),
-  ][step]
+          provider &&
+          label.trim() &&
+          (!provider.credentialPolicy.apiKeyRequired || apiKey.trim()) &&
+          (!providerBaseUrlIsEditable(provider) ||
+            !provider.credentialPolicy.baseUrlRequired ||
+            baseUrl.trim()),
+        )
+  const canContinue =
+    !pending &&
+    !data.isLoading &&
+    !data.error &&
+    (currentStep === 'purpose' || validScope) &&
+    (step < 2 || validAccount) &&
+    (currentStep !== 'model' ||
+      modelOptions.some((model) => model.key === modelId && model.selectable))
 
-  const close = () => {
-    onOpenChange(false)
-    setStep(0)
+  const resetAccount = () => {
+    setAccountId('')
+    setDraft(EMPTY_ACCOUNT)
+    setModelId('')
     setError('')
   }
-  const create = async () => {
+  // Browser history can change the scope without going through the field.
+  if (draftScope !== selectedScope) {
+    setDraftScope(selectedScope)
+    setStep(Math.min(step, 1))
+    resetAccount()
+  }
+
+  useEffect(() => {
+    heading.current?.focus()
+  }, [step])
+
+  const goTo = (next: number) => {
     setError('')
+    setStep(next)
+  }
+  const create = async () => {
+    if (!canContinue) return
+    setError('')
+    let selectedAccountId = accountId
     try {
-      let selectedAccountId = accountId
       if (mode === 'new' && provider) {
-        const editableBaseUrl =
-          provider.credentialPolicy.baseUrlMode !== 'fixed' && provider.baseUrlPolicy.allowOverride
         const created = await mutations.accountCreate.mutateAsync({
           ...scopeBody(selectedScope, scopeContext),
           providerCatalogId: provider.id,
           label: label.trim(),
           apiKey: apiKey.trim() || undefined,
-          baseUrl: editableBaseUrl ? baseUrl.trim() || undefined : undefined,
+          baseUrl: providerBaseUrlIsEditable(provider) ? baseUrl.trim() || undefined : undefined,
         })
         selectedAccountId = created.id
       }
@@ -126,44 +148,58 @@ export function AiWizard({
         modelCatalogId: modelId,
       })
       toast.success(t('admin.aiPanel.messages.bindingSaved'))
-      close()
+      onOpenChange(false)
     } catch (createError) {
-      setError(errorText(createError, t('admin.aiPanel.messages.bindingSaveFailed'), t))
+      if (mode === 'new' && selectedAccountId) {
+        setAccountId(selectedAccountId)
+        setDraft(EMPTY_ACCOUNT)
+        setMode('existing')
+        setStep(2)
+        setError(t('admin.aiWizard.accountCreatedBindingFailed'))
+      } else {
+        setError(
+          errorText(
+            createError,
+            mode === 'new'
+              ? t('admin.aiPanel.messages.accountSaveFailed')
+              : t('admin.aiPanel.messages.bindingSaveFailed'),
+            t,
+          ),
+        )
+      }
     }
   }
 
+  const stepTitle = t('admin.aiWizard.step', {
+    current: step + 1,
+    total: STEPS.length,
+    title: t(`admin.aiWizard.steps.${currentStep}.title`),
+  })
   const content = [
-    <div className="ai-wizard-options" key="purpose">
-      {BINDING_PURPOSES.map((entry) => (
-        <button
-          type="button"
-          className={purpose === entry ? 'is-active' : ''}
-          key={entry}
-          onClick={() => setPurpose(entry)}
-        >
-          <strong>{purposeLabel(entry, t)}</strong>
-          <small>{purposeDescription(entry, t)}</small>
-        </button>
-      ))}
-    </div>,
-    <div className="ai-wizard-scope" key="scope">
-      <Segmented
-        value={selectedScope}
-        onChange={(value) => onScopeChange(value as AIScopeKind)}
-        label={t('admin.scope')}
-        items={(['instance', 'workspace', 'library'] as const).map((scope) => ({
-          value: scope,
-          label: aiScopeLabel(scope, t),
-        }))}
+    <div key="purpose" className="ai-wizard-choice">
+      <Select<AiBindingPurpose>
+        id={purposeId}
+        aria-describedby={`${purposeId}-description`}
+        value={purpose}
+        options={BINDING_PURPOSES.map((entry) => ({ value: entry, label: purposeLabel(entry, t) }))}
+        onValueChange={(next) => {
+          setPurpose(next)
+          resetAccount()
+        }}
       />
+      <p id={`${purposeId}-description`}>{purposeDescription(purpose, t)}</p>
+    </div>,
+    <div className="ai-wizard-choice" key="scope">
+      <AiScopeField value={selectedScope} onChange={onScopeChange} />
       <p>{t('admin.aiPanel.inheritanceTooltip')}</p>
     </div>,
-    <div key="account">
+    <div key="account" className="ai-wizard-account">
       <Segmented
         value={mode}
         onChange={(value) => {
-          setMode(value as AccountMode)
-          setModelId('')
+          if (value === mode) return
+          setMode(value)
+          resetAccount()
         }}
         label={t('admin.accounts')}
         items={[
@@ -172,179 +208,99 @@ export function AiWizard({
         ]}
       />
       {mode === 'existing' ? (
-        <label className="field">
-          <span>{t('admin.accounts')}</span>
-          <select
-            className="input"
-            value={accountId}
-            onChange={(event) => {
-              setAccountId(event.target.value)
-              setModelId('')
-            }}
-          >
-            <option value="">{t('admin.aiPanel.placeholders.selectAccount')}</option>
-            {accounts
-              .filter((entry) => entry.state === 'active')
-              .map((entry) => (
-                <option key={entry.id} value={entry.id}>
-                  {entry.label}
-                </option>
-              ))}
-          </select>
-        </label>
+        accounts.length === 0 ? (
+          <p className="ai-empty">{t('admin.aiPanel.empty.noVisibleAccounts')}</p>
+        ) : (
+          <Field label={t('admin.aiPanel.fields.account')} required>
+            {(control) => (
+              <Select
+                {...control}
+                value={accountId}
+                placeholder={t('admin.aiPanel.placeholders.selectAccount')}
+                options={accounts.map((entry) => ({
+                  value: entry.id,
+                  label: `${entry.label} · ${aiScopeLabel(entry.scopeKind, t)}`,
+                }))}
+                onValueChange={(id) => {
+                  setAccountId(id)
+                  setModelId('')
+                }}
+              />
+            )}
+          </Field>
+        )
+      ) : providers.length === 0 ? (
+        <p className="ai-empty">{t('admin.noProviders')}</p>
       ) : (
-        <div className="field-grid ai-wizard-new-account">
-          <label className="field">
-            <span>{t('admin.provider')}</span>
-            <select
-              className="input"
-              value={providerId}
-              onChange={(event) => {
-                const next = providers.find((entry) => entry.id === event.target.value)
-                setProviderId(event.target.value)
-                setBaseUrl(next?.defaultBaseUrl ?? '')
-                setModelId('')
-              }}
-            >
-              <option value="">{t('admin.selectProvider')}</option>
-              {providers
-                .filter((entry) => entry.lifecycleState === 'active')
-                .map((entry) => (
-                  <option key={entry.id} value={entry.id}>
-                    {entry.displayName}
-                  </option>
-                ))}
-            </select>
-          </label>
-          <label className="field">
-            <span>{t('admin.label')}</span>
-            <input
-              className="input"
-              value={label}
-              onChange={(event) => setLabel(event.target.value)}
-            />
-          </label>
-          {provider && (
-            <>
-              <label className="field">
-                <span>
-                  {provider.credentialPolicy.apiKeyRequired
-                    ? t('admin.apiKey')
-                    : t('admin.aiPanel.fields.tokenOptional')}
-                </span>
-                <input
-                  className="input"
-                  type="password"
-                  value={apiKey}
-                  onChange={(event) => setApiKey(event.target.value)}
-                />
-              </label>
-              {provider.credentialPolicy.baseUrlMode !== 'fixed' && (
-                <label className="field">
-                  <span>{t('admin.aiPanel.fields.baseUrl')}</span>
-                  <input
-                    className="input"
-                    disabled={!provider.baseUrlPolicy.allowOverride}
-                    required={provider.credentialPolicy.baseUrlRequired}
-                    value={baseUrl}
-                    onChange={(event) => setBaseUrl(event.target.value)}
-                  />
-                  {!provider.baseUrlPolicy.allowOverride && (
-                    <small>{t('admin.aiPanel.fields.fixedBaseUrlHint')}</small>
-                  )}
-                </label>
-              )}
-            </>
-          )}
+        <div className="field-grid">
+          <AccountFields
+            providers={providers}
+            form={draft}
+            onChange={(patch) => {
+              if (patch.providerId) setModelId('')
+              setDraft((current) => ({ ...current, ...patch }))
+            }}
+          />
         </div>
       )}
     </div>,
-    <div key="model" className="ai-wizard-options">
-      {modelOptions.map((model) => (
-        <button
-          type="button"
-          className={modelId === model.id ? 'is-active' : ''}
-          key={model.id}
-          onClick={() => setModelId(model.id)}
-        >
-          <strong>{model.modelName}</strong>
-          <small>
-            {t('admin.aiPanel.pricing.summary', {
-              input: formatPrice(
-                model.pricing.inputPricePer1m,
-                model.pricing.currencyCode,
-                i18n.language,
-              ),
-              output: formatPrice(
-                model.pricing.outputPricePer1m,
-                model.pricing.currencyCode,
-                i18n.language,
-              ),
-            })}
-          </small>
-        </button>
-      ))}
-      {modelOptions.length === 0 && <p>{t('admin.aiPanel.empty.noSelectableModels')}</p>}
+    <div key="model" inert={pending}>
+      {modelOptions.length === 0 ? (
+        <p className="ai-empty">{t('admin.aiPanel.empty.noSelectableModels')}</p>
+      ) : (
+        <ModelPickerField value={modelId} options={modelOptions} onChange={setModelId} />
+      )}
     </div>,
   ][step]
 
   return (
     <Modal
-      open={open}
-      onOpenChange={(next) => (next ? onOpenChange(true) : close())}
+      open
+      onOpenChange={onOpenChange}
       title={t('admin.aiWizard.title')}
-      description={t('admin.aiWizard.description')}
-      wide
+      initialFocus={heading}
+      wide={currentStep === 'model'}
       footer={
         <>
-          <Button
-            type="button"
-            disabled={step === 0}
-            onClick={() => setStep((current) => current - 1)}
-          >
-            <ArrowLeft size={14} />
-            {t('admin.aiWizard.back')}
-          </Button>
-          {step < 3 ? (
+          {step > 0 && (
+            <Button type="button" disabled={pending} onClick={() => goTo(step - 1)}>
+              {t('admin.aiWizard.back')}
+            </Button>
+          )}
+          {currentStep !== 'model' ? (
             <Button
-              variant="primary"
+              variant="default"
               type="button"
               disabled={!canContinue}
-              onClick={() => setStep((current) => current + 1)}
+              onClick={() => goTo(step + 1)}
             >
               {t('admin.aiWizard.continue')}
-              <ArrowRight size={14} />
             </Button>
           ) : (
             <Button
-              variant="primary"
+              variant="default"
               type="button"
-              disabled={
-                !canContinue ||
-                mutations.bindingCreate.isPending ||
-                mutations.accountCreate.isPending
-              }
+              disabled={!canContinue}
+              aria-busy={pending}
               onClick={() => void create()}
             >
               {t('admin.aiWizard.createBinding')}
-              <ArrowRight size={14} />
             </Button>
           )}
         </>
       }
     >
-      <ol className="wizard-steps">
-        {['purpose', 'scope', 'account', 'model'].map((name, index) => (
-          <li key={name} className={wizardStepClass(index, step)}>
-            <span>{index + 1}</span>
-            <div>
-              <strong>{t(`admin.aiWizard.steps.${name}.title`)}</strong>
-            </div>
-          </li>
-        ))}
-      </ol>
-      <div className="ai-wizard-body">{content}</div>
-      {error && <p className="ai-inline-error">{error}</p>}
+      <h3 ref={heading} className="ai-wizard-step" tabIndex={-1}>
+        {currentStep === 'purpose' ? <label htmlFor={purposeId}>{stepTitle}</label> : stepTitle}
+      </h3>
+      {error && (
+        <p role="alert" className="ai-inline-error">
+          {error}
+        </p>
+      )}
+      <DataBoundary loading={data.isLoading} error={data.error} onRetry={() => void data.refetch()}>
+        {content}
+      </DataBoundary>
     </Modal>
   )
 }

@@ -345,6 +345,27 @@ impl ContentService {
         state: &AppState,
         document_id: Uuid,
     ) -> Result<ContentDocumentSummary, ApiError> {
+        let (summary, snapshot) = self.get_document_with_read_snapshot(state, document_id).await?;
+        if !content_document_head_repository::document_read_snapshot_is_current(
+            &state.persistence.postgres,
+            &snapshot,
+        )
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "document snapshot lookup failed"))?
+        {
+            return Err(ApiError::resource_not_found("document", document_id));
+        }
+        Ok(summary)
+    }
+
+    pub(crate) async fn get_document_with_read_snapshot(
+        &self,
+        state: &AppState,
+        document_id: Uuid,
+    ) -> Result<
+        (ContentDocumentSummary, content_document_head_repository::ContentDocumentReadSnapshot),
+        ApiError,
+    > {
         // Phase 1: knowledge document fetch and PG head row fetch are
         // independent — start them in parallel. They each cost
         // 30-100 ms; running serially was ~150 ms of dead wall time on
@@ -356,34 +377,18 @@ impl ContentService {
             &document_ids,
         );
         let (row_res, head_res) = tokio::join!(row_fut, head_fut);
-        let mut row = row_res
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-            .ok_or_else(|| ApiError::resource_not_found("document", document_id))?;
+        let knowledge_row = row_res.map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         let snapshot = head_res
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?
             .pop()
-            .filter(|snapshot| {
-                snapshot.workspace_id == row.workspace_id && snapshot.library_id == row.library_id
-            })
             .ok_or_else(|| ApiError::resource_not_found("document", document_id))?;
+        if let Some(row) = knowledge_row.as_ref()
+            && (row.workspace_id != snapshot.workspace_id || row.library_id != snapshot.library_id)
+        {
+            return Err(ApiError::resource_not_found("document", document_id));
+        }
         #[cfg(feature = "test-support")]
         self.pause_selected_document_detail(document_id).await;
-        let current = match snapshot.head.readable_revision_id {
-            Some(revision_id) => content_revision_repository::get_revision_by_id(
-                &state.persistence.postgres,
-                revision_id,
-            )
-            .await
-            .map_err(|error| {
-                ApiError::internal_with_log(error, "published revision lookup failed")
-            })?,
-            None => None,
-        };
-        row.document_state.clone_from(&snapshot.document_state);
-        row.deleted_at = snapshot.deleted_at;
-        row.readable_revision_id = snapshot.head.readable_revision_id;
-        row.title = current.as_ref().and_then(|revision| revision.title.clone());
-        row.file_name = snapshot.source_file_name.clone();
 
         // A historical audit receipt can retain this reference without owning
         // a modern mutation or a live progress projection.
@@ -410,67 +415,67 @@ impl ContentService {
         } else {
             (None, None)
         };
-        let summary = self
-            .build_document_summary_from_knowledge(
+
+        let use_inspection_revision = snapshot.is_inspectable()
+            && (snapshot.head.readable_revision_id.is_none() || knowledge_row.is_none());
+        let mut summary = if let Some(mut row) = knowledge_row {
+            row.document_state.clone_from(&snapshot.document_state);
+            row.deleted_at = snapshot.deleted_at;
+            row.readable_revision_id = snapshot.head.readable_revision_id;
+            row.file_name = snapshot.source_file_name.clone();
+            self.build_document_summary_from_knowledge(
                 state,
                 row,
                 Some(&snapshot.head),
                 latest_mutation,
                 latest_job,
             )
-            .await?;
-        if !content_document_head_repository::document_read_snapshot_is_current(
-            &state.persistence.postgres,
-            &snapshot,
-        )
-        .await
-        .map_err(|error| ApiError::internal_with_log(error, "document snapshot lookup failed"))?
-        {
+            .await?
+        } else if snapshot.is_inspectable() {
+            self.build_content_plane_document_summary(state, &snapshot, latest_mutation, latest_job)
+                .await?
+        } else {
             return Err(ApiError::resource_not_found("document", document_id));
+        };
+        if use_inspection_revision {
+            self.attach_inspection_source(state, &snapshot, &mut summary).await?;
         }
-        Ok(summary)
+        Ok((summary, snapshot))
     }
 
     pub async fn update_active_revision_document_hint(
         &self,
         state: &AppState,
         document_id: Uuid,
+        base: Option<&crate::domains::content::DocumentHintBase>,
         hint: Option<String>,
     ) -> Result<ContentDocumentSummary, ApiError> {
-        let head = self.get_document_head(state, document_id).await?;
-        let revision_id =
-            head.as_ref().and_then(|row| row.readable_revision_id).ok_or_else(|| {
-                ApiError::unreadable_document("document has no readable revision".to_string())
-            })?;
-        let updated_revision = match content_revision_repository::update_revision_document_hint(
+        let revision_id = match base {
+            Some(base) => base.revision_id,
+            None => self
+                .get_document_head(state, document_id)
+                .await?
+                .and_then(|row| row.readable_revision_id)
+                .ok_or_else(|| {
+                    ApiError::unreadable_document("document has no readable revision")
+                })?,
+        };
+        repositories::admission_repository::update_document_hint(
             &state.persistence.postgres,
+            document_id,
             revision_id,
+            base,
             hint.as_deref(),
         )
         .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-        {
-            content_revision_repository::UpdateRevisionDocumentHintOutcome::Updated(revision) => revision,
-            content_revision_repository::UpdateRevisionDocumentHintOutcome::RevisionNotFound => {
-                return Err(ApiError::resource_not_found("revision", revision_id));
-            }
-            content_revision_repository::UpdateRevisionDocumentHintOutcome::KnowledgeProjectionNotFound => {
-                return Err(ApiError::service_unavailable(
-                    "document projection is converging; retry the update shortly",
-                    "document_projection_converging",
-                ));
-            }
-            content_revision_repository::UpdateRevisionDocumentHintOutcome::VisibilityIntentRequired => {
-                return Err(ApiError::VisibilityIntentRequired("protected metadata requires an accepted replacement intent".to_owned()));
-            }
-        };
+        .map_err(super::super::mutation::map_atomic_admission_error)?;
 
-        let mut summary = self.get_document(state, document_id).await?;
-        apply_document_hint_to_active_revision(
-            &mut summary,
-            updated_revision.id,
-            updated_revision.document_hint,
-        );
+        let summary = self.get_document(state, document_id).await?;
+        if !document_hint_matches(&summary, revision_id, hint.as_deref()) {
+            return Err(ApiError::VisibilityBindingConflict(
+                "document changed after updating the hint".to_owned(),
+            ));
+        }
         Ok(summary)
     }
 
@@ -580,6 +585,40 @@ impl ContentService {
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         Ok(rows.into_iter().map(map_knowledge_revision_row).collect())
+    }
+
+    pub(crate) async fn list_stored_revisions(
+        &self,
+        state: &AppState,
+        document_id: Uuid,
+    ) -> Result<Vec<ContentRevision>, ApiError> {
+        let rows = content_revision_repository::list_revisions_by_document(
+            &state.persistence.postgres,
+            document_id,
+        )
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "revision lookup failed"))?;
+        Ok(rows.into_iter().map(super::super::map_revision_row).collect())
+    }
+
+    pub(crate) async fn get_inspection_revision(
+        &self,
+        state: &AppState,
+        snapshot: &content_document_head_repository::ContentDocumentReadSnapshot,
+    ) -> Result<Option<ContentRevision>, ApiError> {
+        let Some(id) = snapshot.inspection_revision_id else {
+            return Ok(None);
+        };
+        let row = content_revision_repository::get_revision_by_id(&state.persistence.postgres, id)
+            .await
+            .map_err(|error| ApiError::internal_with_log(error, "revision lookup failed"))?;
+        Ok(row
+            .filter(|row| {
+                row.document_id == snapshot.head.document_id
+                    && row.workspace_id == snapshot.workspace_id
+                    && row.library_id == snapshot.library_id
+            })
+            .map(super::super::map_revision_row))
     }
 
     pub async fn list_chunks(

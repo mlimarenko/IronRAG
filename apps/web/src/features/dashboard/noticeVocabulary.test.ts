@@ -29,11 +29,8 @@ describe('dashboard notice vocabulary', () => {
 
   it('states one condition in one wording across the panels that report it', () => {
     for (const [locale, bundle] of Object.entries(locales)) {
-      // The readiness badge and the coverage notice report the same fact — ready
-      // materials without relationships. Wording them differently made one
-      // condition look like two problems.
-      expect(bundle.dashboard.attentionItem.graph_coverage_gap.title, locale).toBe(
-        bundle.dashboard.factMapIncomplete,
+      expect(bundle.dashboard.attentionItem.graph_coverage_gap.title, locale).toContain(
+        bundle.documents.filterNotice.graphGapTitle,
       )
     }
   })

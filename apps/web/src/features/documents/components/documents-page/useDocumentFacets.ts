@@ -26,7 +26,6 @@ export interface DocumentFacetScope {
   searchStatus: DocumentListStatusFilter[]
   normalizedSearch: string | null
   searchRanges: DocumentSearchRanges | null
-  status: DocumentListStatusFilter[] | undefined
   indexing: DocumentIndexingFilter | undefined
   ids: string[] | undefined
   snapshotAt: string | null
@@ -100,7 +99,6 @@ export function useDocumentFacets({
       ...(scope.searchStatus.length ? { searchStatus: scope.searchStatus } : {}),
       ...(scope.normalizedSearch ? { normalizedSearch: scope.normalizedSearch } : {}),
       ...(scope.searchRanges ? { searchRanges: scope.searchRanges } : {}),
-      ...(scope.status?.length ? { status: scope.status } : {}),
       ...(scope.indexing ? { indexing: scope.indexing } : {}),
       ...(scope.ids !== undefined ? { ids: scope.ids } : {}),
       ...(scope.snapshotAt ? { snapshotAt: scope.snapshotAt } : {}),

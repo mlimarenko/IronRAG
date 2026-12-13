@@ -54,6 +54,101 @@ pub async fn get_execution_scope_by_id(
     })
 }
 
+/// The private count scope of an existing execution, if it consumed a count.
+#[derive(Debug, Clone, FromRow)]
+pub struct QueryExecutionCountScopeRow {
+    pub execution_id: Uuid,
+    pub workspace_id: Uuid,
+    pub library_id: Uuid,
+    pub principal_id: Option<Uuid>,
+    pub scope_digest: Option<String>,
+}
+
+/// Result of atomically recording one execution's count-scope binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountScopeBindingWriteOutcome {
+    Recorded,
+    Unchanged,
+    Conflict,
+    Missing,
+}
+
+pub async fn list_execution_count_scopes(
+    postgres: &PgPool,
+    execution_ids: &[Uuid],
+) -> Result<Vec<QueryExecutionCountScopeRow>, sqlx::Error> {
+    if execution_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as::<_, QueryExecutionCountScopeRow>(
+        "select id as execution_id, workspace_id, library_id,
+                count_scope_principal_id as principal_id, count_scope_digest as scope_digest
+           from query_execution
+          where id = any($1)",
+    )
+    .bind(execution_ids)
+    .fetch_all(postgres)
+    .await
+}
+
+/// Record the binding once per execution. The update is restricted to the
+/// execution's exact workspace and library, so a count computed for one scope
+/// can never bind a same-id surrogate in another. A later count under a
+/// different exact scope is a conflict, not an overwrite: one execution cannot
+/// carry two authorization scopes for the same persisted count evidence.
+pub async fn record_execution_count_scope_binding(
+    postgres: &PgPool,
+    execution_id: Uuid,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    principal_id: Uuid,
+    scope_digest: &str,
+) -> Result<CountScopeBindingWriteOutcome, sqlx::Error> {
+    let mut transaction = postgres.begin().await?;
+    let current = sqlx::query_as::<_, (Option<Uuid>, Option<String>)>(
+        "select count_scope_principal_id, count_scope_digest
+           from query_execution
+          where id = $1
+            and workspace_id = $2
+            and library_id = $3
+          for update",
+    )
+    .bind(execution_id)
+    .bind(workspace_id)
+    .bind(library_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let outcome = match current {
+        None => CountScopeBindingWriteOutcome::Missing,
+        Some((None, None)) => {
+            sqlx::query(
+                "update query_execution
+                    set count_scope_principal_id = $2,
+                        count_scope_digest = $3
+                  where id = $1
+                    and workspace_id = $4
+                    and library_id = $5",
+            )
+            .bind(execution_id)
+            .bind(principal_id)
+            .bind(scope_digest)
+            .bind(workspace_id)
+            .bind(library_id)
+            .execute(&mut *transaction)
+            .await?;
+            CountScopeBindingWriteOutcome::Recorded
+        }
+        Some((Some(bound_principal), Some(bound_digest)))
+            if bound_principal == principal_id && bound_digest == scope_digest =>
+        {
+            CountScopeBindingWriteOutcome::Unchanged
+        }
+        Some(_) => CountScopeBindingWriteOutcome::Conflict,
+    };
+    transaction.commit().await?;
+    Ok(outcome)
+}
+
 pub async fn get_execution_by_id(
     postgres: &PgPool,
     execution_id: Uuid,
@@ -92,6 +187,8 @@ pub async fn create_execution(
     postgres: &PgPool,
     input: &NewQueryExecution<'_>,
 ) -> Result<QueryExecutionRow, sqlx::Error> {
+    // A tool child may persist count-derived input even if it never counts
+    // itself. Its scope must survive eviction of the initiating conversation.
     let row = sqlx::query_as::<_, QueryExecutionRowRecord>(
         "with inserted as (
             insert into query_execution (
@@ -106,12 +203,18 @@ pub async fn create_execution(
                 runtime_execution_id,
                 query_text,
                 failure_code,
-                started_at
+                started_at,
+                count_scope_principal_id,
+                count_scope_digest
             )
             select
                 $1, $2, $3, $4, $5, $6, $7, $8, runtime.id,
-                $10, $11, now()
+                $10, $11, now(), parent.count_scope_principal_id, parent.count_scope_digest
             from runtime_execution runtime
+            left join query_execution parent
+              on parent.runtime_execution_id = runtime.parent_execution_id
+             and parent.workspace_id = $2
+             and parent.library_id = $3
             where runtime.id = $9
               and runtime.owner_kind = 'query_execution'
               and runtime.owner_id = $1

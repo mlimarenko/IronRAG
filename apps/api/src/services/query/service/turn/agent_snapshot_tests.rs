@@ -19,8 +19,6 @@ fn pre_verification_transcript_has_no_final_body_and_final_snapshot_retains_all_
     };
     let mut result = AgentTurnResult {
         answer: "Raw candidate".into(),
-        answer_provenance: AgentAnswerProvenance::Composed,
-        grounded_answer_outcome: None,
         usage_json: serde_json::json!({}),
         provider_calls: Vec::new(),
         assistant_grounding: AssistantGroundingEvidence::default(),

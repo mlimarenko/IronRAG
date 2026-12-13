@@ -223,6 +223,39 @@ pub(crate) fn selected_graph_projection(
     Ok(snapshot.projection_identity())
 }
 
+/// A stale snapshot is a complete projection from an earlier source
+/// generation. Read surfaces may serve it with an explicit stale marker;
+/// malformed identities remain fail-closed, and ready/empty snapshots keep the
+/// published currentness contract.
+pub(crate) struct ReadableGraphProjection {
+    pub(crate) identity: RuntimeGraphProjectionIdentity,
+    pub(crate) stale: bool,
+}
+
+pub(crate) fn readable_graph_projection(
+    snapshot: &repositories::RuntimeGraphSnapshotRow,
+) -> Result<ReadableGraphProjection, KnowledgeServiceError> {
+    if snapshot.graph_status == "stale" {
+        if snapshot.projection_version <= 0
+            || snapshot.topology_generation <= 0
+            || snapshot.node_count < 0
+            || snapshot.edge_count < 0
+        {
+            return Err(KnowledgeServiceError::GraphIntegrity {
+                message: format!(
+                    "library {}: stale snapshot has an invalid identity",
+                    snapshot.library_id
+                ),
+            });
+        }
+        return Ok(ReadableGraphProjection {
+            identity: snapshot.projection_identity(),
+            stale: true,
+        });
+    }
+    Ok(ReadableGraphProjection { identity: selected_graph_projection(snapshot)?, stale: false })
+}
+
 pub(crate) async fn ensure_selected_graph_current(
     state: &AppState,
     selected: RuntimeGraphProjectionIdentity,

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::services::query::latest_versions::prefixed_semver_like_literal_at;
+use uuid::Uuid;
 
 const MAX_FORMAL_EXACT_LITERAL_BYTES: usize = 64;
 
@@ -132,6 +133,14 @@ pub(super) fn extract_formal_exact_claims(answer: &str) -> Vec<FormalExactClaim>
     claims
 }
 
+pub(super) fn source_address_literal(literal: &str) -> Option<(Uuid, Uuid)> {
+    let (document_id, revision_id) = literal.split_once('@')?;
+    if document_id.len() != 36 || revision_id.len() != 36 {
+        return None;
+    }
+    Some((Uuid::parse_str(document_id).ok()?, Uuid::parse_str(revision_id).ok()?))
+}
+
 fn strip_markdown_ordered_list_marker(line: &str) -> &str {
     let trimmed = line.trim_start();
     let digit_bytes = trimmed.bytes().take_while(u8::is_ascii_digit).count();
@@ -152,6 +161,15 @@ fn strip_markdown_ordered_list_marker(line: &str) -> &str {
 }
 
 fn formal_exact_claim_candidates(token: &str) -> Vec<FormalExactClaim> {
+    // An inline source address is checked as a citation, not as two numbers.
+    let inline = token
+        .trim_start_matches(['(', '[', '«'])
+        .trim_end_matches(['.', ',', ';', ':', ')', ']', '»'])
+        .strip_prefix('`')
+        .and_then(|literal| literal.strip_suffix('`'));
+    if inline.and_then(source_address_literal).is_some() {
+        return Vec::new();
+    }
     let mut candidates = Vec::new();
     let bytes = token.as_bytes();
     let mut cursor = 0usize;

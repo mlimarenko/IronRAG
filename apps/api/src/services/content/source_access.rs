@@ -166,9 +166,14 @@ fn normalized_non_empty(value: Option<&str>) -> Option<String> {
     value.map(str::trim).filter(|item| !item.is_empty()).map(std::string::ToString::to_string)
 }
 
+/// Whether `/source` can serve bytes for this revision. A non-empty canonical
+/// `content_revision.storage_key` is the only evidence of a stored original, so
+/// `upload` and `replace` without one stay unavailable instead of advertising a
+/// link the handler must 404. `edit` and `append` render their text from the
+/// revision itself and do not depend on a stored blob.
 fn has_stored_document_source(content_source_kind: &str, storage_key: Option<&str>) -> bool {
     storage_key.map(str::trim).is_some_and(|value| !value.is_empty())
-        || matches!(content_source_kind.trim(), "upload" | "replace" | "edit" | "append")
+        || matches!(content_source_kind.trim(), "edit" | "append")
 }
 
 fn normalize_external_source_uri(source_uri: Option<&str>) -> Option<String> {
@@ -210,7 +215,7 @@ mod tests {
             ContentSourceInputs {
                 content_source_kind: "upload",
                 source_uri: Some("upload://runtime-upload-check.pdf"),
-                storage_key: None,
+                storage_key: Some("content/runtime-upload-check.pdf"),
                 title: Some("Ignored title"),
                 external_key: "fallback.bin",
             },
@@ -223,6 +228,28 @@ mod tests {
             access.href,
             format!("/v1/content/documents/{document_id}/source?revisionId={revision_id}")
         );
+    }
+
+    #[test]
+    fn unbacked_upload_and_replace_do_not_advertise_source_access() {
+        for content_source_kind in ["upload", "replace"] {
+            let descriptor = describe_content_source(
+                Uuid::now_v7(),
+                Some(Uuid::now_v7()),
+                ContentSourceInputs {
+                    content_source_kind,
+                    source_uri: Some("upload://missing-original.pdf"),
+                    storage_key: None,
+                    title: Some("Missing original"),
+                    external_key: "fallback.bin",
+                },
+            );
+
+            assert!(
+                descriptor.access.is_none(),
+                "{content_source_kind} without a storage key must not advertise source access"
+            );
+        }
     }
 
     #[test]

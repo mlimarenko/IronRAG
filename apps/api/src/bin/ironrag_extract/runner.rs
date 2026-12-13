@@ -80,6 +80,7 @@ async fn extract_units(request: Request) -> anyhow::Result<Extraction> {
         units: Vec::new(),
         visual_inputs: Vec::new(),
         warnings: Vec::new(),
+        html: None,
     };
     // Inspection only: no raster decode, rendering session, assets or inference.
     if request.operation == Operation::Count {

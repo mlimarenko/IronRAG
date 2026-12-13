@@ -1,5 +1,9 @@
 use super::*;
 
+/// List API tokens.
+///
+/// System administrators can filter tokens by `workspaceId`. The list
+/// omits token secrets.
 #[utoipa::path(
     get,
     path = "/v1/iam/tokens",
@@ -171,6 +175,11 @@ pub(crate) async fn build_mint_token_command(
     })
 }
 
+/// Mint an API token.
+///
+/// Supply `workspaceId`, a nonempty label and permissions valid for
+/// the selected workspace or libraries. Only this response includes
+/// the plaintext token.
 #[utoipa::path(
     post,
     path = "/v1/iam/tokens",
@@ -276,6 +285,9 @@ pub async fn mint_token(
     Ok(Json(MintTokenResponse { token: std::mem::take(&mut outcome.token), api_token }))
 }
 
+/// Get an API token.
+///
+/// Returns the token's metadata, scope, and grants without the plaintext secret.
 #[tracing::instrument(
     level = "info",
     name = "http.get_token",
@@ -339,6 +351,10 @@ pub async fn get_token(
     Ok(Json(build_token_response(row, grant_rows, &lookups)?))
 }
 
+/// Update an API token.
+///
+/// Change the label or expiry without changing the token's permissions.
+/// Omitted fields keep their current values.
 #[tracing::instrument(
     level = "info",
     name = "http.patch_token",
@@ -458,6 +474,9 @@ pub async fn patch_token(
     Ok(Json(build_token_response(row, grant_rows, &lookups)?))
 }
 
+/// Delete an API token.
+///
+/// The server revokes active tokens before deleting them. A `204` has no body.
 #[tracing::instrument(
     level = "info",
     name = "http.delete_token",

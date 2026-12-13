@@ -231,8 +231,10 @@ impl SearchStore for PgSearchStore {
         library_id: Uuid,
         embedding_model_key: &str,
         vector_kind: &str,
+        scope: ChunkVectorInventoryScope,
     ) -> anyhow::Result<ChunkVectorProfileInventory> {
-        self.inspect_chunk_vector_profile_impl(library_id, embedding_model_key, vector_kind).await
+        self.inspect_chunk_vector_profile_impl(library_id, embedding_model_key, vector_kind, scope)
+            .await
     }
 
     async fn upsert_entity_vector(

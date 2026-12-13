@@ -160,10 +160,7 @@ pub struct CreateCatalogWorkspaceRequest {
     pub display_name: String,
 }
 
-/// Partial update for a workspace. Every field is optional (true PATCH
-/// semantics, unlike [`UpdateCatalogLibraryRequest`] below which still
-/// requires `displayName`) — an absent field leaves the current value
-/// unchanged.
+/// Send only the workspace fields to change. Omitted fields keep their values.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCatalogWorkspaceRequest {

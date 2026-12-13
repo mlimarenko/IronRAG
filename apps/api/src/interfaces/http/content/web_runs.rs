@@ -12,7 +12,7 @@ use crate::{
     interfaces::http::{
         auth::AuthContext,
         authorization::{POLICY_LIBRARY_READ, POLICY_LIBRARY_WRITE, load_library_and_authorize},
-        router_support::ApiError,
+        router_support::{ApiError, ApiErrorBody},
     },
     services::ingest::web::CreateWebIngestRunCommand,
     shared::web::ingest::{WebBoundaryPolicy, WebIngestMode, WebIngestUrlFilter},
@@ -22,12 +22,9 @@ use crate::{
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
 pub struct ListWebIngestRunsQuery {
+    /// Required. Omission returns HTTP 400.
     pub library_id: Option<Uuid>,
-    /// Upper bound on returned runs (newest first). Defaults to
-    /// `DEFAULT_WEB_RUNS_LIMIT`, clamped to `[1, MAX_WEB_RUNS_LIMIT]`.
-    /// The endpoint is surface-only; once a user needs deeper history
-    /// the supported approach is cursor pagination rather than raising the
-    /// cap further.
+    /// Number of recent runs, newest first. Defaults to 50, clamped to 1–200.
     pub limit: Option<i64>,
 }
 
@@ -54,6 +51,9 @@ pub struct CreateWebIngestRunRequest {
     skip_all,
     fields(library_id = %request.library_id)
 )]
+/// Start a web ingest run.
+///
+/// Requires library write permission and returns a receipt when the run is accepted for processing.
 #[utoipa::path(
     post,
     path = "/v1/content/web-runs",
@@ -61,9 +61,13 @@ pub struct CreateWebIngestRunRequest {
     operation_id = "createContentWebIngestRun",
     request_body = CreateWebIngestRunRequest,
     responses(
-        (status = 200, description = "Newly created web ingest run", body = WebIngestRunReceipt),
+        (status = 202, description = "Web ingest run accepted", body = WebIngestRunReceipt),
+        (status = 400, description = "Invalid seed URL, crawl settings or filters"),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the library"),
+        (status = 404, description = "Library not found"),
+        (status = 409, description = "Archived library or idempotency key used for a different request", body = ApiErrorBody, content_type = "application/problem+json"),
+        (status = 503, description = "database_contention: retry the same request and idempotency key after a delay", body = ApiErrorBody, content_type = "application/problem+json"),
     ),
 )]
 pub async fn create_web_ingest_run(
@@ -117,6 +121,9 @@ pub async fn create_web_ingest_run(
     skip_all,
     fields(library_id = ?query.library_id, item_count)
 )]
+/// List web ingest runs.
+///
+/// Specify a library; the caller needs library read permission.
 #[utoipa::path(
     get,
     path = "/v1/content/web-runs",
@@ -152,6 +159,10 @@ pub async fn list_web_ingest_runs(
     skip_all,
     fields(run_id = %run_id)
 )]
+/// Get a web ingest run.
+///
+/// Returns the crawl settings, state, page counts and last activity.
+/// Requires read access to the library.
 #[utoipa::path(
     get,
     path = "/v1/content/web-runs/{runId}",
@@ -182,6 +193,10 @@ pub async fn get_web_ingest_run(
     skip_all,
     fields(run_id = %run_id, item_count)
 )]
+/// List pages discovered by a web ingest run.
+///
+/// Check each page's `candidateState` and `classificationReason` to see
+/// why it was included or skipped. Requires read access to the library.
 #[utoipa::path(
     get,
     path = "/v1/content/web-runs/{runId}/pages",
@@ -215,6 +230,9 @@ pub async fn list_web_ingest_run_pages(
     skip_all,
     fields(run_id = %run_id)
 )]
+/// Cancel a web ingest run.
+///
+/// Requires library write permission and returns a receipt when cancellation is accepted.
 #[utoipa::path(
     post,
     path = "/v1/content/web-runs/{runId}/cancel",
@@ -222,7 +240,7 @@ pub async fn list_web_ingest_run_pages(
     operation_id = "cancelContentWebIngestRun",
     params(("runId" = uuid::Uuid, Path, description = "Web ingest run identifier")),
     responses(
-        (status = 200, description = "Run cancellation receipt", body = WebIngestRunReceipt),
+        (status = 202, description = "Run cancellation accepted", body = WebIngestRunReceipt),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the run"),
         (status = 404, description = "Run not found"),

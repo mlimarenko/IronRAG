@@ -349,7 +349,6 @@ async fn finalize_content_enrichment(
 
     invalidate_library_embedding_profile_inventory(job.library_id);
     settle_published_content_page(context, mutation_item_id).await;
-    converge_published_technical_facts(context).await;
 
     log_content_enrichment(context, publicly_visible);
     Ok(ContentPipelineOutcome::LifecyclePublished)
@@ -407,7 +406,6 @@ pub async fn finalize_content_readiness_for_test(
     .await;
     invalidate_library_embedding_profile_inventory(job.library_id);
     settle_published_content_page(&context, input.mutation_item_id).await;
-    converge_published_technical_facts(&context).await;
     Ok(())
 }
 
@@ -494,22 +492,5 @@ async fn settle_published_content_page(
     {
         warn!(job_id = %context.job.id, attempt_id = %context.attempt_id, %mutation_item_id, ?error,
             "content publication committed but web page settlement failed; read-side reconciliation will retry");
-    }
-}
-
-async fn converge_published_technical_facts(context: &IngestStageContext<'_>) {
-    if let Err(error) = context
-        .state
-        .application_services
-        .content
-        .converge_document_technical_facts(
-            context.state,
-            context.document_id,
-            Some(context.revision_id),
-        )
-        .await
-    {
-        warn!(document_id = %context.document_id, revision_id = %context.revision_id, ?error,
-            "post-publication technical fact convergence failed");
     }
 }

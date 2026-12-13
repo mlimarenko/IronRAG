@@ -1,8 +1,18 @@
-import { Edit3, Search, Trash2 } from 'lucide-react'
+import { SearchBox, TextField } from '@/components/ui'
+import { Edit3, Trash2 } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { Button, Drawer, IconButton, Modal, ScreenState } from '@/shared/ui'
+import {
+  ActionGroup,
+  Button,
+  ConfirmDialog,
+  Drawer,
+  ErrorState,
+  IconButton,
+  LoadingState,
+  ScreenState,
+} from '@/shared/ui'
 import type { AssistantSession } from '@/shared/types'
 
 type SessionBucket = 'today' | 'yesterday' | 'earlier'
@@ -83,8 +93,12 @@ export function SessionRail({
   const { t } = useTranslation()
   const disabledHintId = useId()
   const [renameDraft, setRenameDraft] = useState<{ sessionId: string; title: string } | null>(null)
-  if (!open && renameDraft !== null) setRenameDraft(null)
   const [deleteTarget, setDeleteTarget] = useState<AssistantSession | null>(null)
+  if (!open || !canManage) {
+    if (renameDraft !== null) setRenameDraft(null)
+    if (deleteTarget !== null) setDeleteTarget(null)
+  }
+  const searchInput = useRef<HTMLInputElement>(null)
   const returnFocusRenameId = useRef<string | null>(null)
   const renameTriggerId = (sessionId: string) => `${disabledHintId}-rename-session-${sessionId}`
   const disabledExplanation = disabled ? t('assistant.sessionActionsDisabled') : undefined
@@ -112,25 +126,18 @@ export function SessionRail({
     })
   }
 
-  const cancelRename = () => {
+  const finishRename = () => {
     if (renameDraft) returnFocusRenameId.current = renameTriggerId(renameDraft.sessionId)
     setRenameDraft(null)
   }
 
   useEffect(() => {
-    if (renameDraft !== null) return
+    if (renameDraft !== null || (disabled && open)) return
     const triggerId = returnFocusRenameId.current
     if (!triggerId) return
     returnFocusRenameId.current = null
-    if (open) document.getElementById(triggerId)?.focus()
-  }, [open, renameDraft])
-
-  const submitRename = (session: AssistantSession) => {
-    if (renameDraft?.sessionId !== session.id) return
-    const title = renameDraft.title.trim()
-    if (title && title !== session.title) onRename(session.id, title)
-    setRenameDraft(null)
-  }
+    if (open) (document.getElementById(triggerId) ?? searchInput.current)?.focus()
+  }, [disabled, open, renameDraft])
 
   return (
     <>
@@ -139,43 +146,37 @@ export function SessionRail({
         onOpenChange={onOpenChange}
         title={t('assistant.sessions')}
         onEscapeKeyDown={(event) => {
-          // Radix listens on the document in the capture phase, so the inline
-          // rename input never sees Escape first. Cancelling the edit here
-          // keeps the first Escape from dismissing History.
+          // A fast Escape can reach the drawer before Radix registers the new layer.
+          if (deleteTarget) {
+            event.preventDefault()
+            setDeleteTarget(null)
+            return
+          }
           if (renameDraft === null) return
           event.preventDefault()
-          cancelRename()
+          finishRename()
         }}
       >
         <aside className="session-rail" aria-label={t('assistant.sessions')}>
-          <label className="search-box session-search">
-            <Search size={15} />
-            <input
-              className="input"
-              aria-label={t('assistant.searchSessions')}
-              value={search}
-              placeholder={t('assistant.searchSessions')}
-              onChange={(event) => onSearchChange(event.target.value)}
-            />
-          </label>
+          <SearchBox
+            ref={searchInput}
+            value={search}
+            placeholder={t('assistant.searchSessions')}
+            onChange={onSearchChange}
+          />
           {disabledExplanation && (
             <output className="field-hint session-rail__hint" id={disabledExplanationId}>
               {disabledExplanation}
             </output>
           )}
 
-          {loading && sessions.length === 0 && (
-            <div className="session-group" aria-live="polite">
-              <span>{t('common.loading')}</span>
-            </div>
-          )}
-          {error && sessions.length === 0 && (
-            <div className="verification-warnings" role="alert">
-              <strong>{t('assistant.loadSessionsFailed')}</strong>
-              <Button size="sm" onClick={onRetry}>
-                {t('common.tryAgain')}
-              </Button>
-            </div>
+          {loading && !error && sessions.length === 0 && <LoadingState />}
+          {error && (
+            <ErrorState
+              title={t('assistant.loadSessionsFailed')}
+              onRetry={onRetry}
+              retrying={loading}
+            />
           )}
           {!loading && !error && filteredSessions.length === 0 && (
             <ScreenState
@@ -197,6 +198,8 @@ export function SessionRail({
                   const editing = renameDraft?.sessionId === session.id ? renameDraft : null
                   const relativeTime = relativeSessionTime(session.updatedAt, locale)
                   const sessionTitle = session.title || t('assistant.untitledSession')
+                  const newTitle = editing?.title.trim()
+                  const canSave = !disabled && newTitle && newTitle !== sessionTitle
                   const metaId = `${disabledHintId}-session-meta-${session.id}`
                   return (
                     <div
@@ -207,25 +210,35 @@ export function SessionRail({
                         <form
                           onSubmit={(event) => {
                             event.preventDefault()
-                            submitRename(session)
+                            if (!canSave) return
+                            onRename(session.id, newTitle)
+                            finishRename()
                           }}
                         >
-                          <input
+                          <TextField
                             autoFocus
-                            className="input"
-                            aria-label={t('assistant.renameSession')}
+                            label={t('assistant.renameSession')}
+                            disabled={disabled}
                             value={editing.title}
                             onChange={(event) =>
                               setRenameDraft({ ...editing, title: event.target.value })
                             }
                           />
+                          <ActionGroup align="end">
+                            <Button size="sm" onClick={finishRename}>
+                              {t('common.cancel')}
+                            </Button>
+                            <Button type="submit" size="sm" variant="default" disabled={!canSave}>
+                              {t('common.save')}
+                            </Button>
+                          </ActionGroup>
                         </form>
                       ) : (
                         <button
                           className="session-row__select"
                           type="button"
                           disabled={disabled}
-                          title={disabledExplanation}
+                          aria-current={session.id === activeId ? 'true' : undefined}
                           aria-label={sessionTitle}
                           aria-describedby={
                             [disabledExplanationId, metaId].filter(Boolean).join(' ') || undefined
@@ -244,8 +257,8 @@ export function SessionRail({
                           <IconButton
                             id={renameTriggerId(session.id)}
                             label={t('assistant.renameSession')}
+                            hint={false}
                             disabled={disabled}
-                            title={disabledExplanation}
                             aria-describedby={disabledExplanationId}
                             onClick={() => startRename(session)}
                           >
@@ -253,8 +266,8 @@ export function SessionRail({
                           </IconButton>
                           <IconButton
                             label={t('assistant.deleteSession')}
+                            hint={false}
                             disabled={disabled}
-                            title={disabledExplanation}
                             aria-describedby={disabledExplanationId}
                             onClick={() => setDeleteTarget(session)}
                           >
@@ -270,37 +283,22 @@ export function SessionRail({
           )}
         </aside>
       </Drawer>
-      <Modal
-        open={deleteTarget !== null}
-        onOpenChange={(open) => !open && setDeleteTarget(null)}
-        title={t('assistant.deleteSession')}
-        description={
-          deleteTarget
-            ? t('assistant.deleteSessionConfirm', {
-                title: deleteTarget.title || t('assistant.untitledSession'),
-              })
-            : undefined
-        }
-        footer={
-          <>
-            <Button onClick={() => setDeleteTarget(null)}>{t('common.cancel')}</Button>
-            <Button
-              variant="danger"
-              disabled={disabled}
-              title={disabledExplanation}
-              onClick={() => {
-                if (!deleteTarget) return
-                onDelete(deleteTarget.id)
-                setDeleteTarget(null)
-              }}
-            >
-              {t('common.delete')}
-            </Button>
-          </>
-        }
-      >
-        <span />
-      </Modal>
+      {deleteTarget && (
+        <ConfirmDialog
+          label={t('assistant.deleteSession')}
+          action={t('common.delete')}
+          description={t('assistant.deleteSessionConfirm', {
+            title: deleteTarget.title || t('assistant.untitledSession'),
+          })}
+          disabled={disabled}
+          fallbackFocus={() => searchInput.current}
+          onClose={() => setDeleteTarget(null)}
+          onConfirm={() => {
+            onDelete(deleteTarget.id)
+            setDeleteTarget(null)
+          }}
+        />
+      )}
     </>
   )
 }

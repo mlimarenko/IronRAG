@@ -13,9 +13,9 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 try:
-    from .run_live_benchmark import compute_rank_metrics, load_suite
+    from .run_live_benchmark import compute_rank_metrics, load_suite, normalize_relevant_keys, stable_key
 except ImportError:  # Direct script execution has no package context.
-    from run_live_benchmark import compute_rank_metrics, load_suite
+    from run_live_benchmark import compute_rank_metrics, load_suite, normalize_relevant_keys, stable_key
 
 
 ROOT = Path(__file__).resolve().parent
@@ -83,20 +83,16 @@ def corpus_documents(paths: list[Path]) -> tuple[list[dict[str, Any]], list[dict
     return documents, excluded
 
 
-def case_query(case: Any, paths: list[Path], selected: set[str]) -> dict[str, Any]:
-    """Resolve one suite case against the frozen corpus or explain its exclusion."""
-    if not case.relevant_documents:
+def case_query(case: Any, selected: dict[str, str]) -> dict[str, Any]:
+    """Resolve the live runner's rank keys, not its alternative display titles."""
+    keys = normalize_relevant_keys(case.relevant_documents)
+    if not keys:
         raise ValueError("no document relevance")
-    for marker in case.expected_documents_contains + case.relevant_documents:
-        matches = [path.name for path in paths if marker in path.name]
-        if not matches or not set(matches) <= selected:
-            raise ValueError("expected/relevant document outside UTF-8 corpus or unresolved")
-    resolved: list[str] = []
-    for marker in case.relevant_documents:
-        resolved.extend(path.name for path in paths if marker in path.name)
+    if not keys <= selected.keys():
+        raise ValueError("relevant document outside UTF-8 corpus or unresolved")
     bm25 = ordinary_bm25(case.search_query)
     return {"id": case.case_id, "query": case.search_query, "bm25_query": bm25,
-            "relevant_documents": sorted(set(resolved)), "excluded_documents": []}
+            "relevant_documents": sorted(selected[key] for key in keys), "excluded_documents": []}
 
 
 def control_query(row: tuple[str, str, str, list[str], list[str]]) -> dict[str, Any]:
@@ -109,12 +105,13 @@ def prepare() -> dict[str, Any]:
     suite = ROOT / "golden_hardening_suite.json"
     paths, cases, _ = load_suite(suite)
     documents, excluded = corpus_documents(paths)
-    selected = {doc["key"] for doc in documents}
+    unique_strings([stable_key(path.name) for path in paths], "document rank keys", nonempty=True)
+    selected = {stable_key(doc["key"]): doc["key"] for doc in documents}
     queries: list[dict[str, Any]] = []
     excluded_cases: list[dict[str, str]] = []
     for case in cases:
         try:
-            queries.append(case_query(case, paths, selected))
+            queries.append(case_query(case, selected))
         except ValueError as error:
             excluded_cases.append({"id": case.case_id, "reason": str(error)})
     queries.extend(control_query(row) for row in CONTROL_QUERIES)

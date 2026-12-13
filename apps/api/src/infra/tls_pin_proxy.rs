@@ -110,9 +110,8 @@ pub(super) async fn start_tls_pin_proxy(
     let certificate = CertificateDer::from(pinned_der.clone());
     let mut roots = RootCertStore::empty();
     roots.add(certificate).context("configured dependency leaf is not a valid trust anchor")?;
-    // Transitive clients also enable aws-lc-rs; the declared ring provider must
-    // not depend on an ambiguous process-global default.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Transitive clients can enable both providers, making global selection ambiguous.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let chain_and_hostname =
         WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
             .build()

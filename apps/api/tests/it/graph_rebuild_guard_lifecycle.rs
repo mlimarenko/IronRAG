@@ -122,18 +122,27 @@ impl RebuildGuardFixture {
 
 #[tokio::test]
 #[ignore = "requires local postgres service"]
-async fn fenced_deadline_releases_backend_during_blocked_statement() -> Result<()> {
+async fn rebuild_deadline_releases_backend_during_blocked_statement() -> Result<()> {
+    use runtime_graph_repository::RuntimeGraphRebuildCoordination as Policy;
+    assert_blocked_statement_expires(|deadline| Policy::FenceWriters { deadline }).await?;
+    assert_blocked_statement_expires(|deadline| Policy::Scheduled { deadline }).await
+}
+
+async fn assert_blocked_statement_expires(
+    policy: fn(
+        chrono::DateTime<chrono::Utc>,
+    ) -> runtime_graph_repository::RuntimeGraphRebuildCoordination,
+) -> Result<()> {
     let fixture = RebuildGuardFixture::create().await?;
     let result = async {
         let mut holder = fixture.observer_pool.begin().await?;
         sqlx::query("select pg_advisory_xact_lock(918237)").execute(&mut *holder).await?;
         let pool = fixture.pool().await?;
         let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(800);
-        let client_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
         let mut guard = match runtime_graph_repository::acquire_runtime_library_graph_rebuild_guard(
             &pool,
             fixture.library_id,
-            runtime_graph_repository::RuntimeGraphRebuildCoordination::FenceWriters { deadline },
+            policy(deadline),
         )
         .await?
         {
@@ -146,7 +155,7 @@ async fn fenced_deadline_releases_backend_during_blocked_statement() -> Result<(
             .fetch_one(guard.connection())
             .await?;
         let task = tokio::spawn(async move {
-            tokio::time::timeout_at(client_deadline, async move {
+            tokio::time::timeout(Duration::from_secs(5), async move {
                 sqlx::query("select pg_advisory_xact_lock(918237)")
                     .execute(guard.connection())
                     .await
@@ -154,7 +163,8 @@ async fn fenced_deadline_releases_backend_during_blocked_statement() -> Result<(
             .await
         });
         wait_for_backend_lock(&fixture.observer_pool, pid, "pg_advisory_xact_lock(918237)").await?;
-        assert!(matches!(task.await?, Err(_) | Ok(Err(_))));
+        let result = task.await?.context("PostgreSQL did not enforce the rebuild deadline")?;
+        assert!(result.is_err(), "blocked query succeeded without releasing the lock");
         let gone = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let present = sqlx::query_scalar::<_, bool>(

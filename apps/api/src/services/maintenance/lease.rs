@@ -36,6 +36,9 @@ const INSTANCE_SCOPE_SENTINEL: Uuid = Uuid::nil();
 /// Default retry ceiling before a run is marked `dead_letter`.
 pub const DEFAULT_MAX_ATTEMPTS: i32 = 3;
 
+/// Wait for a publication burst to settle before rebuilding derived topology.
+const GRAPH_PROJECTION_QUIET_SECONDS: u64 = 120;
+
 /// Stable scheduler class identifier. Stored as text in the
 /// `maintenance_job_run.class` column so adding a new class is a code-only
 /// change with no migration. Keep the string forms stable — they are
@@ -99,6 +102,19 @@ pub enum MaintenanceRunState {
     Pending,
     Leased,
     DeadLetter,
+}
+
+impl MaintenanceRunState {
+    pub const LIVE: [Self; 3] = [Self::Pending, Self::Leased, Self::DeadLetter];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Leased => "leased",
+            Self::DeadLetter => "dead_letter",
+        }
+    }
 }
 
 /// Scope of a maintenance run.
@@ -283,30 +299,42 @@ impl AcquirePreference {
 /// covered by the first arm, and `next_due_at` can no longer show a row as
 /// overdue while the fence withholds it.
 ///
-/// The second arm re-arms a started, finished row (`cursor_json = '{}'`) on
-/// demand, without waiting for the deadline, when the library's
-/// `source_truth_version` advanced after that row's own `last_started_at`. The
-/// `class_interval` cooldown since `last_completed_at` — not `next_due_at` —
-/// throttles this arm, so a continuously-changing library still runs at most
-/// once per class interval while a generation bump that lands while the row is
-/// leased re-arms it on the next tick.
+/// The second arm re-arms a row with an idle cursor when the library's
+/// `source_truth_version` advanced after the run started. It normally waits
+/// for the `class_interval` cooldown. A stale graph can also wake sooner
+/// once source writes settle. This early wake excludes failed runs; a soft
+/// contention deferral may wake early if a newer publication has settled.
 ///
 /// `cooldown_param` is a SQL expression yielding seconds (`$3` in the acquire
 /// statement, `$1` in the sampler). The changed-library fence is
-/// `last_started_at`, not `last_completed_at`. A missing library row coalesces
-/// to the maximum generation, so such a scope stays schedulable.
+/// `last_started_at`, not `last_completed_at`. A missing library still counts
+/// as a changed scope on the regular cadence.
 pub(crate) fn gate_eligible_predicate(cooldown_param: &str) -> String {
+    let graph_projection = MaintenanceClass::GraphProjection.as_str();
     format!(
         "( next_due_at <= now() \
          or ( cursor_json = '{{}}'::jsonb \
               and last_started_at is not null \
-              and last_completed_at \
-                    <= now() - make_interval(secs => {cooldown_param}::double precision) \
               and coalesce((select library.source_truth_version \
-                           from catalog_library library \
-                           where library.id = maintenance_job_run.scope_id), \
-                          9223372036854775807) \
-                 > (extract(epoch from last_started_at) * 1000000)::bigint ) )"
+                            from catalog_library library \
+                            where library.id = maintenance_job_run.scope_id), \
+                           9223372036854775807) \
+                  > (extract(epoch from last_started_at) * 1000000)::bigint \
+              and ( last_completed_at <= now() - make_interval(secs => {cooldown_param}::double precision) \
+                    or (class = '{graph_projection}' \
+                      and attempts = 0 and last_completed_at >= last_started_at \
+                      and exists ( \
+                        select 1 from catalog_library library \
+                        join runtime_graph_snapshot snapshot on snapshot.library_id = library.id \
+                        where library.id = maintenance_job_run.scope_id \
+                          and snapshot.graph_status = 'stale' \
+                          and library.source_truth_version <= (extract(epoch from \
+                              now() - make_interval(secs => \
+                                  {GRAPH_PROJECTION_QUIET_SECONDS}::double precision)) \
+                              * 1000000)::bigint \
+                      ) \
+                    ) \
+              ) ) )"
     )
 }
 
@@ -355,13 +383,9 @@ pub(crate) fn acquire_next_due_sql() -> &'static str {
 /// population and then the oldest due — and lease it to `owner_node`. Returns
 /// `Ok(None)` when no row in the class is currently fence-eligible.
 ///
-/// `class_interval` is the cooldown bound for the changed-library arm of
-/// `gate_eligible_predicate`; the full-pass deadline is carried by the row's
-/// own `next_due_at` and needs no parameter here. A row mid-sweep continues once
-/// its re-queue delay (`tick_interval` or the retry backoff) has passed, a row
-/// never started is seeded due now, and a finished row is re-armed either by its
-/// full-pass `next_due_at` or by a generation bump after the class-interval
-/// cooldown.
+/// `class_interval` bounds the regular changed-library cooldown. A stale
+/// graph can wake earlier after the source quiets. Full passes, newly seeded
+/// rows and retries also have a time-based `next_due_at`.
 ///
 /// Internally a `select … for update skip locked` keeps two competing
 /// schedulers off the same row even under tight tick alignment, and the
@@ -635,8 +659,7 @@ pub async fn reap_stale_leases(pool: &PgPool, stale_after: Duration) -> Result<u
     Ok(result.rows_affected())
 }
 
-/// Look up the current row for `(class, scope)` if any. Used by the CLI
-/// for `audit run-status` and by integration tests.
+/// Look up the current row for `(class, scope)`, excluding retired states.
 pub async fn load(
     pool: &PgPool,
     class: MaintenanceClass,
@@ -646,11 +669,13 @@ pub async fn load(
         "select * from maintenance_job_run \
          where class = $1 \
            and scope_kind = $2 \
-           and coalesce(scope_id, '00000000-0000-0000-0000-000000000000'::uuid) = $3",
+           and coalesce(scope_id, '00000000-0000-0000-0000-000000000000'::uuid) = $3 \
+           and state = any($4)",
     )
     .bind(class.as_str())
     .bind(scope.kind())
     .bind(scope.sentinel())
+    .bind(MaintenanceRunState::LIVE.as_slice())
     .fetch_optional(pool)
     .await?;
     Ok(row)
@@ -677,29 +702,50 @@ pub(crate) const COUNT_ACTIVE_BY_CURSOR_SQL: &str = "select \
      from maintenance_job_run \
      where class = $1 and state <> 'dead_letter'";
 
-/// Per-live-state counts statement for [`count_by_state`]. Named so a unit test
-/// can prove it covers only the live states and never the write-dead
-/// `completed`/`failed` variants.
-pub(crate) const COUNT_BY_STATE_SQL: &str = "select \
-         count(*) filter (where state = 'pending')::bigint, \
-         count(*) filter (where state = 'leased')::bigint, \
-         count(*) filter (where state = 'dead_letter')::bigint \
-     from maintenance_job_run \
-     where class = $1";
-
-/// Count live rows in each state for `class`. Used by the operator CLI to
-/// render a per-class summary table.
-pub async fn count_by_state(
+/// Read stored class names without requiring this binary to dispatch them.
+pub async fn list_live(
     pool: &PgPool,
-    class: MaintenanceClass,
-) -> Result<StateCounts, LeaseError> {
-    let row: (i64, i64, i64) =
-        sqlx::query_as(COUNT_BY_STATE_SQL).bind(class.as_str()).fetch_one(pool).await?;
-    Ok(StateCounts { pending: row.0, leased: row.1, dead_letter: row.2 })
+    class: Option<&str>,
+    state: Option<&str>,
+    limit: i64,
+) -> Result<Vec<MaintenanceJobRun>, LeaseError> {
+    let rows = sqlx::query_as(
+        "select * from maintenance_job_run
+          where state = any($1)
+            and ($2::text is null or class = $2)
+            and ($3::text is null or state::text = $3)
+          order by next_due_at, id
+          limit $4",
+    )
+    .bind(MaintenanceRunState::LIVE.as_slice())
+    .bind(class)
+    .bind(state)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub async fn count_by_state(pool: &PgPool) -> Result<Vec<StateCounts>, LeaseError> {
+    let rows = sqlx::query_as(
+        "select class,
+                count(*) filter (where state = 'pending') as pending,
+                count(*) filter (where state = 'leased') as leased,
+                count(*) filter (where state = 'dead_letter') as dead_letter
+           from maintenance_job_run
+          where state = any($1)
+          group by class
+          order by class",
+    )
+    .bind(MaintenanceRunState::LIVE.as_slice())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+#[derive(Debug, FromRow, Serialize, PartialEq, Eq)]
 pub struct StateCounts {
+    pub class: String,
     pub pending: i64,
     pub leased: i64,
     pub dead_letter: i64,

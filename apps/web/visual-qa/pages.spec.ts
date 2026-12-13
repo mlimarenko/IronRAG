@@ -193,13 +193,13 @@ const scenarios: Scenario[] = [
         timeout: 30_000,
       })
       if (libraryId) {
-        await expect(page.locator('.document-toolbar')).toBeVisible()
+        await expect(page.getByRole('searchbox')).toBeVisible()
         await expect(
-          page.locator('.document-table tbody tr:visible, .document-mobile-card:visible').first(),
+          page.getByRole('table').locator('tbody .data-grid__row-open').first(),
         ).toBeVisible()
       } else {
         await expect(
-          page.locator('.document-toolbar, .state-card:not(.state-card--error)').first(),
+          page.locator('.documents-page .data-grid, .state-card:not(.state-card--error)').first(),
         ).toBeVisible()
       }
     },
@@ -435,7 +435,8 @@ test.describe('wave-2 visual QA (live backend)', () => {
     await expect(page.locator('.chat-surface .composer textarea')).toBeVisible()
 
     await page.goto('/documents', { waitUntil: 'domcontentloaded' })
-    await expect(page.locator('.document-toolbar')).toBeVisible({ timeout: 30_000 })
+    const table = page.getByRole('table', { name: /Documents|Документы/ })
+    await expect(table).toBeVisible({ timeout: 30_000 })
     const documentRefresh = page.waitForResponse(
       (response) =>
         response.request().method() === 'GET' &&
@@ -448,32 +449,17 @@ test.describe('wave-2 visual QA (live backend)', () => {
       .click()
     expect((await documentRefresh).ok()).toBe(true)
 
-    const detailColumns = page.locator('.detail-columns-button')
-    await detailColumns.click()
-    await expect(detailColumns).toHaveAttribute('aria-pressed', 'true')
-    await detailColumns.click()
-    await expect(detailColumns).toHaveAttribute('aria-pressed', 'false')
+    const selection = table.locator('tbody').getByRole('checkbox').first()
+    await selection.check()
+    await expect(selection).toBeChecked()
+    await selection.uncheck()
+    await expect(selection).not.toBeChecked()
 
-    const selection = page.getByRole('button', { name: /^Select$|^Выбрать$/i })
-    await selection.click()
-    await expect(selection).toHaveAttribute('aria-pressed', 'true')
-    await selection.click()
-    await expect(selection).toHaveAttribute('aria-pressed', 'false')
-
-    const sort = page.getByRole('combobox', { name: /Sort|Сортировка/i })
-    const currentSort = await sort.inputValue()
-    const alternateSort = await sort
-      .locator('option')
-      .evaluateAll(
-        (options, selected) =>
-          options
-            .map((option) => (option as HTMLOptionElement).value)
-            .find((value) => value !== selected),
-        currentSort,
-      )
-    expect(alternateSort).toBeTruthy()
-    await sort.selectOption(alternateSort ?? currentSort)
-    await expect(sort).toHaveValue(alternateSort ?? currentSort)
+    const cost = table.getByRole('columnheader', { name: /Cost|Стоимость/ })
+    const direction = await cost.getAttribute('aria-sort')
+    await cost.locator('.pui-data-table__sort').click()
+    expect(await cost.getAttribute('aria-sort')).not.toBe(direction)
+    await expect(page.locator('.pui-data-table__toolbar').getByRole('button')).toHaveCount(0)
     await expectNoErrorState(page)
     expect(failures.browser).toEqual([])
     // This scenario deliberately navigates while dashboard/session polling is
@@ -543,7 +529,7 @@ test.describe('wave-2 visual QA (live backend)', () => {
     await expect(density).toHaveAttribute('aria-pressed', 'true')
     await density.click()
     await expect(density).toHaveAttribute('aria-pressed', 'false')
-    await page.locator('.graph-fit-button').click()
+    await page.getByRole('button', { name: /Fit graph|Вписать граф/i }).click()
     await expect(page.locator('.graph-canvas__runtime canvas').first()).toBeVisible()
     await expectNoErrorState(page)
     expect(failures.browser).toEqual([])

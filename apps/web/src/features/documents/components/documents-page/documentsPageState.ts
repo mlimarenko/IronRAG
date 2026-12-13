@@ -1,17 +1,21 @@
+import type { TFunction } from 'i18next'
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 
+import { getApiProblem } from '@/shared/api'
 import type {
   AsyncOperationDetail,
-  CatalogLibraryResponse,
   DocumentListSortKey,
   DocumentListSortOrder,
   DocumentIndexingFilter,
   DocumentListStatusFilter,
-  WebIngestPattern,
 } from '@/shared/api'
-import type { WebIngestUrlFilter } from '@/shared/api/generated'
-import { gridFacetValue, type GridState } from '@/shared/data-grid'
+import {
+  gridFacetKey,
+  parseGridFilters,
+  serializeGridFilters,
+  type GridState,
+} from '@/shared/data-grid'
 import { useQueuedSearchParams } from '@/shared/hooks/useQueuedSearchParams'
 import {
   isStorageRecord,
@@ -22,9 +26,9 @@ import {
 } from '@/shared/hooks/useTableState'
 import {
   DOCUMENT_GRID_COLUMNS,
+  documentFacetDecoders,
   documentsColumnFilters,
 } from '@/features/documents/model/documentsGrid'
-import { formatWebIngestPatterns } from '@/features/documents/model/webIngestPatterns'
 
 export const PAGE_SIZE_OPTIONS = [25, 50, 100, 200] as const
 export type PageSizeOption = (typeof PAGE_SIZE_OPTIONS)[number]
@@ -36,120 +40,45 @@ export const LIST_POLL_GRACE_MS = 60_000
 export const LIST_POLL_INTERVAL_MS = 2500
 
 export type DocumentsPageTab = 'documents' | 'web'
+export const TERMINAL_RUN_STATES: ReadonlySet<string> = new Set([
+  'completed',
+  'completed_partial',
+  'failed',
+  'canceled',
+])
 
-/// `inflight` and `notready` are the two unions the rest of the product already
-/// counts in: the dashboard sums `processing + queued` for its in-flight row and
-/// everything but `ready` for its not-available card, and the API raises its
-/// lagging-vector and lagging-relation notices from the same in-flight sum.
-/// Those places used to link to a comma-joined list of statuses, which no
-/// filter parsed — the reader landed on the unfiltered list showing every
-/// document, which is not a broken page but is also not the set they clicked,
-/// and it hid the one case worth seeing: a queue that stopped moving, where
-/// every affected document sits in `queued` and none is `processing`.
-///
-/// `vectorgap`, `graphgap` and `graphready` are not statuses at all: those
-/// documents are `ready` by every backend rule, and the complaint is that they
-/// are offered as searchable while holding no chunk vectors, or while their
-/// entities and relations were never extracted. They are the destinations of
-/// the dashboard's indexing notices, and the server resolves each through its
-/// own `indexing` parameter rather than a status value.
-export type DocumentsStatusBucket =
-  | 'all'
-  | 'ready'
-  | 'notready'
-  | 'inflight'
-  | 'vectorgap'
-  | 'graphgap'
-  | 'graphready'
-  | 'processing'
-  | 'queued'
-  | 'paused'
-  | 'pending_materialization'
-  | 'failed'
-  | 'canceled'
-  | 'empty'
+const NOT_READY_STATUSES = [
+  'processing',
+  'queued',
+  'paused',
+  'pending_materialization',
+  'failed',
+  'canceled',
+  'empty',
+] as const satisfies readonly DocumentListStatusFilter[]
 
-/// What each bucket asks the list endpoint for. Most narrow by derived status;
-/// the indexing buckets narrow by an indexing invariant instead, which is why
-/// this maps to a query fragment and not to a status array.
-export type DocumentsListFilter = {
-  status?: DocumentListStatusFilter[]
-  indexing?: DocumentIndexingFilter
-}
+// Dashboard and operations links select the same lifecycle values as the column.
+const LINK_STATUSES = {
+  ready: ['ready'],
+  notready: NOT_READY_STATUSES,
+  inflight: ['processing', 'queued'],
+  ...Object.fromEntries(NOT_READY_STATUSES.map((status) => [status, [status]])),
+} as Readonly<Partial<Record<string, readonly DocumentListStatusFilter[]>>>
 
-const BUCKET_TO_BACKEND: Record<Exclude<DocumentsStatusBucket, 'all'>, DocumentsListFilter> = {
-  ready: { status: ['ready'] },
-  notready: {
-    status: [
-      'processing',
-      'queued',
-      'paused',
-      'pending_materialization',
-      'failed',
-      'canceled',
-      'empty',
-    ],
-  },
-  inflight: { status: ['processing', 'queued'] },
-  vectorgap: { indexing: 'vector_gap' },
-  graphgap: { indexing: 'graph_gap' },
-  graphready: { indexing: 'graph_ready' },
-  processing: { status: ['processing'] },
-  queued: { status: ['queued'] },
-  paused: { status: ['paused'] },
-  pending_materialization: { status: ['pending_materialization'] },
-  failed: { status: ['failed'] },
-  canceled: { status: ['canceled'] },
-  empty: { status: ['empty'] },
-}
+// An indexing notice scopes the list independently of its lifecycle status.
+const INDEXING_FILTERS = {
+  vectorgap: 'vector_gap',
+  graphgap: 'graph_gap',
+  graphready: 'graph_ready',
+} as const satisfies Record<string, DocumentIndexingFilter>
 
-const NO_LIST_FILTER: DocumentsListFilter = {}
+export type IndexingFilterBucket = keyof typeof INDEXING_FILTERS
 
-/// Buckets that stand for a set of the primitive ones rather than a status a
-/// document can be in. They are destinations a counted figure links to, not
-/// filters the reader builds, so the filter row offers them only while one is
-/// selected — see `DocumentList`. The indexing buckets belong here for the same
-/// reason: they are reached from the dashboard, and none of them is a status.
-export const UNION_STATUS_BUCKETS: readonly DocumentsStatusBucket[] = [
-  'notready',
-  'inflight',
-  'vectorgap',
-  'graphgap',
-  'graphready',
-]
-
-/// The buckets resolved by an `indexing` invariant rather than a status. The
-/// set of documents they select is `ready` by every lifecycle rule; what they
-/// share is a missing (or complete) search index.
-const INDEXING_FILTER_BUCKETS = ['vectorgap', 'graphgap', 'graphready'] as const
-export type IndexingFilterBucket = (typeof INDEXING_FILTER_BUCKETS)[number]
-
-export function isIndexingFilterBucket(
-  bucket: DocumentsStatusBucket,
-): bucket is IndexingFilterBucket {
-  return (INDEXING_FILTER_BUCKETS as readonly string[]).includes(bucket)
+function indexingBucketFor(status: string | null): IndexingFilterBucket | null {
+  return status && Object.hasOwn(INDEXING_FILTERS, status) ? (status as IndexingFilterBucket) : null
 }
 
 export type SortValue = `${DocumentListSortKey}:${DocumentListSortOrder}`
-
-const SORT_VALUES: readonly SortValue[] = [
-  'uploaded_at:desc',
-  'uploaded_at:asc',
-  'file_name:asc',
-  'file_name:desc',
-  'file_type:asc',
-  'file_type:desc',
-  'file_size:asc',
-  'file_size:desc',
-  'status:asc',
-  'status:desc',
-  'cost:asc',
-  'cost:desc',
-  'pipeline_time:asc',
-  'pipeline_time:desc',
-  'finished_at:asc',
-  'finished_at:desc',
-]
 
 const SORT_PARTS: Record<
   SortValue,
@@ -171,26 +100,6 @@ const SORT_PARTS: Record<
   'pipeline_time:desc': { sortBy: 'pipeline_time', sortOrder: 'desc' },
   'finished_at:asc': { sortBy: 'finished_at', sortOrder: 'asc' },
   'finished_at:desc': { sortBy: 'finished_at', sortOrder: 'desc' },
-}
-
-type WebIngestFilterSnapshot = {
-  allowPatterns: WebIngestPattern[]
-  blockPatterns: WebIngestPattern[]
-  allowText: string
-  blockText: string
-}
-
-export type WebIngestPolicySnapshot = {
-  crawlFilter: WebIngestFilterSnapshot
-  materializationFilter: WebIngestFilterSnapshot
-}
-
-export type WebIngestPolicyDraft = {
-  libraryId: string
-  crawlAllowText: string
-  crawlBlockText: string
-  materializationAllowText: string
-  materializationBlockText: string
 }
 
 export type UploadQueueItem = {
@@ -216,13 +125,6 @@ export type BulkRerunState = {
 export type DocumentsTableState = {
   pageSize: PageSizeOption
   sort: TableSortState<DocumentListSortKey>
-  /**
-   * Opt-in detail columns (Cost / Pipeline time / Finished). They are real
-   * server columns now — sortable and filterable like the rest — but stay
-   * collapsed by default to keep the table inside laptop widths until the
-   * operator asks for them.
-   */
-  showDetailColumns: boolean
 }
 
 export type UpdateSearchParamState = (updates: Record<string, string | null>) => void
@@ -232,19 +134,7 @@ const DEFAULT_SORT_VALUE: SortValue = 'uploaded_at:desc'
 const DEFAULT_DOCUMENTS_TABLE_STATE: DocumentsTableState = {
   pageSize: DEFAULT_PAGE_SIZE,
   sort: { key: 'uploaded_at', direction: 'desc' },
-  showDetailColumns: false,
 }
-
-const DOCUMENT_SORT_KEYS: readonly DocumentListSortKey[] = [
-  'uploaded_at',
-  'file_name',
-  'file_type',
-  'file_size',
-  'status',
-  'cost',
-  'pipeline_time',
-  'finished_at',
-]
 
 const PAGE_SIZE_OPTION_VALUES = new Set<number>(PAGE_SIZE_OPTIONS)
 
@@ -263,34 +153,11 @@ function parsePageSize(
   return fallback
 }
 
-function parseStatusBucket(value: string | null): DocumentsStatusBucket {
-  if (
-    value === 'ready' ||
-    value === 'notready' ||
-    value === 'inflight' ||
-    value === 'vectorgap' ||
-    value === 'graphgap' ||
-    value === 'graphready' ||
-    value === 'processing' ||
-    value === 'queued' ||
-    value === 'paused' ||
-    value === 'pending_materialization' ||
-    value === 'failed' ||
-    value === 'canceled' ||
-    value === 'empty'
-  ) {
-    return value
-  }
-  return 'all'
-}
-
-const SORT_VALUE_VALUES = new Set<string>(SORT_VALUES)
-
 function parseSortValue(
   raw: string | null | undefined,
   fallback: SortValue = DEFAULT_SORT_VALUE,
 ): SortValue {
-  return SORT_VALUE_VALUES.has(raw ?? '') ? (raw as SortValue) : fallback
+  return raw && Object.hasOwn(SORT_PARTS, raw) ? (raw as SortValue) : fallback
 }
 
 export function splitSortValue(sort: SortValue): {
@@ -318,11 +185,7 @@ function parseDocumentsTableState(raw: unknown): DocumentsTableState {
       PAGE_SIZE_OPTIONS,
       DEFAULT_DOCUMENTS_TABLE_STATE.pageSize,
     ),
-    sort: parseTableSort(record.sort, DOCUMENT_SORT_KEYS, DEFAULT_DOCUMENTS_TABLE_STATE.sort),
-    showDetailColumns:
-      typeof record.showDetailColumns === 'boolean'
-        ? record.showDetailColumns
-        : DEFAULT_DOCUMENTS_TABLE_STATE.showDetailColumns,
+    sort: parseTableSort(record.sort, DOCUMENT_GRID_COLUMNS, DEFAULT_DOCUMENTS_TABLE_STATE.sort),
   }
 }
 
@@ -337,29 +200,6 @@ export function useDocumentsTableState(): [
   })
 }
 
-function toWebIngestFilterSnapshot(
-  filter: WebIngestUrlFilter | undefined,
-): WebIngestFilterSnapshot {
-  const allowPatterns = filter?.allowPatterns ?? []
-  const blockPatterns = filter?.blockPatterns ?? []
-  return {
-    allowPatterns,
-    blockPatterns,
-    allowText: formatWebIngestPatterns(allowPatterns),
-    blockText: formatWebIngestPatterns(blockPatterns),
-  }
-}
-
-export function extractWebIngestPolicy(
-  library: CatalogLibraryResponse | null | undefined,
-): WebIngestPolicySnapshot {
-  const policy = library?.webIngestPolicy
-  return {
-    crawlFilter: toWebIngestFilterSnapshot(policy?.crawlFilter),
-    materializationFilter: toWebIngestFilterSnapshot(policy?.materializationFilter),
-  }
-}
-
 /// What the empty list states. "No documents yet" is the true-empty-library
 /// sentence; a search or a status filter that matched nothing is a different
 /// statement, and an indexing bucket that matched nothing is a third.
@@ -372,14 +212,16 @@ const EMPTY_INDEXING_MESSAGE: Record<IndexingFilterBucket, string> = {
 
 export function documentsEmptyMessageKey({
   searchQuery,
-  statusBucket,
+  indexingBucket,
+  hasColumnFilters,
 }: {
   searchQuery: string
-  statusBucket: DocumentsStatusBucket
+  indexingBucket: IndexingFilterBucket | null
+  hasColumnFilters: boolean
 }): string {
   if (searchQuery) return 'documents.noMatchingDocs'
-  if (isIndexingFilterBucket(statusBucket)) return EMPTY_INDEXING_MESSAGE[statusBucket]
-  if (statusBucket !== 'all') return EMPTY_FILTER_MESSAGE
+  if (hasColumnFilters) return EMPTY_FILTER_MESSAGE
+  if (indexingBucket) return EMPTY_INDEXING_MESSAGE[indexingBucket]
   return 'documents.noDocs'
 }
 
@@ -414,53 +256,55 @@ export function getErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback
 }
 
-const GRID_COLUMN_IDS = new Set<string>(DOCUMENT_GRID_COLUMNS)
-
-/**
- * Only structurally valid typed keys enter UI state. Column-domain values are
- * validated by the API, which rejects an invalid value instead of broadening
- * the requested scope.
- */
-function isValidFilterKey(key: string): boolean {
-  try {
-    gridFacetValue(key)
-    return true
-  } catch {
-    return false
+export function documentEditConflict(error: unknown) {
+  const problem = getApiProblem(error)
+  if (problem?.status === 404) return 'changed'
+  if (problem?.status !== 409) return null
+  switch (problem.code) {
+    case 'conflicting_mutation':
+      return 'busy'
+    case 'visibility_binding_conflict':
+    case 'visibility_intent_required':
+    case 'visibility_intent_superseded':
+    case 'unreadable_document':
+      return 'changed'
+    default:
+      return null
   }
 }
 
-/**
- * Decode the `filters` URL parameter. One JSON object per grid keeps a null
- * bucket, a value containing a comma and a decimal cost's every digit intact —
- * a comma-joined raw encoding would lose all three. Invalid JSON yields no
- * filters; unknown columns and malformed typed keys are ignored.
- */
-export function parseGridFilters(raw: string | null | undefined): GridState['filters'] {
-  if (!raw) return {}
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return {}
+export function reprocessFailureReason(code: string | null | undefined, t: TFunction) {
+  switch (code) {
+    case 'source_unavailable':
+    case 'missing_stored_source':
+    case 'stored_source_unavailable':
+      return t('documents.reprocessSourceUnavailable')
+    case 'visibility_intent_required':
+      return t('documents.reprocessPublicationRequired')
+    case 'visibility_intent_superseded':
+    case 'visibility_binding_conflict':
+    case 'stale_revision':
+    case 'publication_withheld':
+      return t('documents.reprocessVersionChanged')
+    case 'conflicting_mutation':
+      return t('documents.reprocessAlreadyRunning')
+    case 'batch_timeout':
+    case 'batch_worker_aborted':
+    case 'children_unconfirmed':
+      return t('documents.bulkReprocessUnconfirmed')
+    default:
+      return undefined
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-  const filters: GridState['filters'] = {}
-  for (const [columnId, keys] of Object.entries(parsed as Record<string, unknown>)) {
-    if (!GRID_COLUMN_IDS.has(columnId) || !Array.isArray(keys)) continue
-    const valid = keys.filter(
-      (key): key is string => typeof key === 'string' && isValidFilterKey(key),
-    )
-    if (valid.length > 0) filters[columnId] = valid
+}
+
+function gridFiltersFromRoute(params: URLSearchParams): GridState['filters'] {
+  const filters = parseGridFilters(params.get('filters'), documentFacetDecoders)
+  const status = params.get('status')
+  if (!filters.status?.length && status && Object.hasOwn(LINK_STATUSES, status)) {
+    const values = LINK_STATUSES[status]
+    if (values) filters.status = values.map(gridFacetKey)
   }
   return filters
-}
-
-/** Encode the grid filters for the URL; null when nothing is selected. */
-export function serializeGridFilters(filters: GridState['filters']): string | null {
-  const entries = Object.entries(filters).filter(([, keys]) => keys.length > 0)
-  if (entries.length === 0) return null
-  return JSON.stringify(Object.fromEntries(entries))
 }
 
 /** Encode a server snapshot instant for the URL, or null. */
@@ -470,19 +314,24 @@ function serializeSnapshotAt(snapshotAt: string | null | undefined): string | nu
 
 function gridStateFor({
   searchQuery,
+  sortParam,
   sortValue,
   filters,
   pageSize,
 }: {
   searchQuery: string
+  sortParam: string | null
   sortValue: SortValue
   filters: GridState['filters']
   pageSize: PageSizeOption
 }): GridState {
   const parts = splitSortValue(sortValue)
+  // The server's default order is not a user-selected sort. Clearing an
+  // explicit descending sort must leave the header ready to sort ascending.
+  const hasSelectedSort = sortParam === sortValue || sortValue !== DEFAULT_SORT_VALUE
   return {
     search: searchQuery,
-    sort: { columnId: parts.sortBy, direction: parts.sortOrder },
+    sort: hasSelectedSort ? { columnId: parts.sortBy, direction: parts.sortOrder } : null,
     filters,
     // Cursor pagination has no page number; the grid keeps one for the local
     // mode it never uses here. Every scope change resets the cursor stack.
@@ -515,18 +364,13 @@ export function useDocumentsPageUrlState({
     (libraryId !== null && scope.libraryId !== null && libraryId !== scope.libraryId) ||
     scope.previousScopeSearch === searchParams.toString()
   const searchQuery = searchParams.get('q') ?? ''
-  const sortValue = parseSortValue(
-    searchParams.get('sort'),
-    sortPreferenceToSortValue(tableState.sort),
-  )
+  const sortParam = searchParams.get('sort')
+  const sortValue = parseSortValue(sortParam, sortPreferenceToSortValue(tableState.sort))
   const selectedDocumentId = libraryChanged ? null : searchParams.get('documentId')
-  const statusBucket = parseStatusBucket(searchParams.get('status'))
+  const indexingBucket = indexingBucketFor(searchParams.get('status'))
+  const indexing = indexingBucket ? INDEXING_FILTERS[indexingBucket] : undefined
   const pageSize = parsePageSize(searchParams.get('pageSize'), tableState.pageSize)
-  const listFilter = useMemo(
-    () => (statusBucket === 'all' ? NO_LIST_FILTER : BUCKET_TO_BACKEND[statusBucket]),
-    [statusBucket],
-  )
-  const filters = useMemo(() => parseGridFilters(searchParams.get('filters')), [searchParams])
+  const filters = useMemo(() => gridFiltersFromRoute(searchParams), [searchParams])
   const durationPinned = Boolean(filters.pipeline_time?.length)
   // Suppress the previous library clock before queries run in the new scope.
   // Initial context hydration is not a scope change: a reload retains its pin.
@@ -541,6 +385,7 @@ export function useDocumentsPageUrlState({
       update:
         | Record<string, string | null>
         | ((params: URLSearchParams) => Record<string, string | null>),
+      options?: { replace?: boolean },
     ) => {
       // An upload/selection callback from an unmounted library cannot rewrite
       // the URL owned by the newly selected scope.
@@ -565,7 +410,7 @@ export function useDocumentsPageUrlState({
           else next.set(key, value)
         }
         return next
-      })
+      }, options)
     },
     [libraryId, scope, setSearchParams, setTableState],
   )
@@ -577,8 +422,8 @@ export function useDocumentsPageUrlState({
   }, [durationPinned, libraryChanged, updateSearchParamState])
 
   const gridState = useMemo(
-    () => gridStateFor({ searchQuery, sortValue, filters, pageSize }),
-    [searchQuery, sortValue, filters, pageSize],
+    () => gridStateFor({ searchQuery, sortParam, sortValue, filters, pageSize }),
+    [searchQuery, sortParam, sortValue, filters, pageSize],
   )
   const columnFilters = useMemo(() => documentsColumnFilters(filters), [filters])
   const filtersKey = useMemo(() => serializeGridFilters(filters) ?? '', [filters])
@@ -593,16 +438,18 @@ export function useDocumentsPageUrlState({
   const applyGridState = useCallback(
     (update: SetStateAction<GridState>) => {
       updateSearchParamState((params) => {
+        const currentSortParam = params.get('sort')
         const next =
           typeof update === 'function'
             ? update(
                 gridStateFor({
                   searchQuery: params.get('q') ?? '',
+                  sortParam: currentSortParam,
                   sortValue: parseSortValue(
-                    params.get('sort'),
+                    currentSortParam,
                     sortPreferenceToSortValue(tableState.sort),
                   ),
-                  filters: parseGridFilters(params.get('filters')),
+                  filters: gridFiltersFromRoute(params),
                   pageSize: parsePageSize(params.get('pageSize'), tableState.pageSize),
                 }),
               )
@@ -611,6 +458,7 @@ export function useDocumentsPageUrlState({
           q: next.search,
           sort: next.sort ? `${next.sort.columnId}:${next.sort.direction}` : null,
           filters: serializeGridFilters(next.filters),
+          status: indexingBucketFor(params.get('status')),
           pageSize: String(next.pageSize),
           documentId: null,
           snapshotAt: next.filters.pipeline_time?.length
@@ -628,39 +476,30 @@ export function useDocumentsPageUrlState({
     filters,
     filtersKey,
     gridState,
-    listFilter,
+    indexing,
+    indexingBucket,
     pageSize,
     searchQuery,
     selectedDocumentId,
     snapshotAt,
     sortValue,
-    statusBucket,
+    tab: searchParams.get('tab') === 'web' ? ('web' as const) : ('documents' as const),
     updateSearchParamState,
   }
 }
 
-/**
- * Is this library genuinely empty, as opposed to still loading, broken, or
- * merely filtered down to nothing?
- *
- * The empty state offers an upload button, so getting this wrong tells an
- * operator whose search matched nothing that their library has no documents at
- * all. Every clause is load-bearing: a failed first page must not read as
- * empty, a queued upload means content is on its way, and a status bucket or
- * search term narrowing the list to zero is a filter result, not emptiness.
- */
 export function isLibraryEmpty(
   signals: Readonly<{
     loading: boolean
     loadFailed: boolean
     searchQuery: string
-    statusBucket: DocumentsStatusBucket
+    hasFilters: boolean
     totalCount: number | null
     loadedCount: number
   }>,
 ): boolean {
   if (signals.loading || signals.loadFailed) return false
-  if (signals.searchQuery || signals.statusBucket !== 'all') return false
+  if (signals.searchQuery || signals.hasFilters) return false
   return signals.totalCount === 0 && signals.loadedCount === 0
 }
 

@@ -4,7 +4,7 @@
 use ironrag_contracts::assistant::semantic_verification::{
     SEMANTIC_VERIFICATION_PROTOCOL_VERSION, SemanticAnswerUnit, SemanticFailureCode,
     SemanticNotRunReason, SemanticSourceEntry, SemanticVerificationOutcome,
-    SemanticVerificationReport,
+    SemanticVerificationReport, SemanticWordCount,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -39,6 +39,8 @@ pub(crate) use policy::{
 mod integration_tests;
 mod provider;
 mod response;
+pub(super) mod word_count;
+pub(crate) use word_count::has_checked_counts;
 #[cfg(test)]
 mod tests;
 
@@ -83,6 +85,7 @@ pub(crate) struct PreparedSemanticVerification {
     manifest_sha256: String,
     units: Vec<SemanticAnswerUnit>,
     sources: Vec<SemanticSourceEntry>,
+    word_counts: Vec<SemanticWordCount>,
     passages: Vec<PreparedPassage>,
 }
 
@@ -152,7 +155,7 @@ impl PreparedSemanticVerification {
                     .collect(),
             })
             .collect();
-        serde_json::json!({
+        let mut request = serde_json::json!({
             "protocolVersion": SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
             "questionSha256": self.question_sha256,
             "checkedAnswerSha256": self.answer_sha256,
@@ -160,7 +163,11 @@ impl PreparedSemanticVerification {
             "question": self.question,
             "units": self.units,
             "sources": sources,
-        })
+        });
+        if !self.word_counts.is_empty() {
+            request["wordCounts"] = serde_json::json!(word_count::provider_entries(self));
+        }
+        request
     }
 
     pub(crate) fn not_run(
@@ -194,6 +201,7 @@ impl PreparedSemanticVerification {
             evidence_manifest_sha256: self.manifest_sha256.clone(),
             answer_units: self.units.clone(),
             sources: self.sources.clone(),
+            word_counts: self.word_counts.clone(),
             elapsed_ms,
             provider_call_id,
             preparation_limit: None,

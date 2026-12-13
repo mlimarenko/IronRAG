@@ -106,6 +106,15 @@ impl ProviderFailure {
         }
     }
 
+    #[must_use]
+    pub fn request_rejected(message: impl Into<String>) -> Self {
+        Self {
+            kind: ProviderFailureKind::RequestRejected,
+            message: message.into(),
+            detail_redacted: None,
+        }
+    }
+
     /// Snapshot for a refusal the caller can describe but did not receive as a
     /// typed admission error. The refusal token is intentionally absent: this
     /// constructor cannot invent one.

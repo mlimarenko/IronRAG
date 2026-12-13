@@ -3,6 +3,7 @@
 // and the current URL opts into browser mocks.
 
 import { setupWorker } from 'msw/browser'
+import { HttpNetworkFrame } from 'msw/experimental'
 import { handlers } from './handlers'
 import { createBrowserMockHandlers } from './e2e'
 
@@ -14,10 +15,13 @@ export async function startBrowserMocks() {
     serviceWorker: {
       url: '/mockServiceWorker.js',
     },
-    onUnhandledRequest(request, print) {
+    onUnhandledFrame({ frame }) {
+      if (!(frame instanceof HttpNetworkFrame)) return
+
+      const { request } = frame.data
       const { pathname } = new URL(request.url)
       if (pathname.startsWith('/v1/')) {
-        print.error()
+        throw new Error(`Missing browser mock for ${request.method} ${pathname}`)
       }
     },
   })

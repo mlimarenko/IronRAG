@@ -3,7 +3,14 @@ use std::collections::BTreeSet;
 use unicode_normalization::UnicodeNormalization;
 
 pub(crate) fn normalized_alnum_tokens(value: &str, min_chars: usize) -> BTreeSet<String> {
-    normalized_alnum_token_sequence(value, min_chars).into_iter().collect()
+    let mut tokens = BTreeSet::new();
+    visit_normalized_alnum_tokens(value, |token| {
+        if token.chars().count() >= min_chars && !tokens.contains(token) {
+            tokens.insert(token.to_owned());
+        }
+        true
+    });
+    tokens
 }
 
 /// Returns the text found between each matching pair of backticks in
@@ -40,31 +47,35 @@ pub(crate) fn normalized_alnum_token_sequence_by(
 ) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut flush_token = |current: &mut String, tokens: &mut Vec<String>| {
-        if max_tokens.is_some_and(|limit| tokens.len() >= limit) {
-            current.clear();
-            return;
-        }
-        let token = current.trim().to_string();
-        current.clear();
-        if !accept_token(&token) {
-            return;
-        }
-        if seen.insert(token.clone()) {
+    if max_tokens == Some(0) {
+        return tokens;
+    }
+
+    visit_normalized_alnum_tokens(value, |token| {
+        if accept_token(token) && !seen.contains(token) {
+            let token = token.to_owned();
+            seen.insert(token.clone());
             tokens.push(token);
         }
-    };
+        max_tokens.is_none_or(|limit| tokens.len() < limit)
+    });
+    tokens
+}
+
+fn visit_normalized_alnum_tokens(value: &str, mut visit: impl FnMut(&str) -> bool) {
+    let mut current = String::new();
 
     for ch in value.nfkc().flat_map(char::to_lowercase) {
         if ch.is_alphanumeric() {
             current.push(ch);
         } else {
-            flush_token(&mut current, &mut tokens);
+            if !visit(current.trim()) {
+                return;
+            }
+            current.clear();
         }
     }
-    flush_token(&mut current, &mut tokens);
-    tokens
+    visit(current.trim());
 }
 
 pub(crate) fn literal_wildcard_prefixes(value: &str, min_alnum_chars: usize) -> Vec<String> {
@@ -101,7 +112,25 @@ const fn is_literal_wildcard_prefix_separator(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::literal_wildcard_prefixes;
+    use super::{
+        literal_wildcard_prefixes, normalized_alnum_token_sequence_by, normalized_alnum_tokens,
+    };
+
+    #[test]
+    fn token_set_normalizes_unicode_and_deduplicates_before_returning() {
+        let tokens = normalized_alnum_tokens("Ｆｏｏ, CAFÉ cafe\u{301}; ИМЯ имя ①", 2);
+        assert_eq!(tokens.into_iter().collect::<Vec<_>>(), ["café", "foo", "имя"]);
+    }
+
+    #[test]
+    fn limited_token_sequence_keeps_first_occurrence_order_after_filtering() {
+        let tokens = normalized_alnum_token_sequence_by(
+            "№ ① ИМЯ имя café CAFÉ later",
+            |token| token.chars().count() > 2,
+            Some(2),
+        );
+        assert_eq!(tokens, ["имя", "café"]);
+    }
 
     #[test]
     fn wildcard_prefixes_keep_structural_prefixes_without_language_lists() {

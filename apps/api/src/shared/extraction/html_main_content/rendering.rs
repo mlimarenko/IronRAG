@@ -34,47 +34,6 @@ pub(super) fn parse_selector(query: &str) -> Option<Selector> {
     Selector::parse(query).ok()
 }
 
-/// Product root/visibility policy only; Xberg owns conversion to searchable text.
-pub(super) fn selected_html(root: ElementRef<'_>) -> String {
-    fn escape(value: &str) -> String {
-        value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-    }
-    fn visit(element: ElementRef<'_>, output: &mut String) {
-        let tag = element.value().name();
-        if is_ignored_tag(tag)
-            || element_or_ancestor_hidden(element)
-            || matches!(tag, "img" | "picture")
-        {
-            return;
-        }
-        output.push('<');
-        output.push_str(tag);
-        for (name, value) in element.value().attrs() {
-            output.push(' ');
-            output.push_str(name);
-            output.push_str("=\"");
-            output.push_str(&escape(value));
-            output.push('"');
-        }
-        output.push('>');
-        for child in element.children() {
-            if let Some(text) = child.value().as_text() {
-                if is_template_literal_container(tag) || !is_template_dominated_text(text) {
-                    output.push_str(&escape(text));
-                }
-            } else if let Some(child) = ElementRef::wrap(child) {
-                visit(child, output);
-            }
-        }
-        output.push_str("</");
-        output.push_str(tag);
-        output.push('>');
-    }
-    let mut output = String::new();
-    visit(root, &mut output);
-    output
-}
-
 pub(super) fn media_blocks(root: ElementRef<'_>) -> Vec<String> {
     fn visit(element: ElementRef<'_>, blocks: &mut Vec<String>) {
         if is_ignored_tag(element.value().name()) || element_or_ancestor_hidden(element) {
@@ -114,21 +73,13 @@ pub(super) fn direct_child_elements(element: ElementRef<'_>) -> Vec<ElementRef<'
     element.children().filter_map(ElementRef::wrap).collect()
 }
 
+pub(super) const NON_CONTENT_TAGS: &[&str] = &[
+    "script", "style", "noscript", "template", "nav", "footer", "header", "aside", "form",
+    "iframe", "svg",
+];
+
 pub(super) fn is_ignored_tag(tag_name: &str) -> bool {
-    matches!(
-        tag_name,
-        "script"
-            | "style"
-            | "noscript"
-            | "template"
-            | "nav"
-            | "footer"
-            | "header"
-            | "aside"
-            | "form"
-            | "iframe"
-            | "svg"
-    )
+    NON_CONTENT_TAGS.contains(&tag_name)
 }
 
 fn content_root_score(element: ElementRef<'_>) -> usize {
@@ -189,11 +140,11 @@ fn visible_text_node_value(value: &str, preserve_template_syntax: bool) -> Optio
     Some(value.to_string())
 }
 
-fn is_template_literal_container(tag_name: &str) -> bool {
+pub(super) fn is_template_literal_container(tag_name: &str) -> bool {
     matches!(tag_name, "code" | "kbd" | "pre" | "samp")
 }
 
-fn is_template_dominated_text(value: &str) -> bool {
+pub(super) fn is_template_dominated_text(value: &str) -> bool {
     let spans = double_brace_template_spans(value);
     if spans.is_empty() {
         return false;

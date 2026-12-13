@@ -1,15 +1,17 @@
-import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { TFunction } from 'i18next'
-import { toast } from 'sonner'
 
 import {
   queries,
   documentListQuery,
+  type documentsApi,
+  getApiProblem,
+  unwrap,
   type DocumentColumnFilters,
-  type DocumentListPageResponse,
+  type DocumentIndexingFilter,
 } from '@/shared/api'
-import type { ListContentDocumentsData } from '@/shared/api/generated'
+import { Content, type ListContentDocumentsData } from '@/shared/api/generated'
 import type { DocumentItem, Library, Locale, Workspace } from '@/shared/types'
 import { mapListItem } from '@/features/documents/model/documentAdapter'
 import {
@@ -18,23 +20,24 @@ import {
 } from '@/features/documents/model/documentsSearch'
 
 import {
-  extractWebIngestPolicy,
   getErrorMessage,
   LIST_POLL_INTERVAL_MS,
+  TERMINAL_RUN_STATES,
   parseCost,
   splitSortValue,
-  type DocumentsListFilter,
-  type DocumentsStatusBucket,
   type PageSizeOption,
   type SortValue,
   type UpdateSearchParamState,
 } from './documentsPageState'
 import {
   buildPaginationState,
+  directPageTargets,
+  DOCUMENT_CURSOR_PAGE_LIMIT,
   isInvalidCursorError,
-  useCursorStack,
+  useCursorPages,
   useDebouncedSearch,
   useListPollGrace,
+  type PageCursorList,
 } from './documentsQueryState'
 import { useDocumentFacets } from './useDocumentFacets'
 import { useInspectorQueries } from './useInspectorQueries'
@@ -57,29 +60,18 @@ export function costSummaryPollInterval(query: {
 type UseDocumentsQueriesInput = {
   activeLibrary: Library | null
   activeWorkspace: Workspace | null
+  webTabActive: boolean
   locale: Locale
   pageSize: PageSizeOption
   searchQuery: string
   selectedDocumentId: string | null
   sortValue: SortValue
-  listFilter: DocumentsListFilter
-  statusBucket: DocumentsStatusBucket
+  indexing: DocumentIndexingFilter | undefined
   columnFilters: DocumentColumnFilters | undefined
   filtersKey: string
   snapshotAt: string | null
   t: TFunction
   updateSearchParamState: UpdateSearchParamState
-}
-
-function isListContentDocumentsQueryKey(queryKey: readonly unknown[]): boolean {
-  const [params] = queryKey
-  const candidate = params as { _id?: unknown; _infinite?: unknown } | null
-  return (
-    !!candidate &&
-    typeof candidate === 'object' &&
-    candidate._id === 'listContentDocuments' &&
-    candidate._infinite !== true
-  )
 }
 
 export interface DocumentListQueryInput {
@@ -88,8 +80,55 @@ export interface DocumentListQueryInput {
   sortValue: SortValue
   derivation: DocumentSearchDerivation
   columnFilters: DocumentColumnFilters | undefined
-  listFilter: DocumentsListFilter
+  indexing: DocumentIndexingFilter | undefined
   snapshotAt: string | null
+  includeTotal?: boolean
+}
+
+type DocumentListRequest = Parameters<typeof documentsApi.list>[0]
+
+/**
+ * Outcome of the one bounded interval read a direct page jump makes. The caller
+ * must separate a missing page from a temporary failure: only the latter is a
+ * visible error, while a 400 or a null continuation reconciles the chain.
+ */
+type SpanFetchResult =
+  | { kind: 'cursor'; cursor: string }
+  | { kind: 'end' }
+  | { kind: 'invalid-cursor' }
+  | { kind: 'failed'; error: unknown }
+  | { kind: 'aborted' }
+
+/**
+ * The scoped request fields, without the library path. The list, a direct page
+ * jump and any other cursor walk share it, so a jump cannot carry a different
+ * sort, filter or snapshot than the page it started from.
+ */
+export function buildDocumentListParams({
+  cursor,
+  pageSize,
+  sortValue,
+  derivation,
+  columnFilters,
+  indexing,
+  snapshotAt,
+  includeTotal = true,
+}: DocumentListQueryInput): Omit<DocumentListRequest, 'libraryId'> {
+  const { sortBy, sortOrder } = splitSortValue(sortValue)
+  return {
+    limit: pageSize,
+    sortBy,
+    sortOrder,
+    includeTotal,
+    ...(cursor ? { cursor } : {}),
+    ...(derivation.search ? { search: derivation.search } : {}),
+    searchStatus: derivation.searchStatus,
+    ...(derivation.normalizedSearch ? { normalizedSearch: derivation.normalizedSearch } : {}),
+    ...(derivation.searchRanges ? { searchRanges: derivation.searchRanges } : {}),
+    ...(columnFilters ? { columnFilters } : {}),
+    ...(snapshotAt ? { snapshotAt } : {}),
+    ...(indexing ? { indexing } : {}),
+  }
 }
 
 /**
@@ -98,66 +137,82 @@ export interface DocumentListQueryInput {
  * arrives as `sortBy: 'cost'` on every page, not as a page-scoped reorder — and
  * so the hook cannot drift from what it claims to send.
  */
-export function buildDocumentListQuery({
-  cursor,
-  pageSize,
-  sortValue,
-  derivation,
-  columnFilters,
-  listFilter,
-  snapshotAt,
-}: DocumentListQueryInput): DocumentListQuery {
-  const { sortBy, sortOrder } = splitSortValue(sortValue)
-  return documentListQuery({
-    limit: pageSize,
-    sortBy,
-    sortOrder,
-    includeTotal: true,
-    ...(cursor ? { cursor } : {}),
-    ...(derivation.search ? { search: derivation.search } : {}),
-    searchStatus: derivation.searchStatus,
-    ...(derivation.normalizedSearch ? { normalizedSearch: derivation.normalizedSearch } : {}),
-    ...(derivation.searchRanges ? { searchRanges: derivation.searchRanges } : {}),
-    ...(columnFilters ? { columnFilters } : {}),
-    ...(snapshotAt ? { snapshotAt } : {}),
-    ...listFilter,
-  })
+export function buildDocumentListQuery(input: DocumentListQueryInput): DocumentListQuery {
+  return documentListQuery(buildDocumentListParams(input))
 }
 
 export function useDocumentsQueries({
   activeLibrary,
   activeWorkspace,
+  webTabActive,
   locale,
   pageSize,
   searchQuery,
   selectedDocumentId,
   sortValue,
-  listFilter,
-  statusBucket,
+  indexing,
   columnFilters,
   filtersKey,
   snapshotAt,
   t,
   updateSearchParamState,
 }: UseDocumentsQueriesInput) {
-  const queryClient = useQueryClient()
   const activeLibraryId = activeLibrary?.id ?? null
   const [selectedDocSnapshot, setSelectedDocSnapshot] = useState<DocumentItem | null>(null)
+  const [navigating, setNavigating] = useState(false)
+  const [navigationFailure, setNavigationFailure] = useState<{
+    cursors: PageCursorList
+    currentPage: number
+    target: number
+    message: string
+  } | null>(null)
+  const [actualizeVersion, setActualizeVersion] = useState(0)
+  const navigationAbortRef = useRef<AbortController | null>(null)
+  const navigationGenerationRef = useRef(0)
+  const previousTotalRef = useRef<number | null>(null)
   const debouncedSearch = useDebouncedSearch(searchQuery)
-  const { cursorStack, setCursorStack } = useCursorStack({
+  const { cursorScopeKey, currentPage, pageCursors, setCursorPages } = useCursorPages({
     activeLibraryId,
     debouncedSearch,
     filtersKey,
     pageSize,
     snapshotAt,
     sortValue,
-    statusBucket,
+    indexing,
+    locale,
   })
   const { activateListPollGrace, shouldPoll } = useListPollGrace()
 
   const listQueryRefetchRef = useRef<(() => Promise<unknown>) | null>(null)
-  const aggregatesQueryRefetchRef = useRef<(() => Promise<unknown>) | null>(null)
-  const activeCursor = cursorStack[cursorStack.length - 1] ?? null
+  const cursorScopeKeyRef = useRef(cursorScopeKey)
+  useEffect(() => {
+    cursorScopeKeyRef.current = cursorScopeKey
+  }, [cursorScopeKey])
+  /**
+   * One generation owns one navigation. A newer request aborts the older
+   * interval read and the older generation may no longer write page state.
+   */
+  const cancelPageNavigation = useCallback(() => {
+    navigationAbortRef.current?.abort()
+    navigationAbortRef.current = null
+    navigationGenerationRef.current += 1
+    setNavigating(false)
+  }, [])
+  const resetCursorChain = useCallback(() => {
+    cancelPageNavigation()
+    setNavigationFailure(null)
+    setCursorPages({ cursors: [null], currentPage: 1 })
+  }, [cancelPageNavigation, setCursorPages])
+  const activeCursor = pageCursors[currentPage - 1] ?? null
+  /**
+   * A failure belongs to the exact chain and page it was raised on. Any reset
+   * replaces the cursor array, so an obsolete error disappears without an
+   * effect writing state.
+   */
+  const activeNavigationFailure =
+    navigationFailure?.cursors === pageCursors && navigationFailure.currentPage === currentPage
+      ? navigationFailure
+      : null
   const { sortBy, sortOrder } = splitSortValue(sortValue)
   // One derivation owns the literal search, the derived-status buckets whose
   // localized label matches it and the Intl-normalized spelling. No caller
@@ -190,28 +245,10 @@ export function useDocumentsQueries({
         sortValue,
         derivation,
         columnFilters,
-        listFilter,
+        indexing,
         snapshotAt,
       }),
-    [activeCursor, columnFilters, derivation, listFilter, pageSize, snapshotAt, sortValue],
-  )
-  // Deliberately without the bucket filter: `totalCount` and `statusCounts`
-  // are the per-bucket chip numbers, so they have to be the whole library
-  // within the current grid filters and derived search. The exclusive bucket
-  // (status OR indexing) is self-excluded: these are counts for switching the
-  // bucket, not an aggregate of the current indexing subset.
-  const aggregateQueryParameters = useMemo(
-    () =>
-      buildDocumentListQuery({
-        cursor: null,
-        pageSize: 1,
-        derivation,
-        columnFilters,
-        snapshotAt,
-        sortValue,
-        listFilter: {},
-      }),
-    [columnFilters, derivation, snapshotAt, sortValue],
+    [activeCursor, columnFilters, derivation, indexing, pageSize, snapshotAt, sortValue],
   )
   const listQuery = useQuery({
     ...queries.listContentDocumentsOptions({
@@ -233,12 +270,18 @@ export function useDocumentsQueries({
     refetchIntervalInBackground: false,
   })
   useEffect(() => {
+    navigationAbortRef.current?.abort()
+    navigationAbortRef.current = null
+  }, [cursorScopeKey])
+  useEffect(() => {
     if (!isInvalidCursorError(listQuery.error, activeCursor)) return
-    setCursorStack([null])
-  }, [activeCursor, listQuery.error, setCursorStack])
+    navigationAbortRef.current?.abort()
+    navigationAbortRef.current = null
+    setCursorPages(() => ({ cursors: [null], currentPage: 1 }))
+  }, [activeCursor, listQuery.error, setCursorPages])
   // A cost-dependent read (cost sort, or a cost column filter) that meets a
   // reconciling rollup returns an explicit pending page with no continuation.
-  // Drop the cost cursor stack so the very next page is a first page; the
+  // Drop the cost cursor chain so the very next page is a first page; the
   // pinned snapshot clock in the URL is untouched, so duration semantics keep
   // their instant. The summary poll (10s, reconciling only) then brings the
   // page back when the rollup turns current.
@@ -249,33 +292,56 @@ export function useDocumentsQueries({
   const scopePending = listQuery.data?.scopePending === true && !listQuery.isPlaceholderData
   useEffect(() => {
     if (!scopePending) return
-    if (cursorStack.length > 1) setCursorStack([null])
-  }, [scopePending, cursorStack.length, setCursorStack])
+    if (currentPage <= 1) return
+    navigationAbortRef.current?.abort()
+    navigationAbortRef.current = null
+    setCursorPages(() => ({ cursors: [null], currentPage: 1 }))
+  }, [currentPage, scopePending, setCursorPages])
+  /**
+   * Record the cursor this page was opened with and the real `nextCursor` the
+   * server returned. When the continuation changes, every later page was
+   * derived from the previous chain and is no longer valid, so it is dropped.
+   * A null continuation is recorded as "unknown", never as a cursor token.
+   */
+  useEffect(() => {
+    if (listQuery.isPlaceholderData || scopePending || !listQuery.data) return
+    const nextCursor = listQuery.data.nextCursor ?? null
+    setCursorPages((prev) => {
+      const stored = nextCursor ?? undefined
+      const sameNext = prev.cursors[prev.currentPage] === stored
+      if (prev.cursors[prev.currentPage - 1] === activeCursor && sameNext) {
+        return prev
+      }
+      const cursors = [...prev.cursors]
+      cursors[prev.currentPage - 1] = activeCursor
+      if (!sameNext || stored === undefined) cursors.length = prev.currentPage
+      if (stored !== undefined) cursors[prev.currentPage] = stored
+      return { cursors, currentPage: prev.currentPage }
+    })
+  }, [activeCursor, listQuery.data, listQuery.isPlaceholderData, scopePending, setCursorPages])
   useEffect(() => {
     if (!listQuery.isPlaceholderData) adoptSnapshot(listQuery.data?.snapshotAt ?? null)
   }, [adoptSnapshot, listQuery.data?.snapshotAt, listQuery.isPlaceholderData, listQueryParameters])
-  const aggregatesQuery = useQuery({
-    ...queries.listContentDocumentsOptions({
-      path: { libraryId: activeLibraryId ?? '' },
-      query: aggregateQueryParameters,
-    }),
-    enabled: !!activeLibraryId,
-    staleTime: 5_000,
-    refetchInterval: (q) =>
-      q.state.data?.costRollupFreshness === 'reconciling' ? COST_RECONCILE_POLL_INTERVAL_MS : false,
-  })
   useEffect(() => {
     listQueryRefetchRef.current = listQuery.refetch
-    aggregatesQueryRefetchRef.current = aggregatesQuery.refetch
-  }, [aggregatesQuery.refetch, listQuery.refetch])
+  }, [listQuery.refetch])
+  /**
+   * A rejected cursor or an interval without a continuation reconciles the
+   * chain from the first page; this re-read makes that first page describe the
+   * list as it is now, even when the current page did not change.
+   */
+  useEffect(() => {
+    if (actualizeVersion === 0) return
+    void listQueryRefetchRef.current?.()
+  }, [actualizeVersion])
 
   const loadFirstPage = useCallback(async () => {
     // A manual refresh may start a new clock; the pin exists to keep an
     // in-progress filtered chain stable, not to freeze a stale instant.
     updateSearchParamState({ snapshotAt: null })
-    setCursorStack([null])
-    await Promise.all([listQueryRefetchRef.current?.(), aggregatesQueryRefetchRef.current?.()])
-  }, [setCursorStack, updateSearchParamState])
+    resetCursorChain()
+    await listQueryRefetchRef.current?.()
+  }, [resetCursorChain, updateSearchParamState])
 
   const facetScope = useMemo(
     () => ({
@@ -284,12 +350,11 @@ export function useDocumentsQueries({
       searchStatus: derivation.searchStatus,
       normalizedSearch: derivation.normalizedSearch,
       searchRanges: derivation.searchRanges,
-      status: listFilter.status,
-      indexing: listFilter.indexing,
+      indexing,
       ids: undefined,
       snapshotAt,
     }),
-    [columnFilters, derivation, listFilter.indexing, listFilter.status, snapshotAt],
+    [columnFilters, derivation, indexing, snapshotAt],
   )
   const { serverFacets } = useDocumentFacets({
     libraryId: activeLibraryId,
@@ -300,17 +365,6 @@ export function useDocumentsQueries({
     t,
   })
 
-  const libraryPolicyQuery = useQuery({
-    ...queries.getCatalogLibraryOptions({
-      path: { libraryId: activeLibraryId ?? '' },
-    }),
-    enabled: !!activeLibraryId,
-    staleTime: 60_000,
-  })
-  const loadedWebIngestPolicy = useMemo(
-    () => extractWebIngestPolicy(libraryPolicyQuery.data),
-    [libraryPolicyQuery.data],
-  )
   const libraryCostQuery = useQuery({
     ...queries.getLibraryCostSummaryOptions({
       path: { libraryId: activeLibraryId ?? '' },
@@ -334,8 +388,12 @@ export function useDocumentsQueries({
     ...queries.listContentWebIngestRunsOptions({
       query: { libraryId: activeLibraryId ?? '', limit: 50 },
     }),
-    enabled: !!activeLibraryId,
+    enabled: !!activeLibraryId && webTabActive,
     staleTime: 0,
+    refetchInterval: ({ state }) =>
+      !state.error && state.data?.some((run) => !TERMINAL_RUN_STATES.has(run.runState))
+        ? LIST_POLL_INTERVAL_MS
+        : false,
   })
   const { refetch: refetchWebRuns } = webRunsQuery
   const refreshWebRuns = useCallback(async () => {
@@ -398,33 +456,6 @@ export function useDocumentsQueries({
     },
     [updateSearchParamState],
   )
-  const updateDocumentHintLocally = useCallback(
-    (documentId: string, documentHint: string | null) => {
-      const normalizedDocumentHint = documentHint?.trim() || undefined
-      setSelectedDocSnapshot((snapshot) =>
-        snapshot?.id === documentId
-          ? { ...snapshot, documentHint: normalizedDocumentHint }
-          : snapshot,
-      )
-      queryClient.setQueriesData<DocumentListPageResponse>(
-        {
-          predicate: (query) => isListContentDocumentsQueryKey(query.queryKey),
-        },
-        (page) =>
-          page
-            ? {
-                ...page,
-                items: page.items.map((item) =>
-                  item.id === documentId
-                    ? { ...item, documentHint: normalizedDocumentHint ?? null }
-                    : item,
-                ),
-              }
-            : page,
-      )
-    },
-    [queryClient],
-  )
   const clearSelectedDoc = useCallback(() => {
     setSelectedDocSnapshot(null)
     updateSearchParamState({ documentId: null })
@@ -433,48 +464,226 @@ export function useDocumentsQueries({
     (error: unknown, fallback: string) => getErrorMessage(error, fallback),
     [],
   )
-  const fetchLibraryWebIngestPolicy = useCallback(
-    async (libraryId: string) => {
+  const filteredTotal = listQuery.data?.totalCount ?? null
+  const pageCount =
+    filteredTotal != null && filteredTotal > 0
+      ? Math.max(1, Math.ceil(filteredTotal / pageSize))
+      : null
+  const isLoading = listQuery.isLoading && !!activeLibraryId
+  const chainSnapshot = listQuery.data?.snapshotAt ?? snapshotAt
+  /**
+   * A total is a boundary for the cursor chain, not a snapshot guarantee: a
+   * document added outside `snapshotAt` can still enter the list. When the
+   * server's total changes, every page beyond the first was derived from the
+   * old boundary and must be proven again.
+   */
+  useEffect(() => {
+    const previous = previousTotalRef.current
+    previousTotalRef.current = filteredTotal
+    if (previous == null || filteredTotal == null || previous === filteredTotal) return
+    // On the first page the list response itself supplies the new
+    // continuation, so no dependent slot survives without being compared.
+    if (currentPage <= 1) return
+    navigationAbortRef.current?.abort()
+    navigationAbortRef.current = null
+    setCursorPages(() => ({ cursors: [null], currentPage: 1 }))
+  }, [currentPage, filteredTotal, setCursorPages])
+
+  /**
+   * One bounded read from an already known cursor. Its `nextCursor` is the
+   * cursor for the page that starts after those rows, so a jump reads the
+   * interval, never the whole preceding chain. The request carries the same
+   * sort, filters and snapshot the list uses, and can be aborted when a newer
+   * generation starts.
+   */
+  const fetchSpanCursor = useCallback(
+    async (span: number, cursor: string | null, signal: AbortSignal): Promise<SpanFetchResult> => {
+      if (!activeLibraryId) return { kind: 'failed', error: null }
       try {
-        const result = await queryClient.fetchQuery({
-          ...queries.getCatalogLibraryOptions({ path: { libraryId } }),
+        const result = await Content.listContentDocuments({
+          path: { libraryId: activeLibraryId },
+          query: documentListQuery(
+            buildDocumentListParams({
+              cursor,
+              pageSize: span,
+              sortValue,
+              derivation,
+              columnFilters,
+              indexing,
+              snapshotAt: chainSnapshot,
+              includeTotal: false,
+            }),
+          ),
+          signal,
         })
-        return extractWebIngestPolicy(result)
-      } catch (err) {
-        toast.error(errorMessage(err, t('documents.webIngestPolicyLoadFailed')))
-        return null
+        const page = unwrap(result)
+        return page.nextCursor ? { kind: 'cursor', cursor: page.nextCursor } : { kind: 'end' }
+      } catch (error) {
+        if (signal.aborted) return { kind: 'aborted' }
+        if (getApiProblem(error)?.status === 400) return { kind: 'invalid-cursor' }
+        return { kind: 'failed', error }
       }
     },
-    [errorMessage, queryClient, t],
+    [activeLibraryId, chainSnapshot, columnFilters, derivation, indexing, sortValue],
   )
 
-  const statusCounts = aggregatesQuery.data?.statusCounts ?? null
-  const totalCount = aggregatesQuery.data?.totalCount ?? null
-  const filteredTotal = listQuery.data?.totalCount ?? null
-  const isLoading = listQuery.isLoading && !!activeLibraryId
-  const pagination = buildPaginationState({
-    cursorStack,
-    filteredTotal,
-    isLoading,
-    itemCount: items.length,
-    nextCursor: listQuery.data?.nextCursor ?? null,
+  const navigateToPage = useCallback(
+    async (target: number) => {
+      if (!activeLibraryId || target < 1) return
+      if (pageCount != null && target > pageCount) return
+      const startPage = currentPage
+      if (target === startPage) return
+      const generation = navigationGenerationRef.current + 1
+      navigationGenerationRef.current = generation
+      navigationAbortRef.current?.abort()
+      navigationAbortRef.current = null
+      setNavigating(false)
+      setNavigationFailure(null)
+
+      const known = pageCursors[target - 1]
+      if (known !== undefined) {
+        setCursorPages((prev) => {
+          if (navigationGenerationRef.current !== generation) return prev
+          if (prev.currentPage !== startPage) return prev
+          // A stable total and first boundary do not prove later offsets after
+          // concurrent inserts and deletions. Rebuild the suffix on the next visit.
+          return { cursors: prev.cursors.slice(0, target), currentPage: target }
+        })
+        return
+      }
+      let anchor = target - 1
+      while (anchor >= 1 && pageCursors[anchor - 1] === undefined) anchor -= 1
+      if (anchor < 1) return
+      const span = (target - anchor) * pageSize
+      if (span <= 0 || span > DOCUMENT_CURSOR_PAGE_LIMIT) return
+
+      const controller = new AbortController()
+      navigationAbortRef.current = controller
+      setNavigating(true)
+      try {
+        const result = await fetchSpanCursor(
+          span,
+          pageCursors[anchor - 1] ?? null,
+          controller.signal,
+        )
+        if (controller.signal.aborted || navigationGenerationRef.current !== generation) return
+        if (cursorScopeKeyRef.current !== cursorScopeKey) return
+        switch (result.kind) {
+          case 'aborted':
+            return
+          case 'cursor':
+            setCursorPages((prev) => {
+              if (navigationGenerationRef.current !== generation) return prev
+              if (prev.currentPage !== startPage) return prev
+              const cursors = prev.cursors.slice(0, anchor)
+              cursors[target - 1] = result.cursor
+              return { cursors, currentPage: target }
+            })
+            return
+          case 'invalid-cursor':
+          case 'end':
+            // A cursor the server rejects, or an interval with no continuation,
+            // means the chain no longer describes the list. Reconcile from the
+            // first page and re-read it instead of keeping a page the server
+            // cannot prove.
+            resetCursorChain()
+            setActualizeVersion((value) => value + 1)
+            return
+          case 'failed':
+            setNavigationFailure({
+              cursors: pageCursors,
+              currentPage: startPage,
+              target,
+              message: t('documents.paginationFailed'),
+            })
+            return
+        }
+      } finally {
+        if (navigationGenerationRef.current === generation) {
+          navigationAbortRef.current = null
+          setNavigating(false)
+        }
+      }
+    },
+    [
+      activeLibraryId,
+      currentPage,
+      cursorScopeKey,
+      fetchSpanCursor,
+      pageCount,
+      pageCursors,
+      pageSize,
+      resetCursorChain,
+      setCursorPages,
+      t,
+    ],
+  )
+
+  const retryPageNavigation = useCallback(() => {
+    const target = activeNavigationFailure?.target
+    if (target == null) return
+    void navigateToPage(target)
+  }, [activeNavigationFailure, navigateToPage])
+
+  const goToNextPage = useCallback(() => {
+    void navigateToPage(currentPage + 1)
+  }, [currentPage, navigateToPage])
+  const goToPreviousPage = useCallback(() => {
+    void navigateToPage(currentPage - 1)
+  }, [currentPage, navigateToPage])
+  const goToPage = useCallback(
+    (target: number) => {
+      void navigateToPage(target)
+    },
+    [navigateToPage],
+  )
+
+  const canGoPrevious = currentPage > 1
+  /**
+   * A page number is not permission to move: the next page exists only when
+   * the response for the page in view supplied a real continuation for this
+   * exact composition.
+   */
+  const hasConfirmedNext =
+    !listQuery.isPlaceholderData && (listQuery.data?.nextCursor ?? null) != null
+  const canGoNext =
+    !navigating && hasConfirmedNext && (pageCount == null || currentPage < pageCount)
+  const pageTargets = directPageTargets({
+    currentPage,
+    pageCount,
+    pageCursors,
     pageSize,
-    setCursorStack,
   })
+  const pagination = {
+    ...buildPaginationState({
+      canGoNext,
+      canGoPrevious,
+      currentPage,
+      filteredTotal,
+      itemCount: items.length,
+      navigating,
+      pageSize,
+      pageTargets,
+    }),
+    goToNextPage,
+    goToPage,
+    goToPreviousPage,
+    paginationError: activeNavigationFailure?.message ?? null,
+    retryPagination: retryPageNavigation,
+  }
 
   return {
     snapshotAt: listQuery.data?.snapshotAt ?? snapshotAt,
     costReconciling,
     isScopePending: searchQuery !== debouncedSearch || listQuery.isPlaceholderData || scopePending,
     activateListPollGrace,
-    aggregatesQuery,
     clearSelectedDoc,
     debouncedSearch,
     errorMessage,
-    fetchLibraryWebIngestPolicy,
     fetchSelectedDetail: inspector.fetchSelectedDetail,
     filteredTotal,
     inspectorLifecycle: inspector.inspectorLifecycle,
+    inspectorDetailPending: inspector.inspectorDetailPending,
     isLoading,
     items,
     libraryCostSummary: libraryCostQuery.data ?? null,
@@ -482,22 +691,18 @@ export function useDocumentsQueries({
     libraryCostCoverage: libraryCostQuery.data?.costCoverage ?? null,
     libraryCostFreshness: libraryCostQuery.data?.costRollupFreshness ?? null,
     libraryUnpricedCalls: libraryCostQuery.data?.unpricedProviderCallCount ?? null,
-    libraryPolicyQuery,
-    loadedWebIngestPolicy,
     loadError: listQuery.error ? errorMessage(listQuery.error, t('documents.failedToLoad')) : null,
     loadFirstPage,
     pagination,
     refreshWebRuns,
     searchDerivation: derivation,
     selectDoc,
-    selectedDoc,
+    selectedDoc: inspector.document,
     serverFacets,
     sortBy,
     sortOrder,
-    statusCounts,
-    totalCount,
-    updateDocumentHintLocally,
     webRuns: webRunsQuery.data ?? [],
+    webRunsFailed: webRunsQuery.isError,
     webRunsRefreshing: webRunsQuery.isFetching,
     workspaceCostSummary: workspaceCostQuery.data ?? null,
     workspaceCost: parseCost(workspaceCostQuery.data?.totalCost),

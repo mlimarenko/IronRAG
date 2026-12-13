@@ -4,7 +4,6 @@ import {
   deliveryTone,
   emptyWebhookForm,
   validateWebhookForm,
-  webhookListState,
   webhookStatus,
   WEBHOOK_STATUS_TONE,
   type WebhookForm,
@@ -43,26 +42,27 @@ describe('webhookModel', () => {
 })
 
 describe('webhookStatus', () => {
-  it('ranks draining above the stored active flag', () => {
-    expect(webhookStatus(true, true)).toBe('draining')
-    expect(webhookStatus(true, false)).toBe('draining')
+  it('distinguishes a server-side deletion from an active retry and an ordinary pause', () => {
+    const deleting = { active: false, deletionPending: true }
+    expect(webhookStatus(deleting)).toBe('pending')
+    expect(webhookStatus(deleting, 'draining')).toBe('draining')
+    expect(webhookStatus(deleting, 'interrupted')).toBe('pending')
   })
 
-  it('separates active from paused when nothing is draining', () => {
-    expect(webhookStatus(false, true)).toBe('active')
-    expect(webhookStatus(false, false)).toBe('paused')
+  it.each([true, false])('keeps a local 202 ahead of stale active=%s', (active) => {
+    const row = { active, deletionPending: false }
+    expect(webhookStatus(row)).toBe(active ? 'active' : 'paused')
+    expect(webhookStatus(row, 'draining')).toBe('draining')
+    expect(webhookStatus(row, 'interrupted')).toBe('pending')
   })
 
   it('has a tone for every status', () => {
-    expect(Object.keys(WEBHOOK_STATUS_TONE).sort()).toEqual(['active', 'draining', 'paused'])
-  })
-})
-
-describe('webhookListState', () => {
-  it('distinguishes "nothing exists" from "the filter excluded everything"', () => {
-    expect(webhookListState(0, 0)).toBe('no-webhooks')
-    expect(webhookListState(4, 0)).toBe('no-matches')
-    expect(webhookListState(4, 2)).toBe('ready')
+    expect(Object.keys(WEBHOOK_STATUS_TONE).sort()).toEqual([
+      'active',
+      'draining',
+      'paused',
+      'pending',
+    ])
   })
 })
 

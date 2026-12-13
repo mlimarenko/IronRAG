@@ -409,7 +409,8 @@ async fn commit_and_accept(
     path = "/v1/provisioning/operations/{operation_id}",
     tag = "provisioning",
     operation_id = "getProvisioningDeletionOperation",
-    description = "Returns a deletion operation only to the provisioning identity that requested it.",
+    summary = "Check a provisioning deletion.",
+    description = "Only the provisioning identity that requested deletion can read its status.",
     params(("operation_id" = Uuid, Path, description = "Deletion operation identifier")),
     responses(
         (status = 200, description = "Deletion operation status", body = ProvisioningDeletionOperationResponse),
@@ -446,7 +447,8 @@ pub(crate) async fn get_deletion_operation(
     path = "/v1/provisioning/workspaces",
     tag = "provisioning",
     operation_id = "createProvisionedWorkspace",
-    description = "Creates a workspace owned by the calling provisioning identity. An existing slug is adopted only when its immutable provisioning owner and active lifecycle match.",
+    summary = "Create or reuse a workspace.",
+    description = "An existing slug returns `200` only for an active workspace owned by the calling provisioning identity. A new workspace returns `201`.",
     request_body = CreateWorkspaceRequest,
     responses(
         (status = 201, description = "Workspace created", body = ProvisionedWorkspaceResponse),
@@ -571,7 +573,8 @@ pub(crate) async fn create_workspace(
     path = "/v1/provisioning/workspaces/{workspace_id}/libraries",
     tag = "provisioning",
     operation_id = "createProvisionedLibrary",
-    description = "Creates a library under an active workspace owned by the calling provisioning identity. Adoption requires immutable ownership of both resources and no deletion in progress.",
+    summary = "Create or reuse a library.",
+    description = "The provisioning identity must own the active workspace. Reusing an existing library also requires ownership of that library and no pending deletion.",
     params(("workspace_id" = Uuid, Path, description = "Owned workspace identifier")),
     request_body = CreateLibraryRequest,
     responses(
@@ -695,7 +698,8 @@ pub(crate) async fn create_library(
     path = "/v1/provisioning/workspaces/{workspace_id}",
     tag = "provisioning",
     operation_id = "deleteProvisionedWorkspace",
-    description = "Admits deletion only for an active workspace and all of its library children whose immutable provisioning owner is the caller. Workspace grants do not establish ownership.",
+    summary = "Schedule deletion of a workspace and its libraries.",
+    description = "The provisioning identity must own the active workspace and every library in it. Workspace grants alone do not confer ownership.",
     params(("workspace_id" = Uuid, Path, description = "Owned workspace identifier")),
     responses(
         (status = 202, description = "Workspace deletion admitted", body = CatalogDeletionAcceptedResponse),
@@ -789,7 +793,8 @@ pub(crate) async fn delete_workspace(
     path = "/v1/provisioning/workspaces/{workspace_id}/libraries/{library_id}",
     tag = "provisioning",
     operation_id = "deleteProvisionedLibrary",
-    description = "Admits deletion only when the active workspace and active library have the calling provisioning identity as their immutable owner.",
+    summary = "Schedule deletion of a library.",
+    description = "Both the workspace and the library must be active and owned by the calling provisioning identity. Check the returned operation for completion.",
     params(
         ("workspace_id" = Uuid, Path, description = "Owned workspace identifier"),
         ("library_id" = Uuid, Path, description = "Library identifier"),
@@ -872,7 +877,8 @@ pub(crate) async fn delete_library(
     path = "/v1/provisioning/keys",
     tag = "provisioning",
     operation_id = "createProvisionedKey",
-    description = "Mints a library-scoped child credential only for active resources immutably owned by the caller. The child expiry cannot exceed the active parent identity expiry.",
+    summary = "Issue a key for a library.",
+    description = "The provisioning identity must own the active library and its workspace. The key cannot outlive its parent identity.",
     request_body = CreateKeyRequest,
     responses(
         (status = 200, description = "Library-scoped child credential created or replayed", body = ProvisionedKeyResponse),
@@ -1007,7 +1013,8 @@ fn bounded_child_expiry(
     path = "/v1/provisioning/keys",
     tag = "provisioning",
     operation_id = "listProvisionedKeys",
-    description = "Lists direct child identities. A workspace filter is accepted only for an active workspace immutably owned by the caller.",
+    summary = "List provisioned service identities.",
+    description = "Only direct children of the calling identity appear. The workspace filter requires an active workspace owned by that identity.",
     params(("workspaceId" = Option<Uuid>, Query, description = "Owned workspace filter")),
     responses((status = 200, description = "Child service identities", body = [ProvisionedKeyIdentity])),
 )]
@@ -1045,7 +1052,8 @@ pub(crate) async fn list_keys(
     path = "/v1/provisioning/keys/{key_principal_id}/revoke",
     tag = "provisioning",
     operation_id = "revokeProvisionedKey",
-    description = "Revokes a direct child identity while transactionally rechecking the active parent provisioning authority.",
+    summary = "Revoke a provisioned key.",
+    description = "Only the active parent provisioning identity can revoke a direct child's credential.",
     params(("key_principal_id" = Uuid, Path, description = "Child principal identifier")),
     request_body = KeyOperationRequest,
     responses(

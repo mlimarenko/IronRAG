@@ -171,6 +171,8 @@ def build_app(
         item_timeout_seconds=settings.sync_item_timeout_seconds,
         item_retry_timeout_seconds=settings.sync_item_retry_timeout_seconds,
         reaper_list_timeout_seconds=settings.reaper_list_timeout_seconds,
+        target_duration_seconds=settings.sync_target_duration_seconds,
+        progress_interval_seconds=settings.sync_progress_interval_seconds,
         routing_reloader=routing_reloader,
     )
 
@@ -213,8 +215,9 @@ def build_app(
                             await sync_manager.run_once(reason="startup")
                         except SyncAlreadyRunningError as exc:
                             log.info("sync.startup_skipped", reason=str(exc))
-                        except Exception as exc:
-                            log.error("sync.startup_error", error=str(exc))
+                        except Exception:
+                            # run_once already logged the failed startup sweep.
+                            return
 
                     startup_task = asyncio.create_task(_startup_sync())
 
@@ -251,6 +254,11 @@ def build_app(
             "connector": adapter.name,
             "version": connector_version(),
         }
+
+    @app.get("/sync/status")
+    async def sync_status(request: Request) -> JSONResponse:
+        _require_admin_bearer(settings, request)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=sync_manager.status_snapshot())
 
     @app.post("/sync/run")
     async def trigger_sync(request: Request) -> JSONResponse:

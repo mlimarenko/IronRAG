@@ -126,9 +126,11 @@ const ADMIN_LIBRARY_FILTER_CTES_TEMPLATE: &str = "with library_candidates as mat
             as unpriced_provider_call_count,
         coalesce(sum(execution_cost.total_cost), 0) as total_cost,
         count(distinct execution_cost.currency_code)::bigint as currency_count,
-        coalesce(min(execution_cost.currency_code), $3) as currency_code
+        min(execution_cost.currency_code) as currency_code
     from billing_execution_cost execution_cost
     group by execution_cost.library_id
+    having sum(execution_cost.provider_call_count) > 0
+        or sum(execution_cost.unpriced_provider_call_count) > 0
 ), cost_health as materialized (
     select
         rollup_state.library_id,
@@ -140,44 +142,41 @@ const ADMIN_LIBRARY_FILTER_CTES_TEMPLATE: &str = "with library_candidates as mat
 ), enriched as materialized (
     select
         candidate.*,
-        coalesce(billing_usage.document_count, 0) as document_count,
+        coalesce(billing_usage.document_count, 0) as billed_document_count,
         coalesce(billing_usage.provider_call_count, 0) as provider_call_count,
         coalesce(billing_usage.unpriced_provider_call_count, 0) as unpriced_provider_call_count,
         coalesce(billing_usage.total_cost, 0) as total_cost,
         coalesce(billing_usage.currency_count, 0) as currency_count,
-        coalesce(billing_usage.currency_code, $3) as currency_code,
+        billing_usage.currency_code,
         coalesce(cost_health.cost_blocked, false) as cost_blocked,
+        (
+            select count(*)
+            from content_document d
+            where d.library_id = candidate.id
+              and d.document_state = 'active' and d.deleted_at is null
+        ) as document_count,
         case
             when coalesce(cost_health.cost_blocked, false)
                  or coalesce(billing_usage.currency_count, 0) > 1
             then null
-            else coalesce(billing_usage.document_count, 0)
-        end as document_count_value,
-        case
-            when coalesce(cost_health.cost_blocked, false)
-                 or coalesce(billing_usage.currency_count, 0) > 1
-            then null
-            else coalesce(billing_usage.provider_call_count, 0)
+            else billing_usage.provider_call_count
         end as provider_call_count_value,
         case
             when coalesce(cost_health.cost_blocked, false)
-                  or coalesce(billing_usage.currency_count, 0) > 1
-                  or (coalesce(billing_usage.unpriced_provider_call_count, 0) > 0
-                      and coalesce(billing_usage.unpriced_provider_call_count, 0)
-                          >= coalesce(billing_usage.provider_call_count, 0))
+                   or billing_usage.currency_count is distinct from 1
+                  or (billing_usage.unpriced_provider_call_count > 0 and billing_usage.total_cost <= 0)
             then null
-            else coalesce(billing_usage.total_cost, 0)
+            else round(billing_usage.total_cost, $3::int)
         end as total_cost_value,
         case
             when coalesce(cost_health.cost_blocked, false)
                  or coalesce(billing_usage.currency_count, 0) > 1
             then null
-             when coalesce(billing_usage.unpriced_provider_call_count, 0) > 0
-              and coalesce(billing_usage.unpriced_provider_call_count, 0)
-                  >= coalesce(billing_usage.provider_call_count, 0)
-             then 'unknown'
-             when coalesce(billing_usage.unpriced_provider_call_count, 0) > 0
-             then 'partial'
+            when billing_usage.currency_count = 0 then 'unknown'
+            when billing_usage.unpriced_provider_call_count > 0 and billing_usage.total_cost > 0
+            then 'partial'
+            when billing_usage.unpriced_provider_call_count > 0 then 'unknown'
+            when coalesce(billing_usage.provider_call_count, 0) = 0 then null
             else 'complete'
         end as coverage_state,
         (
@@ -212,7 +211,7 @@ const ADMIN_LIBRARY_FILTER_CTES_TEMPLATE: &str = "with library_candidates as mat
              or position(lower($28) in lower(workspace_slug)) > 0
          ))
          or (cardinality($29::bigint[]) > 0 and (
-             document_count_value = any($29)
+             document_count = any($29)
              or queued_job_count = any($29)
              or provider_call_count_value = any($29)
          ))
@@ -225,13 +224,13 @@ const ADMIN_LIBRARY_FILTER_CTES_TEMPLATE: &str = "with library_candidates as mat
       and (not $7::bool or lifecycle_state = any($8::text[]) or ($9::bool and lifecycle_state is null))
       and (not $10::bool or ingestion_ready = any($11::bool[]) or ($12::bool and ingestion_ready is null))
       and (not $13::bool or display_name = any($14::text[]) or ($15::bool and display_name is null))
-      and (not $16::bool or document_count_value = any($17::bigint[]) or ($18::bool and document_count_value is null))
+      and (not $16::bool or document_count = any($17::bigint[]) or ($18::bool and document_count is null))
       and (not $19::bool or queued_job_count = any($20::bigint[]) or ($21::bool and queued_job_count is null))
        and (not $22::bool or exists (
              select 1 from jsonb_to_recordset($23::jsonb) as selected(
                  amount numeric, \"currencyCode\" text, coverage text, \"unpricedCallCount\" bigint
              ) where currency_code = selected.\"currencyCode\"
-               and round(total_cost_value, 2) = selected.amount
+               and total_cost_value = selected.amount
                and coverage_state = selected.coverage
                and unpriced_provider_call_count = selected.\"unpricedCallCount\"
            ) or ($24::bool and total_cost_value is null))
@@ -258,12 +257,7 @@ fn admin_library_filter_ctes() -> String {
         "{cost_search}",
         &cost_search_sql(
             30,
-            [
-                "round(total_cost_value, 2)",
-                "currency_code",
-                "coverage_state",
-                "unpriced_provider_call_count",
-            ],
+            ["total_cost_value", "currency_code", "coverage_state", "unpriced_provider_call_count"],
         ),
     )
 }
@@ -277,7 +271,7 @@ macro_rules! bind_admin_library_scope {
         $query
             .bind($purposes)
             .bind($scope.search)
-            .bind(DEFAULT_ADMIN_LIBRARY_CURRENCY_CODE)
+            .bind(ADMIN_LIBRARY_DISPLAY_SCALE)
             .bind($filters.workspace.present)
             .bind($filters.workspace.values.as_slice())
             .bind($filters.workspace.include_null)
@@ -329,15 +323,16 @@ pub async fn list_admin_library_page(
             workspace_slug,
             workspace_display_name,
             missing_binding_purposes,
+            document_count,
             queued_job_count,
             cost_blocked,
             currency_count,
             total_cost,
             currency_code,
-            document_count,
+            billed_document_count,
             provider_call_count,
             unpriced_provider_call_count,
-            coverage_state
+            total_cost_value
          from filtered
          order by {order}
           limit $34 offset $35"
@@ -371,7 +366,7 @@ pub async fn list_admin_library_page(
                 ) as cost_blocked,
                 count(distinct execution_cost.currency_code)::bigint as currency_count,
                 coalesce(sum(execution_cost.total_cost), 0) as total_cost,
-                coalesce(min(execution_cost.currency_code), $3) as currency_code,
+                min(execution_cost.currency_code) as currency_code,
                 count(distinct execution_cost.knowledge_document_id)
                     filter (where execution_cost.knowledge_document_id is not null)::bigint
                     as document_count,

@@ -100,11 +100,16 @@ function otherTypes(legend: TypeLegendMap, type: string): string[] {
   return Array.from(legend.keys()).filter((candidate) => candidate !== type)
 }
 
-function isTypeIsolated(filter: LegendFilter, legend: TypeLegendMap, type: string): boolean {
-  return (
-    !filter.hiddenTypes.has(type) &&
-    otherTypes(legend, type).every((other) => filter.hiddenTypes.has(other))
-  )
+export function legendIsolation(filter: LegendFilter, legend: TypeLegendMap) {
+  const types = Array.from(legend.keys()).filter((type) => !filter.hiddenTypes.has(type))
+  const [type] = types
+  if (!type || types.length !== 1) return null
+  const keys = legendSubtypeKeys(legend, type)
+  const visible = keys.filter((key) => !filter.hiddenSubTypes.has(key))
+  return {
+    type: visible.length === keys.length ? type : null,
+    subType: visible.length === 1 ? visible[0] : null,
+  }
 }
 
 /**
@@ -116,10 +121,7 @@ export function isolateLegendType(
   legend: TypeLegendMap,
   type: string,
 ): LegendFilter {
-  const alreadyIsolated =
-    isTypeIsolated(filter, legend, type) &&
-    legendSubtypeKeys(legend, type).every((key) => !filter.hiddenSubTypes.has(key))
-  if (alreadyIsolated) return EMPTY_LEGEND_FILTER
+  if (legendIsolation(filter, legend)?.type === type) return EMPTY_LEGEND_FILTER
   return { hiddenTypes: new Set(otherTypes(legend, type)), hiddenSubTypes: new Set() }
 }
 
@@ -133,11 +135,7 @@ export function isolateLegendSubType(
   type: string,
   key: string,
 ): LegendFilter {
+  if (legendIsolation(filter, legend)?.subType === key) return EMPTY_LEGEND_FILTER
   const siblings = legendSubtypeKeys(legend, type).filter((candidate) => candidate !== key)
-  const alreadyIsolated =
-    isTypeIsolated(filter, legend, type) &&
-    !filter.hiddenSubTypes.has(key) &&
-    siblings.every((sibling) => filter.hiddenSubTypes.has(sibling))
-  if (alreadyIsolated) return EMPTY_LEGEND_FILTER
   return { hiddenTypes: new Set(otherTypes(legend, type)), hiddenSubTypes: new Set(siblings) }
 }

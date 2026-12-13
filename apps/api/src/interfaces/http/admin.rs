@@ -21,7 +21,7 @@ use crate::{
         AdminLibraryPageOrder, AdminLibraryPageQuery, AdminLibraryPageRow, AdminLibrarySearchScope,
     },
     interfaces::http::{auth::AuthContext, router_support::ApiError},
-    services::{catalog_service::INGEST_REQUIRED_BINDINGS, ops::billing::derived_cost_coverage},
+    services::{catalog_service::INGEST_REQUIRED_BINDINGS, ops::billing::measured_scope_cost},
 };
 
 const DEFAULT_ADMIN_LIBRARY_PAGE_LIMIT: u32 = 50;
@@ -74,23 +74,21 @@ impl AdminLibrarySortKey {
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
 pub struct AdminLibraryListQuery {
+    /// Search text, up to 200 characters.
     pub search: Option<String>,
-    /// An Intl-derived canonical spelling of `search`, OR'd over the same text
-    /// columns; no server-side language dictionary is involved.
+    /// Alternative spelling of `search` to match against the same fields.
     pub normalized_search: Option<String>,
-    /// Typed generic search hints (`AdminLibrarySearchHints`) the client derived
-    /// from the term: the numbers a formatted documents/queue/calls label
-    /// spells, the exact decimals a cost label carries, and the readiness /
-    /// lifecycle values whose localized label matches. Each is an OR
-    /// alternative to the text search.
+    /// JSON object with `numbers`, `costs`, `unavailable`, `readiness` or
+    /// `lifecycle`. A row can match the search text or any of these hints.
     pub search_hints: Option<String>,
-    /// JSON object of the grid's typed per-column filters, one nullable array
-    /// per column id (`library`/`workspace`/`documents`/`queue`/`cost`/`calls`/
-    /// `readiness`/`lifecycle`). Absent means no constraint.
+    /// JSON object with an array per column: `library`, `workspace`, `documents`,
+    /// `queue`, `cost`, `calls`, `readiness` or `lifecycle`. Limit: 200 values
+    /// per column, 64 KiB total.
     pub filters: Option<String>,
     pub sort_by: Option<AdminLibrarySortKey>,
     pub sort_order: Option<AdminLibrarySortOrder>,
     pub offset: Option<u32>,
+    /// Libraries per page. Defaults to 50, clamped to 1–100.
     pub limit: Option<u32>,
 }
 
@@ -100,22 +98,21 @@ pub struct AdminLibraryListQuery {
 pub struct AdminLibraryFacetQueryParams {
     /// The grid column whose distinct values are requested.
     pub facet_column: AdminLibraryFacetColumn,
-    /// The same typed per-column filters the list carries; the selected column's
-    /// own filter is self-excluded before counting.
+    /// Column filters from the list. Counts ignore the selected column's filter.
     pub filters: Option<String>,
-    /// The same whole-table search the list carries.
+    /// Search text from the library list.
     pub search: Option<String>,
-    /// The same Intl-normalized spelling the list carries.
+    /// Alternative spelling of `search`.
     pub normalized_search: Option<String>,
-    /// The same typed generic search hints the list carries.
+    /// JSON search hints from the library list.
     pub search_hints: Option<String>,
-    /// Substring the operator typed inside this column's menu.
+    /// Substring to match within this column.
     pub facet_search: Option<String>,
-    /// Typed hints for the selected column's displayed labels, independent of
-    /// the whole-table search. Hints belonging to other columns are rejected.
+    /// Search hints for this column only. Hints for other columns return HTTP 400.
     pub facet_search_hints: Option<String>,
     /// Opaque keyset cursor returned by the previous facet page.
     pub facet_cursor: Option<String>,
+    /// Values per page. Defaults to 50, clamped to 1–200.
     pub facet_limit: Option<u32>,
 }
 
@@ -390,38 +387,32 @@ struct AdminLibraryCostSummarySource {
     cost_blocked: bool,
     currency_count: i64,
     total_cost: rust_decimal::Decimal,
-    currency_code: String,
+    currency_code: Option<String>,
     document_count: i64,
     provider_call_count: i64,
     unpriced_provider_call_count: i64,
 }
 
-/// Admin library cost summary from the library rollup.
-///
-/// Returns `None` when the rollup is unhealthy, holds more than one currency, or
-/// records no provider-call observation at all: a stored zero without a settled
-/// or unpriced call is not a free library. Coverage uses the same canonical rule
-/// as the billing read paths — the unpriced count includes unresolved
-/// reservations and cannot be compared with the settled count as a denominator.
 fn map_admin_library_cost_summary(
     source: AdminLibraryCostSummarySource,
 ) -> Option<AdminLibraryCostSummary> {
     if source.cost_blocked || source.currency_count > 1 {
         return None;
     }
-    if source.provider_call_count == 0 && source.unpriced_provider_call_count == 0 {
-        return None;
-    }
+    let (amount, currency_code, coverage) = measured_scope_cost(
+        true,
+        source.total_cost,
+        source.currency_code.as_deref(),
+        source.provider_call_count,
+        source.unpriced_provider_call_count,
+    );
     Some(AdminLibraryCostSummary {
-        total_cost: source.total_cost.to_string(),
-        currency_code: source.currency_code,
+        total_cost: amount.map(|cost| cost.to_string()),
+        currency_code,
         document_count: source.document_count,
         provider_call_count: source.provider_call_count,
         unpriced_provider_call_count: source.unpriced_provider_call_count,
-        cost_coverage: match derived_cost_coverage(
-            source.unpriced_provider_call_count,
-            source.total_cost,
-        ) {
+        cost_coverage: match coverage? {
             CostCoverageStatus::Complete => AdminLibraryCostCoverage::Complete,
             CostCoverageStatus::Partial => AdminLibraryCostCoverage::Partial,
             CostCoverageStatus::Unknown => AdminLibraryCostCoverage::Unknown,
@@ -436,22 +427,18 @@ fn map_admin_library_item(row: AdminLibraryPageRow) -> Result<AdminLibraryListIt
         currency_count: row.currency_count,
         total_cost: row.total_cost,
         currency_code: row.currency_code,
-        document_count: row.document_count,
+        document_count: row.billed_document_count,
         provider_call_count: row.provider_call_count,
         unpriced_provider_call_count: row.unpriced_provider_call_count,
     });
-    let cost_value = cost_summary
-        .as_ref()
-        .filter(|summary| summary.cost_coverage != AdminLibraryCostCoverage::Unknown)
-        .and_then(|summary| {
-            let coverage = summary.cost_coverage;
-            rounded_display_amount(&summary.total_cost).map(|amount| AdminLibraryCostValue {
-                amount,
-                currency_code: summary.currency_code.clone(),
-                coverage,
-                unpriced_call_count: summary.unpriced_provider_call_count,
-            })
-        });
+    let cost_value = cost_summary.as_ref().and_then(|summary| {
+        Some(AdminLibraryCostValue {
+            amount: row.total_cost_value?.to_string(),
+            currency_code: summary.currency_code.clone()?,
+            coverage: summary.cost_coverage,
+            unpriced_call_count: summary.unpriced_provider_call_count,
+        })
+    });
     Ok(AdminLibraryListItem {
         id: row.id,
         slug: row.slug,
@@ -467,20 +454,17 @@ fn map_admin_library_item(row: AdminLibraryPageRow) -> Result<AdminLibraryListIt
             ready: missing_binding_purposes.is_empty(),
             missing_binding_purposes,
         },
+        document_count: row.document_count,
         queued_job_count: row.queued_job_count,
         cost_summary,
         cost_value,
     })
 }
 
-/// Round a decimal source string to the two display fraction digits, half-up,
-/// without ever going through a float.
-fn rounded_display_amount(value: &str) -> Option<String> {
-    use rust_decimal::RoundingStrategy;
-    let amount = rust_decimal::Decimal::from_str(value).ok()?;
-    Some(amount.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero).to_string())
-}
-
+/// List libraries across workspaces.
+///
+/// System administrators can filter and sort libraries. Counts and costs
+/// cover the matching set, not just the current page.
 #[utoipa::path(
     get,
     path = "/v1/admin/libraries",
@@ -546,6 +530,10 @@ pub async fn list_admin_libraries(
     }))
 }
 
+/// List distinct values for a library column.
+///
+/// Use `facetSearch` to narrow the choices. A `facetCursor` is valid only
+/// for the column that issued it.
 #[utoipa::path(
     get,
     path = "/v1/admin/libraries/facets",
@@ -987,21 +975,23 @@ mod tests {
             workspace_slug: "primary".to_string(),
             workspace_display_name: "Primary".to_string(),
             missing_binding_purposes: vec!["embed_chunk".to_string()],
+            document_count: 8,
             queued_job_count: 7,
             cost_blocked: true,
             currency_count: 1,
             total_cost: Decimal::ZERO,
-            currency_code: "USD".to_string(),
-            document_count: 0,
+            currency_code: Some("USD".to_string()),
+            billed_document_count: 0,
             provider_call_count: 0,
             unpriced_provider_call_count: 0,
-            coverage_state: Some("unknown".to_string()),
+            total_cost_value: None,
         })?;
         assert!(!item.ingestion_readiness.ready);
         assert_eq!(
             item.ingestion_readiness.missing_binding_purposes,
             vec![AiBindingPurpose::EmbedChunk]
         );
+        assert_eq!(item.document_count, 8);
         assert_eq!(item.queued_job_count, 7);
         assert!(item.cost_summary.is_none());
         assert!(item.cost_value.is_none());
@@ -1009,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn admin_library_item_rounds_the_canonical_cost_value() -> Result<(), ApiError> {
+    fn admin_library_item_keeps_the_exact_and_displayed_costs() -> Result<(), ApiError> {
         let item = map_admin_library_item(AdminLibraryPageRow {
             id: Uuid::from_u128(1),
             slug: "documents".to_string(),
@@ -1024,19 +1014,22 @@ mod tests {
             cost_blocked: false,
             currency_count: 1,
             total_cost: Decimal::new(12345, 4),
-            currency_code: "USD".to_string(),
-            document_count: 3,
+            currency_code: Some("USD".to_string()),
+            document_count: 2,
+            billed_document_count: 3,
             provider_call_count: 3,
             unpriced_provider_call_count: 1,
-            coverage_state: Some("partial".to_string()),
+            total_cost_value: Some(Decimal::new(123, 2)),
         })?;
         let value = item.cost_value.expect("readable cost produces a value");
         assert_eq!(value.amount, "1.23");
         assert_eq!(value.currency_code, "USD");
         assert_eq!(value.coverage, AdminLibraryCostCoverage::Partial);
         assert_eq!(value.unpriced_call_count, 1);
-        // The lossless summary keeps every digit the rollup carried.
-        assert_eq!(item.cost_summary.expect("summary").total_cost, "1.2345");
+        let summary = item.cost_summary.expect("summary");
+        assert_eq!(item.document_count, 2);
+        assert_eq!(summary.document_count, 3);
+        assert_eq!(summary.total_cost.as_deref(), Some("1.2345"));
         Ok(())
     }
 
@@ -1054,13 +1047,14 @@ mod tests {
             missing_binding_purposes: Vec::new(),
             queued_job_count: 0,
             cost_blocked: false,
-            currency_count: 1,
+            currency_count: 0,
             total_cost: Decimal::ZERO,
-            currency_code: "USD".to_string(),
+            currency_code: None,
             document_count: 0,
+            billed_document_count: 0,
             provider_call_count: 0,
             unpriced_provider_call_count: 0,
-            coverage_state: Some("complete".to_string()),
+            total_cost_value: None,
         })?;
         assert!(
             item.cost_summary.is_none(),
@@ -1087,11 +1081,12 @@ mod tests {
             cost_blocked: false,
             currency_count: 1,
             total_cost: Decimal::new(4000, 4),
-            currency_code: "USD".to_string(),
+            currency_code: Some("USD".to_string()),
             document_count: 1,
+            billed_document_count: 1,
             provider_call_count: 1,
             unpriced_provider_call_count: 1,
-            coverage_state: Some("unknown".to_string()),
+            total_cost_value: Some(Decimal::new(40, 2)),
         })?;
         let summary = item.cost_summary.expect("an observed charge keeps its summary");
         assert_eq!(summary.cost_coverage, AdminLibraryCostCoverage::Partial);
@@ -1116,13 +1111,16 @@ mod tests {
             cost_blocked: false,
             currency_count: 1,
             total_cost: Decimal::ZERO,
-            currency_code: "USD".to_string(),
+            currency_code: Some("USD".to_string()),
             document_count: 1,
+            billed_document_count: 1,
             provider_call_count: 1,
             unpriced_provider_call_count: 1,
-            coverage_state: Some("partial".to_string()),
+            total_cost_value: None,
         })?;
         let summary = item.cost_summary.expect("a recorded observation keeps its summary");
+        assert_eq!(summary.total_cost, None);
+        assert_eq!(summary.currency_code, None);
         assert_eq!(
             summary.cost_coverage,
             AdminLibraryCostCoverage::Unknown,

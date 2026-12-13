@@ -1063,12 +1063,23 @@ async fn stale_attempt_cannot_replace_any_persisted_preparation_artifact() -> Re
         current_chunk.content_text = current_chunk_text.to_string();
         current_chunk.normalized_text = current_chunk_text.to_string();
         current_chunk.window_text = Some(current_chunk_text.to_string());
-        let current_chunks = content_chunk_repository::replace_chunks_with_projection_fenced(
-            &pool,
-            current,
-            std::slice::from_ref(&current_chunk),
+        // Graph evidence references the revision but does not write its chunks.
+        let mut graph = pool.begin().await?;
+        sqlx::query("select id from content_revision where id = $1 for key share")
+            .bind(revision.id)
+            .fetch_one(&mut *graph)
+            .await?;
+        let current_chunks = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            content_chunk_repository::replace_chunks_with_projection_fenced(
+                &pool,
+                current,
+                std::slice::from_ref(&current_chunk),
+            ),
         )
-        .await?;
+        .await
+        .context("chunk replacement blocked on a revision reference")??;
+        graph.rollback().await?;
         let current_chunk_id = match current_chunks {
             IngestAttemptMutationOutcome::Applied(rows) => {
                 assert_eq!(rows.len(), 1);

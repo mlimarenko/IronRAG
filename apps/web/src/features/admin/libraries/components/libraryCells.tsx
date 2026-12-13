@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
 
 import type { AiBindingPurpose } from '@/shared/api/generated'
+import { Tooltip } from '@/shared/Tooltip'
 import { purposeLabel } from '@/features/admin/model/aiConfig'
 
 import type { AdminLibraryRow } from '../model/librariesAdapter'
@@ -14,10 +15,12 @@ export function MissingBindingPurposeLabels({ purposes }: Readonly<{ purposes: s
   const labels = purposes.map((purpose) => purposeLabel(purpose as AiBindingPurpose, t))
   const hiddenLabelCount = Math.max(0, labels.length - VISIBLE_PURPOSE_LABEL_COUNT)
   return (
-    <small title={labels.join(', ')}>
-      {labels.slice(0, VISIBLE_PURPOSE_LABEL_COUNT).join(', ')}
-      {hiddenLabelCount > 0 && ` +${hiddenLabelCount}`}
-    </small>
+    <Tooltip content={labels.join(', ')}>
+      <small>
+        {labels.slice(0, VISIBLE_PURPOSE_LABEL_COUNT).join(', ')}
+        {hiddenLabelCount > 0 && ` +${hiddenLabelCount}`}
+      </small>
+    </Tooltip>
   )
 }
 

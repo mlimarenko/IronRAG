@@ -118,19 +118,6 @@ pub struct IngestAttemptListPageResponse {
     pub next_cursor: Option<String>,
 }
 
-// ============================================================================
-// GET /v1/ingest/queue
-//
-// Relocated from `GET /v1/ops/ingest-queue` — the live "currently active"
-// queue read model belongs to the ingest domain, not ops (see
-// memory/2026-07-17-rest-api-query-refactor-plan.md §4 Ingest / §8
-// Ingest-Ops disposition table). The queue mutation endpoints
-// (`/v1/ops/ingest-queue/jobs/{jobId}/move|pause|resume|cancel`,
-// `/v1/ops/ingest-queue/bulk`) are out of this domain pass's scope and
-// remain under `ops` for now; they call back into `list_ingest_queue` below
-// to return the refreshed queue after mutating.
-// ============================================================================
-
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
@@ -186,6 +173,41 @@ pub struct IngestQueueResponse {
     pub items: Vec<IngestQueueItemResponse>,
 }
 
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestActivityStageResponse {
+    pub stage: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestActivityLibraryResponse {
+    pub library_id: Uuid,
+    pub library_name: String,
+    pub running: i64,
+    pub queued: i64,
+    pub paused: i64,
+    pub stages: Vec<IngestActivityStageResponse>,
+}
+
+/// Active jobs and outcomes over the last 15 minutes for visible libraries.
+/// `oldestQueuedSeconds` measures elapsed wait, not time to completion.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestActivityResponse {
+    pub generated_at: chrono::DateTime<chrono::Utc>,
+    pub running: i64,
+    pub queued: i64,
+    pub paused: i64,
+    pub oldest_queued_seconds: Option<i64>,
+    pub completed_last_15_minutes: i64,
+    pub failed_last_15_minutes: i64,
+    pub average_seconds_last_15_minutes: Option<f64>,
+    pub stages: Vec<IngestActivityStageResponse>,
+    pub libraries: Vec<IngestActivityLibraryResponse>,
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/ingest/libraries/{library_id}/jobs", get(list_jobs))
@@ -194,15 +216,13 @@ pub fn router() -> Router<AppState> {
         .route("/ingest/attempts/{attempt_id}", get(get_attempt))
         .route("/ingest/attempts/{attempt_id}/stages", get(list_stage_events))
         .route("/ingest/queue", get(list_ingest_queue))
+        .route("/ingest/activity", get(get_ingest_activity))
 }
 
-/// Paginated job history for one library, newest first.
+/// List ingest jobs for a library.
 ///
-/// Replaces the old flat `GET /v1/ingest/jobs?workspaceId=&libraryId=` — the
-/// handler 400-ed without `libraryId` in practice, so it was already a
-/// lyingly-optional query parameter. `libraryId` is now an honest required
-/// path segment (memory/2026-07-17-rest-api-query-refactor-plan.md §8:
-/// "RESTORED+RENAME").
+/// Jobs appear newest first. Filter by `status` and use `nextCursor`
+/// to continue through the history.
 #[utoipa::path(
     get,
     path = "/v1/ingest/libraries/{libraryId}/jobs",
@@ -281,6 +301,10 @@ pub async fn list_jobs(
     Ok(Json(IngestJobListPageResponse { items, next_cursor }))
 }
 
+/// Get an ingest job.
+///
+/// The response includes readiness, the latest attempt if one has started,
+/// and the associated operation if present.
 #[utoipa::path(
     get,
     path = "/v1/ingest/jobs/{jobId}",
@@ -315,11 +339,10 @@ pub async fn get_job(
     Ok(Json(map_job_handle(&state, handle).await?))
 }
 
-/// Paginated attempt history for one job, newest first. Net-new: a job
-/// previously had Get (`GET .../jobs/{jobId}`, latest attempt only) and
-/// Create-via-retry (`POST .../jobs/{jobId}/attempts`), but no List — an
-/// operator diagnosing a flaky ingest had no way to see the full retry
-/// history in one call.
+/// List attempts for an ingest job.
+///
+/// Attempts appear newest first. The default page contains up to 50
+/// attempts; `limit` allows up to 500.
 #[utoipa::path(
     get,
     path = "/v1/ingest/jobs/{jobId}/attempts",
@@ -388,6 +411,10 @@ pub async fn list_job_attempts(
     Ok(Json(IngestAttemptListPageResponse { items, next_cursor }))
 }
 
+/// Get an ingest attempt.
+///
+/// Returns the selected attempt with its parent job and current readiness,
+/// even if a later retry exists.
 #[utoipa::path(
     get,
     path = "/v1/ingest/attempts/{attemptId}",
@@ -422,6 +449,10 @@ pub async fn get_attempt(
     Ok(Json(map_attempt_handle(&state, handle).await?))
 }
 
+/// Inspect the stages of an ingest attempt.
+///
+/// The timeline covers one attempt. Use the job's attempt history to
+/// compare retries.
 #[utoipa::path(
     get,
     path = "/v1/ingest/attempts/{attemptId}/stages",
@@ -469,11 +500,10 @@ pub async fn list_stage_events(
     }))
 }
 
-/// Relocated from `GET /v1/ops/ingest-queue` (see the module-level comment
-/// above). Stays `pub` (not `pub(crate)`) because the still-`ops`-scoped
-/// queue mutation handlers (`move`/`retry`/`pause`/`resume`/`cancel`/`bulk`,
-/// a sibling module) call back into this function to return the refreshed
-/// queue after mutating.
+/// List active ingest jobs.
+///
+/// Filter by workspace or library. Counts of running, queued and paused
+/// jobs include only libraries visible to the caller.
 #[utoipa::path(
     get,
     path = "/v1/ingest/queue",
@@ -482,8 +512,8 @@ pub async fn list_stage_events(
     params(IngestQueueQuery),
     responses(
         (status = 200, description = "Active ingest queue visible to the caller", body = IngestQueueResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized to read operations"),
+        (status = 401, description = "Authentication or queue read access is missing"),
+        (status = 403, description = "Request policy forbids reading the queue"),
     ),
 )]
 #[tracing::instrument(
@@ -536,6 +566,166 @@ pub async fn list_ingest_queue(
         },
         items,
     }))
+}
+
+const INGEST_ACTIVITY_WINDOW_MINUTES: i64 = 15;
+
+/// Summarize ingest activity.
+///
+/// Combines the current queue with jobs that reached a terminal state
+/// in the last 15 minutes, limited to libraries the caller can inspect.
+#[utoipa::path(
+    get,
+    path = "/v1/ingest/activity",
+    tag = "ingest",
+    operation_id = "getIngestActivity",
+    responses(
+        (status = 200, description = "Live ingest activity for authorized libraries", body = IngestActivityResponse),
+        (status = 401, description = "Caller is not authenticated"),
+        (status = 403, description = "Caller is not authorized to read operations"),
+    ),
+)]
+#[tracing::instrument(
+    level = "info",
+    name = "http.get_ingest_activity",
+    skip_all,
+    fields(running, queued, paused)
+)]
+pub async fn get_ingest_activity(
+    auth: AuthContext,
+    State(state): State<AppState>,
+) -> Result<Json<IngestActivityResponse>, ApiError> {
+    auth.require_any_scope(POLICY_USAGE_READ)?;
+    let generated_at = chrono::Utc::now();
+    let since = generated_at - chrono::Duration::minutes(INGEST_ACTIVITY_WINDOW_MINUTES);
+    let rows = ingest_repository::list_active_ingest_queue(&state.persistence.postgres, None, None)
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
+    let terminal =
+        ingest_repository::summarize_ingest_terminal_window(&state.persistence.postgres, since)
+            .await
+            .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
+    let activity = build_ingest_activity(&auth, rows, terminal, generated_at);
+    let span = tracing::Span::current();
+    span.record("running", activity.running);
+    span.record("queued", activity.queued);
+    span.record("paused", activity.paused);
+    Ok(Json(activity))
+}
+
+struct ActivityLibrary {
+    name: String,
+    running: i64,
+    queued: i64,
+    paused: i64,
+    stages: std::collections::BTreeMap<String, i64>,
+}
+
+fn sorted_stage_counts(
+    counts: std::collections::BTreeMap<String, i64>,
+) -> Vec<IngestActivityStageResponse> {
+    let mut stages = counts
+        .into_iter()
+        .map(|(stage, count)| IngestActivityStageResponse { stage, count })
+        .collect::<Vec<_>>();
+    stages.sort_by(|left, right| {
+        right.count.cmp(&left.count).then_with(|| left.stage.cmp(&right.stage))
+    });
+    stages
+}
+
+fn build_ingest_activity(
+    auth: &AuthContext,
+    rows: Vec<ingest_repository::IngestQueueItemRow>,
+    terminal: Vec<ingest_repository::IngestTerminalWindowRow>,
+    generated_at: chrono::DateTime<chrono::Utc>,
+) -> IngestActivityResponse {
+    let mut running = 0_i64;
+    let mut queued = 0_i64;
+    let mut paused = 0_i64;
+    let mut oldest_queued_at: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut stage_counts = std::collections::BTreeMap::<String, i64>::new();
+    let mut libraries = std::collections::BTreeMap::<Uuid, ActivityLibrary>::new();
+
+    for row in rows {
+        if !auth.has_library_permission(row.workspace_id, row.library_id, POLICY_USAGE_READ) {
+            continue;
+        }
+        let library = libraries.entry(row.library_id).or_insert_with(|| ActivityLibrary {
+            name: row.library_name,
+            running: 0,
+            queued: 0,
+            paused: 0,
+            stages: std::collections::BTreeMap::new(),
+        });
+        match row.queue_state.as_str() {
+            "leased" => {
+                running += 1;
+                library.running += 1;
+                let stage = row.current_stage.unwrap_or_else(|| "starting".to_string());
+                *stage_counts.entry(stage.clone()).or_default() += 1;
+                *library.stages.entry(stage).or_default() += 1;
+            }
+            "queued" => {
+                queued += 1;
+                library.queued += 1;
+                oldest_queued_at = Some(
+                    oldest_queued_at.map_or(row.queued_at, |current| current.min(row.queued_at)),
+                );
+            }
+            "paused" => {
+                paused += 1;
+                library.paused += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let mut completed_last_15_minutes = 0_i64;
+    let mut failed_last_15_minutes = 0_i64;
+    let mut completed_seconds = 0_f64;
+    for row in terminal {
+        if !auth.has_library_permission(row.workspace_id, row.library_id, POLICY_USAGE_READ) {
+            continue;
+        }
+        completed_last_15_minutes += row.completed;
+        failed_last_15_minutes += row.failed;
+        completed_seconds += row.completed_seconds;
+    }
+
+    let mut libraries = libraries
+        .into_iter()
+        .map(|(library_id, library)| IngestActivityLibraryResponse {
+            library_id,
+            library_name: library.name,
+            running: library.running,
+            queued: library.queued,
+            paused: library.paused,
+            stages: sorted_stage_counts(library.stages),
+        })
+        .collect::<Vec<_>>();
+    libraries.sort_by(|left, right| {
+        right
+            .running
+            .cmp(&left.running)
+            .then_with(|| right.queued.cmp(&left.queued))
+            .then_with(|| left.library_name.cmp(&right.library_name))
+    });
+
+    IngestActivityResponse {
+        generated_at,
+        running,
+        queued,
+        paused,
+        oldest_queued_seconds: oldest_queued_at
+            .map(|queued_at| (generated_at - queued_at).num_seconds().max(0)),
+        completed_last_15_minutes,
+        failed_last_15_minutes,
+        average_seconds_last_15_minutes: (completed_last_15_minutes > 0)
+            .then(|| completed_seconds / completed_last_15_minutes as f64),
+        stages: sorted_stage_counts(stage_counts),
+        libraries,
+    }
 }
 
 fn map_ingest_queue_item(row: ingest_repository::IngestQueueItemRow) -> IngestQueueItemResponse {

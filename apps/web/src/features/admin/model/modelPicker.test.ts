@@ -25,6 +25,15 @@ function catalogModel(overrides: Partial<AdminModelOption> = {}): AdminModelOpti
 }
 
 describe('buildModelPickerOptions', () => {
+  it('distinguishes an unset catalog price from explicit zero', () => {
+    const options = buildModelPickerOptions({
+      purpose: 'query_answer',
+      catalog: [catalogModel({ pricing: null }), catalogModel({ id: 'zero', modelName: 'zero' })],
+      discovered: [],
+    })
+    expect(options.find((option) => option.key === 'model-alpha')?.price).toBeUndefined()
+    expect(options.find((option) => option.key === 'zero')?.price?.input).toBe('0')
+  })
   it('offers what the provider has right now, not only what the catalog was seeded with', () => {
     // The router case that started this: no seeded chat model, so the dropdown
     // was empty and said nothing.

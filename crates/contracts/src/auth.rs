@@ -99,10 +99,8 @@ pub struct BootstrapAiSetup {
 pub struct BootstrapStatus {
     /// Whether an owner account must still be created.
     pub setup_required: bool,
-    /// Whether the deployment has a complete, validated `OpenID` Connect sign-in configuration.
-    ///
-    /// This is intentionally an availability signal only. `IdP` group membership
-    /// authorizes entry to the application, but never grants an application role.
+    /// Whether OpenID Connect sign-in is configured. Identity provider groups
+    /// can allow sign-in but do not grant application roles.
     pub sso_available: bool,
     /// AI setup options when configuration is available.
     pub ai_setup: Option<BootstrapAiSetup>,
@@ -180,10 +178,8 @@ pub struct PrincipalProfile {
     pub display_label: String,
 }
 
-/// System role assigned to a user principal (viewer < operator < admin).
-///
-/// Authoritative source for the UI shell's capability gating. Mirrors the
-/// `public.iam_system_role` PG enum and the `ShellRole` shell-bootstrap field.
+/// A `viewer` has read-only access. An `operator` can write within granted
+/// scopes. An `admin` can manage the entire installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SystemRole {

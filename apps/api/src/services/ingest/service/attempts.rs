@@ -226,6 +226,18 @@ impl IngestService {
         Ok(map_job_row(row))
     }
 
+    pub(crate) async fn cancel_job(&self, state: &AppState, job_id: Uuid) -> Result<(), ApiError> {
+        let changed = ingest_repository::cancel_ingest_job(&state.persistence.postgres, job_id)
+            .await
+            .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
+        if changed == 0 {
+            return Err(ApiError::BadRequest(
+                "Only queued, running, or paused jobs can be canceled".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn pause_job(&self, state: &AppState, job_id: Uuid) -> Result<(), ApiError> {
         let existing = ingest_repository::get_ingest_job_by_id(&state.persistence.postgres, job_id)
             .await

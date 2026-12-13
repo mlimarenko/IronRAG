@@ -42,6 +42,10 @@ pub struct KnowledgeContextBundleListResponse {
     total: Option<i64>,
 }
 
+/// List saved context bundles for a library.
+///
+/// Each page includes the total number of bundles. Use a bundle ID to
+/// inspect the retrieval traces and the sources selected for that query.
 #[utoipa::path(
     get,
     path = "/v1/knowledge/libraries/{libraryId}/context-bundles",
@@ -129,6 +133,10 @@ mod public_bundle_tests {
     }
 }
 
+/// Check document and graph coverage.
+///
+/// Check `graphStatus` before using the stored node and edge counts.
+/// The summary also reports document counts by status and the latest generation.
 #[tracing::instrument(
     level = "info",
     name = "http.knowledge.get_library_summary",
@@ -170,6 +178,10 @@ pub async fn get_library_summary(
     }))
 }
 
+/// Inspect a query's context bundle.
+///
+/// Returns retrieval traces and references to the selected chunks,
+/// entities, relations and evidence.
 #[tracing::instrument(
     level = "info",
     name = "http.get_context_bundle",
@@ -249,18 +261,10 @@ pub struct KnowledgeLibraryGenerationListResponse {
     total: Option<i64>,
 }
 
-/// Paginated history of graph-generation/build runs for the library,
-/// distinct from the single `latestGeneration` field on `/summary`.
+/// Get the current library generation.
 ///
-/// The derivation this wraps (`derive_library_generation_rows`) currently
-/// synthesizes at most one row — the library's *current* readable
-/// generation state — because there is no build-history table with a
-/// writer in the ingest/graph pipeline yet. This endpoint is the correct,
-/// honest read surface for that state today; `nextCursor` is always
-/// `null` because there is never more than one page. Real multi-row build
-/// history (timings, degraded passes over time) requires a schema change
-/// plus a pipeline write-path and is out of scope for this read-surface
-/// restoration.
+/// The list contains at most one entry, derived from text, vector and
+/// graph readiness. It is empty if none of the three is ready.
 #[tracing::instrument(
     level = "info",
     name = "http.list_library_generations",
@@ -274,7 +278,7 @@ pub struct KnowledgeLibraryGenerationListResponse {
     operation_id = "listKnowledgeLibraryGenerations",
     params(("libraryId" = uuid::Uuid, Path, description = "Library identifier")),
     responses(
-        (status = 200, description = "Knowledge generation history for the library", body = KnowledgeLibraryGenerationListResponse),
+        (status = 200, description = "Current library generation, if available", body = KnowledgeLibraryGenerationListResponse),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the library"),
         (status = 404, description = "Library not found"),

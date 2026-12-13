@@ -1,6 +1,68 @@
 import { expect, test } from '@playwright/test'
 
+import { catalogLibrary } from '../../src/shared/api/mocks/fixtures/catalog-library'
+import { shellViewerFixture } from '../../src/shared/api/mocks/fixtures/iam-session-resolve'
 import { openMockedApp, selectAssistantConversation, watchBrowserIssues } from './mock-app'
+
+for (const [width, locale, theme] of [
+  [1440, 'en', 'light'],
+  [320, 'ru', 'dark'],
+] as const) {
+  test(`missing query bindings lead to the current library at ${width}px`, async ({
+    page,
+  }, testInfo) => {
+    const issues = watchBrowserIssues(page, { readOnly: true })
+    await page.setViewportSize({ width, height: 900 })
+    await page.addInitScript(
+      ({ locale, theme }) => {
+        localStorage.setItem('ironrag.v1.locale', locale)
+        localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
+      },
+      { locale, theme },
+    )
+    const library = catalogLibrary({
+      runtimeReadiness: { missingBindingPurposes: ['extract_text', 'query_answer'] },
+    })
+    await openMockedApp(page, '/assistant', {
+      authenticated: true,
+      telemetryConsent: 'denied',
+      libraries: [library],
+      ai: {},
+    })
+    const alert = page.getByRole('main').getByRole('alert')
+    await expect(alert).toContainText(locale === 'ru' ? 'Генерация ответов' : 'Answer Generation')
+    await expect(alert).not.toContainText(/Понимание документов|Document Understanding/)
+    if (width === 320) await page.addStyleTag({ content: 'html { font-size: 200% !important }' })
+    const link = page.getByRole('link', {
+      name: locale === 'ru' ? 'Настроить привязки' : 'Configure bindings',
+    })
+    await expect(link).toHaveAttribute('href', `/admin/ai?scope=library&lib=${library.id}`)
+    await link.focus()
+    await expect(link).toBeFocused()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await page.screenshot({ path: testInfo.outputPath('missing-bindings.png') })
+    if (width === 320) await link.click()
+    else await link.press('Enter')
+    await expect(
+      page.getByRole('tab', { name: locale === 'ru' ? 'Привязки' : 'Bindings', selected: true }),
+    ).toBeVisible()
+    await issues.assertClean()
+  })
+}
+
+test('a reader gets help instead of a link to restricted settings', async ({ page }) => {
+  const issues = watchBrowserIssues(page, { readOnly: true })
+  await openMockedApp(page, '/assistant', {
+    authenticated: true,
+    telemetryConsent: 'denied',
+    viewer: { ...shellViewerFixture, role: 'viewer', isAdmin: false, accessLabel: 'Viewer' },
+    libraries: [catalogLibrary({ runtimeReadiness: { missingBindingPurposes: ['agent'] } })],
+  })
+  const main = page.getByRole('main')
+  await expect(main.getByRole('alert')).toContainText('Ask an administrator')
+  await expect(main.locator('a[href^="/admin/ai"]')).toHaveCount(0)
+  await issues.assertClean()
+})
 
 const title =
   'A long existing conversation title with enough words to wrap across several header lines, including additional context that also exceeds the desktop conversation column'

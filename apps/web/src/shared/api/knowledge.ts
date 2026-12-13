@@ -4,7 +4,7 @@ import type {
   KnowledgeGraphPreparationResponse,
   KnowledgeLibrarySummaryResponse,
 } from './generated'
-import { unwrap, type ApiErrorBody } from './runtime'
+import { ApiError, readApiErrorBody, unwrap } from './runtime'
 import { currentSessionEpoch, reportUnauthorizedResponse } from './sessionLifecycle'
 import type {
   KnowledgeGraphTopologyResponse,
@@ -16,6 +16,7 @@ import type {
 
 const API_BASE = '/v1'
 const MIN_PREPARATION_POLL_MS = 1000
+const PROGRESS_INTERVAL_MS = 200
 
 /**
  * Prepares the complete topology, then validates its streamed NDJSON before
@@ -43,18 +44,29 @@ async function getGraphTopologyStream(
 
   const topologyState = createTopologyState(preparation)
   const consumeFrame = createTopologyFrameConsumer(topologyState)
-  const emitProgress = (): void => {
-    options.onProgress?.(getTopologyProgress(topologyState))
+  const { onProgress } = options
+  let lastProgressAt = -Infinity
+  let lastReceived = -1
+  const emitProgress = (flush = false): void => {
+    if (!onProgress || topologyState.expectedNodes + topologyState.expectedEdges === 0) return
+    const now = performance.now()
+    if (!flush && now - lastProgressAt < PROGRESS_INTERVAL_MS) return
+    const progress = getTopologyProgress(topologyState)
+    const received = progress.nodesLoaded + progress.edgesLoaded
+    if (received === lastReceived) return
+    lastProgressAt = now
+    lastReceived = received
+    onProgress(progress)
   }
 
   await consumeTopologyResponse(response.body, consumeFrame, emitProgress, options.signal)
   options.signal?.throwIfAborted()
-  emitProgress()
+  emitProgress(true)
 
   return getTopologyResponse(topologyState)
 }
 
-interface GraphTopologyProgress {
+export interface GraphTopologyProgress {
   nodesLoaded: number
   edgesLoaded: number
   expectedNodes: number
@@ -64,17 +76,6 @@ interface GraphTopologyProgress {
 type GraphTopologyOptions = {
   signal?: AbortSignal
   onProgress?: (progress: GraphTopologyProgress) => void
-}
-
-type GraphTopologyProblemDetails = ApiErrorBody
-
-class KnowledgeApiError extends Error {
-  constructor(
-    public status: number,
-    public body: GraphTopologyProblemDetails,
-  ) {
-    super(body.detail || body.title || `API error ${status}`)
-  }
 }
 
 export class GraphPreparationError extends Error {
@@ -105,9 +106,9 @@ async function fetchGraphTopology(
   if (response.ok) return response
 
   reportUnauthorizedResponse(response.status, issuingEpoch)
-  const details = await getGraphTopologyProblemDetails(response)
+  const details = await readApiErrorBody(response)
   signal?.throwIfAborted()
-  throw new KnowledgeApiError(response.status, details)
+  throw new ApiError(response.status, details)
 }
 
 async function prepareGraphTopology(
@@ -222,23 +223,6 @@ function waitForPreparation(retryAfterMs: number, signal?: AbortSignal): Promise
   })
 }
 
-async function getGraphTopologyProblemDetails(
-  response: Response,
-): Promise<GraphTopologyProblemDetails> {
-  const body: GraphTopologyProblemDetails = { status: response.status }
-  try {
-    const parsed = (await response.json()) as Record<string, unknown>
-    return {
-      ...(typeof parsed.detail === 'string' ? { detail: parsed.detail } : {}),
-      ...(typeof parsed.code === 'string' ? { code: parsed.code } : {}),
-      ...(typeof parsed.title === 'string' ? { title: parsed.title } : {}),
-      status: response.status,
-    }
-  } catch {
-    return body
-  }
-}
-
 function createTopologyState(receipt: GraphPreparation): TopologyState {
   return {
     receipt,
@@ -282,6 +266,7 @@ function createTopologyFrameConsumer(state: TopologyState): (chunk: Uint8Array |
   const decoder = new TextDecoder('utf-8', { fatal: true })
   let buffer = new Uint8Array(256 * 1024)
   let bufferLength = 0
+  let scannedBytes = 0
 
   const decodeFrame = (bytes: Uint8Array): void => {
     const text = decoder.decode(bytes).trim()
@@ -291,7 +276,7 @@ function createTopologyFrameConsumer(state: TopologyState): (chunk: Uint8Array |
 
   const consumeLines = (flush: boolean): void => {
     let start = 0
-    for (let index = 0; index < bufferLength; index += 1) {
+    for (let index = scannedBytes; index < bufferLength; index += 1) {
       if (buffer[index] !== 0x0a) continue
       if (index === start) throw new Error('Empty graph frame')
       decodeFrame(buffer.subarray(start, index))
@@ -301,6 +286,7 @@ function createTopologyFrameConsumer(state: TopologyState): (chunk: Uint8Array |
       buffer.copyWithin(0, start, bufferLength)
       bufferLength -= start
     }
+    scannedBytes = bufferLength
     if (flush && bufferLength > 0) {
       throw new Error('Truncated graph topology frame')
     }

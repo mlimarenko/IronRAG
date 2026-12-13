@@ -11,6 +11,12 @@ pub const ASYNC_OP_STATUS_PROCESSING: &str = "processing";
 pub const ASYNC_OP_STATUS_READY: &str = "ready";
 pub const ASYNC_OP_STATUS_FAILED: &str = "failed";
 
+#[derive(Debug, Clone, Copy)]
+pub enum DocumentBatchKind {
+    Delete,
+    Reprocess { timeout: std::time::Duration },
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OpsAsyncOperationStatus {
@@ -60,23 +66,12 @@ impl OpsAsyncOperationStatus {
     }
 }
 
-/// Server-authoritative terminal disposition of a failed operation.
+/// Final classification of an ingest failure.
 ///
-/// Only the operation finalisation that owns an authoritative ingest failure
-/// classification writes this: `fail_content_ingest_attempt` maps the
-/// already-computed `ContentIngestFailureClassification` into it. `null` on the
-/// row is the honest answer whenever the server holds no terminal proof — an
-/// older row created before the column existed, an operation that has not
-/// settled, or an operation kind whose failure path is out of scope (web runs,
-/// deletes, query executions).
-///
-/// `content_unsupported` is the only value a connector may treat as
-/// `skipped_unsupported`: it marks a deterministic content admission/rejection
-/// (a byte-level `UnsupportedBinary`, `InvalidUtf8` or malformed local content
-/// — never the `upload_extraction_failed` code as a whole, which now also
-/// carries operational failures). A retryable failure that exhausted its
-/// attempt budget is `retry_exhausted`; any other terminal storage,
-/// configuration or worker failure is `operational_terminal`.
+/// Only `content_unsupported` permits a connector to report `skipped_unsupported`.
+/// The code `upload_extraction_failed` alone can also indicate an operational
+/// failure. `retry_exhausted` means no retries remain; `operational_terminal`
+/// covers other terminal storage, configuration or worker errors.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OpsFailureDisposition {
@@ -148,29 +143,22 @@ pub struct OpsAsyncOperation {
     pub subject_kind: Option<String>,
     pub subject_id: Option<Uuid>,
     pub parent_async_operation_id: Option<Uuid>,
+    /// Snapshot imports report `snapshot_target_populated`,
+    /// `snapshot_source_already_present`, `snapshot_unsupported_schema_version`
+    /// or `snapshot_archive_invalid`. Other import errors use `snapshot_import_failed`.
     pub failure_code: Option<String>,
-    /// Server-authoritative terminal disposition, written only by the ingest
-    /// failure finalisation that owns the classification. `null` means the
-    /// server holds no terminal proof for this operation.
+    /// `null` if the server has no confirmed classification for this operation.
     pub failure_disposition: Option<OpsFailureDisposition>,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
-    /// What the operation produced, for the kinds that produce something a
-    /// caller cannot reconstruct afterwards.
-    ///
-    /// A poller that is told `ready` otherwise learns only that the work
-    /// stopped. For a snapshot import that is not enough: a restore that moved
-    /// every row and one that silently moved none settle identically. The shape
-    /// is per `operation_kind` and deliberately untyped here — the kind that
-    /// writes it owns the schema — and `null` is the honest answer for every
-    /// kind that publishes nothing and for every operation still in flight.
+    /// Result by `operationKind`, or `null` if no result has been published.
+    /// For snapshot imports, check this report for the number of rows restored.
     #[schema(value_type = Option<Object>)]
     pub result_json: Option<serde_json::Value>,
 }
 
-/// Aggregated child-operation counts for a parent batch `OpsAsyncOperation`.
-/// Returned alongside the parent row so polling clients can render
-/// "completed / total" progress in a single response.
+/// Counts for admitted child operations. `total` can grow as the server
+/// accepts more children. Use the parent status to detect completion.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OpsAsyncOperationProgress {

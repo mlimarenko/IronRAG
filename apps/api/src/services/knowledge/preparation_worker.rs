@@ -190,16 +190,17 @@ async fn build_validated_artifact(
         .fetch_one(&state.persistence.postgres)
         .await?
     } else {
-        repositories::content_fingerprint_repository::graph_projection_is_current(
-            &state.persistence.postgres,
-            repositories::RuntimeGraphProjectionIdentity {
-                library_id: identity.library_id,
-                projection_version: identity.projection_version,
-                topology_generation: identity.topology_generation,
-            },
-        )
-        .await
-        .context("validate graph preparation owning sources")?
+        preparation::stale_snapshot_identity(&state.persistence.postgres, identity).await?
+            || repositories::content_fingerprint_repository::graph_projection_is_current(
+                &state.persistence.postgres,
+                repositories::RuntimeGraphProjectionIdentity {
+                    library_id: identity.library_id,
+                    projection_version: identity.projection_version,
+                    topology_generation: identity.topology_generation,
+                },
+            )
+            .await
+            .context("validate graph preparation owning sources")?
     };
     if !current
         || !preparation::identity_is_current(&state.persistence.postgres, identity).await?

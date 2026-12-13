@@ -1,5 +1,10 @@
+use std::sync::Arc;
+
 use super::*;
-use crate::infra::repositories::query_ir_cache_repository::QueryIrCacheWrite;
+use crate::infra::{
+    process_witness::{ProcessWitness, witnessed_multiplexed_connection},
+    repositories::query_ir_cache_repository::QueryIrCacheWrite,
+};
 
 /// Stable Redis key prefix for the hot IR cache.
 pub(super) const REDIS_IR_CACHE_PREFIX: &str = "ir_cache";
@@ -43,13 +48,18 @@ pub struct CachedIrEntry {
 pub struct PersistenceQueryIrCache<'a> {
     pub pool: &'a PgPool,
     pub redis: &'a RedisClient,
+    pub witness: Option<&'a Arc<ProcessWitness>>,
     pub schema_version: u16,
 }
 
 impl<'a> PersistenceQueryIrCache<'a> {
     #[must_use]
-    pub fn new(pool: &'a PgPool, redis: &'a RedisClient) -> Self {
-        Self { pool, redis, schema_version: QUERY_IR_SCHEMA_VERSION }
+    pub fn new(
+        pool: &'a PgPool,
+        redis: &'a RedisClient,
+        witness: Option<&'a Arc<ProcessWitness>>,
+    ) -> Self {
+        Self { pool, redis, witness, schema_version: QUERY_IR_SCHEMA_VERSION }
     }
 
     fn schema_version_pg(&self) -> i16 {
@@ -60,7 +70,8 @@ impl<'a> PersistenceQueryIrCache<'a> {
 #[async_trait]
 impl<'a> QueryIrCache for PersistenceQueryIrCache<'a> {
     async fn get(&self, library_id: Uuid, question_hash: &str) -> Option<CachedIrEntry> {
-        if let Some(entry) = redis_get_ir(self.redis, library_id, question_hash).await {
+        if let Some(entry) = redis_get_ir(self.redis, self.witness, library_id, question_hash).await
+        {
             return Some(CachedIrEntry {
                 ir: entry,
                 provider_kind: CACHE_HIT_REDIS_PROVIDER_KIND.to_string(),
@@ -104,7 +115,15 @@ impl<'a> QueryIrCache for PersistenceQueryIrCache<'a> {
         };
 
         // Warm the hot tier so the next read does not pay the pg round trip.
-        redis_set_ir(self.redis, library_id, question_hash, &ir, REDIS_IR_CACHE_TTL_SECS).await;
+        redis_set_ir(
+            self.redis,
+            self.witness,
+            library_id,
+            question_hash,
+            &ir,
+            REDIS_IR_CACHE_TTL_SECS,
+        )
+        .await;
 
         Some(CachedIrEntry {
             ir,
@@ -154,18 +173,32 @@ impl<'a> QueryIrCache for PersistenceQueryIrCache<'a> {
             );
         }
 
-        redis_set_ir(self.redis, library_id, question_hash, &entry.ir, REDIS_IR_CACHE_TTL_SECS)
-            .await;
+        redis_set_ir(
+            self.redis,
+            self.witness,
+            library_id,
+            question_hash,
+            &entry.ir,
+            REDIS_IR_CACHE_TTL_SECS,
+        )
+        .await;
     }
 }
 
 pub(super) async fn redis_get_ir(
     redis: &RedisClient,
+    witness: Option<&Arc<ProcessWitness>>,
     library_id: Uuid,
     question_hash: &str,
 ) -> Option<QueryIR> {
     let key = redis_key(library_id, question_hash);
-    let mut conn = match redis.get_multiplexed_async_connection().await {
+    let mut conn = match witnessed_multiplexed_connection(
+        redis,
+        witness,
+        "connect to redis for query IR cache read",
+    )
+    .await
+    {
         Ok(conn) => conn,
         Err(error) => {
             log_redis_read_connect_failure(&error);
@@ -189,7 +222,7 @@ pub(super) async fn redis_get_ir(
     }
 }
 
-fn log_redis_read_connect_failure(error: &redis::RedisError) {
+fn log_redis_read_connect_failure(error: &anyhow::Error) {
     tracing::warn!(?error, "query_ir_cache redis connect failed — treating as miss");
 }
 
@@ -203,6 +236,7 @@ fn log_redis_payload_invalid(key: &str, error: &serde_json::Error) {
 
 pub(super) async fn redis_set_ir(
     redis: &RedisClient,
+    witness: Option<&Arc<ProcessWitness>>,
     library_id: Uuid,
     question_hash: &str,
     ir: &QueryIR,
@@ -216,7 +250,13 @@ pub(super) async fn redis_set_ir(
             return;
         }
     };
-    let mut conn = match redis.get_multiplexed_async_connection().await {
+    let mut conn = match witnessed_multiplexed_connection(
+        redis,
+        witness,
+        "connect to redis for query IR cache write",
+    )
+    .await
+    {
         Ok(conn) => conn,
         Err(error) => {
             log_redis_write_connect_failure(&error);
@@ -232,7 +272,7 @@ fn log_redis_serialize_failure(key: &str, error: &serde_json::Error) {
     tracing::warn!(key, ?error, "query_ir_cache redis serialize failed — skipping");
 }
 
-fn log_redis_write_connect_failure(error: &redis::RedisError) {
+fn log_redis_write_connect_failure(error: &anyhow::Error) {
     tracing::warn!(?error, "query_ir_cache redis connect failed — skipping write");
 }
 
@@ -273,4 +313,34 @@ pub(super) fn validated_cached_outcome(
         return None;
     }
     Some(cached_outcome(entry))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use uuid::Uuid;
+
+    use super::redis_get_ir;
+    use crate::infra::process_witness::ProcessWitness;
+
+    #[tokio::test]
+    #[ignore = "requires two local Redis services via IRONRAG_REDIS_URL and IRONRAG_REDIS_URL_ALT"]
+    async fn ir_cache_a_b_a_connection_is_latched_as_drift() {
+        let first =
+            std::env::var("IRONRAG_REDIS_URL").expect("IRONRAG_REDIS_URL must point at Redis A");
+        let second = std::env::var("IRONRAG_REDIS_URL_ALT")
+            .expect("IRONRAG_REDIS_URL_ALT must point at Redis B");
+        let first = redis::Client::open(first).expect("Redis A client");
+        let second = redis::Client::open(second).expect("Redis B client");
+        let witness = Arc::new(ProcessWitness::new());
+
+        let _ = redis_get_ir(&first, Some(&witness), Uuid::nil(), "a-b-a").await;
+        let _ = redis_get_ir(&second, Some(&witness), Uuid::nil(), "a-b-a").await;
+        let _ = redis_get_ir(&first, Some(&witness), Uuid::nil(), "a-b-a").await;
+
+        let snapshot = witness.snapshot();
+        assert!(snapshot.redis.drifted());
+        assert!(!snapshot.ordinary_available());
+    }
 }

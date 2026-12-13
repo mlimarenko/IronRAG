@@ -10,7 +10,10 @@ use crate::{app::state::AppState, infra::repositories::ingest_repository};
 use super::attempt::execute_ingest_job;
 
 const PROCESS_CLAIM_MEMORY_RESERVED_MIB: u64 = 256;
-const PROCESS_CLAIM_MEMORY_PER_JOB_MIB: u64 = 512;
+// Observed peak for a mixed text/graph worker wave is about 100 MiB per job.
+// Keep a safety margin for a PDF parse spike while allowing the configured
+// pool-bound wave instead of capping an 8 GiB worker at 15 jobs.
+const PROCESS_CLAIM_MEMORY_PER_JOB_MIB: u64 = 160;
 
 pub(super) struct IngestJobOutcome {
     pub(super) job_id: Uuid,
@@ -150,4 +153,14 @@ fn spawn_claimed_ingest_job(
             IngestJobOutcome { job_id, worker_id, job_kind, library_id, started_at, result }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::memory_bound_process_claim_limit;
+
+    #[test]
+    fn eight_gib_worker_memory_bound_covers_the_configured_wave() {
+        assert!(memory_bound_process_claim_limit(8192) >= 32);
+    }
 }

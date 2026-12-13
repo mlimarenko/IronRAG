@@ -77,7 +77,7 @@ pub async fn publish_graph_refresh_success_with_graph_guard(
             && guard.document_id == input.document_id,
         "graph-refresh publication guard identity mismatch"
     );
-    let mut transaction = guard.into_transaction();
+    let (mut transaction, _admission) = guard.into_transaction();
     let observed_source_truth_version =
         lock_library_publication_source(&mut transaction, input.workspace_id, input.library_id)
             .await?;

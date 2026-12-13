@@ -56,6 +56,11 @@ def test_article_ancestor_descriptor_projection_is_minimal_and_classified() -> N
         "article.id",
         "article.parentArticle.id",
         "article.visibility.$type",
+        "article.visibility.permittedUsers.id",
+        "article.visibility.permittedUsers.login",
+        "article.visibility.permittedGroups.id",
+        "article.visibility.permittedGroups.name",
+        "article.visibility.permittedGroups.$type",
     }
     assert ancestor_paths <= dispositions.keys()
     assert dispositions["article.parentArticle.id"] >= {"identity", "security_gate"}

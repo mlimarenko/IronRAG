@@ -8,23 +8,11 @@ use crate::{
     services::ops::billing::DocumentCostSummary,
 };
 
-/// Caller never sees a page smaller than this unless the underlying data
-/// runs out; also the default when `limit` is omitted.
 pub(super) const DEFAULT_PAGE_LIMIT: u32 = 50;
-/// Matches the clamp used by the other cursor-paginated list in this API
-/// (`GET /v1/audit/events`'s `MAX_AUDIT_LIMIT` uses a higher bound because
-/// audit rows are cheaper; billing sub-resource rows carry decimal/JSON
-/// usage payloads, so this stays conservative).
 pub(super) const MAX_PAGE_LIMIT: u32 = 500;
 
-/// Shared query shape for every cursor-paginated billing GET. `cursor` is
-/// opaque and only valid against the endpoint that issued it (a provider-
-/// calls cursor is not interchangeable with a charges or document-costs
-/// cursor). `includeTotal` opts into the otherwise-omitted expensive total
-/// count, mirroring `ListDocumentsQuery.include_total` in the content
-/// domain rather than the plan's repeatable `include=` parameter — no
-/// other cheap-vs-expensive aggregate exists here to justify a multi-value
-/// `include` switch.
+/// Reuse a cursor only on the endpoint that issued it. `limit` defaults
+/// to 50 and is capped at 500. Set `includeTotal=true` to request a count.
 #[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
@@ -67,9 +55,8 @@ pub struct BillingChargePage {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentCostPage {
-    /// Freshness of the owning library rollup. While `reconciling` `items` is
-    /// empty, `nextCursor` is absent and `total` is absent: a per-document
-    /// cost is never ordered, paginated or counted from a stale aggregate.
+    /// While `reconciling`, `items` is empty and the response omits
+    /// `nextCursor` and `total`.
     pub cost_rollup_freshness: CostRollupFreshness,
     pub items: Vec<DocumentCostSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]

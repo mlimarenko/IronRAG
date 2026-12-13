@@ -3,12 +3,12 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
-    AdmissionError, AdmissionFailpoint, AdmissionOutcome, NewJob, NewMutation, NewOperation,
-    WebRunAdmissionBundle, WebRunAdmissionRequest, check_failpoint, find_mutation_for_update,
-    fingerprint, idempotency_scope, insert_job, insert_mutation, insert_operation, load_job,
-    load_operation_by_subject, lock_library,
+    AdmissionError, AdmissionFailpoint, AdmissionOutcome, NewJob, NewMutation,
+    WebRunAdmissionBundle, WebRunAdmissionRequest, begin_request_admission, check_failpoint,
+    find_mutation_for_update, fingerprint, idempotency_scope, insert_job, insert_mutation,
+    load_job, load_operation_by_subject, lock_library,
 };
-use crate::infra::repositories::ingest_repository;
+use crate::infra::repositories::{ingest_repository, ops_repository};
 
 pub async fn admit_web_run_with_failpoint(
     postgres: &sqlx::PgPool,
@@ -18,7 +18,7 @@ pub async fn admit_web_run_with_failpoint(
     let request_identity = web_request_identity(request)?;
     let request_fingerprint = fingerprint(&request_identity)?;
     let scope = idempotency_scope(request.workspace_id, request.requested_by_principal_id);
-    let mut transaction = postgres.begin().await?;
+    let mut transaction = begin_request_admission(postgres).await?;
     lock_library(&mut transaction, request.workspace_id, request.library_id).await?;
 
     if let Some(existing) = find_mutation_for_update(
@@ -62,17 +62,20 @@ pub async fn admit_web_run_with_failpoint(
     check_failpoint(failpoint, AdmissionFailpoint::AfterMutation)?;
 
     let run_id = Uuid::now_v7();
-    let async_operation = insert_operation(
+    let async_operation = ops_repository::create_async_operation_with_transaction(
         &mut transaction,
-        NewOperation {
-            workspace_id: request.workspace_id,
-            library_id: request.library_id,
+        &ops_repository::NewOpsAsyncOperation {
+            workspace_id: mutation.workspace_id,
+            library_id: Some(mutation.library_id),
             operation_kind: "web_capture",
-            surface_kind: &request.request_surface,
-            requested_by_principal_id: request.requested_by_principal_id,
+            surface_kind: &mutation.request_surface,
+            requested_by_principal_id: mutation.requested_by_principal_id,
+            status: "accepted",
             subject_kind: "content_web_ingest_run",
-            subject_id: run_id,
+            subject_id: Some(run_id),
             parent_async_operation_id: None,
+            completed_at: None,
+            failure_code: None,
         },
     )
     .await?;

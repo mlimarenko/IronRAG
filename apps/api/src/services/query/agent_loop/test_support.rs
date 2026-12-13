@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::query::completion_policy::AnswerCompletionAssessment;
 
 pub(super) fn with_test_completion_envelope(mut structured: Value) -> Value {
     let candidate_ready =
@@ -111,103 +112,6 @@ pub(super) fn auth_with_answer_tool_access() -> AuthContext {
         system_role: None,
     }
 }
-pub(super) fn verified_grounded_result(
-    answer_body: &str,
-    completion: AnswerCompletionAssessment,
-) -> crate::interfaces::http::mcp::McpToolResult {
-    crate::interfaces::http::mcp::McpToolResult {
-        content: vec![crate::interfaces::http::mcp::McpContentBlock {
-            content_type: "text",
-            text: answer_body.to_string(),
-        }],
-        structured_content: with_test_completion_envelope(serde_json::json!({
-            "answerBody": answer_body,
-            "finalAnswerReady": true,
-            "finalizable": true,
-            "lifecycleState": "completed",
-            "completion": completion,
-            "executionDetail": {
-                "verificationState": "verified",
-                "verificationWarnings": []
-            }
-        })),
-        is_error: false,
-    }
-}
-pub(super) fn grounded_answer_ledger_outcome(mut result_json: Value) -> ToolExecutionOutcome {
-    if let Some(structured_content) = result_json.get_mut("structuredContent") {
-        *structured_content = with_test_completion_envelope(std::mem::take(structured_content));
-    }
-    ToolExecutionOutcome {
-        arguments_json: None,
-        requested_arguments_json: None,
-        message_content: String::new(),
-        result_text: result_json
-            .pointer("/content/0/text")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        result_json: Some(result_json),
-        source_texts: Vec::new(),
-        document_reference: None,
-        grounded_answer_body: None,
-        grounded_answer_outcome: None,
-        grounded_answer_ready: false,
-        grounded_answer_completed: true,
-        grounded_answer_needs_follow_up: false,
-        grounded_answer_repair_reason: None,
-        grounded_answer_repair_exhausted: false,
-        grounded_answer_language: QueryLanguage::Auto,
-        grounded_answer_clarification_required: false,
-        is_error: false,
-        is_replay: false,
-        duration_ms: 0,
-        child_query_execution_ids: Vec::new(),
-        child_runtime_execution_ids: Vec::new(),
-    }
-}
-
-pub(super) fn ready_grounded_answer_passthrough_outcome(
-    answer_body: &str,
-    executed_query: &str,
-) -> ToolExecutionOutcome {
-    let structured_content = with_test_completion_envelope(serde_json::json!({
-        "answerBody": answer_body,
-        "finalAnswerReady": true,
-        "finalizable": true,
-        "completion": {"complete": true},
-        "lifecycleState": "completed",
-    }));
-    ToolExecutionOutcome {
-        arguments_json: Some(serde_json::json!({"query": executed_query}).to_string()),
-        requested_arguments_json: None,
-        message_content: String::new(),
-        result_text: Some("human text must not replace structured answerBody".to_string()),
-        result_json: Some(serde_json::json!({
-            "structuredContent": structured_content,
-            "isError": false
-        })),
-        source_texts: vec!["verifier-grade evidence".to_string()],
-        document_reference: None,
-        grounded_answer_body: Some(answer_body.to_string()),
-        grounded_answer_outcome: Some(AgentGroundedAnswerOutcome {
-            source_execution_id: Some(Uuid::from_u128(101)),
-            disposition: QueryAnswerDisposition::FactualReady,
-            clarification: QueryClarification::default(),
-        }),
-        grounded_answer_ready: true,
-        grounded_answer_completed: true,
-        grounded_answer_needs_follow_up: false,
-        grounded_answer_repair_reason: None,
-        grounded_answer_repair_exhausted: false,
-        grounded_answer_language: QueryLanguage::Auto,
-        grounded_answer_clarification_required: false,
-        is_error: false,
-        is_replay: false,
-        duration_ms: 5,
-        child_query_execution_ids: vec![Uuid::from_u128(101)],
-        child_runtime_execution_ids: vec![Uuid::from_u128(102)],
-    }
-}
 pub(super) fn synthetic_success_outcome() -> ToolExecutionOutcome {
     ToolExecutionOutcome {
         arguments_json: Some("{}".to_string()),
@@ -216,16 +120,8 @@ pub(super) fn synthetic_success_outcome() -> ToolExecutionOutcome {
         result_text: Some("ok".to_string()),
         result_json: None,
         source_texts: Vec::new(),
-        document_reference: None,
-        grounded_answer_body: None,
-        grounded_answer_outcome: None,
-        grounded_answer_ready: false,
-        grounded_answer_completed: false,
-        grounded_answer_needs_follow_up: false,
-        grounded_answer_repair_reason: None,
-        grounded_answer_repair_exhausted: false,
-        grounded_answer_language: QueryLanguage::Auto,
-        grounded_answer_clarification_required: false,
+        document_references: Vec::new(),
+        word_count: None,
         is_error: false,
         is_replay: false,
         duration_ms: 0,

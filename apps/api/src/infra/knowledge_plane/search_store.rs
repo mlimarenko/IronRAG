@@ -11,8 +11,9 @@ use crate::infra::knowledge_rows::{
 };
 
 use super::write_authority::{
-    ActiveEmbeddingProfileSource, ChunkVectorProfileInventory, IngestAttemptMutationOutcome,
-    IngestVectorWriteFence, LexicalQueryOrigin, VectorPlaneDeleteOutcome, VectorWriteFence,
+    ActiveEmbeddingProfileSource, ChunkVectorInventoryScope, ChunkVectorProfileInventory,
+    IngestAttemptMutationOutcome, IngestVectorWriteFence, LexicalQueryOrigin,
+    VectorPlaneDeleteOutcome, VectorWriteFence,
 };
 
 /// Shared handle for a [`SearchStore`] adapter.
@@ -187,14 +188,15 @@ pub trait SearchStore: Send + Sync {
         embedding_model_key: &str,
         vector_kind: &str,
     ) -> anyhow::Result<Option<u64>>;
-    /// Inspect visible active chunk vectors for an exact embedding
-    /// execution profile in one adapter call. Dimensions are ordered by the
-    /// implementation's strongest evidence first.
+    /// Count expected chunks and exact-profile vectors in the same snapshot.
+    /// Published inventory follows vector admission. Rebuild inventory includes
+    /// current text even before its vector channel is ready.
     async fn inspect_chunk_vector_profile(
         &self,
         library_id: Uuid,
         embedding_model_key: &str,
         vector_kind: &str,
+        scope: ChunkVectorInventoryScope,
     ) -> anyhow::Result<ChunkVectorProfileInventory>;
     /// Unconditional fixture/repair write. Product graph writes use
     /// [`Self::upsert_entity_vectors_bulk_fenced`].

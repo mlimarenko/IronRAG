@@ -5,6 +5,7 @@ use uuid::Uuid;
 use super::content_document_list_repository::{
     CURRENT_DOCUMENT_REVISION_JOIN_SQL, DERIVED_STATUS_CASE_SQL, LATEST_DOCUMENT_INGEST_JOB_SQL,
 };
+use crate::domains::ops::DocumentBatchKind;
 
 #[derive(Debug, Clone, FromRow)]
 pub struct OpsAsyncOperationRow {
@@ -24,9 +25,8 @@ pub struct OpsAsyncOperationRow {
     /// failure finalisation. `None` for older rows, unsettled rows, and every
     /// operation kind whose failure path is out of scope.
     pub failure_disposition: Option<String>,
-    /// Terminal per-kind result payload, written only by the guarded settle in
-    /// `settle_async_operation_with_result`. `None` for every operation kind
-    /// that publishes no result, and for every row that has not settled yet.
+    /// Per-kind operation payload. Batch reprocess records the accepted
+    /// selection here before the worker starts so recovery can verify it.
     pub result_json: Option<serde_json::Value>,
 }
 
@@ -284,19 +284,56 @@ pub async fn create_async_operation(
     postgres: &PgPool,
     input: &NewOpsAsyncOperation<'_>,
 ) -> Result<OpsAsyncOperationRow, sqlx::Error> {
-    create_async_operation_on(postgres, input).await
+    create_async_operation_on(postgres, input, None).await
+}
+
+pub(crate) async fn create_document_batch_parent(
+    postgres: &PgPool,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    principal_id: Uuid,
+    expected_children: usize,
+    kind: DocumentBatchKind,
+) -> Result<OpsAsyncOperationRow, sqlx::Error> {
+    let mut receipt = serde_json::json!({ "expectedChildren": expected_children });
+    let operation_kind = match kind {
+        DocumentBatchKind::Delete => "batch_delete_documents",
+        DocumentBatchKind::Reprocess { timeout } => {
+            receipt["timeoutSeconds"] = timeout.as_secs().into();
+            "batch_reprocess_documents"
+        }
+    };
+    create_async_operation_on(
+        postgres,
+        &NewOpsAsyncOperation {
+            workspace_id,
+            library_id: Some(library_id),
+            operation_kind,
+            surface_kind: "rest",
+            requested_by_principal_id: Some(principal_id),
+            status: "processing",
+            subject_kind: "library",
+            subject_id: Some(library_id),
+            parent_async_operation_id: None,
+            completed_at: None,
+            failure_code: None,
+        },
+        Some(&receipt),
+    )
+    .await
 }
 
 pub async fn create_async_operation_with_transaction(
     transaction: &mut PgConnection,
     input: &NewOpsAsyncOperation<'_>,
 ) -> Result<OpsAsyncOperationRow, sqlx::Error> {
-    create_async_operation_on(&mut *transaction, input).await
+    create_async_operation_on(&mut *transaction, input, None).await
 }
 
 async fn create_async_operation_on<'e, E>(
     executor: E,
     input: &NewOpsAsyncOperation<'_>,
+    result: Option<&serde_json::Value>,
 ) -> Result<OpsAsyncOperationRow, sqlx::Error>
 where
     E: Executor<'e, Database = Postgres>,
@@ -315,9 +352,18 @@ where
             parent_async_operation_id,
             created_at,
             completed_at,
-            failure_code
+            failure_code,
+            result_json
         )
-        values ($1, $2, $3, $4, $5::surface_kind, $6, $7::ops_async_operation_status, $8, $9, $10, now(), $11, $12)
+        select $1, $2, $3, $4, $5::surface_kind, $6, $7::ops_async_operation_status,
+               $8, $9, $10, now(), $11, $12, $13
+         where $10::uuid is null or exists (
+             select 1 from ops_async_operation
+              where id = $10
+                and (operation_kind <> 'batch_reprocess_documents'
+                     or status in ('accepted', 'processing'))
+              for share
+         )
         returning
             id,
             workspace_id,
@@ -346,6 +392,7 @@ where
     .bind(input.parent_async_operation_id)
     .bind(input.completed_at)
     .bind(input.failure_code)
+    .bind(result)
     .fetch_one(executor)
     .await
 }
@@ -358,30 +405,26 @@ pub async fn get_async_operation_progress(
         "select
             count(*)::bigint as total,
             count(*) filter (where status = 'ready')::bigint as completed,
-            count(*) filter (where status in ('failed', 'canceled', 'superseded'))::bigint as failed,
+            count(*) filter (where failed)::bigint as failed,
             count(*) filter (where status in ('accepted', 'processing'))::bigint as in_flight
-         from ops_async_operation
-         where parent_async_operation_id = $1",
+         from (
+             select status, status in ('failed', 'canceled', 'superseded') as failed
+             from ops_async_operation
+             where parent_async_operation_id = $1
+         ) children",
     )
     .bind(parent_id)
     .fetch_one(postgres)
     .await
 }
 
-/// Which persisted parent statuses a fan-out settle may transition from.
-///
-/// The settle never reopens a row it was not told to: the live worker, its
-/// abnormal-exit guard and the stranded-parent repair all use [`InFlight`];
-/// only the operator repair of a parent whose recorded failure contradicts its
-/// children uses [`ContradictedFailure`], and even then the settle fires only
-/// when the children disagree with the recorded failure.
-///
-/// [`InFlight`]: FanOutSettleGuard::InFlight
-/// [`ContradictedFailure`]: FanOutSettleGuard::ContradictedFailure
+/// Conditions checked in the same statement that settles the parent.
 #[derive(Debug, Clone, Copy)]
 pub enum FanOutSettleGuard {
-    /// A parent still `accepted`/`processing`.
+    /// The live worker or its abort handler owns the outcome.
     InFlight,
+    /// Operator repair must not race a worker still admitting children.
+    Stranded,
     /// A parent already terminal `failed` whose recorded outcome contradicts
     /// its persisted children (every child `ready`). The settle re-derives the
     /// terminal state from the children, so a genuine failure — one whose
@@ -390,48 +433,49 @@ pub enum FanOutSettleGuard {
 }
 
 impl FanOutSettleGuard {
-    const fn predicate(self) -> &'static str {
+    pub(crate) const fn predicate(self) -> &'static str {
         match self {
             Self::InFlight => "parent.status in ('accepted', 'processing')",
-            Self::ContradictedFailure => "parent.status = 'failed' and derived.status = 'ready'",
+            Self::Stranded => {
+                "parent.parent_async_operation_id is null
+                 and parent.subject_kind = 'library'
+                 and parent.operation_kind in ('batch_delete_documents', 'batch_reprocess_documents')
+                 and parent.status in ('accepted', 'processing')
+                 and derived.in_flight = 0
+                 and (
+                     (derived.total > 0 and (
+                         parent.result_json->'expectedChildren' = to_jsonb(derived.total)
+                         or (parent.operation_kind = 'batch_delete_documents'
+                             and parent.result_json->'expectedChildren' is null)
+                         or (parent.operation_kind = 'batch_reprocess_documents'
+                             and parent.result_json->'timeoutSeconds' is null)
+                     ))
+                     or (parent.operation_kind = 'batch_reprocess_documents'
+                         and jsonb_typeof(parent.result_json->'timeoutSeconds') = 'number'
+                         and parent.result_json->'timeoutSeconds' > '0'::jsonb
+                         and parent.result_json->'timeoutSeconds' <=
+                             to_jsonb(extract(epoch from now() - parent.created_at))
+                     )
+                 )"
+            }
+            Self::ContradictedFailure => {
+                "parent.parent_async_operation_id is null
+                 and parent.subject_kind = 'library'
+                 and parent.operation_kind = 'batch_delete_documents'
+                 and parent.status = 'failed'
+                 and parent.failure_code in ('graph_projection_failed', 'graph_cleanup_failed')
+                 and derived.all_ready
+                 and (parent.result_json->'expectedChildren' is null
+                      or parent.result_json->'expectedChildren' = to_jsonb(derived.total))"
+            }
         }
     }
 }
 
-/// The single point of truth for a fan-out parent's terminal state, derived
-/// from its persisted children in one statement.
-///
-/// A batch endpoint creates one parent `ops_async_operation` and fans out to
-/// child operations linked by `parent_async_operation_id`; the parent is the
-/// only row a poller watches. Every writer of a batch parent's status — the
-/// live worker, its abnormal-exit guard, the operator repair — goes through
-/// this statement, which derives the terminal state as a pure function of the
-/// children:
-///
-/// * every child terminal → `ready`, or `failed` with
-///   `children_failed:<failed>/<total>` when at least one child is
-///   `failed`/`canceled`/`superseded`;
-/// * a child still in `accepted`/`processing`, plus `fallback_failure_code` →
-///   `failed` with that code. A caller passes a code only when the children
-///   cannot decide and nothing else will settle the parent (the detached worker
-///   was aborted, the fan-out timed out, or every selected document failed
-///   before a child row existed);
-/// * no child at all (the fan-out's items are not child `ops_async_operation`
-///   rows) and `childless_status` set → that status. The caller's observed
-///   fan-out outcome is the aggregate input when there is nothing to aggregate;
-/// * otherwise no row matches and the parent is left untouched.
-///
-/// A failing *background* step (graph evidence cleanup, graph projection
-/// refresh) is not a deletion failure and must never be written here as the
-/// parent's status: the caller records it in `detail`, merged into the parent's
-/// `result_json` while the children still decide the status. `detail` is
-/// `null` for callers that have nothing to attach.
-///
-/// The update is guarded by [`guard`], so a concurrent settle wins exactly
-/// once. A rewrite that does not end `failed` clears `failure_disposition`;
-/// only a transition to `failed` keeps the earlier terminal proof.
-///
-/// [`guard`]: FanOutSettleGuard
+/// Settle a batch from its persisted children. A counted batch needs the
+/// entire selection to succeed. Use `fallback_failure_code` only if no worker
+/// can finish it. `childless_status` is for batches that do not create children.
+/// Background graph failures belong in `detail`, not in the deletion outcome.
 pub async fn settle_fan_out_operation_from_children(
     postgres: &PgPool,
     parent_id: Uuid,
@@ -440,33 +484,50 @@ pub async fn settle_fan_out_operation_from_children(
     detail: Option<&serde_json::Value>,
     guard: FanOutSettleGuard,
 ) -> Result<Option<OpsAsyncOperationRow>, sqlx::Error> {
+    // Admission holds FOR SHARE until commit. Count in a separate statement:
+    // the snapshot taken before waiting for that lock cannot see the new child.
+    let mut tx = postgres.begin_with("begin isolation level read committed").await?;
+    sqlx::query("select id from ops_async_operation where id = $1 for no key update")
+        .bind(parent_id)
+        .execute(&mut *tx)
+        .await?;
     let sql = format!(
         "with children as (
              select count(*)::bigint as total,
+                    bool_and(status = 'ready') as all_ready,
                     count(*) filter (where status in ('accepted', 'processing'))::bigint as in_flight,
-                    count(*) filter (where status in ('failed', 'canceled', 'superseded'))::bigint as failed
+                    count(*) filter (where status in ('failed', 'canceled', 'superseded'))::bigint as failed,
+                    case when min(failure_code) filter (where status in ('failed', 'canceled', 'superseded')) = max(failure_code) filter (where status in ('failed', 'canceled', 'superseded'))
+                              and not bool_or(status in ('failed', 'canceled', 'superseded') and failure_code is null)
+                         then min(failure_code) filter (where status in ('failed', 'canceled', 'superseded')) end as common_failure_code
                from ops_async_operation
               where parent_async_operation_id = $1
          ),
-         derived as (
-             select
-                 case
-                     when children.total > 0 and children.in_flight = 0 then
-                         case when children.failed > 0 then 'failed' else 'ready' end
-                     when $2::text is not null then 'failed'
-                     when children.total = 0 and $3::text is not null then $3::text
-                     else null
-                 end as status,
-                 case
-                     when children.total > 0 and children.in_flight = 0 then
-                         case
-                             when children.failed > 0
-                                 then format('children_failed:%s/%s', children.failed, children.total)
-                             else null
-                         end
-                     else $2::text
-                 end as failure_code
-               from children
+          outcomes as (
+              select children.*, parent.operation_kind = 'batch_reprocess_documents' as reprocess,
+                     children.total > 0 and children.in_flight = 0 and (
+                         (parent.operation_kind <> 'batch_reprocess_documents'
+                          and parent.result_json->'expectedChildren' is null)
+                         or to_jsonb(children.total) = parent.result_json->'expectedChildren'
+                     ) as fully_settled
+                from children join ops_async_operation parent on parent.id = $1
+          ),
+          derived as (
+              select total, in_flight, all_ready,
+                  case
+                      when fully_settled then case when failed > 0 then 'failed' else 'ready' end
+                      when $2::text is not null then 'failed'
+                      when total = 0 and not reprocess then $3::text
+                      else null
+                  end as status,
+                  case
+                      when fully_settled then case when failed > 0 then coalesce(
+                          case when reprocess then nullif(common_failure_code, 'admission_refused') end,
+                          format('children_failed:%s/%s', failed, total)
+                      ) end
+                      else $2::text
+                  end as failure_code
+                from outcomes
          )
          update ops_async_operation parent
             set status = derived.status::ops_async_operation_status,
@@ -501,13 +562,15 @@ pub async fn settle_fan_out_operation_from_children(
             parent.result_json",
         guard.predicate()
     );
-    sqlx::query_as::<_, OpsAsyncOperationRow>(sqlx::AssertSqlSafe(sql))
+    let settled = sqlx::query_as::<_, OpsAsyncOperationRow>(sqlx::AssertSqlSafe(sql))
         .bind(parent_id)
         .bind(fallback_failure_code)
         .bind(childless_status)
         .bind(detail)
-        .fetch_optional(postgres)
-        .await
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(settled)
 }
 
 /// Settles an operation and publishes its terminal result in one statement.

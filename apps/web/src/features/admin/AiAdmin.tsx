@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, ChevronRight, Sparkles } from 'lucide-react'
+import { AlertTriangle, CheckCircle2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
@@ -9,7 +9,7 @@ import { Badge, Button, PageHeader, Tabs } from '@/shared/ui'
 import { AccountsSection } from './ai/AccountsSection'
 import { AiWizard } from './ai/AiWizard'
 import { BindingsSection } from './ai/BindingsSection'
-import { DataBoundary } from './ai/common'
+import { AiScopeField, DataBoundary } from './ai/common'
 import { ModelsSection } from './ai/ModelsSection'
 import { ProvidersSection } from './ai/ProvidersSection'
 import { useAiAdminData } from './ai/api'
@@ -141,105 +141,59 @@ export default function AiAdmin() {
   const setWizard = (open: boolean) => {
     updateParam('wizard', open ? '1' : null)
   }
+  const recommended = recommendAiConfigSection(readiness)
   const openRecommended = () => {
-    const recommended = recommendAiConfigSection(readiness)
     changeSection(recommended)
     if (recommended === 'accounts') setAccountCreateRequest((value) => value + 1)
   }
   const ready = readiness.activeAccountCount > 0 && readiness.missingPurposes.length === 0
-  // Title and detail live in one record keyed by the stage so a future stage
-  // cannot gain a heading without gaining the sentence underneath it — they
-  // used to be two independent ternary chains over the same two conditions.
-  const { title: readinessTitle, detail: readinessDetail } = {
-    missingAccounts: {
-      title: t('admin.aiPanel.readiness.missingAccountsTitle'),
-      detail: t('admin.aiPanel.readiness.missingAccountsDetail'),
-    },
-    ready: {
-      title: t('admin.aiPanel.readiness.readyTitle'),
-      detail: t('admin.aiPanel.readiness.readyDetail'),
-    },
-    missingBindings: {
-      title: t('admin.aiPanel.readiness.missingBindingsTitle', {
-        count: readiness.missingPurposes.length,
-      }),
-      detail: t('admin.aiPanel.readiness.missingBindingsDetail', {
-        purposes: readiness.missingPurposes
-          .map((purpose) => t(`admin.aiPanel.purposeLabels.${purpose}`))
-          .join(', '),
-      }),
-    },
-  }[aiReadinessStage(readiness.activeAccountCount, ready)]
+  const stage = aiReadinessStage(readiness.activeAccountCount, ready)
+  const dataReady = !data.isLoading && !data.error
+  const scopeKey = `${selectedScope}:${scopeContext.workspaceId ?? ''}:${scopeContext.libraryId ?? ''}`
 
   return (
-    <div className="aicfg-readable-labels">
+    <div>
       <PageHeader
         eyebrow={adminBreadcrumb}
         title={t('admin.aiTitle')}
-        description={t('admin.aiSubtitle')}
         actions={
-          <Button variant="primary" onClick={() => setWizard(true)}>
-            <Sparkles size={15} />
+          <Button variant="default" disabled={!dataReady} onClick={() => setWizard(true)}>
             {t('admin.aiWizard.launch')}
           </Button>
         }
       />
+      <div className="ai-scope-bar">
+        <AiScopeField value={selectedScope} onChange={changeScope} />
+        {dataReady && ready && (
+          <div className="ai-readiness" role="status">
+            <CheckCircle2 size={16} aria-hidden="true" />
+            {t('admin.aiPanel.readiness.configuredRequired', {
+              configured: readiness.executableEffectiveBindings,
+              total: readiness.totalPurposes,
+            })}
+          </div>
+        )}
+      </div>
       <DataBoundary loading={data.isLoading} error={data.error} onRetry={() => void data.refetch()}>
-        <div className="ai-scope-bar">
-          <div
-            className="inheritance-ladder aicfg-ladder"
-            title={t('admin.aiPanel.inheritanceTooltip')}
-            aria-label={t('common.scope')}
-          >
-            <button
-              type="button"
-              className={selectedScope === 'instance' ? 'is-active' : ''}
-              onClick={() => changeScope('instance')}
-            >
-              {t('admin.aiPanel.scopeNames.instance')}
-            </button>
-            <ChevronRight size={13} />
-            <button
-              type="button"
-              className={selectedScope === 'workspace' ? 'is-active' : ''}
-              disabled={!activeWorkspace}
-              onClick={() => changeScope('workspace')}
-            >
-              {activeWorkspace?.name ?? t('admin.aiPanel.scopeNames.workspace')}
-            </button>
-            <ChevronRight size={13} />
-            <button
-              type="button"
-              className={selectedScope === 'library' ? 'is-active' : ''}
-              disabled={!activeLibrary}
-              onClick={() => changeScope('library')}
-            >
-              {activeLibrary?.name ?? t('admin.aiPanel.scopeNames.library')}
-            </button>
-          </div>
-        </div>
-        <div className={`ai-readiness ${ready ? '' : 'ai-readiness--warning'}`}>
-          <div>
-            {ready ? <CheckCircle2 size={20} /> : <AlertTriangle size={20} />}
+        {!ready && (
+          <div className="ai-readiness ai-readiness--warning">
+            <AlertTriangle size={16} aria-hidden="true" />
             <div>
-              <strong>{readinessTitle}</strong>
-              <p>{readinessDetail}</p>
+              {stage === 'missingAccounts'
+                ? t('admin.aiPanel.readiness.missingAccountsDetail')
+                : t('admin.aiPanel.readiness.missingBindingsDetail', {
+                    purposes: readiness.missingPurposes
+                      .map((purpose) => t(`admin.aiPanel.purposeLabels.${purpose}`))
+                      .join(', '),
+                  })}
             </div>
-          </div>
-          <div className="ai-readiness__action">
-            <span>
-              {t('admin.aiPanel.readiness.configuredRequired', {
-                configured: readiness.executableEffectiveBindings,
-                total: readiness.totalPurposes,
-              })}
-            </span>
-            {!ready && (
+            {section !== recommended && (
               <Button size="sm" onClick={openRecommended}>
-                {t(`admin.aiPanel.readiness.actions.${recommendAiConfigSection(readiness)}`)}
+                {t(`admin.aiPanel.readiness.actions.${recommended}`)}
               </Button>
             )}
           </div>
-        </div>
+        )}
         <Tabs
           id="ai-settings"
           label={t('admin.aiTitle')}
@@ -253,6 +207,7 @@ export default function AiAdmin() {
         >
           {section === 'bindings' && (
             <BindingsSection
+              key={scopeKey}
               selectedScope={selectedScope}
               scopeContext={scopeContext}
               availableAccounts={data.availableAccounts}
@@ -264,7 +219,7 @@ export default function AiAdmin() {
           )}
           {section === 'accounts' && (
             <AccountsSection
-              key={`${selectedScope}:${scopeContext.workspaceId ?? ''}:${scopeContext.libraryId ?? ''}:${accountCreateRequest}`}
+              key={`${scopeKey}:${accountCreateRequest}`}
               selectedScope={selectedScope}
               scopeContext={scopeContext}
               accounts={data.availableAccounts}
@@ -307,16 +262,16 @@ export default function AiAdmin() {
           )}
         </Tabs>
       </DataBoundary>
-      <AiWizard
-        open={wizardOpen}
-        onOpenChange={setWizard}
-        selectedScope={selectedScope}
-        onScopeChange={changeScope}
-        scopeContext={scopeContext}
-        accounts={data.availableAccounts}
-        providers={data.providers}
-        models={data.models}
-      />
+      {wizardOpen && (
+        <AiWizard
+          key={`${scopeContext.workspaceId ?? ''}:${scopeContext.libraryId ?? ''}`}
+          data={data}
+          onOpenChange={setWizard}
+          selectedScope={selectedScope}
+          onScopeChange={changeScope}
+          scopeContext={scopeContext}
+        />
+      )}
     </div>
   )
 }

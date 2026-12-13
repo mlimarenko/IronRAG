@@ -196,7 +196,11 @@ impl SearchService {
                 let page_is_complete = chunks.len() < CHUNK_REBUILD_FETCH_PAGE_SIZE;
                 let mut page_offset = 0usize;
                 if dimensions.is_none() {
-                    let first_batch_len = chunks.len().min(CHUNK_EMBEDDING_BATCH_SIZE);
+                    let first_batch_len = super::embedding::revision_chunk_embedding_batches(
+                        chunks.iter().map(|chunk| chunk.normalized_text.len()),
+                    )
+                    .first()
+                    .map_or(0, Vec::len);
                     let first_batch = &chunks[..first_batch_len];
                     let freshness = resolve_chunk_freshness_generations(
                         state,
@@ -325,26 +329,34 @@ async fn rebuild_chunk_embedding_page(
         resolve_chunk_freshness_generations(state, chunks, revision_number_cache).await?;
 
     let parallelism = state.settings.ingestion_embedding_parallelism.max(1);
-    let batch_results = stream::iter(
-        chunks
-            .chunks(CHUNK_EMBEDDING_BATCH_SIZE)
-            .zip(freshness_per_chunk.chunks(CHUNK_EMBEDDING_BATCH_SIZE))
-            .map(|(chunk_batch, freshness_batch)| {
-                let binding = embedding_binding.clone();
-                async move {
-                    let (_, rows) = embed_rebuild_chunk_batch_rows(
-                        state,
-                        chunk_batch,
-                        freshness_batch,
-                        &binding,
-                        embedding_model_key,
-                        Some(expected_dimensions),
-                    )
-                    .await?;
-                    Ok::<_, anyhow::Error>(rows)
-                }
-            }),
-    )
+    let batch_ranges: Vec<std::ops::Range<usize>> =
+        super::embedding::revision_chunk_embedding_batches(
+            chunks.iter().map(|chunk| chunk.normalized_text.len()),
+        )
+        .into_iter()
+        .filter_map(|indices| {
+            let start = *indices.first()?;
+            let end = indices.last()?.saturating_add(1);
+            Some(start..end)
+        })
+        .collect();
+    let batch_results = stream::iter(batch_ranges.into_iter().map(|range| {
+        let chunk_batch = &chunks[range.clone()];
+        let freshness_batch = &freshness_per_chunk[range];
+        let binding = embedding_binding.clone();
+        async move {
+            let (_, rows) = embed_rebuild_chunk_batch_rows(
+                state,
+                chunk_batch,
+                freshness_batch,
+                &binding,
+                embedding_model_key,
+                Some(expected_dimensions),
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(rows)
+        }
+    }))
     .buffer_unordered(parallelism)
     .collect::<Vec<_>>()
     .await;

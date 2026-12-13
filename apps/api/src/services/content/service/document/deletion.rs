@@ -101,7 +101,7 @@ impl ContentService {
         library_id: Uuid,
         document_id: Uuid,
     ) {
-        if let Err(error) = self.converge_document_technical_facts(state, document_id, None).await {
+        if let Err(error) = self.delete_document_technical_facts(state, document_id).await {
             tracing::warn!(
                 %document_id,
                 %library_id,

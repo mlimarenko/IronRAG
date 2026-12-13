@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, authApi } from '@/shared/api'
 import type { BootstrapStatus } from '@/shared/api/auth'
+import { chooseOption } from '@/shared/test/chooseOption'
 
 import LoginPage from './LoginPage'
 
@@ -141,10 +142,11 @@ describe('LoginPage', () => {
     expect(screen.getAllByRole('heading')).toHaveLength(1)
     expect(document.querySelector('.login-story')).toBeNull()
     expect(loginField).toHaveAttribute('autocomplete', 'username')
-    expect(loginField).toHaveAttribute('placeholder')
+    expect(loginField).toHaveAccessibleName('Login')
+    expect(loginField).toHaveFocus()
     expect(loginForm).toContainElement(screen.getByRole('button', { name: /language/i }))
     expect(passwordField).toHaveAttribute('autocomplete', 'current-password')
-    expect(passwordField).toHaveAttribute('placeholder')
+    expect(passwordField).toHaveAccessibleName('Password')
     expect(
       screen.queryByRole('link', { name: 'Continue with single sign-on' }),
     ).not.toBeInTheDocument()
@@ -253,7 +255,9 @@ describe('LoginPage', () => {
       await screen.findByRole('heading', { name: 'Initial Setup', level: 1 }),
     ).toBeInTheDocument()
     expect(screen.getAllByRole('heading')).toHaveLength(1)
-    expect(await screen.findByRole('button', { name: /Provider Alpha/ })).toBeInTheDocument()
+    expect(await screen.findByText('Provider Alpha')).toBeVisible()
+    expect(screen.queryByRole('combobox')).toBeNull()
+    expect(screen.getAllByText('Configured by environment')).toHaveLength(1)
     expect(authApi.getIamBootstrap).toHaveBeenCalledTimes(1)
   })
 
@@ -265,6 +269,52 @@ describe('LoginPage', () => {
       expect(screen.getByRole('button', { name: 'Complete Setup' })).toBeDisabled()
     })
     expect(mocks.app.bootstrapSetup).not.toHaveBeenCalled()
+  })
+
+  it('lets the operator retry unavailable setup without showing an empty catalog', async () => {
+    const user = userEvent.setup()
+    mocks.app.isBootstrapRequired = true
+    vi.mocked(authApi.getIamBootstrap).mockRejectedValueOnce(new Error('internal detail'))
+    renderLoginPage()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Failed to load initial setup configuration',
+    )
+    expect(screen.queryByText(/no providers available/i)).toBeNull()
+    expect(screen.getByRole('button', { name: 'Complete Setup' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('Provider Alpha')).toBeVisible()
+    expect(mocks.app.bootstrapSetup).not.toHaveBeenCalled()
+  })
+
+  it('clears only provider input when switching between bundles', async () => {
+    const user = userEvent.setup()
+    mocks.app.isBootstrapRequired = true
+    const alpha = readyBootstrapStatus.aiSetup!.bindingBundles[0]!
+    const beta = {
+      ...alpha,
+      providerCatalogId: 'other',
+      displayName: 'Provider Beta',
+      credentialSource: 'missing' as const,
+      credentialPolicy: { ...alpha.credentialPolicy, baseUrlMode: 'required' as const },
+    }
+    vi.mocked(authApi.getIamBootstrap).mockResolvedValueOnce({
+      ...readyBootstrapStatus,
+      aiSetup: { bindingBundles: [alpha, beta] },
+    })
+    renderLoginPage()
+    const provider = await screen.findByRole('combobox', { name: 'Provider' })
+    const email = screen.getByRole('textbox', { name: 'Email' })
+    await user.type(email, 'owner@example.com')
+    await chooseOption(user, provider, 'Provider Beta')
+    await user.type(
+      screen.getByRole('textbox', { name: 'Provider address' }),
+      'https://provider.example',
+    )
+    await chooseOption(user, provider, 'Provider Alpha')
+    await chooseOption(user, provider, 'Provider Beta')
+    expect(screen.getByRole('textbox', { name: 'Provider address' })).toHaveValue('')
+    expect(email).toHaveValue('owner@example.com')
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 
   it('returns to sign in with an explanation when bootstrap status is forbidden', async () => {
@@ -292,9 +342,9 @@ describe('LoginPage', () => {
     )
     renderLoginPage()
 
-    await user.type(await screen.findByLabelText('Admin login'), 'owner')
-    await user.type(screen.getByLabelText('Email'), 'owner@example.com')
-    await user.type(screen.getByLabelText('Password'), 'secure-password')
+    await user.type(await screen.findByRole('textbox', { name: 'Admin login' }), 'owner')
+    await user.type(screen.getByRole('textbox', { name: 'Email' }), 'owner@example.com')
+    await user.type(screen.getByLabelText(/^Password/), 'secure-password')
     await user.click(screen.getByRole('button', { name: 'Complete Setup' }))
 
     expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument()

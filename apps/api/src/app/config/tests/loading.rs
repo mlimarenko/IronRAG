@@ -74,9 +74,9 @@ fn assert_local_runtime_identity_and_secrets(settings: &Settings) {
 
 fn assert_ingestion_and_scheduler_defaults(settings: &Settings) {
     assert_eq!(settings.ingestion_graph_extract_parallelism_per_doc, 16);
-    assert_eq!(settings.ingestion_max_parallel_jobs_global, 64);
-    assert_eq!(settings.ingestion_max_parallel_jobs_per_workspace, 16);
-    assert_eq!(settings.ingestion_max_parallel_jobs_per_library, 4);
+    assert_eq!(settings.ingestion_max_parallel_jobs_global, 20);
+    assert_eq!(settings.ingestion_max_parallel_jobs_per_workspace, 15);
+    assert_eq!(settings.ingestion_max_parallel_jobs_per_library, 10);
     assert_eq!(settings.ingestion_memory_soft_limit_mib, 0);
 }
 

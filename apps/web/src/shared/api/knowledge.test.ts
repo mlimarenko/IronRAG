@@ -62,6 +62,52 @@ describe('graph preparation and stream', () => {
     ])
     expect(fetch.mock.calls[0]?.[1]?.method).toBe('POST')
   })
+  it('coalesces a burst of progress updates without losing terminal counts', async () => {
+    vi.spyOn(performance, 'now').mockReturnValue(0)
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const encoder = new TextEncoder()
+        for (const frame of frames) {
+          controller.enqueue(encoder.encode(`${JSON.stringify(frame)}\n`))
+        }
+        controller.close()
+      },
+    })
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(receipt))
+      .mockResolvedValueOnce(new Response(body))
+    const onProgress = vi.fn()
+    await knowledgeApi.getGraphTopology('library-1', { onProgress })
+
+    expect(onProgress.mock.calls).toEqual([
+      [{ nodesLoaded: 0, edgesLoaded: 0, expectedNodes: 2, expectedEdges: 1 }],
+      [{ nodesLoaded: 2, edgesLoaded: 1, expectedNodes: 2, expectedEdges: 1 }],
+    ])
+  })
+  it('joins a large frame split across chunks and UTF-8 character boundaries', async () => {
+    const label = 'узел'.repeat(40_000)
+    const rows = frames.map((frame) =>
+      frame.s === 'nodes' ? { ...frame, d: [{ i: 2, l: label }] } : frame,
+    )
+    const data = new TextEncoder().encode(
+      rows.map((frame) => JSON.stringify(frame)).join('\n') + '\n',
+    )
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let offset = 0; offset < data.length; offset += 4093) {
+          controller.enqueue(data.subarray(offset, offset + 4093))
+        }
+        controller.close()
+      },
+    })
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(receipt))
+      .mockResolvedValueOnce(new Response(body))
+    const graph = await knowledgeApi.getGraphTopology('library-1')
+
+    expect(graph.entities).toMatchObject([{ canonicalLabel: label }])
+    expect(graph.documentLinks).toHaveLength(1)
+  })
   it('bounds zero-interval polls and proceeds through active phases', async () => {
     vi.useFakeTimers()
     const fetch = vi
@@ -135,10 +181,15 @@ describe('graph preparation and stream', () => {
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(Response.json({ ...receipt, status: 'queued', retryAfterMs: 0 }))
       .mockResolvedValue(
-        new Response(JSON.stringify({ code: 'graph_unavailable' }), { status: 503 }),
+        Response.json({ code: 'graph_unavailable', request_id: 'request-1' }, { status: 503 }),
       )
     const result = knowledgeApi.getGraphTopology('library-1')
-    const rejected = expect(result).rejects.toMatchObject({ status: 503 })
+    const rejected = expect(result).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 503,
+      code: 'graph_unavailable',
+      body: { request_id: 'request-1' },
+    })
     await vi.advanceTimersByTimeAsync(2000)
     await rejected
     expect(fetch).toHaveBeenCalledTimes(2)

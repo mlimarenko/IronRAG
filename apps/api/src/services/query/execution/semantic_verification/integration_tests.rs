@@ -84,6 +84,100 @@ fn warning(code: &str) -> QueryVerificationWarning {
 }
 
 #[test]
+fn pinned_source_addresses_are_not_mistaken_for_source_text() -> TestResult {
+    use crate::services::query::{
+        assistant_grounding::AssistantGroundingEvidence,
+        execution::{
+            types::AuthoritativeAnswerEvidence,
+            verification::{
+                AnswerVerificationRequest, reconcile_checked_evidence,
+                verify_answer_against_authoritative_evidence,
+            },
+        },
+        planner::QueryIntentProfile,
+    };
+
+    let question = "What did the search return?";
+    let source = "The search returned one result.";
+    let document = Uuid::from_u128(1);
+    let revision = Uuid::from_u128(2);
+    let unrelated = Uuid::from_u128(3);
+    let address = format!("{document}@{revision}");
+    let answer = format!("{source} Source: `{address}`.");
+    let grounding = AssistantGroundingEvidence {
+        verification_corpus: vec![source.into()],
+        ..Default::default()
+    };
+    let evidence = AuthoritativeAnswerEvidence {
+        bundle: None,
+        chunk_rows: Vec::new(),
+        structured_blocks: Vec::new(),
+        technical_facts: Vec::new(),
+    };
+    let intent = QueryIntentProfile { exact_literal_technical: true, ..Default::default() };
+    let check =
+        |candidate: &str, checked: Option<&SemanticVerificationReport>, blockers: &[&str]| {
+            let request = || AnswerVerificationRequest {
+                question,
+                answer: candidate,
+                intent_profile: &intent,
+                evidence: &evidence,
+                chunks: &[],
+                assistant_grounding: &grounding,
+            };
+            let mut verification = verify_answer_against_authoritative_evidence(request());
+            verification.warnings.extend(blockers.iter().map(|code| warning(code)));
+            if let Some(checked) = checked {
+                reconcile_checked_evidence(request(), &mut verification, checked);
+                apply_semantic_report(&mut verification, checked.clone());
+            }
+            verification
+        };
+
+    let receipt =
+        report(&fixture(question, &answer, source)?, "supported", "complete", "factual_answer")?;
+    assert_eq!(check(&answer, None, &[]).unsupported_literals, [address.clone()]);
+    let verified = check(&answer, Some(&receipt), &[]);
+    assert!(verified.unsupported_literals.is_empty());
+    assert_eq!(verified.state, State::Verified);
+    let changed = format!("Earlier, {answer}");
+    assert_eq!(check(&changed, Some(&receipt), &[]).unsupported_literals, [address.clone()]);
+    for blocker in ["partial_coverage", "enumeration_coverage_partial"] {
+        let blocked = check(&answer, Some(&receipt), &[blocker]);
+        assert!(blocked.unsupported_literals.is_empty());
+        assert!(blocked.warnings.iter().any(|warning| warning.code == blocker));
+        let visible = finalize_answer_visibility(
+            VerificationLevel::Moderate,
+            blocked.state,
+            &blocked.warnings,
+            QueryLanguage::En,
+            &answer,
+            AnswerVisibilityKind::FactualCandidate,
+        );
+        assert_eq!(visible.disposition, crate::domains::query::QueryAnswerDisposition::NonTerminal);
+    }
+
+    for (candidate, literal) in [
+        (format!("{source} Source: `{document}@{unrelated}`."), format!("{document}@{unrelated}")),
+        (format!("{source} Source: `{revision}@{document}`."), format!("{revision}@{document}")),
+        (format!("{answer}\n\n```\n{address}\n```"), address.clone()),
+        (format!("{answer}\n\nThe account name is `{document}`."), document.to_string()),
+        (format!("{answer}\n\nThe release was `9.9.9`."), "9.9.9".to_string()),
+    ] {
+        let receipt = report(
+            &fixture(question, &candidate, source)?,
+            "supported",
+            "complete",
+            "factual_answer",
+        )?;
+        let verification = check(&candidate, Some(&receipt), &[]);
+        assert!(verification.unsupported_literals.contains(&literal), "{candidate}");
+        assert_ne!(verification.state, State::Verified, "{candidate}");
+    }
+    Ok(())
+}
+
+#[test]
 fn completed_assessments_map_without_conflating_caveats_refusals_or_operations() -> TestResult {
     let prepared = fixture("Q", "A raw candidate.", "A neutral selected source.")?;
     for (support, completeness, response, expected) in [

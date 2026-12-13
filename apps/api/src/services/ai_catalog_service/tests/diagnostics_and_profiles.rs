@@ -113,6 +113,21 @@ fn provider_profile_defaults_typed_policies_for_existing_metadata() {
 }
 
 #[test]
+fn catalog_cache_write_multipliers_must_be_positive() {
+    let provider = sample_provider("synthetic-router");
+    let mut metadata = serde_json::to_value(&provider.profile).expect("profile");
+    for (long, extended) in [(0, 2), (2, -1)] {
+        metadata["catalogCacheWriteMultipliers"] =
+            serde_json::json!({"longContext": long, "ttl12h": extended});
+        let error = parse_provider_profile(&provider.provider_kind, &metadata)
+            .expect_err("invalid cache write multiplier");
+        assert!(
+            matches!(error, ApiError::BadRequest(reason) if reason.contains("catalogCacheWriteMultipliers"))
+        );
+    }
+}
+
+#[test]
 fn provider_profile_rejects_non_positive_request_policy_limit() {
     let provider = sample_provider("synthetic-router");
     let mut metadata =

@@ -17,10 +17,10 @@ from .webhook import make_bookstack_handler
 
 def build_bookstack_adapter(
     settings: BookStackSettings,
-    _policies: PolicyOverrides,
+    policies: PolicyOverrides,
 ) -> BookStackAdapter:
     """The registry factory; this source reads no per-kind policy."""
-    return BookStackAdapter(settings)
+    return BookStackAdapter(settings, policies)
 
 
 PLUGIN = SourcePlugin(

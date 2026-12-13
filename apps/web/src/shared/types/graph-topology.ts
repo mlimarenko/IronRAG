@@ -1,5 +1,3 @@
-import type { GraphStatus } from '@/shared/types'
-
 export interface KnowledgeTopologyEntity {
   entityId: string
   key?: string
@@ -38,7 +36,4 @@ export interface KnowledgeGraphTopologyResponse {
   entities: KnowledgeTopologyEntity[]
   relations: KnowledgeTopologyRelation[]
   documentLinks: KnowledgeTopologyDocumentLink[]
-  status?: GraphStatus
-  convergenceStatus?: string
-  updatedAt?: string
 }

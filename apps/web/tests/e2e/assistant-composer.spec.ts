@@ -135,6 +135,8 @@ async function composerMetrics(page: Page) {
       listHeight: list.height,
       sendWidth: send.width,
       sendHeight: send.height,
+      sendBottom: send.bottom,
+      textareaBottom: rect.bottom,
       sendVisible:
         send.width > 0 && send.height > 0 && send.top >= 0 && send.bottom <= window.innerHeight,
       horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
@@ -152,6 +154,9 @@ test('the composer follows the draft and shrinks again after clearing', async ({
   expect(empty.height).toBeLessThanOrEqual(48)
   expect(empty.scrollHeight).toBeLessThanOrEqual(empty.clientHeight + 1)
   await expect(send).toBeDisabled()
+  await textarea.focus()
+  await expect(page.locator('.composer')).toHaveCSS('outline-style', 'solid')
+  await page.screenshot({ path: 'test-results/e2e/assistant-composer-focus.png' })
 
   // Eleven rows fit on a tall desktop: the old 170px ceiling is gone and
   // nothing scrolls while the chat still has room.
@@ -162,6 +167,11 @@ test('the composer follows the draft and shrinks again after clearing', async ({
   expect(tall.height).toBeLessThanOrEqual(14 * tall.lineHeight + 1)
   expect(tall.height).toBeLessThanOrEqual(900 * 0.3 + 1)
   expect(tall.scrollHeight).toBeLessThanOrEqual(tall.clientHeight + 1)
+  // The action keeps its square size and tracks the bottom edge instead of
+  // stretching into a tall bar beside the draft.
+  expect(tall.sendHeight).toBe(empty.sendHeight)
+  expect(tall.sendHeight).toBeLessThanOrEqual(44)
+  expect(Math.abs(tall.sendBottom - tall.textareaBottom)).toBeLessThanOrEqual(1)
   await expect(send).toBeEnabled()
   await settle(page)
   await page.screenshot({ path: 'test-results/e2e/assistant-composer-tall-draft.png' })
@@ -226,6 +236,7 @@ for (const theme of ['light', 'dark'] as const) {
     expect(metrics.sendVisible).toBe(true)
     expect(metrics.sendWidth).toBeGreaterThanOrEqual(44)
     expect(metrics.sendHeight).toBeGreaterThanOrEqual(44)
+    expect(metrics.sendHeight).toBeLessThanOrEqual(48)
     expect(metrics.fontSize).toBeGreaterThanOrEqual(16)
     expect(metrics.horizontalOverflow).toBe(false)
     await settle(page)
@@ -260,6 +271,7 @@ test.describe('coarse pointer', () => {
     const metrics = await composerMetrics(page)
     expect(metrics.sendWidth).toBeGreaterThanOrEqual(44)
     expect(metrics.sendHeight).toBeGreaterThanOrEqual(44)
+    expect(metrics.sendHeight).toBeLessThanOrEqual(48)
     expect(metrics.fontSize).toBeGreaterThanOrEqual(16)
     expect(metrics.horizontalOverflow).toBe(false)
   })
@@ -312,6 +324,7 @@ const transportExecution = {
   verificationWarnings: [],
   chunkReferences: [],
   preparedSegmentReferences: [],
+  documentWindowReferences: [],
   technicalFactReferences: [],
   entityReferences: [],
   relationReferences: [],
@@ -448,7 +461,8 @@ for (const { width, recover } of [
     await expect(reply.getByRole('alert')).toHaveCount(1)
     await expect(reply.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
     await expect(reply).not.toContainText(/internal verifier detail|query_answer_unverified/)
-    await page.getByRole('button', { name: 'Language', exact: true }).click()
+    await page.getByRole('button', { name: 'User menu', exact: true }).click()
+    await page.getByRole('menuitemradio', { name: 'Русский', exact: true }).click()
     await expect(reply.getByRole('alert')).toHaveText(
       'Не удалось подтвердить ответ по доступным источникам.',
     )

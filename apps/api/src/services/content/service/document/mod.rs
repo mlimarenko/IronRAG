@@ -76,16 +76,14 @@ impl DeletedDocumentGraphCleanup {
     }
 }
 
-fn apply_document_hint_to_active_revision(
-    summary: &mut ContentDocumentSummary,
+fn document_hint_matches(
+    summary: &ContentDocumentSummary,
     revision_id: Uuid,
-    document_hint: Option<String>,
-) {
-    if let Some(active_revision) =
-        summary.active_revision.as_mut().filter(|revision| revision.id == revision_id)
-    {
-        active_revision.document_hint = document_hint;
-    }
+    hint: Option<&str>,
+) -> bool {
+    summary.active_revision.as_ref().is_some_and(|revision| {
+        revision.id == revision_id && revision.document_hint.as_deref() == hint
+    })
 }
 
 fn next_document_list_cursor(

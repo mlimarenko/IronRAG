@@ -52,6 +52,8 @@ const mocks = vi.hoisted(() => ({
   libraryError: null as Error | null,
   libraryPending: false,
   queuePending: false,
+  attemptsError: null as Error | null,
+  refetchAttempts: vi.fn(),
   refetchLibrary: vi.fn(),
   refetch: vi.fn(),
   pause: vi.fn(),
@@ -119,7 +121,12 @@ vi.mock('./queue/api', () => ({
   }),
   useQueueInspector: () => ({
     attemptQuery: { data: undefined, isLoading: false },
-    attemptsQuery: { data: [], isLoading: false },
+    attemptsQuery: {
+      data: [],
+      isLoading: false,
+      error: mocks.attemptsError,
+      refetch: mocks.refetchAttempts,
+    },
     jobQuery: { data: undefined, isLoading: false },
     resolvedAttemptId: null,
     stagesQuery: { data: [], isLoading: false },
@@ -130,20 +137,20 @@ beforeEach(() => {
   mocks.libraryPending = false
   mocks.queuePending = false
   mocks.queueError = null
+  mocks.attemptsError = null
 })
 
 describe('QueueAdmin paused initial requests', () => {
-  it('never renders zero counters or an empty queue before the initial queue data arrives', () => {
+  it('never renders an empty queue before the initial queue data arrives', () => {
     mocks.queuePending = true
     renderQueue('/admin/queue?libraryId=target&status=queued')
     expect(screen.queryByText('There are no active ingest jobs.')).toBeNull()
-    expect(document.querySelector('.queue-summary')).toBeNull()
     expect(screen.getByText(/Loading/u)).toBeInTheDocument()
   })
   it('waits for a paused explicit library lookup without hiding an invalid-scope error', () => {
     mocks.libraryPending = true
     const { unmount } = renderQueue('/admin/queue?libraryId=target&status=queued')
-    expect(document.querySelector('.queue-summary')).toBeNull()
+    expect(screen.getByText(/Loading/u)).toBeInTheDocument()
     unmount()
     mocks.queuePending = true
     renderQueue('/admin/queue?libraryId=')
@@ -158,10 +165,8 @@ function renderQueue(path = '/admin/queue') {
   return { router, ...render(<RouterProvider router={router} />) }
 }
 
-function rowFor(container: HTMLElement, jobId: string): HTMLElement {
-  const row = container.querySelector<HTMLElement>(`[data-row-id="${jobId}"]`)
-  if (!row) throw new Error(`the queue row for ${jobId} did not render`)
-  return row
+function rowFor(name: string): HTMLElement {
+  return screen.getByRole('row', { name: new RegExp(name) })
 }
 
 function inspectorIsOpen(): boolean {
@@ -176,15 +181,29 @@ describe('QueueAdmin grid', () => {
 
   it('opens the inspector from the document name', async () => {
     const user = userEvent.setup()
-    const { container } = renderQueue()
+    renderQueue()
 
     await user.click(
-      within(rowFor(container, queueItem.jobId)).getByRole('button', {
+      within(rowFor(queueItem.documentName)).getByRole('button', {
         name: new RegExp(queueItem.documentName),
       }),
     )
 
     expect(inspectorIsOpen()).toBe(true)
+  })
+  it('distinguishes an attempts loading failure from an empty history and retries', async () => {
+    mocks.attemptsError = new Error('unavailable')
+    const user = userEvent.setup()
+    renderQueue()
+    await user.click(
+      within(rowFor(queueItem.documentName)).getByRole('button', {
+        name: new RegExp(queueItem.documentName),
+      }),
+    )
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('This view could not be loaded')
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }))
+    expect(mocks.refetchAttempts).toHaveBeenCalledOnce()
   })
   it('preserves rapid document filters in the scoped URL before a navigation render', async () => {
     await i18n.changeLanguage('en')
@@ -193,11 +212,16 @@ describe('QueueAdmin grid', () => {
       summary: { paused: 0, queued: 0, running: 2, total: 2 },
     }
     const { router } = renderQueue('/admin/queue?libraryId=target')
-    await userEvent
-      .setup()
-      .click(within(screen.getByRole('columnheader', { name: /Name/i })).getByRole('button'))
-    const alpha = screen.getByRole('menuitemcheckbox', { name: queueItem.documentName })
-    const beta = screen.getByRole('menuitemcheckbox', { name: 'Beta handbook' })
+    await userEvent.setup().click(
+      within(screen.getByRole('columnheader', { name: /Name/i })).getByRole('button', {
+        name: /Values in Name/,
+      }),
+    )
+    const nameFilter = screen.getByRole('dialog', { name: 'Name' })
+    const alpha = within(nameFilter).getByRole('checkbox', {
+      name: new RegExp(`^${queueItem.documentName}`),
+    })
+    const beta = within(nameFilter).getByRole('checkbox', { name: /^Beta handbook/ })
     act(() => {
       alpha.click()
       beta.click()
@@ -207,30 +231,37 @@ describe('QueueAdmin grid', () => {
       document_name: [`string:${queueItem.documentName}`, 'string:Beta handbook'],
     })
     expect(params.get('libraryId')).toBe('target')
-    expect(alpha).toHaveAttribute('aria-checked', 'true')
-    expect(beta).toHaveAttribute('aria-checked', 'true')
+    expect(
+      within(nameFilter).getByRole('checkbox', {
+        name: new RegExp(`^${queueItem.documentName}`),
+      }),
+    ).toBeChecked()
+    expect(within(nameFilter).getByRole('checkbox', { name: /^Beta handbook/ })).toBeChecked()
     expect(mocks.bulk).not.toHaveBeenCalled()
   })
 
-  it('does not open the inspector from inert row content', async () => {
-    // The row toggles selection; the document-name button is the one way into
-    // the inspector, so plain cell text must stay inert for keyboard users.
+  it('opens the inspector from row content without selecting the job', async () => {
     const user = userEvent.setup()
-    const { container } = renderQueue()
+    renderQueue()
 
-    const stageCell = rowFor(container, queueItem.jobId).querySelectorAll('td')[1]
+    const row = rowFor(queueItem.documentName)
+    const stageIndex = screen
+      .getAllByRole('columnheader')
+      .indexOf(screen.getByRole('columnheader', { name: /Stage/ }))
+    const stageCell = within(row).getAllByRole('cell')[stageIndex]
     expect(stageCell).toBeDefined()
     await user.click(stageCell as HTMLElement)
 
-    expect(inspectorIsOpen()).toBe(false)
+    expect(inspectorIsOpen()).toBe(true)
+    expect(within(row).getByRole('checkbox', { hidden: true })).not.toBeChecked()
   })
 
   it('runs a per-job action without opening the inspector behind it', async () => {
     const user = userEvent.setup()
-    const { container } = renderQueue()
+    renderQueue()
 
     await user.click(
-      within(rowFor(container, queueItem.jobId)).getByRole('button', { name: 'Pause job' }),
+      within(rowFor(queueItem.documentName)).getByRole('button', { name: 'Pause job' }),
     )
 
     expect(mocks.pause).toHaveBeenCalledExactlyOnceWith(queueItem.jobId)
@@ -239,21 +270,23 @@ describe('QueueAdmin grid', () => {
 
   it('selects a row from its checkbox without opening the inspector', async () => {
     const user = userEvent.setup()
-    const { container } = renderQueue()
+    renderQueue()
 
-    await user.click(within(rowFor(container, queueItem.jobId)).getByRole('checkbox'))
+    await user.click(within(rowFor(queueItem.documentName)).getByRole('checkbox'))
 
     expect(screen.getByText('1 job selected')).toBeInTheDocument()
     expect(inspectorIsOpen()).toBe(false)
   })
 
-  it('exposes a sort and value-filter menu on every data column', () => {
+  it('exposes separate sort and value-filter controls on every data column', () => {
     renderQueue()
 
     for (const label of ['Position', 'Name', 'Library', 'Stage', 'Status', 'Progress', 'Attempt']) {
+      const column = screen.getByRole('columnheader', { name: new RegExp(label) })
       expect(
-        screen.getByRole('button', { name: `Column ${label}: sort and filter` }),
-      ).toBeInTheDocument()
+        within(column).getByRole('button', { name: new RegExp(`${label}: Sort`) }),
+      ).toBeVisible()
+      expect(within(column).getByRole('button', { name: `Values in ${label}` })).toBeVisible()
     }
   })
 })
@@ -268,7 +301,7 @@ describe('QueueAdmin malformed response', () => {
     mocks.queueData = { items: [], summary: { paused: 0, queued: 0, running: 0, total: 0 } }
     renderQueue()
 
-    expect(screen.getByText('Processing queue')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Processing queue' })).toBeInTheDocument()
     expect(screen.getByText('There are no active ingest jobs.')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).toBeNull()
   })
@@ -281,12 +314,11 @@ describe('QueueAdmin malformed response', () => {
     expect(screen.queryByText('There are no active ingest jobs.')).toBeNull()
   })
 
-  it('shows the localized load failure for an empty envelope rather than fake counters', () => {
+  it('shows the localized load failure for an empty envelope', () => {
     mocks.queueData = {}
     renderQueue()
 
     expect(screen.getByText('Failed to load ingest queue')).toBeInTheDocument()
-    expect(document.querySelector('.queue-summary')).toBeNull()
     expect(screen.queryByText('There are no active ingest jobs.')).toBeNull()
   })
 
@@ -306,8 +338,8 @@ describe('QueueAdmin malformed response', () => {
     mocks.queueData = {}
     renderQueue()
 
-    expect(screen.getByText('Не удалось загрузить очередь обработки')).toBeInTheDocument()
-    expect(screen.getByText('Не удалось загрузить экран')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('Не удалось загрузить очередь обработки')
+    expect(screen.queryByText('Не удалось загрузить экран')).toBeNull()
     await i18n.changeLanguage('en')
   })
 
@@ -358,14 +390,42 @@ describe('QueueAdmin library drilldown', () => {
     }
     renderQueue('/admin/queue?libraryId=library-2&status=queued')
     expect(mocks.requestedScope).toEqual({ libraryId: 'library-2', workspaceId: undefined })
-    expect(screen.getByText('Processing queue for Library Two.')).toBeInTheDocument()
+    expect(
+      screen.getByRole('heading', { name: 'Processing queue' }).parentElement,
+    ).toHaveTextContent('Library Two')
+    expect(screen.getByRole('link', { name: 'Back to libraries' })).toHaveAttribute(
+      'href',
+      '/admin/libraries',
+    )
     expect(screen.queryByText('Running document')).toBeNull()
     expect(screen.getAllByText('Queued document').length).toBeGreaterThan(0)
   })
 
-  it('preserves library scope and filter changes in a reloadable URL', async () => {
-    const { router } = renderQueue('/admin/queue?libraryId=library-2&status=queued')
-    await userEvent.setup().click(screen.getByRole('button', { name: /Paused\s*0/ }))
+  it('filters by the Status column and preserves library scope in the URL without a summary strip', async () => {
+    mocks.queueData = {
+      items: [
+        { ...queueItem, jobId: 'queued', documentName: 'Queued doc', queueState: 'queued' },
+        { ...queueItem, jobId: 'paused', documentName: 'Paused doc', queueState: 'paused' },
+      ],
+      summary: { queued: 1, paused: 1, running: 0, total: 2 },
+    }
+    const { router } = renderQueue('/admin/queue?libraryId=library-2')
+    expect(document.querySelector('.queue-summary')).toBeNull()
+    expect(rowFor('Queued doc')).toBeInTheDocument()
+    expect(rowFor('Paused doc')).toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(
+      within(screen.getByRole('columnheader', { name: /Status/ })).getByRole('button', {
+        name: 'Values in Status',
+      }),
+    )
+    await user.click(
+      within(screen.getByRole('dialog', { name: 'Status' })).getByRole('checkbox', {
+        name: /^Paused/,
+      }),
+    )
+    expect(rowFor('Paused doc')).toBeInTheDocument()
+    expect(screen.queryByRole('row', { name: /Queued doc/ })).toBeNull()
     expect(new URLSearchParams(router.state.location.search).get('libraryId')).toBe('library-2')
     expect(new URLSearchParams(router.state.location.search).get('status')).toBe('paused')
   })
@@ -412,12 +472,12 @@ describe('QueueAdmin whole-dataset grid', () => {
       ],
       summary: { paused: 0, queued: 0, running: 2, total: 2 },
     }
-    const { container } = renderQueue()
+    renderQueue()
 
     await user.type(screen.getByRole('searchbox'), 'beta')
 
-    expect(rowFor(container, 'job-b')).toBeInTheDocument()
-    expect(container.querySelector('[data-row-id="job-a"]')).toBeNull()
+    expect(rowFor('Beta runbook')).toBeInTheDocument()
+    expect(screen.queryByRole('row', { name: /Alpha handbook/ })).toBeNull()
   })
 
   it('applies the URL status bucket through the shared grid', () => {
@@ -428,10 +488,10 @@ describe('QueueAdmin whole-dataset grid', () => {
       ],
       summary: { paused: 1, queued: 1, running: 0, total: 2 },
     }
-    const { container } = renderQueue('/admin/queue?status=paused')
+    renderQueue('/admin/queue?status=paused')
 
-    expect(rowFor(container, 'job-r')).toBeInTheDocument()
-    expect(container.querySelector('[data-row-id="job-q"]')).toBeNull()
+    expect(rowFor('Paused doc')).toBeInTheDocument()
+    expect(screen.queryByRole('row', { name: /Queued doc/ })).toBeNull()
   })
 
   it('pages past the first window over the complete scoped set', async () => {
@@ -443,15 +503,15 @@ describe('QueueAdmin whole-dataset grid', () => {
       queuePosition: index + 1,
     }))
     mocks.queueData = { items, summary: { paused: 0, queued: 0, running: 30, total: 30 } }
-    const { container } = renderQueue('/admin/queue?pageSize=25')
+    renderQueue('/admin/queue?pageSize=25')
 
-    expect(rowFor(container, 'job-24')).toBeInTheDocument()
-    expect(container.querySelector('[data-row-id="job-25"]')).toBeNull()
+    expect(rowFor('Doc 24')).toBeInTheDocument()
+    expect(screen.queryByRole('row', { name: /Doc 25/ })).toBeNull()
 
     await user.click(screen.getByRole('button', { name: 'Next' }))
 
-    expect(rowFor(container, 'job-25')).toBeInTheDocument()
-    expect(container.querySelector('[data-row-id="job-24"]')).toBeNull()
+    expect(rowFor('Doc 25')).toBeInTheDocument()
+    expect(screen.queryByRole('row', { name: /Doc 24/ })).toBeNull()
   })
 
   it('reloads a stage value filter by its raw key while sorting by the label', () => {
@@ -482,23 +542,32 @@ describe('QueueAdmin whole-dataset grid', () => {
       ],
       summary: { paused: 0, queued: 0, running: 3, total: 3 },
     }
-    const { container } = renderQueue()
-    const stageHeader = screen.getByRole('columnheader', { name: /Этап/i })
-    await user.click(within(stageHeader).getByRole('button'))
-    await user.click(await screen.findByRole('menuitem', { name: /возрастанию/i }))
+    renderQueue()
     // RU labels: 'Векторизация…' (embed_chunk) < 'Нарезка…' (chunk_content),
     // which is the reverse of the raw token order, so a raw sort would fail.
-    const rows = [...container.querySelectorAll('[data-row-id]')].map((row) =>
-      row.getAttribute('data-row-id'),
-    )
-    expect(rows).toEqual(['job-embed', 'job-chunk', 'job-null'])
-    await user.click(within(stageHeader).getByRole('button'))
-    await user.click(await screen.findByRole('menuitem', { name: /убыванию/i }))
-    expect(
-      [...container.querySelectorAll('[data-row-id]')].map((row) =>
-        row.getAttribute('data-row-id'),
-      ),
-    ).toEqual(['job-chunk', 'job-embed', 'job-null'])
+    const stageTexts = (): (string | null)[] => {
+      const headers = screen.getAllByRole('columnheader')
+      const index = headers.findIndex((candidate) => /Этап/u.test(candidate.textContent ?? ''))
+      return within(screen.getByRole('table'))
+        .getAllByRole('row')
+        .slice(1)
+        .map((row) => within(row).getAllByRole('cell')[index]?.textContent ?? null)
+    }
+    const stageSort = () =>
+      within(screen.getByRole('columnheader', { name: /Этап/i })).getAllByRole('button')[0]!
+
+    await user.click(stageSort())
+    expect(stageTexts()).toEqual([
+      expect.stringContaining('Векторизация'),
+      expect.stringContaining('Нарезка'),
+      expect.anything(),
+    ])
+    await user.click(stageSort())
+    expect(stageTexts()).toEqual([
+      expect.stringContaining('Нарезка'),
+      expect.stringContaining('Векторизация'),
+      expect.anything(),
+    ])
     await i18n.changeLanguage('en')
   })
 })

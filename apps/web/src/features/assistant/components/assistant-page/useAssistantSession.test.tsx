@@ -8,6 +8,7 @@ import type { AssistantHydratedConversation } from '@/shared/api/generated'
 import { client as apiClient } from '@/shared/api/generated/client.gen'
 import type { AssistantTurnExecutionResponse } from '@/shared/api/query'
 import { ApiError } from '@/shared/api/runtime'
+import { projectTurnElapsed } from './assistantPageState'
 import { useAssistantSession } from './useAssistantSession'
 
 const sessionId = 'session-1'
@@ -148,6 +149,7 @@ it('keeps a repeated local question while an accepted stream recovers from a pre
     chunkReferences: [],
     entityReferences: [],
     preparedSegmentReferences: [],
+    documentWindowReferences: [],
     relationReferences: [],
     technicalFactReferences: [],
     runtimeStageSummaries: [],
@@ -273,6 +275,27 @@ it('keeps streamed activity visible after a history refresh confirms the accepte
     expect(result.current.messages.map((m) => m.content)).toEqual(['Q', 'A1', 'Q', '']),
   )
 
+  const streamFrame = async (event: Record<string, unknown>) => {
+    await act(async () => {
+      stream.enqueue(
+        new TextEncoder().encode(`data: ${JSON.stringify({ type: 'activity', event })}\n\n`),
+      )
+    })
+  }
+
+  // Progress shown before the first history refresh must survive the switch to
+  // the server message id.
+  await streamFrame({ type: 'working', elapsed_ms: 3_000 })
+  await streamFrame({ type: 'tool_call_started', iteration: 1, tool_name: 'search' })
+  await waitFor(() => {
+    const pending = result.current.messages.at(-1)
+    expect(pending?.elapsedMs).toBeGreaterThanOrEqual(3_000)
+    expect(pending?.activityEvents?.map((event) => event.type)).toEqual([
+      'working',
+      'tool_call_started',
+    ])
+  })
+
   // The history poll confirms the accepted execution while the stream is still
   // open, so the optimistic placeholder gives way to the server message id.
   act(() => {
@@ -296,19 +319,25 @@ it('keeps streamed activity visible after a history refresh confirms the accepte
     expect(result.current.messages.map((m) => m.id)).toEqual(['q1', 'a1', 'q2', executionId]),
   )
 
+  const replaced = result.current.messages.at(-1)
+  expect(replaced?.executionId).toBe(executionId)
+  expect(replaced?.elapsedMs).toBeGreaterThanOrEqual(3_000)
+  expect(replaced?.activityEvents?.map((event) => event.type)).toEqual([
+    'working',
+    'tool_call_started',
+  ])
+
   // The stream has not finished: the next activity frame must still reach the
   // confirmed placeholder instead of being dropped with the old local id.
-  await act(async () => {
-    stream.enqueue(
-      new TextEncoder().encode(
-        `data: ${JSON.stringify({ type: 'activity', event: { type: 'working', elapsed_ms: 4200 } })}\n\n`,
-      ),
-    )
-  })
+  await streamFrame({ type: 'working', elapsed_ms: 4_200 })
   await waitFor(() => {
     const answer = result.current.messages[result.current.messages.length - 1]
-    expect(answer?.elapsedMs).toBe(4200)
-    expect(answer?.activityEvents?.map((event) => event.type)).toEqual(['working'])
+    expect(answer?.elapsedMs).toBe(4_200)
+    expect(answer?.activityEvents?.map((event) => event.type)).toEqual([
+      'working',
+      'tool_call_started',
+      'working',
+    ])
   })
 
   const detail = {
@@ -334,6 +363,7 @@ it('keeps streamed activity visible after a history refresh confirms the accepte
     chunkReferences: [],
     entityReferences: [],
     preparedSegmentReferences: [],
+    documentWindowReferences: [],
     relationReferences: [],
     technicalFactReferences: [],
     runtimeStageSummaries: [],
@@ -351,6 +381,134 @@ it('keeps streamed activity visible after a history refresh confirms the accepte
   )
   expect(result.current.messages.map((m) => m.id)).toEqual(['q1', 'a1', 'q2', 'a2'])
   expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+it('keeps the answer clock on turn time when tool calls finish between progress reports', async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  const listKey = queries.listQuerySessionsOptions({ path: { libraryId: 'library-1' } }).queryKey
+  const sessionKey = queries.getQuerySessionOptions({ path: { sessionId } }).queryKey
+  client.setQueryData(listKey, { items: [session], nextCursor: null, total: 1 })
+  client.setQueryData(sessionKey, oldHistory)
+  localStorage.setItem(
+    'ironrag.v1.assistant.active-session:workspace-1:library-1',
+    JSON.stringify(sessionId),
+  )
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const fetchMock = vi.fn().mockResolvedValue(
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          stream = controller
+        },
+      }),
+      { status: 200, headers: { 'x-ironrag-query-execution-id': executionId } },
+    ),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  )
+  const { result } = renderHook(
+    () =>
+      useAssistantSession({
+        workspaceId: 'workspace-1',
+        libraryId: 'library-1',
+        t: ((key: string) => key) as TFunction,
+      }),
+    { wrapper },
+  )
+  await waitFor(() => expect(result.current.messages.map((m) => m.content)).toEqual(['Q', 'A1']))
+  act(() => {
+    expect(result.current.sendQuestion('Q')).toBe(true)
+  })
+  await waitFor(() =>
+    expect(result.current.messages.map((m) => m.content)).toEqual(['Q', 'A1', 'Q', '']),
+  )
+
+  const pendingAnswer = () => result.current.messages.at(-1)
+  const streamActivity = async (event: Record<string, unknown>) => {
+    await act(async () => {
+      stream.enqueue(
+        new TextEncoder().encode(`data: ${JSON.stringify({ type: 'activity', event })}\n\n`),
+      )
+    })
+  }
+  const observed: Array<number | undefined> = []
+  const record = async (event: Record<string, unknown>) => {
+    await streamActivity(event)
+    const answer = pendingAnswer()
+    observed.push(projectTurnElapsed(answer?.elapsedMs, answer?.stopwatchStartMs, nowMs))
+  }
+
+  const startedAtMs = pendingAnswer()?.stopwatchStartMs ?? performance.now()
+  let nowMs = startedAtMs
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => nowMs)
+  // A real turn interleaves periodic `working` totals with tool-call
+  // completions. `elapsed_ms` on `tool_call_finished` is that tool call's own
+  // duration (1, 16, 18 and 3 seconds here), never the turn clock.
+  await record({ type: 'started', deadline_ms: 180_000 })
+  // The first server report arrives after a long local wait and carries only
+  // one second. The visible clock must keep the local wait instead of resetting.
+  nowMs = startedAtMs + 7_000
+  await record({ type: 'working', elapsed_ms: 1_000 })
+  nowMs = startedAtMs + 7_200
+  await record({ type: 'working', elapsed_ms: 40_000 })
+  // After a stream pause a frame can still carry a value measured before the
+  // last one. It must not rewind the clock.
+  nowMs = startedAtMs + 9_200
+  await record({ type: 'working', elapsed_ms: 39_000 })
+  nowMs = startedAtMs + 9_500
+  await record({ type: 'tool_call_started', iteration: 1, tool_name: 'search' })
+  nowMs = startedAtMs + 10_000
+  await record({ type: 'tool_call_finished', iteration: 1, tool_name: 'search', elapsed_ms: 1_000 })
+  nowMs = startedAtMs + 10_000
+  await record({ type: 'working', elapsed_ms: 43_000 })
+  nowMs = startedAtMs + 11_000
+  await record({ type: 'tool_call_finished', iteration: 1, tool_name: 'graph', elapsed_ms: 16_000 })
+  nowMs = startedAtMs + 12_000
+  await record({
+    type: 'model_request',
+    iteration: 2,
+    provider_kind: 'openai',
+    model_name: 'chat',
+  })
+  nowMs = startedAtMs + 13_000
+  await record({
+    type: 'tool_call_finished',
+    iteration: 2,
+    tool_name: 'verify',
+    elapsed_ms: 18_000,
+  })
+  nowMs = startedAtMs + 14_000
+  await record({ type: 'working', elapsed_ms: 48_000 })
+  nowMs = startedAtMs + 15_000
+  await record({
+    type: 'tool_call_finished',
+    iteration: 2,
+    tool_name: 'persist',
+    elapsed_ms: 3_000,
+  })
+  clock.mockRestore()
+
+  expect(observed.map((value) => (value === undefined ? value : Math.round(value)))).toEqual([
+    0, 7_000, 40_000, 42_000, 42_300, 42_800, 43_000, 44_000, 45_000, 46_000, 48_000, 49_000,
+  ])
+  expect(pendingAnswer()?.activityEvents?.map((event) => event.type)).toEqual([
+    'started',
+    'working',
+    'working',
+    'working',
+    'tool_call_started',
+    'tool_call_finished',
+    'working',
+    'tool_call_finished',
+    'model_request',
+    'tool_call_finished',
+    'working',
+    'tool_call_finished',
+  ])
 })
 
 it.each([

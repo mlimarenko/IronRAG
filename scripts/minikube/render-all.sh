@@ -19,6 +19,7 @@ EXTRA_INGRESS_RENDER="${RENDER_DIR}/hardening-extra-ingress.yaml"
 CREDENTIAL_RENDER="${RENDER_DIR}/credential-secret.yaml"
 EXISTING_SECRET_RENDER="${RENDER_DIR}/existing-runtime-secret.yaml"
 OIDC_RENDER="${RENDER_DIR}/oidc-runtime.yaml"
+OIDC_ADMIN_RENDER="${RENDER_DIR}/oidc-admin-runtime.yaml"
 MIGRATION_RENDER="${RENDER_DIR}/migration-contract.yaml"
 S4_MIGRATION_RENDER="${RENDER_DIR}/s4-migration-contract.yaml"
 ARGO_HOOK_RENDER="${RENDER_DIR}/argocd-sync-hook.yaml"
@@ -50,45 +51,41 @@ ARGO_HOOK_RENDER="${RENDER_DIR}/argocd-sync-hook.yaml"
   --set-string runtimeSecret.existingSecret=ironrag-runtime-external \
   --set-string runtimeSecret.restartNonce=rotation-2026-07-10 \
   >"${EXISTING_SECRET_RENDER}"
-"${HELM_BIN}" template ironrag "${CHART_DIR}" \
-  --set-string runtimeSecret.existingSecret=ironrag-runtime-external \
-  --set-string runtimeSecret.restartNonce=oidc-runtime-rotation-1 \
-  --set-string app.frontendOrigin=https://ironrag.example.test \
-  --set-string app.oidc.issuerUrl=https://issuer.example.test/realms/graph \
-  --set-string app.oidc.clientId=ironrag-graph \
-  --set-string app.oidc.redirectUrl=https://ironrag.example.test/v1/iam/oidc/callback \
-  --set-string app.oidc.requiredGroup=ironrag-users \
-  >"${OIDC_RENDER}"
+oidc_settings=(
+  --set-string app.frontendOrigin=https://ironrag.example.test
+  --set-string app.oidc.issuerUrl=https://issuer.example.test/realms/graph
+  --set-string app.oidc.clientId=ironrag-graph
+  --set-string app.oidc.redirectUrl=https://ironrag.example.test/v1/iam/oidc/callback
+  --set-string app.oidc.requiredGroup=ironrag-users
+)
+oidc_secret=(
+  --set-string runtimeSecret.existingSecret=ironrag-runtime-external
+  --set-string runtimeSecret.restartNonce=oidc-runtime-rotation-1
+)
+"${HELM_BIN}" template ironrag "${CHART_DIR}" "${oidc_settings[@]}" "${oidc_secret[@]}" >"${OIDC_RENDER}"
+"${HELM_BIN}" template ironrag "${CHART_DIR}" "${oidc_settings[@]}" "${oidc_secret[@]}" \
+  --set app.oidc.adminOnFirstLogin=true >"${OIDC_ADMIN_RENDER}"
 
-# The chart-managed runtime Secret has no field for the OIDC client secret
-# (it must come from an operator-managed Secret instead), so enabling OIDC
-# without runtimeSecret.existingSecret must fail the render rather than
-# silently ship a Secret nothing can complete.
-set +e
-OIDC_WITHOUT_EXISTING_SECRET_OUTPUT="$("${HELM_BIN}" template ironrag "${CHART_DIR}" \
-  --set-string app.oidc.issuerUrl=https://issuer.example.test/realms/graph \
-  --set-string app.oidc.clientId=ironrag-graph \
-  --set-string app.oidc.redirectUrl=https://ironrag.example.test/v1/iam/oidc/callback \
-  --set-string app.oidc.requiredGroup=ironrag-users 2>&1)"
-OIDC_WITHOUT_EXISTING_SECRET_STATUS=$?
-set -e
-if [ "${OIDC_WITHOUT_EXISTING_SECRET_STATUS}" -eq 0 ]; then
-  printf 'app.oidc without runtimeSecret.existingSecret must fail the render, but it rendered:\n%s\n' \
-    "${OIDC_WITHOUT_EXISTING_SECRET_OUTPUT}" >&2
-  exit 1
-fi
-case "${OIDC_WITHOUT_EXISTING_SECRET_OUTPUT}" in
-  *"runtimeSecret.existingSecret"*) ;;
-  *)
-    printf 'app.oidc render without runtimeSecret.existingSecret failed for the wrong reason:\n%s\n' \
-      "${OIDC_WITHOUT_EXISTING_SECRET_OUTPUT}" >&2
+expect_oidc_error() {
+  local reason="$1" output
+  shift
+  if output="$("${HELM_BIN}" template ironrag "${CHART_DIR}" "$@" 2>&1 >/dev/null)" \
+    || [[ "$output" != *"$reason"* ]]; then
+    printf 'Expected Helm to reject OIDC settings: %s\n' "$reason" >&2
     exit 1
-    ;;
-esac
-printf 'validated app.oidc without runtimeSecret.existingSecret is rejected\n'
+  fi
+}
+expect_oidc_error 'app.oidc requires runtimeSecret.existingSecret' "${oidc_settings[@]}"
+expect_oidc_error 'app.oidc.adminOnFirstLogin requires complete OIDC configuration' \
+  "${oidc_secret[@]}" --set app.oidc.adminOnFirstLogin=true
+expect_oidc_error 'must either all be nonblank or all be empty' \
+  "${oidc_secret[@]}" --set-string app.oidc.issuerUrl=https://issuer.example.test/realms/graph
 
+# The migration case supplies all credentials externally. Error reporting
+# otherwise creates a separate Secret unrelated to either external reference.
 "${HELM_BIN}" template ironrag "${CHART_DIR}" \
   --values "${CHART_DIR}/values/examples/filesystem-single-node.yaml" \
+  --set-string errorReporting.dsn= \
   --set-string runtimeSecret.existingSecret=ironrag-runtime-external \
   --set-string runtimeSecret.restartNonce=runtime-rotation-1 \
   --set-string bundledDependencySecret.existingSecret=ironrag-bundled-external \
@@ -162,7 +159,8 @@ python3 - \
   "${EXISTING_SECRET_RENDER}" \
   "${MIGRATION_RENDER}" \
   "${S4_MIGRATION_RENDER}" \
-  "${OIDC_RENDER}" <<'PY'
+  "${OIDC_RENDER}" \
+  "${OIDC_ADMIN_RENDER}" <<'PY'
 import base64
 import re
 import sys
@@ -461,30 +459,23 @@ assert_runtime_rollout_annotations(
     restart_nonce="rotation-2026-07-10",
 )
 
-oidc_documents = load_documents(sys.argv[8])
-oidc_runtime_configs = [
-    document
-    for document in oidc_documents
-    if "kind: ConfigMap" in document
-    and "name: ironrag-ironrag-runtime" in document
-]
-assert len(oidc_runtime_configs) == 1, "missing OIDC runtime ConfigMap"
-oidc_runtime_config = oidc_runtime_configs[0]
-expected_oidc_settings = {
-    "IRONRAG_OIDC_ISSUER_URL": "https://issuer.example.test/realms/graph",
-    "IRONRAG_OIDC_CLIENT_ID": "ironrag-graph",
-    "IRONRAG_OIDC_REDIRECT_URL": "https://ironrag.example.test/v1/iam/oidc/callback",
-    "IRONRAG_OIDC_REQUIRED_GROUP": "ironrag-users",
-}
-rendered_oidc_settings = set(
-    re.findall(r"^\s*(IRONRAG_OIDC_[A-Z_]+):", oidc_runtime_config, re.MULTILINE)
-)
-assert rendered_oidc_settings == set(expected_oidc_settings), (
-    "OIDC runtime ConfigMap must render exactly the four non-secret settings"
-)
-for oidc_env, oidc_value in expected_oidc_settings.items():
-    assert f'{oidc_env}: "{oidc_value}"' in oidc_runtime_config, (
-        f"OIDC runtime ConfigMap is missing {oidc_env}"
+for path, admin in ((sys.argv[8], "false"), (sys.argv[9], "true")):
+    oidc_runtime_configs = [
+        document
+        for document in load_documents(path)
+        if "kind: ConfigMap" in document and "name: ironrag-ironrag-runtime" in document
+    ]
+    assert len(oidc_runtime_configs) == 1, "missing OIDC runtime ConfigMap"
+    settings = re.findall(r"^\s*(IRONRAG_OIDC_[A-Z_]+):[ \t]*(.*)$", oidc_runtime_configs[0], re.MULTILINE)
+    expected = {
+        "IRONRAG_OIDC_ISSUER_URL": '"https://issuer.example.test/realms/graph"',
+        "IRONRAG_OIDC_CLIENT_ID": '"ironrag-graph"',
+        "IRONRAG_OIDC_REDIRECT_URL": '"https://ironrag.example.test/v1/iam/oidc/callback"',
+        "IRONRAG_OIDC_REQUIRED_GROUP": '"ironrag-users"',
+        "IRONRAG_OIDC_ADMIN_ON_FIRST_LOGIN": f'"{admin}"',
+    }
+    assert len(settings) == len(expected) and dict(settings) == expected, (
+        f"unexpected OIDC runtime settings for adminOnFirstLogin={admin}"
     )
 
 migration_documents = load_documents(sys.argv[6])
@@ -495,6 +486,10 @@ assert not any("kind: Secret" in document for document in migration_documents), 
     "operator-managed runtime and bundled dependency Secrets must suppress inline Secrets"
 )
 migration_render = "\n".join(migration_documents)
+for secret in ("ironrag-runtime-external", "ironrag-bundled-external"):
+    assert re.search(rf'^\s*name: "?{secret}"?$', migration_render, re.MULTILINE), (
+        f"missing external Secret reference: {secret}"
+    )
 assert "claimName: ironrag-postgres-data" in migration_render
 assert "claimName: ironrag-content-data" in migration_render
 assert "pipingspace/ironrag-backend@sha256:" + "a" * 64 in migration_render
@@ -604,14 +599,6 @@ then
 fi
 
 if "${HELM_BIN}" template ironrag "${CHART_DIR}" \
-  --set-string app.oidc.issuerUrl=https://issuer.example.test/realms/graph \
-  >/dev/null 2>&1
-then
-  echo "Helm validation accepted a partial OIDC configuration" >&2
-  exit 1
-fi
-
-if "${HELM_BIN}" template ironrag "${CHART_DIR}" \
   --set-string bundledDependencySecret.existingSecret=ironrag-bundled-external \
   >/dev/null 2>&1
 then
@@ -682,7 +669,7 @@ fi
   --set-string runtimeSecret.restartNonce=initial-rollout >/dev/null
 
 if "${HELM_BIN}" template ironrag "${CHART_DIR}" \
-  --set observability.enabled=true >/dev/null 2>&1
+  --set observability.enabled=true --set-string observability.otlpEndpoint= >/dev/null 2>&1
 then
   echo "Helm validation accepted enabled OTLP export without an endpoint" >&2
   exit 1

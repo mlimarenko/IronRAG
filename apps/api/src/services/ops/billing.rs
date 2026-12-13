@@ -5,7 +5,7 @@ mod usage;
 
 use usage::*;
 
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -39,18 +39,9 @@ const MIXED_CURRENCY_TERMINAL_ERROR_CODE: &str = "mixed_currency";
 /// ledger cannot record two different names for the same paid stage.
 pub(crate) const EMBED_CHUNK_CALL_KIND: &str = "embed_chunk";
 
-/// Pricing completeness of one derived rollup row, from the observations the
-/// rollup stores.
-///
-/// `unpriced_provider_call_count` covers completed calls with no usage or no
-/// price *and* reservations that never completed, so it cannot be compared with
-/// the settled (completed) call count: one priced call plus one unresolved
-/// reservation is `partial`, not `unknown`. The rollup does not store the priced
-/// count, so `partial` is claimed only when a nonzero charge proves that some
-/// call was priced; a zero total with unresolved observations stays `unknown`
-/// instead of reading as free.
+/// Completed and unpriced calls overlap. Only a positive subtotal proves partial cost.
 #[must_use]
-pub(crate) fn derived_cost_coverage(
+fn derived_cost_coverage(
     unpriced_provider_call_count: i64,
     total_cost: Decimal,
 ) -> CostCoverageStatus {
@@ -63,44 +54,26 @@ pub(crate) fn derived_cost_coverage(
     }
 }
 
-/// Cost fields for one rolled-up scope, derived from the derived row and its
-/// call counts.
-///
-/// A stored derived row is not itself evidence that a price was observed:
-/// [`CostCoverageStatus::from_call_counts`] reports `complete` for a scope with
-/// no calls, and historical rows were written that way. So the projection
-/// requires positive measurement evidence of its own:
-///
-/// - `has_derived_cost == false`, or a row reporting no settled and no unpriced
-///   call: nothing was observed, so no total, currency or coverage is reported;
-/// - a nonzero charged total: a real charge was observed, so the row is at least
-///   `partial` even while other calls in scope stay unresolved;
-/// - no unpriced observation at all: every settled call is priced, which includes
-///   a genuine zero from a price catalog that prices at zero.
-///
-/// A scope with unresolved or unpriced observations and no observed charge stays
-/// `None` with `unknown` coverage instead of reading as free.
+/// A scope needs at least one observation. Only a fully priced scope can
+/// report zero; an incomplete one can report a positive lower bound.
 #[must_use]
 pub(crate) fn measured_scope_cost(
     has_derived_cost: bool,
     total_cost: Decimal,
-    currency_code: &str,
+    currency_code: Option<&str>,
     provider_call_count: i64,
     unpriced_provider_call_count: i64,
 ) -> (Option<Decimal>, Option<String>, Option<CostCoverageStatus>) {
-    if !has_derived_cost {
-        return (None, None, None);
-    }
-    if provider_call_count == 0 && unpriced_provider_call_count == 0 {
-        // The derived row exists but records no dispatch and no liability:
-        // that is an absent measurement, not a measured free scope.
+    if !has_derived_cost
+        || !execution_cost_has_observation(provider_call_count, unpriced_provider_call_count)
+    {
         return (None, None, None);
     }
     let coverage = derived_cost_coverage(unpriced_provider_call_count, total_cost);
-    if coverage == CostCoverageStatus::Unknown {
-        return (None, None, Some(coverage));
+    if coverage == CostCoverageStatus::Unknown || currency_code.is_none() {
+        return (None, None, Some(CostCoverageStatus::Unknown));
     }
-    (Some(total_cost), Some(currency_code.to_string()), Some(coverage))
+    (Some(total_cost), currency_code.map(str::to_owned), Some(coverage))
 }
 
 /// Whether a mapped execution cost records any provider-call observation.
@@ -110,29 +83,24 @@ pub(crate) fn measured_scope_cost(
 /// cannot be served as a cost — and it is not a measured zero either.
 #[must_use]
 fn execution_cost_has_observation(
-    provider_call_count: i32,
-    unpriced_provider_call_count: i32,
+    provider_call_count: impl Into<i64>,
+    unpriced_provider_call_count: impl Into<i64>,
 ) -> bool {
-    provider_call_count > 0 || unpriced_provider_call_count > 0
+    provider_call_count.into() > 0 || unpriced_provider_call_count.into() > 0
 }
 
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentCostSummary {
     pub document_id: Uuid,
-    /// Cost measured by this document's ledger charges. `None` when the document
-    /// has no derived cost row or when no call in it carries a price;
-    /// `cost_coverage` distinguishes the two.
+    /// Confirmed charges, or `null` without measurements or with `unknown` coverage.
     pub total_cost: Option<Decimal>,
     pub currency_code: Option<String>,
-    /// Calls whose call state is `completed`: a settled observation, not proof
-    /// that a price was observed.
+    /// Completed calls, including any without a confirmed price.
     pub provider_call_count: i64,
-    /// Calls whose liability no charge proves, including reservations that never
-    /// completed.
+    /// Calls with incomplete charges or usage, including unfinished attempts.
     pub unpriced_provider_call_count: i64,
-    /// Pricing completeness of the document's calls. `None` when no execution
-    /// produced a derived cost row for it at all.
+    /// Pricing coverage, or `null` when the document has no measured calls.
     pub cost_coverage: Option<CostCoverageStatus>,
 }
 
@@ -183,14 +151,9 @@ pub struct BillingExecutionPageQuery {
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryCostSummary {
-    /// Freshness of the owning library rollup, independent of `costCoverage`
-    /// (pricing). While `reconciling` every value field below is `null`: a
-    /// stale aggregate is never served as exact and a fake zero is never
-    /// substituted.
+    /// While `reconciling`, all other fields are `null`.
     pub cost_rollup_freshness: CostRollupFreshness,
-    /// Charged cost of the library. `None` when no execution in it has a
-    /// derived cost row, or when every dispatchable call is unpriced:
-    /// `cost_coverage` distinguishes unmeasured from unknown.
+    /// Confirmed charges, or `null` without measurements or with `unknown` coverage.
     pub total_cost: Option<Decimal>,
     pub currency_code: Option<String>,
     pub document_count: Option<i64>,
@@ -202,11 +165,9 @@ pub struct LibraryCostSummary {
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceCostSummary {
-    /// Freshness of the owning workspace rollup: any one dirty library makes
-    /// the workspace aggregate stale. See [`LibraryCostSummary`].
+    /// While any library is `reconciling`, all other workspace fields are `null`.
     pub cost_rollup_freshness: CostRollupFreshness,
-    /// Charged cost of the workspace. `None` under the same rule as
-    /// [`LibraryCostSummary::total_cost`].
+    /// Confirmed charges, or `null` without measurements or with `unknown` coverage.
     pub total_cost: Option<Decimal>,
     pub currency_code: Option<String>,
     pub library_count: Option<i64>,
@@ -620,20 +581,21 @@ fn map_charge_row(row: billing_repository::BillingChargeRow) -> BillingCharge {
 fn map_execution_cost_row(
     row: billing_repository::BillingExecutionCostRow,
 ) -> Result<BillingExecutionCost, String> {
+    let (total_cost, currency_code, coverage) = measured_scope_cost(
+        true,
+        row.total_cost,
+        row.currency_code.as_deref(),
+        i64::from(row.provider_call_count),
+        i64::from(row.unpriced_provider_call_count),
+    );
     Ok(BillingExecutionCost {
         id: row.id,
         owning_execution_kind: parse_execution_owner_kind(&row.owning_execution_kind)
             .ok_or_else(|| format!("unsupported execution kind '{}'", row.owning_execution_kind))?,
         owning_execution_id: row.owning_execution_id,
-        total_cost: row.total_cost,
-        currency_code: row.currency_code,
-        // The rollup mixes settled calls with unresolved reservations in its
-        // unpriced count; derive coverage from the observations, not from a
-        // settled-call denominator.
-        cost_coverage: derived_cost_coverage(
-            i64::from(row.unpriced_provider_call_count),
-            row.total_cost,
-        ),
+        total_cost,
+        currency_code,
+        cost_coverage: coverage.unwrap_or(CostCoverageStatus::Unknown),
         provider_call_count: row.provider_call_count,
         unpriced_provider_call_count: row.unpriced_provider_call_count,
         updated_at: row.updated_at,

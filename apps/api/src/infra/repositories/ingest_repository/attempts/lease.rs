@@ -134,9 +134,8 @@ async fn mark_linked_async_operation_processing(
     Ok(())
 }
 
-/// Locks the parent library before a lease path locks its job row. This keeps
-/// queue and inline attempt creation on the same library -> job -> attempt
-/// order used by publication and vector-plane fencing.
+/// A lease can change queue state, which writes the library projection via a
+/// trigger. Two `FOR SHARE` holders cannot both upgrade to that write lock.
 async fn lock_attempt_parent_library(
     transaction: &mut Transaction<'_, Postgres>,
     job_id: Uuid,
@@ -156,7 +155,7 @@ async fn lock_attempt_parent_library(
         "select id
          from catalog_library
          where id = $1
-         for share",
+         for no key update",
     )
     .bind(library_id)
     .fetch_optional(&mut **transaction)

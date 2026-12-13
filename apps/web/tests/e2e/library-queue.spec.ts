@@ -81,8 +81,8 @@ const malformedQueueFixtures = [
 // aggregate test doing twelve navigations exhausted the 30s test budget in CI
 // and left the page mid-load. Locale and width are part of the test name.
 const malformedQueueLocales = [
-  ['en', 'Failed to load ingest queue', 'This view could not be loaded', 'Try again'],
-  ['ru', 'Не удалось загрузить очередь обработки', 'Не удалось загрузить экран', 'Повторить'],
+  ['en', 'Failed to load ingest queue', 'Try again'],
+  ['ru', 'Не удалось загрузить очередь обработки', 'Повторить'],
 ] as const
 
 const malformedQueueViewports = [
@@ -96,6 +96,7 @@ const libraryQueue: NonNullable<BrowserMockConfig['libraryQueue']> = {
   libraries: {
     items: libraries.map((library, index) => ({
       ...library,
+      documentCount: 0,
       queuedJobCount: index < 2 ? 1 : 0,
       workspace: {
         id: library.workspaceId,
@@ -114,17 +115,63 @@ test('library queue count opens its exact scope and survives reload on desktop a
   page,
 }, testInfo) => {
   const issues = watchBrowserIssues(page, { readOnly: true })
+  const paused: IngestQueueItemResponse = {
+    ...items[1]!,
+    jobId: 'queue-job-paused',
+    documentName: 'Paused document',
+    queueState: 'paused',
+    canPause: false,
+    canResume: true,
+  }
+  const activityQueue = { ...libraryQueue, items: [...items, paused] }
   for (const [viewport, width] of [
     ['desktop', 1280],
-    ['mobile', 390],
+    ['mobile', 320],
   ] as const) {
     await page.setViewportSize({ width, height: 844 })
     await waitForRouteData(
       page,
-      () => openMockedApp(page, '/admin/libraries', { authenticated: true, libraryQueue }),
+      () =>
+        openMockedApp(page, '/admin/libraries', {
+          authenticated: true,
+          libraryQueue: activityQueue,
+        }),
       (url) => url.pathname === '/v1/admin/libraries',
     )
     await expect(page.getByRole('heading', { name: 'Libraries', exact: true })).toBeVisible()
+    const activity = page.getByRole('region', { name: 'Right now' })
+    await expect(activity.getByText('2 queued', { exact: true })).toBeVisible()
+    await expect(activity.getByText('0 running', { exact: true })).toBeVisible()
+    await expect(activity.getByText('1 paused', { exact: true })).toBeVisible()
+    const bar = activity.getByRole('img', { name: 'Queue: 0 running, 2 waiting, 1 paused' })
+    expect(
+      await bar
+        .locator('span')
+        .evaluateAll((spans) => spans.map((span) => span.getBoundingClientRect().width > 0)),
+    ).toEqual([false, true, true])
+    const activityLink = activity.getByRole('link', {
+      name: 'Open the Target library queue',
+      exact: true,
+    })
+    await expect(activityLink).toHaveAttribute('href', '/admin/queue?libraryId=queue-library-0')
+    await expect(activityLink.getByText('1 queued', { exact: true })).toBeVisible()
+    await expect(activityLink).toHaveAccessibleDescription('1 queued')
+    const pausedLibrary = activity.getByRole('link', { name: 'Open the Other library queue' })
+    await expect(pausedLibrary).toHaveAccessibleDescription('1 queued · 1 paused')
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme })
+      await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme)
+      await expect(pausedLibrary).toBeInViewport()
+      expect(await activity.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(
+        0,
+      )
+      if (viewport === 'mobile') {
+        expect((await pausedLibrary.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+      }
+      await activity.screenshot({
+        path: testInfo.outputPath(`activity-${viewport}-${colorScheme}.png`),
+      })
+    }
     await expect(
       page.locator('aside').getByRole('link', { name: 'Processing queue', exact: true }),
     ).toHaveCount(0)
@@ -142,7 +189,7 @@ test('library queue count opens its exact scope and survives reload on desktop a
     const queueColumn = await region
       .getByRole('columnheader')
       .evaluateAll((headers) =>
-        headers.findIndex((header) => header.getAttribute('data-column') === 'queue'),
+        headers.findIndex((header) => header.textContent?.trim().startsWith('In queue')),
       )
     expect(queueColumn).toBeGreaterThanOrEqual(0)
     const zeroCell = region
@@ -188,7 +235,10 @@ test('library queue count opens its exact scope and survives reload on desktop a
     expect(query.get('libraryId')).toBe('queue-library-0')
     expect(query.has('workspaceId')).toBe(false)
     await expect(page).toHaveURL(/libraryId=queue-library-0&status=queued/u)
-    await expect(page.getByText('Processing queue for Target library.')).toBeVisible()
+    const queueLibrary = page
+      .locator('[data-slot="page-header"]')
+      .getByText('Target library', { exact: true })
+    await expect(queueLibrary).toBeVisible()
     await expect(page.locator('main')).toContainText('Queued document 0')
     await expect(page.locator('main')).not.toContainText('Queued document 1')
     // The mock runtime is opt-in on each full load; navigation removes its
@@ -206,7 +256,7 @@ test('library queue count opens its exact scope and survives reload on desktop a
         url.searchParams.get('libraryId') === 'queue-library-0' &&
         !url.searchParams.has('workspaceId'),
     )
-    await expect(page.getByText('Processing queue for Target library.')).toBeVisible()
+    await expect(queueLibrary).toBeVisible()
     await expect(page.locator('main')).not.toContainText('Queued document 1')
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     await page.locator('main').screenshot({ path: testInfo.outputPath(`queue-${viewport}.png`) })
@@ -223,8 +273,8 @@ test('queue grid searches, sorts and value-filters the scoped set without a live
   for (const [viewport, width, theme] of [
     ['desktop-light', 1440, 'light'],
     ['desktop-dark', 1440, 'dark'],
-    ['mobile-light', 390, 'light'],
-    ['mobile-dark', 390, 'dark'],
+    ['mobile-light', 320, 'light'],
+    ['mobile-dark', 320, 'dark'],
   ] as const) {
     await page.setViewportSize({ width, height: 844 })
     await page.addInitScript((theme) => {
@@ -249,16 +299,20 @@ test('queue grid searches, sorts and value-filters the scoped set without a live
 
     // Every data header sorts.
     const position = table.getByRole('columnheader', { name: /Position/i })
-    await position.getByRole('button').click()
-    await page.getByRole('menuitem', { name: /descending/i }).click()
+    const descending = position.getByRole('button', { name: /Sort descending/ })
+    if ((await descending.count()) === 0)
+      await position.getByRole('button', { name: /Sort ascending/ }).click()
+    await descending.click()
     await expect(position).toHaveAttribute('aria-sort', 'descending')
-    await page.keyboard.press('Escape')
 
     // Every data header filters by value; the queued row survives, then the
     // empty paused bucket empties the table.
-    const status = table.getByRole('columnheader', { name: /Status/i })
-    await status.getByRole('button').click()
-    await page.getByRole('menuitemcheckbox', { name: /Queued/i }).click()
+    await table.getByRole('button', { name: /^Values in Status/ }).click()
+    const queued = page
+      .getByRole('dialog', { name: 'Status' })
+      .getByRole('checkbox', { name: /^Queued/ })
+    await queued.click()
+    await expect(queued).toBeChecked()
     await page.keyboard.press('Escape')
     await expect(table.getByText('Queued document 0', { exact: true })).toBeVisible()
 
@@ -268,6 +322,7 @@ test('queue grid searches, sorts and value-filters the scoped set without a live
 
     await page.screenshot({
       path: testInfo.outputPath(`queue-grid-${viewport}.png`),
+      animations: 'disabled',
       fullPage: true,
     })
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
@@ -276,7 +331,7 @@ test('queue grid searches, sorts and value-filters the scoped set without a live
 })
 
 for (const fixture of malformedQueueFixtures) {
-  for (const [locale, fallback, heading, retryLabel] of malformedQueueLocales) {
+  for (const [locale, fallback, retryLabel] of malformedQueueLocales) {
     for (const [viewport, width] of malformedQueueViewports) {
       test(`a malformed ${fixture.label} payload shows the ${locale} error on ${viewport} (${width}px)`, async ({
         page,
@@ -296,14 +351,14 @@ for (const fixture of malformedQueueFixtures) {
         // localized load failure is the message, the raw field diagnostic is
         // not shown, and there is no root crash, ghost row, fake counter or
         // bulk action over rows that never loaded.
-        await expect(page.getByText(fallback, { exact: true })).toBeVisible()
-        await expect(page.getByText(heading, { exact: true })).toBeVisible()
+        const alert = page.getByRole('alert')
+        await expect(alert.getByText(fallback, { exact: true })).toBeInViewport({ ratio: 1 })
         await expect(page.getByText(fixture.message, { exact: false })).toHaveCount(0)
         await expect(page.getByText('Something went wrong', { exact: false })).toHaveCount(0)
-        await expect(page.locator('[data-row-id]')).toHaveCount(0)
+        await expect(page.locator('table tbody').getByRole('checkbox')).toHaveCount(0)
         await expect(page.locator('.queue-summary')).toHaveCount(0)
         await expect(page.getByText(/job selected/i)).toHaveCount(0)
-        await expect(page.getByRole('button', { name: retryLabel })).toBeVisible()
+        await expect(alert.getByRole('button', { name: retryLabel })).toBeInViewport({ ratio: 1 })
 
         await page.screenshot({
           path: testInfo.outputPath(`queue-malformed-${fixture.label}-${locale}-${viewport}.png`),
@@ -347,7 +402,7 @@ test('a malformed refetch gates the inspector, bulk actions and counts until the
     refresh?.click()
   })
   await expect(page.getByText('Failed to load ingest queue', { exact: true })).toBeVisible()
-  await expect(page.locator('[data-row-id]')).toHaveCount(0)
+  await expect(page.locator('table tbody').getByRole('checkbox')).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Top' })).toHaveCount(0)
   await expect(page.getByText(/job selected/i)).toHaveCount(0)
@@ -368,8 +423,8 @@ test('a malformed refetch gates the inspector, bulk actions and counts until the
   await retry.focus()
   await page.keyboard.press('Enter')
 
-  await expect(page.locator('[data-row-id]').first()).toBeVisible()
   await expect(page.getByRole('dialog')).toBeVisible()
   await expect(page.getByRole('dialog').getByRole('button', { name: 'Top' })).toBeVisible()
+  await expect(page.locator('table').getByText('Queued document 0', { exact: true })).toBeVisible()
   await expect(page.getByText(/job selected/i).first()).toBeVisible()
 })

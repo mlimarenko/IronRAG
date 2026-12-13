@@ -10,6 +10,10 @@ pub(crate) struct AssistantGroundingEvidence {
     pub(crate) verification_corpus: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) document_references: Vec<AssistantGroundingDocumentReference>,
+    /// Trusted observations for this turn only. History and JSON never admit counts.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub(crate) word_counts: Vec<crate::mcp_types::McpWordCountResponse>,
 }
 
 impl AssistantGroundingEvidence {

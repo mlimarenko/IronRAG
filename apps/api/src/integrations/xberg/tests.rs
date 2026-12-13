@@ -39,6 +39,7 @@ fn extraction(request: &Request) -> Extraction {
         ],
         visual_inputs: vec![],
         warnings: vec![],
+        html: None,
     }
 }
 
@@ -70,7 +71,7 @@ fn accepts_only_canonical_source_bound_range_and_ordered_content() {
             .collect::<Vec<_>>(),
         [(Some(0), Some(6)), (Some(8), Some(13))]
     );
-    assert_eq!(built.source_map["engine"], ENGINE);
+    assert_eq!(built.source_map["engine"], engine_identity());
     assert_eq!(built.source_map["text_semantics"], TEXT_SEMANTICS);
 }
 

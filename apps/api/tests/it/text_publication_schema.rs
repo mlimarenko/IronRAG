@@ -34,7 +34,8 @@ fn predecessor_sql() -> String {
 
 async fn fixture(wrong_checksum: bool) -> Result<(TempPostgresDatabase, PgPool)> {
     let settings = Settings::from_env()?;
-    let database = TempPostgresDatabase::create(&settings.database_url, "text_publication").await?;
+    let database =
+        TempPostgresDatabase::create_empty(&settings.database_url, "text_publication").await?;
     let pool = PgPoolOptions::new().max_connections(4).connect(&database.database_url).await?;
     let directory = tempfile::tempdir()?;
     let mut sql = predecessor_sql();

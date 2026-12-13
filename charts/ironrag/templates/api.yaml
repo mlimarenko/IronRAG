@@ -23,8 +23,14 @@ spec:
       labels:
         {{- include "ironrag.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: api
+        {{- with .Values.api.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       annotations:
         {{- include "ironrag.runtimePodAnnotations" . | nindent 8 }}
+        {{- with .Values.api.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "ironrag.serviceAccountName" . }}
       automountServiceAccountToken: false
@@ -65,6 +71,13 @@ spec:
               value: ironrag-api
             - name: OTEL_SERVICE_NAME
               value: ironrag-api
+            {{- if .Values.errorReporting.dsn }}
+            - name: IRONRAG_ERROR_REPORTING_DSN_FILE
+              value: /run/ironrag-error-reporting/dsn
+            {{- end }}
+            {{- with .Values.api.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /v1/ready
@@ -90,6 +103,14 @@ spec:
             - name: content-storage
               mountPath: {{ .Values.storage.rootPath }}
             {{- end }}
+            {{- if .Values.errorReporting.dsn }}
+            - name: error-reporting
+              mountPath: /run/ironrag-error-reporting
+              readOnly: true
+            {{- end }}
+            {{- with .Values.api.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
       volumes:
@@ -110,6 +131,14 @@ spec:
         - name: content-storage
           persistentVolumeClaim:
             claimName: {{ include "ironrag.contentStorageClaimName" . }}
+        {{- end }}
+        {{- if .Values.errorReporting.dsn }}
+        - name: error-reporting
+          secret:
+            secretName: {{ include "ironrag.fullname" . }}-error-reporting
+        {{- end }}
+        {{- with .Values.api.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- include "ironrag.imagePullSecrets" . | nindent 6 }}
       {{- with .Values.api.nodeSelector }}

@@ -129,6 +129,10 @@ pub(crate) struct OidcCallbackQuery {
     pub code: Option<String>,
 }
 
+/// Start OIDC sign-in.
+///
+/// Pass a same-origin path in `returnTo`. The `303` response sets a
+/// short-lived cookie and redirects the browser to the identity provider.
 #[utoipa::path(
     get,
     path = "/v1/iam/oidc/login",
@@ -137,7 +141,7 @@ pub(crate) struct OidcCallbackQuery {
     security(),
     params(OidcLoginQuery),
     responses(
-        (status = 303, description = "A short-lived OIDC attempt cookie is set and the browser is redirected to the configured identity provider."),
+        (status = 303, description = "Redirect to the identity provider"),
         (status = 404, description = "OIDC sign-in is not configured for this deployment"),
         (status = 503, description = "OIDC login admission, provider discovery, or OIDC attempt storage is temporarily unavailable"),
     ),
@@ -213,6 +217,11 @@ pub(crate) async fn oidc_login(
     redirect_response(&authorization.authorization_url, response_headers)
 }
 
+/// Complete OIDC sign-in.
+///
+/// On success, the `303` response sets a session cookie and redirects to
+/// the validated return path. On failure it redirects to `/login` with
+/// `ssoError=denied` or `ssoError=failed`.
 #[utoipa::path(
     get,
     path = "/v1/iam/oidc/callback",
@@ -221,7 +230,7 @@ pub(crate) async fn oidc_login(
     security(),
     params(OidcCallbackQuery),
     responses(
-        (status = 303, description = "The OIDC attempt is consumed and the browser is redirected to a validated same-origin return path. A rejected callback redirects to /login?returnTo=<path>&ssoError=denied|failed; provider failures and identity claims are not exposed."),
+        (status = 303, description = "Redirect to the return path or sign-in page"),
     ),
 )]
 #[tracing::instrument(level = "info", name = "http.oidc_callback", skip_all)]
@@ -284,10 +293,11 @@ pub(crate) async fn oidc_callback(
     };
     let provider_identifier = issuer_provider_identifier(&oidc_settings.issuer_url);
     let login = external_identity_login(&provider_identifier, &identity.subject);
-    let bootstrap_admin = oidc_settings
-        .bootstrap_admin_subject
-        .as_deref()
-        .is_some_and(|subject| subject == identity.subject);
+    let bootstrap_admin = oidc_settings.admin_on_first_login
+        || oidc_settings
+            .bootstrap_admin_subject
+            .as_deref()
+            .is_some_and(|subject| subject == identity.subject);
     let oidc_session = match state
         .application_services
         .iam
@@ -715,6 +725,7 @@ mod tests {
             redirect_url: "https://graph.example.test/v1/iam/oidc/callback".to_string(),
             required_group: "ironrag-users".to_string(),
             bootstrap_admin_subject: None,
+            admin_on_first_login: false,
         }
     }
 

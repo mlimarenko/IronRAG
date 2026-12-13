@@ -14,10 +14,11 @@ use serde_json::Value;
 
 use crate::mcp_types::{
     McpReadabilityState, McpRuntimeExecutionSummary, McpRuntimeExecutionTrace,
-    McpSearchDocumentsResponse,
+    McpSearchDocumentsResponse, McpSearchExcerptKind,
 };
+use crate::services::query::assistant_grounding::AssistantGroundingDocumentReference;
 
-use super::super::{McpToolResult, tools::documents::SEARCH_DOCUMENTS_TOOL_NAME};
+use super::super::McpToolResult;
 use super::runtime::describe_runtime_execution_summary;
 
 /// Source texts carried by one successful direct tool result.
@@ -26,7 +27,6 @@ pub(crate) fn admitted_source_texts(tool_name: &str, result: &McpToolResult) -> 
         return Vec::new();
     }
     match tool_name {
-        SEARCH_DOCUMENTS_TOOL_NAME => search_document_source_texts(&result.structured_content),
         "search_entities" => graph_entity_source_texts(&result.structured_content),
         "get_graph_topology" => graph_topology_source_texts(&result.structured_content),
         "list_relations" => relation_summary_texts(&result.structured_content),
@@ -37,19 +37,46 @@ pub(crate) fn admitted_source_texts(tool_name: &str, result: &McpToolResult) -> 
     }
 }
 
-fn search_document_source_texts(structured_content: &Value) -> Vec<String> {
+pub(crate) fn admitted_search_document_references(
+    result: &McpToolResult,
+) -> Vec<AssistantGroundingDocumentReference> {
+    if result.is_error {
+        return Vec::new();
+    }
     let Ok(response) =
-        serde_json::from_value::<McpSearchDocumentsResponse>(structured_content.clone())
+        serde_json::from_value::<McpSearchDocumentsResponse>(result.structured_content.clone())
     else {
         return Vec::new();
     };
     response
         .hits
         .into_iter()
-        .filter(|hit| hit.readability_state == McpReadabilityState::Readable)
-        .filter_map(|hit| hit.excerpt)
-        .map(|excerpt| excerpt.trim().to_string())
-        .filter(|excerpt| !excerpt.is_empty())
+        .enumerate()
+        .filter_map(|(index, hit)| {
+            if hit.readability_state != McpReadabilityState::Readable
+                || hit.excerpt_kind != Some(McpSearchExcerptKind::DocumentContent)
+            {
+                return None;
+            }
+            let revision_id = hit.latest_revision_id?;
+            let excerpt = hit.excerpt?;
+            let start = hit.excerpt_start_offset?;
+            let end = hit.excerpt_end_offset?;
+            if excerpt.trim().is_empty() || end.checked_sub(start)? != excerpt.chars().count() {
+                return None;
+            }
+            Some(AssistantGroundingDocumentReference {
+                document_id: hit.document_id,
+                revision_id: Some(revision_id),
+                document_title: hit.document_title,
+                source_uri: None,
+                source_access: None,
+                slice_start_offset: start,
+                slice_end_offset: end,
+                excerpt,
+                rank: i32::try_from(index + 1).unwrap_or(i32::MAX),
+            })
+        })
         .collect()
 }
 
@@ -188,14 +215,23 @@ mod tests {
         McpToolResult { content: Vec::new(), structured_content, is_error: false }
     }
 
-    fn search_hit(document_title: &str, excerpt: Option<&str>, readability: &str) -> Value {
+    fn search_hit(
+        document_title: &str,
+        excerpt: Option<&str>,
+        excerpt_kind: &str,
+        readability: &str,
+    ) -> Value {
         json!({
             "documentId": Uuid::from_u128(1),
             "libraryId": Uuid::from_u128(2),
             "workspaceId": Uuid::from_u128(3),
+            "latestRevisionId": Uuid::from_u128(4),
             "documentTitle": document_title,
             "score": 0.9,
             "excerpt": excerpt,
+            "excerptKind": excerpt_kind,
+            "excerptStartOffset": 13,
+            "excerptEndOffset": excerpt.map(|text| 13 + text.chars().count()),
             "readabilityState": readability,
             "readinessKind": "ready",
             "graphCoverageKind": "complete"
@@ -204,23 +240,34 @@ mod tests {
 
     #[test]
     fn search_excerpts_are_evidence_but_query_titles_and_unreadable_hits_are_not() {
+        let mut unlocated =
+            search_hit("Unlocated", Some("missing position"), "document_content", "readable");
+        unlocated.as_object_mut().unwrap().remove("excerptStartOffset");
+        let mut inconsistent =
+            search_hit("Inconsistent", Some("not a slice"), "document_content", "readable");
+        inconsistent["excerptEndOffset"] = json!(999);
         let result = tool_result(json!({
             "query": "literalOnlyInQuery",
             "limit": 2,
             "libraries": ["workspace/library"],
             "hits": [
-                search_hit("literalOnlyInTitle", Some("The real adjacent passage."), "readable"),
-                search_hit("Second Guide", Some("literalOnlyInUnreadableExcerpt"), "processing"),
-                search_hit("Empty Excerpt", Some("   "), "readable")
+                search_hit("literalOnlyInTitle", Some("The real adjacent passage."), "document_content", "readable"),
+                search_hit("Second Guide", Some("literalOnlyInUnreadableExcerpt"), "document_content", "processing"),
+                search_hit("Named Guide", Some("literalOnlyInMetadataExcerpt"), "metadata", "readable"),
+                search_hit("Empty Excerpt", Some("   "), "document_content", "readable"),
+                unlocated,
+                inconsistent
             ]
         }));
 
-        let texts = admitted_source_texts(SEARCH_DOCUMENTS_TOOL_NAME, &result);
-
-        assert_eq!(texts, vec!["The real adjacent passage.".to_string()]);
-        assert!(!texts.iter().any(|text| text.contains("literalOnlyInQuery")));
-        assert!(!texts.iter().any(|text| text.contains("literalOnlyInTitle")));
-        assert!(!texts.iter().any(|text| text.contains("literalOnlyInUnreadableExcerpt")));
+        let references = admitted_search_document_references(&result);
+        assert_eq!(references.len(), 1);
+        let reference = &references[0];
+        assert_eq!(reference.excerpt, "The real adjacent passage.");
+        assert_eq!(reference.document_id, Uuid::from_u128(1));
+        assert_eq!(reference.revision_id, Some(Uuid::from_u128(4)));
+        assert_eq!(reference.slice_start_offset, 13);
+        assert_eq!(reference.slice_end_offset, 13 + reference.excerpt.chars().count());
     }
 
     #[test]
@@ -232,10 +279,10 @@ mod tests {
             "query": "failed query",
             "limit": 1,
             "libraries": ["workspace/library"],
-            "hits": [search_hit("Failed Guide", Some("failed passage"), "readable")]
+            "hits": [search_hit("Failed Guide", Some("failed passage"), "document_content", "readable")]
         }));
         error.is_error = true;
-        assert!(admitted_source_texts(SEARCH_DOCUMENTS_TOOL_NAME, &error).is_empty());
+        assert!(admitted_search_document_references(&error).is_empty());
 
         let empty_search = tool_result(json!({
             "query": "nothing",
@@ -243,7 +290,7 @@ mod tests {
             "libraries": ["workspace/library"],
             "hits": []
         }));
-        assert!(admitted_source_texts(SEARCH_DOCUMENTS_TOOL_NAME, &empty_search).is_empty());
+        assert!(admitted_search_document_references(&empty_search).is_empty());
         assert!(
             admitted_source_texts("list_documents", &tool_result(json!({"items": []}))).is_empty()
         );

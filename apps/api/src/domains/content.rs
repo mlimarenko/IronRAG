@@ -69,6 +69,15 @@ pub struct ContentRevision {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentHintBase {
+    pub revision_id: Uuid,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    pub document_hint: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentSourceAccessKind {
@@ -94,12 +103,8 @@ pub struct ContentRevisionReadiness {
     pub graph_ready_at: Option<DateTime<Utc>>,
 }
 
-/// Which enrichment the admitted mutation asked for.
-///
-/// `Full` is the behaviour every existing request has: base publication,
-/// embedding, document summary and graph extraction. `TextAndEmbedding` is an
-/// explicit bounded plan: base publication, embedding and execution-profile
-/// validation only, with no summary, graph or provider-backed enrichment.
+/// `full` (default) publishes text, computes embeddings, summarizes the
+/// document and extracts a graph. `text_and_embedding` skips the last two steps.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EnrichmentScope {
@@ -354,7 +359,7 @@ pub struct WebPageProvenance {
     pub run_id: Option<Uuid>,
     pub candidate_id: Option<Uuid>,
     pub source_uri: Option<String>,
-    #[serde(rename = "\u{63}anonicalUrl")]
+    #[serde(rename = "canonicalUrl")]
     pub preferred_url: Option<String>,
 }
 

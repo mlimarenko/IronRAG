@@ -65,10 +65,14 @@ mod reuse;
 #[cfg(test)]
 mod tests;
 
-/// Per-batch size used for chunk embedding requests. Keeps each call below
-/// the typical 8k-token provider soft cap even when chunks run long and
-/// reduces the blast radius of one bad chunk failing the whole revision.
-const CHUNK_EMBEDDING_BATCH_SIZE: usize = 16;
+/// Maximum chunks packed into a single provider embedding request.
+/// Paired with `CHUNK_EMBEDDING_BATCH_MAX_BYTES` so short and medium chunks pack
+/// up to 64 per call while long chunks stay safely below the 8k-token provider
+/// soft cap.
+const CHUNK_EMBEDDING_BATCH_SIZE: usize = 64;
+/// Byte budget per provider embedding request (~6k-8k tokens worst-case). A
+/// single chunk larger than this budget is still sent alone in a 1-item batch.
+const CHUNK_EMBEDDING_BATCH_MAX_BYTES: usize = 24_000;
 const CHUNK_VECTOR_REUSE_SOURCE_BATCH_SIZE: usize = 128;
 const CHUNK_REBUILD_FETCH_PAGE_SIZE: usize = 2_000;
 const FACT_FETCH_MULTIPLIER: usize = 2;

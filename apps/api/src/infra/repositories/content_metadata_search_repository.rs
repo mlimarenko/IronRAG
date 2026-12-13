@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+use crate::domains::query_ir::literal_text_is_identifier_shaped;
 use crate::shared::versioning::dotted_version_terms;
 
 #[derive(Debug, Clone, FromRow)]
@@ -16,6 +17,22 @@ pub struct ContentDocumentMetadataSearchRow {
     pub metadata_score: f64,
     pub matched_text: String,
 }
+
+/// Exact current readable filename-stem predicate shared by the metadata
+/// lane's score, matched text and admission filter. The stem drops only the
+/// final extension, so `IRG-524.md` becomes `irg-524`; equality stays exact
+/// (`= any`) and never equates a prefix.
+macro_rules! metadata_source_file_stem_match {
+    () => {
+        r"cardinality($5::text[]) > 0
+          and lower(regexp_replace(
+              coalesce(current_revision.source_file_name, ''),
+              '\.[^.]*$',
+              ''
+          )) = any($5)"
+    };
+}
+
 pub async fn search_document_metadata_rows(
     postgres: &PgPool,
     library_id: Uuid,
@@ -38,6 +55,15 @@ pub async fn search_document_metadata_rows(
             case
                 when lower(coalesce(r.title, '')) = any($2) then 1400::double precision
                 when lower(coalesce(current_revision.source_file_name, '')) = any($2) then 1390::double precision
+                -- An identifier-shaped question token equal to the current
+                -- readable revision's filename stem is an exact document
+                -- identity, not a fuzzy substring. Ranking it here keeps it
+                -- ahead of partial field matches in this lane without adding
+                -- another ranking pass or equating prefixes such as
+                -- `irg-524-old` with `irg-524`.
+                when ",
+        metadata_source_file_stem_match!(),
+        r" then 1385::double precision
                 when lower(d.external_key) = any($2) then 1380::double precision
                 when cardinality($4::text[]) > 0
                     and exists (
@@ -99,6 +125,9 @@ pub async fn search_document_metadata_rows(
             case
                 when lower(coalesce(r.title, '')) = any($2) then coalesce(r.title, d.external_key)
                 when lower(coalesce(current_revision.source_file_name, '')) = any($2) then current_revision.source_file_name
+                when ",
+        metadata_source_file_stem_match!(),
+        r" then current_revision.source_file_name
                 when lower(d.external_key) = any($2) then d.external_key
                 when cardinality($4::text[]) > 0
                     and exists (
@@ -160,6 +189,11 @@ pub async fn search_document_metadata_rows(
                 lower(d.external_key) = any($2)
                 or lower(coalesce(r.title, '')) = any($2)
                 or lower(coalesce(current_revision.source_file_name, '')) = any($2)
+                or (
+                    ",
+        metadata_source_file_stem_match!(),
+        r"
+                )
                 or exists (
                     select 1 from unnest($3::text[]) as term(value)
                     where strpos(lower(d.external_key), term.value) > 0
@@ -215,12 +249,13 @@ pub async fn search_document_metadata_rows(
             coalesce((version_parts[3])::integer, -1) desc,
             coalesce((version_parts[4])::integer, -1) desc,
             document_id desc
-         limit $5",
+         limit $6",
     ))
     .bind(library_id)
     .bind(&search_terms.generic)
     .bind(&search_terms.generic)
     .bind(&search_terms.version)
+    .bind(&search_terms.identifier_stems)
     .bind(i64::from(limit))
     .fetch_all(postgres)
     .await
@@ -230,11 +265,12 @@ pub async fn search_document_metadata_rows(
 struct MetadataSearchTerms {
     generic: Vec<String>,
     version: Vec<String>,
+    identifier_stems: Vec<String>,
 }
 
 impl MetadataSearchTerms {
     const fn is_empty(&self) -> bool {
-        self.generic.is_empty() && self.version.is_empty()
+        self.generic.is_empty() && self.version.is_empty() && self.identifier_stems.is_empty()
     }
 }
 
@@ -250,11 +286,7 @@ fn metadata_search_terms(query: &str) -> MetadataSearchTerms {
         generic.push(normalized_query.clone());
     }
     for token in normalized_query.split_whitespace() {
-        let normalized_token = token
-            .trim_matches(|character: char| {
-                !character.is_alphanumeric() && !matches!(character, '.' | '_' | '-' | '/' | '\\')
-            })
-            .trim();
+        let normalized_token = metadata_search_token(token);
         if normalized_token.chars().count() >= 2 {
             push_metadata_search_term(&mut generic, &mut seen, normalized_token.to_string());
         }
@@ -263,7 +295,49 @@ fn metadata_search_terms(query: &str) -> MetadataSearchTerms {
         }
     }
 
-    MetadataSearchTerms { generic, version: metadata_version_terms(&normalized_query) }
+    // A mixed question may name its subject only through the source filename:
+    // `IRG-524.md` can have a title and external key that both omit the
+    // identifier. Applying the existing structural literal predicate to the
+    // normalized token keeps its separator and digit signals, so ordinary
+    // words and plain acronyms (for example `MCP`) stay out; an exact match
+    // against the current filename stem is a navigation identity, not a fuzzy
+    // substring.
+    let mut identifier_stems = Vec::new();
+    let mut identifier_seen = BTreeSet::new();
+    for token in normalized_query.split_whitespace() {
+        let normalized_token = metadata_search_token(token);
+        // A sentence may end right after the identifier (`IRG-524.`). Strip
+        // only trailing sentence periods here, where the token is compared
+        // for exact filename-stem identity; interior dots and suffixes such
+        // as `0.6.5` and `IRG-524-old` stay intact.
+        let identifier_stem = normalized_token.trim_end_matches('.');
+        if identifier_stem.chars().count() >= 2
+            && literal_text_is_identifier_shaped(identifier_stem)
+        {
+            push_metadata_search_term(
+                &mut identifier_stems,
+                &mut identifier_seen,
+                identifier_stem.to_string(),
+            );
+        }
+        if identifier_stems.len() >= 4 {
+            break;
+        }
+    }
+
+    MetadataSearchTerms {
+        generic,
+        version: metadata_version_terms(&normalized_query),
+        identifier_stems,
+    }
+}
+
+fn metadata_search_token(token: &str) -> &str {
+    token
+        .trim_matches(|character: char| {
+            !character.is_alphanumeric() && !matches!(character, '.' | '_' | '-' | '/' | '\\')
+        })
+        .trim()
 }
 
 fn push_metadata_search_term(terms: &mut Vec<String>, seen: &mut BTreeSet<String>, term: String) {

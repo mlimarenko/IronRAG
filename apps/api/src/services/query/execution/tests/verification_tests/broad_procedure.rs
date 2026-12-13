@@ -109,6 +109,7 @@ fn title_only_search_result_is_not_authoritative_verifier_evidence() {
         evidence: &empty_authoritative_evidence(),
         chunks: &[],
         assistant_grounding: &AssistantGroundingEvidence {
+            word_counts: Vec::new(),
             verification_corpus: vec![
                 "[MCP tool result: search_documents]\nstructuredContent:\n{\"hits\":[{\"documentTitle\":\"Alpha Guide\"}]}"
                     .to_string(),

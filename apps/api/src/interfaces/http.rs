@@ -3,6 +3,7 @@ pub mod ai;
 pub mod audit;
 pub mod auth;
 pub mod authorization;
+pub mod benchmark_witness;
 pub mod billing;
 pub mod catalog;
 pub mod content;

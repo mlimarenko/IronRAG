@@ -1,9 +1,9 @@
 import { ArrowLeft, Lock } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { Route, Routes, useNavigate } from 'react-router-dom'
+import { Link, Route, Routes } from 'react-router-dom'
 import NotFoundPage from '@/app/NotFoundPage'
 import { usePreferences } from '@/app/preferences-context'
-import { Button, PageHeader } from '@/shared/ui'
+import { Button, NoticeState, PageHeader } from '@/shared/ui'
 import AccessAdmin from './AccessAdmin'
 import AiAdmin from './AiAdmin'
 import AuditAdmin from './AuditAdmin'
@@ -13,32 +13,24 @@ import SystemAdmin from './SystemAdmin'
 import UsersAdmin from './UsersAdmin'
 import WebhooksAdmin from './WebhooksAdmin'
 
-/// A non-administrator used to be bounced straight back to the dashboard with
-/// no explanation, so a shared link or a stale bookmark simply appeared not to
-/// work. Saying what the section is for, and why it is closed, costs one screen
-/// and leaves the reader with a next step instead of a silent redirect.
 function AdminNoAccess() {
   const { t } = useTranslation()
-  const navigate = useNavigate()
   return (
     <div>
-      <PageHeader eyebrow={t('admin.title')} title={t('admin.noAccessTitle')} />
-      <output className="state-card state-card--stacked">
-        <Lock size={26} />
-        <div>
-          <strong>{t('admin.noAccessDetail')}</strong>
-          <p>{t('admin.noAccessHint')}</p>
-          <Button
-            variant="primary"
-            onClick={() => {
-              void navigate('/dashboard')
-            }}
-          >
-            <ArrowLeft size={15} />
-            {t('nav.dashboard')}
+      <PageHeader title={t('admin.title')} />
+      <NoticeState
+        title={t('admin.noAccessTitle')}
+        description={t('admin.noAccessHint')}
+        icon={<Lock size={26} aria-hidden="true" />}
+        action={
+          <Button variant="default" asChild>
+            <Link to="/dashboard">
+              <ArrowLeft aria-hidden="true" />
+              {t('nav.dashboard')}
+            </Link>
           </Button>
-        </div>
-      </output>
+        }
+      />
     </div>
   )
 }

@@ -16,7 +16,14 @@ pub(crate) struct ContentStructuredBlockSearchRow {
 
 const STRUCTURED_BLOCK_SEARCH_SQL: &str = r"with search_query as materialized (
         select plainto_tsquery('simple'::regconfig, ironrag_unaccent($2)) as value
-    ), matching_blocks as materialized (
+     ), text_matches as materialized (
+       select block.block_id, block.document_id, block.workspace_id, block.library_id,
+              block.revision_id, block.ordinal, block.span_start,
+              ts_rank_cd(block.search_tsv, (select value from search_query))::double precision as text_score
+       from knowledge_structured_block block
+       where block.library_id = $1
+         and block.search_tsv @@ (select value from search_query)
+     ), matching_blocks as materialized (
       select
         block.block_id,
         document.document_id,
@@ -27,8 +34,8 @@ const STRUCTURED_BLOCK_SEARCH_SQL: &str = r"with search_query as materialized (
         document.title as document_title,
         block.ordinal,
         block.span_start,
-        ts_rank_cd(block.search_tsv, search_query.value)::double precision as text_score
-      from knowledge_structured_block as block
+         block.text_score
+       from text_matches as block
       join content_current_revision current_revision
         on current_revision.document_id = block.document_id
        and current_revision.revision_id = block.revision_id
@@ -44,10 +51,7 @@ const STRUCTURED_BLOCK_SEARCH_SQL: &str = r"with search_query as materialized (
        and structured_revision.workspace_id = block.workspace_id
        and structured_revision.library_id = block.library_id
        and structured_revision.preparation_state = 'prepared'
-      cross join search_query
-      where block.library_id = $1
-        and block.search_tsv @@ search_query.value
-        and not exists (
+       where not exists (
             select 1
             from knowledge_chunk as chunk
             where chunk.revision_id = block.revision_id
@@ -84,12 +88,11 @@ const STRUCTURED_BLOCK_SEARCH_SQL: &str = r"with search_query as materialized (
 /// Selects one best original-text block per exact readable document head that
 /// has not reached the ready chunk lexical lane yet.
 ///
-/// The persisted `search_tsv` GIN lane performs matching and document-level
-/// top-k selection before the chosen blocks' source text is fetched. This
-/// prevents one fragmented document from exhausting the candidate limit and
-/// preserves source glyphs for the Unicode-aware preview builder. A ready
-/// chunk hands the revision off to the ordinary lexical lane, while vector or
-/// graph readiness does not affect text discoverability.
+/// Match on the persisted `search_tsv` before the current-revision joins, so
+/// PostgreSQL does not scan document revisions before it checks the GIN index.
+/// Exact readable membership and the ready-chunk handoff still happen before
+/// document-level ranking and before any source text is fetched.
+#[tracing::instrument(name = "db.search.structured_without_chunks", skip_all)]
 pub(crate) async fn search_readable_structured_blocks_without_ready_chunks(
     postgres: &PgPool,
     library_id: Uuid,

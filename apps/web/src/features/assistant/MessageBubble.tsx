@@ -1,4 +1,4 @@
-import { Clipboard, LoaderCircle, ShieldCheck } from 'lucide-react'
+import { BookOpen, LoaderCircle, ShieldCheck } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import ReactMarkdown from 'react-markdown'
@@ -6,14 +6,17 @@ import remarkGfm from 'remark-gfm'
 
 import type { AssistantEvidenceView } from '@/features/assistant/model/assistantAdapter'
 import { assistantFailureMessage } from '@/features/assistant/model/assistantFailure'
-import { isInProgressAssistantTurn } from '@/features/assistant/components/assistant-page/assistantPageState'
+import {
+  isInProgressAssistantTurn,
+  projectTurnElapsed,
+} from '@/features/assistant/components/assistant-page/assistantPageState'
 import {
   displayedVerificationState,
   VERIFICATION_TONE,
   verificationLabel,
 } from '@/features/assistant/model/verificationConfig'
 import { useApp } from '@/shared/contexts/app-context'
-import { Badge, Button, CopyButton } from '@/shared/ui'
+import { ActionGroup, Badge, Button, CopyButton } from '@/shared/ui'
 import type { AssistantMessage } from '@/shared/types'
 
 type MessageBubbleProps = Readonly<{
@@ -35,25 +38,24 @@ function formatElapsed(ms: number, t: ReturnType<typeof useTranslation>['t']): s
   })
 }
 
-function useServerAnchoredElapsed(reportedMs: number | undefined, live: boolean): number {
+function useServerAnchoredElapsed(
+  reportedMs: number | undefined,
+  stopwatchStartMs: number | undefined,
+  live: boolean,
+): number {
+  const [initialStartMs] = useState(() => performance.now() - (reportedMs ?? 0))
   const [tickMs, setTickMs] = useState(() => performance.now())
-  const [anchor, setAnchor] = useState(() => ({
-    reportedMs,
-    serverMs: reportedMs ?? 0,
-    tickMs,
-  }))
 
-  if (reportedMs !== anchor.reportedMs) {
-    setAnchor({ reportedMs, serverMs: reportedMs ?? 0, tickMs })
-  }
-
+  // Ticks start from the arrival of the latest server value, so the first
+  // visible second after a late report is a full second, not the remains of a
+  // tick window that began before the report existed.
   useEffect(() => {
     if (!live) return undefined
     const timer = window.setInterval(() => setTickMs(performance.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [live])
+  }, [live, stopwatchStartMs])
 
-  return Math.max(0, anchor.serverMs + tickMs - anchor.tickMs)
+  return projectTurnElapsed(reportedMs, stopwatchStartMs ?? initialStartMs, tickMs)
 }
 
 export function MessageBubble({
@@ -82,7 +84,11 @@ export function MessageBubble({
   const failureText = assistantFailureMessage(message.failureCode, t)
   const shownContent =
     failureText ?? (message.content.trim() || (finishedEmpty ? emptyMessage : ''))
-  const displayedElapsedMs = useServerAnchoredElapsed(message.elapsedMs, isWorking)
+  const displayedElapsedMs = useServerAnchoredElapsed(
+    message.elapsedMs,
+    message.stopwatchStartMs,
+    isWorking,
+  )
   const activity = message.activityEvents?.at(-1)?.type
   const progressLabel = activity === 'persisting' ? t('assistant.saving') : t('assistant.working')
   const evidence = message.evidence as AssistantEvidenceView | undefined
@@ -127,7 +133,7 @@ export function MessageBubble({
               <Button
                 className="message-retry"
                 size="sm"
-                variant="secondary"
+                variant="outline"
                 disabled={retryDisabled}
                 onClick={onRetry}
               >
@@ -140,7 +146,7 @@ export function MessageBubble({
           <div className="activity-feed">
             <div>
               <LoaderCircle className="spin" size={15} aria-hidden="true" />
-              <span role="status">{progressLabel}</span>
+              <output>{progressLabel}</output>
               <span aria-hidden="true">{formatElapsed(displayedElapsedMs, t)}</span>
             </div>
           </div>
@@ -155,18 +161,16 @@ export function MessageBubble({
         {clarification?.required && (
           <div className="clarification">
             <strong>{clarification.question ?? t('assistant.clarification')}</strong>
-            <div>
+            <ActionGroup>
               {clarification.answerCandidates.map((candidate) => (
-                <button
-                  type="button"
+                <Button
                   key={`${candidate.kind}-${candidate.label}`}
                   onClick={() => onClarify(candidate.label)}
                 >
                   {candidate.label}
-                  <Badge>{candidate.kind}</Badge>
-                </button>
+                </Button>
               ))}
-            </div>
+            </ActionGroup>
           </div>
         )}
       </div>
@@ -174,7 +178,11 @@ export function MessageBubble({
         <footer className="message-actions">
           {(sourceCount > 0 || hasAssessment) && (
             <Button size="sm" variant="ghost" onClick={onSources}>
-              {sourceCount > 0 ? <Clipboard size={14} /> : <ShieldCheck size={14} />}
+              {sourceCount > 0 ? (
+                <BookOpen aria-hidden="true" />
+              ) : (
+                <ShieldCheck aria-hidden="true" />
+              )}
               {sourceCount > 0
                 ? t('assistant.showSources', { count: sourceCount })
                 : t('assistant.showAssessment')}

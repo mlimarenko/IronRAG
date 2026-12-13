@@ -190,7 +190,7 @@ pub struct WebDiscoveredPage {
     pub discovered_url: Option<String>,
     pub normalized_url: String,
     pub final_url: Option<String>,
-    #[serde(rename = "\u{63}anonicalUrl")]
+    #[serde(rename = "canonicalUrl")]
     pub preferred_url: Option<String>,
     pub depth: i32,
     pub referrer_candidate_id: Option<Uuid>,

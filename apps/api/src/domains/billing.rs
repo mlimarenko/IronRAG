@@ -31,40 +31,20 @@ impl PricingBillingUnit {
     }
 }
 
-/// Whether a reported cost covers every provider call in its scope.
-///
-/// A price catalog entry is operator-configured, so a call can produce usage
-/// with no charge. Without this status a caller cannot tell an execution that
-/// genuinely cost nothing from one whose price was never configured — both
-/// report a zero total.
+/// `complete` includes every call and can be zero. `partial` is a positive
+/// lower bound. With `unknown`, the amount and currency are `null`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CostCoverageStatus {
     /// Every provider call in scope is priced. The total is the full cost.
     Complete,
-    /// Some calls are priced and some are not. The total is a lower bound.
+    /// The confirmed part of the cost is positive but incomplete.
     Partial,
-    /// No call in scope is priced while unpriced calls exist. The total
-    /// carries no information about what the scope cost.
+    /// Unresolved calls remain and no positive amount is confirmed.
     Unknown,
 }
 
 impl CostCoverageStatus {
-    /// Derives coverage from the priced/unpriced split of one scope.
-    #[must_use]
-    pub const fn from_call_counts(
-        provider_call_count: i64,
-        unpriced_provider_call_count: i64,
-    ) -> Self {
-        if unpriced_provider_call_count <= 0 {
-            Self::Complete
-        } else if unpriced_provider_call_count >= provider_call_count {
-            Self::Unknown
-        } else {
-            Self::Partial
-        }
-    }
-
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -75,12 +55,8 @@ impl CostCoverageStatus {
     }
 }
 
-/// Whether a cost read reflects every committed provider call in its scope.
-///
-/// Independent of [`CostCoverageStatus`], which is a *pricing* fact: a scope
-/// can be fully priced yet still be reconciling a provider call that has not
-/// been folded into its rollup, and the reverse. A `Reconciling` read withholds
-/// its cost fields instead of serving a stale aggregate as exact.
+/// `reconciling` withholds costs until recalculation finishes. `current`
+/// includes all recorded calls, even if some have no confirmed price.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CostRollupFreshness {
@@ -174,36 +150,13 @@ pub struct BillingExecutionCost {
     pub id: Uuid,
     pub owning_execution_kind: BillingExecutionOwnerKind,
     pub owning_execution_id: Uuid,
-    pub total_cost: Decimal,
-    pub currency_code: String,
+    /// Confirmed cost or a positive lower bound. Unknown cost has no amount or currency.
+    pub total_cost: Option<Decimal>,
+    pub currency_code: Option<String>,
     pub provider_call_count: i32,
     pub unpriced_provider_call_count: i32,
     pub cost_coverage: CostCoverageStatus,
     pub updated_at: DateTime<Utc>,
-}
-
-#[cfg(test)]
-mod cost_coverage_tests {
-    use super::CostCoverageStatus;
-
-    #[test]
-    fn coverage_separates_free_scopes_from_unpriced_ones() {
-        // No calls at all: the zero total is the whole truth.
-        assert_eq!(CostCoverageStatus::from_call_counts(0, 0), CostCoverageStatus::Complete);
-        // Every call priced.
-        assert_eq!(CostCoverageStatus::from_call_counts(4, 0), CostCoverageStatus::Complete);
-        // Some priced, some not: the total is a lower bound.
-        assert_eq!(CostCoverageStatus::from_call_counts(4, 1), CostCoverageStatus::Partial);
-        // Nothing priced: a zero total says nothing about what was spent.
-        assert_eq!(CostCoverageStatus::from_call_counts(4, 4), CostCoverageStatus::Unknown);
-    }
-
-    #[test]
-    fn coverage_is_unknown_when_unpriced_calls_exceed_the_counted_calls() {
-        // Defensive: a rollup recomputed between the two counts must not
-        // report better coverage than it can prove.
-        assert_eq!(CostCoverageStatus::from_call_counts(2, 5), CostCoverageStatus::Unknown);
-    }
 }
 
 #[cfg(test)]

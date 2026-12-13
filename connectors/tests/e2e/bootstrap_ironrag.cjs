@@ -65,6 +65,8 @@ const contents = `${Object.entries(values)
 
 const temporaryPath = `${envPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
 let file;
+let primaryError;
+let cleanupError;
 try {
   file = openSync(
     temporaryPath,
@@ -77,13 +79,17 @@ try {
   closeSync(file);
   file = undefined;
   renameSync(temporaryPath, envPath);
+} catch (error) {
+  primaryError = error;
 } finally {
   if (file !== undefined) closeSync(file);
   try {
     unlinkSync(temporaryPath);
   } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
+    if (error?.code !== 'ENOENT') cleanupError = error;
   }
 }
+if (primaryError) throw primaryError;
+if (cleanupError) throw cleanupError;
 
 console.log(`IronRAG E2E environment written to ${envPath} (mode 0600).`);

@@ -205,6 +205,7 @@ fn verify_answer_rejects_method_path_literal_spread_across_fragments() {
 #[test]
 fn generated_grounded_answer_cannot_support_its_own_literal() {
     let grounding = AssistantGroundingEvidence {
+        word_counts: Vec::new(),
         verification_corpus: vec![
             "[MCP tool result: grounded_answer]\ncontent:\nRun `democtl invented --flag`.\nstructuredContent:\n{\"answerBody\":\"Run `democtl invented --flag`.\"}".to_owned(),
         ],
@@ -231,6 +232,7 @@ fn verify_answer_accepts_literals_grounded_by_runtime_corpus() {
         evidence: &empty_authoritative_evidence(),
         chunks: &[],
         assistant_grounding: &AssistantGroundingEvidence {
+            word_counts: Vec::new(),
             verification_corpus: vec![
                 "query_repository.rs: from query_conversation and query_turn joined to query_execution"
                     .to_string(),
@@ -254,6 +256,7 @@ fn verify_answer_rejects_source_metadata_literals_without_excerpt_support() {
         evidence: &empty_authoritative_evidence(),
         chunks: &[],
         assistant_grounding: &AssistantGroundingEvidence {
+            word_counts: Vec::new(),
             verification_corpus: Vec::new(),
             document_references: vec![
                 crate::services::query::assistant_grounding::AssistantGroundingDocumentReference {

@@ -1,14 +1,4 @@
-//! IRG-203 SITE-2 / SITE-4 cancellation-class integration coverage.
-//!
-//! These tests need a live Postgres with the required extensions, so they are
-//! `#[ignore]`d and run only in the integration lane. They exercise the
-//! detached reset+admit sequence and the detached fan-outs that the HTTP
-//! handlers now use, proving that a caller abort detaches the work instead of
-//! cancelling it mid-mutation.
-//!
-//! The suite is compiled only under `--features test-support` because it calls
-//! the test seams (`reprocess_single_document_after_reset_cancel_for_test`,
-//! `one_shot_pause_probe`).
+//! PostgreSQL integration tests for retries, cancellation and detached work.
 
 use std::{error::Error, time::Duration};
 
@@ -19,24 +9,25 @@ use sqlx::postgres::PgPool;
 use uuid::Uuid;
 
 use ironrag_backend::{
-    domains::iam::PrincipalKind,
+    domains::{iam::PrincipalKind, ops::DocumentBatchKind},
     infra::repositories::{
         iam_repository::{self, SystemRole},
+        ingest_repository::{self, CancelDisposition},
         runtime_graph_repository,
     },
     interfaces::http::{
         auth::{AuthContext, AuthTokenKind},
         content::batch::{
             BatchCancelRequest, BatchDocumentOperation, batch_cancel_documents,
-            reprocess_single_document, reprocess_single_document_after_reset_cancel_for_test,
-            spawn_batch_delete_worker_for_test,
+            reprocess_single_document, spawn_batch_delete_worker_for_test,
         },
         ops::{BulkIngestQueueActionRequest, IngestQueueBulkAction, bulk_ingest_queue_action},
+        router_support::ApiError,
     },
     services::content::{
         service::{
-            CreateDocumentCommand, CreateRevisionCommand, PromoteHeadCommand,
-            UploadInlineDocumentCommand,
+            ContentMutationAdmission, CreateDocumentCommand, CreateRevisionCommand,
+            PromoteHeadCommand, UploadInlineDocumentCommand,
         },
         storage::ContentStorageService,
     },
@@ -386,8 +377,7 @@ fn reset_completion_requires_the_replacement_admission() {
     }
 }
 
-/// Reset reconciliation commits before the detached task admits its replacement.
-/// Read both postconditions in one snapshot; the first commit alone is not completion.
+/// The detached retry must commit both changes even if the caller disconnects.
 async fn wait_for_reset_and_admission(
     pool: &PgPool,
     mutation_id: Uuid,
@@ -535,7 +525,7 @@ async fn wait_for_no_non_terminal_parent_ops(
 
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
-async fn reprocess_refuses_historical_bytes_without_current_head()
+async fn reprocess_admits_stored_bytes_without_current_head()
 -> Result<(), Box<dyn Error + Send + Sync>> {
     let fixture = ContentLifecycleFixture::create().await?;
     let result = async {
@@ -566,14 +556,15 @@ async fn reprocess_refuses_historical_bytes_without_current_head()
                 .await?;
 
         let outcome =
-            reprocess_single_document(&fixture.state, None, principal_id, None, document_id).await;
-        assert!(outcome.is_err(), "historical source bytes must not be reprocessed");
+            reprocess_single_document(&fixture.state, None, principal_id, None, document_id)
+                .await?;
         let after: i64 =
             sqlx::query_scalar("select count(*) from content_revision where document_id = $1")
                 .bind(document_id)
                 .fetch_one(pool)
                 .await?;
-        assert_eq!(before, after);
+        assert_eq!(before + 1, after);
+        assert!(outcome.result_revision_id.is_some());
         let head = fixture
             .state
             .application_services
@@ -589,10 +580,359 @@ async fn reprocess_refuses_historical_bytes_without_current_head()
     result
 }
 
-/// IRG-203 SITE-2: aborting the reprocess caller between
-/// `cancel_jobs_for_document` and its reconciliation must not leave the head
-/// mutation accepted/running with its jobs already canceled. The detached
-/// reset+admit sequence completes instead.
+async fn check_pending_retry(
+    pool: &PgPool,
+    document_id: Uuid,
+    receipt: &ContentMutationAdmission,
+) -> anyhow::Result<()> {
+    let unchanged: bool = sqlx::query_scalar(
+        "select exists (
+             select 1 from content_document_head h
+             join content_mutation m on m.id = h.latest_mutation_id
+             join ingest_job j on j.mutation_id = m.id and j.knowledge_document_id = h.document_id
+             join content_mutation_item i on i.id = j.mutation_item_id and i.mutation_id = m.id
+             join ops_async_operation o on o.id = j.async_operation_id and o.subject_id = m.id
+             where h.document_id = $1 and m.id = $2 and j.id = $3 and o.id = $4
+               and i.result_revision_id = $5 and i.item_state = 'pending'
+               and m.mutation_state = 'accepted' and j.queue_state = 'queued'
+               and o.status = 'accepted' and o.completed_at is null
+         )",
+    )
+    .bind(document_id)
+    .bind(receipt.mutation.id)
+    .bind(receipt.job_id)
+    .bind(receipt.async_operation_id)
+    .bind(receipt.result_revision_id)
+    .fetch_one(pool)
+    .await?;
+    anyhow::ensure!(unchanged, "retry no longer owns its pending job and operation");
+    anyhow::ensure!(non_terminal_leftovers(pool, document_id).await? == (1, 1, 0));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn reprocess_replay_and_key_conflict_preserve_pending_work() -> anyhow::Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let principal = create_reprocess_principal(&fixture).await?;
+        let first = create_reprocessable_document(&fixture).await?;
+        let second = create_reprocessable_document(&fixture).await?;
+        fixture
+            .state
+            .application_services
+            .content
+            .update_active_revision_document_hint(
+                &fixture.state,
+                first,
+                None,
+                Some("Edited before reprocess".to_owned()),
+            )
+            .await?;
+        let submit = |id, key: &str| {
+            reprocess_single_document(&fixture.state, None, principal, Some(key.to_owned()), id)
+        };
+        let accepted = submit(first, "one").await?;
+        let hint: Option<String> =
+            sqlx::query_scalar("select document_hint from content_revision where id=$1")
+                .bind(accepted.result_revision_id)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(hint.as_deref(), Some("Edited before reprocess"));
+        let other = submit(second, "two").await?;
+        let replay = submit(first, "one").await?;
+        let conflict = submit(second, "one").await;
+        anyhow::ensure!(matches!(conflict, Err(ApiError::IdempotencyConflict(_))));
+        anyhow::ensure!(replay.replayed && replay.mutation.id == accepted.mutation.id);
+        anyhow::ensure!(replay.job_id == accepted.job_id);
+        anyhow::ensure!(replay.async_operation_id == accepted.async_operation_id);
+        anyhow::ensure!(replay.result_revision_id == accepted.result_revision_id);
+        check_pending_retry(pool, first, &accepted).await?;
+        check_pending_retry(pool, second, &other).await?;
+
+        let canceled = ingest_repository::cancel_jobs_for_document(
+            pool,
+            first,
+            CancelDisposition::CANCELED_BY_REQUEST,
+        )
+        .await?;
+        anyhow::ensure!(canceled == 1);
+        fixture
+            .state
+            .application_services
+            .content
+            .update_active_revision_document_hint(&fixture.state, first, None, None)
+            .await?;
+        let newer = submit(first, "after-clear").await?;
+        let old = submit(first, "one").await?;
+        anyhow::ensure!(old.replayed && old.mutation.id == accepted.mutation.id);
+        anyhow::ensure!(old.result_revision_id == accepted.result_revision_id);
+        check_pending_retry(pool, first, &newer).await
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn reprocess_preserves_the_active_job_when_the_library_is_archived() -> anyhow::Result<()> {
+    use ironrag_backend::infra::repositories::catalog_repository;
+
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let principal = create_reprocess_principal(&fixture).await?;
+        let id = create_reprocessable_document(&fixture).await?;
+        let submit = || reprocess_single_document(&fixture.state, None, principal, None, id);
+        let original = submit().await?;
+        catalog_repository::archive_library(pool, fixture.library_id).await?.context("library")?;
+        anyhow::ensure!(matches!(submit().await, Err(ApiError::Conflict(_))));
+        check_pending_retry(pool, id, &original).await
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn reprocess_lock_timeout_does_not_cancel_the_observed_mutation() -> anyhow::Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let principal = create_reprocess_principal(&fixture).await?;
+        let id = create_reprocessable_document(&fixture).await?;
+        let submit = |key: &str| {
+            reprocess_single_document(&fixture.state, None, principal, Some(key.to_owned()), id)
+        };
+        let original = submit("original").await?;
+        for before_cancel in [true, false] {
+            let mut fence = pool.begin().await?;
+            if before_cancel {
+                sqlx::query("select id from catalog_library where id = $1 for no key update")
+                    .bind(fixture.library_id)
+                    .fetch_one(&mut *fence)
+                    .await?;
+            } else {
+                // Block insertion of the new revision after the previous job was retired.
+                sqlx::query("lock table content_revision in share mode")
+                    .execute(&mut *fence)
+                    .await?;
+            }
+            let result = tokio::time::timeout(Duration::from_secs(6), submit("retry")).await;
+            fence.rollback().await?;
+            let blocked = result.context("retry did not respect the admission lock timeout")?;
+            anyhow::ensure!(matches!(
+                blocked,
+                Err(ApiError::ServiceUnavailable { kind: "database_contention", .. })
+            ));
+            check_pending_retry(pool, id, &original).await?;
+        }
+        let next = submit("retry").await?;
+        anyhow::ensure!(!next.replayed && next.mutation.id != original.mutation.id);
+        let retired: bool = sqlx::query_scalar(
+            "select exists (
+                 select 1 from ingest_job j
+                 join content_mutation m on m.id = j.mutation_id
+                 join content_mutation_item i on i.id = j.mutation_item_id
+                 join ops_async_operation o on o.id = j.async_operation_id
+                 join knowledge_revision r on r.revision_id = j.knowledge_revision_id
+                 where j.id = $1 and j.queue_state = 'canceled' and m.mutation_state = 'failed'
+                   and o.status = 'failed' and o.failure_code = 'superseded_by_retry'
+                   and i.item_state = 'failed' and i.message = $2 and r.text_state = 'failed'
+                   and r.vector_state = 'failed' and r.graph_state = 'failed'
+             )",
+        )
+        .bind(original.job_id)
+        .bind(CancelDisposition::SUPERSEDED_BY_RETRY.failure_message)
+        .fetch_one(pool)
+        .await?;
+        anyhow::ensure!(retired, "incomplete retirement of the superseded job");
+        check_pending_retry(pool, id, &next).await
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn parent_repair_rolls_back_a_late_reprocess_and_its_cancellation() -> anyhow::Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let state = &fixture.state;
+    let pool = &state.persistence.postgres;
+    let principal = create_reprocess_principal(&fixture).await?;
+    let id = create_reprocessable_document(&fixture).await?;
+    let original = reprocess_single_document(state, None, principal, None, id).await?;
+    let parent = state
+        .application_services
+        .ops
+        .create_document_batch_parent(
+            state,
+            fixture.workspace_id,
+            fixture.library_id,
+            principal,
+            1,
+            DocumentBatchKind::Reprocess { timeout: Duration::from_secs(60) },
+        )
+        .await?;
+    sqlx::query(
+        "update ops_async_operation set created_at = now() - interval '2 minutes' where id = $1",
+    )
+    .bind(parent.id)
+    .execute(pool)
+    .await?;
+    let probe = one_shot_pause_probe::install();
+    let repair = async {
+        tokio::time::timeout(Duration::from_secs(10), probe.reached).await??;
+        let report =
+            ironrag_backend::services::maintenance::repair::reconcile_stranded_fan_out_operations(
+                state, false,
+            )
+            .await?;
+        assert_eq!(report.settled, 1);
+        let _ = probe.release.send(());
+        Ok::<_, anyhow::Error>(())
+    };
+    let (late, repaired) = tokio::join!(
+        reprocess_single_document(state, Some(parent.id), principal, None, id),
+        repair
+    );
+    repaired?;
+    assert!(late.is_err());
+    let outcome = state.application_services.ops.get_async_operation(state, parent.id).await?;
+    assert_eq!(outcome.failure_code.as_deref(), Some("children_unconfirmed"));
+    let progress =
+        state.application_services.ops.get_async_operation_progress(state, parent.id).await?;
+    assert_eq!(progress.total, 0);
+    check_pending_retry(pool, id, &original).await?;
+    fixture.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn reprocess_does_not_cancel_a_newer_job_on_the_same_base() -> anyhow::Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let principal = create_reprocess_principal(&fixture).await?;
+        let id = create_reprocessable_document(&fixture).await?;
+        let submit = |state, key: &str| {
+            reprocess_single_document(state, None, principal, Some(key.to_owned()), id)
+        };
+        let mut other = fixture.state.clone();
+        other.persistence.postgres = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*pool.connect_options()).clone())
+            .await?;
+        let pid = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&other.persistence.postgres)
+            .await?;
+        let original = submit(&fixture.state, "original").await?;
+        let probe = one_shot_pause_probe::install();
+        let race = async {
+            tokio::time::timeout(Duration::from_secs(10), probe.reached).await??;
+            check_pending_retry(pool, id, &original).await?;
+            // Both callers observed the same mutation before the first commit.
+            let unblock = async {
+                crate::postgres_activity::wait_for_backend_lock(pool, pid, "catalog_library")
+                    .await?;
+                let _ = probe.release.send(());
+                Ok::<_, anyhow::Error>(())
+            };
+            let (stale, unlocked) = tokio::join!(submit(&other, "stale"), unblock);
+            unlocked?;
+            anyhow::ensure!(matches!(stale, Err(ApiError::ConflictingMutation(_))));
+            Ok::<_, anyhow::Error>(())
+        };
+        let (replacement, observation) = tokio::join!(submit(&fixture.state, "winner"), race);
+        other.persistence.postgres.close().await;
+        observation?;
+        check_pending_retry(pool, id, &replacement?).await
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn reprocess_settles_leased_preparation_and_preserves_completed_stages() -> anyhow::Result<()>
+{
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let principal = create_reprocess_principal(&fixture).await?;
+        let id = create_reprocessable_document(&fixture).await?;
+        let submit = || reprocess_single_document(&fixture.state, None, principal, None, id);
+        let original = submit().await?;
+        let base = sqlx::query_scalar::<_, Uuid>(
+            "select readable_revision_id from content_document_head where document_id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        sqlx::query(
+            "with job as (
+                 update ingest_job set queue_state = 'leased', queue_leased_at = now()
+                 where id = $1 returning id, mutation_id, async_operation_id, knowledge_revision_id
+             ), mutation as (
+                 update content_mutation set mutation_state = 'running' where id = (select mutation_id from job)
+             ), operation as (
+                 update ops_async_operation set status = 'processing' where id = (select async_operation_id from job)
+             ), attempt as (
+                 insert into ingest_attempt (job_id, attempt_number, attempt_state)
+                 select id, 1, 'running' from job returning id
+             ), extracted as (
+                 insert into ingest_stage_event (attempt_id, stage_name, stage_state, ordinal)
+                 select id, 'extract_content', 'completed', 1 from attempt
+             )
+             insert into knowledge_structured_revision (
+                 revision_id, workspace_id, library_id, document_id, preparation_state,
+                 normalization_profile, source_format, block_count, chunk_count,
+                 typed_fact_count, outline_json, prepared_at, updated_at
+             ) select revision_id, workspace_id, library_id, document_id, 'preparing',
+                      'fixture-v1', 'text', 0, 0, 0, '[]'::jsonb, now(), now()
+                 from knowledge_revision where revision_id = (select knowledge_revision_id from job)",
+        )
+        .bind(original.job_id)
+        .execute(pool)
+        .await?;
+        let mut fence = pool.begin().await?;
+        sqlx::query("select revision_id from knowledge_structured_revision where revision_id = $1 for update")
+            .bind(original.result_revision_id)
+            .fetch_one(&mut *fence)
+            .await?;
+        let blocked = tokio::time::timeout(Duration::from_secs(6), submit()).await;
+        fence.rollback().await?;
+        anyhow::ensure!(matches!(
+            blocked?,
+            Err(ApiError::ServiceUnavailable { kind: "database_contention", .. })
+        ));
+        anyhow::ensure!(non_terminal_leftovers(pool, id).await? == (1, 1, 1));
+        let next = submit().await?;
+        let (preparation, attempt, text, readable) = sqlx::query_as::<_, (String, String, String, Uuid)>(
+            "select s.preparation_state, a.attempt_state::text, r.text_state, h.readable_revision_id
+             from ingest_job j join ingest_attempt a on a.job_id = j.id
+             join knowledge_revision r on r.revision_id = j.knowledge_revision_id
+             join knowledge_structured_revision s on s.revision_id = r.revision_id
+             join content_document_head h on h.document_id = j.knowledge_document_id
+             where j.id = $1 and j.queue_state = 'canceled' and a.finished_at is not null",
+        )
+        .bind(original.job_id)
+        .fetch_one(pool)
+        .await?;
+        anyhow::ensure!(attempt == "canceled" && text == "text_readable" && readable == base);
+        anyhow::ensure!(preparation == "failed", "superseded preparation is {preparation}");
+        check_pending_retry(pool, id, &next).await
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
 async fn aborted_reprocess_leaves_no_non_terminal_state() -> Result<(), Box<dyn Error + Send + Sync>>
@@ -612,34 +952,25 @@ async fn aborted_reprocess_leaves_no_non_terminal_state() -> Result<(), Box<dyn 
                     .context("failed to seed the in-flight reprocess mutation")?;
             let original_mutation_id = in_flight.mutation.id;
 
-            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let probe = one_shot_pause_probe::install();
 
             let caller = tokio::spawn({
                 let state = fixture.state.clone();
                 async move {
-                    reprocess_single_document_after_reset_cancel_for_test(
-                        &state,
-                        None,
-                        principal_id,
-                        None,
-                        document_id,
-                        async move {
-                            let _ = reached_tx.send(());
-                            let _ = release_rx.await;
-                        },
-                    )
-                    .await
+                    reprocess_single_document(&state, None, principal_id, None, document_id).await
                 }
             });
 
-            reached_rx.await.context("the reset paused before its reconcile never signalled")?;
+            tokio::time::timeout(Duration::from_secs(10), probe.reached)
+                .await
+                .context("retry did not retire the observed job")??;
+            let pool = fixture.state.persistence.postgres.clone();
+            check_pending_retry(&pool, document_id, &in_flight).await?;
             caller.abort();
             let cancelled = caller.await;
             assert!(cancelled.is_err(), "the caller task must be cancelled, not completed");
-            let _ = release_tx.send(());
+            let _ = probe.release.send(());
 
-            let pool = fixture.state.persistence.postgres.clone();
             wait_for_reset_and_admission(
                 &pool,
                 original_mutation_id,
@@ -649,15 +980,7 @@ async fn aborted_reprocess_leaves_no_non_terminal_state() -> Result<(), Box<dyn 
             .await
             .context("the detached reset and replacement admission did not complete")?;
 
-            let (mutations, _jobs, attempts) = non_terminal_leftovers(&pool, document_id).await?;
-            assert_eq!(attempts, 0, "a canceled reset must not leave a leased/running attempt");
-            // The retry's own admission legitimately leaves one accepted mutation
-            // (and its queued job) until the ingest worker runs, which this lane does
-            // not start; the original in-flight mutation must be the terminal one.
-            assert!(
-                mutations >= 1,
-                "the retry must admit a new mutation after resetting the original",
-            );
+            assert_eq!(non_terminal_leftovers(&pool, document_id).await?, (1, 1, 0));
             assert_eq!(
                 mutation_state(&pool, original_mutation_id).await?,
                 "failed",
@@ -842,26 +1165,25 @@ async fn create_batch_delete_documents(
     Ok(document_ids)
 }
 
-/// Plants the `batch_delete_documents` parent in `processing` — the row the
-/// HTTP handler creates before spawning its worker.
-async fn plant_batch_delete_parent(fixture: &ContentLifecycleFixture) -> anyhow::Result<Uuid> {
-    let parent_id = Uuid::now_v7();
-    sqlx::query(
-        "insert into ops_async_operation (
-             id, workspace_id, library_id, operation_kind, surface_kind,
-             status, subject_kind, subject_id
-         ) values (
-             $1, $2, $3, 'batch_delete_documents', 'rest',
-             'processing'::ops_async_operation_status, 'library', $3
-         )",
-    )
-    .bind(parent_id)
-    .bind(fixture.workspace_id)
-    .bind(fixture.library_id)
-    .execute(&fixture.state.persistence.postgres)
-    .await
-    .context("failed to plant the batch-delete parent operation")?;
-    Ok(parent_id)
+async fn plant_batch_delete_parent(
+    fixture: &ContentLifecycleFixture,
+    principal_id: Uuid,
+    total: usize,
+) -> anyhow::Result<Uuid> {
+    let parent = fixture
+        .state
+        .application_services
+        .ops
+        .create_document_batch_parent(
+            &fixture.state,
+            fixture.workspace_id,
+            fixture.library_id,
+            principal_id,
+            total,
+            DocumentBatchKind::Delete,
+        )
+        .await?;
+    Ok(parent.id)
 }
 
 /// IRG-218: a detached batch-delete worker aborted before it settles its parent
@@ -879,7 +1201,8 @@ async fn aborted_batch_delete_worker_settles_parent() -> Result<(), Box<dyn Erro
         let pool = fixture.state.persistence.postgres.clone();
         let principal_id = create_reprocess_principal(&fixture).await?;
         let document_ids = create_batch_delete_documents(&fixture, 3, false).await?;
-        let parent_id = plant_batch_delete_parent(&fixture).await?;
+        let parent_id =
+            plant_batch_delete_parent(&fixture, principal_id, document_ids.len()).await?;
 
         let probe = one_shot_pause_probe::install();
         let worker = spawn_batch_delete_worker_for_test(
@@ -951,9 +1274,11 @@ async fn batch_delete_projection_failure_keeps_parent_ready()
         let pool = fixture.state.persistence.postgres.clone();
         let principal_id = create_reprocess_principal(&fixture).await?;
         let document_ids = create_batch_delete_documents(&fixture, 2, true).await?;
-        let parent_id = plant_batch_delete_parent(&fixture).await?;
+        let parent_id =
+            plant_batch_delete_parent(&fixture, principal_id, document_ids.len()).await?;
 
         graph_convergence_fault::install();
+        let probe = one_shot_pause_probe::install();
         let worker = spawn_batch_delete_worker_for_test(
             fixture.state.clone(),
             BatchDocumentOperation {
@@ -966,6 +1291,15 @@ async fn batch_delete_projection_failure_keeps_parent_ready()
             },
         );
 
+        tokio::time::timeout(Duration::from_secs(10), probe.reached).await??;
+        let report =
+            ironrag_backend::services::maintenance::repair::reconcile_stranded_fan_out_operations(
+                &fixture.state,
+                false,
+            )
+            .await?;
+        let _ = probe.release.send(());
+        assert_eq!(report.candidates, 0, "the second delete has not been admitted yet");
         tokio::time::timeout(Duration::from_secs(60), worker)
             .await
             .context("the batch-delete worker did not finish")?
@@ -991,6 +1325,7 @@ async fn batch_delete_projection_failure_keeps_parent_ready()
         .fetch_all(&pool)
         .await
         .context("failed to read the child states")?;
+        assert_eq!(child_states, [("ready".to_owned(), 2)]);
         assert_eq!(
             status, "ready",
             "a background projection failure must not fail the deletion; \

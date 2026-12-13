@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
+use redis::AsyncCommands as _;
 
 use super::redis_cache::{
     bounded_db_remaining_ttl_seconds, delete_cached_execution_id_if_matches,
     fill_lock_error_fails_open, get_cached_execution_id, notification_channel,
-    put_cached_execution_id, try_acquire_fill_guard,
+    put_cached_execution_id, subscribe_fill_notifications, try_acquire_fill_guard,
 };
 use super::*;
 
@@ -345,6 +346,29 @@ fn fill_lock_non_redis_error_fails_closed() {
 }
 
 #[tokio::test]
+#[ignore = "requires IRONRAG_REDIS_URL_ALT with HELLO disabled"]
+async fn normal_pubsub_wake_does_not_require_hello3() -> Result<()> {
+    let redis_url = std::env::var("IRONRAG_REDIS_URL_ALT").context("Redis B fixture URL")?;
+    let client = redis::Client::open(redis_url)?;
+    let mut publisher = client.get_multiplexed_async_connection().await?;
+    let refusal = redis::cmd("HELLO")
+        .arg(3)
+        .query_async::<redis::Value>(&mut publisher)
+        .await
+        .expect_err("the Redis B fixture must reject HELLO 3");
+    assert!(refusal.to_string().contains("unknown command"), "{refusal}");
+    let key = format!("query_result:v3:pubsub-wake-test:{}", Uuid::now_v7());
+    let mut waiter = subscribe_fill_notifications(&client, &key).await?;
+    assert!(
+        !waiter.wait_for_notification(Duration::from_millis(150)).await?,
+        "subscribe acknowledgement must not wake the waiter"
+    );
+    let _: usize = publisher.publish(notification_channel(&key), "ready").await?;
+    assert!(waiter.wait_for_notification(Duration::from_secs(2)).await?);
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires local redis service"]
 async fn waiter_rechecks_winner_after_acquiring_released_fill_lock() -> Result<()> {
     let redis_url =
@@ -352,22 +376,29 @@ async fn waiter_rechecks_winner_after_acquiring_released_fill_lock() -> Result<(
     let client = redis::Client::open(redis_url)?;
     let key = format!("query_result:v3:post-lock-recheck-test:{}", Uuid::now_v7());
     let first_owner = Uuid::now_v7();
-    let first_guard = try_acquire_fill_guard(&client, &key, first_owner)
+    let first_guard = try_acquire_fill_guard(&client, None, &key, first_owner)
         .await?
         .expect("first owner must acquire the fill lock");
     assert!(
-        try_acquire_fill_guard(&client, &key, Uuid::now_v7()).await?.is_none(),
+        try_acquire_fill_guard(&client, None, &key, Uuid::now_v7()).await?.is_none(),
         "waiter must first observe contention",
     );
 
     let source_execution_id = Uuid::now_v7();
-    put_cached_execution_id(&client, &key, source_execution_id, QUERY_RESULT_CACHE_TTL_SECONDS)
-        .await?;
+    put_cached_execution_id(
+        &client,
+        None,
+        &key,
+        source_execution_id,
+        QUERY_RESULT_CACHE_TTL_SECONDS,
+    )
+    .await?;
     drop(first_guard);
 
     let second_guard = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(guard) = try_acquire_fill_guard(&client, &key, Uuid::now_v7()).await? {
+            if let Some(guard) = try_acquire_fill_guard(&client, None, &key, Uuid::now_v7()).await?
+            {
                 return Ok::<_, anyhow::Error>(guard);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -378,7 +409,7 @@ async fn waiter_rechecks_winner_after_acquiring_released_fill_lock() -> Result<(
 
     assert_eq!(get_cached_execution_id(&client, &key).await?, Some(source_execution_id));
     drop(second_guard);
-    assert!(delete_cached_execution_id_if_matches(&client, &key, source_execution_id).await?);
+    assert!(delete_cached_execution_id_if_matches(&client, None, &key, source_execution_id).await?);
     Ok(())
 }
 
@@ -391,12 +422,14 @@ async fn stale_reader_cannot_delete_replaced_redis_winner() -> Result<()> {
     let key = format!("query_result:v3:conditional-delete-test:{}", Uuid::now_v7());
     let old_winner = Uuid::now_v7();
     let new_winner = Uuid::now_v7();
-    put_cached_execution_id(&client, &key, old_winner, QUERY_RESULT_CACHE_TTL_SECONDS).await?;
-    put_cached_execution_id(&client, &key, new_winner, QUERY_RESULT_CACHE_TTL_SECONDS).await?;
+    put_cached_execution_id(&client, None, &key, old_winner, QUERY_RESULT_CACHE_TTL_SECONDS)
+        .await?;
+    put_cached_execution_id(&client, None, &key, new_winner, QUERY_RESULT_CACHE_TTL_SECONDS)
+        .await?;
 
-    assert!(!delete_cached_execution_id_if_matches(&client, &key, old_winner).await?);
+    assert!(!delete_cached_execution_id_if_matches(&client, None, &key, old_winner).await?);
     assert_eq!(get_cached_execution_id(&client, &key).await?, Some(new_winner));
-    assert!(delete_cached_execution_id_if_matches(&client, &key, new_winner).await?);
+    assert!(delete_cached_execution_id_if_matches(&client, None, &key, new_winner).await?);
     assert_eq!(get_cached_execution_id(&client, &key).await?, None);
     Ok(())
 }

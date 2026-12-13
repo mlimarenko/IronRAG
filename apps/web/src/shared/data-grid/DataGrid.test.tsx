@@ -2,6 +2,7 @@ import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import i18n from '@/shared/i18n'
+import { chooseOption } from '@/shared/test/chooseOption'
 import { DataGrid } from './DataGrid'
 import { gridFacetKey } from './model'
 import { createGridState, useDataGridState } from './useDataGridState'
@@ -22,12 +23,34 @@ const base = {
   columns,
   rowId: (row: Row) => row.id,
   ariaLabel: 'Example records',
+  searchPlaceholder: 'Find a record',
   emptyText: 'No records',
   noMatchText: 'No matching records',
 }
 function LocalGrid() {
   const grid = useDataGridState({ pageSize: 1 })
-  return <DataGrid {...base} state={grid.state} onStateChange={grid.setState} />
+  return (
+    <DataGrid
+      {...base}
+      state={grid.state}
+      onStateChange={grid.setState}
+      pageSizeOptions={[1, 25, 50]}
+    />
+  )
+}
+
+function header(name: RegExp): HTMLElement {
+  return screen.getByRole('columnheader', { name })
+}
+
+const sortControl = (name: string) => within(header(new RegExp(name))).getAllByRole('button')[0]!
+
+const filterControl = (name: string) =>
+  within(header(new RegExp(name))).getByRole('button', { name: new RegExp(`^Values in ${name}`) })
+
+async function openFilter(user: ReturnType<typeof userEvent.setup>, name: string) {
+  await user.click(filterControl(name))
+  return screen.getByRole('dialog', { name })
 }
 
 describe('DataGrid', () => {
@@ -42,18 +65,16 @@ describe('DataGrid', () => {
     expect(within(screen.getByRole('table')).getByText('Gamma')).toBeVisible()
     expect(within(screen.getByRole('table')).queryByText('Beta')).toBeNull()
   })
-  it('sorts from the column menu and exposes aria-sort', async () => {
+  it('sorts from a separate header control and exposes aria-sort', async () => {
     render(<LocalGrid />)
     const user = userEvent.setup()
-    await user.click(
-      within(screen.getByRole('columnheader', { name: /Amount/ })).getByRole('button'),
-    )
-    await user.click(screen.getByRole('menuitem', { name: /ascending/i }))
-    expect(screen.getByRole('columnheader', { name: /Amount/ })).toHaveAttribute(
-      'aria-sort',
-      'ascending',
-    )
+    await user.click(sortControl('Amount'))
+    expect(header(/Amount/)).toHaveAttribute('aria-sort', 'ascending')
     expect(within(screen.getByRole('table')).getByText('Alpha')).toBeVisible()
+    await user.click(sortControl('Amount'))
+    expect(header(/Amount/)).toHaveAttribute('aria-sort', 'descending')
+    await user.click(sortControl('Amount'))
+    expect(header(/Amount/)).not.toHaveAttribute('aria-sort')
   })
   it('preserves both facet toggles before the controlled owner commits a render', async () => {
     const initial = createGridState()
@@ -65,24 +86,62 @@ describe('DataGrid', () => {
       <DataGrid {...base} state={initial} onStateChange={onStateChange} />,
     )
     const user = userEvent.setup()
-    await user.click(within(screen.getByRole('columnheader', { name: /Name/ })).getByRole('button'))
-    await user.click(screen.getByRole('menuitemcheckbox', { name: 'Alpha' }))
-    await user.click(screen.getByRole('menuitemcheckbox', { name: 'Beta' }))
+    const dialog = await openFilter(user, 'Name')
+    await user.click(within(dialog).getByRole('checkbox', { name: /^Alpha/ }))
+    await user.click(within(dialog).getByRole('checkbox', { name: /^Beta/ }))
     expect(queued.filters.name).toEqual([gridFacetKey('Alpha'), gridFacetKey('Beta')])
     rerender(<DataGrid {...base} state={queued} onStateChange={onStateChange} />)
     for (const name of ['Alpha', 'Beta']) {
-      expect(screen.getByRole('menuitemcheckbox', { name })).toHaveAttribute('aria-checked', 'true')
+      expect(
+        within(screen.getByRole('dialog', { name: 'Name' })).getByRole('checkbox', {
+          name: new RegExp(`^${name}`),
+        }),
+      ).toBeChecked()
     }
+  })
+  it.each([
+    { action: 'uncheck' as const, remaining: [gridFacetKey('Beta')] },
+    { action: 'clear' as const, remaining: undefined },
+  ])('applies $action after a queued facet choice', async ({ action, remaining }) => {
+    const initial = createGridState({ filters: { name: [gridFacetKey('Alpha')] } })
+    let queued = initial
+    render(
+      <DataGrid
+        {...base}
+        mode="remote"
+        total={rows.length}
+        facets={{
+          name: rows.map((row) => ({
+            key: gridFacetKey(row.name),
+            value: row.name,
+            label: row.name,
+            count: 1,
+          })),
+        }}
+        state={initial}
+        onStateChange={(update) => {
+          queued = typeof update === 'function' ? update(queued) : update
+        }}
+      />,
+    )
+    const user = userEvent.setup()
+    const dialog = within(await openFilter(user, 'Name'))
+    await user.click(dialog.getByRole('checkbox', { name: /^Beta/ }))
+    await user.click(
+      action === 'clear'
+        ? dialog.getByRole('button', { name: 'Clear column: Name' })
+        : dialog.getByRole('checkbox', { name: /^Alpha/ }),
+    )
+    expect(queued.filters.name).toEqual(remaining)
   })
   it('keeps column controls available for an empty filter intersection', async () => {
     render(<LocalGrid />)
     const user = userEvent.setup()
     await user.type(screen.getByRole('searchbox'), 'No such row')
     expect(screen.getByText('No matching records')).toBeVisible()
-    await user.click(
-      within(screen.getByRole('columnheader', { name: /Amount/ })).getByRole('button'),
-    )
-    expect(screen.getByRole('menu')).toBeVisible()
+    expect(sortControl('Amount')).toBeVisible()
+    const dialog = await openFilter(user, 'Amount')
+    expect(dialog).toBeVisible()
     await user.keyboard('{Escape}')
   })
   it('does not process a remote server page as a complete local list', async () => {
@@ -106,12 +165,11 @@ describe('DataGrid', () => {
     const table = screen.getByRole('table')
     expect(within(table).getByText('Beta')).toBeVisible()
     expect(within(table).getByText('Alpha')).toBeVisible()
-    await userEvent
-      .setup()
-      .click(within(screen.getByRole('columnheader', { name: /Amount/ })).getByRole('button'))
-    expect(screen.getByRole('menuitemcheckbox', { name: /900/ })).toBeVisible()
-    expect(screen.queryByRole('menuitemcheckbox', { name: /^2\s/ })).toBeNull()
-    await userEvent.setup().click(screen.getByRole('menuitemcheckbox', { name: /900/ }))
+    const user = userEvent.setup()
+    const dialog = await openFilter(user, 'Amount')
+    expect(within(dialog).getByRole('checkbox', { name: /^900/ })).toBeVisible()
+    expect(within(dialog).queryByRole('checkbox', { name: /^2/ })).toBeNull()
+    await user.click(within(dialog).getByRole('checkbox', { name: /^900/ }))
     expect(changed).toHaveBeenCalledOnce()
     expect(changed.mock.calls[0]![0](state)).toEqual(
       expect.objectContaining({ page: 1, filters: { amount: [gridFacetKey(900)] } }),
@@ -125,12 +183,10 @@ describe('DataGrid', () => {
       onStateChange: vi.fn(),
     }
     render(<DataGrid {...props} pending />)
-    // The column menu is the control that loosens a constraint that matched
+    // The sort control is the control that loosens a constraint that matched
     // nothing, so the header stays mounted in every phase.
     expect(screen.getByRole('table')).toBeVisible()
-    expect(
-      within(screen.getByRole('columnheader', { name: /Amount/ })).getByRole('button'),
-    ).toBeVisible()
+    expect(sortControl('Amount')).toBeVisible()
     expect(screen.getByRole('status')).toHaveTextContent('Loading')
     expect(screen.queryByText('No records')).toBeNull()
     // No fabricated zero count while the request is in flight.
@@ -147,11 +203,11 @@ describe('DataGrid', () => {
     const { rerender } = render(<DataGrid {...props} errorText="Unavailable" onRetry={retry} />)
     const alert = screen.getByRole('alert')
     const button = screen.getByRole('button', { name: /Try again/i })
-    const tableRegion = screen.getByRole('region', { name: 'Example records' })
+    const tableRegion = screen.getByRole('table').closest('.pui-data-table__region')!
     const user = userEvent.setup()
     expect(alert).toHaveTextContent('Unavailable')
-    expect(alert).not.toContainElement(button)
-    expect(within(tableRegion).getByRole('table')).toBeVisible()
+    expect(alert).toContainElement(button)
+    expect(within(tableRegion as HTMLElement).getByRole('table')).toBeVisible()
     expect(tableRegion).toHaveAttribute('tabindex', '0')
 
     await user.click(button)
@@ -165,8 +221,41 @@ describe('DataGrid', () => {
     rerender(<DataGrid {...props} errorText="Unavailable" onRetry={retry} />)
     expect(button).toBeEnabled()
   })
-  it.each(['loading', 'error', 'empty', 'noMatch'] as const)(
-    'keeps the %s boundary outside the horizontally scrolling table',
+  it('omits empty controls when there is nothing to search or page through', () => {
+    render(<DataGrid {...base} rows={[]} state={createGridState()} onStateChange={vi.fn()} />)
+    expect(screen.getByRole('status')).toHaveTextContent('No records')
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(screen.queryByRole('table')).toBeNull()
+    expect(screen.queryByRole('combobox')).toBeNull()
+  })
+
+  it('keeps a toolbar action and the way back from an empty cursor page', async () => {
+    const previous = vi.fn()
+    render(
+      <DataGrid
+        {...base}
+        mode="remote"
+        total={0}
+        rows={[]}
+        state={createGridState()}
+        onStateChange={vi.fn()}
+        toolbarExtras={<button>Refresh</button>}
+        pagination={{
+          canPrevious: true,
+          canNext: false,
+          onPrevious: previous,
+          onNext: vi.fn(),
+          shown: null,
+        }}
+      />,
+    )
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeVisible()
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Previous' }))
+    expect(previous).toHaveBeenCalledOnce()
+  })
+
+  it.each(['loading', 'error', 'noMatch'] as const)(
+    'states the %s boundary inside the one design-system table frame',
     (phase) => {
       render(
         <DataGrid
@@ -179,15 +268,11 @@ describe('DataGrid', () => {
         />,
       )
       const boundary = screen.getByRole(phase === 'error' ? 'alert' : 'status')
-      expect(boundary.closest('.data-grid__scroll')).toBeNull()
-      expect(boundary.closest('table')).toBeNull()
-      expect(screen.getByRole('columnheader', { name: /Amount/ })).toBeVisible()
-      if (phase === 'loading' || phase === 'error') {
-        expect(screen.queryByText('0–0 of 0')).toBeNull()
-        expect(screen.queryByRole('button', { name: 'Next' })).toBeNull()
-      } else {
-        expect(screen.getByText('0–0 of 0')).toBeVisible()
-      }
+      expect(boundary.closest('.pui-data-table__region')).not.toBeNull()
+      expect(boundary.closest('table')).not.toBeNull()
+      expect(header(/Amount/)).toBeVisible()
+      expect(screen.queryByText('0–0 of 0')).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Next' })).toBeNull()
     },
   )
   it('selects rows and the visible header control through the multiple-selection union', async () => {
@@ -209,9 +294,9 @@ describe('DataGrid', () => {
       />,
     )
     const user = userEvent.setup()
-    const beta = screen.getByRole('checkbox', { name: 'Beta' })
+    const beta = screen.getByRole('checkbox', { name: /^Beta/ })
     expect(beta).toBeChecked()
-    await user.click(screen.getByRole('checkbox', { name: 'Alpha' }))
+    await user.click(screen.getByRole('checkbox', { name: /^Alpha/ }))
     expect(onToggle).toHaveBeenCalledWith(expect.objectContaining({ id: 'a' }))
     await user.click(screen.getByRole('checkbox', { name: 'Select all' }))
     expect(onToggleAll).toHaveBeenCalledWith(true, rows)
@@ -240,6 +325,154 @@ describe('DataGrid', () => {
     await userEvent.setup().click(screen.getByRole('button', { name: /Next/i }))
     expect(onNext).toHaveBeenCalledOnce()
   })
+  it('opens a proven cursor page by number and marks the current page', async () => {
+    const onPage = vi.fn()
+    render(
+      <DataGrid
+        {...base}
+        mode="remote"
+        total={1158}
+        rows={rows.slice(0, 2)}
+        state={createGridState()}
+        onStateChange={vi.fn()}
+        pagination={{
+          canPrevious: false,
+          canNext: true,
+          onPrevious: vi.fn(),
+          onNext: vi.fn(),
+          page: 1,
+          pageTargets: [1, 2, 3, 4, 5, 6],
+          onPage,
+          shown: { from: 1, to: 200 },
+        }}
+      />,
+    )
+    expect(screen.getByText('1–200 of 1,158')).toBeVisible()
+    const pages = screen.getByRole('group', { name: 'Pages' })
+    expect(within(pages).getByRole('button', { name: 'Page 1' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
+    await userEvent.setup().click(within(pages).getByRole('button', { name: 'Page 6' }))
+    expect(onPage).toHaveBeenCalledWith(6)
+  })
+  it('keeps focus on Previous while resolving a missing cursor after a jump', async () => {
+    const user = userEvent.setup()
+    const onPrevious = vi.fn()
+    const grid = (page: number, pending: boolean) => (
+      <DataGrid
+        {...base}
+        mode="remote"
+        total={1158}
+        rows={rows}
+        pending={pending}
+        state={createGridState()}
+        onStateChange={vi.fn()}
+        pagination={{
+          canPrevious: !pending,
+          canNext: !pending && page < 6,
+          onPrevious,
+          onNext: vi.fn(),
+          page,
+          pageTargets: [1, 2, 3, 4, 5, 6],
+          onPage: vi.fn(),
+          shown: { from: (page - 1) * 200 + 1, to: Math.min(page * 200, 1158) },
+        }}
+      />
+    )
+    const view = render(grid(6, false))
+    const previous = screen.getByRole('button', { name: 'Previous' })
+    await user.click(previous)
+    view.rerender(grid(6, true))
+    expect(previous).toHaveFocus()
+    expect(previous).toHaveAttribute('aria-disabled', 'true')
+    await user.keyboard('{Enter}')
+    expect(onPrevious).toHaveBeenCalledOnce()
+    view.rerender(grid(5, false))
+    expect(previous).toHaveFocus()
+    expect(previous).toBeEnabled()
+  })
+
+  it('does not show page transitions for a single cursor page', () => {
+    render(
+      <DataGrid
+        {...base}
+        mode="remote"
+        total={31}
+        rows={rows.slice(0, 2)}
+        state={createGridState()}
+        onStateChange={vi.fn()}
+        pagination={{
+          canPrevious: false,
+          canNext: false,
+          onPrevious: vi.fn(),
+          onNext: vi.fn(),
+          page: 1,
+          pageTargets: [1],
+          shown: { from: 1, to: 31 },
+        }}
+      />,
+    )
+    expect(screen.getByText('31 rows')).toBeVisible()
+    expect(screen.queryByText(/of 31/)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Previous' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Next' })).toBeNull()
+    expect(screen.queryByRole('group', { name: 'Pages' })).toBeNull()
+  })
+
+  it.each([null, 3])('omits inert controls for a short cursor result with total %s', (total) => {
+    render(
+      <DataGrid
+        {...base}
+        mode="remote"
+        total={total}
+        state={createGridState({ pageSize: 50 })}
+        onStateChange={vi.fn()}
+        pagination={{
+          canPrevious: false,
+          canNext: false,
+          onPrevious: vi.fn(),
+          onNext: vi.fn(),
+          shown: { from: 1, to: 3 },
+        }}
+      />,
+    )
+    expect(screen.getByText(total === null ? '1–3' : '3 rows')).toBeVisible()
+    expect(screen.queryByText(/of 3/)).toBeNull()
+    expect(screen.queryByRole('combobox')).toBeNull()
+    expect(screen.queryByRole('button', { name: /^(Previous|Next)$/ })).toBeNull()
+  })
+
+  it('keeps only previously useful controls while waiting for a replacement cursor', () => {
+    const grid = (canPrevious: boolean, pending: boolean) => (
+      <DataGrid
+        {...base}
+        mode="remote"
+        total={null}
+        pending={pending}
+        state={createGridState()}
+        onStateChange={vi.fn()}
+        pagination={{
+          canPrevious,
+          canNext: false,
+          onPrevious: vi.fn(),
+          onNext: vi.fn(),
+          shown: canPrevious ? { from: 26, to: 28 } : { from: 1, to: 3 },
+        }}
+      />
+    )
+    const view = render(grid(false, false))
+    view.rerender(grid(false, true))
+    expect(screen.queryByRole('button', { name: 'Previous' })).toBeNull()
+    view.rerender(grid(true, false))
+    const previous = screen.getByRole('button', { name: 'Previous' })
+    const size = screen.getByRole('combobox', { name: 'Rows per page' })
+    previous.focus()
+    view.rerender(grid(false, true))
+    expect(previous).toHaveFocus()
+    expect(size).toBeVisible()
+    expect(size).toHaveAttribute('aria-disabled', 'true')
+  })
   it.each(['next', 'pageSize'] as const)(
     'preserves remote %s focus through a pending transition with retained rows',
     async (focusedControl) => {
@@ -267,12 +500,16 @@ describe('DataGrid', () => {
       view.rerender(<DataGrid {...props} pending />)
       expect(control).toHaveFocus()
       expect(control).toHaveAttribute('aria-disabled', 'true')
+      expect(within(screen.getByRole('table')).queryByText('Beta')).not.toBeInTheDocument()
+      expect(within(screen.getByRole('table')).getByRole('status')).toBeVisible()
       expect(screen.queryByText('1–3 of 40')).toBeNull()
-      if (focusedControl === 'next') {
-        await userEvent.setup().keyboard('{Enter}')
-      } else {
-        await userEvent.setup().selectOptions(control, '50')
-        expect(control).toHaveValue('25')
+      const user = userEvent.setup()
+      await user.keyboard('{Enter}')
+      if (focusedControl === 'pageSize') {
+        await user.keyboard('5')
+        await user.click(control)
+        expect(screen.queryByRole('listbox')).toBeNull()
+        expect(control).toHaveTextContent('25')
       }
       expect(onNext).not.toHaveBeenCalled()
       expect(props.onStateChange).not.toHaveBeenCalled()
@@ -280,12 +517,95 @@ describe('DataGrid', () => {
       expect(control).toHaveFocus()
       expect(control).not.toHaveAttribute('aria-disabled', 'true')
       if (focusedControl === 'next') {
-        await userEvent.setup().keyboard('{Enter}')
+        await user.keyboard('{Enter}')
         expect(onNext).toHaveBeenCalledOnce()
       }
     },
   )
-  it('keeps a server facet menu mounted with pending state instead of claiming no values', async () => {
+  it('starts a different page at the top without moving a same-page refresh', () => {
+    const pagination = (page: number) => ({
+      canPrevious: page > 1,
+      canNext: page < 6,
+      onPrevious: vi.fn(),
+      onNext: vi.fn(),
+      page,
+      pageTargets: [1, 5, 6],
+      onPage: vi.fn(),
+      shown: { from: (page - 1) * 25 + 1, to: page * 25 },
+    })
+    const props: DataGridProps<Row> = {
+      ...base,
+      mode: 'remote',
+      total: 150,
+      state: createGridState({ page: 5 }),
+      onStateChange: vi.fn(),
+      pagination: pagination(5),
+    }
+    const view = render(<DataGrid {...props} />)
+    const region = screen.getByRole('table').closest('.pui-data-table__region') as HTMLElement
+    region.scrollTop = 70
+    region.scrollLeft = 12
+
+    // Refreshing the rows of the page in view keeps the reader's place.
+    view.rerender(
+      <DataGrid {...props} rows={rows.map((row) => ({ ...row, name: `${row.name} refreshed` }))} />,
+    )
+    expect(region.scrollTop).toBe(70)
+
+    view.rerender(
+      <DataGrid {...props} rows={rows} state={createGridState()} pagination={pagination(1)} />,
+    )
+    expect(region.scrollTop).toBe(0)
+    expect(region.scrollLeft).toBe(12)
+  })
+
+  it('starts the first server facet request before a page exists', async () => {
+    const onOpen = vi.fn()
+    render(
+      <DataGrid
+        {...base}
+        mode="remote"
+        total={40}
+        state={createGridState()}
+        onStateChange={vi.fn()}
+        serverFacets={{
+          page: () => undefined,
+          onOpen,
+          onSearch: vi.fn(),
+          onLoadMore: vi.fn(),
+        }}
+      />,
+    )
+    const dialog = await openFilter(userEvent.setup(), 'Amount')
+    expect(onOpen).toHaveBeenCalledWith('amount')
+    expect(within(dialog).getByText('Loading values…')).toBeVisible()
+    expect(within(dialog).queryByText('No values')).not.toBeInTheDocument()
+  })
+
+  it('keeps blocked rows out of page selection', async () => {
+    const onToggleAll = vi.fn()
+    render(
+      <DataGrid
+        {...base}
+        state={createGridState()}
+        onStateChange={vi.fn()}
+        selection={{
+          mode: 'multiple',
+          headerLabel: 'Select visible',
+          rowLabel: (row) => `Select ${row.name}`,
+          isSelectable: (row) => row.id !== 'c',
+          selectedIds: new Set(['other-page']),
+          onToggle: vi.fn(),
+          onToggleAll,
+        }}
+      />,
+    )
+    await userEvent.setup().click(screen.getByRole('checkbox', { name: 'Select visible' }))
+    expect(onToggleAll).toHaveBeenCalledWith(true, rows.slice(0, 2))
+    expect(screen.getByRole('checkbox', { name: 'Select Gamma' })).toBeDisabled()
+  })
+
+  it('keeps a server facet filter mounted with pending state instead of claiming no values', async () => {
     const onOpen = vi.fn()
     render(
       <DataGrid
@@ -306,14 +626,13 @@ describe('DataGrid', () => {
         }}
       />,
     )
-    await userEvent
-      .setup()
-      .click(within(screen.getByRole('columnheader', { name: /Amount/ })).getByRole('button'))
+    const user = userEvent.setup()
+    const dialog = await openFilter(user, 'Amount')
     expect(onOpen).toHaveBeenCalledWith('amount')
-    expect(screen.getByText('Loading values…')).toBeVisible()
-    expect(screen.queryByText('No values')).toBeNull()
+    expect(within(dialog).getByText('Loading values…')).toBeVisible()
+    expect(within(dialog).queryByText('No values')).toBeNull()
     // The selected value stays removable while the server page is pending.
-    expect(screen.getByRole('menuitemcheckbox', { name: '900' })).toBeVisible()
+    expect(within(dialog).getByRole('checkbox', { name: /^900/ })).toBeVisible()
   })
   it('keeps an error and its retry reachable when another request is still pending', () => {
     render(
@@ -330,20 +649,18 @@ describe('DataGrid', () => {
     expect(screen.getByRole('button', { name: /Try again/i })).toBeVisible()
     expect(screen.queryByText('Loading')).toBeNull()
   })
-  it('removes a selected value via its chip without changing the global search', async () => {
+  it('removes a selected value via the filter chip without changing the global search', async () => {
     render(<LocalGrid />)
     const user = userEvent.setup()
-    await user.click(
-      within(screen.getByRole('columnheader', { name: /Amount/ })).getByRole('button'),
-    )
-    await user.click(screen.getByRole('menuitemcheckbox', { name: '2' }))
+    const dialog = await openFilter(user, 'Amount')
+    await user.click(within(dialog).getByRole('checkbox', { name: /^2/ }))
     await user.keyboard('{Escape}')
     expect(within(screen.getByRole('table')).getByText('Alpha')).toBeVisible()
-    await user.click(screen.getByRole('button', { name: /Remove filter.*Amount.*2/i }))
+    await user.click(screen.getByRole('button', { name: /Clear column.*Amount/ }))
     expect(within(screen.getByRole('table')).getByText('Beta')).toBeVisible()
     expect(screen.getByRole('searchbox')).toHaveValue('')
   })
-  it('preserves disabled model selection and keeps actions out of column menus', async () => {
+  it('preserves disabled model selection and keeps actions out of column controls', async () => {
     const selected = vi.fn()
     render(
       <DataGrid
@@ -362,13 +679,12 @@ describe('DataGrid', () => {
         ]}
       />,
     )
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Beta' }))
+    await userEvent.setup().click(screen.getByRole('button', { name: /^Beta/ }))
     expect(selected).not.toHaveBeenCalled()
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Alpha' }))
+    await userEvent.setup().click(screen.getByRole('button', { name: /^Alpha/ }))
     expect(selected).toHaveBeenCalledOnce()
-    expect(
-      within(screen.getByRole('columnheader', { name: 'Actions' })).queryByRole('button'),
-    ).toBeNull()
+    const headers = screen.getAllByRole('columnheader')
+    expect(within(headers[headers.length - 1]!).queryByRole('button')).toBeNull()
   })
 })
 
@@ -400,18 +716,31 @@ describe('DataGrid rendering and dispatch', () => {
     const row = within(screen.getByRole('table')).getAllByRole('row')[1]!
     const [nameCell, amountCell, actionCell] = within(row).getAllByRole('cell')
     expect(nameCell?.querySelector('em')).toHaveTextContent('Beta')
-    expect(nameCell).not.toHaveClass('is-end')
-    expect(amountCell).toHaveClass('is-end')
-    expect(actionCell).toHaveClass('is-end')
+    expect(nameCell).not.toHaveAttribute('data-align')
+    expect(amountCell).toHaveAttribute('data-align', 'end')
+    expect(actionCell).toHaveAttribute('data-align', 'end')
     expect(within(row).getByRole('link', { name: 'Open' })).toBeVisible()
   })
 
-  it('activates the clicked row in single mode and toggles it in multiple mode', async () => {
+  it('activates the intended row in single mode and toggles it in multiple mode', async () => {
     const onActivate = vi.fn()
     const onToggle = vi.fn()
+    const onInspect = vi.fn()
+    const actions = [
+      {
+        id: 'actions',
+        label: 'Actions',
+        cell: () => (
+          <button type="button" onClick={onInspect}>
+            Inspect
+          </button>
+        ),
+      },
+    ]
     const { rerender } = render(
       <DataGrid
         {...base}
+        serviceColumns={actions}
         state={createGridState()}
         onStateChange={vi.fn()}
         selection={{
@@ -424,16 +753,22 @@ describe('DataGrid rendering and dispatch', () => {
       />,
     )
     const user = userEvent.setup()
-    const betaRow = within(screen.getByRole('table')).getByText('Beta').closest('tr')!
-    const alphaRow = within(screen.getByRole('table')).getByText('Alpha').closest('tr')!
-    const gammaRow = within(screen.getByRole('table')).getByText('Gamma').closest('tr')!
-    expect(alphaRow).toHaveAttribute('aria-selected', 'true')
-    expect(gammaRow).toHaveClass('is-blocked')
+    expect(screen.getByRole('button', { name: /^Alpha/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Gamma' })).toHaveAttribute('aria-disabled', 'true')
 
-    await user.click(gammaRow)
+    await user.click(screen.getByText('Gamma', { exact: true }))
+    await user.click(screen.getByRole('button', { name: 'Gamma' }))
+    const beta = screen.getByRole('row', { name: /Beta/ })
+    await user.click(within(beta).getByRole('button', { name: 'Inspect' }))
+    expect(onInspect).toHaveBeenCalledOnce()
     expect(onActivate).not.toHaveBeenCalled()
-    await user.click(betaRow)
+    await user.click(within(beta).getByText('Beta', { exact: true }))
+    expect(onActivate).toHaveBeenCalledOnce()
     expect(onActivate).toHaveBeenCalledWith(expect.objectContaining({ id: 'b' }))
+    const betaButton = within(beta).getByRole('button', { name: 'Beta' })
+    betaButton.focus()
+    await user.keyboard('{Enter}')
+    expect(onActivate).toHaveBeenCalledTimes(2)
 
     rerender(
       <DataGrid
@@ -450,7 +785,10 @@ describe('DataGrid rendering and dispatch', () => {
         }}
       />,
     )
-    await user.click(within(screen.getByRole('table')).getByText('Beta').closest('tr')!)
+    await user.click(screen.getByText('Beta', { exact: true }))
+    expect(onToggle).toHaveBeenCalledOnce()
+    await user.click(screen.getByRole('checkbox', { name: /^Beta/ }))
+    expect(onToggle).toHaveBeenCalledTimes(2)
     expect(onToggle).toHaveBeenCalledWith(expect.objectContaining({ id: 'b' }))
     expect(screen.getByRole('checkbox', { name: 'Select all' })).toBePartiallyChecked()
   })
@@ -458,11 +796,18 @@ describe('DataGrid rendering and dispatch', () => {
   it('moves the local page and page size through the reducer', async () => {
     render(<LocalGrid />)
     const user = userEvent.setup()
-    expect(screen.getByText('1–1 of 3')).toBeVisible()
+    expect(screen.getByText('Row 1 of 3')).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Next' }))
-    expect(screen.getByText('2–2 of 3')).toBeVisible()
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Rows per page' }), '50')
-    expect(screen.getByText('1–3 of 3')).toBeVisible()
+    expect(screen.getByText('Row 2 of 3')).toBeVisible()
+    const size = screen.getByRole('combobox', { name: 'Rows per page' })
+    await chooseOption(user, size, '50')
+    expect(size).toHaveFocus()
+    expect(screen.getByText('3 rows')).toBeVisible()
+    expect(screen.queryByText(/of 3/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /^(Previous|Next)$/ })).toBeNull()
+    await chooseOption(user, size, '1')
+    expect(screen.getByText('Row 1 of 3')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Next' })).toBeVisible()
   })
 
   it('dispatches a remote page-size change and honours caller labels and extras', async () => {
@@ -474,8 +819,6 @@ describe('DataGrid rendering and dispatch', () => {
         total={40}
         state={createGridState()}
         onStateChange={changed}
-        searchLabel="Find a record"
-        searchPlaceholder="Filter the list"
         toolbarExtras={<span>Quick filters</span>}
         pageSizeOptions={[10, 20]}
         pagination={{
@@ -488,92 +831,80 @@ describe('DataGrid rendering and dispatch', () => {
       />,
     )
     const search = screen.getByRole('searchbox', { name: 'Find a record' })
-    expect(search).toHaveAttribute('placeholder', 'Filter the list')
+    expect(search).toHaveAttribute('placeholder', 'Find a record')
     expect(screen.getByText('Quick filters')).toBeVisible()
-    await userEvent
-      .setup()
-      .selectOptions(screen.getByRole('combobox', { name: 'Rows per page' }), '20')
+    await chooseOption(
+      userEvent.setup(),
+      screen.getByRole('combobox', { name: 'Rows per page' }),
+      '20',
+    )
     expect(changed).toHaveBeenCalledOnce()
     expect(changed.mock.calls[0]![0](createGridState())).toEqual(
       expect.objectContaining({ pageSize: 20, page: 1 }),
     )
   })
 
-  it('clears every active filter from the toolbar chips', async () => {
+  it('offers a separate reset only when it clears more than one column', async () => {
     render(<LocalGrid />)
     const user = userEvent.setup()
-    await user.click(
-      within(screen.getByRole('columnheader', { name: /Amount/ })).getByRole('button'),
-    )
-    await user.click(screen.getByRole('menuitemcheckbox', { name: '2' }))
+    const dialog = await openFilter(user, 'Amount')
+    await user.click(within(dialog).getByRole('checkbox', { name: /^2/ }))
     await user.keyboard('{Escape}')
-    expect(screen.getByRole('button', { name: /Remove filter.*Amount.*2/i })).toBeVisible()
+    expect(screen.getByRole('button', { name: /Clear column.*Amount/ })).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
+    const names = await openFilter(user, 'Name')
+    await user.click(within(names).getByRole('checkbox', { name: /^Alpha/ }))
+    await user.keyboard('{Escape}')
     await user.click(screen.getByRole('button', { name: 'Clear filters' }))
-    expect(screen.queryByRole('button', { name: /Remove filter/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Clear column/ })).toBeNull()
     expect(within(screen.getByRole('table')).getByText('Beta')).toBeVisible()
   })
 
-  it('clears the sort and one column filter from the open column menu', async () => {
+  it('cycles the sort and clears one column filter from its own controls', async () => {
     render(<LocalGrid />)
     const user = userEvent.setup()
-    const amountHeader = () => screen.getByRole('columnheader', { name: /Amount/ })
-    const openAmountMenu = () => user.click(within(amountHeader()).getByRole('button'))
 
-    await openAmountMenu()
-    expect(screen.getByRole('menuitem', { name: 'Clear sort' })).toHaveAttribute(
-      'aria-disabled',
-      'true',
-    )
-    await user.click(screen.getByRole('menuitem', { name: 'Sort descending' }))
-    expect(amountHeader()).toHaveAttribute('aria-sort', 'descending')
-    await openAmountMenu()
-    await user.click(screen.getByRole('menuitem', { name: 'Clear sort' }))
-    expect(amountHeader()).not.toHaveAttribute('aria-sort')
+    await user.click(sortControl('Amount'))
+    expect(header(/Amount/)).toHaveAttribute('aria-sort', 'ascending')
+    await user.click(sortControl('Amount'))
+    expect(header(/Amount/)).toHaveAttribute('aria-sort', 'descending')
+    await user.click(sortControl('Amount'))
+    expect(header(/Amount/)).not.toHaveAttribute('aria-sort')
 
-    await openAmountMenu()
-    await user.click(screen.getByRole('menuitemcheckbox', { name: '2' }))
+    const dialog = await openFilter(user, 'Amount')
+    await user.click(within(dialog).getByRole('checkbox', { name: /^2/ }))
     await user.keyboard('{Escape}')
-    expect(amountHeader().querySelector('.data-grid__head-filter')).not.toBeNull()
-    await openAmountMenu()
-    await user.click(screen.getByRole('menuitem', { name: 'Clear column' }))
-    expect(amountHeader().querySelector('.data-grid__head-filter')).toBeNull()
-    expect(screen.queryByRole('button', { name: /Remove filter/ })).toBeNull()
+    expect(filterControl('Amount')).toHaveAccessibleName('Values in Amount (1)')
+    const reopened = await openFilter(user, 'Amount')
+    await user.click(within(reopened).getByRole('button', { name: /Clear column/ }))
+    expect(filterControl('Amount')).toHaveAccessibleName('Values in Amount')
+    expect(screen.queryByRole('button', { name: /Clear column/ })).toBeNull()
   })
 
   it('narrows a local facet list by the typed value and reports no matches', async () => {
     render(<LocalGrid />)
     const user = userEvent.setup()
-    await user.click(within(screen.getByRole('columnheader', { name: /Name/ })).getByRole('button'))
-    const filterSearch = within(screen.getByRole('menu')).getByRole('searchbox')
+    const dialog = await openFilter(user, 'Name')
+    const filterSearch = within(dialog).getByRole('searchbox', { name: 'Search values' })
     await user.type(filterSearch, 'bet')
     expect(filterSearch).toHaveValue('bet')
-    // Typing narrows the list without letting Radix typeahead steal the focus.
-    expect(filterSearch).toHaveFocus()
-    await user.keyboard('{ArrowDown}')
-    expect(filterSearch).toHaveValue('bet')
-    expect(screen.getByRole('menuitemcheckbox', { name: 'Beta' })).toBeVisible()
-    expect(screen.queryByRole('menuitemcheckbox', { name: 'Alpha' })).toBeNull()
+    expect(within(dialog).getByRole('checkbox', { name: /^Beta/ })).toBeVisible()
+    expect(within(dialog).queryByRole('checkbox', { name: /^Alpha/ })).toBeNull()
     await user.clear(filterSearch)
     await user.type(filterSearch, 'zzz')
-    expect(screen.getByText('No values')).toBeVisible()
-    expect(screen.getByRole('menuitem', { name: 'Clear column' })).toHaveAttribute(
-      'aria-disabled',
-      'true',
-    )
+    expect(within(dialog).getByText('No values')).toBeVisible()
   })
 
   it('matches the NULL bucket by its displayed label in a local facet list', async () => {
     render(<LocalGrid />)
     const user = userEvent.setup()
-    await user.click(
-      within(screen.getByRole('columnheader', { name: /Amount/ })).getByRole('button'),
-    )
-    await user.type(within(screen.getByRole('menu')).getByRole('searchbox'), '∅')
-    expect(screen.getByRole('menuitemcheckbox', { name: '∅' })).toBeVisible()
-    expect(screen.queryByRole('menuitemcheckbox', { name: '2' })).toBeNull()
+    const dialog = await openFilter(user, 'Amount')
+    await user.type(within(dialog).getByRole('searchbox', { name: 'Search values' }), '∅')
+    expect(within(dialog).getByRole('checkbox', { name: /^∅/ })).toBeVisible()
+    expect(within(dialog).queryByRole('checkbox', { name: /^2/ })).toBeNull()
   })
 
-  it('drives a server facet menu through search, load more, failure and pending', async () => {
+  it('drives a server facet filter through search, load more, failure and pending', async () => {
     const onSearch = vi.fn()
     const onLoadMore = vi.fn()
     let page = {
@@ -594,31 +925,28 @@ describe('DataGrid rendering and dispatch', () => {
     }
     const view = render(<DataGrid {...props} />)
     const user = userEvent.setup()
-    await user.click(
-      within(screen.getByRole('columnheader', { name: /Amount/ })).getByRole('button'),
-    )
-    const menuSearch = within(screen.getByRole('menu')).getByRole('searchbox')
+    let dialog = await openFilter(user, 'Amount')
+    const menuSearch = within(dialog).getByRole('searchbox', { name: 'Search values' })
     await user.type(menuSearch, '9')
     expect(onSearch).toHaveBeenCalledWith('amount', '9')
     // A selected value the server page did not return stays visible.
-    expect(screen.getByRole('menuitemcheckbox', { name: '∅' })).toBeVisible()
+    expect(within(dialog).getByRole('checkbox', { name: /^∅/ })).toBeVisible()
 
-    await user.click(screen.getByRole('menuitem', { name: 'Load more values' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Load more values' }))
     expect(onLoadMore).toHaveBeenCalledWith('amount')
-    expect(screen.getByRole('menu')).toBeVisible()
+    expect(dialog).toBeVisible()
 
     page = { options: [], hasMore: true, pending: true, error: false }
     view.rerender(<DataGrid {...props} />)
-    expect(screen.getByText('Loading values…')).toBeVisible()
-    expect(screen.getByRole('menuitem', { name: 'Load more values' })).toHaveAttribute(
-      'aria-disabled',
-      'true',
-    )
+    dialog = screen.getByRole('dialog', { name: 'Amount' })
+    expect(within(dialog).getByText('Loading values…')).toBeVisible()
+    expect(within(dialog).getByRole('button', { name: 'Load more values' })).toBeDisabled()
 
     page = { options: [], hasMore: false, pending: false, error: true }
     view.rerender(<DataGrid {...props} state={createGridState()} />)
-    expect(screen.getByText('Values unavailable')).toBeVisible()
-    expect(screen.queryByText('No values')).toBeNull()
+    dialog = screen.getByRole('dialog', { name: 'Amount' })
+    expect(within(dialog).getByText('Values unavailable')).toBeVisible()
+    expect(within(dialog).queryByText('No values')).toBeNull()
 
     page = {
       options: [{ key: gridFacetKey(900), value: 900, label: '900', count: 4 }],
@@ -627,22 +955,20 @@ describe('DataGrid rendering and dispatch', () => {
       error: true,
     }
     view.rerender(<DataGrid {...props} state={createGridState()} />)
-    expect(screen.queryByText('Values unavailable')).toBeNull()
-    expect(screen.getByRole('menuitemcheckbox', { name: /900/ })).toBeVisible()
+    dialog = screen.getByRole('dialog', { name: 'Amount' })
+    expect(within(dialog).queryByText('Values unavailable')).toBeNull()
+    expect(within(dialog).getByRole('checkbox', { name: /^900/ })).toBeVisible()
   })
 
   it('keeps a closed column trigger focused after Escape', async () => {
     render(<LocalGrid />)
     const user = userEvent.setup()
-    const trigger = within(screen.getByRole('columnheader', { name: /Name/ })).getByRole('button')
+    const trigger = filterControl('Name')
     trigger.focus()
-    await user.keyboard('{Escape}')
-    expect(screen.queryByRole('menu')).toBeNull()
-    expect(trigger).toHaveFocus()
     await user.keyboard('{Enter}')
-    expect(screen.getByRole('menu')).toBeVisible()
+    expect(screen.getByRole('dialog', { name: 'Name' })).toBeVisible()
     await user.keyboard('{Escape}')
-    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
     expect(trigger).toHaveFocus()
   })
 })

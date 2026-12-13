@@ -6,27 +6,80 @@ use super::matching::{
 use super::{
     BTreeSet, HashMap, KnowledgeDocumentRow, LiteralKind, QueryAct, QueryIR, QueryScope,
     QueryTargetKind, Uuid, build_related_token_candidates, classify_query_ir_intents,
-    common_prefix_char_count, explicit_target_document_ids_from_values,
+    common_prefix_char_count, current_question_segment, explicit_target_document_ids_from_values,
     literal_text_is_identifier_shaped, near_token_match, near_token_overlap_count,
     normalize_document_target_text, normalized_alnum_tokens, normalized_document_target_candidates,
     query_ir_has_focused_document_answer_intent, query_ir_targets_graph_entities_or_relationships,
     select_related_overlap_tokens_from_candidates, structured_current_question_segment,
 };
+use crate::services::query::effective_query::quoted_question_spans;
 
 pub(crate) fn resolve_scoped_target_document_ids(
-    question: &str,
+    user_question: &str,
     query_ir: Option<&QueryIR>,
     document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
 ) -> BTreeSet<Uuid> {
+    let question = query_ir.map_or(user_question, |ir| ir.effective_retrieval_query(user_question));
     let document_values = flattened_document_candidate_values(document_index);
     if let Some(targets) = explicit_scoped_target_document_ids(question, &document_values) {
         return targets;
     }
 
-    let Some(ir) = query_ir.filter(|ir| query_ir_allows_document_focus_scope(ir)) else {
+    let Some(ir) = query_ir else {
         return BTreeSet::new();
     };
+    if let Some(document_id) = exact_named_artifact_document(user_question, ir, document_index) {
+        return BTreeSet::from([document_id]);
+    }
+    if !query_ir_allows_document_focus_scope(ir) {
+        return BTreeSet::new();
+    }
     resolve_query_ir_target_document_ids(question, ir, &document_values)
+}
+
+fn exact_named_artifact_document(
+    user_question: &str,
+    ir: &QueryIR,
+    document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
+) -> Option<Uuid> {
+    // An artifact overview may span the library. Only an unambiguous title
+    // corroborated by the user and the compiler is an explicit document scope.
+    if ir.act != QueryAct::Describe
+        || !ir.requests_document_overview_evidence()
+        || ir.scope != QueryScope::SingleDocument
+        || ir.target_types.as_slice() != [QueryTargetKind::Artifact]
+        || ir.evidence_need.is_typed()
+        || ir.comparison.is_some()
+        || !ir.literal_constraints.is_empty()
+    {
+        return None;
+    }
+    let [entity] = ir.target_entities.as_slice() else {
+        return None;
+    };
+    let title = normalize_document_target_text(&ir.document_focus.as_ref()?.hint);
+    let mut mentions = quoted_question_spans(current_question_segment(user_question));
+    let named_title = normalize_document_target_text(mentions.next()?);
+    let multi_word_title = title
+        .split_whitespace()
+        .filter(|part| part.chars().any(char::is_alphanumeric))
+        .nth(1)
+        .is_some();
+    if mentions.next().is_some()
+        || !multi_word_title
+        || normalize_document_target_text(&entity.label) != title
+        || named_title != title
+    {
+        return None;
+    }
+    let mut matching_documents = document_index.values().filter(|document| {
+        document
+            .title
+            .as_deref()
+            .is_some_and(|candidate| normalize_document_target_text(candidate) == title)
+    });
+    let id = matching_documents.next()?.document_id;
+    matching_documents.next().is_none().then_some(id)
 }
 
 fn explicit_scoped_target_document_ids(

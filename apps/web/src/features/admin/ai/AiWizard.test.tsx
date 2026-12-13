@@ -1,8 +1,9 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import i18n from '@/shared/i18n'
+import { chooseOption } from '@/shared/test/chooseOption'
 import type { AIAccount, AIProvider } from '@/shared/types'
 import type { AdminModelOption } from '../model/aiAdapter'
 import { AiWizard } from './AiWizard'
@@ -20,6 +21,9 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('./api', () => ({
   useAiAdminMutations: () => mocks,
+}))
+vi.mock('@/shared/contexts/app-context', () => ({
+  useApp: () => ({ activeWorkspace: null, activeLibrary: null }),
 }))
 
 const provider: AIProvider = {
@@ -87,17 +91,21 @@ const model: AdminModelOption = {
   },
 }
 
-function renderWizard() {
+function renderWizard(models: AdminModelOption[] = [model]) {
   return render(
     <AiWizard
-      open
       onOpenChange={vi.fn()}
       selectedScope="instance"
       onScopeChange={vi.fn()}
       scopeContext={{}}
-      accounts={[account]}
-      providers={[provider]}
-      models={[model]}
+      data={{
+        availableAccounts: [account],
+        providers: [provider],
+        models,
+        isLoading: false,
+        error: null,
+        refetch: vi.fn(),
+      }}
     />,
   )
 }
@@ -115,28 +123,106 @@ describe('AiWizard', () => {
     await i18n.changeLanguage('en')
   })
 
-  it('formats model prices with the shared money format and translated summary', async () => {
-    renderWizard()
+  it('compares rates, omits unreachable models and blocks retired ones', async () => {
+    renderWizard([
+      model,
+      { ...model, id: 'retired', modelName: 'Retired', lifecycleState: 'deprecated' },
+      { ...model, id: 'unreachable', modelName: 'Unreachable', availableAccountIds: [] },
+    ])
     const user = await advanceToAccountStep()
 
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Accounts' }), account.id)
+    await chooseOption(
+      user,
+      screen.getByRole('combobox', { name: 'Account' }),
+      `${account.label} · Instance`,
+    )
     await user.click(screen.getByRole('button', { name: 'Continue' }))
 
-    expect(screen.getByText('input USD 0.20 / output USD 1.20 per 1M tokens')).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: /Input per 1M/ })).toBeVisible()
+    expect(screen.getByRole('columnheader', { name: /Output per 1M/ })).toBeVisible()
+    const row = within(screen.getByRole('row', { name: /Model One/ }))
+    for (const text of ['0.2', '1.2', 'USD']) expect(row.getByText(text)).toBeVisible()
+    expect(screen.queryByText('Unreachable')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'All' }))
+    const retired = screen.getByRole('button', { name: /Retired/ })
+    expect(retired).toHaveAttribute('aria-disabled', 'true')
+    await user.click(retired)
+    expect(retired).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByRole('button', { name: 'Create binding' })).toBeDisabled()
   })
 
-  it('translates the model pricing summary for Russian operators', async () => {
+  it('uses the created account on retry when only the binding failed', async () => {
+    mocks.accountCreate.mutateAsync.mockResolvedValueOnce({ id: account.id })
+    mocks.bindingCreate.mutateAsync
+      .mockRejectedValueOnce(new Error('internal error'))
+      .mockResolvedValueOnce({})
+    renderWizard()
+    const user = await advanceToAccountStep()
+    await user.click(screen.getByRole('button', { name: 'Create new account' }))
+    await chooseOption(
+      user,
+      screen.getByRole('combobox', { name: 'Provider' }),
+      provider.displayName,
+    )
+    await user.type(screen.getByRole('textbox', { name: 'Label' }), account.label)
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+    await user.click(screen.getByRole('button', { name: /Model One/ }))
+    await user.click(screen.getByRole('button', { name: 'Create binding' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Account created, but the binding failed.',
+    )
+    expect(screen.getByRole('combobox', { name: 'Account' })).toHaveTextContent(account.label)
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+    await user.click(screen.getByRole('button', { name: 'Create binding' }))
+    expect(mocks.accountCreate.mutateAsync).toHaveBeenCalledTimes(1)
+    expect(mocks.bindingCreate.mutateAsync).toHaveBeenCalledTimes(2)
+    expect(mocks.bindingCreate.mutateAsync).toHaveBeenLastCalledWith({
+      scopeKind: 'instance',
+      bindingPurpose: 'query_answer',
+      accountId: account.id,
+      modelCatalogId: model.id,
+    })
+  })
+
+  it('shows missing and zero pricing distinctly in the model step', async () => {
+    renderWizard([
+      { ...model, pricing: null },
+      {
+        ...model,
+        id: 'zero',
+        modelName: 'Free model',
+        pricing: { ...model.pricing!, inputPricePer1m: '0', outputPricePer1m: '0' },
+      },
+    ])
+    const user = await advanceToAccountStep()
+    await chooseOption(
+      user,
+      screen.getByRole('combobox', { name: 'Account' }),
+      `${account.label} · Instance`,
+    )
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(within(screen.getByRole('row', { name: /Model One/ })).queryByText('0')).toBeNull()
+    expect(within(screen.getByRole('row', { name: /Free model/ })).getAllByText('0')).toHaveLength(
+      2,
+    )
+  })
+
+  it('localizes the price columns and decimal separator for Russian operators', async () => {
     await i18n.changeLanguage('ru')
     renderWizard()
     const user = await advanceToAccountStep()
 
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: i18n.t('admin.accounts') }),
-      account.id,
+    await chooseOption(
+      user,
+      screen.getByRole('combobox', { name: i18n.t('admin.aiPanel.fields.account') }),
+      `${account.label} · Инстанс`,
     )
     await user.click(screen.getByRole('button', { name: i18n.t('admin.aiWizard.continue') }))
 
-    expect(screen.getByText('вход 0,20 USD / выход 1,20 USD за 1M токенов')).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: /Ввод за 1M/ })).toBeVisible()
+    expect(screen.getByRole('columnheader', { name: /Вывод за 1M/ })).toBeVisible()
+    const row = within(screen.getByRole('row', { name: /Model One/ }))
+    for (const text of ['0,2', '1,2', 'USD']) expect(row.getByText(text)).toBeVisible()
   })
 
   it('explains why the provider Base URL cannot be edited', async () => {
@@ -144,11 +230,15 @@ describe('AiWizard', () => {
     const user = await advanceToAccountStep()
 
     await user.click(screen.getByRole('button', { name: 'Create new account' }))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Provider' }), provider.id)
+    await chooseOption(
+      user,
+      screen.getByRole('combobox', { name: 'Provider' }),
+      provider.displayName,
+    )
 
     const baseUrlField = screen.getByRole('textbox', { name: /^Base URL/ })
     expect(baseUrlField).toBeDisabled()
-    expect(baseUrlField.closest('label')).toHaveTextContent(
+    expect(baseUrlField).toHaveAccessibleDescription(
       'This endpoint is fixed by the provider catalog.',
     )
   })

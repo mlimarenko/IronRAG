@@ -41,14 +41,16 @@ use crate::{
     interfaces::http::{
         auth::AuthContext,
         authorization::{
-            POLICY_QUERY_READ, POLICY_QUERY_RUN, load_library_and_authorize,
-            load_query_execution_and_authorize, load_query_session_and_authorize,
+            POLICY_QUERY_READ, POLICY_QUERY_RUN, ensure_live_query_count_scope_visible,
+            ensure_query_count_scope_visible, filter_query_conversation_detail_for_count_scope,
+            load_library_and_authorize, load_query_execution_and_authorize,
+            load_query_session_and_authorize,
         },
         router_support::ApiError,
     },
     services::{
         iam::audit::{AppendAuditEventCommand, AppendQueryExecutionAuditCommand},
-        mcp::access::library_catalog_ref,
+        mcp::access::{execution_count_scope_is_visible, library_catalog_ref},
         query::{
             agent_loop::AgentLoopActivityEvent,
             service::{
@@ -123,30 +125,17 @@ pub struct AssistantSystemPromptQuery {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantSystemPromptResponse {
-    /// Raw template with the `{LIBRARY_REF}` placeholder. This is what
-    /// transport-agnostic external MCP clients should paste into their
-    /// own system prompt when attaching `IronRAG`'s MCP server. Documented
-    /// clients include Claude Desktop, Claude Code, Cursor, Codex, VS Code
-    /// with Continue/Cline/Roo, Zed, and Hermes, so every agent — in-app
-    /// or external — shares the same grounding discipline.
+    /// Use this transport-agnostic system prompt in MCP clients such as
+    /// Claude Desktop, Claude Code, Cursor, Codex, VS Code with Continue/Cline/Roo,
+    /// Zed or Hermes. Replace `{LIBRARY_REF}` with `<workspace>/<library>`
+    /// or use `rendered` for the requested library.
     template: String,
-    /// Template rendered with the `<workspace>/<library>` ref
-    /// of the requested `libraryId`, when one was passed. Same text the
-    /// public MCP clients should use for that library.
+    /// Prompt with the `<workspace>/<library>` reference, or `null` if
+    /// `libraryId` was omitted.
     rendered: Option<String>,
     library_id: Option<Uuid>,
 }
 
-/// Publish the MCP assistant system prompt.
-///
-/// This is the single source of truth for external MCP clients and the
-/// admin UI's "MCP client setup" card, which serves the same text
-/// verbatim for operators to copy into their own agents.
-///
-/// Any drift between MCP client setup surfaces would silently change
-/// grounding behavior per client, so the text lives in
-/// `services::query::assistant_prompt` and every consumer reads from
-/// there.
 #[tracing::instrument(
     level = "info",
     name = "http.query.get_assistant_system_prompt",
@@ -158,8 +147,8 @@ pub struct AssistantSystemPromptResponse {
     path = "/v1/query/system-prompt",
     tag = "query",
     operation_id = "getAssistantSystemPrompt",
-    summary = "Get the recommended MCP assistant system prompt.",
-    description = "Returns the exact prompt text used by the built-in UI assistant and recommended for external MCP clients. The template teaches a generic tool-using agent how to choose IronRAG tools, pass conversation history, iterate over results, prefer high-signal grounded-answer probes for content questions, and avoid answering from catalog titles alone. Pass `libraryId` when the caller wants the same template rendered with a concrete `<workspace>/<library>` reference for copy-paste setup. Omit it to fetch only the reusable template with the `{LIBRARY_REF}` placeholder.",
+    summary = "Get the MCP assistant prompt.",
+    description = "Returns the shared prompt template. Pass `libraryId` to also get the prompt with `{LIBRARY_REF}` replaced by the workspace and library slugs.",
     params(AssistantSystemPromptQuery),
     responses(
         (status = 200, description = "Assistant system prompt template plus the version rendered for the active library", body = AssistantSystemPromptResponse),
@@ -206,7 +195,7 @@ pub async fn get_assistant_system_prompt(
     tag = "query",
     operation_id = "listQuerySessions",
     summary = "List assistant sessions for one library.",
-    description = "Returns the chat sessions visible to the caller for the requested library, most recently updated first. The web UI uses this endpoint to populate the assistant sidebar and restore recent conversations. The session list is retention-bounded per library, so the full set always fits on one page and `nextCursor` is always `null`.",
+    description = "Returns the retained sessions and their turn counts, most recently updated first. The response has no continuation cursor.",
     params(("libraryId" = uuid::Uuid, Path, description = "Library that owns the session collection")),
     responses(
         (status = 200, description = "Query session list page", body = QuerySessionListResponse),
@@ -247,7 +236,7 @@ pub async fn list_sessions(
     tag = "query",
     operation_id = "createQuerySession",
     summary = "Create an assistant session.",
-    description = "Creates a persistent assistant conversation scoped to one library. The session stores the user and assistant turns, execution ids, verifier state, citations, runtime traces, and debug snapshots produced by later turns.",
+    description = "The new conversation belongs to one library and starts with no turns. The `Location` header points to the session.",
     params(("libraryId" = uuid::Uuid, Path, description = "Library that owns the new session")),
     request_body(content = CreateSessionRequest, description = "Optional display title for the new assistant session."),
     responses(
@@ -336,8 +325,8 @@ pub async fn create_session(
     path = "/v1/query/sessions/{sessionId}/turns",
     tag = "query",
     operation_id = "listQuerySessionTurns",
-    summary = "List turns recorded for one assistant session.",
-    description = "Returns the bounded, chronological turn history for one assistant session: recorded content, author, and the execution that produced or consumed each turn (without hydrated evidence). Use `GET /v1/query/sessions/{sessionId}/turns/{turnId}` for one turn, or `GET /v1/query/sessions/{sessionId}` for the fully hydrated conversation with evidence.",
+    summary = "List turns in an assistant session.",
+    description = "Returns the visible messages in chronological order, with authors and execution IDs. Get the session itself to include evidence.",
     params(("sessionId" = uuid::Uuid, Path, description = "Query session identifier")),
     responses(
         (status = 200, description = "Query turn list page", body = QueryTurnListResponse),
@@ -352,9 +341,10 @@ pub async fn list_session_turns(
     Path(session_id): Path<Uuid>,
 ) -> Result<Json<QueryTurnListResponse>, ApiError> {
     let span = tracing::Span::current();
-    let _ = load_query_session_and_authorize(&auth, &state, session_id, POLICY_QUERY_READ).await?;
-    let turns = state.application_services.query.list_turns(&state, session_id).await?;
-    let items: Vec<_> = turns.into_iter().map(map_turn).collect();
+    load_query_session_and_authorize(&auth, &state, session_id, POLICY_QUERY_READ).await?;
+    let detail = state.application_services.query.get_conversation(&state, session_id).await?;
+    let detail = filter_query_conversation_detail_for_count_scope(&auth, &state, detail).await?;
+    let items: Vec<_> = detail.turns.into_iter().map(map_turn).collect();
     span.record("item_count", items.len());
     let total = i64::try_from(items.len()).unwrap_or(i64::MAX);
     Ok(Json(QueryTurnListResponse { items, next_cursor: None, total }))
@@ -371,8 +361,8 @@ pub async fn list_session_turns(
     path = "/v1/query/sessions/{sessionId}/turns/{turnId}",
     tag = "query",
     operation_id = "getQuerySessionTurn",
-    summary = "Load one assistant session turn.",
-    description = "Returns a single immutable turn from an assistant session: recorded content, author, timestamp, and the execution that produced or consumed it. Turns are append-only historical records — there is no item-level update or delete, only `POST .../turns` to record a new one and `DELETE /v1/query/sessions/{sessionId}` to erase the whole session, preserving the same audit trail that protects execution traces.",
+    summary = "Get a recorded turn.",
+    description = "Use the session and turn IDs together to retrieve the message, author, timestamp and associated execution.",
     params(
         ("sessionId" = uuid::Uuid, Path, description = "Query session identifier"),
         ("turnId" = uuid::Uuid, Path, description = "Query turn identifier"),
@@ -389,8 +379,13 @@ pub async fn get_session_turn(
     State(state): State<AppState>,
     Path((session_id, turn_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ironrag_contracts::assistant::AssistantTurn>, ApiError> {
-    let _ = load_query_session_and_authorize(&auth, &state, session_id, POLICY_QUERY_READ).await?;
+    load_query_session_and_authorize(&auth, &state, session_id, POLICY_QUERY_READ).await?;
     let turn = state.application_services.query.get_turn(&state, session_id, turn_id).await?;
+    if let Some(execution_id) = turn.execution_id
+        && !execution_count_scope_is_visible(&auth, &state, execution_id).await?
+    {
+        return Err(ApiError::resource_not_found("query_turn", turn_id));
+    }
     Ok(Json(map_turn(turn)))
 }
 
@@ -399,8 +394,8 @@ pub async fn get_session_turn(
     path = "/v1/query/sessions/{sessionId}",
     tag = "query",
     operation_id = "getQuerySession",
-    summary = "Load one assistant session with turns.",
-    description = "Returns the hydrated conversation used by the UI chat pane: session metadata, user turns, assistant turns, execution identifiers, citations, and verification state. Use this after selecting a session from the list or after a page reload to reconstruct the visible conversation.",
+    summary = "Get an assistant session with evidence.",
+    description = "Returns session details and visible turns, including execution IDs, citations and verification results when available.",
     params(("sessionId" = uuid::Uuid, Path, description = "Query session identifier")),
     responses(
         (status = 200, description = "Hydrated assistant conversation with turns", body = ironrag_contracts::assistant::AssistantHydratedConversation),
@@ -422,6 +417,7 @@ pub async fn get_session(
 ) -> Result<Json<ironrag_contracts::assistant::AssistantHydratedConversation>, ApiError> {
     let _ = load_query_session_and_authorize(&auth, &state, session_id, POLICY_QUERY_READ).await?;
     let detail = state.application_services.query.get_conversation(&state, session_id).await?;
+    let detail = filter_query_conversation_detail_for_count_scope(&auth, &state, detail).await?;
     Ok(Json(map_session_detail(&state, detail).await?))
 }
 
@@ -430,8 +426,8 @@ pub async fn get_session(
     path = "/v1/query/sessions/{sessionId}/turns",
     tag = "query",
     operation_id = "createQuerySessionTurn",
-    summary = "Run one UI assistant turn.",
-    description = "Executes one user message through the same MCP-style tool loop used to simulate an external agent in the web UI. The model receives the available answer-surface tool schemas, chooses one or more tool calls, may run independent calls in parallel, reads the tool results, and then writes the final answer. For normal JSON clients the endpoint returns the completed `AssistantExecutionDetail`. When the request `Accept` header includes `text/event-stream`, the same endpoint streams `assistant_turn` SSE events: model requests, model responses, tool-call start/finish activity, periodic working heartbeats, and finally a terminal `completed` or `failed` event. A `failed` event carries `code`, the same stable slug this API's problem responses use, alongside the human-readable `message`.",
+    summary = "Send a message to the assistant.",
+    description = "The default response is JSON. Set `Accept: text/event-stream` to receive `assistant_turn` events until `completed` or `failed`; failures include `code` and `message`.",
     params(("sessionId" = uuid::Uuid, Path, description = "Query session identifier")),
     request_body(content = CreateSessionTurnRequest, description = "User message plus optional retrieval/debug controls for a new assistant turn."),
     responses(
@@ -465,6 +461,14 @@ pub async fn create_session_turn(
             .await?;
     append_query_execution_audit(state.clone(), auth.principal_id, "ui", &outcome).await;
     span.record("elapsed_ms", started_at.elapsed().as_millis() as u64);
+    ensure_live_query_count_scope_visible(
+        &auth,
+        &state,
+        outcome.execution.id,
+        outcome.execution.workspace_id,
+        outcome.execution.library_id,
+    )
+    .await?;
     Ok(Json(map_ui_turn_execution_response(outcome)).into_response())
 }
 
@@ -477,8 +481,8 @@ pub(crate) fn resolve_query_turn_top_k(requested_top_k: Option<usize>) -> usize 
     path = "/v1/query/executions/{executionId}",
     tag = "query",
     operation_id = "getQueryExecution",
-    summary = "Inspect one assistant execution.",
-    description = "Loads the persisted execution detail for a completed or failed assistant turn. This is the main trace endpoint for the debug inspector and external operators: it includes request/response turns, citations, selected chunks, prepared segments, graph references, verifier verdict, runtime stage summary, policy decisions, and child tool executions when the turn used the agent loop.",
+    summary = "Inspect an assistant execution.",
+    description = "Returns recorded turns, evidence, verification results and tool calls. If a stream breaks, use its `x-ironrag-query-execution-id` instead of resubmitting the message.",
     params(("executionId" = uuid::Uuid, Path, description = "Query execution identifier")),
     responses(
         (status = 200, description = "Assistant execution detail with retrieval/answer/verification stages", body = ironrag_contracts::assistant::AssistantExecutionDetail),
@@ -498,14 +502,12 @@ pub async fn get_execution(
     State(state): State<AppState>,
     Path(execution_id): Path<Uuid>,
 ) -> Result<Json<ironrag_contracts::assistant::AssistantExecutionDetail>, ApiError> {
-    let _ =
-        load_query_execution_and_authorize(&auth, &state, execution_id, POLICY_QUERY_READ).await?;
+    load_query_execution_and_authorize(&auth, &state, execution_id, POLICY_QUERY_READ).await?;
     let detail = state.application_services.query.get_execution(&state, execution_id).await?;
+    ensure_query_count_scope_visible(&auth, &state, execution_id).await?;
     Ok(Json(map_execution_detail(detail)))
 }
 
-/// Returns the raw LLM request/response chain that was sent to the
-/// provider for this assistant execution.
 #[tracing::instrument(
     level = "info",
     name = "http.query.get_execution_llm_context",
@@ -517,8 +519,8 @@ pub async fn get_execution(
     path = "/v1/query/executions/{executionId}/llm-context",
     tag = "query",
     operation_id = "getQueryExecutionLlmContext",
-    summary = "Inspect captured LLM context for one execution.",
-    description = "Returns the durable model transcript captured for an assistant execution: system messages, prior conversation messages, tool definitions, tool-call arguments, tool results, final model responses, token usage, and stop reasons. The UI debug inspector uses this endpoint to show the full prompt/tool context that produced an answer. The endpoint is intended for debugging and audit, not for user-facing answer rendering.",
+    summary = "Inspect an execution's model transcript.",
+    description = "Review captured messages, tool definitions, calls, responses and token usage. A `404` can mean the execution exists but no transcript was recorded.",
     params(("executionId" = uuid::Uuid, Path, description = "Query execution identifier")),
     responses(
         (status = 200, description = "Durable LLM request/response capture for the execution", body = crate::services::query::llm_context_debug::LlmContextSnapshot),
@@ -532,17 +534,17 @@ pub async fn get_execution_llm_context(
     State(state): State<AppState>,
     Path(execution_id): Path<Uuid>,
 ) -> Result<Json<crate::services::query::llm_context_debug::LlmContextSnapshot>, ApiError> {
-    let _ =
-        load_query_execution_and_authorize(&auth, &state, execution_id, POLICY_QUERY_READ).await?;
+    load_query_execution_and_authorize(&auth, &state, execution_id, POLICY_QUERY_READ).await?;
     state.application_services.query.get_execution(&state, execution_id).await?;
-    crate::services::query::llm_context_debug::load_snapshot(
+    let snapshot = crate::services::query::llm_context_debug::load_snapshot(
         &state.persistence.postgres,
         execution_id,
     )
     .await
     .map_err(|error| ApiError::internal_with_log(error, "internal"))?
-    .map(Json)
-    .ok_or_else(|| ApiError::resource_not_found("llm_context_snapshot", execution_id))
+    .ok_or_else(|| ApiError::resource_not_found("llm_context_snapshot", execution_id))?;
+    ensure_query_count_scope_visible(&auth, &state, execution_id).await?;
+    Ok(Json(snapshot))
 }
 
 #[cfg(test)]

@@ -50,6 +50,9 @@ async fn record_library_audit_event(
     .await;
 }
 
+/// List libraries in a workspace.
+///
+/// Use `offset` and `limit` to page through libraries visible to the caller.
 #[utoipa::path(
     get,
     path = "/v1/catalog/workspaces/{workspaceId}/libraries",
@@ -105,6 +108,9 @@ pub async fn list_libraries(
     }))
 }
 
+/// Create a library.
+///
+/// The caller must be a workspace administrator.
 #[utoipa::path(
     post,
     path = "/v1/catalog/workspaces/{workspaceId}/libraries",
@@ -168,6 +174,10 @@ pub async fn create_library(
     Ok(Json(map_library(library)))
 }
 
+/// Delete a library.
+///
+/// Requires a workspace administrator. Check the operation returned with
+/// `202` to find out when deletion finishes.
 #[utoipa::path(
     delete,
     path = "/v1/catalog/workspaces/{workspaceId}/libraries/{libraryId}",
@@ -248,6 +258,10 @@ pub async fn delete_library(
     Ok((StatusCode::ACCEPTED, Json(map_deletion_admission(admission))))
 }
 
+/// Get a library.
+///
+/// Check recognition and retrieval settings, lifecycle state and any
+/// missing AI bindings for ingest or queries.
 #[utoipa::path(
     get,
     path = "/v1/catalog/libraries/{libraryId}",
@@ -277,6 +291,9 @@ pub async fn get_library(
     Ok(Json(map_library(library)))
 }
 
+/// Update a library.
+///
+/// A workspace administrator can update its metadata and lifecycle state.
 #[utoipa::path(
     put,
     path = "/v1/catalog/libraries/{libraryId}",
@@ -351,6 +368,10 @@ pub async fn update_library(
     Ok(Json(map_library(library)))
 }
 
+/// Update a library's web ingest policy.
+///
+/// Set `crawlFilter` for URLs to visit and `materializationFilter` for
+/// pages to save as documents. Requires library write permission.
 #[utoipa::path(
     put,
     path = "/v1/catalog/libraries/{libraryId}/web-ingest-policy",
@@ -416,6 +437,10 @@ pub async fn update_library_web_ingest_policy(
     Ok(Json(map_library(library)))
 }
 
+/// Update a library's recognition policy.
+///
+/// Choose the engine for raster images with `rasterImageEngine`.
+/// Requires library write permission.
 #[utoipa::path(
     put,
     path = "/v1/catalog/libraries/{libraryId}/recognition-policy",
@@ -483,6 +508,9 @@ pub async fn update_library_recognition_policy(
     Ok(Json(map_library(library)))
 }
 
+/// Get a library's retrieval configuration.
+///
+/// Reading these settings requires library write permission.
 #[utoipa::path(
     get,
     path = "/v1/catalog/libraries/{libraryId}/retrieval-config",
@@ -515,6 +543,10 @@ pub async fn get_library_retrieval_config(
     Ok(Json(config))
 }
 
+/// Update a library's retrieval configuration.
+///
+/// Requires library write permission. The server validates the settings
+/// before saving them.
 #[utoipa::path(
     put,
     path = "/v1/catalog/libraries/{libraryId}/retrieval-config",

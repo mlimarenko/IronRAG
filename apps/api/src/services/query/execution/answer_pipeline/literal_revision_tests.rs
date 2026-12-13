@@ -1,3 +1,4 @@
+use super::literal_coverage::literal_revision_targets;
 use super::*;
 
 #[test]

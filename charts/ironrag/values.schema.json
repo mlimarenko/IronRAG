@@ -190,6 +190,10 @@
             "requiredGroup": {
               "description": "Exact OIDC group required for sign-in",
               "type": "string"
+            },
+            "adminOnFirstLogin": {
+              "description": "Give new users admitted by the required OIDC group the admin role",
+              "type": "boolean"
             }
           }
         },

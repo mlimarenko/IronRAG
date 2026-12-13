@@ -77,6 +77,28 @@ fn prepared_segment_reference(
     }
 }
 
+fn document_window_reference(
+    rank: i32,
+    document_id: Uuid,
+    revision_id: Uuid,
+    start: usize,
+    end: usize,
+    excerpt: &str,
+) -> ironrag_contracts::assistant::AssistantDocumentWindowReference {
+    ironrag_contracts::assistant::AssistantDocumentWindowReference {
+        execution_id: Uuid::from_u128(1),
+        document_id,
+        revision_id,
+        document_title: "Runbook".to_string(),
+        slice_start_offset: start,
+        slice_end_offset: end,
+        excerpt: excerpt.to_string(),
+        semantic_source_id: None,
+        rank,
+        source_access: None,
+    }
+}
+
 fn technical_fact_reference(
     rank: i32,
     id: u128,
@@ -142,6 +164,7 @@ fn evidence_bundle_with_references(
     ironrag_contracts::assistant::AssistantEvidenceBundle {
         chunk_references,
         prepared_segment_references,
+        document_window_references: Vec::new(),
         technical_fact_references,
         entity_references,
         relation_references,
@@ -186,6 +209,7 @@ fn execution_detail_from_evidence(
         response_turn: None,
         chunk_references: evidence.chunk_references,
         prepared_segment_references: evidence.prepared_segment_references,
+        document_window_references: evidence.document_window_references,
         technical_fact_references: evidence.technical_fact_references,
         entity_references: evidence.entity_references,
         relation_references: evidence.relation_references,
@@ -211,6 +235,7 @@ fn semantic_report_with_claim(
     };
     let quote = "Authorized claim support";
     SemanticVerificationReport {
+        word_counts: Vec::new(),
         protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
         question_sha256: "b".repeat(64),
         checked_answer_sha256: "c".repeat(64),
@@ -238,6 +263,7 @@ fn semantic_report_with_claim(
             assessment: SemanticAssessment {
                 claim_support: SemanticClaimSupport::Supported,
                 units: vec![SemanticUnitVerdict {
+                    word_count_claims: Vec::new(),
                     unit_id: "unit-1".to_string(),
                     support: SemanticClaimSupport::Supported,
                     asserts_document_absence: false,
@@ -262,6 +288,7 @@ fn semantic_report_not_run()
         SemanticPreparationLimit, SemanticVerificationOutcome, SemanticVerificationReport,
     };
     SemanticVerificationReport {
+        word_counts: Vec::new(),
         protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
         question_sha256: "b".repeat(64),
         checked_answer_sha256: "c".repeat(64),
@@ -322,6 +349,7 @@ fn query_execution_detail_with_chunks(count: usize) -> QueryExecutionDetail {
             })
             .collect(),
         prepared_segment_references: Vec::new(),
+        document_window_references: Vec::new(),
         technical_fact_references: Vec::new(),
         graph_node_references: Vec::new(),
         graph_edge_references: Vec::new(),
@@ -502,6 +530,7 @@ fn map_turn_to_message_preserves_hydrated_evidence() {
     let evidence = ironrag_contracts::assistant::AssistantEvidenceBundle {
         chunk_references: Vec::new(),
         prepared_segment_references: Vec::new(),
+        document_window_references: Vec::new(),
         technical_fact_references: Vec::new(),
         entity_references: Vec::new(),
         relation_references: Vec::new(),
@@ -613,6 +642,35 @@ fn ui_reference_projection_keeps_small_sets_without_truncation() {
         Some(ironrag_contracts::assistant::AssistantReferenceSummary {
             total_count: 5,
             returned_count: 5,
+            truncated: false,
+        })
+    );
+}
+
+#[test]
+fn ui_reference_projection_keeps_typed_document_windows_without_phantom_segments() {
+    let document_id = Uuid::from_u128(500);
+    let revision_id = Uuid::from_u128(501);
+    let mut evidence =
+        evidence_bundle_with_references(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    evidence.document_window_references =
+        vec![document_window_reference(1, document_id, revision_id, 2, 5, "234")];
+
+    let projected = project_ui_evidence_bundle(evidence);
+
+    assert!(projected.prepared_segment_references.is_empty());
+    assert_eq!(projected.document_window_references.len(), 1);
+    let window = &projected.document_window_references[0];
+    assert_eq!(window.document_id, document_id);
+    assert_eq!(window.revision_id, revision_id);
+    assert_eq!(window.slice_start_offset, 2);
+    assert_eq!(window.slice_end_offset, 5);
+    assert_eq!(window.excerpt, "234");
+    assert_eq!(
+        projected.reference_summary,
+        Some(ironrag_contracts::assistant::AssistantReferenceSummary {
+            total_count: 1,
+            returned_count: 1,
             truncated: false,
         })
     );
@@ -773,6 +831,45 @@ fn ui_reference_projection_does_not_fabricate_a_reference_for_document_slice_cla
         })
     );
     assert_eq!(projected.semantic_verification.as_ref(), Some(&report));
+}
+
+#[test]
+fn ui_reference_projection_retains_a_claim_linked_document_window_under_the_limit() {
+    use ironrag_contracts::assistant::semantic_verification::SemanticSourceLocator;
+
+    let document_id = Uuid::from_u128(243);
+    let revision_id = Uuid::from_u128(244);
+    let report = semantic_report_with_claim(
+        SemanticSourceLocator::DocumentSlice { start: 4, end: 28 },
+        document_id,
+        revision_id,
+    );
+    let excerpt = &report.sources[0].text;
+    let mut window = document_window_reference(
+        100,
+        document_id,
+        revision_id,
+        2,
+        2 + excerpt.chars().count(),
+        excerpt,
+    );
+    window.semantic_source_id = Some(report.sources[0].source_id.clone());
+    let mut evidence = evidence_bundle_with_references(
+        (0..UI_VISIBLE_REFERENCE_LIMIT)
+            .map(|index| chunk_reference(1, 1000 + index as u128))
+            .collect(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    evidence.document_window_references = vec![window.clone()];
+    evidence.semantic_verification = Some(report);
+
+    let projected = project_ui_evidence_bundle(evidence);
+
+    assert_eq!(projected.document_window_references, vec![window]);
+    assert_eq!(projected.chunk_references.len(), UI_VISIBLE_REFERENCE_LIMIT - 1);
 }
 
 #[test]

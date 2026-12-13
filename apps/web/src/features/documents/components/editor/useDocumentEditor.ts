@@ -1,158 +1,104 @@
-import { useCallback, useState } from 'react'
-import type { TFunction } from 'i18next'
+import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { documentsApi } from '@/shared/api'
+import { type DocumentHintBase, documentsApi } from '@/shared/api'
 import type { DocumentItem } from '@/shared/types'
-import { getDocumentSourceFormat } from '../../model/documentAdapter'
+import { documentEditConflict } from '../documents-page/documentsPageState'
+import type { editableSource } from './editorSurfaceMode'
 
-import { serializeSourceTextForEditor } from './documentEditorBlocks'
-import { isCodeLikeSourceFormat, isPlainTextSourceFormat } from './editorSurfaceMode'
-
-type EditorAvailability = {
-  enabled: boolean
-  readOnly: boolean
-  reason: string | null
+export type InspectedDocument = DocumentItem & {
+  documentHint?: string | undefined
+  hintBase?: DocumentHintBase | null
+  editorSource?: ReturnType<typeof editableSource>
 }
 
-type UseDocumentEditorOptions = {
-  editorAvailability: (doc: DocumentItem | null) => EditorAvailability
-  errorMessage: (error: unknown, fallback: string) => string
-  onDocumentSaved: (documentId: string) => Promise<void>
-  onDocumentSelected: (doc: DocumentItem) => void | Promise<void>
-  selectedDocumentId: string | null
-  t: TFunction
+type Session = {
+  document: InspectedDocument
+  original: string | null
+  error: string | null
+  saving: boolean
+}
+
+type Options = {
+  document: InspectedDocument
+  canEdit: boolean
+  fetchSelectedDetail: (documentId: string) => Promise<void>
+  onDocumentSaved: () => Promise<void>
 }
 
 export function useDocumentEditor({
-  editorAvailability,
-  errorMessage,
+  document,
+  canEdit,
+  fetchSelectedDetail,
   onDocumentSaved,
-  onDocumentSelected,
-  selectedDocumentId,
-  t,
-}: UseDocumentEditorOptions) {
-  const [editorOpen, setEditorOpen] = useState(false)
-  const [editorLoading, setEditorLoading] = useState(false)
-  const [editorSaving, setEditorSaving] = useState(false)
-  const [editorMarkdown, setEditorMarkdown] = useState('')
-  const [editorError, setEditorError] = useState<string | null>(null)
-  const [editorDocument, setEditorDocument] = useState<DocumentItem | null>(null)
-  const [editorReadOnly, setEditorReadOnly] = useState(false)
+}: Options) {
+  const { t } = useTranslation()
+  const [session, setSession] = useState<Session | null>(null)
+  const enabled = canEdit && document.status === 'ready' && document.documentState === 'active'
 
-  const resetEditor = useCallback(() => {
-    setEditorOpen(false)
-    setEditorDocument(null)
-    setEditorMarkdown('')
-    setEditorError(null)
-    setEditorLoading(false)
-    setEditorSaving(false)
-    setEditorReadOnly(false)
-  }, [])
+  async function openEditor() {
+    if (!enabled || session?.saving) return
+    const loading = { document, original: null, error: null, saving: false }
+    setSession(loading)
+    try {
+      const original = document.editorSource
+        ? await documentsApi.getSourceText(document.editorSource.href)
+        : await documentsApi.getEditorSourceText(document.id)
+      setSession((current) => (current === loading ? { ...loading, original } : current))
+    } catch {
+      const message = t('documents.editor.loadFailed')
+      setSession((current) => (current === loading ? { ...loading, error: message } : current))
+    }
+  }
 
-  const handleEditorOpenChange = useCallback(
-    (open: boolean) => {
-      if (open) {
-        setEditorOpen(true)
-        return
-      }
-      resetEditor()
-    },
-    [resetEditor],
-  )
-
-  const openEditor = useCallback(
-    async (doc: DocumentItem) => {
-      const availability = editorAvailability(doc)
-      if (!availability.enabled) {
-        toast.error(availability.reason ?? t('documents.editUnavailableGeneric'))
-        return
-      }
-
-      if (selectedDocumentId !== doc.id) {
-        void onDocumentSelected(doc)
-      }
-
-      setEditorDocument(doc)
-      setEditorMarkdown('')
-      setEditorError(null)
-      setEditorLoading(true)
-      setEditorReadOnly(availability.readOnly)
-      setEditorOpen(true)
-
-      try {
-        const nextMarkdown = shouldLoadStoredSourceTextForEditor(doc)
-          ? await loadSourceEditorMarkdown(doc)
-          : await documentsApi.getEditorSourceText(doc.id)
-        setEditorMarkdown(nextMarkdown)
-      } catch (err: unknown) {
-        setEditorError(errorMessage(err, t('documents.editor.loadFailed')))
-      } finally {
-        setEditorLoading(false)
-      }
-    },
-    [editorAvailability, errorMessage, onDocumentSelected, selectedDocumentId, t],
-  )
-
-  const saveEditor = useCallback(
-    async (markdown: string) => {
-      if (!editorDocument) {
-        return
-      }
-
-      const availability = editorAvailability(editorDocument)
-      if (availability.readOnly) {
-        return
-      }
-
-      const documentId = editorDocument.id
-      setEditorSaving(true)
-      setEditorError(null)
-
-      try {
-        await documentsApi.edit(documentId, markdown)
-        toast.success(t('documents.editor.saveSuccess'))
-        resetEditor()
-        await onDocumentSaved(documentId)
-      } catch (err: unknown) {
-        const message = errorMessage(err, t('documents.editor.saveFailed'))
-        setEditorError(message)
-        toast.error(message)
-      } finally {
-        setEditorSaving(false)
-      }
-    },
-    [editorAvailability, editorDocument, errorMessage, onDocumentSaved, resetEditor, t],
-  )
+  async function saveEditor(draft: string) {
+    const opened = session?.document.editorSource
+    if (!enabled || !opened || !session || session.saving || session.original === null) return
+    const source = document.editorSource
+    if (
+      source?.href !== opened.href ||
+      source.revision.document_id !== document.id ||
+      source.revision.document_hint !== opened.revision.document_hint ||
+      source.fileName !== opened.fileName
+    ) {
+      setSession({ ...session, error: t('documents.editor.sourceChanged') })
+      return
+    }
+    setSession({ ...session, error: null, saving: true })
+    try {
+      const original = session.original
+      // Textareas expose LF even when the file uses CRLF or mixed line endings.
+      const endings = original.matchAll(/\r\n?|\n/g)
+      const defaultEnding = original.match(/\r\n?|\n/)?.[0] ?? '\n'
+      const text =
+        (original.startsWith('\uFEFF') ? '\uFEFF' : '') +
+        draft.replaceAll('\n', () => endings.next().value?.[0] ?? defaultEnding)
+      await documentsApi.edit(opened.revision, opened.fileName, text)
+    } catch (error) {
+      const conflict = documentEditConflict(error)
+      if (conflict) await fetchSelectedDetail(document.id).catch(() => {})
+      const message =
+        conflict === 'busy'
+          ? t('documents.mutationConflict')
+          : conflict === 'changed'
+            ? t('documents.editor.sourceChanged')
+            : t('documents.editor.saveFailed')
+      setSession({ ...session, error: message })
+      return
+    }
+    setSession(null)
+    toast.success(t('documents.editor.saveSuccess'))
+    await onDocumentSaved()
+  }
 
   return {
-    editorDocument,
-    editorError,
-    editorLoading,
-    editorMarkdown,
-    editorOpen,
-    editorReadOnly,
-    editorSaving,
-    handleEditorOpenChange,
+    enabled,
     openEditor,
     saveEditor,
+    session,
+    closeEditor: () => {
+      if (!session?.saving) setSession(null)
+    },
   }
-}
-
-async function loadSourceEditorMarkdown(doc: DocumentItem): Promise<string> {
-  const sourceHref = doc.sourceAccess?.href
-  if (!sourceHref) {
-    throw new Error(`source text is unavailable for ${doc.fileName}`)
-  }
-
-  const sourceText = await documentsApi.getSourceText(sourceHref)
-  return serializeSourceTextForEditor(sourceText, getDocumentSourceFormat(doc))
-}
-
-function shouldLoadStoredSourceTextForEditor(doc: DocumentItem): boolean {
-  const sourceFormat = getDocumentSourceFormat(doc)
-  return (
-    doc.sourceAccess?.kind === 'stored_document' &&
-    (isCodeLikeSourceFormat(sourceFormat) || isPlainTextSourceFormat(sourceFormat))
-  )
 }

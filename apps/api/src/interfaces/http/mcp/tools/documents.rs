@@ -1,10 +1,17 @@
 use serde_json::{Value, json};
 
-use crate::interfaces::http::router_support::ApiError;
+use crate::interfaces::http::{
+    auth::reload_request_authority,
+    authorization::{
+        POLICY_QUERY_RUN, authorize_library_permission, ensure_query_count_scope_visible,
+    },
+    router_support::ApiError,
+};
 use crate::mcp_types::{
     McpDeleteDocumentRequest, McpGetOperationRequest, McpListDocumentsRequest,
     McpReadDocumentRequest, McpReadDocumentResponse, McpSearchDocumentsRequest,
-    McpSearchDocumentsResponse, McpUpdateDocumentRequest, McpUploadDocumentsRequest,
+    McpSearchDocumentsResponse, McpSearchExcerptKind, McpUpdateDocumentRequest,
+    McpUploadDocumentsRequest, McpWordCountResponse,
 };
 
 use super::super::{
@@ -16,18 +23,17 @@ use super::ToolCallContext;
 
 pub(crate) const SEARCH_DOCUMENTS_TOOL_NAME: &str = "search_documents";
 pub(crate) const READ_DOCUMENT_TOOL_NAME: &str = "read_document";
+pub(crate) const COUNT_WORD_OCCURRENCES_TOOL_NAME: &str = "count_word_occurrences";
 
 const SEARCH_RESULT_TEXT_HIT_LIMIT: usize = 5;
 const SEARCH_RESULT_TEXT_EXCERPT_CHARS: usize = 700;
-const READ_RESULT_TEXT_CONTENT_CHARS: usize = 6_000;
-const READ_RESULT_TEXT_VISUAL_CHARS: usize = 1_500;
 const TOOL_RESULT_TEXT_INLINE_CHARS: usize = 240;
 
 pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
     match name {
         SEARCH_DOCUMENTS_TOOL_NAME => Some(McpToolDescriptor {
             name: SEARCH_DOCUMENTS_TOOL_NAME,
-            description: "Search authorized library memory and return document-level candidates. Use this when you need to choose or inspect source documents directly; for ordinary content answers, setup/configuration questions, troubleshooting, release summaries, or inventories of values inside documents, `grounded_answer` is usually the better first probe. The search response alone is NOT enough to ground an answer: it tells you where to look, not what the source says. Follow relevant hits with `read_document` before using them as evidence. By default this tool returns only documents whose content is readable enough to inspect; unreadable/failed documents are hidden unless you explicitly opt in for diagnostics. Each hit carries `suggestedStartOffset` — the character offset for a first read window that should contain the best-matching chunk inside the full document; ALWAYS pass this value as `startOffset` to `read_document` on the first call for that document so your first read window lands on the relevant paragraph instead of the PDF's table of contents. Rules: (1) NEVER rerun this tool with the same `query`+`libraries`+`limit` payload in one turn; if the first call returned nothing useful, narrow or broaden the query. (2) If the top hit is clearly the right document, prefer one `read_document` call with `startOffset=suggestedStartOffset` over issuing more searches. (3) Keep `limit` small (3-10). (4) Use `includeUnreadable=true` only for diagnostics or ops investigation, not for normal user-facing answers.",
+            description: "Find ranked documents in authorized libraries. A hit with excerptKind=document_content identifies an exact passage by latestRevisionId and excerptStartOffset..excerptEndOffset (Unicode characters). Metadata is only a navigation hint. A bounded search cannot prove absence, a complete inventory, or an exact count. For missing context, call read_document with documentId, expectedRevisionId=latestRevisionId, and startOffset=suggestedStartOffset when provided. Request includeReferences for graph and chunk references, but read source text to establish what a relation means. Keep limit small and leave includeUnreadable false outside diagnostics.",
             input_schema: json!({
                 "type": "object",
                 "required": ["query"],
@@ -59,7 +65,7 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
         }),
         READ_DOCUMENT_TOOL_NAME => Some(McpToolDescriptor {
             name: READ_DOCUMENT_TOOL_NAME,
-            description: "Read one document's text content. Use this after `search_documents`, after a `grounded_answer` result points to a source that needs verification or expansion, or when you already know the `documentId`. `mode=full` returns the whole document when it fits in one read window; otherwise it returns one paged window and includes `hasMore` plus a `continuationToken`. Rules: (1) On the first read after `search_documents`, pass `startOffset` equal to the hit's `suggestedStartOffset` when present. For a small document in `mode=full`, the backend still returns the whole document from offset 0 so the matched tail cannot hide earlier evidence. (2) If `hasMore` is true and the answer likely depends on later text, call this tool again with the same `documentId` and returned `continuationToken`; do not switch away just because the first window is thin. (3) NEVER rerun with an identical payload — always advance the token. (4) A PDF's first windows can be table of contents or section headers. If the only thing you see is ToC, you have NOT read the content yet. (5) For setup/configuration answers, keep reading the focused source until you have the nearby package/module, path, and parameter/default/example fragments, or can state which of those are absent. (6) For image-backed documents the response can include `sourceAccess` and a `visualDescription` derived from the original source image; prefer that grounded description over guessing from OCR fragments.",
+            description: "Read a window of the document's published text, not the original file. After search_documents, pass documentId, expectedRevisionId=latestRevisionId and startOffset=suggestedStartOffset when present. A stale_revision error means the search hit must be refreshed before reading. In full mode a small document is returned from zero; a large one is paged. If hasMore is true and you need later text, advance continuationToken. A table of contents is not the body. For image-backed documents, visualDescription and sourceAccess are separate from the text window.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -67,6 +73,11 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
                         "type": "string",
                         "format": "uuid",
                         "description": "Document UUID from search_documents, create_documents, or another trusted source."
+                    },
+                    "expectedRevisionId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Use the search hit's latestRevisionId with its suggestedStartOffset. Rejects a changed publication instead of reading a different revision. Does not select a historical revision."
                     },
                     "mode": {
                         "type": "string",
@@ -96,7 +107,7 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
         }),
         "list_documents" => Some(McpToolDescriptor {
             name: "list_documents",
-            description: "List documents in a knowledge library. `totalCount` counts authorized inventory after `readableOnly` and `statusFilter`; `count` is this page's length. Use this ONLY for library inventory and meta questions about document records and document metadata. Never use it as the proof step for ordinary content questions, setup questions, factual questions, versioned change-summary questions, or inventories of identifiers, values, parameters, modules, packages, graph nodes, or other items mentioned inside document content — it returns only titles and status, not grounded body evidence. For those questions use `grounded_answer` or inspect source content with `search_documents` + `read_document`; for composite questions, use listing only to choose follow-up document reads, not as the final absence check.",
+            description: "List authorized document records and metadata in a library. totalCount counts matching records after readableOnly and statusFilter; count is this page's length. Use it for inventory or to select source reads. It neither searches body text nor establishes that a fact or literal is absent from the library.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -123,6 +134,19 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
                         "type": "string",
                         "description": "Continuation returned with hasMore. Keep the same library and filters. If the inventory changes, discard the token and restart once; do not repeat a conflicting token."
                     }
+                }
+            }),
+        }),
+        COUNT_WORD_OCCURRENCES_TOOL_NAME => Some(McpToolDescriptor {
+            name: COUNT_WORD_OCCURRENCES_TOOL_NAME,
+            description: "Count occurrences of one exact Unicode whole word in authorized active documents of one library. A null total means the scope is not fully readable. Positive rows identify current revisions; truncation affects only the breakdown. Write `<label>: <n> occurrences of <word> (<scope>)`, or `<label>: <n> вхождений слова <word> (<scope>)`. For a total use Total/Итого and library/библиотека or authorized documents/доступные документы. For a document label, use its title, a heading read from the beginning of that revision, or Document/Документ. Use scope `document: <title or ID>` (RU `документ:`). Titles require titleUniqueInScope=true; UUIDs match only by ID. Occurrences are not messages or documents. Matching uses Unicode simple case folding without stemming or normalization.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["library", "word"],
+                "additionalProperties": false,
+                "properties": {
+                    "library": { "type": "string", "description": "Fully-qualified workspace/library ref." },
+                    "word": { "type": "string", "minLength": 1, "maxLength": 256, "description": "One Unicode word, at most 256 UTF-8 bytes." }
                 }
             }),
         }),
@@ -304,6 +328,7 @@ pub(crate) async fn call_tool(
         SEARCH_DOCUMENTS_TOOL_NAME => search_documents(context, arguments).await,
         READ_DOCUMENT_TOOL_NAME => read_document(context, arguments).await,
         "list_documents" => list_documents(context, arguments).await,
+        COUNT_WORD_OCCURRENCES_TOOL_NAME => count_word_occurrences(context, arguments).await,
         "create_documents" => create_documents(context, arguments).await,
         "create_document_revision" => Box::pin(create_document_revision(context, arguments)).await,
         "delete_document" => delete_document(context, arguments).await,
@@ -311,6 +336,77 @@ pub(crate) async fn call_tool(
         _ => return None,
     };
     Some(result)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CountWordOccurrencesRequest {
+    library: String,
+    word: String,
+}
+
+async fn count_word_occurrences(context: ToolCallContext<'_>, arguments: &Value) -> McpToolResult {
+    let args = match parse_tool_args::<CountWordOccurrencesRequest>(arguments.clone()) {
+        Ok(args) => args,
+        Err(error) => return tool_error_result(error),
+    };
+    let word = match crate::infra::repositories::content_document_list_repository::ExactWord::parse(
+        &args.word,
+    ) {
+        Ok(word) => word,
+        Err(error) => return tool_error_result(ApiError::invalid_mcp_tool_call(error)),
+    };
+    let result = async {
+        let fresh;
+        let auth = if let Some(parent) = context.ui_query_parent {
+            fresh = reload_request_authority(context.state, context.auth).await?;
+            authorize_library_permission(
+                &fresh,
+                parent.workspace_id,
+                parent.library_id,
+                POLICY_QUERY_RUN,
+            )?;
+            &fresh
+        } else {
+            context.auth
+        };
+        let payload = crate::services::mcp::access::count_word_occurrences(
+            auth,
+            context.state,
+            &args.library,
+            &word,
+            context.ui_query_parent.map(|parent| parent.query_execution_id),
+        )
+        .await?;
+        if let Some(parent) = context.ui_query_parent {
+            let fresh = reload_request_authority(context.state, auth).await?;
+            authorize_library_permission(
+                &fresh,
+                parent.workspace_id,
+                parent.library_id,
+                POLICY_QUERY_RUN,
+            )?;
+            ensure_query_count_scope_visible(&fresh, context.state, parent.query_execution_id)
+                .await?;
+        }
+        Ok::<_, ApiError>(payload)
+    }
+    .await;
+    match result {
+        Ok(payload) => ok_tool_result(&word_count_result_text(&payload), json!(payload)),
+        Err(error) => tool_error_result(error),
+    }
+}
+
+fn word_count_result_text(payload: &McpWordCountResponse) -> String {
+    match payload.exact_total() {
+        Some(total) => {
+            format!("Exact case-insensitive whole-word count for `{}`: {total}.", payload.word)
+        }
+        None => {
+            "Exact count unavailable: the authorized corpus was not fully readable.".to_string()
+        }
+    }
 }
 
 fn search_documents_result_text(payload: &McpSearchDocumentsResponse) -> String {
@@ -340,17 +436,26 @@ fn search_documents_result_text(payload: &McpSearchDocumentsResponse) -> String 
             "readability: {:?}; readiness: {}; graphCoverage: {}",
             hit.readability_state, hit.readiness_kind, hit.graph_coverage_kind
         ));
+        if let Some(revision_id) = hit.latest_revision_id {
+            lines.push(format!(
+                "latestRevisionId: {revision_id} (use as read_document.expectedRevisionId)"
+            ));
+        }
         if let Some(offset) = hit.suggested_start_offset {
             lines
                 .push(format!("suggestedStartOffset: {offset} (use as read_document.startOffset)"));
         }
-        if let Some(start) = hit.excerpt_start_offset {
-            let end =
-                hit.excerpt_end_offset.map_or_else(|| "?".to_string(), |value| value.to_string());
-            lines.push(format!("excerptOffsets: {start}..{end}"));
+        if hit.excerpt_kind == Some(McpSearchExcerptKind::DocumentContent)
+            && let (Some(start), Some(end)) = (hit.excerpt_start_offset, hit.excerpt_end_offset)
+        {
+            lines.push(format!("excerptOffsets (published text): {start}..{end}"));
         }
-        if let Some(excerpt) = hit.excerpt.as_deref() {
-            lines.push("excerpt:".to_string());
+        if let (Some(kind), Some(excerpt)) = (hit.excerpt_kind, hit.excerpt.as_deref()) {
+            let label = match kind {
+                McpSearchExcerptKind::DocumentContent => "document excerpt:",
+                McpSearchExcerptKind::Metadata => "matched metadata (not document evidence):",
+            };
+            lines.push(label.to_string());
             lines.push(compact_tool_result_text(excerpt, SEARCH_RESULT_TEXT_EXCERPT_CHARS));
         }
     }
@@ -369,6 +474,9 @@ fn read_document_result_text(payload: &McpReadDocumentResponse) -> String {
     let mut lines = Vec::new();
     lines.push("Document read returned this source window:".to_string());
     lines.push(format!("documentId: {}", payload.document_id));
+    if let Some(revision_id) = payload.latest_revision_id {
+        lines.push(format!("latestRevisionId: {revision_id}"));
+    }
     lines.push(format!(
         "title: {}",
         compact_tool_result_inline(&payload.document_title, TOOL_RESULT_TEXT_INLINE_CHARS)
@@ -389,26 +497,12 @@ fn read_document_result_text(payload: &McpReadDocumentResponse) -> String {
     }
     lines.push(format!("hasMore: {}", payload.has_more));
     if let Some(token) = payload.continuation_token.as_deref() {
-        lines.push(format!(
-            "continuationToken: {}",
-            compact_tool_result_inline(token, TOOL_RESULT_TEXT_INLINE_CHARS)
-        ));
+        lines.push(format!("continuationToken: {token}"));
     }
     if let Some(access) = payload.source_access.as_ref() {
-        lines.push(format!(
-            "sourceAccess: {} {}",
-            compact_tool_result_inline(&access.kind, TOOL_RESULT_TEXT_INLINE_CHARS),
-            compact_tool_result_inline(&access.href, TOOL_RESULT_TEXT_INLINE_CHARS)
-        ));
+        lines.push(format!("sourceAccess: {} {}", access.kind, access.href));
     }
-    if let Some(description) = payload.visual_description.as_deref() {
-        lines.push("visualDescription:".to_string());
-        lines.push(compact_tool_result_text(description, READ_RESULT_TEXT_VISUAL_CHARS));
-    }
-    if let Some(content) = payload.content.as_deref() {
-        lines.push("content:".to_string());
-        lines.push(compact_tool_result_text(content, READ_RESULT_TEXT_CONTENT_CHARS));
-    } else if payload.visual_description.is_none() {
+    if payload.content.is_none() && payload.visual_description.is_none() {
         lines.push("No readable text content was returned in this window.".to_string());
     }
 
@@ -497,6 +591,13 @@ async fn read_document(context: ToolCallContext<'_>, arguments: &Value) -> McpTo
         .await
         {
             Ok(payload) => {
+                if let Err(error) = context.check_document_scope(
+                    payload.document_id,
+                    payload.workspace_id,
+                    payload.library_id,
+                ) {
+                    return tool_error_result(error);
+                }
                 record_mcp_audit(
                     context.state,
                     context.auth,
@@ -809,9 +910,10 @@ mod tests {
                 library_id: test_uuid(2),
                 workspace_id: test_uuid(3),
                 document_title: "Alpha Suite Operations".to_string(),
-                latest_revision_id: None,
+                latest_revision_id: Some(test_uuid(4)),
                 score: 0.97,
                 excerpt: Some("Parameter P is configured in section C.".to_string()),
+                excerpt_kind: Some(McpSearchExcerptKind::DocumentContent),
                 excerpt_start_offset: Some(120),
                 excerpt_end_offset: Some(160),
                 suggested_start_offset: Some(112),
@@ -831,18 +933,20 @@ mod tests {
 
         assert!(text.contains("Document memory search returned 1 hit(s)"));
         assert!(text.contains("Alpha Suite Operations"));
+        assert!(text.contains(&format!("latestRevisionId: {}", test_uuid(4))));
         assert!(text.contains("suggestedStartOffset: 112"));
         assert!(text.contains("Parameter P is configured"));
     }
 
     #[test]
     fn read_result_text_exposes_content_and_continuation() {
+        let token = "c".repeat(512);
         let payload = McpReadDocumentResponse {
             document_id: test_uuid(10),
             document_title: "Beta Module Reference".to_string(),
             library_id: test_uuid(11),
             workspace_id: test_uuid(12),
-            latest_revision_id: None,
+            latest_revision_id: Some(test_uuid(13)),
             read_mode: McpReadMode::Full,
             readability_state: McpReadabilityState::Readable,
             readiness_kind: "graph_ready".to_string(),
@@ -856,7 +960,7 @@ mod tests {
             slice_start_offset: 200,
             slice_end_offset: 260,
             total_content_length: Some(500),
-            continuation_token: Some("continue-1".to_string()),
+            continuation_token: Some(token.clone()),
             has_more: true,
             chunk_references: Vec::new(),
             technical_fact_references: Vec::new(),
@@ -865,12 +969,14 @@ mod tests {
             evidence_references: Vec::new(),
         };
 
-        let text = read_document_result_text(&payload);
+        let result = ok_tool_result(&read_document_result_text(&payload), json!(payload));
+        let text = &result.content[0].text;
 
         assert!(text.contains("Document read returned this source window"));
         assert!(text.contains("Beta Module Reference"));
+        assert!(text.contains(&format!("latestRevisionId: {}", test_uuid(13))));
         assert!(text.contains("sliceOffsets: 200..260"));
-        assert!(text.contains("continuationToken: continue-1"));
+        assert!(text.lines().any(|line| line == format!("continuationToken: {token}")));
         assert!(text.contains("path=/opt/service"));
     }
 

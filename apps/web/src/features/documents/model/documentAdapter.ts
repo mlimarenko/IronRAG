@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next'
 
 import { buildDocumentFailureNotice, humanizeDocumentStage } from '@/shared/lib/document-processing'
+import { isHttpUrl } from '@/shared/lib/httpUrl'
 import { mapSourceAccess } from '@/shared/lib/source-access'
 import type { DocumentListItem } from '@/shared/api/documents'
 import type { DocumentItem } from '@/shared/types'
@@ -11,19 +12,6 @@ function safeDecode(value: string): string {
     return decodeURIComponent(value)
   } catch {
     return value
-  }
-}
-
-function isHttpUrl(value: string | null | undefined): boolean {
-  if (!value) {
-    return false
-  }
-
-  try {
-    const parsed = new URL(value)
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
-  } catch {
-    return false
   }
 }
 
@@ -80,12 +68,19 @@ function normalizeDocumentCost(value: DocumentListItem['cost']): string | null {
   return value != null && /^-?\d+(?:\.\d+)?$/.test(value) ? value : null
 }
 
-/**
- * Shared list-row mapper. The backend list endpoint already emits
- * `DocumentListItem` with server-derived `status` / `readiness` / `stage`,
- * so the mapper only does view-model cosmetics: extension extraction,
- * URL-encoded name decoding, and `source_access` normalization.
- */
+export function documentProcessingNotice(item: DocumentItem | DocumentListItem, t: TFunction) {
+  if (item.status === 'ready' && item.failureCode === 'graph_refresh_failed') {
+    return {
+      title: t('documents.graphRefreshFailed'),
+      summary: t('documents.graphRefreshSummary'),
+      impact: t('documents.graphRefreshImpact'),
+      action: t('documents.graphRefreshAction'),
+      diagnosticCode: item.failureCode,
+    }
+  }
+  return item.status === 'failed' ? buildDocumentFailureNotice(item, t) : undefined
+}
+
 export function mapListItem(
   raw: DocumentListItem,
   t: TFunction,
@@ -98,29 +93,11 @@ export function mapListItem(
   const progressPercent = normalizeProgressPercent(raw.progressPercent)
   const failureCode = raw.failureCode ?? undefined
   const failureMessage = raw.failureMessage?.trim() || undefined
-  const failureNotice =
-    raw.status === 'failed'
-      ? buildDocumentFailureNotice(
-          {
-            failureCode,
-            failureMessage,
-            stage: raw.stage,
-          },
-          t,
-        )
-      : undefined
+  const failureNotice = documentProcessingNotice(raw, t)
   const statusReason = failureNotice?.summary
   const stage = humanizeDocumentStage(raw.stage, t)
-  const documentHint = raw.documentHint?.trim() || undefined
   const sourceAccess = mapSourceAccess(raw.sourceAccess)
 
-  // Every field below is optional on `DocumentItem` without an explicit
-  // `| undefined`, so — under `exactOptionalPropertyTypes` — an
-  // undefined-valued key must be omitted rather than assigned. The
-  // conditional spreads below are behaviorally identical to a present
-  // key holding `undefined` (both read back as `undefined`); they exist
-  // purely to satisfy the exact-optional contract without widening
-  // `DocumentItem` itself.
   return {
     id: raw.id,
     documentState: raw.documentState,
@@ -142,7 +119,6 @@ export function mapListItem(
     ...(failureNotice !== undefined ? { failureNotice } : {}),
     ...(statusReason !== undefined ? { statusReason } : {}),
     canRetry: raw.retryable,
-    ...(documentHint !== undefined ? { documentHint } : {}),
     ...(raw.sourceKind != null ? { sourceKind: raw.sourceKind } : {}),
     ...(raw.sourceUri != null ? { sourceUri: raw.sourceUri } : {}),
     ...(sourceAccess !== undefined ? { sourceAccess } : {}),

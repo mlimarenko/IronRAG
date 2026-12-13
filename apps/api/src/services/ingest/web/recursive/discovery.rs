@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::extraction::html_main_content::inspect_html_crawl_targets;
 
 pub(in super::super) async fn discover_recursive_scope(
     service: &WebIngestService,
@@ -152,6 +153,7 @@ struct OutboundContext<'a> {
     boundary_policy: crate::shared::web::ingest::WebBoundaryPolicy,
     referrer: &'a WebDiscoveredPageRow,
     resource: &'a FetchedWebResource,
+    outbound: &'a [String],
     crawl_filter: &'a WebIngestUrlFilter,
     materialization_filter: &'a WebIngestUrlFilter,
 }
@@ -240,12 +242,19 @@ async fn process_fetched_candidate(
         &resource.final_url,
     )
     .unwrap_or(HostClassification::External);
-    let resource_preferred_url = extract_html_preferred_url(
+    let file_name = super::super::support::source_file_name_from_url(
+        &resource.final_url,
+        resource.content_type.as_deref(),
+    );
+    let targets = inspect_html_crawl_targets(
         &resource.payload_bytes,
         resource.content_type.as_deref(),
         &resource.final_url,
-    )
-    .unwrap_or_else(|| resource.final_url.clone());
+        &file_name,
+        candidate.depth < run.max_depth
+            && boundary_policy.allows_host_classification(&host_classification),
+    );
+    let resource_preferred_url = targets.preferred_url.as_deref().unwrap_or(&resource.final_url);
     let host_classification_label = host_classification.as_str();
 
     if !boundary_policy.allows_host_classification(&host_classification) {
@@ -254,7 +263,7 @@ async fn process_fetched_candidate(
             candidate.id,
             &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
                 final_url: Some(resource.final_url.as_str()),
-                preferred_url: Some(resource_preferred_url.as_str()),
+                preferred_url: Some(resource_preferred_url),
                 host_classification: Some(host_classification_label),
                 candidate_state: WebCandidateState::Excluded.as_str(),
                 classification_reason: Some(
@@ -303,7 +312,7 @@ async fn process_fetched_candidate(
             candidate.id,
             &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
                 final_url: Some(resource.final_url.as_str()),
-                preferred_url: Some(resource_preferred_url.as_str()),
+                preferred_url: Some(resource_preferred_url),
                 host_classification: Some(host_classification_label),
                 candidate_state: WebCandidateState::Excluded.as_str(),
                 classification_reason: Some(WebClassificationReason::UrlFilter.as_str()),
@@ -343,13 +352,13 @@ async fn process_fetched_candidate(
         return Ok(FetchedCandidateOutcome::Continue);
     }
 
-    if preferred_urls.contains(&resource_preferred_url) {
+    if preferred_urls.contains(resource_preferred_url) {
         let _ = ingest_repository::update_web_discovered_page(
             &state.persistence.postgres,
             candidate.id,
             &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
                 final_url: Some(resource.final_url.as_str()),
-                preferred_url: Some(resource_preferred_url.as_str()),
+                preferred_url: Some(resource_preferred_url),
                 host_classification: Some(host_classification_label),
                 candidate_state: WebCandidateState::Duplicate.as_str(),
                 classification_reason: Some(
@@ -390,7 +399,7 @@ async fn process_fetched_candidate(
         });
         return Ok(FetchedCandidateOutcome::Continue);
     }
-    preferred_urls.insert(resource_preferred_url.clone());
+    preferred_urls.insert(resource_preferred_url.to_owned());
 
     if let Some(filter_exclusion) =
         classify_web_materialization_filter_exclusion(&resource.final_url, materialization_filter)
@@ -400,7 +409,7 @@ async fn process_fetched_candidate(
             candidate.id,
             &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
                 final_url: Some(resource.final_url.as_str()),
-                preferred_url: Some(resource_preferred_url.as_str()),
+                preferred_url: Some(resource_preferred_url),
                 host_classification: Some(host_classification_label),
                 candidate_state: WebCandidateState::Excluded.as_str(),
                 classification_reason: Some(WebClassificationReason::UrlFilter.as_str()),
@@ -446,6 +455,7 @@ async fn process_fetched_candidate(
                 boundary_policy,
                 referrer: &candidate_row,
                 resource: &resource,
+                outbound: &targets.outbound,
                 crawl_filter,
                 materialization_filter,
             },
@@ -461,7 +471,7 @@ async fn process_fetched_candidate(
             candidate.id,
             &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
                 final_url: Some(resource.final_url.as_str()),
-                preferred_url: Some(resource_preferred_url.as_str()),
+                preferred_url: Some(resource_preferred_url),
                 host_classification: Some(host_classification_label),
                 candidate_state: WebCandidateState::Excluded.as_str(),
                 classification_reason: Some(WebClassificationReason::UnsupportedContent.as_str()),
@@ -513,7 +523,7 @@ async fn process_fetched_candidate(
         candidate.id,
         &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
             final_url: Some(resource.final_url.as_str()),
-            preferred_url: Some(resource_preferred_url.as_str()),
+            preferred_url: Some(resource_preferred_url),
             host_classification: Some(host_classification_label),
             candidate_state: WebCandidateState::Eligible.as_str(),
             classification_reason: candidate.classification_reason.as_deref(),
@@ -561,6 +571,7 @@ async fn process_fetched_candidate(
             boundary_policy,
             referrer: &candidate_row,
             resource: &resource,
+            outbound: &targets.outbound,
             crawl_filter,
             materialization_filter,
         },
@@ -568,45 +579,6 @@ async fn process_fetched_candidate(
     )
     .await?;
     Ok(FetchedCandidateOutcome::Eligible(Box::new(candidate_row)))
-}
-
-pub(in super::super) async fn discover_outbound_links(
-    _service: &WebIngestService,
-    _state: &AppState,
-    _library_id: Uuid,
-    resource: &FetchedWebResource,
-) -> Result<Vec<String>, ApiError> {
-    let looks_like_html = resource.content_type.as_deref().map_or_else(
-        || payload_looks_like_html_document(&String::from_utf8_lossy(&resource.payload_bytes)),
-        |value| value.starts_with("text/html") || value == "application/xhtml+xml",
-    );
-    if !looks_like_html {
-        return Ok(Vec::new());
-    }
-
-    let file_name =
-        source_file_name_from_url(&resource.final_url, resource.content_type.as_deref());
-    let extraction_plan = super::super::support::inspect_web_resource(
-        &file_name,
-        resource.content_type.as_deref(),
-        &resource.payload_bytes,
-    )
-    .await
-    .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-    let mut discovered = Vec::<String>::new();
-    let mut seen = HashSet::<String>::new();
-    for key in ["outboundLinks", "outboundResources"] {
-        if let Some(values) =
-            extraction_plan.source_map.get(key).and_then(serde_json::Value::as_array)
-        {
-            for value in values.iter().filter_map(serde_json::Value::as_str).map(str::trim) {
-                if !value.is_empty() && seen.insert(value.to_string()) {
-                    discovered.push(value.to_string());
-                }
-            }
-        }
-    }
-    Ok(discovered)
 }
 
 struct OutboundCandidateClassification {
@@ -689,21 +661,18 @@ async fn discover_outbound_candidates(
         boundary_policy,
         referrer,
         resource,
+        outbound,
         crawl_filter,
         materialization_filter,
     } = *context;
     let OutboundAccumulator { seen_urls, budgeted_urls, frontier } = accumulator;
-    if referrer.depth >= run.max_depth {
-        return Ok(());
-    }
-
-    for discovered_url in service.discover_outbound_links(state, run.library_id, resource).await? {
+    for discovered_url in outbound {
         if service.run_cancel_requested(state, run.id).await? {
             return Ok(());
         }
         let Ok(resolved_url) = crate::shared::web::url_identity::resolve_discovered_url(
             &resource.final_url,
-            &discovered_url,
+            discovered_url,
         ) else {
             continue;
         };

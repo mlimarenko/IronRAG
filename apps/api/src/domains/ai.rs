@@ -61,7 +61,7 @@ pub struct ModelCatalogEntry {
     pub allowed_binding_purposes: Vec<AiBindingPurpose>,
     pub context_window: Option<i32>,
     pub max_output_tokens: Option<i32>,
-    pub pricing: ModelPricing,
+    pub pricing: Option<ModelPricing>,
 }
 
 /// One model a provider reports as reachable with a given account, read from
@@ -100,17 +100,14 @@ pub struct ResolvedModelCatalogEntry {
     pub available_account_ids: Vec<Uuid>,
 }
 
-/// Vendor rates carried by every model row, in the model's currency per one
-/// million tokens. Zero is an honest price (local models, embedding output);
-/// an absent price is unrepresentable, which is the point: the separate
-/// price-catalog entity rotted apart from the models actually in use.
+/// Rates per million tokens. A missing rate is unknown, not free.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPricing {
     pub currency_code: String,
     pub input_price_per_1m: Decimal,
-    pub cached_input_price_per_1m: Decimal,
-    pub cache_write_input_price_per_1m: Decimal,
+    pub cached_input_price_per_1m: Option<Decimal>,
+    pub cache_write_input_price_per_1m: Option<Decimal>,
     pub output_price_per_1m: Decimal,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub long_context: Option<ModelLongContextPricing>,
@@ -128,6 +125,13 @@ pub struct ModelLongContextPricing {
 }
 
 impl ModelPricing {
+    /// Rates must fit numeric(18,8) without rounding a small positive rate to zero.
+    pub(crate) fn accepts_rate(rate: Decimal) -> bool {
+        rate >= Decimal::ZERO
+            && rate < Decimal::from(10_000_000_000u64)
+            && rate.normalize().scale() <= 8
+    }
+
     /// # Errors
     /// Returns a message naming the first invalid field: negative rate,
     /// non-positive threshold, or an unsupported currency code shape.
@@ -137,13 +141,13 @@ impl ModelPricing {
             return Err("currencyCode must be a three-letter uppercase ISO code".to_string());
         }
         for (name, value) in [
-            ("inputPricePer1m", self.input_price_per_1m),
+            ("inputPricePer1m", Some(self.input_price_per_1m)),
             ("cachedInputPricePer1m", self.cached_input_price_per_1m),
             ("cacheWriteInputPricePer1m", self.cache_write_input_price_per_1m),
-            ("outputPricePer1m", self.output_price_per_1m),
+            ("outputPricePer1m", Some(self.output_price_per_1m)),
         ] {
-            if value.is_sign_negative() {
-                return Err(format!("{name} must not be negative"));
+            if value.is_some_and(|rate| !Self::accepts_rate(rate)) {
+                return Err(format!("{name} must be nonnegative and fit numeric(18,8)"));
             }
         }
         if let Some(tier) = &self.long_context {
@@ -155,33 +159,39 @@ impl ModelPricing {
                 ("longContext.cachedInputPricePer1m", tier.cached_input_price_per_1m),
                 ("longContext.outputPricePer1m", tier.output_price_per_1m),
             ] {
-                if value.is_sign_negative() {
-                    return Err(format!("{name} must not be negative"));
+                if !Self::accepts_rate(value) {
+                    return Err(format!("{name} must be nonnegative and fit numeric(18,8)"));
                 }
             }
         }
         Ok(())
     }
 
-    /// Rate for one billing unit, honoring the long-context tier when the
-    /// request's input size crosses the threshold. Unknown units price at
-    /// zero rather than failing billing persistence.
+    /// Unknown units and unpublished rates leave usage unpriced.
     #[must_use]
-    pub fn unit_price(&self, billing_unit: &str, request_input_tokens: Option<i32>) -> Decimal {
-        let long_context = self.long_context.as_ref().filter(|tier| {
-            request_input_tokens.is_some_and(|tokens| tokens > tier.threshold_tokens)
-        });
+    pub fn unit_price(
+        &self,
+        billing_unit: &str,
+        request_input_tokens: Option<i32>,
+    ) -> Option<Decimal> {
+        if billing_unit == "per_1m_cache_write_input_tokens" {
+            return self.cache_write_input_price_per_1m;
+        }
+        let long_context = match &self.long_context {
+            Some(tier) if request_input_tokens? > tier.threshold_tokens => Some(tier),
+            _ => None,
+        };
         match billing_unit {
             "per_1m_input_tokens" => {
-                long_context.map_or(self.input_price_per_1m, |tier| tier.input_price_per_1m)
+                Some(long_context.map_or(self.input_price_per_1m, |tier| tier.input_price_per_1m))
             }
             "per_1m_cached_input_tokens" => long_context
-                .map_or(self.cached_input_price_per_1m, |tier| tier.cached_input_price_per_1m),
-            "per_1m_cache_write_input_tokens" => self.cache_write_input_price_per_1m,
+                .map(|tier| tier.cached_input_price_per_1m)
+                .or(self.cached_input_price_per_1m),
             "per_1m_output_tokens" => {
-                long_context.map_or(self.output_price_per_1m, |tier| tier.output_price_per_1m)
+                Some(long_context.map_or(self.output_price_per_1m, |tier| tier.output_price_per_1m))
             }
-            _ => Decimal::ZERO,
+            _ => None,
         }
     }
 }

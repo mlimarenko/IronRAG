@@ -45,14 +45,6 @@ where
 /// Runs a synchronous `finalize` closure when dropped unless
 /// [`Self::disarm`] was called first.
 ///
-/// The IRG-199 pattern (`InlineAttemptAbortGuard`,
-/// `apps/api/src/services/content/service/pipeline/mutations.rs:16-59`)
-/// finalizes an attempt when a detached pipeline exits before its own
-/// finalizer. This generalizes the shape for SITE-2's reset+admit sequence: if
-/// the detached task unwinds — a panic, or the runtime aborting it during
-/// shutdown — before admission completes, the closure schedules a best-effort
-/// reconcile so a leased/accepted mutation cannot survive.
-///
 /// `finalize` is synchronous because a `Drop` impl cannot await; the closure
 /// must schedule any async work itself via [`tokio::runtime::Handle`]. Production
 /// code disarms on the success path, so the closure runs only on the abnormal
@@ -143,26 +135,8 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// One-shot test seam for the IRG-203 detached-work windows.
-///
-/// Two paths deliberately run durable state-mutating work on a detached task so
-/// a caller abort cannot cancel it mid-way, and both must be provably reachable
-/// in that window:
-///
-/// * SITE-4 detaches an ordered bulk action and a concurrent batch cancel; the
-///   fan-out pauses after its first item, so a test can abort the caller and
-///   assert every remaining item still applied.
-/// * SITE-6 writes the content-addressed source blob *before* the admission
-///   transaction commits a revision that references it; the upload pauses
-///   between the write and admission, so a test can abort the caller and assert
-///   the compensating [`PersistedRevisionSourceGuard`] reclaims the orphan.
-///
-/// One primitive serves both — a bespoke copy per site was the same code twice.
-/// A test installs a probe; the parked path signals `reached` and waits for
-/// `release` (or the test's abort). It is a no-op with no probe installed, and
-/// the whole module compiles out of production builds.
-///
-/// [`PersistedRevisionSourceGuard`]: crate::services::content::service::PersistedRevisionSourceGuard
+/// Pause at an upload, retry or batch boundary to test caller cancellation.
+/// Integration tests share this probe and run serially.
 #[cfg(feature = "test-support")]
 pub mod one_shot_pause_probe {
     use std::sync::{Mutex, OnceLock};
@@ -180,7 +154,7 @@ pub mod one_shot_pause_probe {
     }
 
     /// Handle for a test driving an installed probe. `reached` fires once the
-    /// parked path has applied its durable step; send on `release` (or drop it)
+    /// parked path hits the probe; send on `release` (or drop it)
     /// to let it continue, or abort the caller instead.
     pub struct PauseProbeHandle {
         pub reached: oneshot::Receiver<()>,

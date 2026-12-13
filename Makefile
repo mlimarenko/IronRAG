@@ -29,8 +29,7 @@ IRONRAG_GOLDEN_SUITES ?= $(sort $(wildcard apps/api/benchmarks/grounded_query/go
 IRONRAG_BENCHMARK_SUITES ?= $(IRONRAG_GOLDEN_SUITES)
 IRONRAG_GOLDEN_OUTPUT_DIR ?= tmp-golden-benchmarks
 IRONRAG_BENCHMARK_OUTPUT_DIR ?= tmp-grounded-benchmarks
-IRONRAG_BENCHMARK_NORMALIZE_REUSED_LIBRARY ?= 1
-export IRONRAG_SESSION_COOKIE
+export IRONRAG_SESSION_COOKIE IRONRAG_SESSION_COOKIE_FILE
 IRONRAG_BENCHMARK_LIBRARY_NAME ?= Grounded Benchmark Seed
 IRONRAG_BENCHMARK_BASELINE_DIR ?=
 IRONRAG_BENCHMARK_CANDIDATE_DIR ?=
@@ -82,13 +81,11 @@ GITLEAKS_LOG_OPTS ?=
 	frontend-typecheck \
 	frontend-test \
 	frontend-build \
-	frontend-bundle-check \
 	frontend-size-limit \
 	frontend-coverage \
 	frontend-i18n-audit \
 	frontend-color-gate \
 	frontend-deadcode \
-	frontend-swagger-check \
 	frontend-mocks-regen \
 	frontend-check \
 	compose-check \
@@ -142,11 +139,15 @@ backend-extractor-build:
 backend-extractor-test:
 	CARGO_TARGET_DIR="$(BACKEND_CARGO_TARGET_DIR)" cargo test --locked -p ironrag-backend --bin ironrag-extract
 
-# Library tests need no Postgres or Redis. Database suites run separately in
-# the local integration gate.
+# Builds the native extractor binary that fixtures spawn through
+# IRONRAG_XBERG_EXTRACT_BIN. Focused test targets keep this narrow build, while
+# the full suite inherits the test target selection below: a plain `--bin`
+# build resolves without dev-dependencies, so the `cargo test` that follows
+# would compile them in and rebuild the graph.
+BACKEND_NATIVE_TEST_RUNTIME_SELECTION ?= --bin ironrag-extract
 .PHONY: backend-native-test-runtime
 backend-native-test-runtime:
-	CARGO_TARGET_DIR="$(BACKEND_CARGO_TARGET_DIR)" cargo build --locked --profile test --all-features -p ironrag-backend --bin ironrag-extract
+	CARGO_TARGET_DIR="$(BACKEND_CARGO_TARGET_DIR)" cargo build --locked --profile test --all-features -p ironrag-backend $(BACKEND_NATIVE_TEST_RUNTIME_SELECTION)
 
 .PHONY: backend-content-receipt-fixture
 backend-content-receipt-fixture:
@@ -163,6 +164,7 @@ backend-test-lib: backend-native-test-runtime
 # services these tests need; `--test-threads=1` because Redis is shared.
 BACKEND_LIB_IGNORED_SUITES ?= \
   infra::postgres::pg_search_store::vector_support_tests:1 \
+  infra::repositories::content_document_head_repository::null_head_repair_tests:1 \
   infra::postgres::pg_search_store::vector_inventory::tests:5 \
   infra::repositories::runtime_graph_repository::coordination::tests:1 \
   infra::repositories::webhook_outbox_repository::tests:5 \
@@ -172,7 +174,9 @@ BACKEND_LIB_IGNORED_SUITES ?= \
   services::maintenance::provider_source_generation_fence_schema::tests:1 \
   services::query::execution::semantic_rerank::binding_tests:4 \
   services::query::service::turn::controlled_semantic::native_tests:3 \
-  services::query::result_cache::tests:2 \
+  infra::process_witness::tests:1 \
+  services::query::compiler::ir_cache::tests:1 \
+  services::query::result_cache::tests:3 \
   services::query::search::tests:1
 
 backend-test-lib-ignored: backend-native-test-runtime
@@ -220,29 +224,29 @@ backend-doc:
 #   cargo test -p ironrag-backend --all-features --test it 2>&1 | tail -1
 BACKEND_FAST_TEST_COUNT ?= 44
 
-BACKEND_INTEGRATION_SUITES ?= ai_catalog_repository:3 ai_catalog_service:6 ai_config_generation_fencing:4 \
-  atomic_admission:34 audit_events:17 billing_rollups:26 billing_rollups::guarded_query_cap:2 \
-  bootstrap_stack:7 cancellation_class:9 canonical_read_visibility:8 \
+BACKEND_INTEGRATION_SUITES ?= ai_catalog_repository:3 ai_catalog_service:7 ai_config_generation_fencing:4 \
+  atomic_admission:40 audit_events:17 billing_rollups:29 billing_rollups::guarded_query_cap:2 \
+  bootstrap_stack:7 cancellation_class:15 canonical_read_visibility:9 \
   catalog_repository:16 content_document_graph_coverage:8 content_lifecycle:23 \
-  content_repository:23 content_revision_lineage:1 credential_encryption:1 \
+  content_repository:24 content_revision_lineage:1 credential_encryption:1 \
   document_external_key_reclaim:4 extract_graph:1 extract_repository:1 \
-  governance_auth:13 graph_atomicity_fencing:16 graph_projection_repository:3 \
+  governance_auth:13 graph_atomicity_fencing:19 graph_projection_repository:3 \
   graph_rebuild_guard_lifecycle:3 graph_reextract_repository:25 graph_snapshot_fencing:7 \
-  graph_summary_executor_fencing:5 graph_visibility_race:2 topology_preparation:10 greenfield_bootstrap:36 \
+  graph_summary_executor_fencing:5 graph_visibility_race:2 topology_preparation:10 greenfield_bootstrap:37 \
   greenfield_bootstrap::billing_document_read:3 greenfield_bootstrap::billing_knowledge_search:3 \
   greenfield_bootstrap::user_preference:1 greenfield_bootstrap::vision_recognition:2 \
   greenfield_bootstrap::xberg_recognition:1 iam_preferences:1 iam_user_repository:2 \
   incremental_graph_reconcile:2 \
-  ingest_attempts:6 ingest_cancellation:2 ingest_execute_response:3 ingest_preparation_fencing:4 \
-  ingest_publication:23 ingest_repository:19 ingest_unit_fencing:1 \
-  knowledge_lifecycle:21 knowledge_revision_states:1 knowledge_search:28 \
+  ingest_attempts:6 ingest_cancellation:2 ingest_execute_response:4 ingest_preparation_fencing:4 \
+  ingest_publication:23 ingest_repository:20 ingest_unit_fencing:1 \
+  knowledge_lifecycle:22 knowledge_revision_states:1 knowledge_search:29 \
   knowledge_search::embedding_accounting:15 knowledge_search::lexical_intent:1 login_rate_limit:3 \
-  mcp_knowledge:3 mcp_memory_contracts:6 mcp_memory_permissions:6 \
+  mcp_knowledge:3 mcp_memory_contracts:6 mcp_memory_permissions:8 \
   mcp_memory_reads:10 mcp_memory_reads::image_accounting:4 mcp_memory_search:11 \
-  mcp_public_writers:3 oidc_sso:9 ops_state:6 \
-  provider_batch_resolution:1 query_grounding:30 revision_prefix_fetch:1 \
+  mcp_public_writers:3 oidc_sso:10 ops_state:6 \
+  provider_batch_resolution:1 query_grounding:32 revision_prefix_fetch:1 \
   runtime_graph_extraction_repository:8 runtime_graph_node_hints:1 runtime_orphan_reconcile:18 \
-  snapshot_transfer:30 stranded_fan_out_repair:9 structured_block_repository:1 \
+  snapshot_transfer:32 stranded_fan_out_repair:11 structured_block_repository:1 \
   terminal_graph_state_repair:6 text_publication_schema:1 web_ingest_recursive_crawl:5 web_ingest_repository:8 \
   web_ingest_single_page:6 web_ingest_visibility:2 webhook_delivery:15 \
   webhook_outbound:15 workspace_restore_atomicity:3
@@ -279,6 +283,9 @@ BACKEND_INTEGRATION_SUITES ?= ai_catalog_repository:3 ai_catalog_service:6 ai_co
 # its own Cargo binary section, so unrelated unit/binary totals cannot mask it.
 # Merge Cargo's streams before the guard captures them: Cargo writes the binary
 # headings to stderr and libtest writes the matching results to stdout.
+# Inherited by the shared prerequisite: this suite compiles the test targets
+# `cargo test` uses, once, before the focused lanes in one serial make.
+backend-test-fast: BACKEND_NATIVE_TEST_RUNTIME_SELECTION = --lib --bins --tests
 backend-test-fast: backend-native-test-runtime
 	@log="$$(mktemp)"; \
 	if $(BACKEND_NATIVE_TEST_ENV) CARGO_TARGET_DIR="$(BACKEND_CARGO_TARGET_DIR)" sh -c 'exec "$$@" 2>&1' cargo-test \
@@ -437,9 +444,7 @@ migration-lint-self-test:
 migration-check: migration-lint-self-test
 	bash scripts/ops/lint_migrations.sh
 
-# Regenerate the authoritative OpenAPI document from the utoipa annotations on
-# Rust handlers and overwrite the committed copy. Run after every public API
-# change so the spec served at /v1/openapi/ironrag.openapi.yaml stays in sync.
+# Regenerate both checked-in copies after changing the public API.
 OPENAPI_CARGO_ARGS ?=
 OPENAPI_CARGO = CARGO_TARGET_DIR="$(BACKEND_CARGO_TARGET_DIR)" cargo run $(OPENAPI_CARGO_ARGS) -q --bin ironrag-emit-openapi
 
@@ -452,16 +457,30 @@ openapi-emit:
 	  install -m 0644 apps/api/contracts/openapi.gen.yaml apps/web/public/openapi.gen.yaml
 
 # Local drift check: regenerate the spec into a tmp file and diff it against the
-# committed copy. Fails if a contributor forgot to refresh the contract.
+# committed copy. A failed or empty generation and a diff error are reported as
+# such; only a proven difference asks for `make openapi-emit`.
 openapi-check:
-	@tmp=$$(mktemp) && \
-	  $(OPENAPI_CARGO) > "$$tmp" && \
-	  diff -u apps/api/contracts/openapi.gen.yaml "$$tmp" || { \
-	    rm -f "$$tmp"; \
-	    echo "OpenAPI drift detected. Run 'make openapi-emit' and commit the result."; \
+	@tmp=$$(mktemp) || { \
+	  echo "OpenAPI check could not create a temporary file."; \
+	  exit 1; \
+	}; \
+	trap 'rm -f "$$tmp"' EXIT INT TERM && \
+	  $(OPENAPI_CARGO) > "$$tmp" || { \
+	    status=$$?; \
+	    echo "OpenAPI generation failed (exit $$status); the contract was not compared."; \
 	    exit 1; \
 	  }; \
-	rm -f "$$tmp"
+	  test -s "$$tmp" || { \
+	    echo "OpenAPI generation produced an empty document; the contract was not compared."; \
+	    exit 1; \
+	  }; \
+	  diff -u apps/api/contracts/openapi.gen.yaml "$$tmp"; \
+	  status=$$?; \
+	  case $$status in \
+	    0) ;; \
+	    1) echo "OpenAPI drift detected. Run 'make openapi-emit' and commit the result."; exit 1 ;; \
+	    *) echo "OpenAPI comparison failed (diff exit $$status); the contract was not compared."; exit 1 ;; \
+	  esac
 
 # The frontend serves a copy of the authoritative contract. Keep it byte-identical
 # so users never see an API description different from the backend source.
@@ -477,8 +496,7 @@ frontend-sdk-check:
 	@cd apps/web && \
 	  out=$$(mktemp -d src/shared/api/.openapi-check.XXXXXX) && \
 	  trap 'rm -rf "$$out"' EXIT INT TERM && \
-	  ./node_modules/.bin/openapi-ts --output "$$out" --silent --no-log-file && \
-	  node scripts/normalize-generated-sdk.mjs "$$out" && \
+	  IRONRAG_SDK_OUTPUT_PATH="$$out" ./node_modules/.bin/openapi-ts --silent --no-log-file && \
 	  diff -ru src/shared/api/generated "$$out"
 
 contract-check: openapi-check openapi-public-check frontend-sdk-check
@@ -507,14 +525,7 @@ frontend-e2e:
 frontend-build:
 	cd apps/web && ./node_modules/.bin/vite build
 
-# Asserts the first-paint chunks stay under their hand-set ceilings. Sprint 7
-# lazy-route work brought main from ~810 KB gzip to ~85 KB gzip; this gate
-# stops a future commit from re-eagerizing a heavy page (Sigma, Tiptap,
-# Swagger UI) without anyone noticing. Runs after build because it reads
-# `dist/assets/*.js`.
-frontend-bundle-check:
-	cd apps/web && node scripts/check-bundle-budget.mjs
-
+# Run after the build so Size Limit can read the HTML entry and emitted chunks.
 frontend-size-limit:
 	cd apps/web && npm run size-limit
 
@@ -540,13 +551,6 @@ frontend-color-gate:
 frontend-deadcode:
 	cd apps/web && ./node_modules/.bin/knip --reporter compact
 
-frontend-swagger-check:
-	cd apps/web && npm run swagger:check
-
-# Sprint 5: regenerate apps/web/src/api/mocks/handlers.ts from the authoritative
-# OpenAPI doc. Run after `make openapi-emit` whenever endpoints
-# change. The generator emits one default `http.<method>` per operation
-# returning `HttpResponse.json({})` so MSW always has a seed handler.
 frontend-mocks-regen:
 	cd apps/web && node scripts/gen-msw-handlers.mjs
 
@@ -554,7 +558,7 @@ frontend-mocks-regen:
 # eslint.config.js — Sprint 2d's no-restricted-syntax + the typecheck and
 # bundle-budget gates) keep the gate green; the lint pass tolerates the
 # residual fast-refresh / strict-react-hooks warnings tracked separately.
-frontend-check: frontend-lint frontend-typecheck frontend-color-gate frontend-i18n-audit frontend-test frontend-swagger-check frontend-build frontend-bundle-check frontend-size-limit
+frontend-check: frontend-lint frontend-typecheck frontend-color-gate frontend-i18n-audit frontend-test frontend-build frontend-size-limit
 
 # ---------------------------------------------------------------------------
 # Connectors (Python). One distribution, one lock file, one test run: a change
@@ -602,7 +606,7 @@ ci-backend-gates: backend-lint backend-test-fast migration-check openapi-check o
 # Fast CI path: run each functional suite once without LLVM instrumentation.
 ci-backend-functional: backend-test-fast backend-test-lib-ignored backend-test-integration migration-check openapi-check openapi-public-check
 
-ci-frontend-gates: frontend-lint frontend-typecheck frontend-i18n-audit frontend-coverage frontend-color-gate frontend-deadcode frontend-swagger-check frontend-sdk-check
+ci-frontend-gates: frontend-lint frontend-typecheck frontend-i18n-audit frontend-coverage frontend-color-gate frontend-deadcode frontend-sdk-check
 
 ci-ops-gates:
 	$(MAKE) backend-unused-deps compose-check helm-chart-check mem-budget-check install-script-check mcp-consumer-contract-check benchmark-contract-test
@@ -633,10 +637,7 @@ compose-check:
 helm-chart-check:
 	scripts/minikube/render-all.sh
 
-# Guard the docker-compose memory budget: fail if the steady-state sum of
-# `memory` LIMITS exceeds the swapless 8 GiB host ceiling (see the script
-# and the "Memory containment" header in docker-compose.yml). Keeps a future
-# edit from silently re-oversubscribing the host.
+# Check both default Compose phases against the documented host memory budget.
 mem-budget-check:
 	scripts/ops/check-mem-budget.sh
 
@@ -665,47 +666,28 @@ enterprise-validate:
 
 audit: backend-audit-strict
 
-benchmark-grounded:
-	@test -n "$(IRONRAG_BENCHMARK_BASE_URL)" || (echo "IRONRAG_BENCHMARK_BASE_URL is required (canonical HTTPS /v1 endpoint)" && exit 1)
-	@test -n "$$IRONRAG_SESSION_COOKIE" || (echo "IRONRAG_SESSION_COOKIE is required" && exit 1)
-	@test -n "$(IRONRAG_BENCHMARK_WORKSPACE_ID)" || (echo "IRONRAG_BENCHMARK_WORKSPACE_ID is required" && exit 1)
-	@mkdir -p "$(IRONRAG_BENCHMARK_OUTPUT_DIR)"
+benchmark-grounded benchmark-grounded-seed:
 	@set -- \
 	  --base-url "$(IRONRAG_BENCHMARK_BASE_URL)" \
 	  --workspace-id "$(IRONRAG_BENCHMARK_WORKSPACE_ID)" \
-	  --strict \
-	  --output-dir "$(IRONRAG_BENCHMARK_OUTPUT_DIR)"; \
-	for suite in $(IRONRAG_BENCHMARK_SUITES); do \
-	  set -- "$$@" --suite "$$suite"; \
-	done; \
-	if [ -n "$(IRONRAG_BENCHMARK_LIBRARY_ID)" ]; then \
-	  set -- "$$@" --library-id "$(IRONRAG_BENCHMARK_LIBRARY_ID)" --skip-upload; \
-	  if [ "$(IRONRAG_BENCHMARK_NORMALIZE_REUSED_LIBRARY)" = "1" ]; then \
-	    set -- "$$@" --canoni""calize-reused-library; \
-	  fi; \
-	fi; \
-	python3 apps/api/benchmarks/grounded_query/run_live_benchmark.py "$$@"
-
-benchmark-grounded-seed:
-	@test -n "$(IRONRAG_BENCHMARK_BASE_URL)" || (echo "IRONRAG_BENCHMARK_BASE_URL is required (canonical HTTPS /v1 endpoint)" && exit 1)
-	@test -n "$$IRONRAG_SESSION_COOKIE" || (echo "IRONRAG_SESSION_COOKIE is required" && exit 1)
-	@test -n "$(IRONRAG_BENCHMARK_WORKSPACE_ID)" || (echo "IRONRAG_BENCHMARK_WORKSPACE_ID is required" && exit 1)
-	@mkdir -p "$(IRONRAG_BENCHMARK_OUTPUT_DIR)"
-	@library_name="$(IRONRAG_BENCHMARK_LIBRARY_NAME)"; \
-	if [ "$$library_name" = "Grounded Benchmark Seed" ]; then \
-	  library_name="Grounded Benchmark Seed $$(date +%Y%m%d-%H%M%S)"; \
-	fi; \
-	set -- \
-	  --base-url "$(IRONRAG_BENCHMARK_BASE_URL)" \
-	  --workspace-id "$(IRONRAG_BENCHMARK_WORKSPACE_ID)" \
-	  --library-name "$$library_name" \
-	  --upload-only \
 	  --output-dir "$(IRONRAG_BENCHMARK_OUTPUT_DIR)"; \
 	for suite in $(IRONRAG_BENCHMARK_SUITES); do \
 	  set -- "$$@" --suite "$$suite"; \
 	done; \
 	if [ -n "$(IRONRAG_BENCHMARK_LIBRARY_ID)" ]; then \
 	  set -- "$$@" --library-id "$(IRONRAG_BENCHMARK_LIBRARY_ID)"; \
+	fi; \
+	if [ "$@" = "benchmark-grounded-seed" ]; then \
+	  library_name="$(IRONRAG_BENCHMARK_LIBRARY_NAME)"; \
+	  if [ "$$library_name" = "Grounded Benchmark Seed" ]; then \
+	    library_name="Grounded Benchmark Seed $$(date +%Y%m%d-%H%M%S)"; \
+	  fi; \
+	  set -- "$$@" --library-name "$$library_name" --upload-only; \
+	else \
+	  set -- "$$@" --strict; \
+	  if [ -n "$(IRONRAG_BENCHMARK_LIBRARY_ID)" ]; then \
+	    set -- "$$@" --skip-upload --canonicalize-reused-library; \
+	  fi; \
 	fi; \
 	python3 apps/api/benchmarks/grounded_query/run_live_benchmark.py "$$@"
 
@@ -788,10 +770,14 @@ perf-probe:
 agent-perf-probe:
 	@test -n "$(IRONRAG_AGENT_PROBE_LIBRARY_ID)" || (echo "IRONRAG_AGENT_PROBE_LIBRARY_ID is required" && exit 1)
 	@test -n "$(IRONRAG_PROBE_PASSWORD)" || (echo "IRONRAG_PROBE_PASSWORD is required" && exit 1)
+	@test -n "$(IRONRAG_AGENT_PROBE_EXTERNAL_SESSION)" || (echo "IRONRAG_AGENT_PROBE_EXTERNAL_SESSION is required" && exit 1)
 	@set -- \
 	  --base-url "$(or $(IRONRAG_AGENT_PROBE_BASE_URL),http://127.0.0.1:19000)" \
 	  --login "$(or $(IRONRAG_AGENT_PROBE_LOGIN),admin)" \
 	  --library-id "$(IRONRAG_AGENT_PROBE_LIBRARY_ID)"; \
+	if [ -n "$(IRONRAG_AGENT_PROBE_EXTERNAL_SESSION)" ]; then \
+	  set -- "$$@" --external-agent-session "$(IRONRAG_AGENT_PROBE_EXTERNAL_SESSION)"; \
+	fi; \
 	if [ -n "$(IRONRAG_AGENT_PROBE_WORKSPACE_ID)" ]; then \
 	  set -- "$$@" --workspace-id "$(IRONRAG_AGENT_PROBE_WORKSPACE_ID)"; \
 	fi; \
@@ -869,11 +855,13 @@ agent-perf-probe:
 agent-perf-suite:
 	@test -n "$(IRONRAG_AGENT_PROBE_LIBRARY_ID)" || (echo "IRONRAG_AGENT_PROBE_LIBRARY_ID is required" && exit 1)
 	@test -n "$(IRONRAG_PROBE_PASSWORD)" || (echo "IRONRAG_PROBE_PASSWORD is required" && exit 1)
+	@test -n "$(IRONRAG_AGENT_PROBE_EXTERNAL_SESSIONS)" || (echo "IRONRAG_AGENT_PROBE_EXTERNAL_SESSIONS is required" && exit 1)
 	@set -- \
 	  --suite-path "$(or $(IRONRAG_AGENT_PROBE_SUITE_PATH),scripts/ops/agent-surface-suite.json)" \
 	  --base-url "$(or $(IRONRAG_AGENT_PROBE_BASE_URL),http://127.0.0.1:19000)" \
 	  --login "$(or $(IRONRAG_AGENT_PROBE_LOGIN),admin)" \
-	  --library-id "$(IRONRAG_AGENT_PROBE_LIBRARY_ID)"; \
+	  --library-id "$(IRONRAG_AGENT_PROBE_LIBRARY_ID)" \
+	  --external-agent-sessions "$(IRONRAG_AGENT_PROBE_EXTERNAL_SESSIONS)"; \
 	if [ -n "$(IRONRAG_AGENT_PROBE_WORKSPACE_ID)" ]; then \
 	  set -- "$$@" --workspace-id "$(IRONRAG_AGENT_PROBE_WORKSPACE_ID)"; \
 	fi; \

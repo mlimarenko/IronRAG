@@ -63,6 +63,7 @@ data:
   IRONRAG_OIDC_CLIENT_ID: {{ trim .Values.app.oidc.clientId | quote }}
   IRONRAG_OIDC_REDIRECT_URL: {{ trim .Values.app.oidc.redirectUrl | quote }}
   IRONRAG_OIDC_REQUIRED_GROUP: {{ trim .Values.app.oidc.requiredGroup | quote }}
+  IRONRAG_OIDC_ADMIN_ON_FIRST_LOGIN: {{ .Values.app.oidc.adminOnFirstLogin | quote }}
   {{- end }}
   IRONRAG_UI_BOOTSTRAP_ADMIN_LOGIN: {{ .Values.app.bootstrapAdmin.login | quote }}
   IRONRAG_UI_BOOTSTRAP_EXTRACT_GRAPH_PROVIDER_KIND: {{ .Values.app.modelDefaults.extractGraphProviderKind | quote }}

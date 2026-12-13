@@ -11,6 +11,8 @@ pub struct ExternalKeyQuery {
 }
 
 /// Look up one active document by its exact connector identity.
+///
+/// The external key must be nonempty and contain no NUL; library read permission is required.
 #[utoipa::path(
     get,
     path = "/v1/content/libraries/{libraryId}/documents/by-external-key",
@@ -42,7 +44,7 @@ pub async fn get_document_by_external_key(
         .content
         .get_active_document_id_by_external_key(&state, library.id, &query.external_key)
         .await?
-        .ok_or_else(|| ApiError::resource_not_found("document", &query.external_key))?;
+        .ok_or(ApiError::ExternalKeyLookupMiss(query.external_key))?;
     let result = state
         .application_services
         .content
@@ -76,12 +78,9 @@ pub async fn get_document_by_external_key(
         .ok_or_else(|| ApiError::resource_not_found("document", id))
 }
 
-/// Primary slim paginated document list.
+/// List documents in a library.
 ///
-/// Response shape is `DocumentListPageResponse { items, next_cursor, total_count }`.
-/// Each `items[i]` is a `ContentDocumentListItem` with only the fields the
-/// documents page actually renders — status/readiness are derived server-side.
-/// The inspector panel fetches full detail via `/content/documents/{id}`.
+/// Returns a filtered, paginated list with server-derived status and readiness.
 #[tracing::instrument(
     level = "info",
     name = "http.list_documents",
@@ -465,10 +464,9 @@ fn grid_count_query(
     }
 }
 
-/// Distinct values of one grid column, keyset-paginated on the canonical
-/// value. Self-excludes the selected column's own filter and applies every
-/// other filter/search/scope predicate over the same base CTE as the list, so
-/// a facet count and the page it opens cannot disagree.
+/// List document facet values.
+///
+/// Returns paginated distinct values for one column, applying the other filters but excluding that column's own filter.
 #[tracing::instrument(
     level = "info",
     name = "http.list_document_facets",
@@ -880,6 +878,9 @@ pub(super) fn parse_document_id_filter(raw: &str) -> Result<Vec<Uuid>, ApiError>
     skip_all,
     fields(document_id = ?query.document_id, item_count)
 )]
+/// List revision chunks.
+///
+/// Returns chunks for the document's readable revision when the caller can read the document.
 #[utoipa::path(
     get,
     path = "/v1/chunks",
@@ -929,11 +930,10 @@ pub async fn list_chunks(
     Ok(Json(summaries))
 }
 
-/// Creates a document in the target library. Content-negotiated on
-/// `Content-Type`: `application/json` admits metadata/inline-text documents;
-/// `multipart/form-data` admits a file upload. Both bodies converge on the same
-/// `CreateDocumentAdmission` result and the same 201 + Location response —
-/// there is one creation door, not two.
+/// Create a document from metadata or upload a file.
+///
+/// JSON accepts metadata, not inline text. To submit text, upload a file or
+/// send a JSON revision to `POST /v1/content/documents/{documentId}/revisions`.
 #[tracing::instrument(level = "info", name = "http.create_document", skip_all, fields(library_id = %library_id))]
 #[utoipa::path(
     post,
@@ -946,15 +946,17 @@ pub async fn list_chunks(
             (CreateDocumentRequest = "application/json"),
             (CreateDocumentMultipartRequest = "multipart/form-data"),
         ),
-        description = "JSON body for a metadata/inline-text document, OR multipart/form-data for a file upload",
+        description = "Document metadata as JSON or a file as multipart/form-data",
     ),
     responses(
         (status = 201, description = "Newly created document", body = CreateDocumentResponse),
         (status = 400, description = "Invalid request payload"),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the library"),
-        (status = 409, description = "An active document with this external key already exists"),
+        (status = 404, description = "Library not found"),
+        (status = 409, description = "Duplicate file or external key, incomplete admission, conflicting idempotency key or archived library", body = ApiErrorBody, content_type = "application/problem+json"),
         (status = 415, description = "Content-Type is neither application/json nor multipart/form-data"),
+        (status = 503, description = "database_contention: retry the same request and idempotency key after a delay", body = ApiErrorBody, content_type = "application/problem+json"),
     ),
 )]
 pub async fn create_document(
@@ -1058,6 +1060,9 @@ pub async fn create_document(
     skip_all,
     fields(document_id = %document_id)
 )]
+/// Get a document.
+///
+/// Returns document details to callers with document read permission.
 #[utoipa::path(
     get,
     path = "/v1/content/documents/{documentId}",
@@ -1076,14 +1081,25 @@ pub async fn get_document(
     State(state): State<AppState>,
     Path(document_id): Path<Uuid>,
 ) -> Result<Json<ContentDocumentDetailResponse>, ApiError> {
-    let _ = load_content_document_and_authorize(&auth, &state, document_id, POLICY_DOCUMENTS_READ)
+    let document =
+        load_content_document_and_authorize(&auth, &state, document_id, POLICY_DOCUMENTS_READ)
+            .await?;
+    let (summary, snapshot) = state
+        .application_services
+        .content
+        .get_document_with_read_snapshot(&state, document_id)
         .await?;
-    let summary = state.application_services.content.get_document(&state, document_id).await?;
-    let revision_id = resolve_readable_revision_id(&state, document_id).await?;
-    if summary.active_revision.as_ref().map(|revision| revision.id) != revision_id {
+    if !snapshot_is_inspectable(&snapshot, &document)
+        || summary.active_revision.as_ref().map(|revision| revision.id)
+            != snapshot.inspection_revision_id
+    {
         return Err(ApiError::resource_not_found("document", document_id));
     }
-    current_document_response(&state, summary, revision_id).await
+    let response = document_detail_response(&state, summary).await?;
+    if !inspection_snapshot_is_current(&state, &snapshot).await? {
+        return Err(ApiError::resource_not_found("document", document_id));
+    }
+    Ok(response)
 }
 
 #[tracing::instrument(
@@ -1092,6 +1108,11 @@ pub async fn get_document(
     skip_all,
     fields(document_id = %document_id)
 )]
+/// Update a document hint.
+///
+/// Send `documentHint` explicitly, using `null` to clear it. To detect
+/// concurrent edits, include the original `revisionId` and `documentHint`
+/// in `base`.
 #[utoipa::path(
     patch,
     path = "/v1/content/documents/{documentId}",
@@ -1101,8 +1122,10 @@ pub async fn get_document(
     request_body = PatchDocumentMetadataRequest,
     responses(
         (status = 200, description = "Updated content document detail", body = ContentDocumentDetailResponse),
-        (status = 409, description = "Protected metadata requires an accepted replacement intent"),
-        (status = 400, description = "Patch payload is invalid"),
+        (status = 409, description = "The revision or hint changed, a mutation is pending, the library is archived, or the document is protected.", body = ApiErrorBody, content_type = "application/problem+json"),
+        (status = 503, description = "The projection is not ready or a database lock timed out.", body = ApiErrorBody, content_type = "application/problem+json"),
+        (status = 400, description = "Malformed JSON or invalid hint length"),
+        (status = 422, description = "A required field is missing or has the wrong type"),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the document"),
         (status = 404, description = "Document not found"),
@@ -1120,7 +1143,12 @@ pub async fn patch_document_metadata(
     let summary = state
         .application_services
         .content
-        .update_active_revision_document_hint(&state, document_id, document_hint)
+        .update_active_revision_document_hint(
+            &state,
+            document_id,
+            payload.base.as_ref(),
+            document_hint,
+        )
         .await?;
     let revision_id = summary.active_revision.as_ref().map(|revision| revision.id);
     current_document_response(&state, summary, revision_id).await
@@ -1132,17 +1160,25 @@ async fn current_document_response(
     revision_id: Option<Uuid>,
 ) -> Result<Json<ContentDocumentDetailResponse>, ApiError> {
     let document_id = summary.document.id;
+    let response = document_detail_response(state, summary).await?;
+    require_revision_still_current(state, document_id, revision_id).await?;
+    Ok(response)
+}
+
+async fn document_detail_response(
+    state: &AppState,
+    summary: crate::domains::content::ContentDocumentSummary,
+) -> Result<Json<ContentDocumentDetailResponse>, ApiError> {
     let lifecycle = crate::services::content::document_accounting::load_document_lifecycle(
         state,
         summary.document.workspace_id,
         summary.document.library_id,
-        document_id,
+        summary.document.id,
     )
     .await
     .ok();
     let mut response = map_document_summary(summary);
     response.lifecycle = lifecycle;
-    require_revision_still_current(state, document_id, revision_id).await?;
     Ok(Json(response))
 }
 
@@ -1152,6 +1188,9 @@ async fn current_document_response(
     skip_all,
     fields(document_id = %document_id)
 )]
+/// Get a document's head revision.
+///
+/// Returns the active head revision summary to callers with document read permission.
 #[utoipa::path(
     get,
     path = "/v1/content/documents/{documentId}/head",
@@ -1191,6 +1230,9 @@ pub async fn get_document_head(
     skip_all,
     fields(document_id = %document_id, item_count)
 )]
+/// List prepared document segments.
+///
+/// Returns prepared segments for a document the caller can read.
 #[utoipa::path(
     get,
     path = "/v1/content/documents/{documentId}/prepared-segments",
@@ -1239,6 +1281,9 @@ pub async fn get_document_prepared_segments(
     skip_all,
     fields(document_id = %document_id, item_count)
 )]
+/// List document technical facts.
+///
+/// Returns technical facts extracted from a document the caller can read.
 #[utoipa::path(
     get,
     path = "/v1/content/documents/{documentId}/technical-facts",
@@ -1291,6 +1336,9 @@ pub async fn get_document_technical_facts(
     skip_all,
     fields(document_id = %document_id)
 )]
+/// Delete a document.
+///
+/// Returns a mutation capturing the deletion; the caller needs document write permission.
 #[utoipa::path(
     delete,
     path = "/v1/content/documents/{documentId}",
@@ -1302,10 +1350,12 @@ pub async fn get_document_technical_facts(
     ),
     responses(
         (status = 200, description = "Mutation that captures the deletion", body = ContentMutationDetailResponse),
+        (status = 400, description = "Invalid Idempotency-Key header"),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not authorized for the document"),
         (status = 404, description = "Document not found"),
-        (status = 409, description = "Idempotency key belongs to a different deletion request"),
+        (status = 409, description = "Conflicting idempotency key, document state or archived library", body = ApiErrorBody, content_type = "application/problem+json"),
+        (status = 503, description = "database_contention or document_projection_converging: retry with the same Idempotency-Key after a delay", body = ApiErrorBody, content_type = "application/problem+json"),
     ),
 )]
 pub async fn delete_document(

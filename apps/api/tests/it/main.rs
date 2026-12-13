@@ -12,6 +12,9 @@
 // Query-handler futures need the same Send/Sync evaluation budget as the library.
 #![recursion_limit = "512"]
 
+// The temporary database fixture also compiles inside the library's vector tests.
+use ironrag_backend::infra;
+
 // Shared helpers, compiled once instead of once per test file.
 #[path = "support/content_lifecycle_support.rs"]
 mod content_lifecycle_support;

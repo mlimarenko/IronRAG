@@ -218,11 +218,11 @@ pub struct KnowledgeTechnicalFactRow {
     pub document_id: Uuid,
     pub revision_id: Uuid,
     pub fact_kind: String,
-    #[serde(rename = "\u{63}anonical_value_text")]
+    #[serde(rename = "canonical_value_text")]
     pub normalized_value_text: String,
-    #[serde(rename = "\u{63}anonical_value_exact")]
+    #[serde(rename = "canonical_value_exact")]
     pub normalized_value_exact: String,
-    #[serde(rename = "\u{63}anonical_value_json")]
+    #[serde(rename = "canonical_value_json")]
     pub normalized_value_json: serde_json::Value,
     pub display_value: String,
     pub qualifiers_json: serde_json::Value,
@@ -337,7 +337,7 @@ pub struct KnowledgeTechnicalFactSearchRow {
     pub library_id: Uuid,
     pub revision_id: Uuid,
     pub fact_kind: String,
-    #[serde(rename = "\u{63}anonical_value_text")]
+    #[serde(rename = "canonical_value_text")]
     pub normalized_value_text: String,
     pub display_value: String,
     pub exact_match: bool,
@@ -349,7 +349,7 @@ pub struct KnowledgeEntitySearchRow {
     pub entity_id: Uuid,
     pub workspace_id: Uuid,
     pub library_id: Uuid,
-    #[serde(rename = "\u{63}anonical_label")]
+    #[serde(rename = "canonical_label")]
     pub primary_label: String,
     pub entity_type: String,
     pub summary: Option<String>,
@@ -519,7 +519,7 @@ pub struct KnowledgeEntityRow {
     pub entity_id: Uuid,
     pub workspace_id: Uuid,
     pub library_id: Uuid,
-    #[serde(rename = "\u{63}anonical_label")]
+    #[serde(rename = "canonical_label")]
     pub primary_label: String,
     pub aliases: Vec<String>,
     pub entity_type: String,

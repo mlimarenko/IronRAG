@@ -15,7 +15,7 @@ const DEFAULT_OPS_LIBRARY_DASHBOARD = {
       code: 'graph_coverage_gap',
       detail: '1 readable document still does not contribute to the graph.',
       level: 'warning',
-      routePath: '/graph',
+      routePath: '/documents?status=graphgap',
       title: 'Graph coverage remains partial',
     },
     {

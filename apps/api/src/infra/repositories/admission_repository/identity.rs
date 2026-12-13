@@ -6,6 +6,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
+use crate::domains::content::EnrichmentScope;
 use crate::shared::web::ingest::{
     WebIngestPattern, WebIngestUrlFilter, validate_web_ingest_url_filter,
 };
@@ -30,6 +31,10 @@ struct ContentIdentity {
     /// without it keeps its exact previous identity bytes and fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enrichment_scope: Option<crate::domains::content::EnrichmentScope>,
+    /// Present only for the explicit pending-intent admission condition, so
+    /// an ordinary replace keeps its previous identity bytes and fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_intent_operation_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -91,7 +96,10 @@ struct WebIdentity {
     materialization_block_patterns: Vec<WebIngestPattern>,
 }
 
-pub(super) fn content_request_identity(request: &ContentAdmissionRequest) -> Value {
+pub(super) fn content_request_identity(
+    request: &ContentAdmissionRequest,
+    pending_intent_operation_id: Option<Uuid>,
+) -> Value {
     let target = match &request.target {
         ContentAdmissionTarget::New { external_key, file_name, parent_external_key } => {
             TargetIdentity::New {
@@ -118,6 +126,7 @@ pub(super) fn content_request_identity(request: &ContentAdmissionRequest) -> Val
         }),
         replacement: request.revision.as_ref().map(|revision| revision.replacement.clone()),
         enrichment_scope: request.enrichment_scope,
+        pending_intent_operation_id,
     })
 }
 
@@ -167,9 +176,9 @@ pub(super) fn web_request_identity(
     }))
 }
 
-fn encode<T: serde::de::DeserializeOwned + Serialize>(
+fn canonical_identity<T: serde::de::DeserializeOwned + Serialize>(
     value: &Value,
-) -> Result<Vec<u8>, AdmissionError> {
+) -> Result<(T, Value), AdmissionError> {
     let identity: T = serde_json::from_value(value.clone())?;
     // Option fields must be explicitly present, including nested descriptors.
     // Reject missing fields rather than synthesizing nulls at the trust boundary.
@@ -188,9 +197,27 @@ fn encode<T: serde::de::DeserializeOwned + Serialize>(
             ));
         }
     }
+    Ok((identity, canonical))
+}
+
+fn encoded_identity<T: serde::de::DeserializeOwned + Serialize>(
+    value: &Value,
+) -> Result<Vec<u8>, AdmissionError> {
+    let (_, canonical) = canonical_identity::<T>(value)?;
     let mut bytes = Vec::new();
     encode_value(&canonical, &mut bytes)?;
     Ok(bytes)
+}
+
+fn encoded_content_identity(value: &Value) -> Result<(ContentIdentity, Vec<u8>), AdmissionError> {
+    let (identity, canonical) = canonical_identity::<ContentIdentity>(value)?;
+    let mut bytes = Vec::new();
+    encode_value(&canonical, &mut bytes)?;
+    Ok((identity, bytes))
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("v1:sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
 fn encode_value(value: &Value, bytes: &mut Vec<u8>) -> Result<(), AdmissionError> {
@@ -251,7 +278,7 @@ pub fn fingerprint(value: &Value) -> Result<String, AdmissionError> {
     // Web discovery owns seeds and filters; fetched pages own content targets.
     // Select their schema once, never retry a different schema after refusal.
     let encoded = match value["operationKind"].as_str() {
-        Some("visibility") => encode::<VisibilityIdentity>(value)?,
+        Some("visibility") => encoded_identity::<VisibilityIdentity>(value)?,
         Some("web_capture") if value.get("target").is_none() => {
             let web: WebIdentity = serde_json::from_value(value.clone())?;
             let settings = crate::shared::web::ingest::validate_web_run_settings(
@@ -281,17 +308,17 @@ pub fn fingerprint(value: &Value) -> Result<String, AdmissionError> {
                 &web.materialization_allow_patterns,
                 &web.materialization_block_patterns,
             )?;
-            encode::<WebIdentity>(value)?
+            encoded_identity::<WebIdentity>(value)?
         }
         Some(
             "upload" | "append" | "replace" | "edit" | "reprocess" | "delete" | "connector_sync"
             | "web_capture",
-        ) => encode::<ContentIdentity>(value)?,
+        ) => encoded_content_identity(value)?.1,
         _ => {
             return Err(AdmissionError::InvariantViolation("unknown admission identity operation"));
         }
     };
-    Ok(format!("v1:sha256:{}", hex::encode(Sha256::digest(encoded))))
+    Ok(digest(&encoded))
 }
 
 /// Verifies that the fingerprint is the digest of the complete identity.
@@ -303,6 +330,43 @@ pub fn verify_fingerprint(value: &Value, expected: &str) -> Result<(), Admission
         return Err(AdmissionError::InvariantViolation("admission fingerprint mismatch"));
     }
     Ok(())
+}
+
+/// The plan a stored content mutation proves, together with the fingerprint
+/// that proves the stored identity itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionAdmissionEvidence {
+    pub request_fingerprint: String,
+    pub enrichment_scope: Option<EnrichmentScope>,
+}
+
+/// Returns the recorded plan only for a canonically encoded `replace` mutation
+/// whose identity names the expected workspace and library, targets an existing
+/// document, carries revision data, and matches its non-empty fingerprint.
+///
+/// `None` means "no evidence" and callers must omit the admission rather than
+/// infer one. An absent `enrichmentScope` key stays `None`.
+pub fn verified_revision_admission(
+    identity: Option<&Value>,
+    stored_fingerprint: Option<&str>,
+    workspace_id: Uuid,
+    library_id: Uuid,
+) -> Option<RevisionAdmissionEvidence> {
+    let stored_fingerprint = stored_fingerprint.filter(|value| !value.is_empty())?;
+    let (identity, encoded) = encoded_content_identity(identity?).ok()?;
+    if digest(&encoded) != stored_fingerprint
+        || identity.operation_kind != "replace"
+        || identity.workspace_id != workspace_id
+        || identity.library_id != library_id
+        || !matches!(identity.target, TargetIdentity::Existing { .. })
+        || identity.revision.is_none()
+    {
+        return None;
+    }
+    Some(RevisionAdmissionEvidence {
+        request_fingerprint: stored_fingerprint.to_owned(),
+        enrichment_scope: identity.enrichment_scope,
+    })
 }
 
 #[cfg(test)]
@@ -461,9 +525,51 @@ mod enrichment_scope_identity_tests {
         }
     }
 
+    fn replace_request(scope: Option<EnrichmentScope>) -> ContentAdmissionRequest {
+        let mut request = request(scope);
+        request.revision =
+            Some(crate::infra::repositories::admission_repository::RevisionAdmission {
+                content_source_kind: "replace".to_owned(),
+                replacement: ReplacementIdentity {
+                    checksum: format!("sha256:{}", "a".repeat(64)),
+                    byte_size: 14,
+                    mime_type: "text/plain".to_owned(),
+                    file_name: "generic.txt".to_owned(),
+                    title: Some("Example".to_owned()),
+                    language_code: None,
+                    source_uri: None,
+                    document_hint: None,
+                },
+                visibility_intent_id: None,
+                base_revision_id: None,
+                storage_key: None,
+            });
+        request
+    }
+
+    fn verified(identity: &Value, fingerprint: &str) -> Option<RevisionAdmissionEvidence> {
+        verified_revision_admission(
+            Some(identity),
+            Some(fingerprint),
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+        )
+    }
+
+    fn replace_identity(scope: Option<EnrichmentScope>) -> Value {
+        content_request_identity(&replace_request(scope), None)
+    }
+
+    fn changed_identity(change: impl FnOnce(&mut Value)) -> (Value, String) {
+        let mut identity = replace_identity(None);
+        change(&mut identity);
+        let fingerprint = fingerprint(&identity).expect("changed identity must stay canonical");
+        (identity, fingerprint)
+    }
+
     #[test]
     fn an_absent_scope_keeps_the_previous_identity_bytes() {
-        let legacy = content_request_identity(&request(None));
+        let legacy = content_request_identity(&request(None), None);
         assert!(
             legacy.get("enrichmentScope").is_none(),
             "a request that never asked for a scope must not gain a key",
@@ -479,26 +585,164 @@ mod enrichment_scope_identity_tests {
             file_name: Some("note.md".to_owned()),
             parent_external_key: None,
         };
-        let identity = content_request_identity(&request);
+        let identity = content_request_identity(&request, None);
         assert_eq!(identity["enrichmentScope"], serde_json::json!("text_and_embedding"));
         assert_eq!(identity["target"]["kind"], serde_json::json!("new"));
 
         let mut plain = request.clone();
         plain.enrichment_scope = None;
         assert!(
-            content_request_identity(&plain).get("enrichmentScope").is_none(),
+            content_request_identity(&plain, None).get("enrichmentScope").is_none(),
             "a create without the field keeps its previous identity bytes",
         );
     }
 
     #[test]
     fn a_bounded_plan_changes_the_request_identity() {
-        let legacy = content_request_identity(&request(None));
-        let bounded = content_request_identity(&request(Some(EnrichmentScope::TextAndEmbedding)));
+        let legacy = content_request_identity(&request(None), None);
+        let bounded =
+            content_request_identity(&request(Some(EnrichmentScope::TextAndEmbedding)), None);
         assert_ne!(
             legacy, bounded,
             "the requested plan is part of the identity the fingerprint is taken from",
         );
         assert_eq!(bounded["enrichmentScope"], serde_json::json!("text_and_embedding"));
+    }
+
+    #[test]
+    fn a_pending_intent_condition_is_optional_and_bound_into_the_identity() {
+        let mut request = replace_request(None);
+        request.revision.as_mut().unwrap().visibility_intent_id = Some(Uuid::from_u128(8));
+        let legacy = content_request_identity(&request, None);
+        assert!(
+            legacy.get("pendingIntentOperationId").is_none(),
+            "an ordinary replace must not gain a new identity key",
+        );
+        let operation_id = Uuid::from_u128(9);
+        let conditional = content_request_identity(&request, Some(operation_id));
+        assert_eq!(conditional["pendingIntentOperationId"], serde_json::json!(operation_id));
+        let digest = fingerprint(&conditional).unwrap();
+        assert_ne!(digest, fingerprint(&legacy).unwrap());
+        assert!(verified(&conditional, &digest).is_some());
+        assert!(verified(&legacy, &digest).is_none());
+    }
+
+    #[test]
+    fn verified_revision_admission_keeps_absent_and_explicit_full_apart() {
+        let legacy = replace_identity(None);
+        let legacy_fingerprint = fingerprint(&legacy).expect("identity is canonical");
+        let evidence = verified(&legacy, &legacy_fingerprint).expect("matching proof");
+        assert_eq!(evidence.enrichment_scope, None);
+        assert_eq!(evidence.request_fingerprint, legacy_fingerprint);
+
+        let explicit = replace_identity(Some(EnrichmentScope::Full));
+        let explicit_fingerprint = fingerprint(&explicit).expect("identity is canonical");
+        let evidence = verified(&explicit, &explicit_fingerprint).expect("matching proof");
+        assert_eq!(evidence.enrichment_scope, Some(EnrichmentScope::Full));
+
+        let bounded = replace_identity(Some(EnrichmentScope::TextAndEmbedding));
+        let bounded_fingerprint = fingerprint(&bounded).expect("identity is canonical");
+        let evidence = verified(&bounded, &bounded_fingerprint).expect("matching proof");
+        assert_eq!(evidence.enrichment_scope, Some(EnrichmentScope::TextAndEmbedding));
+    }
+
+    #[test]
+    fn verified_revision_admission_refuses_missing_or_mismatched_proof() {
+        let identity = replace_identity(None);
+        let matching = fingerprint(&identity).expect("identity is canonical");
+        assert!(
+            verified_revision_admission(
+                None,
+                Some(&matching),
+                Uuid::from_u128(1),
+                Uuid::from_u128(2)
+            )
+            .is_none()
+        );
+        assert!(
+            verified_revision_admission(
+                Some(&identity),
+                None,
+                Uuid::from_u128(1),
+                Uuid::from_u128(2)
+            )
+            .is_none()
+        );
+        assert!(
+            verified_revision_admission(
+                Some(&identity),
+                Some(""),
+                Uuid::from_u128(1),
+                Uuid::from_u128(2)
+            )
+            .is_none()
+        );
+        assert!(verified(&identity, "v1:sha256:bad").is_none());
+    }
+
+    #[test]
+    fn verified_revision_admission_requires_operation_kind_replace() {
+        let (identity, matching) =
+            changed_identity(|value| value["operationKind"] = serde_json::json!("upload"));
+        assert!(verified(&identity, &matching).is_none());
+    }
+
+    #[test]
+    fn verified_revision_admission_requires_the_expected_workspace() {
+        let (identity, matching) =
+            changed_identity(|value| value["workspaceId"] = serde_json::json!(Uuid::from_u128(9)));
+        assert!(verified(&identity, &matching).is_none());
+    }
+
+    #[test]
+    fn verified_revision_admission_requires_the_expected_library() {
+        let (identity, matching) =
+            changed_identity(|value| value["libraryId"] = serde_json::json!(Uuid::from_u128(9)));
+        assert!(verified(&identity, &matching).is_none());
+    }
+
+    #[test]
+    fn verified_revision_admission_requires_an_existing_target() {
+        let (identity, matching) = changed_identity(|value| {
+            value["target"] = serde_json::json!({
+                "kind": "new",
+                "externalKey": null,
+                "fileName": "generic.txt",
+                "parentExternalKey": null,
+            });
+        });
+        assert!(verified(&identity, &matching).is_none());
+    }
+
+    #[test]
+    fn verified_revision_admission_requires_revision_data() {
+        let (identity, matching) = changed_identity(|value| value["revision"] = Value::Null);
+        assert!(verified(&identity, &matching).is_none());
+    }
+
+    #[test]
+    fn verified_revision_admission_rejects_a_matching_visibility_identity() {
+        let visibility = serde_json::json!({
+            "workspaceId": Uuid::from_u128(1),
+            "libraryId": Uuid::from_u128(2),
+            "documentId": Uuid::from_u128(4),
+            "requestedByPrincipalId": null,
+            "requestSurface": "rest",
+            "operationKind": "visibility",
+            "sourceIdentity": "opaque",
+            "materializationToken": null,
+            "replacement": {
+                "checksum": format!("sha256:{}", "a".repeat(64)),
+                "byteSize": 14,
+                "mimeType": "text/plain",
+                "fileName": "generic.txt",
+                "title": "Example",
+                "languageCode": null,
+                "sourceUri": null,
+                "documentHint": null,
+            },
+        });
+        let matching = fingerprint(&visibility).expect("visibility identity is canonical");
+        assert!(verified(&visibility, &matching).is_none());
     }
 }

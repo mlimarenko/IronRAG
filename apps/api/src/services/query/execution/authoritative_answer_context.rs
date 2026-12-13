@@ -334,7 +334,7 @@ async fn primary_chunks_without_bundle(
         return Ok(aggregate_chunks);
     }
     let ranked_document_ids = ranked_document_ids_from_chunks(fallback_chunks);
-    augment_with_source_coverage_chunks(
+    augment_source_coverage_bounded(
         SourceCoverageInputs {
             state,
             question,
@@ -347,6 +347,32 @@ async fn primary_chunks_without_bundle(
         fallback_chunks.to_vec(),
     )
     .await
+}
+
+/// Source coverage is optional enrichment: primary chunks are already selected.
+/// Bound its per-revision reads so a slow library cannot hold the answer behind
+/// an ingest burst; on timeout the primary chunks remain.
+async fn augment_source_coverage_bounded(
+    inputs: SourceCoverageInputs<'_>,
+    chunks: Vec<RuntimeMatchedChunk>,
+) -> anyhow::Result<Vec<RuntimeMatchedChunk>> {
+    const SOURCE_COVERAGE_TIMEOUT_MS: u64 = 1_000;
+    let primary_chunks = chunks.clone();
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(SOURCE_COVERAGE_TIMEOUT_MS),
+        augment_with_source_coverage_chunks(inputs, chunks),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = SOURCE_COVERAGE_TIMEOUT_MS,
+                "skipping slow source coverage enrichment"
+            );
+            Ok(primary_chunks)
+        }
+    }
 }
 
 async fn load_primary_bundle_chunks(
@@ -395,7 +421,7 @@ async fn load_primary_bundle_chunks(
             return Ok(Vec::new());
         }
         let fallback_document_ids = ranked_document_ids_from_chunks(fallback_chunks);
-        return augment_with_source_coverage_chunks(
+        return augment_source_coverage_bounded(
             SourceCoverageInputs {
                 state,
                 question,
@@ -418,7 +444,7 @@ async fn load_primary_bundle_chunks(
         chunks,
     )
     .await?;
-    chunks = augment_with_source_coverage_chunks(
+    chunks = augment_source_coverage_bounded(
         SourceCoverageInputs {
             state,
             question,

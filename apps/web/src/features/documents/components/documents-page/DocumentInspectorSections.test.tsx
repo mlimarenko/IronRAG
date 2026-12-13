@@ -41,7 +41,7 @@ function buildController(
       error: null,
       isLoading: false,
     },
-    saveHint: async () => false,
+    saveHint: async () => null,
     segmentOffset: 0,
     segments: {
       data: {

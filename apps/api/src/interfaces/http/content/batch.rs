@@ -2,17 +2,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{Json, extract::State, http::StatusCode};
-use futures::{future::BoxFuture, stream::StreamExt};
+use futures::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument, Span, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
     app::state::AppState,
-    domains::ops::{ASYNC_OP_STATUS_FAILED, ASYNC_OP_STATUS_READY},
+    domains::{
+        content::EnrichmentScope,
+        ops::{ASYNC_OP_STATUS_FAILED, ASYNC_OP_STATUS_READY, DocumentBatchKind},
+    },
     infra::repositories::{
-        admission_repository, content_document_head_repository, content_document_repository,
-        ingest_repository, ops_repository,
+        admission_repository::AdmissionSource, content_document_head_repository,
+        content_document_repository, content_mutation_repository, ingest_repository,
+        ops_repository,
     },
     interfaces::http::{
         auth::AuthContext,
@@ -39,17 +43,9 @@ mod reprocess;
 use delete::execute_batch_delete;
 use reprocess::execute_batch_reprocess;
 
-/// Configured upper bound on `document_ids.len()` for any batch endpoint.
-///
-/// This is a `DoS` sanity check against an enormous JSON payload, NOT a
-/// product limit on how many documents an operator can rerun. The async
-/// batch-reprocess path schedules work lazily with `buffer_unordered` so
-/// memory usage is bounded by `IRONRAG_BATCH_REPROCESS_PARALLELISM`, not
-/// by the size of the id list.
+/// Request size limit, independent of how many jobs run at once.
 pub(super) const BATCH_MAX_DOCUMENT_IDS: usize = 100_000;
 
-/// Default concurrency for child mutations inside a batch rerun.
-/// Respectful throughput limit — not maximum parallelism.
 const BATCH_REPROCESS_DEFAULT_PARALLELISM: usize = 4;
 
 /// Default concurrency for child mutations inside a batch delete.
@@ -119,13 +115,8 @@ pub struct BatchDocumentOperation {
     pub parallelism: usize,
 }
 
-/// Standard 202 Accepted response for async batch document operations.
-///
-/// The batch is executed on a background task; callers poll
-/// `GET /v1/ops/operations/{batchOperationId}` to observe progress and the
-/// final aggregated status. All child per-document mutations are linked back
-/// to the parent via `parent_async_operation_id`, so child counts can be
-/// aggregated with a single indexed query.
+/// A `202` acknowledges the batch, not its completion. Poll
+/// `GET /v1/ops/operations/{batchOperationId}` for progress and final status.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchDocumentOperationAcceptedResponse {
@@ -141,6 +132,10 @@ pub struct BatchDocumentOperationAcceptedResponse {
     skip_all,
     fields(document_count = request.document_ids.len(), batch_operation_id)
 )]
+/// Delete documents in a batch.
+///
+/// Send 1 to 100,000 document IDs from one library. A `202` accepts the
+/// request. Use `batchOperationId` to check progress and final status.
 #[utoipa::path(
     post,
     path = "/v1/content/documents/batch-delete",
@@ -161,34 +156,26 @@ pub async fn batch_delete_documents(
     let span = tracing::Span::current();
     ensure_batch_document_id_limit(request.document_ids.len())?;
 
-    let document_ids: Vec<Uuid> = request.document_ids.clone();
+    let document_ids = request.document_ids;
     let (workspace_id, library_id) =
         resolve_single_library_for_documents(&auth, &state, &document_ids).await?;
 
+    let total = document_ids.len();
     let parent_operation = state
         .application_services
         .ops
-        .create_async_operation(
+        .create_document_batch_parent(
             &state,
-            CreateAsyncOperationCommand {
-                workspace_id,
-                library_id: Some(library_id),
-                operation_kind: "batch_delete_documents".to_string(),
-                surface_kind: "rest".to_string(),
-                requested_by_principal_id: Some(auth.principal_id),
-                status: "processing".to_string(),
-                subject_kind: "library".to_string(),
-                subject_id: Some(library_id),
-                parent_async_operation_id: None,
-                completed_at: None,
-                failure_code: None,
-            },
+            workspace_id,
+            library_id,
+            auth.principal_id,
+            total,
+            DocumentBatchKind::Delete,
         )
         .await?;
     let parent_id = parent_operation.id;
     span.record("batch_operation_id", parent_id.to_string().as_str());
 
-    let total = document_ids.len();
     let principal_id = auth.principal_id;
     let state_for_task = state.clone();
     let parallelism = batch_delete_parallelism();
@@ -222,6 +209,10 @@ pub async fn batch_delete_documents(
     skip_all,
     fields(document_count = request.document_ids.len(), cancelled_count, failed_count)
 )]
+/// Cancel document processing in a batch.
+///
+/// Send 1 to 100,000 document IDs. Check `success` and `jobsCancelled`
+/// for each document.
 #[utoipa::path(
     post,
     path = "/v1/content/documents/batch-cancel",
@@ -298,9 +289,8 @@ pub async fn batch_cancel_documents(
             // The abort guard is the abnormal-exit finalizer for the parent the
             // detached task created; a caller abort detaches the task, and a
             // runtime abort during shutdown drops it before the normal settle.
-            let mut finalizer = parent_id.map(|parent_id| {
-                fan_out_parent_abort_guard(&state_for_task, parent_id)
-            });
+            let mut finalizer =
+                parent_id.map(|parent_id| fan_out_parent_abort_guard(&state_for_task, parent_id));
 
             let results: Vec<BatchCancelResult> = futures::stream::iter(document_ids)
                 .map(|document_id| {
@@ -449,17 +439,10 @@ async fn cancel_document_jobs(
     }
 }
 
-/// Shared async batch-reprocess handler.
+/// Reprocess documents in a batch.
 ///
-/// Accepts an arbitrary list of documents, creates one **parent** `ops_async_operation`
-/// row immediately, and spawns a background task that admits one child reprocess
-/// mutation per document (linked back to the parent). The handler returns
-/// `202 Accepted` the moment the parent row is persisted — callers poll the
-/// parent operation via `GET /v1/ops/operations/{id}` to observe progress.
-///
-/// This is the shared mechanism for ANY future batch endpoint that needs
-/// to fan out to many per-subject mutations. No dedicated `batch_job` table
-/// exists; the parent/child async-op graph IS the tracking state.
+/// Send 1 to 100,000 document IDs from one library. Poll the batch operation
+/// for the final status. The default reprocessing timeout is one hour.
 #[tracing::instrument(
     level = "info",
     name = "http.batch_reprocess_documents",
@@ -490,38 +473,30 @@ pub async fn batch_reprocess_documents(
     // heterogeneous batches are rejected upfront so the parent async_op
     // can be scoped to a single library/workspace. Per-document authorization
     // is still repeated inside the spawned task for defense-in-depth.
-    let document_ids: Vec<Uuid> = request.document_ids.clone();
+    let document_ids = request.document_ids;
     let (workspace_id, library_id) =
         resolve_single_library_for_documents(&auth, &state, &document_ids).await?;
 
+    let total = document_ids.len();
+    let timeout = batch_reprocess_timeout();
     let parent_operation = state
         .application_services
         .ops
-        .create_async_operation(
+        .create_document_batch_parent(
             &state,
-            CreateAsyncOperationCommand {
-                workspace_id,
-                library_id: Some(library_id),
-                operation_kind: "batch_reprocess_documents".to_string(),
-                surface_kind: "rest".to_string(),
-                requested_by_principal_id: Some(auth.principal_id),
-                status: "processing".to_string(),
-                subject_kind: "library".to_string(),
-                subject_id: Some(library_id),
-                parent_async_operation_id: None,
-                completed_at: None,
-                failure_code: None,
-            },
+            workspace_id,
+            library_id,
+            auth.principal_id,
+            total,
+            DocumentBatchKind::Reprocess { timeout },
         )
         .await?;
     let parent_id = parent_operation.id;
     span.record("batch_operation_id", parent_id.to_string().as_str());
 
-    let total = document_ids.len();
     let principal_id = auth.principal_id;
     let state_for_task = state.clone();
     let parallelism = batch_reprocess_parallelism();
-    let timeout = batch_reprocess_timeout();
 
     spawn_batch_reprocess_worker(
         state_for_task,
@@ -736,15 +711,137 @@ async fn resolve_single_library_for_documents(
     }
 }
 
-/// Retry unit of work for a single document.
-///
-/// Used by BOTH the single-document `/content/documents/{id}/reprocess`
-/// endpoint and the batch-reprocess fan-out. `parent_id` is `Some` only
-/// when the retry is a child of a batch parent `async_operation`; for
-/// direct single-document retries it stays `None`.
-///
-/// Reprocess only the current readable revision. A document without one must
-/// be materialized by its source rather than by replaying historical bytes.
+struct ReprocessAdmissionContext {
+    parent_id: Option<Uuid>,
+    principal_id: Uuid,
+    idempotency_key: Option<String>,
+}
+
+impl ReprocessAdmissionContext {
+    fn into_command(
+        self,
+        document: &content_document_repository::ContentDocumentRow,
+        revision: RevisionAdmission,
+        enrichment_scope: Option<EnrichmentScope>,
+    ) -> AdmitMutationCommand {
+        let operation_kind =
+            if revision.visibility_intent_id.is_some() { "replace" } else { "reprocess" };
+        AdmitMutationCommand {
+            workspace_id: document.workspace_id,
+            library_id: document.library_id,
+            document_id: document.id,
+            operation_kind: operation_kind.to_owned(),
+            idempotency_key: self.idempotency_key,
+            requested_by_principal_id: Some(self.principal_id),
+            request_surface: "rest".to_owned(),
+            source_identity: None,
+            revision: Some(revision),
+            parent_async_operation_id: self.parent_id,
+            enrichment_scope,
+        }
+    }
+}
+
+async fn load_visibility_intent_replacement(
+    state: &AppState,
+    intent_id: Uuid,
+) -> Result<ironrag_contracts::documents::ReplacementIdentity, ApiError> {
+    let item = content_mutation_repository::get_mutation_item_by_id(
+        &state.persistence.postgres,
+        intent_id,
+    )
+    .await
+    .map_err(|error| ApiError::internal_with_log(error, "visibility intent item lookup failed"))?
+    .ok_or_else(|| {
+        ApiError::VisibilityBindingConflict(
+            "visibility intent no longer names an admission item".to_owned(),
+        )
+    })?;
+    let request_identity = sqlx::query_scalar::<_, serde_json::Value>(
+        "select request_identity from content_mutation where id = $1",
+    )
+    .bind(item.mutation_id)
+    .fetch_optional(&state.persistence.postgres)
+    .await
+    .map_err(|error| {
+        ApiError::internal_with_log(error, "visibility intent identity lookup failed")
+    })?
+    .ok_or_else(|| {
+        ApiError::VisibilityBindingConflict(
+            "visibility intent admission record is missing".to_owned(),
+        )
+    })?;
+    let replacement = request_identity.get("replacement").cloned().ok_or_else(|| {
+        ApiError::VisibilityBindingConflict(
+            "visibility intent has no immutable replacement identity".to_owned(),
+        )
+    })?;
+    serde_json::from_value(replacement).map_err(|error| {
+        ApiError::internal_with_log(error, "visibility intent replacement identity is malformed")
+    })
+}
+
+async fn bind_reprocess_visibility(
+    state: &AppState,
+    intent_id: Uuid,
+    metadata: &mut RevisionAdmission,
+) -> Result<(), ApiError> {
+    let expected = load_visibility_intent_replacement(state, intent_id).await?;
+    let matches = if metadata.base_revision_id.is_some() {
+        metadata
+            .replacement
+            .clone()
+            .normalize()
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?
+            == expected
+    } else {
+        // A suppressed revision can have derived display metadata. The
+        // already-recorded intent supplies the descriptor for matching bytes.
+        metadata.replacement.checksum == expected.checksum
+            && metadata.replacement.byte_size == expected.byte_size
+    };
+    if !matches {
+        return Err(ApiError::VisibilityBindingConflict(
+            "stored source does not match the visibility intent".to_owned(),
+        ));
+    }
+    let storage_key = metadata.storage_key.as_deref().ok_or_else(reprocess_source_unavailable)?;
+    state
+        .content_storage
+        .read_verified_revision_source(storage_key, &expected.checksum, expected.byte_size)
+        .await
+        .map_err(|_| reprocess_source_unavailable())?;
+    metadata.replacement = expected;
+    metadata.visibility_intent_id = Some(intent_id);
+    Ok(())
+}
+
+fn reprocess_source_unavailable() -> ApiError {
+    ApiError::service_unavailable(
+        "stored source unavailable; connector resync required",
+        "source_unavailable",
+    )
+}
+
+async fn admit_stored_reprocess(
+    state: &AppState,
+    command: AdmitMutationCommand,
+    staged_blob_guard: Option<PersistedRevisionSourceGuard>,
+    observed_retry: Option<Uuid>,
+) -> Result<ContentMutationAdmission, ApiError> {
+    let source = observed_retry.map_or(AdmissionSource::Direct, |observed_mutation_id| {
+        AdmissionSource::Retry { observed_mutation_id }
+    });
+    let admission =
+        state.application_services.content.admit_revision_mutation(state, command, source).await?;
+    if let Some(mut guard) = staged_blob_guard {
+        guard.disarm();
+    }
+    Ok(admission)
+}
+
+/// Reprocess the readable revision or an existing stored source. Only batch
+/// children have a parent operation.
 pub async fn reprocess_single_document(
     state: &AppState,
     parent_id: Option<Uuid>,
@@ -752,52 +849,7 @@ pub async fn reprocess_single_document(
     idempotency_key: Option<String>,
     document_id: Uuid,
 ) -> Result<ContentMutationAdmission, ApiError> {
-    reprocess_single_document_with_hook(
-        state,
-        document_id,
-        ReprocessAdmissionContext { parent_id, principal_id, idempotency_key },
-        None,
-    )
-    .await
-}
-
-/// Test seam: as [`reprocess_single_document`], but pauses after
-/// `force_reset_inflight_for_retry`'s first commit and before its reconcile, so
-/// a test can abort the caller inside the non-terminal window deterministically.
-#[cfg(feature = "test-support")]
-pub async fn reprocess_single_document_after_reset_cancel_for_test<F>(
-    state: &AppState,
-    parent_id: Option<Uuid>,
-    principal_id: Uuid,
-    idempotency_key: Option<String>,
-    document_id: Uuid,
-    after_reset_cancel: F,
-) -> Result<ContentMutationAdmission, ApiError>
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    reprocess_single_document_with_hook(
-        state,
-        document_id,
-        ReprocessAdmissionContext { parent_id, principal_id, idempotency_key },
-        Some(Box::pin(after_reset_cancel)),
-    )
-    .await
-}
-
-struct ReprocessAdmissionContext {
-    parent_id: Option<Uuid>,
-    principal_id: Uuid,
-    idempotency_key: Option<String>,
-}
-
-async fn reprocess_single_document_with_hook(
-    state: &AppState,
-    document_id: Uuid,
-    admission: ReprocessAdmissionContext,
-    after_reset_cancel: Option<BoxFuture<'static, ()>>,
-) -> Result<ContentMutationAdmission, ApiError> {
-    let ReprocessAdmissionContext { parent_id, principal_id, idempotency_key } = admission;
+    let admission = ReprocessAdmissionContext { parent_id, principal_id, idempotency_key };
     let document =
         content_document_repository::get_document_by_id(&state.persistence.postgres, document_id)
             .await
@@ -814,44 +866,59 @@ async fn reprocess_single_document_with_hook(
 
     let active_revision =
         state.application_services.content.get_current_revision(state, document_id).await?;
-    let Some(active_revision) = active_revision else {
-        let head = content_document_head_repository::get_document_head(
-            &state.persistence.postgres,
-            document_id,
+    let head = content_document_head_repository::get_document_head(
+        &state.persistence.postgres,
+        document_id,
+    )
+    .await
+    .map_err(|error| ApiError::internal_with_log(error, "internal"))?
+    .ok_or_else(|| {
+        ApiError::internal_with_log(
+            format!("document {document_id} has no content head"),
+            "content admission head integrity failure",
         )
-        .await
-        .map_err(|error| ApiError::internal_with_log(error, "internal"))?
-        .ok_or_else(|| {
-            ApiError::internal_with_log(
-                format!("document {document_id} has no content head"),
-                "content admission head integrity failure",
-            )
-        })?;
-        if admission_repository::unbound_visibility_intent_required(
-            head.visibility_intent_id,
-            None,
-            "reprocess",
-            false,
-        ) {
+    })?;
+    let Some(active_revision) = active_revision else {
+        // A single reprocess cannot adopt an independent visibility intent; only
+        // the bounded batch repair may bind the head's existing obligation.
+        if head.visibility_intent_id.is_some() && admission.parent_id.is_none() {
             return Err(ApiError::VisibilityIntentRequired(format!(
                 "document {document_id} requires a visibility intent"
             )));
         }
-        return Err(ApiError::BadRequest(
-            "document has no current readable revision; materialize it from its source".to_string(),
-        ));
+        for revision in
+            state.application_services.content.list_stored_revisions(state, document_id).await?
+        {
+            let Some(resolved) = state
+                .application_services
+                .content
+                .resolve_reprocess_revision_source(state, &revision)
+                .await?
+            else {
+                continue;
+            };
+            let mut metadata = build_reprocess_revision_metadata(&revision, resolved.source);
+            if let Some(intent_id) = head.visibility_intent_id {
+                bind_reprocess_visibility(state, intent_id, &mut metadata).await?;
+            }
+            // Publish the permitted text and vectors first. Graph repair can
+            // enrich the readable revision without holding this worker slot.
+            let command = admission.into_command(
+                &document,
+                metadata,
+                Some(EnrichmentScope::TextAndEmbedding),
+            );
+            return admit_stored_reprocess(state, command, resolved.guard, None).await;
+        }
+        return Err(reprocess_source_unavailable());
     };
 
-    // Web-captured documents: retry means "go back to the site and pull the
-    // current version", not "re-parse the same captured bytes". We re-fetch
-    // the `source_uri`, persist a fresh snapshot under a new storage_key, and
-    // build the reprocess metadata around the new blob.
-    // A derived reprocess source may have just written a new blob, and the web
-    // refetch path writes one too; keep each compensating guard alive until
-    // `admit_mutation` below commits a revision that references it. The guard
-    // owns the per-library storage lock through that commit.
+    // Unprotected web retries fetch the current page. A protected retry
+    // processes the approved bytes; changing content needs a new intent.
     let staged_blob_guard: Option<PersistedRevisionSourceGuard>;
-    let mut reprocess_metadata = if active_revision.content_source_kind == "web_page" {
+    let mut reprocess_metadata = if active_revision.content_source_kind == "web_page"
+        && head.visibility_intent_id.is_none()
+    {
         let source_uri = active_revision.source_uri.as_deref().ok_or_else(|| {
             ApiError::BadRequest("web-captured document has no source_uri to re-fetch".to_string())
         })?;
@@ -868,183 +935,42 @@ async fn reprocess_single_document_with_hook(
             .content
             .resolve_reprocess_revision_source(state, &active_revision)
             .await?;
-        let Some(resolved) = resolved else {
-            return Err(ApiError::BadRequest(
-                "document has no stored source to reprocess".to_string(),
-            ));
-        };
+        let resolved = resolved.ok_or_else(reprocess_source_unavailable)?;
         staged_blob_guard = resolved.guard;
         build_reprocess_revision_metadata(&active_revision, resolved.source)
     };
     // Admission rechecks this base against the current revision under the
     // document lock, including a visibility intent arriving after the read.
     reprocess_metadata.base_revision_id = Some(active_revision.id);
+    if let Some(intent_id) = head.visibility_intent_id {
+        if head.active_revision_id != Some(active_revision.id)
+            || head.readable_revision_id != Some(active_revision.id)
+        {
+            return Err(ApiError::VisibilityIntentSuperseded(
+                "the published revision changed before retry admission".to_owned(),
+            ));
+        }
+        bind_reprocess_visibility(state, intent_id, &mut reprocess_metadata).await?;
+        // Admission checks the current intent and base together. Do not cancel
+        // a connector replacement that arrived while preparing this retry.
+        let command = admission.into_command(&document, reprocess_metadata, None);
+        return admit_stored_reprocess(state, command, staged_blob_guard, None).await;
+    }
 
-    // IRG-203 SITE-2: the reset+admit sequence commits across several awaits
-    // (`cancel_jobs_for_document`, then the mutation reconciliation, then
-    // admission). Run in the caller future, a client disconnect between those
-    // awaits cancelled it and left the head mutation `accepted|running` with its
-    // jobs already `canceled` — a non-terminal leftover. Detach it; awaiting the
-    // handle keeps the reply shape, while an abort detaches the work so it
-    // reaches a terminal state.
-    let state_for_task = state.clone();
-    let workspace_id = document.workspace_id;
-    let library_id = document.library_id;
-    let span = tracing::Span::current();
+    let command = admission.into_command(&document, reprocess_metadata, None);
+    let Some(mutation_id) = head.latest_mutation_id else {
+        return admit_stored_reprocess(state, command, staged_blob_guard, None).await;
+    };
+    // A disconnected caller must not interrupt a requested replacement.
+    let state = state.clone();
     spawn_detached_awaited(
-        Box::pin(run_reset_and_admit(ResetAndAdmitInput {
-            state: state_for_task,
-            parent_id,
-            principal_id,
-            idempotency_key,
-            document_id,
-            workspace_id,
-            library_id,
-            reprocess_metadata,
-            staged_blob_guard,
-            after_reset_cancel,
-        })),
-        span,
+        async move {
+            admit_stored_reprocess(&state, command, staged_blob_guard, Some(mutation_id)).await
+        },
+        tracing::Span::current(),
     )
     .await
-    .map_err(|join_error| {
-        // A `JoinError` means the detached task panicked or the runtime aborted
-        // it, never that this caller was dropped: the latter detaches it.
-        tracing::error!(
-            %document_id,
-            error = %join_error,
-            "detached reprocess reset+admit task did not join"
-        );
-        ApiError::internal_with_log(join_error, "detached reprocess reset+admit task join failed")
-    })?
-}
-
-/// Runs the reset+admit half of a reprocess inside the detached task.
-///
-/// The [`DetachedFinalizerGuard`] is the abnormal-exit finalizer: if this task
-/// unwinds before admission completes — a panic, or the runtime aborting it
-/// during shutdown — the guard best-effort re-runs `force_reset_inflight_for_retry`
-/// so a leased/accepted mutation cannot survive. It is disarmed the instant
-/// admission returns, with no await in between, so the normal success path never
-/// triggers it.
-/// Inputs for the detached reprocess reset+admit task.
-///
-/// Grouping them keeps the ten positional arguments from being swapped at the
-/// single call site and lets the task carry one payload.
-struct ResetAndAdmitInput {
-    state: AppState,
-    parent_id: Option<Uuid>,
-    principal_id: Uuid,
-    idempotency_key: Option<String>,
-    document_id: Uuid,
-    workspace_id: Uuid,
-    library_id: Uuid,
-    reprocess_metadata: RevisionAdmission,
-    staged_blob_guard: Option<PersistedRevisionSourceGuard>,
-    after_reset_cancel: Option<BoxFuture<'static, ()>>,
-}
-
-async fn run_reset_and_admit(
-    input: ResetAndAdmitInput,
-) -> Result<ContentMutationAdmission, ApiError> {
-    let ResetAndAdmitInput {
-        state,
-        parent_id,
-        principal_id,
-        idempotency_key,
-        document_id,
-        workspace_id,
-        library_id,
-        reprocess_metadata,
-        staged_blob_guard,
-        after_reset_cancel,
-    } = input;
-    let mut finalizer = DetachedFinalizerGuard::new({
-        let state = state.clone();
-        move || {
-            // Abnormal exit (panic, or the runtime aborting this detached task
-            // during shutdown) before admission completes. `parent_id` is the
-            // batch parent when this retry is a child; the child async operation
-            // is only created inside `admit_mutation`, so the document id and
-            // this parent id are the only identifiers available this early.
-            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                warn!(
-                    %document_id,
-                    parent_operation_id = ?parent_id,
-                    "reprocess reset+admit aborted with no runtime to finalize; the stale-lease reaper will recover it",
-                );
-                return;
-            };
-            runtime.spawn(async move {
-                match state
-                    .application_services
-                    .content
-                    .force_reset_inflight_for_retry(&state, document_id)
-                    .await
-                {
-                    Ok(()) => warn!(
-                        %document_id,
-                        parent_operation_id = ?parent_id,
-                        "reprocess reset+admit task exited early; the abort guard re-ran the reset",
-                    ),
-                    Err(error) => error!(
-                        %document_id,
-                        parent_operation_id = ?parent_id,
-                        error = %error,
-                        "reprocess reset+admit abort guard failed to re-run the reset; the stale-lease reaper must recover it",
-                    ),
-                }
-            });
-        }
-    });
-
-    // Force-cancel any inflight ingest for this document before admitting a
-    // new reprocess mutation. See single-document reprocess handler for the
-    // reasoning — a stalled mutation would otherwise raise
-    // `ConflictingMutation` and the child count would lie to the operator.
-    state
-        .application_services
-        .content
-        .force_reset_inflight_for_retry_inner(&state, document_id, async move {
-            if let Some(after_reset_cancel) = after_reset_cancel {
-                after_reset_cancel.await;
-            }
-        })
-        .await?;
-
-    let admission = state
-        .application_services
-        .content
-        .admit_mutation(
-            &state,
-            AdmitMutationCommand {
-                workspace_id,
-                library_id,
-                document_id,
-                operation_kind: "reprocess".to_string(),
-                idempotency_key,
-                requested_by_principal_id: Some(principal_id),
-                request_surface: "rest".to_string(),
-                source_identity: None,
-                revision: Some(reprocess_metadata),
-                parent_async_operation_id: parent_id,
-                enrichment_scope: None,
-            },
-        )
-        .await?;
-    // IRG-203 D8: disarm the abnormal-exit finalizer as the FIRST instruction
-    // after the admission commit returns. `admit_mutation` above is the commit;
-    // there is no `.await` between its `?` and this call, so the task cannot be
-    // aborted in a window that would re-run the reset against the mutation just
-    // committed. The staged-blob guard is disarmed immediately after, likewise
-    // without an intervening await. On the error path the `?` returns with the
-    // finalizer still armed, so the guard runs as intended.
-    finalizer.disarm();
-    // Admission committed a revision that references the staged blob.
-    if let Some(mut guard) = staged_blob_guard {
-        guard.disarm();
-    }
-    Ok(admission)
+    .map_err(|error| ApiError::internal_with_log(error, "detached reprocess task failed"))?
 }
 
 #[cfg(test)]

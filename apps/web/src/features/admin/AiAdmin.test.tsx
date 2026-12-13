@@ -3,7 +3,9 @@ import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ApiError } from '@/shared/api'
 import i18n from '@/shared/i18n'
+import { chooseOption } from '@/shared/test/chooseOption'
 import type { AIAccount, AIProvider } from '@/shared/types'
 import AiAdmin from './AiAdmin'
 import { AccountsSection } from './ai/AccountsSection'
@@ -154,11 +156,13 @@ const mutations = {
 }
 const accountDetail: {
   data: AIAccount | undefined
+  refetch: ReturnType<typeof vi.fn>
   isPending: boolean
   isFetching: boolean
   isError: boolean
 } = {
   data: libraryAccount,
+  refetch: vi.fn(),
   isPending: false,
   isFetching: false,
   isError: false,
@@ -224,7 +228,7 @@ async function expectAccountEditorToStayBlockedWhileLoading() {
   await user.click(screen.getByRole('button', { name: `Edit: ${libraryAccount.label}` }))
   const dialog = screen.getByRole('dialog', { name: 'Edit account' })
 
-  expect(within(dialog).getByText('Loading...')).toBeInTheDocument()
+  expect(within(dialog).getByRole('status')).toHaveTextContent('Loading')
   expect(within(dialog).queryByLabelText('Label')).not.toBeInTheDocument()
   expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
   fireEvent.submit(dialog.querySelector('form') as HTMLFormElement)
@@ -434,9 +438,10 @@ describe('AiAdmin scoped accounts', () => {
     const binding = screen.getByRole('listitem', { name: 'Document Understanding' })
     await user.click(within(binding).getByRole('button', { name: 'Set up' }))
     const dialog = await screen.findByRole('dialog')
-    await user.selectOptions(
-      within(dialog).getAllByRole('combobox')[0] as HTMLElement,
-      instanceAccount.id,
+    await chooseOption(
+      user,
+      within(dialog).getByRole('combobox', { name: 'Account' }),
+      `${instanceAccount.label} · Instance`,
     )
 
     const row = await screen.findByRole('row', { name: /vendor\/priced/ })
@@ -516,11 +521,12 @@ describe('AiAdmin scoped accounts', () => {
     const user = userEvent.setup()
     const router = renderPage('accounts')
 
-    await user.click(screen.getByRole('button', { name: 'Instance' }))
+    const scope = screen.getByRole('combobox', { name: 'Scope' })
+    await chooseOption(user, scope, 'Instance')
     expect(router.state.location.search).toContain('scope=instance')
-    await user.click(screen.getByRole('button', { name: 'Workspace One' }))
+    await chooseOption(user, scope, 'Workspace: Workspace One')
     expect(router.state.location.search).toContain('scope=workspace')
-    await user.click(screen.getByRole('button', { name: 'Library One' }))
+    await chooseOption(user, scope, 'Library: Library One')
     expect(router.state.location.search).toContain('scope=library')
 
     // The section strip is a tablist, so a screen reader announces which
@@ -557,8 +563,15 @@ describe('AiAdmin scoped accounts', () => {
 
     await user.click(screen.getByRole('button', { name: 'Add account' }))
     const dialog = screen.getByRole('dialog', { name: 'Add account' })
-    await user.selectOptions(within(dialog).getByLabelText('Provider'), provider.id)
-    await user.type(within(dialog).getByLabelText('Label'), 'Synthetic library account')
+    await chooseOption(
+      user,
+      within(dialog).getByRole('combobox', { name: 'Provider' }),
+      provider.displayName,
+    )
+    await user.type(
+      within(dialog).getByRole('textbox', { name: 'Label' }),
+      'Synthetic library account',
+    )
     await user.type(within(dialog).getByPlaceholderText('Provider token'), 'synthetic-token')
 
     const baseUrl = within(dialog).getByLabelText(/^Base URL/)
@@ -592,13 +605,14 @@ describe('AiAdmin scoped accounts', () => {
 
     await user.click(screen.getByRole('button', { name: `Edit: ${libraryAccount.label}` }))
     const dialog = screen.getByRole('dialog', { name: 'Edit account' })
-    expect(within(dialog).getByLabelText('Provider')).toBeDisabled()
+    expect(within(dialog).getByRole('combobox', { name: 'Provider' })).toBeDisabled()
     expect(within(dialog).getByPlaceholderText('Leave blank to keep current secret')).toHaveValue(
       '',
     )
-    await user.clear(within(dialog).getByLabelText('Label'))
-    await user.type(within(dialog).getByLabelText('Label'), 'Renamed local account')
-    await user.selectOptions(within(dialog).getByLabelText('Status'), 'invalid')
+    const label = within(dialog).getByRole('textbox', { name: 'Label' })
+    await user.clear(label)
+    await user.type(label, 'Renamed local account')
+    await chooseOption(user, within(dialog).getByLabelText('Status'), 'invalid')
     await user.click(within(dialog).getByRole('button', { name: 'Save' }))
 
     expect(mutations.accountUpdate.mutateAsync).toHaveBeenCalledWith({
@@ -626,8 +640,15 @@ describe('AiAdmin scoped accounts', () => {
 
     await user.click(screen.getByRole('button', { name: 'Add account' }))
     const dialog = screen.getByRole('dialog', { name: 'Add account' })
-    await user.selectOptions(within(dialog).getByLabelText('Provider'), configurableProvider.id)
-    await user.type(within(dialog).getByLabelText('Label'), 'Synthetic instance account')
+    await chooseOption(
+      user,
+      within(dialog).getByRole('combobox', { name: 'Provider' }),
+      configurableProvider.displayName,
+    )
+    await user.type(
+      within(dialog).getByRole('textbox', { name: 'Label' }),
+      'Synthetic instance account',
+    )
     expect(within(dialog).getByText('Token (optional)')).toBeInTheDocument()
     expect(
       within(dialog).getByText('HTTP endpoint; private networks are allowed.'),
@@ -679,7 +700,11 @@ describe('AiAdmin scoped accounts', () => {
     await user.click(screen.getByRole('button', { name: `Edit: ${libraryAccount.label}` }))
     const dialog = screen.getByRole('dialog', { name: 'Edit account' })
 
-    expect(within(dialog).getByRole('alert')).toHaveTextContent('This view could not be loaded')
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Could not load the current account settings',
+    )
+    await user.click(within(dialog).getByRole('button', { name: 'Try again' }))
+    expect(accountDetail.refetch).toHaveBeenCalledOnce()
     expect(within(dialog).queryByLabelText('Label')).not.toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
     fireEvent.submit(dialog.querySelector('form') as HTMLFormElement)
@@ -700,7 +725,10 @@ describe('AiAdmin scoped accounts', () => {
 
     await user.click(screen.getByRole('button', { name: `Edit: ${libraryAccount.label}` }))
     const dialog = screen.getByRole('dialog', { name: 'Edit account' })
-    expect(within(dialog).getByText('Loading...')).toBeInTheDocument()
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Could not load the current account settings',
+    )
+    expect(within(dialog).queryByRole('status')).toBeNull()
     expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
 
     const authoritativeAccount: AIAccount = {
@@ -719,9 +747,9 @@ describe('AiAdmin scoped accounts', () => {
       />,
     )
 
-    const label = await within(dialog).findByLabelText('Label')
+    const label = await within(dialog).findByRole('textbox', { name: 'Label' })
     expect(label).toHaveValue('Authoritative account label')
-    expect(within(dialog).getByLabelText('Status')).toHaveValue('invalid')
+    expect(within(dialog).getByLabelText('Status')).toHaveTextContent('invalid')
     expect(within(dialog).getByRole('button', { name: 'Save' })).toBeEnabled()
 
     await user.clear(label)
@@ -741,9 +769,12 @@ describe('AiAdmin scoped accounts', () => {
       />,
     )
 
-    expect(within(dialog).getByLabelText('Label')).toHaveValue('Operator draft')
-    expect(within(dialog).getByLabelText('Status')).toHaveValue('revoked')
+    expect(within(dialog).getByRole('textbox', { name: 'Label' })).toHaveValue('Operator draft')
+    expect(within(dialog).getByLabelText('Status')).toHaveTextContent('revoked')
+    mutations.accountUpdate.mutateAsync.mockRejectedValueOnce(new ApiError(409, {}))
     await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(/reopen the form/i)
+    expect(within(dialog).getByRole('textbox', { name: 'Label' })).toHaveValue('Operator draft')
     expect(mutations.accountUpdate.mutateAsync).toHaveBeenCalledWith({
       id: libraryAccount.id,
       body: {
@@ -758,7 +789,6 @@ describe('AiAdmin scoped accounts', () => {
 
   it('honors delete confirmation before mutating a local account', async () => {
     const user = userEvent.setup()
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
     render(
       <AccountsSection
         selectedScope="library"
@@ -771,12 +801,14 @@ describe('AiAdmin scoped accounts', () => {
     const deleteButton = screen.getByRole('button', { name: `Delete: ${libraryAccount.label}` })
 
     await user.click(deleteButton)
+    const dialog = screen.getByRole('dialog', { name: `Delete: ${libraryAccount.label}` })
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(deleteButton).toHaveFocus())
     expect(mutations.accountDelete.mutateAsync).not.toHaveBeenCalled()
     await user.click(deleteButton)
-
-    expect(confirm).toHaveBeenCalledTimes(2)
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }))
     expect(mutations.accountDelete.mutateAsync).toHaveBeenCalledWith(libraryAccount.id)
-    confirm.mockRestore()
   })
 
   it('keeps the create dialog open and explains a failed account save', async () => {
@@ -793,13 +825,21 @@ describe('AiAdmin scoped accounts', () => {
 
     await user.click(screen.getByRole('button', { name: 'Add account' }))
     const dialog = screen.getByRole('dialog', { name: 'Add account' })
-    await user.selectOptions(within(dialog).getByLabelText('Provider'), provider.id)
-    await user.type(within(dialog).getByLabelText('Label'), 'Synthetic failing account')
+    await chooseOption(
+      user,
+      within(dialog).getByRole('combobox', { name: 'Provider' }),
+      provider.displayName,
+    )
+    await user.type(
+      within(dialog).getByRole('textbox', { name: 'Label' }),
+      'Synthetic failing account',
+    )
     await user.type(within(dialog).getByPlaceholderText('Provider token'), 'synthetic-token')
     await user.click(within(dialog).getByRole('button', { name: 'Save' }))
 
     await waitFor(() => {
-      expect(within(dialog).getByText('Synthetic save failure')).toBeInTheDocument()
+      expect(within(dialog).getByRole('alert')).toHaveTextContent('Failed to save account.')
+      expect(dialog).not.toHaveTextContent('Synthetic save failure')
     })
     expect(mutations.accountCreate.mutateAsync).toHaveBeenCalledWith(
       expect.objectContaining({ scopeKind: 'workspace', workspaceId: 'workspace-1' }),

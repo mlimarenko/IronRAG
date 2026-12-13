@@ -169,6 +169,29 @@ fn terminal_agent_loop_error_preserves_terminal_financial_failure() {
 }
 
 #[test]
+fn successful_parallel_reads_do_not_clear_a_terminal_child_financial_refusal() {
+    let call = |tool: &str| ChatToolCall {
+        id: format!("call-{tool}"),
+        name: tool.to_owned(),
+        arguments_json: "{}".to_owned(),
+    };
+    let mut refused = tool_execution_error("allowance exhausted");
+    refused.result_json = Some(tool_result_json("query_provider_allowance_exhausted", false));
+    let calls = [
+        call(SEARCH_DOCUMENTS_TOOL_NAME),
+        call(GROUNDED_ANSWER_TOOL_NAME),
+        call(READ_DOCUMENT_TOOL_NAME),
+    ];
+    let outcomes = [synthetic_success_outcome(), refused, synthetic_success_outcome()];
+    let failure = terminal_financial_tool_failure(&calls, &outcomes).expect("terminal refusal");
+    assert_eq!(failure.kind, "query_provider_allowance_exhausted");
+    assert!(
+        terminal_financial_tool_failure(&[call(READ_DOCUMENT_TOOL_NAME)], &outcomes[1..2])
+            .is_none()
+    );
+}
+
+#[test]
 fn terminal_agent_loop_error_stays_generic_internal_without_a_classified_tool_failure() {
     let error = terminal_agent_loop_error(
         AgentStopReason::IterationCap,

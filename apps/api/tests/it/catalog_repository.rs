@@ -8,6 +8,7 @@ use crate::temp_postgres_database;
 use std::{ops::Deref, time::Duration};
 
 use anyhow::{Context, Result};
+use rust_decimal::Decimal;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -1112,8 +1113,7 @@ async fn insert_admin_queue_job(
     Ok(())
 }
 
-/// Leave a library's billing rollup open (`applied < dirty`) so the
-/// administration grid displays NULL for its documents/calls/cost columns.
+/// Leave the library's call count and cost unavailable while the rollup is open.
 async fn insert_open_cost_rollup(
     pool: &PgPool,
     workspace_id: Uuid,
@@ -1153,8 +1153,15 @@ async fn admin_library_grid_search_filters_order_and_self_excluding_facets() -> 
     let fixture = CatalogRepositoryFixture::create(&pool).await?;
     let sibling = fixture.create_sibling_library(&pool).await?;
 
-    // Main library: two queued jobs and an open rollup (NULL documents/calls/cost).
-    // Sibling: no queued job and a readable rollup (0 documents).
+    // Three documents without usage remain countable while costs are reconciling.
+    sqlx::query(
+        "insert into content_document (workspace_id, library_id, external_key)
+         select $1, $2, 'pending-' || n from generate_series(1, 3) as n",
+    )
+    .bind(fixture.workspace_id)
+    .bind(fixture.library_id)
+    .execute(&*pool)
+    .await?;
     insert_admin_queue_job(&pool, fixture.workspace_id, fixture.library_id, "a", "queued").await?;
     insert_admin_queue_job(&pool, fixture.workspace_id, fixture.library_id, "b", "queued").await?;
     insert_admin_queue_job(&pool, fixture.workspace_id, sibling, "leased", "leased").await?;
@@ -1178,6 +1185,7 @@ async fn admin_library_grid_search_filters_order_and_self_excluding_facets() -> 
     .await?;
     assert_eq!(page1.len(), 1);
     assert_eq!(page1[0].id, sibling);
+    assert_eq!(page1[0].document_count, 0);
     let page2 = admin_library_rows(
         &pool,
         AdminLibraryPageQuery {
@@ -1193,25 +1201,82 @@ async fn admin_library_grid_search_filters_order_and_self_excluding_facets() -> 
     assert_eq!(page2.len(), 1);
     assert_eq!(page2[0].id, fixture.library_id);
     assert_eq!(page2[0].queued_job_count, 2);
+    assert_eq!(page2[0].document_count, 3);
+    assert_eq!(page2[0].billed_document_count, 0);
+    assert!(page2[0].cost_blocked);
 
-    // The whole-table search reaches a numeric displayed value: numbers=[2] finds
-    // the library whose queue count is 2, not the one with 0.
-    let numeric = AdminLibrarySearchScope { numbers: &[2], ..AdminLibrarySearchScope::empty() };
-    let numeric_rows = admin_library_rows(
-        &pool,
-        AdminLibraryPageQuery {
-            scope: numeric,
-            filters: &none,
-            required_binding_purposes: &purposes,
-            order: AdminLibraryPageOrder { column: AdminLibraryFacetColumn::Library, desc: false },
-            offset: 0,
-            limit: 10,
-        },
+    for numbers in [[2], [3]] {
+        let rows = admin_library_rows(
+            &pool,
+            AdminLibraryPageQuery {
+                scope: AdminLibrarySearchScope {
+                    numbers: &numbers,
+                    ..AdminLibrarySearchScope::empty()
+                },
+                filters: &none,
+                required_binding_purposes: &purposes,
+                order: AdminLibraryPageOrder {
+                    column: AdminLibraryFacetColumn::Library,
+                    desc: false,
+                },
+                offset: 0,
+                limit: 10,
+            },
+        )
+        .await?;
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![fixture.library_id]);
+    }
+
+    let zero_filter = AdminLibraryListFilters {
+        documents: AdminLibraryFilterValues { present: true, include_null: false, values: vec![0] },
+        ..Default::default()
+    };
+    let empty_libraries = || {
+        admin_library_rows(
+            &pool,
+            AdminLibraryPageQuery {
+                scope: AdminLibrarySearchScope::empty(),
+                filters: &zero_filter,
+                required_binding_purposes: &purposes,
+                order: AdminLibraryPageOrder {
+                    column: AdminLibraryFacetColumn::Library,
+                    desc: false,
+                },
+                offset: 0,
+                limit: 10,
+            },
+        )
+    };
+    let empty = empty_libraries().await?;
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty[0].id, sibling);
+    assert!(empty[0].total_cost_value.is_none());
+
+    // The bill survives deletion; the deleted document is not in the library.
+    sqlx::query(
+        "with removed as (
+            insert into content_document
+                (workspace_id, library_id, external_key, document_state, deleted_at)
+            values ($1, $2, 'removed', 'deleted', now()) returning id
+         )
+         insert into billing_execution_cost (
+            owning_execution_kind, owning_execution_id, total_cost, currency_code,
+            provider_call_count, workspace_id, library_id, knowledge_document_id
+         ) select 'ingest_attempt', $3, 0, 'EUR', 1, $1, $2, id from removed",
     )
+    .bind(fixture.workspace_id)
+    .bind(sibling)
+    .bind(Uuid::now_v7())
+    .execute(&*pool)
     .await?;
-    assert_eq!(numeric_rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![fixture.library_id]);
+    let measured = empty_libraries().await?;
+    assert_eq!(measured.len(), 1);
+    assert_eq!(measured[0].id, sibling);
+    assert_eq!(measured[0].document_count, 0);
+    assert_eq!(measured[0].billed_document_count, 1);
+    assert_eq!(measured[0].total_cost_value, Some(Decimal::ZERO));
+    assert_eq!(measured[0].currency_code.as_deref(), Some("EUR"));
 
-    // A documents search must not match a healthy rollup's real zero.
     let zero_documents =
         AdminLibrarySearchScope { numbers: &[0], ..AdminLibrarySearchScope::empty() };
     let zero_rows = admin_library_rows(
@@ -1228,8 +1293,7 @@ async fn admin_library_grid_search_filters_order_and_self_excluding_facets() -> 
     .await?;
     assert_eq!(zero_rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![sibling]);
 
-    // The page's own unavailable/unknown label selects the blocked rows whose
-    // cost/documents/calls columns really render NULL.
+    // The unavailable label matches the open billing rollup.
     let unavailable =
         AdminLibrarySearchScope { unavailable: true, ..AdminLibrarySearchScope::empty() };
     let unavailable_rows = admin_library_rows(
@@ -1291,7 +1355,6 @@ async fn admin_library_grid_search_filters_order_and_self_excluding_facets() -> 
     .await?;
     assert_eq!(and_rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![fixture.library_id]);
 
-    // NULL documents sort last on both directions; the healthy zero sorts first.
     for desc in [false, true] {
         let documents_order = admin_library_rows(
             &pool,
@@ -1305,17 +1368,8 @@ async fn admin_library_grid_search_filters_order_and_self_excluding_facets() -> 
             },
         )
         .await?;
-        assert_eq!(
-            documents_order.first().map(|row| row.id),
-            Some(sibling),
-            "healthy zero must sort before the NULL bucket (desc={desc})"
-        );
-        assert!(
-            documents_order
-                .iter()
-                .find(|row| row.id == fixture.library_id)
-                .is_some_and(|row| { row.cost_blocked })
-        );
+        let counts: Vec<_> = documents_order.iter().map(|row| row.document_count).collect();
+        assert_eq!(counts, if desc { [3, 0] } else { [0, 3] });
     }
 
     // Facet self-exclusion: filtering queue=[2] must not hide queue value 0 from
@@ -1362,7 +1416,6 @@ async fn admin_library_grid_search_filters_order_and_self_excluding_facets() -> 
     assert_eq!(facet_second.rows[0].value_number, Some(2));
     assert!(!facet_second.has_more);
 
-    // The documents facet keeps the NULL bucket for the open rollup.
     let documents_facet = catalog_repository::list_admin_library_facet_page(
         &pool,
         AdminLibraryFacetQuery {
@@ -1378,9 +1431,10 @@ async fn admin_library_grid_search_filters_order_and_self_excluding_facets() -> 
         },
     )
     .await?;
-    assert!(documents_facet.rows.iter().any(|row| {
-        row.value_number.is_none() && row.value_decimal.is_none() && row.value_text.is_none()
-    }));
+    assert_eq!(
+        documents_facet.rows.iter().map(|row| row.value_number).collect::<Vec<_>>(),
+        [Some(0), Some(3)]
+    );
 
     fixture.cleanup(&pool).await?;
     pool.cleanup().await?;
@@ -1584,7 +1638,7 @@ async fn admin_library_cost_facet_cursor_keeps_equal_amount_decorations() -> Res
             fixture.workspace_id,
             id,
             LibraryExecutionCost {
-                total_cost: "1.23",
+                total_cost: if id == unknown_library { "0" } else { "1.23" },
                 currency_code: "USD",
                 provider_call_count: 4,
                 unpriced_provider_call_count: unpriced,
@@ -1739,7 +1793,7 @@ async fn admin_library_cost_facet_filter_search_and_currency_scope() -> Result<(
     let fixture = CatalogRepositoryFixture::create(&pool).await?;
     let sibling = fixture.create_sibling_library(&pool).await?;
 
-    // Main library: raw >2 fraction digits, partial coverage (one unpriced call).
+    // One partially priced call appears in both counters.
     insert_execution_cost(
         &pool,
         fixture.workspace_id,
@@ -1747,7 +1801,7 @@ async fn admin_library_cost_facet_filter_search_and_currency_scope() -> Result<(
         LibraryExecutionCost {
             total_cost: "1.2345",
             currency_code: "USD",
-            provider_call_count: 4,
+            provider_call_count: 1,
             unpriced_provider_call_count: 1,
         },
     )
@@ -1816,6 +1870,8 @@ async fn admin_library_cost_facet_filter_search_and_currency_scope() -> Result<(
     )
     .await?;
     assert_eq!(usd_rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![fixture.library_id]);
+    assert_eq!(usd_rows[0].total_cost_value, Some(Decimal::new(123, 2)));
+    assert_eq!(usd_rows[0].total_cost, Decimal::new(12345, 4));
 
     // Currency-primary sort: EUR before USD regardless of amount.
     let cost_order = admin_library_rows(
@@ -1855,7 +1911,7 @@ async fn admin_library_cost_facet_filter_search_and_currency_scope() -> Result<(
     assert!(currencies.contains(&"EUR") && currencies.contains(&"USD"));
     assert!(cost_facet.rows.iter().any(|row| row.value_coverage.as_deref() == Some("partial")));
     let rounding: Vec<_> = cost_facet.rows.iter().filter_map(|row| row.value_decimal).collect();
-    assert!(rounding.iter().all(|value| *value == rust_decimal::Decimal::new(123, 2)));
+    assert!(rounding.iter().all(|value| *value == Decimal::new(123, 2)));
 
     let partial_search = catalog_repository::list_admin_library_facet_page(
         &pool,
@@ -1894,7 +1950,7 @@ async fn admin_library_cost_facet_filter_search_and_currency_scope() -> Result<(
     assert_eq!(first.rows[0].value_currency.as_deref(), Some("EUR"));
     let cost_cursor = AdminLibraryFacetCursorValue::Cost {
         currency: "EUR".to_string(),
-        amount: rust_decimal::Decimal::new(123, 2),
+        amount: Decimal::new(123, 2),
         coverage: "complete".to_string(),
         unpriced_call_count: 0,
     };

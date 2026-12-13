@@ -7,6 +7,8 @@ import type {
   AuditSearchHintsInput,
   AdminLibraryFacetValue,
   AdminLibrarySearchHints,
+  AsyncOperationDetailResponse,
+  BatchDocumentOperationAcceptedResponse,
   CatalogLibraryResponse,
   IngestQueueItemResponse,
   AiAccountResponse,
@@ -17,20 +19,26 @@ import type {
   ContentDocumentDetailResponse,
   ContentDocumentListItem,
   ContentRevision,
+  DeliveryAttemptResponse,
   DocumentReadiness,
   DocumentStatus,
   DocumentListPageResponse,
   DeploymentReadinessSnapshot,
   GetLibraryDashboardResponse,
   LibraryCostSummary,
-  ListContentWebIngestRunsResponse,
   ListQuerySessionsResponse,
   GetIamSessionResponse,
   ModelCatalogEntryResponse,
   McpCapabilitySnapshot,
+  PatchDocumentMetadataRequest,
   ProviderCatalogEntryResponse,
   ShellViewer,
+  SubscriptionResponse,
   TokenResponse,
+  UserAccessResponse,
+  UserResponse,
+  WebDiscoveredPage,
+  WebIngestRun,
   WorkspaceCostSummary,
 } from '../generated'
 import { iamSession, opsLibraryDashboard, shellViewerFixture } from './fixtures'
@@ -77,6 +85,8 @@ type DocumentsMockRevision = {
   revisionNumber: number
   body: string
   mimeType?: string
+  documentHint?: string | null
+  languageCode?: string
   contentSourceKind?: string
   createdAt?: string
 }
@@ -94,14 +104,26 @@ export type DocumentsMockConfig = {
     fileType?: string
     mimeType?: string
     body: string
+    failureCode?: string
     readiness?: DocumentReadiness
     status?: DocumentStatus
     /** Fixture inventory, deliberately not a field in the document wire model. */
     vectorGap?: boolean
+    graphGap?: boolean
   }
   revisions: DocumentsMockRevision[]
   /** A revision id that 404s with a problem+json body, for the "revision no longer available" case. */
   unavailableRevisionId?: string
+  hintConflict?: {
+    code: 'visibility_binding_conflict' | 'conflicting_mutation' | 'not_found'
+    currentHint: string
+  }
+  textConflict?: { currentHint: string | null }
+  reprocessFailure?: { status: number; body: Record<string, unknown> }
+  batchReprocess?: {
+    accepted: BatchDocumentOperationAcceptedResponse
+    operation: AsyncOperationDetailResponse
+  }
   /**
    * The document upload answer. A delay makes the queue's pending row
    * observable before a problem+json failure with its actionable guidance.
@@ -117,6 +139,12 @@ export type AiMockConfig = {
   providers?: ProviderCatalogEntryResponse[]
   /** Model catalog rows; must satisfy `parseModelCatalogResponse`. */
   models?: ModelCatalogEntryResponse[]
+  /**
+   * Model detail rows served by `GET /v1/ai/models/{id}`; defaults to
+   * `models`. A distinct card lets a scenario prove the save reads the current
+   * record instead of the list snapshot the dialog opened with.
+   */
+  modelDetails?: ModelCatalogEntryResponse[]
   accounts?: AiAccountResponse[]
   /** Returned per `scopeKind`: the bindings handlers filter by the query. */
   bindings?: AiBindingResponse[]
@@ -125,12 +153,19 @@ export type AiMockConfig = {
 export type BrowserMockConfig = {
   graphNdjson?: string
   libraries?: CatalogLibraryResponse[]
+  /** Full authorized catalog when the shell should expose only a smaller sample. */
+  catalogLibraries?: CatalogLibraryResponse[]
+  /** Delay later catalog pages so loading states stay observable. */
+  catalogPageDelayMs?: number
   workspaces?: NonNullable<SessionResolvePayload['shellBootstrap']>['workspaces']
   /** Workspaces the create dialog may offer; defaults to the shell's own list. */
   catalogWorkspaces?: NonNullable<SessionResolvePayload['shellBootstrap']>['workspaces']
+  catalogWorkspaceRefetchError?: boolean
   libraryCreation?: CatalogLibraryResponse
   branding?: Partial<Branding>
   tokens?: TokenResponse[]
+  webhooks?: SubscriptionResponse[]
+  webhookAttempts?: DeliveryAttemptResponse[]
   audit?: {
     items: AuditEventResponse[]
   }
@@ -140,9 +175,13 @@ export type BrowserMockConfig = {
     items: IngestQueueItemResponse[]
   }
   authenticated?: boolean
+  viewer?: ShellViewer
   bootstrapRequired?: boolean
   dashboard?: GetLibraryDashboardResponse
+  dashboardDenial?: { libraryId: string; status: 401 | 403; afterFirstRead?: boolean }
+  dashboardPollDelayMs?: number
   documents?: DocumentsMockConfig
+  webIngest?: { run: WebIngestRun; pages: WebDiscoveredPage[] }
   ai?: AiMockConfig
   queryConversations?: Record<string, AssistantHydratedConversation>
   querySessionCreateUnavailable?: boolean
@@ -158,6 +197,8 @@ export type BrowserMockConfig = {
       }
     | { kind: 'temporarily-unavailable' }
   session?: GetIamSessionResponse
+  users?: UserResponse[]
+  userAccess?: UserAccessResponse
   /** Initial account telemetry preference for the mocked browser session. */
   telemetryConsent?: 'granted' | 'denied' | null
 }
@@ -179,6 +220,7 @@ function resolveSessionPayload(
   bootstrapRequired: boolean,
   libraries: BrowserMockConfig['libraries'],
   workspaces: BrowserMockConfig['workspaces'],
+  viewer: ShellViewer = shellViewerFixture,
   pinned?: CatalogLibraryResponse,
 ): SessionResolvePayload {
   if (!authenticated) {
@@ -220,7 +262,7 @@ function resolveSessionPayload(
         slug: library.slug,
         workspaceId: library.workspaceId,
         ingestionReady: library.ingestionReadiness.ready,
-        missingBindingPurposes: library.ingestionReadiness.missingBindingPurposes,
+        missingBindingPurposes: library.runtimeReadiness.missingBindingPurposes,
       })) ?? [
         {
           id: LIBRARY_ID,
@@ -231,7 +273,7 @@ function resolveSessionPayload(
           workspaceId: WORKSPACE_ID,
         },
       ],
-      viewer: { ...shellViewerFixture, principalId: session.user.principalId },
+      viewer: { ...viewer, principalId: session.user.principalId },
       workspaces: workspaces ?? [
         {
           id: WORKSPACE_ID,
@@ -252,6 +294,7 @@ function buildDocumentListItem(
     costCurrencyCode: 'USD',
     documentState: 'active',
     externalKey: documents.document.id,
+    failureCode: documents.document.failureCode ?? null,
     fileName: documents.document.fileName,
     fileSize: documents.document.fileName === null ? null : documents.document.body.length,
     fileType: documents.document.fileName === null ? null : (documents.document.fileType ?? null),
@@ -271,7 +314,12 @@ function buildDocumentDetail(
   documents: DocumentsMockConfig,
   libraryId: string,
 ): ContentDocumentDetailResponse {
+  const activeRevision =
+    buildRevisionRows(documents, libraryId).sort(
+      (left, right) => right.revision_number - left.revision_number,
+    )[0] ?? null
   return {
+    activeRevision,
     document: {
       created_at: '2026-08-20T09:00:00.000Z',
       document_state: 'active',
@@ -281,7 +329,17 @@ function buildDocumentDetail(
       workspace_id: WORKSPACE_ID,
     },
     fileName: documents.document.fileName,
+    head: activeRevision && {
+      active_revision_id: activeRevision.id,
+      readable_revision_id: activeRevision.id,
+      document_id: activeRevision.document_id,
+      head_updated_at: activeRevision.created_at,
+    },
     pipeline: {},
+    sourceAccess: activeRevision && {
+      kind: 'stored_document',
+      href: `/v1/content/documents/${documents.document.id}/source?revisionId=${activeRevision.id}`,
+    },
   }
 }
 
@@ -291,11 +349,14 @@ function buildRevisionRows(documents: DocumentsMockConfig, libraryId: string): C
     checksum: `sha256:${revision.id}`,
     content_source_kind: revision.contentSourceKind ?? 'upload',
     created_at: revision.createdAt ?? '2026-08-20T09:00:00.000Z',
+    document_hint: revision.documentHint ?? null,
     document_id: documents.document.id,
     id: revision.id,
+    language_code: revision.languageCode ?? null,
     library_id: libraryId,
     mime_type: revision.mimeType ?? 'text/plain',
     revision_number: revision.revisionNumber,
+    storage_key: `uploads/${revision.id}`,
     workspace_id: WORKSPACE_ID,
   }))
 }
@@ -312,8 +373,35 @@ function documentIdScopeError(query: URLSearchParams) {
 function createDocumentsHandlers(documents: DocumentsMockConfig | undefined): HttpHandler[] {
   if (!documents) return []
   const libraryId = documents.libraryId ?? LIBRARY_ID
+  const batchReprocess = documents.batchReprocess
+  const reprocessFailure = documents.reprocessFailure
+  const textConflict = documents.textConflict
+  const currentRevision = () => {
+    const { activeRevision } = buildDocumentDetail(documents, libraryId)
+    return documents.revisions.find((item) => item.id === activeRevision?.id)
+  }
 
   return [
+    ...(reprocessFailure
+      ? [
+          http.post(`/v1/content/documents/${documents.document.id}/reprocess`, () =>
+            HttpResponse.json(reprocessFailure.body, {
+              status: reprocessFailure.status,
+              headers: { 'Content-Type': 'application/problem+json' },
+            }),
+          ),
+        ]
+      : []),
+    ...(batchReprocess
+      ? [
+          http.post('/v1/content/documents/batch-reprocess', () =>
+            HttpResponse.json(batchReprocess.accepted, { status: 202 }),
+          ),
+          http.get(`/v1/ops/operations/${batchReprocess.operation.id}`, () =>
+            HttpResponse.json(batchReprocess.operation),
+          ),
+        ]
+      : []),
     http.get('/v1/content/libraries/:libraryId/documents', ({ request }) => {
       const item = buildDocumentListItem(documents, libraryId)
       const query = new URL(request.url).searchParams
@@ -321,12 +409,13 @@ function createDocumentsHandlers(documents: DocumentsMockConfig | undefined): Ht
       if (scopeError) return scopeError
       if (documents.items) return HttpResponse.json(documentGridPage(documents.items, query))
       const indexing = query.get('indexing')
+      const graphGap = documents.document.graphGap ?? item.readiness !== 'graph_ready'
       const matchesIndexing =
         !indexing ||
         (item.status === 'ready' &&
           ((indexing === 'vector_gap' && documents.document.vectorGap === true) ||
-            (indexing === 'graph_gap' && item.readiness !== 'graph_ready') ||
-            (indexing === 'graph_ready' && item.readiness === 'graph_ready')))
+            (indexing === 'graph_gap' && graphGap) ||
+            (indexing === 'graph_ready' && !graphGap)))
       const statuses = query.get('status')?.split(',')
       const ids = query.get('ids')?.split(',')
       const items =
@@ -383,10 +472,52 @@ function createDocumentsHandlers(documents: DocumentsMockConfig | undefined): Ht
     }),
     http.get('/v1/content/documents/:documentId', ({ params }) => {
       if (String(params.documentId) !== documents.document.id) {
-        return HttpResponse.json({ message: 'document not found' }, { status: 404 })
+        const row = documents.items?.find((item) => item.id === params.documentId)
+        if (!row) return HttpResponse.json({ message: 'document not found' }, { status: 404 })
+        const document = { id: row.id, fileName: row.fileName, body: '' }
+        return HttpResponse.json(buildDocumentDetail({ document, revisions: [] }, libraryId))
       }
       return HttpResponse.json(buildDocumentDetail(documents, libraryId))
     }),
+    http.patch(`/v1/content/documents/${documents.document.id}`, async ({ request }) => {
+      const { documentHint, base } = (await request.json()) as PatchDocumentMetadataRequest
+      if (
+        documentHint === undefined ||
+        (base && (!base.revisionId || base.documentHint === undefined))
+      ) {
+        return new HttpResponse(null, { status: 422 })
+      }
+      const revision = currentRevision()
+      if (!revision) return new HttpResponse(null, { status: 404 })
+      if (documents.hintConflict) {
+        const { code, currentHint } = documents.hintConflict
+        revision.documentHint = currentHint
+        return HttpResponse.json(
+          { code, detail: 'CANARY-RAW-BACKEND-DETAIL' },
+          { status: code === 'not_found' ? 404 : 409 },
+        )
+      }
+      if (
+        base &&
+        (base.revisionId !== revision.id || base.documentHint !== (revision.documentHint ?? null))
+      ) {
+        return HttpResponse.json({ code: 'visibility_binding_conflict' }, { status: 409 })
+      }
+      revision.documentHint = documentHint?.trim() || null
+      return HttpResponse.json(buildDocumentDetail(documents, libraryId))
+    }),
+    ...(textConflict
+      ? [
+          http.post(`/v1/content/documents/${documents.document.id}/revisions`, () => {
+            const revision = currentRevision()
+            if (revision) revision.documentHint = textConflict.currentHint
+            return HttpResponse.json(
+              { code: 'visibility_binding_conflict', detail: 'CANARY-RAW-BACKEND-DETAIL' },
+              { status: 409 },
+            )
+          }),
+        ]
+      : []),
     http.get('/v1/content/documents/:documentId/revisions', ({ params }) => {
       if (String(params.documentId) !== documents.document.id) return HttpResponse.json([])
       return HttpResponse.json(buildRevisionRows(documents, libraryId))
@@ -424,13 +555,6 @@ function createDocumentsHandlers(documents: DocumentsMockConfig | undefined): Ht
         headers: { 'Content-Type': revision.mimeType ?? 'text/plain' },
       })
     }),
-    // The documents page unconditionally derives an active-run count from
-    // this endpoint's payload (`web.webRuns.filter(...)`); the generated
-    // fallback handler returns `{}`, which is not an array and breaks that
-    // derivation, so a documents-scoped mock must cover it too.
-    http.get('/v1/content/web-runs', () =>
-      HttpResponse.json([] satisfies ListContentWebIngestRunsResponse),
-    ),
     // `CostCell` always renders (only CSS-hides the strip when nothing was
     // spent) and passes `costCoverage`/`currencyCode` straight into
     // `Intl.NumberFormat`; the generated `{}` fallback for these two
@@ -480,25 +604,47 @@ function createAiHandlers(ai: AiMockConfig | undefined): HttpHandler[] {
   if (!ai) return []
   const providers = ai.providers ?? []
   const models = ai.models ?? []
+  const modelDetails = ai.modelDetails ?? models
   const accounts = ai.accounts ?? []
   const bindings = ai.bindings ?? []
 
+  function detail<T extends { id: string }>(rows: T[], id: unknown) {
+    const row = rows.find((entry) => entry.id === id)
+    return row ? HttpResponse.json(row) : new HttpResponse(null, { status: 404 })
+  }
+
   return [
     http.get('/v1/ai/providers', () => HttpResponse.json(providers)),
+    http.get('/v1/ai/providers/:id', ({ params }) => detail(providers, params.id)),
     http.get('/v1/ai/models', () => HttpResponse.json(models)),
+    http.get('/v1/ai/models/:id', ({ params }) => detail(modelDetails, params.id)),
+    http.patch('/v1/ai/models/:modelId', async ({ params, request }) => {
+      const model = models.find((entry) => entry.id === params.modelId)
+      if (!model) return HttpResponse.json({ title: 'Model not found' }, { status: 404 })
+      Object.assign(model, await request.json())
+      return HttpResponse.json(model)
+    }),
     http.get('/v1/ai/accounts', () => HttpResponse.json(accounts)),
-    http.get('/v1/ai/accounts/:accountId/available-models', () => HttpResponse.json([])),
+    http.get('/v1/ai/accounts/:id', ({ params }) => detail(accounts, params.id)),
+    http.get('/v1/ai/bindings/:id', ({ params }) => detail(bindings, params.id)),
     http.get('/v1/ai/bindings', ({ request }) => {
       const scopeKind = new URL(request.url).searchParams.get('scopeKind')
       return HttpResponse.json(
         scopeKind ? bindings.filter((binding) => binding.scopeKind === scopeKind) : bindings,
       )
     }),
+    http.patch('/v1/ai/bindings/:bindingId', async ({ params, request }) => {
+      const binding = bindings.find((entry) => entry.id === params.bindingId)
+      if (!binding) return new HttpResponse(null, { status: 404 })
+      Object.assign(binding, await request.json())
+      return HttpResponse.json(binding)
+    }),
   ]
 }
 
-function createTokenHandlers(tokens: TokenResponse[] | undefined): HttpHandler[] {
-  if (!tokens) return []
+function createTokenHandlers(initial: TokenResponse[] | undefined): HttpHandler[] {
+  if (!initial) return []
+  const tokens = initial.slice()
   return [
     http.get('/v1/iam/tokens', ({ request }) => {
       const workspaceId = new URL(request.url).searchParams.get('workspaceId')
@@ -511,6 +657,55 @@ function createTokenHandlers(tokens: TokenResponse[] | undefined): HttpHandler[]
       return token
         ? HttpResponse.json(token)
         : HttpResponse.json({ title: 'Token not found', status: 404 }, { status: 404 })
+    }),
+    http.delete('/v1/iam/tokens/:tokenId', ({ params }) => {
+      const index = tokens.findIndex((token) => token.principalId === params.tokenId)
+      if (index < 0) return new HttpResponse(null, { status: 404 })
+      tokens.splice(index, 1)
+      return new HttpResponse(null, { status: 204 })
+    }),
+  ]
+}
+
+function createWebhookHandlers({
+  webhooks: initial,
+  webhookAttempts = [],
+}: BrowserMockConfig): HttpHandler[] {
+  if (!initial) return []
+  const items = initial.slice()
+  return [
+    http.get('/v1/webhooks/workspaces/:workspaceId/subscriptions', ({ params }) =>
+      HttpResponse.json({ items: items.filter((item) => item.workspaceId === params.workspaceId) }),
+    ),
+    http.get('/v1/webhooks/subscriptions/:subscriptionId', ({ params }) => {
+      const hook = items.find((item) => item.id === params.subscriptionId)
+      return hook ? HttpResponse.json(hook) : new HttpResponse(null, { status: 404 })
+    }),
+    http.get('/v1/webhooks/subscriptions/:subscriptionId/attempts', ({ params, request }) => {
+      const query = new URL(request.url).searchParams
+      const state = query.get('state')
+      const offset = Number(query.get('cursor'))
+      const end = offset + Number(query.get('limit'))
+      const attempts = webhookAttempts.filter(
+        (attempt) =>
+          attempt.subscriptionId === params.subscriptionId &&
+          (!state || attempt.deliveryState === state),
+      )
+      return HttpResponse.json({
+        items: attempts.slice(offset, end),
+        nextCursor: end < attempts.length ? String(end) : null,
+      })
+    }),
+    http.delete('/v1/webhooks/subscriptions/:subscriptionId', ({ params }) => {
+      const index = items.findIndex((item) => item.id === params.subscriptionId)
+      if (index < 0) return new HttpResponse(null, { status: 404 })
+      const item = items[index]!
+      if (item.active) {
+        items[index] = { ...item, active: false, deletionPending: true }
+        return new HttpResponse(null, { status: 202 })
+      }
+      items.splice(index, 1)
+      return new HttpResponse(null, { status: 204 })
     }),
   ]
 }
@@ -535,21 +730,10 @@ function libraryFacetValue(
   if (column === 'library') return { text: item.displayName }
   if (column === 'workspace') return { text: item.workspace.displayName }
   if (column === 'lifecycle') return { text: item.lifecycleState }
-  let number: number | null | undefined
-  switch (column) {
-    case 'queue':
-      number = item.queuedJobCount
-      break
-    case 'documents':
-      number = item.costSummary?.documentCount
-      break
-    case 'calls':
-      number = item.costSummary?.providerCallCount
-      break
-    default:
-      return {}
-  }
-  return number == null ? {} : { number }
+  if (column === 'queue') return { number: item.queuedJobCount }
+  if (column === 'documents') return { number: item.documentCount }
+  if (column === 'calls' && item.costSummary) return { number: item.costSummary.providerCallCount }
+  return {}
 }
 
 function libraryFacetValues(items: AdminLibraryPageResponse['items'], column: string) {
@@ -608,21 +792,32 @@ function createCatalogHandlers(
   catalog: CatalogLibraryResponse[] | undefined,
   workspaces: BrowserMockConfig['workspaces'],
   creation: BrowserMockConfig['libraryCreation'],
+  workspaceRefetchError: boolean,
+  pageDelayMs: number,
 ): HttpHandler[] {
   if (!catalog) return []
+  let hasReadWorkspaces = false
   return [
-    ...(creation
+    ...(workspaces || creation || workspaceRefetchError
       ? [
-          http.get('/v1/catalog/workspaces', () =>
-            HttpResponse.json(
+          http.get('/v1/catalog/workspaces', () => {
+            if (workspaceRefetchError && hasReadWorkspaces) {
+              return HttpResponse.json({ code: 'service_unavailable' }, { status: 503 })
+            }
+            hasReadWorkspaces = true
+            return HttpResponse.json(
               (workspaces ?? []).map(({ id, name, slug }) => ({
                 id,
                 displayName: name,
                 slug,
                 lifecycleState: 'active',
               })),
-            ),
-          ),
+            )
+          }),
+        ]
+      : []),
+    ...(creation
+      ? [
           http.post(
             '/v1/catalog/workspaces/:workspaceId/libraries',
             async ({ params, request }) => {
@@ -642,7 +837,7 @@ function createCatalogHandlers(
           ),
         ]
       : []),
-    http.get('/v1/catalog/workspaces/:workspaceId/libraries', ({ params, request }) => {
+    http.get('/v1/catalog/workspaces/:workspaceId/libraries', async ({ params, request }) => {
       const query = new URL(request.url).searchParams
       const needle = (query.get('search') ?? '').toLowerCase()
       const items = catalog.filter(
@@ -650,9 +845,15 @@ function createCatalogHandlers(
           library.workspaceId === params.workspaceId &&
           library.displayName.toLowerCase().includes(needle),
       )
+      const offset = Number(query.get('offset') ?? 0)
+      const requested = Number(query.get('limit') ?? 50)
+      const limit = Math.min(Math.max(requested, 1), 100)
+      if (offset > 0 && pageDelayMs > 0) await delay(pageDelayMs)
       return HttpResponse.json({
-        items: items.slice(0, Number(query.get('limit') ?? 20)),
+        items: items.slice(offset, offset + limit),
         totalCount: items.length,
+        offset,
+        limit,
       })
     }),
     http.get('/v1/catalog/libraries/:libraryId', ({ params }) => {
@@ -668,6 +869,13 @@ function createLibraryQueueHandlers(fixture: BrowserMockConfig['libraryQueue']):
   if (!fixture) return []
   return [
     http.get('/v1/admin/libraries', () => HttpResponse.json(fixture.libraries)),
+    http.get('/v1/catalog/libraries/:libraryId/retrieval-config', ({ params }) => {
+      const library = fixture.catalog.find(({ id }) => id === params.libraryId)
+      return library
+        ? HttpResponse.json(library.retrievalConfig)
+        : new HttpResponse(null, { status: 404 })
+    }),
+    http.get('/v1/ingest/libraries/:libraryId/jobs', () => HttpResponse.json({ items: [] })),
     http.get('/v1/admin/libraries/facets', ({ request }) => {
       const query = new URL(request.url).searchParams
       const column = query.get('facetColumn') ?? 'library'
@@ -677,6 +885,63 @@ function createLibraryQueueHandlers(fixture: BrowserMockConfig['libraryQueue']):
           libraryFacetMatches(value, query),
         ),
         nextCursor: null,
+      })
+    }),
+    http.get('/v1/ingest/activity', () => {
+      const active = fixture.items.filter((item) =>
+        ['queued', 'leased', 'paused', 'running'].includes(item.queueState),
+      )
+      const runningItems = active.filter(
+        (item) => item.queueState === 'leased' || item.queueState === 'running',
+      )
+      const stageCounts = new Map<string, number>()
+      const libraries = new Map<
+        string,
+        { libraryId: string; libraryName: string; running: number; queued: number; paused: number }
+      >()
+      for (const item of active) {
+        const library = libraries.get(item.libraryId) ?? {
+          libraryId: item.libraryId,
+          libraryName: item.libraryName,
+          running: 0,
+          queued: 0,
+          paused: 0,
+        }
+        if (item.queueState === 'leased' || item.queueState === 'running') {
+          library.running += 1
+          const stage = item.currentStage ?? 'starting'
+          stageCounts.set(stage, (stageCounts.get(stage) ?? 0) + 1)
+        } else if (item.queueState === 'queued') {
+          library.queued += 1
+        } else {
+          library.paused += 1
+        }
+        libraries.set(item.libraryId, library)
+      }
+      const summary = [...libraries.values()].sort(
+        (left, right) => right.running - left.running || right.queued - left.queued,
+      )
+      const stages = [...stageCounts.entries()]
+        .map(([stage, count]) => ({ stage, count }))
+        .sort((left, right) => right.count - left.count || left.stage.localeCompare(right.stage))
+      return HttpResponse.json({
+        averageSecondsLast15Minutes: 134,
+        completedLast15Minutes: 128,
+        failedLast15Minutes: 0,
+        generatedAt: '2026-12-07T01:20:00Z',
+        libraries: summary.map((library) => ({
+          ...library,
+          stages: stages.filter((stage) =>
+            runningItems.some(
+              (item) => item.libraryId === library.libraryId && item.currentStage === stage.stage,
+            ),
+          ),
+        })),
+        oldestQueuedSeconds: active.some((item) => item.queueState === 'queued') ? 723 : null,
+        paused: active.filter((item) => item.queueState === 'paused').length,
+        queued: active.filter((item) => item.queueState === 'queued').length,
+        running: runningItems.length,
+        stages,
       })
     }),
     http.get('/v1/ingest/queue', ({ request }) => {
@@ -899,11 +1164,14 @@ function createAuditHandlers(fixture: BrowserMockConfig['audit']): HttpHandler[]
 
 export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpHandler[] {
   const queryTurn = config.queryTurn
+  const web = config.webIngest
   const session = config.session ?? iamSession()
-  const initialCatalog = config.libraries ?? config.libraryQueue?.catalog
+  const initialCatalog = config.catalogLibraries ?? config.libraries ?? config.libraryQueue?.catalog
   const catalog = initialCatalog || config.libraryCreation ? [...(initialCatalog ?? [])] : undefined
   const dashboard = config.dashboard ?? opsLibraryDashboard()
+  const dashboardRead = new Set<string>()
   const queryConversations = { ...config.queryConversations }
+  const users = config.users?.slice()
   let querySessions = [...(config.querySessions ?? [])]
   let bootstrapRequired = config.bootstrapRequired ?? false
   let authenticated = config.authenticated ?? false
@@ -1107,6 +1375,19 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
   return [
     ...(config.graphNdjson
       ? [
+          http.get('/v1/knowledge/libraries/:libraryId/summary', ({ params }) =>
+            HttpResponse.json({
+              libraryId: params.libraryId,
+              graphStatus: dashboard.graph.status,
+              documentCountsByStatus: { ready: dashboard.documentMetrics.ready },
+              graphReadyDocumentCount: dashboard.documentMetrics.graphReady,
+              graphSparseDocumentCount: dashboard.documentMetrics.graphSparse,
+              typedFactDocumentCount: dashboard.graph.typedFactDocumentCount,
+              nodeCount: dashboard.graph.nodeCount,
+              edgeCount: dashboard.graph.edgeCount,
+              updatedAt: dashboard.graph.updatedAt,
+            }),
+          ),
           http.post('/v1/knowledge/libraries/:libraryId/graph/preparations', ({ params }) =>
             HttpResponse.json({
               id: 'mock-preparation',
@@ -1172,6 +1453,7 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
           bootstrapRequired,
           pinned ? [pinned] : config.libraries,
           pinned ? config.catalogWorkspaces : config.workspaces,
+          config.viewer,
           pinned,
         ),
       )
@@ -1230,20 +1512,56 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
         template: 'Use the configured library to ground answers.',
       } satisfies AssistantSystemPromptResponse),
     ),
-    http.post('/v1/iam/bootstrap', async () => {
+    http.post('/v1/iam/bootstrap', () => {
       bootstrapRequired = false
       authenticated = true
-      return HttpResponse.json(session)
+      return HttpResponse.json(session, { status: 201 })
     }),
     http.post('/v1/iam/sessions', () => {
       authenticated = true
-      return HttpResponse.json(session)
+      return HttpResponse.json(session, { status: 201 })
     }),
-    http.post('/v1/iam/session', () => {
+    http.get('/v1/iam/session', () =>
+      authenticated ? HttpResponse.json(session) : new HttpResponse(null, { status: 401 }),
+    ),
+    http.delete('/v1/iam/session', () => {
+      if (!authenticated) return new HttpResponse(null, { status: 401 })
       authenticated = false
-      return HttpResponse.json({})
+      return new HttpResponse(null, { status: 204 })
     }),
-    http.get('/v1/ops/libraries/:libraryId/dashboard', () => HttpResponse.json(dashboard)),
+    ...(users
+      ? [
+          http.get('/v1/iam/users', () => HttpResponse.json(users)),
+          http.delete('/v1/iam/users/:userId', ({ params }) => {
+            const index = users.findIndex((entry) => entry.principalId === params.userId)
+            if (index < 0) return new HttpResponse(null, { status: 404 })
+            users.splice(index, 1)
+            return new HttpResponse(null, { status: 204 })
+          }),
+        ]
+      : []),
+    ...(config.userAccess
+      ? [
+          http.get(`/v1/iam/users/${config.userAccess.principalId}/access`, () =>
+            HttpResponse.json(config.userAccess, { headers: { ETag: '"access-1"' } }),
+          ),
+        ]
+      : []),
+    http.get('/v1/ops/libraries/:libraryId/dashboard', async ({ params }) => {
+      const libraryId = String(params.libraryId)
+      const seen = dashboardRead.has(libraryId)
+      dashboardRead.add(libraryId)
+      if (seen && config.dashboardPollDelayMs) await delay(config.dashboardPollDelayMs)
+      const denial = config.dashboardDenial
+      if (denial?.libraryId !== libraryId || (denial.afterFirstRead && !seen))
+        return HttpResponse.json(dashboard)
+
+      const title = denial.status === 401 ? 'Unauthorized' : 'Forbidden'
+      return HttpResponse.json(
+        { type: 'about:blank', title, status: denial.status, code: title.toLowerCase() },
+        { status: denial.status, headers: { 'Content-Type': 'application/problem+json' } },
+      )
+    }),
     http.get('/v1/query/libraries/:libraryId/sessions', () =>
       HttpResponse.json({
         items: querySessions,
@@ -1357,14 +1675,25 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
       ? [http.get('/branding.json', () => HttpResponse.json(config.branding))]
       : []),
     ...createDocumentsHandlers(config.documents),
+    ...(web
+      ? [
+          http.get('/v1/content/web-runs', () => HttpResponse.json([web.run])),
+          http.get(`/v1/content/web-runs/${web.run.runId}/pages`, () =>
+            HttpResponse.json(web.pages),
+          ),
+        ]
+      : []),
     ...createAuditHandlers(config.audit),
     ...createCatalogHandlers(
       catalog,
       config.catalogWorkspaces ?? config.workspaces,
       config.libraryCreation,
+      config.catalogWorkspaceRefetchError ?? false,
+      config.catalogPageDelayMs ?? 0,
     ),
     ...createLibraryQueueHandlers(config.libraryQueue),
     ...createTokenHandlers(config.tokens),
+    ...createWebhookHandlers(config),
     ...createAiHandlers(config.ai),
   ]
 }

@@ -233,6 +233,7 @@ fn extract_stream_delta_text(payload: &serde_json::Value) -> String {
 pub(super) struct ToolUseStreamState {
     pub(super) output_text: String,
     pub(super) finish_reason: Option<String>,
+    pub(super) completion_status: Option<ChatCompletionStatus>,
     pub(super) usage_json: serde_json::Value,
     /// Indexed by the `tool_calls[].index` field from the provider.
     /// Entries get filled progressively: identity fields (id, name)
@@ -251,6 +252,9 @@ impl ToolUseStreamState {
     pub(super) fn finalize(
         self,
     ) -> (String, Option<String>, serde_json::Value, Vec<super::ChatToolCall>) {
+        if self.completion_status == Some(ChatCompletionStatus::Refused) {
+            return (String::new(), self.finish_reason, self.usage_json, Vec::new());
+        }
         let tool_calls = self
             .tool_calls
             .into_values()
@@ -319,8 +323,17 @@ fn update_tool_use_choice(
     state: &mut ToolUseStreamState,
     on_text_delta: &mut (dyn FnMut(String) + Send),
 ) {
+    let status = openai_completion_status(choice);
+    if status != ChatCompletionStatus::Unknown
+        && state.completion_status != Some(ChatCompletionStatus::Refused)
+    {
+        state.completion_status = Some(status);
+    }
     if let Some(reason) = choice.get("finish_reason").and_then(|value| value.as_str()) {
         state.finish_reason = Some(reason.to_string());
+    }
+    if state.completion_status == Some(ChatCompletionStatus::Refused) {
+        return;
     }
     let Some(delta) = choice.get("delta") else {
         return;

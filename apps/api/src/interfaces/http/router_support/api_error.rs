@@ -28,6 +28,8 @@ pub enum ApiError {
     InaccessibleMemoryScope(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("not found: document {0} not found")]
+    ExternalKeyLookupMiss(String),
     #[error("graph preparation expired")]
     GraphPreparationExpired,
     #[error("conflict: {0}")]
@@ -52,8 +54,6 @@ pub enum ApiError {
     VisibilityBindingConflict(String),
     #[error("{message}")]
     DuplicateContent { message: String, existing_document_id: Uuid },
-    #[error("conflict: {0}")]
-    MissingPrice(String),
     #[error("conflict: {0}")]
     KnowledgeNotReady(String),
     #[error("The answer could not be confirmed against the available sources.")]
@@ -251,7 +251,7 @@ impl ApiError {
             Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::Unauthorized | Self::InaccessibleMemoryScope(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::NotFound(_) | Self::ExternalKeyLookupMiss(_) => StatusCode::NOT_FOUND,
             Self::GraphPreparationExpired => StatusCode::GONE,
             Self::QueryAnswerUnverified => StatusCode::UNPROCESSABLE_ENTITY,
             Self::BootstrapAlreadyClaimed(_)
@@ -265,7 +265,6 @@ impl ApiError {
             | Self::VisibilityIntentSuperseded(_)
             | Self::VisibilityBindingConflict(_)
             | Self::DuplicateContent { .. }
-            | Self::MissingPrice(_)
             | Self::KnowledgeNotReady(_)
             | Self::GraphWriteContention(_)
             | Self::GraphPersistenceIntegrity(_)
@@ -289,7 +288,7 @@ impl ApiError {
             Self::UnsupportedMediaType(_) => "unsupported_media_type",
             Self::Unauthorized => "unauthorized",
             Self::InaccessibleMemoryScope(_) => "inaccessible_memory_scope",
-            Self::NotFound(_) => "not_found",
+            Self::NotFound(_) | Self::ExternalKeyLookupMiss(_) => "not_found",
             Self::GraphPreparationExpired => "graph_preparation_expired",
             Self::BootstrapAlreadyClaimed(_) => "bootstrap_already_claimed",
             Self::Conflict(_) => "conflict",
@@ -302,7 +301,6 @@ impl ApiError {
             Self::VisibilityIntentSuperseded(_) => "visibility_intent_superseded",
             Self::VisibilityBindingConflict(_) => "visibility_binding_conflict",
             Self::DuplicateContent { .. } => "duplicate_content",
-            Self::MissingPrice(_) => "missing_price",
             Self::KnowledgeNotReady(_) => "knowledge_not_ready",
             Self::QueryAnswerUnverified => "query_answer_unverified",
             Self::ServiceUnavailable { kind, .. } => kind,

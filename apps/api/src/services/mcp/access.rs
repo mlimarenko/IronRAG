@@ -15,7 +15,10 @@ pub(crate) use self::{
     },
     connector_ops::list_connector_sources,
     documents::{
-        authorize_library_for_mcp, delete_document, list_documents, read_document, search_documents,
+        authorize_library_for_mcp, count_word_occurrences, delete_document,
+        execution_count_scope_is_visible, hidden_count_execution_ids, list_documents,
+        non_replayable_count_execution_ids, read_document, search_documents,
+        word_count_scope_matches, word_count_witness_is_current,
     },
     graph::{get_communities, get_graph_topology, list_relations, search_entities},
     iam_ops::{

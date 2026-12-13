@@ -69,43 +69,45 @@ check "64 GiB -> large" "$(recommend_profile 65536)" "large"
 compute_plan 4 4096 "micro"
 check "micro profile" "$REC_PROFILE" "micro"
 check "micro db mem" "$REC_DB_MEM" "1024"
-check "micro backend" "$REC_BACKEND_MEM" "1024"
-check "micro worker" "$REC_WORKER_MEM" "768"
-check "micro cache" "$REC_CACHE_MEM" "192"
-check "micro frontend" "$REC_FRONTEND_MEM" "192"
-check "micro steady" "$REC_STEADY_MIB" "3200"
+check "micro backend" "$REC_BACKEND_MEM" "768"
+check "micro worker" "$REC_WORKER_MEM" "1280"
+check "micro cache" "$REC_CACHE_MEM" "160"
+check "micro frontend" "$REC_FRONTEND_MEM" "128"
+check "micro steady" "$REC_STEADY_MIB" "3360"
 check "micro fits 4G" "$REC_FITS" "1"
 check "micro provider max" "$REC_PROVIDER_MAX_OUTBOUND" "8"
 check "micro provider reserve" "$REC_PROVIDER_QUERY_RESERVED" "2"
 
 compute_plan 8 20480 ""
 check "medium profile" "$REC_PROFILE" "medium"
-check "medium db mem" "$REC_DB_MEM" "2048"
-check "medium backend" "$REC_BACKEND_MEM" "1792"
-check "medium worker" "$REC_WORKER_MEM" "3072"
-check "medium steady" "$REC_STEADY_MIB" "7488"
-check "medium cache" "$REC_CACHE_MEM" "384"
-check "medium frontend" "$REC_FRONTEND_MEM" "192"
-check "medium db cpus" "$REC_DB_CPUS" "2.00"
-check "medium be cpus" "$REC_BACKEND_CPUS" "6.00"
-check "medium fe cpus" "$REC_FRONTEND_CPUS" "1.00"
+check "medium db mem" "$REC_DB_MEM" "4096"
+check "medium backend" "$REC_BACKEND_MEM" "768"
+check "medium worker" "$REC_WORKER_MEM" "1536"
+check "medium steady" "$REC_STEADY_MIB" "6688"
+check "medium startup" "$REC_STARTUP_MIB" "8352"
+check "medium cache" "$REC_CACHE_MEM" "160"
+check "Redis cache ceiling leaves allocator headroom" "$([ "$REC_REDIS_MAXMEMORY" -lt "$REC_CACHE_MEM" ] && echo yes)" "yes"
+check "medium frontend" "$REC_FRONTEND_MEM" "128"
+check "medium db cpus" "$REC_DB_CPUS" "3.00"
+check "medium be cpus" "$REC_BACKEND_CPUS" "2.00"
+check "medium fe cpus" "$REC_FRONTEND_CPUS" "0.50"
 check "medium fits 20G" "$REC_FITS" "1"
 check "medium provider max" "$REC_PROVIDER_MAX_OUTBOUND" "16"
 check "medium provider reserve" "$REC_PROVIDER_QUERY_RESERVED" "4"
 compute_plan 8 16384 ""
 check "medium fits 16 GiB host" "$REC_FITS" "1"
 compute_plan 8 8192 "medium"
-check "forced medium exceeds 8 GiB headroom" "$REC_FITS" "0"
+check "forced medium fits steady but not cold startup on 8 GiB" "$REC_FITS" "0"
 
 compute_plan 16 32768 ""
 check "large profile" "$REC_PROFILE" "large"
 check "large db mem" "$REC_DB_MEM" "8192"
-check "large worker" "$REC_WORKER_MEM" "5120"
-check "large steady" "$REC_STEADY_MIB" "21504"
+check "large worker" "$REC_WORKER_MEM" "1536"
+check "large steady" "$REC_STEADY_MIB" "10784"
 check "large fits 32G" "$REC_FITS" "1"
 compute_plan 4 8192 "small"
 check "small profile" "$REC_PROFILE" "small"
-check "small steady" "$REC_STEADY_MIB" "5952"
+check "small steady" "$REC_STEADY_MIB" "4640"
 check "small fits 8G" "$REC_FITS" "1"
 compute_plan 2 2048 "micro"
 check "2 GiB micro forced -> no fit" "$REC_FITS" "0"
@@ -189,8 +191,8 @@ check "whitespace provider kind rejected" "$?" "2"
 TOO_MANY_PROVIDER_ENTRIES="$(python3 -c 'import json; print(json.dumps({f"provider-{index}": "value" for index in range(257)}, separators=(",", ":")))')"
 normalize_provider_api_keys_b64 "$(encode_provider_map "$TOO_MANY_PROVIDER_ENTRIES")" >/dev/null 2>&1
 check "provider entry count is bounded" "$?" "2"
-check "removed convention detected structurally" \
-  "$(is_removed_provider_api_key_env_name IRONRAG_ANYTHING_API_KEY; echo $?)" "0"
+validate_provider_key_name IRONRAG_ANYTHING_API_KEY 2>/dev/null
+check "removed convention detected structurally" "$?" 2
 
 echo "── release image pin sync: official pins update, custom overrides survive ──"
 TMP_ENV="$(mktemp)"
@@ -340,10 +342,13 @@ cp "${WORK}/.env" "$ORIGINAL_ENV"
 IRONRAG_NONINTERACTIVE=1 \
 IRONRAG_INSTALL_SKIP_DOWNLOAD=1 \
 IRONRAG_INSTALL_SKIP_DEPLOY=1 \
-IRONRAG_INSTALL_TEST_SIGNAL_AFTER_ENV_STAGE=TERM \
-  bash "$INSTALL_SH" local "$WORK" --port 19111 </dev/null >/dev/null 2>&1
+  bash -c '
+    IRONRAG_INSTALL_SOURCE_ONLY=1 source "$0"
+    sync_release_image_pins() { kill -TERM "$$"; }
+    run_main "$@"
+  ' "$INSTALL_SH" local "$WORK" --port 19111 </dev/null >/dev/null 2>&1
 signal_rc=$?
-check "TERM seam exits 143" "$signal_rc" "143"
+check "TERM after writing staged port exits 143" "$signal_rc" "143"
 check "TERM leaves live .env byte-identical" "$(cmp -s "$ORIGINAL_ENV" "${WORK}/.env" && echo yes || echo no)" "yes"
 check "TERM removes secret-bearing stage" "$(find "$WORK" -maxdepth 1 -name '.env.next.*' -print -quit)" ""
 rm -f "$ORIGINAL_ENV"
@@ -388,14 +393,57 @@ PINNED_PROVIDER_MAP_B64="$(encode_provider_map '{"alpha7":"sk-pinned-0001"}')" #
 
 run_install "$WORK"
 check "pinned cap preserved" "$(env_get IRONRAG_DB_MEMORY_LIMIT "${WORK}/.env")" "9999M"
+{
+  printf 'IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64=%s\n' "$PINNED_PROVIDER_MAP_B64"
+  printf 'export IRONRAG_WORKER_MEMORY_LIMIT = 2304M\n'
+} >"${WORK}/.env"
+run_install "$WORK"
+check "exported worker-only cap preserved" "$(env_get IRONRAG_WORKER_MEMORY_LIMIT "${WORK}/.env")" "2304M"
+plan="$(IRONRAG_DETECT_CPUS=4 IRONRAG_DETECT_MEM_MIB=6144 bash "$INSTALL_SH" \
+  --plan-only local "$WORK" </dev/null 2>&1)"
+check "rerun without a profile warns that actual fit is unknown" \
+  "$(grep -Fq 'Upgrade memory fit is unknown' <<< "$plan" && echo yes)" "yes"
+plan="$(IRONRAG_DETECT_CPUS=4 IRONRAG_DETECT_MEM_MIB=6144 bash "$INSTALL_SH" \
+  --profile small --plan-only local "$WORK" </dev/null 2>&1)"
+check "running-upgrade overlap warned on 6 GiB" \
+  "$(grep -Fq 'Upgrade overlap (6688 MiB) exceeds' <<< "$plan" && echo yes)" "yes"
 run_install "$WORK" --profile micro --recompute-resources
-recomputed="$(env_get IRONRAG_DB_MEMORY_LIMIT "${WORK}/.env")"
-if [ "$recomputed" != "9999M" ] && [ -n "$recomputed" ]; then pass; else fail "recompute should overwrite pinned cap, got [$recomputed]"; fi
+check "explicit recompute replaces the worker-only cap" \
+  "$(env_get IRONRAG_WORKER_MEMORY_LIMIT "${WORK}/.env")" "1280M"
+check "recompute removed the previous exported assignment" \
+  "$(! grep -q '^export IRONRAG_WORKER_MEMORY_LIMIT' "${WORK}/.env" && echo yes)" "yes"
 check "recompute writes profile provider cap" "$(env_get IRONRAG_PROVIDER_CONCURRENCY_MAX_OUTBOUND "${WORK}/.env")" "8"
 check "recompute writes profile provider reserve" "$(env_get IRONRAG_PROVIDER_CONCURRENCY_QUERY_RESERVED "${WORK}/.env")" "2"
 check "key still intact after recompute" \
   "$(env_get IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64 "${WORK}/.env")" \
   "$PINNED_PROVIDER_MAP_B64"
+
+multiline_fixture="$(cat <<'EOF'
+'fixture start
+export IRONRAG_WORKER_MEMORY_LIMIT = 2304M
+fixture end'
+EOF
+)"
+{
+  printf 'IRONRAG_UI_BOOTSTRAP_ADMIN_LOGIN=fixture-admin\n'
+  printf 'IRONRAG_UI_BOOTSTRAP_ADMIN_EMAIL=admin@example.test\n'
+  printf 'IRONRAG_UI_BOOTSTRAP_ADMIN_PASSWORD=%s\n' "$multiline_fixture"
+} >"${WORK}/.env"
+run_install "$WORK" --profile micro
+check "a line in a quoted value is not a resource pin" \
+  "$(env_get IRONRAG_WORKER_MEMORY_LIMIT "${WORK}/.env")" "1280M"
+run_install "$WORK" --profile small --recompute-resources
+check "recompute preserves the complete multiline value" \
+  "$(env_get IRONRAG_UI_BOOTSTRAP_ADMIN_PASSWORD "${WORK}/.env")" "$multiline_fixture"
+check "recompute updates the top-level worker cap" \
+  "$(env_get IRONRAG_WORKER_MEMORY_LIMIT "${WORK}/.env")" "1536M"
+printf "COMPOSE_PROJECT_NAME='fixture' IRONRAG_UI_BOOTSTRAP_ADMIN_PASSWORD=%s\n" \
+  "$multiline_fixture" >"${WORK}/.env"
+cp "${WORK}/.env" "${WORK}/.expected"
+env_file_set IRONRAG_WORKER_MEMORY_LIMIT 1280M "${WORK}/.env" 2>/dev/null
+check "rewrite refuses multiple assignments on a quoted dotenv line" "$?" "2"
+check "refused rewrite leaves the file untouched" \
+  "$(cmp -s "${WORK}/.expected" "${WORK}/.env" && echo yes)" "yes"
 rm -rf "$WORK"
 
 echo "── integration: fresh .env mints secrets + writes caps ──"
@@ -478,29 +526,53 @@ else
   echo "  SKIP: util-linux 'script' not available — interactive admin path not exercised"
 fi
 
-# ── require_resolved: the non-interactive fail-fast contract (sourced). ──────
-echo "── require_resolved: non-interactive contract ──"
-# Synthetic inputs only — the "required" field lives in the test, not the
-# installer's real variable table, so we exercise the mechanism without
-# inventing a production required value.
-(
-  INTERACTIVE=0
-  err_out="$(require_resolved "demo" "" 0 "--demo or IRONRAG_DEMO" 2>&1)"
-  rc=$?
-  check "missing + no default exits 3" "$rc" "3"
-  case "$err_out" in
-    *"required value 'demo' has no safe default"*) pass ;;
-    *) fail "fail-fast message missing exact field name; got [$err_out]" ;;
-  esac
-  case "$err_out" in
-    *"--demo or IRONRAG_DEMO"*) pass ;;
-    *) fail "fail-fast message must list how to set it; got [$err_out]" ;;
-  esac
-  require_resolved "demo" "" 1 "x" 2>/dev/null; check "missing + safe default OK" "$?" "0"
-  require_resolved "demo" "val" 0 "x" 2>/dev/null; check "present value OK" "$?" "0"
-  INTERACTIVE=1
-  require_resolved "demo" "" 0 "x" 2>/dev/null; check "interactive never fails (would prompt)" "$?" "0"
-)
+echo "── integration: keep saved network settings unless explicitly changed ──"
+WORK="$(mktemp -d)"
+cp "$ROOT_DIR/docker-compose.yml" "$ROOT_DIR/.env.example" "$WORK/"
+printf 'export IRONRAG_PORT = "19200" # published\nIRONRAG_FRONTEND_ORIGIN=https://docs.example.test\n' >"$WORK/.env"
+run_install "$WORK"
+check "re-run keeps quoted port and comment" "$(env_get IRONRAG_PORT "$WORK/.env")" '"19200" # published'
+check "re-run keeps public origin" "$(env_get IRONRAG_FRONTEND_ORIGIN "$WORK/.env")" "https://docs.example.test"
+plan="$(bash "$INSTALL_SH" --non-interactive --plan-only local "$WORK" 2>&1)"
+check "plan uses saved port" "$(grep -c 'Port: 19200$' <<<"$plan")" "1"
+IRONRAG_PORT=18123 run_install "$WORK"
+check "exported port beats saved port" "$(env_get IRONRAG_PORT "$WORK/.env")" "18123"
+check "port change keeps public origin" "$(env_get IRONRAG_FRONTEND_ORIGIN "$WORK/.env")" "https://docs.example.test"
+env_file_set IRONRAG_FRONTEND_ORIGIN 'http://127.0.0.1:18123,http://localhost:18123' "$WORK/.env"
+run_install "$WORK" --port 19201
+check "old local pair follows new port" "$(env_get IRONRAG_FRONTEND_ORIGIN "$WORK/.env")" \
+  'http://127.0.0.1:19201,http://localhost:19201'
+env_file_set IRONRAG_FRONTEND_ORIGIN 'http://127.0.0.1:8080,http://localhost:8080' "$WORK/.env"
+run_install "$WORK" --port 19202
+check "independent local pair is not managed" "$(env_get IRONRAG_FRONTEND_ORIGIN "$WORK/.env")" \
+  'http://127.0.0.1:8080,http://localhost:8080'
+cp "$WORK/.env" "$WORK/before"
+for invalid in '' 0 65536 '80:90' '12a' $'80\nOTHER=value'; do
+  run_install "$WORK" "--port=$invalid"
+  check "invalid port exits 2" "$?" "2"
+done
+check "invalid ports do not change .env" "$(cmp -s "$WORK/before" "$WORK/.env" && echo same)" same
+rm -rf "$WORK"
+
+echo "── integration: rejected configuration never commits a generated key ──"
+WORK="$(mktemp -d)"
+cp "$ROOT_DIR/docker-compose.yml" "$ROOT_DIR/.env.example" "$WORK/"
+printf 'IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64=invalid!\n' >"$WORK/.env"
+cp "$WORK/.env" "$WORK/before"
+run_install "$WORK"
+check "invalid saved provider map exits 2" "$?" "2"
+check "failed key backfill leaves .env unchanged" "$(cmp -s "$WORK/before" "$WORK/.env" && echo same)" same
+printf 'export IRONRAG_ARBITRARY_API_KEY = obsolete\n' >"$WORK/.env"
+run_install "$WORK"
+check "exported provider-specific assignment is rejected" "$?" "2"
+printf "NOTE='multiline\nIRONRAG_ARBITRARY_API_KEY=not-an-assignment\nend'\n" >"$WORK/.env"
+run_install "$WORK"
+check "embedded provider-key text is not an assignment" "$?" "0"
+printf "IRONRAG_UI_BOOTSTRAP_ADMIN_LOGIN=admin\nIRONRAG_UI_BOOTSTRAP_ADMIN_PASSWORD=''\n" >"$WORK/.env"
+run_install "$WORK"
+check "existing incomplete admin trio is refused" "$?" "3"
+check "no staged file after failed validation" "$(find "$WORK" -maxdepth 1 -name '.env.next.*' -print -quit)" ""
+rm -rf "$WORK"
 
 # ── resolve_value precedence: flag > env > prompt-default (sourced). ─────────
 echo "── resolve_value: flag > env > default ──"
@@ -596,14 +668,8 @@ echo "── integration: a partial admin triple is refused before .env is promo
 WORK="$(mktemp -d)"
 cp "${ROOT_DIR}/docker-compose.yml" "${WORK}/docker-compose.yml"
 cp "${ROOT_DIR}/.env.example"      "${WORK}/.env.example"
-# Pre-existing .env with its secrets already present, so the refusal must leave
-# it byte-identical: the credential master key is back-filled into the LIVE file
-# (not the stage), so it is seeded here and only the staged admin write differs.
-{
-  printf 'IRONRAG_POSTGRES_PASSWORD=pg-keep-0009\n' # pragma: allowlist secret (synthetic)
-  printf 'IRONRAG_CREDENTIAL_MASTER_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' # pragma: allowlist secret (synthetic)
-} >"${WORK}/.env"
-ENV_BEFORE="$(cat "${WORK}/.env")"
+printf 'IRONRAG_PORT=19200\n' >"${WORK}/.env"
+cp "$WORK/.env" "$WORK/before"
 IRONRAG_NONINTERACTIVE=1 \
 IRONRAG_INSTALL_SKIP_DOWNLOAD=1 \
 IRONRAG_INSTALL_SKIP_DEPLOY=1 \
@@ -611,7 +677,7 @@ IRONRAG_ADMIN_LOGIN=ops-admin \
 IRONRAG_ADMIN_PASSWORD="$ENV_ADMIN_PW" \
   bash "$INSTALL_SH" local "$WORK" </dev/null >"${WORK}/install.log" 2>&1
 check "login+password without email exits 3" "$?" "3"
-check "refused partial trio keeps .env byte-identical" "$(cat "${WORK}/.env")" "$ENV_BEFORE"
+check "refused partial trio keeps .env byte-identical" "$(cmp -s "$WORK/before" "$WORK/.env" && echo same)" same
 check "no admin trio written" "$(admin_trio_state "${WORK}/.env")" "000"
 case "$(cat "${WORK}/install.log")" in
   *IRONRAG_UI_BOOTSTRAP_ADMIN_EMAIL*) pass ;;
@@ -674,29 +740,207 @@ esac
 check "non-TTY wrote default port" "$(env_get IRONRAG_PORT "${WORK}/.env")" "19000"
 rm -rf "$WORK"
 
-# ── A different install must not trip over the default project's volumes. ──
-#
-# The guard that refuses to mint fresh secrets next to surviving Postgres
-# volumes checked two hardcoded names — `ironrag_postgres_data` and
-# `ironrag_content_storage_data` — no matter what the install was called. On a
-# host already running one IronRAG stack, a second install into its own
-# directory therefore refused, and the remedy it offered (`--reset-volumes`)
-# would have deleted the first one's database.
-echo "── volume guard: names only the project being installed ──"
-GUARD_BLOCK="$(
-  awk '/stale Docker volumes survive/,0' "$INSTALL_SH" | head -1
-  awk '/for vol in ironrag_postgres_data/{found=1} END{if(!found) print "MISSING"}' "$INSTALL_SH"
-)"
-case "$(awk '/^ *if \[ "\$compose_project" = "ironrag" \]; then/{print "guarded"}' "$INSTALL_SH")" in
-  *guarded*) pass ;;
-  *) fail "the legacy volume names are checked for every project, not only ironrag" ;;
+echo "── integration: volume reset only after validation and confirmation ──"
+WORK="$(mktemp -d)"
+cp "$ROOT_DIR/docker-compose.yml" "$ROOT_DIR/.env.example" "$WORK/"
+REAL_MV="$(command -v mv)"; export REAL_MV
+mkdir -p "$WORK/bin"
+cat >"$WORK/bin/mv" <<'MV'
+#!/usr/bin/env bash
+set -eu
+for dest in "$@"; do :; done
+if [ "$dest" = "${TEST_DIR}/.env" ] && [ "${FAIL_LIVE_MV:-0}" = 1 ]; then
+  echo "test mv: simulated failure" >&2
+  exit 13
+fi
+if [ "$dest" = "${TEST_DIR}/.env" ] && [ "${SIGNAL_GROUP_TERM:-0}" = 1 ]; then
+  own="$(ps -o pgid= -p $$ | tr -d ' ')"
+  recorded="$(cat "${TEST_DIR}/pgid")"
+  [ "$own" = "$recorded" ] || { echo "test mv: not in the recorded installer group" >&2; exit 91; }
+  [ "$own" != "${HARNESS_PGID:-}" ] || { echo "test mv: refusing to signal the harness group" >&2; exit 92; }
+  printf 'group\n' >"${TEST_DIR}/mv.ran"
+  kill -TERM -- "-${own}"
+fi
+exec "$REAL_MV" "$@"
+MV
+chmod +x "$WORK/bin/mv" || exit 1
+cat >"$WORK/docker" <<'DOCKER'
+#!/usr/bin/env bash
+set -eu
+case "$*" in
+  "compose version") ;;
+  "compose "*" config --quiet")
+    if [ "${SIGNAL_CONFIG:-0}" = 1 ]; then kill -TERM "$PPID"; fi
+    exit "${CONFIG_RC:-0}" ;;
+  "volume ls "*)
+    if [ "${LOOKUP_RC:-0}" != 0 ]; then exit "$LOOKUP_RC"; fi
+    if [ "${VOLUME_GONE:-0}" = 1 ] && [ -s "$LOG" ]; then exit 0; fi
+    case "$*" in
+      *'project=fixture '*'.volume=postgres_data '*)
+        [ "${UNLABELED:-0}" = 1 ] || echo "${TEST_VOLUME:-fixture_postgres_data}" ;;
+      *'name=^ironrag_postgres_data$'*) echo ironrag_postgres_data ;;
+      *'name=^fixture_postgres_data$'*) echo fixture_postgres_data ;;
+    esac ;;
+  "volume inspect "*) echo "${VOLUME_LABELS-null}" ;;
+  "compose "*" pull")
+    echo pull >>"$LOG"
+    if [ "${CONCURRENT_EDIT:-0}" = 1 ]; then echo IRONRAG_PORT=19001 >"$TEST_DIR/.env"; fi
+    exit "${PULL_RC:-0}" ;;
+  "volume rm "*)
+    echo "$*" >>"$LOG"
+    if [ "${SIGNAL_INSTALLER_TERM:-0}" = 1 ]; then
+      kill -TERM "$(cat "${TEST_DIR}/pgid")"
+    fi ;;
+  "compose up "*|"compose restart frontend"|"logs startup") ;;
+  "compose ps -a -q startup") echo startup ;;
+  "inspect startup "*) echo 'exited|0|0' ;;
+  *) exit 99 ;;
 esac
-# The generic, label-based lookup must still be there: it is what actually
-# protects an install from its own leftovers.
-case "$(grep -c 'com.docker.compose.project=\${compose_project}' "$INSTALL_SH")" in
-  0) fail "the project-scoped volume lookup is gone" ;;
-  *) pass ;;
-esac
+DOCKER
+chmod +x "$WORK/docker" || exit 1
+deploy_fixture() (
+  export PATH="$WORK/bin:$WORK:$PATH" LOG="$WORK/actions" TEST_DIR="$WORK"
+  [ "$(command -v docker)" = "$WORK/docker" ] || exit 99
+  export COMPOSE_PROJECT_NAME="${TEST_PROJECT:-fixture}" IRONRAG_INSTALL_SKIP_DOWNLOAD=1
+  export IRONRAG_INSTALL_SKIP_DEPLOY="${TEST_SKIP_DEPLOY:-0}" IRONRAG_DETECT_CPUS=4 IRONRAG_DETECT_MEM_MIB=8192
+  : >"$LOG"
+  if [ -n "${SIGNAL_FILE:-}" ]; then
+    rm -f "$SIGNAL_FILE"
+    if [ "${ISOLATE_GROUP:-0}" = 1 ]; then
+      setsid --wait bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' _ "$SIGNAL_FILE" \
+        bash "$INSTALL_SH" --non-interactive local "$WORK" "$@" </dev/null
+    else
+      bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' _ "$SIGNAL_FILE" \
+        bash "$INSTALL_SH" --non-interactive local "$WORK" "$@" </dev/null
+    fi
+  elif [ "${REVIEW:-0}" = 1 ]; then
+    printf '\n%s\n' "$ANSWER" | script -qec \
+      "bash '$INSTALL_SH' --interactive local '$WORK' --profile small --port 19200 --reset-volumes" /dev/null
+  else
+    bash "$INSTALL_SH" --non-interactive local "$WORK" "$@" </dev/null
+  fi
+) >"$WORK/install.log" 2>&1
+check_uncommitted() {
+  check "$1: no new .env" "$([ ! -e "$WORK/.env" ] && echo absent)" absent
+  check "$1: no reset" "$(grep -c '^volume rm ' "$WORK/actions")" 0
+  check "$1: no stage" "$(find "$WORK" -maxdepth 1 -name '.env.next.*' -print -quit)" ""
+}
+deploy_fixture
+check "existing volume without reset stops installation" "$?" 1
+check_uncommitted "default guard"
+IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64='invalid!' deploy_fixture --reset-volumes
+check "invalid provider map before reset" "$?" 2
+check_uncommitted "provider error"
+deploy_fixture --admin-login admin --reset-volumes
+check "partial administrator before reset" "$?" 3
+check_uncommitted "admin error"
+deploy_fixture --admin-email test@example.test --reset-volumes
+check "missing admin login before reset" "$?" 3
+check_uncommitted "missing admin login"
+SIGNAL_CONFIG=1 deploy_fixture --reset-volumes
+check "interrupted fresh install" "$?" 143
+check_uncommitted TERM
+CONFIG_RC=1 deploy_fixture --reset-volumes
+check "invalid Compose plan" "$?" 2
+check_uncommitted "Compose error"
+LOOKUP_RC=1 deploy_fixture --reset-volumes
+check "volume lookup failed" "$?" 1
+check_uncommitted "volume lookup"
+TEST_VOLUME=other_postgres_data deploy_fixture --reset-volumes
+check "wrong physical volume" "$?" 1
+check_uncommitted "custom volume"
+VOLUME_GONE=1 deploy_fixture --reset-volumes
+check "volume list changed during pull" "$?" 1
+check_uncommitted "changed volumes"
+touch "$WORK/docker-compose.override.yml"
+deploy_fixture --reset-volumes
+check "ambiguous volume scope" "$?" 1
+check_uncommitted "custom Compose"
+rm -f "$WORK/docker-compose.override.yml"
+TEST_PROJECT=ironrag deploy_fixture
+check "unlabelled default volume" "$?" 1
+check_uncommitted "unlabelled default project"
+if command -v script >/dev/null 2>&1; then
+  REVIEW=1 ANSWER='' deploy_fixture
+  check "Enter refuses destructive reset" "$?" 1
+  check "reset warning names exact volume" "$(grep -c 'permanently delete: fixture_postgres_data' "$WORK/install.log")" 1
+  check_uncommitted "default answer"
+  printf 'IRONRAG_PORT=19210\n' >"$WORK/.env"
+  cp "$WORK/.env" "$WORK/before"
+  REVIEW=1 ANSWER=n deploy_fixture
+  check "cancel upgrade at review" "$?" 1
+  check "cancel preserves missing key and saved settings" "$(cmp -s "$WORK/before" "$WORK/.env" && echo same)" same
+  rm -f "$WORK/.env"
+fi
+PULL_RC=1 deploy_fixture --reset-volumes
+check "image pull failure" "$?" 1
+check_uncommitted "pull error"
+CONCURRENT_EDIT=1 deploy_fixture --reset-volumes
+check "concurrent .env creation stops reset" "$?" 1
+check "new .env kept" "$(env_get IRONRAG_PORT "$WORK/.env")" 19001
+check "no volume removal after concurrent edit" "$(cat "$WORK/actions")" pull
+rm -f "$WORK/.env"
+deploy_fixture --reset-volumes
+check "validated explicit reset succeeds" "$?" 0
+check "only the selected project is reset after pull" "$(cat "$WORK/actions")" $'pull\nvolume rm fixture_postgres_data'
+check "new .env installed after reset" "$(env_get IRONRAG_PORT "$WORK/.env")" 19000
+rm -f "$WORK/.env"
+TEST_PROJECT=second deploy_fixture
+check "a second installation ignores unlabelled default volumes" "$?" 0
+check "no other project reset" "$(cat "$WORK/actions")" pull
+rm -f "$WORK/.env"
+UNLABELED=1 deploy_fixture --reset-volumes
+check "unlabelled volume for non-default project stops reset" "$?" 1
+check_uncommitted "unlabelled non-default volume"
+UNLABELED=1 deploy_fixture
+check "unlabelled non-default volume without reset stops" "$?" 1
+check_uncommitted "unlabelled non-default volume, no reset"
+TEST_PROJECT=ironrag VOLUME_LABELS='{"com.docker.compose.project":"other"}' deploy_fixture --reset-volumes
+check "foreign labels on default volume stop reset" "$?" 1
+check_uncommitted "foreign-labelled default volume"
+TEST_PROJECT=ironrag VOLUME_LABELS='' deploy_fixture --reset-volumes
+check "missing inspection output stops reset" "$?" 1
+check_uncommitted "unknown labels"
+TEST_PROJECT=ironrag deploy_fixture --reset-volumes
+check "unlabelled legacy default volume resets" "$?" 0
+check "legacy default reset removes only its volume" "$(cat "$WORK/actions")" $'pull\nvolume rm ironrag_postgres_data'
+check "legacy default reset installs .env" "$(env_get IRONRAG_PORT "$WORK/.env")" 19000
+rm -f "$WORK/.env"
+SIGNAL_INSTALLER_TERM=1 SIGNAL_FILE="$WORK/pgid" deploy_fixture --reset-volumes
+check "TERM to installer during volume rm exits 143" "$?" 143
+check "reset applied before deferred exit" "$(cat "$WORK/actions")" $'pull\nvolume rm fixture_postgres_data'
+check "deferred TERM still installs the new .env" "$(env_get IRONRAG_PORT "$WORK/.env")" 19000
+check "parent logged the deferred signal" "$(grep -c 'Interrupted after the volume reset' "$WORK/install.log")" 1
+check "deferred TERM leaves no stage" "$(find "$WORK" -maxdepth 1 -name '.env.next.*' -print -quit)" ""
+rm -f "$WORK/.env" "$WORK/pgid"
+if command -v setsid >/dev/null 2>&1; then
+  HARNESS_PGID="$(ps -o pgid= -p $$ | tr -d ' ')"; export HARNESS_PGID
+  rm -f "$WORK/mv.ran" "$WORK/pgid"
+  SIGNAL_GROUP_TERM=1 SIGNAL_FILE="$WORK/pgid" ISOLATE_GROUP=1 deploy_fixture --reset-volumes
+  check "group TERM during .env replacement exits 143" "$?" 143
+  check "installer ran in an isolated process group" "$([ "$(cat "$WORK/pgid")" != "$HARNESS_PGID" ] && echo isolated)" isolated
+  check "replacement ran in the isolated group" "$([ -s "$WORK/mv.ran" ] && echo yes)" yes
+  check "group TERM still applies the new .env" "$(env_get IRONRAG_PORT "$WORK/.env")" 19000
+  check "parent logged the deferred group signal" "$(grep -c 'Interrupted after the volume reset' "$WORK/install.log")" 1
+  check "group TERM reset applied" "$(cat "$WORK/actions")" $'pull\nvolume rm fixture_postgres_data'
+  check "group TERM leaves no stage" "$(find "$WORK" -maxdepth 1 -name '.env.next.*' -print -quit)" ""
+  rm -f "$WORK/.env" "$WORK/pgid" "$WORK/mv.ran"
+fi
+FAIL_LIVE_MV=1 deploy_fixture --reset-volumes
+check "failed .env replacement exits 12" "$?" 12
+check "failed replacement removed the reset volume" "$(cat "$WORK/actions")" $'pull\nvolume rm fixture_postgres_data'
+check "failed replacement installs no live .env" "$([ ! -e "$WORK/.env" ] && echo absent)" absent
+kept_stage="$(find "$WORK" -maxdepth 1 -name '.env.next.*' -print -quit)"
+check "failed replacement keeps the prepared .env" "$([ -n "$kept_stage" ] && [ -f "$kept_stage/.env" ] && echo kept)" kept
+check "failure names the kept file" "$(grep -c "prepared file is kept at" "$WORK/install.log")" 1
+[ -n "$kept_stage" ] && rm -rf "$kept_stage"
+TEST_SKIP_DEPLOY=1 deploy_fixture --reset-volumes
+check "skip-deploy offline preparation succeeds" "$?" 0
+check "skip-deploy writes .env" "$(env_get IRONRAG_PORT "$WORK/.env")" 19000
+check "skip-deploy never removes volumes" "$(grep -c '^volume rm ' "$WORK/actions")" 0
+check "skip-deploy warns the reset is skipped" "$(grep -c 'Skipping the volume reset' "$WORK/install.log")" 1
+rm -f "$WORK/.env"
+rm -rf "$WORK"
 
 # ── Report ──
 echo ""

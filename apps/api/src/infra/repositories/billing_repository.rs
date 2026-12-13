@@ -126,7 +126,7 @@ pub struct BillingExecutionCostRow {
     pub library_id: Uuid,
     pub knowledge_document_id: Option<Uuid>,
     pub total_cost: Decimal,
-    pub currency_code: String,
+    pub currency_code: Option<String>,
     pub provider_call_count: i32,
     pub unpriced_provider_call_count: i32,
     pub updated_at: DateTime<Utc>,
@@ -262,9 +262,11 @@ struct BillingExecutionCostReadSnapshotRow {
 
 #[derive(Debug, Clone, FromRow)]
 pub struct BillingExecutionCostRollupRow {
-    pub currency_code: String,
+    pub currency_code: Option<String>,
+    pub mixed_currency: bool,
     pub total_cost: Decimal,
     pub provider_call_count: i64,
+    pub unpriced_provider_call_count: i64,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -357,7 +359,7 @@ pub struct UpsertBillingExecutionCost<'a> {
     pub library_id: Uuid,
     pub knowledge_document_id: Option<Uuid>,
     pub total_cost: Decimal,
-    pub currency_code: &'a str,
+    pub currency_code: Option<&'a str>,
     pub provider_call_count: i32,
     pub unpriced_provider_call_count: i32,
 }

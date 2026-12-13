@@ -7,7 +7,7 @@ use crate::{
     infra::repositories::catalog_repository::CatalogLibraryRow,
     mcp_types::{
         McpChunkReference, McpEntityReference, McpEvidenceReference, McpLibraryDescriptor,
-        McpReadabilityState, McpRelationReference, McpTechnicalFactReference,
+        McpReadabilityState, McpRelationReference, McpSearchExcerptKind, McpTechnicalFactReference,
     },
     services::{
         mcp::{
@@ -84,6 +84,7 @@ pub(crate) struct McpDocumentAccumulator {
     /// combine that compared incommensurate per-lane score scales.
     pub(crate) fusion: LaneRankFusion,
     pub(crate) excerpt: Option<String>,
+    pub(crate) excerpt_kind: Option<McpSearchExcerptKind>,
     excerpt_score: f64,
     pub(crate) excerpt_start_offset: Option<usize>,
     pub(crate) excerpt_end_offset: Option<usize>,
@@ -114,6 +115,7 @@ impl McpDocumentAccumulator {
             document_title,
             fusion: LaneRankFusion::default(),
             excerpt: None,
+            excerpt_kind: None,
             excerpt_score: f64::MIN,
             excerpt_start_offset: None,
             excerpt_end_offset: None,
@@ -144,6 +146,7 @@ impl McpDocumentAccumulator {
             document_title,
             fusion: LaneRankFusion::default(),
             excerpt: None,
+            excerpt_kind: None,
             excerpt_score: f64::MIN,
             excerpt_start_offset: None,
             excerpt_end_offset: None,
@@ -173,6 +176,7 @@ impl McpDocumentAccumulator {
             document_title,
             fusion: LaneRankFusion::default(),
             excerpt: None,
+            excerpt_kind: None,
             excerpt_score: f64::MIN,
             excerpt_start_offset: None,
             excerpt_end_offset: None,
@@ -244,35 +248,65 @@ impl McpDocumentAccumulator {
         }
     }
 
-    pub(crate) fn populate_excerpt_from_text(&mut self, text: &str, query: &str) {
+    pub(crate) fn populate_metadata_excerpt(&mut self, text: &str, query: &str) {
+        let kind = McpSearchExcerptKind::Metadata;
         if let Some((excerpt, start, end, score)) = preview_hit(text, query)
-            && score > self.excerpt_score
+            && self.prefers_excerpt(kind, score)
         {
             self.excerpt = Some(excerpt);
+            self.excerpt_kind = Some(kind);
             self.excerpt_score = score;
             self.excerpt_start_offset = Some(byte_offset_to_char_offset(text, start));
             self.excerpt_end_offset = Some(byte_offset_to_char_offset(text, end));
         }
     }
 
-    /// Builds a bounded, match-centered preview from the chosen block's
-    /// original source text. The returned offsets are block-local, so this path
-    /// deliberately leaves document excerpt offsets unset. The persisted block
-    /// span remains a trustworthy character anchor into the full revision.
+    pub(crate) fn populate_document_excerpt(
+        &mut self,
+        canonical: Option<&str>,
+        text: &str,
+        source_start: Option<i32>,
+        query: &str,
+    ) {
+        let kind = McpSearchExcerptKind::DocumentContent;
+        let Some(canonical) = canonical else { return };
+        let Some((excerpt, local_start, _, score)) = preview_hit(text, query) else { return };
+        if !self.prefers_excerpt(kind, score) {
+            return;
+        }
+        let candidate_start = source_start
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| offset.checked_add(byte_offset_to_char_offset(text, local_start)));
+        let Some(start) = locate_document_excerpt(canonical, &excerpt, candidate_start) else {
+            return;
+        };
+        self.excerpt_end_offset = Some(start + excerpt.chars().count());
+        self.excerpt_start_offset = Some(start);
+        self.excerpt = Some(excerpt);
+        self.excerpt_kind = Some(kind);
+        self.excerpt_score = score;
+    }
+
+    pub(crate) fn read_anchor(&self) -> Option<usize> {
+        if self.excerpt_kind == Some(McpSearchExcerptKind::DocumentContent) {
+            return self.excerpt_start_offset;
+        }
+        self.suggested_start_offset
+    }
+
+    fn prefers_excerpt(&self, kind: McpSearchExcerptKind, score: f64) -> bool {
+        self.excerpt_kind
+            .is_none_or(|current| kind > current || (kind == current && score > self.excerpt_score))
+    }
+
     pub(crate) fn merge_structured_block_match(
         &mut self,
         row: &crate::infra::repositories::content_structured_block_search_repository::ContentStructuredBlockSearchRow,
+        canonical: Option<&str>,
         query: &str,
         read_window_chars: usize,
     ) {
-        if let Some((excerpt, _, _, score)) = preview_hit(&row.source_text, query)
-            && score > self.excerpt_score
-        {
-            self.excerpt = Some(excerpt);
-            self.excerpt_score = score;
-            self.excerpt_start_offset = None;
-            self.excerpt_end_offset = None;
-        }
+        self.populate_document_excerpt(canonical, &row.source_text, row.span_start, query);
         self.merge_chunk_span_anchor(row.span_start, row.text_score, read_window_chars);
     }
 
@@ -297,6 +331,24 @@ impl McpDocumentAccumulator {
             })
             .collect()
     }
+}
+
+fn locate_document_excerpt(
+    canonical: &str,
+    excerpt: &str,
+    candidate_start: Option<usize>,
+) -> Option<usize> {
+    if let Some(start) = candidate_start
+        && let Some((byte, _)) = canonical.char_indices().nth(start)
+        && canonical[byte..].starts_with(excerpt)
+    {
+        return Some(start);
+    }
+    // When a stored span is missing or drifted, only a unique exact match
+    // can identify the selected occurrence in the revision.
+    let byte = canonical.find(excerpt)?;
+    let next = canonical[byte..].chars().next()?.len_utf8();
+    (!canonical[byte + next..].contains(excerpt)).then(|| canonical[..byte].chars().count())
 }
 
 fn byte_offset_to_char_offset(text: &str, byte_offset: usize) -> usize {
@@ -325,7 +377,10 @@ pub(crate) fn window_safe_start_offset(
 
 #[cfg(test)]
 mod tests {
-    use super::{McpDocumentAccumulator, byte_offset_to_char_offset, window_safe_start_offset};
+    use super::{
+        McpDocumentAccumulator, McpSearchExcerptKind, byte_offset_to_char_offset,
+        window_safe_start_offset,
+    };
     use crate::infra::repositories::{
         content_metadata_search_repository::ContentDocumentMetadataSearchRow,
         content_structured_block_search_repository::ContentStructuredBlockSearchRow,
@@ -354,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_block_match_keeps_headline_offsets_unset_and_uses_block_span_anchor() {
+    fn structured_block_excerpt_identifies_its_occurrence_in_the_revision() {
         let row = ContentStructuredBlockSearchRow {
             document_id: Uuid::from_u128(1),
             workspace_id: Uuid::from_u128(2),
@@ -367,20 +422,20 @@ mod tests {
             text_score: 0.5,
         };
         let mut accumulator = McpDocumentAccumulator::from_structured_block(&row);
+        let canonical = format!("{}{}", "я".repeat(240), row.source_text);
 
-        accumulator.merge_structured_block_match(&row, "search-anchor", 120);
+        accumulator.merge_structured_block_match(&row, Some(&canonical), "search-anchor", 120);
 
-        assert!(
-            accumulator.excerpt.as_deref().is_some_and(|value| value.contains("search-anchor"))
-        );
-        assert_eq!(accumulator.excerpt_start_offset, None);
-        assert_eq!(accumulator.excerpt_end_offset, None);
-        assert_eq!(accumulator.suggested_start_offset, Some(240));
+        assert_eq!(accumulator.excerpt.as_deref(), Some(row.source_text.as_str()));
+        assert_eq!(accumulator.excerpt_start_offset, Some(240));
+        assert_eq!(accumulator.excerpt_end_offset, Some(canonical.chars().count()));
+        assert_eq!(accumulator.read_anchor(), Some(240));
     }
 
     #[test]
-    fn populated_chunk_excerpt_uses_character_offsets_after_diacritic_fold() {
+    fn populated_chunk_excerpt_corrects_a_drifted_span_without_losing_source_glyphs() {
         let normalized_text = format!("{}Résumé suffix", "α".repeat(100));
+        let canonical = format!("Title\n{normalized_text}");
         let row = ContentStructuredBlockSearchRow {
             document_id: Uuid::from_u128(1),
             workspace_id: Uuid::from_u128(2),
@@ -394,14 +449,26 @@ mod tests {
         };
         let mut accumulator = McpDocumentAccumulator::from_structured_block(&row);
 
-        accumulator.populate_excerpt_from_text(&normalized_text, "resume");
+        accumulator.populate_document_excerpt(
+            Some(&canonical),
+            &normalized_text,
+            Some(0),
+            "resume",
+        );
 
         assert!(accumulator.excerpt.as_deref().is_some_and(|value| value.contains("Résumé")));
-        assert_eq!(accumulator.excerpt_start_offset, Some(60));
+        assert_eq!(accumulator.excerpt_start_offset, Some(66));
     }
 
     #[test]
-    fn stronger_body_match_replaces_earlier_metadata_token_excerpt() {
+    fn ambiguous_unanchored_or_projected_excerpt_is_not_document_content() {
+        assert_eq!(super::locate_document_excerpt("абаба", "аба", None), None);
+        assert_eq!(super::locate_document_excerpt("абаба", "аба", Some(2)), Some(2));
+        assert_eq!(super::locate_document_excerpt("published text", "projected text", None), None);
+    }
+
+    #[test]
+    fn body_excerpt_has_priority_over_matching_metadata() {
         let row = ContentDocumentMetadataSearchRow {
             document_id: Uuid::from_u128(1),
             workspace_id: Uuid::from_u128(2),
@@ -410,27 +477,26 @@ mod tests {
             readable_revision_id: Some(Uuid::from_u128(4)),
             revision_title: Some("Upload Proof".to_string()),
             metadata_score: 150.0,
-            matched_text: "Upload Proof".to_string(),
+            matched_text: "Shared operation proof".to_string(),
         };
         let mut accumulator = McpDocumentAccumulator::from_metadata(&row);
 
-        accumulator.populate_excerpt_from_text(&row.matched_text, "shared operation proof");
-        assert_eq!(accumulator.excerpt.as_deref(), Some("Upload Proof"));
+        accumulator.populate_metadata_excerpt(&row.matched_text, "shared operation proof");
+        assert_eq!(accumulator.excerpt.as_deref(), Some("Shared operation proof"));
 
-        accumulator.populate_excerpt_from_text(
-            "Shared operation proof from the authoritative document body.",
-            "shared operation proof",
-        );
+        let body = "The original passage records a completed handoff.";
+        accumulator.populate_document_excerpt(Some(body), body, Some(0), "shared operation proof");
         accumulator.merge_chunk_span_anchor(Some(600), 0.1, 120);
 
         assert!(
             accumulator
                 .excerpt
                 .as_deref()
-                .is_some_and(|excerpt| excerpt.contains("Shared operation proof"))
+                .is_some_and(|excerpt| excerpt.contains("completed handoff"))
         );
+        assert_eq!(accumulator.excerpt_kind, Some(McpSearchExcerptKind::DocumentContent));
         assert_eq!(accumulator.excerpt_start_offset, Some(0));
-        assert_eq!(accumulator.suggested_start_offset, Some(600));
+        assert_eq!(accumulator.read_anchor(), Some(0));
     }
 
     #[test]

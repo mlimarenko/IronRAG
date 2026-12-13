@@ -126,7 +126,7 @@ impl ContentService {
     pub(super) async fn materialize_inline_text_mutation(
         &self,
         state: &AppState,
-        admission: &ContentMutationAdmission,
+        admission: ContentMutationAdmission,
         text: String,
         file_name: Option<String>,
         mime_type: Option<String>,
@@ -134,7 +134,6 @@ impl ContentService {
         let mutation_id = admission.mutation.id;
         let service = self.clone();
         let state = state.clone();
-        let admission = admission.clone();
         // A spawned task does not inherit the ambient span, so attach the
         // request span explicitly: an ingest detached by a client disconnect
         // must stay correlatable with the request that admitted it.
@@ -253,14 +252,18 @@ impl ContentService {
         .await;
         drop(heartbeat_guard);
 
-        self.apply_inline_lifecycle_outcome(
-            state,
-            &context,
-            InlineAttemptIdentity { id: attempt.id, started_at: attempt.started_at },
-            abort_guard,
-            lifecycle_result,
-        )
-        .await
+        let mut receipt = self
+            .apply_inline_lifecycle_outcome(
+                state,
+                &context,
+                InlineAttemptIdentity { id: attempt.id, started_at: attempt.started_at },
+                abort_guard,
+                lifecycle_result,
+            )
+            .await?;
+        // Reloading the terminal state does not make the original submission a replay.
+        receipt.replayed = admission.replayed;
+        Ok(receipt)
     }
 
     /// Publishes the terminal state that the post-lease outcome selects. Each arm
@@ -357,22 +360,6 @@ impl ContentService {
             );
         }
         invalidate_library_embedding_profile_inventory(context.library_id);
-        if let Err(error) = self
-            .converge_document_technical_facts(
-                state,
-                context.document_id,
-                Some(context.revision_id),
-            )
-            .await
-        {
-            warn!(
-                document_id = %context.document_id,
-                revision_id = %context.revision_id,
-                mutation_id = %context.mutation_id,
-                ?error,
-                "post-publication technical fact convergence failed after inline mutation commit"
-            );
-        }
         self.get_mutation_admission(state, context.mutation_id).await
     }
 

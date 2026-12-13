@@ -283,20 +283,6 @@ impl ContentService {
         }))
     }
 
-    pub(crate) async fn persist_inline_file_source(
-        &self,
-        state: &AppState,
-        input: InlineFileSourceInput<'_>,
-    ) -> Result<String, ApiError> {
-        let InlineFileSourceInput { workspace_id, library_id, file_name, checksum, file_bytes } =
-            input;
-        state
-            .content_storage
-            .persist_revision_source(workspace_id, library_id, file_name, checksum, file_bytes)
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))
-    }
-
     pub(crate) async fn persist_inline_file_source_with_storage_lock(
         &self,
         state: &AppState,
@@ -304,36 +290,20 @@ impl ContentService {
     ) -> Result<(String, PersistedRevisionSourceGuard), ApiError> {
         let InlineFileSourceInput { workspace_id, library_id, file_name, checksum, file_bytes } =
             input;
-        let storage_lock = content_mutation_repository::acquire_content_library_storage_lock(
-            &state.persistence.postgres,
-            library_id,
-        )
-        .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         let storage_key = ContentStorageService::build_revision_storage_key(
             workspace_id,
             library_id,
             file_name,
             checksum,
         );
-        // Arm before the write, transferring the library storage lock into the
-        // guard: an abort during the write, or before admission commits, leaves
-        // the blob unreferenced and the guard reclaims it under that same lock.
-        // The caller disarms once admission commits; the lock is released only
-        // then (or on armed drop).
-        let guard = PersistedRevisionSourceGuard::arm(
-            state,
-            workspace_id,
-            library_id,
-            storage_key.clone(),
-            storage_lock,
-        );
-        let persisted_storage_key = self
-            .persist_inline_file_source(
-                state,
-                InlineFileSourceInput { workspace_id, library_id, file_name, checksum, file_bytes },
-            )
-            .await?;
+        let guard =
+            PersistedRevisionSourceGuard::arm(state, workspace_id, library_id, storage_key.clone())
+                .await?;
+        let persisted_storage_key = state
+            .content_storage
+            .persist_revision_source(workspace_id, library_id, file_name, checksum, file_bytes)
+            .await
+            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         debug_assert_eq!(
             persisted_storage_key, storage_key,
             "persisted key must match the key armed on the guard",
@@ -415,7 +385,7 @@ impl ContentService {
                 "append base does not belong to the requested document scope".to_owned(),
             ));
         }
-        let replacement = content_revision_repository::get_revision_replacement_identity(
+        let mut replacement = content_revision_repository::get_revision_replacement_identity(
             &state.persistence.postgres,
             base_revision_id,
         )
@@ -426,6 +396,8 @@ impl ContentService {
                 "append base has no unambiguous immutable replacement identity".to_owned(),
             )
         })?;
+        // The source is immutable, but PATCH can change or clear its hint in place.
+        replacement.document_hint = base_revision.document_hint;
         let storage_key = base_revision.storage_key.as_deref().ok_or_else(|| {
             ApiError::BadRequest(
                 "append is not supported for revisions without stored source bytes".to_string(),
@@ -437,26 +409,31 @@ impl ContentService {
                 replacement.mime_type
             )));
         }
-        let raw_bytes =
-            if state.content_storage.has_revision_source(storage_key).await.map_err(|error| {
-                ApiError::internal_with_log(error, "failed to probe revision source storage")
-            })? {
-                state.content_storage.read_revision_source(storage_key).await.map_err(|error| {
-                    ApiError::internal_with_log(
-                        error,
-                        "failed to read revision source from storage",
-                    )
-                })?
-            } else {
-                return Err(ApiError::Conflict("append base source bytes are missing".to_owned()));
-            };
-        if replacement.checksum != format!("sha256:{}", super::super::sha256_hex_bytes(&raw_bytes))
-            || usize::try_from(replacement.byte_size).ok() != Some(raw_bytes.len())
+        let raw_bytes = match state
+            .content_storage
+            .read_verified_revision_source(
+                storage_key,
+                &replacement.checksum,
+                replacement.byte_size,
+            )
+            .await
         {
-            return Err(ApiError::Conflict(
-                "append base source bytes disagree with immutable identity".to_owned(),
-            ));
-        }
+            Ok(raw_bytes) => raw_bytes,
+            Err(ContentServiceError::NotFound { .. }) => {
+                return Err(ApiError::Conflict("append base source bytes are missing".to_owned()));
+            }
+            Err(ContentServiceError::StateConflict { .. }) => {
+                return Err(ApiError::Conflict(
+                    "append base source bytes disagree with immutable identity".to_owned(),
+                ));
+            }
+            Err(error) => {
+                return Err(ApiError::internal_with_log(
+                    error,
+                    "failed to read revision source from storage",
+                ));
+            }
+        };
         Ok(super::super::AppendableDocumentSource { raw_bytes, replacement })
     }
 }

@@ -1,4 +1,23 @@
 use super::*;
+use crate::domains::content::ContentSourceAccess;
+
+fn revision_source_access(
+    revision: &ContentRevision,
+    external_key: &str,
+) -> Option<ContentSourceAccess> {
+    describe_content_source(
+        revision.document_id,
+        Some(revision.id),
+        crate::services::content::source_access::ContentSourceInputs {
+            content_source_kind: &revision.content_source_kind,
+            source_uri: revision.source_uri.as_deref(),
+            storage_key: revision.storage_key.as_deref(),
+            title: revision.title.as_deref(),
+            external_key,
+        },
+    )
+    .access
+}
 
 /// The document rows a summary is assembled from: the document itself, its
 /// content head and latest pipeline rows, and the revision-keyed prefetch.
@@ -126,6 +145,16 @@ impl ContentService {
         if let Some(revision) = effective_readiness_row {
             revisions_by_id.entry(revision.revision_id).or_insert(revision);
         }
+        let canonical_revision_ids = revisions_by_id.keys().copied().collect::<Vec<_>>();
+        let canonical_revisions_by_id = content_revision_repository::list_revisions_by_ids(
+            &state.persistence.postgres,
+            &canonical_revision_ids,
+        )
+        .await
+        .map_err(|e| ApiError::internal_with_log(e, "internal"))?
+        .into_iter()
+        .map(|revision| (revision.id, revision))
+        .collect::<HashMap<_, _>>();
 
         let mut structured_revisions_by_revision_id = HashMap::new();
         if let Some(revision) = prepared_revision_row {
@@ -157,6 +186,7 @@ impl ContentService {
                 latest_job,
                 prefetched: &PrefetchedDocumentSummaryData {
                     revisions_by_id,
+                    canonical_revisions_by_id,
                     structured_revisions_by_revision_id,
                     web_pages_by_result_revision_id,
                 },
@@ -166,6 +196,73 @@ impl ContentService {
             head.document_summary = document_summary;
         }
         Ok(summary)
+    }
+
+    /// Builds the inspector summary for a document that has an admitted content
+    /// row but no knowledge-plane row: choose the active head revision or the
+    /// newest stored source, expose its source access and the latest pipeline
+    /// rows. Readiness and prepared segments stay absent because no knowledge
+    /// revision was ever produced.
+    pub(super) async fn build_content_plane_document_summary(
+        &self,
+        state: &AppState,
+        snapshot: &content_document_head_repository::ContentDocumentReadSnapshot,
+        latest_mutation: Option<ContentMutation>,
+        latest_job: Option<ContentDocumentPipelineJob>,
+    ) -> Result<ContentDocumentSummary, ApiError> {
+        let document_id = snapshot.head.document_id;
+        let content_row = content_document_repository::get_document_by_id(
+            &state.persistence.postgres,
+            document_id,
+        )
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "content document lookup failed"))?
+        .ok_or_else(|| ApiError::resource_not_found("document", document_id))?;
+        let head = ContentDocumentHead {
+            visibility_intent_id: snapshot.head.visibility_intent_id,
+            document_id,
+            active_revision_id: snapshot.head.active_revision_id,
+            readable_revision_id: snapshot.head.readable_revision_id,
+            latest_mutation_id: snapshot.head.latest_mutation_id,
+            latest_successful_attempt_id: snapshot.head.latest_successful_attempt_id,
+            head_updated_at: snapshot.head.head_updated_at,
+            document_summary: snapshot
+                .head
+                .document_summary
+                .clone()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+        };
+        Ok(ContentDocumentSummary {
+            document: map_document_row(content_row),
+            file_name: None,
+            head: Some(head),
+            active_revision: None,
+            source_access: None,
+            readiness: None,
+            readiness_summary: None,
+            prepared_revision: None,
+            web_page_provenance: None,
+            pipeline: ContentDocumentPipelineState { latest_mutation, latest_job },
+        })
+    }
+
+    pub(super) async fn attach_inspection_source(
+        &self,
+        state: &AppState,
+        snapshot: &content_document_head_repository::ContentDocumentReadSnapshot,
+        summary: &mut ContentDocumentSummary,
+    ) -> Result<(), ApiError> {
+        let revision = self.get_inspection_revision(state, snapshot).await?;
+        summary.source_access = revision
+            .as_ref()
+            .and_then(|revision| revision_source_access(revision, &snapshot.external_key));
+        summary.file_name = snapshot
+            .inspection_source_file_name
+            .clone()
+            .or_else(|| Some(snapshot.external_key.clone()));
+        summary.active_revision = revision;
+        Ok(())
     }
 
     #[tracing::instrument(
@@ -194,6 +291,15 @@ impl ContentService {
             .into_iter()
             .map(|row| (row.revision_id, row))
             .collect::<HashMap<_, _>>();
+        let canonical_revisions_by_id = content_revision_repository::list_revisions_by_ids(
+            &state.persistence.postgres,
+            &revision_ids,
+        )
+        .await
+        .map_err(|e| ApiError::internal_with_log(e, "internal"))?
+        .into_iter()
+        .map(|revision| (revision.id, revision))
+        .collect::<HashMap<_, _>>();
 
         let effective_revision_ids = documents
             .iter()
@@ -237,6 +343,7 @@ impl ContentService {
 
         Ok(PrefetchedDocumentSummaryData {
             revisions_by_id,
+            canonical_revisions_by_id,
             structured_revisions_by_revision_id,
             web_pages_by_result_revision_id,
         })
@@ -254,7 +361,6 @@ impl ContentService {
             latest_job,
             prefetched,
         } = input;
-        let document_external_key = document_row.external_key.clone();
         let deleted_document =
             document_row.document_state == "deleted" || document_row.deleted_at.is_some();
         let active_revision_row = document_row
@@ -265,8 +371,6 @@ impl ContentService {
             active_revision_row.as_ref(),
             &prefetched.revisions_by_id,
         );
-        let effective_readiness_row =
-            (!deleted_document).then_some(display_revision_row.clone()).flatten();
         let operational_revision_failed = document_row.readable_revision_id.is_none()
             && active_revision_row.as_ref().is_some_and(|revision| {
                 revision.document_id == document_row.document_id
@@ -277,8 +381,21 @@ impl ContentService {
         // Knowledge active state is private progress evidence, never a source
         // publication. Only the selected published row enters public metadata.
         document_row.active_revision_id = document_row.readable_revision_id;
-        document_row.title = display_revision_row.as_ref().and_then(|row| row.title.clone());
-        let active_revision = display_revision_row.clone().map(map_knowledge_revision_row);
+        let active_revision = display_revision_row
+            .as_ref()
+            .and_then(|row| prefetched.canonical_revisions_by_id.get(&row.revision_id))
+            .filter(|row| {
+                row.document_id == document_row.document_id
+                    && row.workspace_id == document_row.workspace_id
+                    && row.library_id == document_row.library_id
+            })
+            .cloned()
+            .map(|row| ContentRevision {
+                parent_revision_id: None,
+                created_by_principal_id: None,
+                ..super::super::map_revision_row(row)
+            });
+        let effective_readiness_row = display_revision_row.filter(|_| !deleted_document);
         let prepared_revision = effective_readiness_row
             .as_ref()
             .and_then(|revision| {
@@ -313,19 +430,10 @@ impl ContentService {
                 },
             )
         });
-        let source_descriptor = effective_readiness_row.as_ref().map(|revision| {
-            describe_content_source(
-                revision.document_id,
-                Some(revision.revision_id),
-                crate::services::content::source_access::ContentSourceInputs {
-                    content_source_kind: &revision.revision_kind,
-                    source_uri: revision.source_uri.as_deref(),
-                    storage_key: revision.storage_ref.as_deref(),
-                    title: revision.title.as_deref(),
-                    external_key: &document_external_key,
-                },
-            )
-        });
+        let source_access = active_revision
+            .as_ref()
+            .filter(|_| !deleted_document)
+            .and_then(|revision| revision_source_access(revision, &document_row.external_key));
         let web_page_provenance = effective_readiness_row
             .as_ref()
             .filter(|revision| revision.revision_kind == "web_page")
@@ -349,7 +457,7 @@ impl ContentService {
             file_name: document_row.file_name.clone(),
             head,
             active_revision,
-            source_access: source_descriptor.and_then(|descriptor| descriptor.access),
+            source_access,
             readiness: effective_readiness_row.map(map_knowledge_revision_readiness),
             readiness_summary,
             prepared_revision,

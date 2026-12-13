@@ -1,91 +1,9 @@
 use super::*;
 
 impl ContentService {
-    /// Force-aborts any ingest work still attached to `document_id` and
-    /// finalizes the latest mutation so a subsequent `admit_mutation` call
-    /// can proceed. Called from the retry path — a user-initiated retry is
-    /// an explicit "stop whatever was happening and start over", which the
-    /// automatic `reconcile_stale_inflight_mutation_if_terminal` refuses to
-    /// do because it only acts on jobs that reached a terminal failure state
-    /// on their own.
-    ///
-    /// Sequence:
-    /// 1. `cancel_jobs_for_document` — transitions every queued/leased
-    ///    `ingest_job` for this document to `queue_state='canceled'`. Queued
-    ///    rows are atomically terminal. Leased rows become a signal that the
-    ///    worker's heartbeat observer picks up within `≤15s`, aborting the
-    ///    pipeline cooperatively and finalizing the attempt as canceled.
-    /// 2. `reconcile_failed_ingest_mutation` — flips the stuck mutation
-    ///    (`accepted`/`running`) to `failed` with
-    ///    `failure_code='superseded_by_retry'`, updates mutation items and
-    ///    async operation, and re-promotes the document head. From this
-    ///    point `ensure_document_accepts_new_mutation` no longer blocks
-    ///    a fresh mutation on this document.
-    ///
-    /// Terminal mutations (`failed`, `canceled`, `applied`) are left alone.
-    pub async fn force_reset_inflight_for_retry(
-        &self,
-        state: &AppState,
-        document_id: Uuid,
-    ) -> Result<(), ApiError> {
-        self.force_reset_inflight_for_retry_inner(state, document_id, std::future::ready(())).await
-    }
-
-    /// Inner form of [`Self::force_reset_inflight_for_retry`] with an await
-    /// point between the two halves of the reset, so the HTTP retry path can
-    /// supply a deterministic test gate (IRG-203 SITE-2). Production calls this
-    /// with an already-ready future, which the compiler folds away.
-    ///
-    /// `after_cancel` runs after the first commit (`cancel_jobs_for_document`)
-    /// and before the mutation reconciliation. That is exactly the window the
-    /// cancellation class is about: dropping the caller there used to leave the
-    /// head mutation `accepted|running` with its jobs already `canceled`.
-    pub(crate) async fn force_reset_inflight_for_retry_inner<F>(
-        &self,
-        state: &AppState,
-        document_id: Uuid,
-        after_cancel: F,
-    ) -> Result<(), ApiError>
-    where
-        F: std::future::Future<Output = ()> + Send,
-    {
-        if let Err(error) = ingest_repository::cancel_jobs_for_document(
-            &state.persistence.postgres,
-            document_id,
-            ingest_repository::CancelDisposition::SUPERSEDED_BY_RETRY,
-        )
-        .await
-        {
-            return Err(ApiError::internal_with_log(error, "internal"));
-        }
-
-        after_cancel.await;
-
-        let Some(latest_mutation) = self.latest_inflight_mutation(state, document_id).await? else {
-            return Ok(());
-        };
-
-        self.reconcile_failed_ingest_mutation(
-            state,
-            ReconcileFailedIngestMutationCommand {
-                mutation_id: latest_mutation.id,
-                failure_code: "superseded_by_retry".to_string(),
-                failure_message:
-                    "document retry requested by user while previous ingest was still inflight"
-                        .to_string(),
-            },
-        )
-        .await?;
-        Ok(())
-    }
-
     /// The document head's latest mutation while it is still non-terminal
     /// (`accepted`/`running`); `None` when there is no head, no mutation, or the
     /// mutation already reached a terminal state.
-    ///
-    /// Both the retry reset and the "accepts a new mutation" gate need exactly
-    /// this resolution; keeping it in one place is what stops them drifting on
-    /// which states count as inflight.
     async fn latest_inflight_mutation(
         &self,
         state: &AppState,

@@ -1,6 +1,6 @@
-FROM node@sha256:725aeba2364a9b16beae49e180d83bd597dbd0b15c47f1f28875c290bfd255b9 AS builder
+FROM node:26-bookworm AS builder
 WORKDIR /app
-COPY package.json package-lock.json .npmrc ./
+COPY package.json package-lock.json ./
 RUN npm ci
 
 # No default: the build identity is baked into the bundle, so an unset value
@@ -31,7 +31,7 @@ RUN if [ -z "$(printf '%s' "${APP_VERSION}" | tr -d '[:space:]')" ]; then \
     fi \
  && ./node_modules/.bin/vite build
 
-FROM nginx/nginx-unprivileged:1.30.7-alpine@sha256:0c53a1f2890c3526bfd201440f0fd3970e5b78f80630f58284aad0d34b5ec7bd
+FROM nginx/nginx-unprivileged:1.30.9-alpine
 USER root
 COPY --from=builder /app/dist /usr/share/nginx/html
 # Source maps stay out of the runtime image and are published as a release

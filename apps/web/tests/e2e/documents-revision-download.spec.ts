@@ -113,10 +113,7 @@ async function openRevisionsTab(page: Page, sourceUnavailable = false) {
     documents: documentsMockConfig(sourceUnavailable),
   })
   await expect(page.getByRole('heading', { name: 'handbook.txt' })).toBeVisible()
-  await page
-    .getByRole('group', { name: 'Details' })
-    .getByRole('button', { name: 'Revisions', exact: true })
-    .click()
+  await page.getByRole('tab', { name: 'Revisions', exact: true }).click()
 }
 
 test('downloads only the current readable revision through both source entry points', async ({
@@ -204,8 +201,13 @@ test('shows the localized fallback message for an unavailable revision, never ra
 test('captures the revisions list at desktop and a constrained viewport', async ({ page }) => {
   const issues = watchBrowserIssues(page)
   await openRevisionsTab(page)
+  const facts = page.locator('.inspector-facts')
+  const type = facts.getByText(SOURCE_MIME_TYPE, { exact: true })
+  const size = facts.getByText(`${CURRENT_BODY.length} B`, { exact: true })
   await expect(page.getByRole('button', { name: 'Download revision 1' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Download revision 2' })).toBeVisible()
+  await expect(type).toBeVisible()
+  await expect(size).toBeVisible()
 
   await page.screenshot({ path: DESKTOP_SCREENSHOT_PATH })
 
@@ -216,8 +218,93 @@ test('captures the revisions list at desktop and a constrained viewport', async 
   await page.setViewportSize({ width: 375, height: 812 })
   await expect(page.getByRole('button', { name: 'Download revision 1' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Download revision 2' })).toBeVisible()
+  await expect(type).toBeVisible()
+  await expect(size).toBeVisible()
+  expect(await facts.evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(
+    await facts.evaluate((element) => element.clientWidth),
+  )
 
   await page.screenshot({ path: MOBILE_SCREENSHOT_PATH })
 
+  const more = page.getByLabel('More actions', { exact: true })
+  await more.press('Enter')
+  const remove = page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true })
+  await expect(remove).toBeInViewport({ ratio: 1 })
+  await more.press('Enter')
+  await expect(remove).toBeHidden()
+
+  await issues.assertClean()
+})
+
+test('keeps failure details out of the list and exposes replacement in the inspector', async ({
+  page,
+}, testInfo) => {
+  const issues = watchBrowserIssues(page)
+  const config = documentsMockConfig()
+  await openMockedApp(page, '/documents', {
+    authenticated: true,
+    documents: {
+      ...config,
+      document: {
+        ...config.document,
+        fileName: 'attachment-with-a-long-file-name-that-must-not-hide-the-status.jpg',
+        status: 'failed',
+        readiness: 'failed',
+        failureCode: 'upload_extraction_failed',
+      },
+    },
+  })
+
+  const tab = page.getByRole('tab', { name: 'List', exact: true })
+  await expect(page.getByRole('tablist', { name: 'Documents' })).toHaveCSS('box-shadow', 'none')
+  await expect(page.getByRole('tabpanel', { name: 'List' })).toHaveCSS('border-left-width', '0px')
+  await tab.focus()
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Shift+Tab')
+  await expect(tab).toBeFocused()
+  await expect(tab).toHaveCSS('outline-style', 'solid')
+
+  const reason =
+    'The file was accepted, but text or structured content could not be extracted from it.'
+  const status = page.getByRole('button', { name: 'Failed: Details' })
+  await expect(status).toBeVisible()
+  await expect(page.getByText(reason, { exact: true })).toHaveCount(0)
+  await status.click()
+  const inspector = page.getByRole('dialog', { name: 'Document inspector' })
+  await expect(inspector.getByText(reason, { exact: true })).toBeVisible()
+  const replace = inspector.getByRole('button', { name: 'Replace File' })
+  await expect(replace).toBeVisible()
+  await expect(inspector.getByRole('button', { name: 'Retry Processing' })).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath('failed-document-desktop.png') })
+
+  await page.setViewportSize({ width: 320, height: 812 })
+  await expect(replace).toBeInViewport()
+  const badgeLabel = inspector.locator('.inspector-title .badge__label')
+  await expect(badgeLabel).toHaveText('Failed')
+  expect(await badgeLabel.evaluate((label) => label.scrollWidth <= label.clientWidth)).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath('failed-document-mobile.png') })
+  await replace.click()
+  const picker = page.getByRole('dialog', { name: 'Replace File', exact: true })
+  await expect(picker).toBeVisible()
+  const confirm = picker.getByRole('button', { name: 'Replace file', exact: true })
+  await expect(confirm).toBeDisabled()
+  await picker.locator('input[type=file]').setInputFiles({
+    name: 'replacement.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Replacement text'),
+  })
+  await expect(confirm).toBeEnabled()
+  await picker.getByRole('button', { name: 'Cancel' }).click()
+  await expect(picker).not.toBeVisible()
+  await expect(replace).toBeFocused()
+
+  await page.evaluate(() => localStorage.setItem('ironrag.v1.theme', JSON.stringify('dark')))
+  await page.reload()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+  await expect(replace).toBeInViewport()
+  await page.addStyleTag({ content: 'html { font-size: 200%; }' })
+  expect(await badgeLabel.evaluate((label) => label.scrollWidth <= label.clientWidth)).toBe(true)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath('failed-document-mobile-dark.png') })
   await issues.assertClean()
 })

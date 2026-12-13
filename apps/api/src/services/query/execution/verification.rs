@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
+use ironrag_contracts::assistant::semantic_verification::{
+    SemanticClaimSupport, SemanticVerificationOutcome, SemanticVerificationReport,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -26,6 +29,7 @@ use super::{
     verification_claims::{
         extract_answer_literals, extract_formal_exact_claims, is_exact_numeric_literal,
         normalize_boundary_verification_text, normalize_verification_literal,
+        source_address_literal,
     },
     verification_support::{
         answer_is_verbatim_supported_by_corpus, build_boundary_verification_corpus,
@@ -49,6 +53,53 @@ pub(crate) struct AnswerVerificationRequest<'a> {
 pub(crate) fn verify_answer_against_authoritative_evidence(
     request: AnswerVerificationRequest<'_>,
 ) -> RuntimeAnswerVerification {
+    verify_answer_with_checked_evidence(request, None)
+}
+
+pub(super) fn reconcile_checked_evidence(
+    request: AnswerVerificationRequest<'_>,
+    verification: &mut RuntimeAnswerVerification,
+    report: &SemanticVerificationReport,
+) {
+    let possible_source_address =
+        matches!(&report.outcome, SemanticVerificationOutcome::Completed { .. })
+            && verification
+                .unsupported_literals
+                .iter()
+                .any(|literal| source_address_literal(literal).is_some());
+    if report.word_counts.is_empty() && !possible_source_address {
+        return;
+    }
+
+    let mut refreshed = verify_answer_with_checked_evidence(request, Some(report));
+    let checked_counts = super::semantic_verification::has_checked_counts(report);
+    for warning in &verification.warnings {
+        // Only these checks consume the new typed evidence. Coverage and other
+        // warnings added after the initial verifier remain in force.
+        if matches!(
+            warning.code.as_str(),
+            "unsupported_literal" | "unsupported_\u{63}anonical_claim"
+        ) || (checked_counts && warning.code == "no_\u{63}anonical_evidence")
+        {
+            continue;
+        }
+        if !refreshed.warnings.contains(warning) {
+            refreshed.warnings.push(warning.clone());
+        }
+    }
+    if matches!(
+        verification.state,
+        QueryVerificationState::Failed | QueryVerificationState::Conflicting
+    ) {
+        refreshed.state = verification.state;
+    }
+    *verification = refreshed;
+}
+
+pub(super) fn verify_answer_with_checked_evidence(
+    request: AnswerVerificationRequest<'_>,
+    report: Option<&SemanticVerificationReport>,
+) -> RuntimeAnswerVerification {
     let AnswerVerificationRequest {
         question,
         answer,
@@ -57,22 +108,33 @@ pub(crate) fn verify_answer_against_authoritative_evidence(
         chunks,
         assistant_grounding,
     } = request;
-    if let Some(early_result) =
-        early_verification_result(answer, evidence, chunks, assistant_grounding)
-    {
+    if let Some(early_result) = early_verification_result(
+        answer,
+        evidence,
+        chunks,
+        assistant_grounding,
+        report.is_some_and(super::semantic_verification::word_count::has_checked_counts),
+    ) {
         return early_result;
     }
 
-    let corpora = VerificationCorpora::new(evidence, chunks, assistant_grounding);
-    let question_wildcard_prefixes = literal_wildcard_prefixes(question, 2);
     let (inline_literals, fenced_line_literals) = extract_answer_literals(answer);
+    let corpora = VerificationCorpora::new(
+        evidence,
+        chunks,
+        assistant_grounding,
+        answer,
+        report,
+        &fenced_line_literals,
+    );
+    let question_wildcard_prefixes = literal_wildcard_prefixes(question, 2);
     let formal_exact_claims = if intent_profile.exact_literal_technical {
         extract_formal_exact_claims(answer)
     } else {
         Vec::new()
     };
     let mut result = VerificationResult::default();
-    verify_formal_exact_claims(&formal_exact_claims, &corpora.boundary, &mut result);
+    verify_formal_exact_claims(&formal_exact_claims, &corpora, &mut result);
     verify_formatted_literals(
         inline_literals.iter().chain(fenced_line_literals.iter()),
         &question_wildcard_prefixes,
@@ -116,17 +178,23 @@ pub(crate) fn verify_answer_against_authoritative_evidence(
     }
 }
 
-struct VerificationCorpora {
+struct VerificationCorpora<'a> {
     grounding: Vec<String>,
     boundary: Vec<String>,
     relationships: Vec<String>,
+    source_addresses: HashSet<(Uuid, Uuid)>,
+    answer: &'a str,
+    count_report: Option<&'a SemanticVerificationReport>,
 }
 
-impl VerificationCorpora {
+impl<'a> VerificationCorpora<'a> {
     fn new(
         evidence: &AuthoritativeAnswerEvidence,
         chunks: &[RuntimeMatchedChunk],
         assistant_grounding: &AssistantGroundingEvidence,
+        answer: &'a str,
+        report: Option<&'a SemanticVerificationReport>,
+        fenced_line_literals: &[String],
     ) -> Self {
         Self {
             grounding: build_verification_corpus(evidence, chunks, assistant_grounding),
@@ -136,8 +204,71 @@ impl VerificationCorpora {
                 chunks,
                 assistant_grounding,
             ),
+            source_addresses: report
+                .map(|report| checked_source_addresses(report, answer, fenced_line_literals))
+                .unwrap_or_default(),
+            answer,
+            count_report: report,
         }
     }
+
+    fn computed_literal_is_supported(&self, literal: &str) -> bool {
+        self.count_report.is_some_and(|report| {
+            super::semantic_verification::word_count::supports_literal(report, self.answer, literal)
+        })
+    }
+}
+
+/// Citation IDs come from typed, revalidated provenance, not from source
+/// text. Admit a pair only in a supported unit that cites that exact source.
+/// A separate occurrence outside such a unit still needs ordinary evidence.
+fn checked_source_addresses(
+    report: &SemanticVerificationReport,
+    answer: &str,
+    fenced_line_literals: &[String],
+) -> HashSet<(Uuid, Uuid)> {
+    let SemanticVerificationOutcome::Completed { assessment } = &report.outcome else {
+        return HashSet::new();
+    };
+    if report.checked_answer_sha256 != super::semantic_verification::answer_hash(answer)
+        || report.answer_units.len() != assessment.units.len()
+    {
+        return HashSet::new();
+    }
+
+    let sources: HashMap<_, _> =
+        report.sources.iter().map(|source| (source.source_id.as_str(), source)).collect();
+    let mut admitted = HashSet::new();
+    // Units may split a fence across sentence or block boundaries. Only the
+    // whole-answer lexer can reliably exclude these code occurrences.
+    let mut rejected: HashSet<_> =
+        fenced_line_literals.iter().filter_map(|literal| source_address_literal(literal)).collect();
+    for (unit, verdict) in report.answer_units.iter().zip(&assessment.units) {
+        if unit.unit_id != verdict.unit_id
+            || answer.get(unit.span.start..unit.span.end) != Some(unit.text.as_str())
+        {
+            return HashSet::new();
+        }
+        let (inline, _) = extract_answer_literals(&unit.text);
+        let inline: HashSet<_> =
+            inline.iter().filter_map(|literal| source_address_literal(literal)).collect();
+        let mut cited = HashSet::new();
+        if verdict.support == SemanticClaimSupport::Supported {
+            for link in &verdict.evidence {
+                let Some(source) = sources.get(link.source_id.as_str()) else {
+                    return HashSet::new();
+                };
+                let address = (source.document_id, source.document_revision_id);
+                if inline.contains(&address) {
+                    cited.insert(address);
+                }
+            }
+        }
+        rejected.extend(inline.difference(&cited).copied());
+        admitted.extend(cited);
+    }
+    admitted.retain(|literal| !rejected.contains(literal));
+    admitted
 }
 
 #[derive(Default)]
@@ -162,10 +293,13 @@ fn early_verification_result(
     evidence: &AuthoritativeAnswerEvidence,
     chunks: &[RuntimeMatchedChunk],
     assistant_grounding: &AssistantGroundingEvidence,
+    has_checked_counts: bool,
 ) -> Option<RuntimeAnswerVerification> {
     let (state, code, message) = if answer.trim().is_empty() {
         (QueryVerificationState::Failed, "empty_answer", "Answer generation returned empty output.")
-    } else if !has_authoritative_grounding_evidence(evidence, chunks, assistant_grounding) {
+    } else if !has_checked_counts
+        && !has_authoritative_grounding_evidence(evidence, chunks, assistant_grounding)
+    {
         (
             QueryVerificationState::InsufficientEvidence,
             "no_\u{63}anonical_evidence",
@@ -184,7 +318,7 @@ fn early_verification_result(
 
 fn verify_formal_exact_claims(
     claims: &[super::verification_claims::FormalExactClaim],
-    boundary_corpus: &[String],
+    corpora: &VerificationCorpora<'_>,
     result: &mut VerificationResult,
 ) {
     for claim in claims {
@@ -193,7 +327,9 @@ fn verify_formal_exact_claims(
         if normalized_literal.is_empty() || !result.seen_literals.insert(normalized_literal) {
             continue;
         }
-        if formal_exact_claim_is_supported_by_corpus(claim, boundary_corpus) {
+        if formal_exact_claim_is_supported_by_corpus(claim, &corpora.boundary)
+            || corpora.computed_literal_is_supported(literal)
+        {
             result.verified_literal_count += 1;
         } else {
             result.unsupported_literals.push(literal.to_string());
@@ -208,7 +344,7 @@ fn verify_formal_exact_claims(
 fn verify_formatted_literals<'a>(
     literals: impl Iterator<Item = &'a String>,
     question_wildcard_prefixes: &[String],
-    corpora: &VerificationCorpora,
+    corpora: &VerificationCorpora<'_>,
     result: &mut VerificationResult,
 ) {
     for literal in literals {
@@ -229,7 +365,11 @@ fn verify_formatted_literals<'a>(
                 &corpora.relationships,
             )
         };
-        if supported {
+        if supported
+            || source_address_literal(literal)
+                .is_some_and(|address| corpora.source_addresses.contains(&address))
+            || corpora.computed_literal_is_supported(literal)
+        {
             result.verified_literal_count += 1;
         } else {
             result.unsupported_literals.push(literal.clone());

@@ -56,8 +56,10 @@ fn vector_rebuild_count_must_match_the_active_chunk_inventory() {
 
 #[test]
 fn revision_embedding_batches_preserve_order_and_batch_limit() {
-    let batches = revision_chunk_embedding_batches(CHUNK_EMBEDDING_BATCH_SIZE * 2 + 1);
+    let short_chunk_bytes = vec![100usize; CHUNK_EMBEDDING_BATCH_SIZE * 2 + 1];
+    let batches = revision_chunk_embedding_batches(short_chunk_bytes);
 
+    assert_eq!(CHUNK_EMBEDDING_BATCH_SIZE, 64);
     assert_eq!(batches.len(), 3);
     assert_eq!(batches[0], (0..CHUNK_EMBEDDING_BATCH_SIZE).collect::<Vec<_>>());
     assert_eq!(
@@ -65,7 +67,14 @@ fn revision_embedding_batches_preserve_order_and_batch_limit() {
         (CHUNK_EMBEDDING_BATCH_SIZE..CHUNK_EMBEDDING_BATCH_SIZE * 2).collect::<Vec<_>>()
     );
     assert_eq!(batches[2], vec![CHUNK_EMBEDDING_BATCH_SIZE * 2]);
-    assert!(revision_chunk_embedding_batches(0).is_empty());
+    assert!(revision_chunk_embedding_batches(std::iter::empty()).is_empty());
+}
+
+#[test]
+fn revision_embedding_batches_respect_byte_budget_and_oversized_single_chunk() {
+    let batches = revision_chunk_embedding_batches([10_000, 10_000, 10_000, 30_000, 1_000]);
+
+    assert_eq!(batches, vec![vec![0, 1], vec![2], vec![3], vec![4]]);
 }
 
 #[test]

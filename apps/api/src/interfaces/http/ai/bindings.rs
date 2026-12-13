@@ -72,6 +72,10 @@ async fn record_binding_audit(
     .await;
 }
 
+/// List AI bindings at one scope.
+///
+/// Set `scopeKind` to `instance`, `workspace` or `library`. The latter
+/// two require `workspaceId` or `libraryId`, respectively.
 #[utoipa::path(
     get,
     path = "/v1/ai/bindings",
@@ -106,6 +110,9 @@ pub async fn list_bindings(
     Ok(Json(entries.into_iter().map(map_binding).collect()))
 }
 
+/// Get an AI binding.
+///
+/// Check which account, model and generation settings a purpose uses.
 #[utoipa::path(
     get,
     path = "/v1/ai/bindings/{bindingId}",
@@ -137,6 +144,10 @@ pub async fn get_binding(
     Ok(Json(map_binding(binding)))
 }
 
+/// Assign an account and model to an AI task.
+///
+/// Choose a scope and `bindingPurpose`. The binding starts as `active`
+/// unless you set `bindingState` to `disabled`.
 #[tracing::instrument(
     level = "info",
     name = "http.create_binding",
@@ -196,6 +207,10 @@ pub async fn create_binding(
     Ok(created_response(&format!("/v1/ai/bindings/{binding_id}"), map_binding(entry)))
 }
 
+/// Update an AI binding.
+///
+/// Supply the account, model and `bindingState`. The existing scope and
+/// purpose stay the same.
 #[tracing::instrument(
     level = "info",
     name = "http.update_binding",
@@ -255,6 +270,9 @@ pub async fn update_binding(
     Ok(Json(map_binding(entry)))
 }
 
+/// Delete an AI binding.
+///
+/// The account and model remain available for other bindings.
 #[tracing::instrument(
     level = "info",
     name = "http.delete_binding",
@@ -294,12 +312,10 @@ pub async fn delete_binding(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Creates a binding-validation attempt. Resource-shaped replacement for the
-/// former RPC-verb `POST .../validate`: the handler already created a real
-/// record with a `pending` → `succeeded`/`failed` lifecycle (`ai_binding_validation`,
-/// unchanged by this redesign); the defect was the unpollable verb-shaped
-/// form, not the underlying action. `Location` points at the created
-/// validation's own item-read endpoint below.
+/// Create a binding validation attempt.
+///
+/// Creates a `pending` record. The `Location` header points to this
+/// attempt, not to the binding's validation history.
 #[tracing::instrument(
     level = "info",
     name = "http.create_binding_validation",
@@ -355,6 +371,9 @@ pub async fn create_binding_validation(
     ))
 }
 
+/// Get a binding validation attempt.
+///
+/// Check `validationState` and, on failure, `failureCode` and `message`.
 #[tracing::instrument(
     level = "info",
     name = "http.get_binding_validation",
@@ -399,6 +418,9 @@ pub async fn get_binding_validation(
     Ok(Json(map_binding_validation(validation)))
 }
 
+/// List binding validation attempts.
+///
+/// Returns the binding's validation history, newest first.
 #[tracing::instrument(
     level = "info",
     name = "http.list_binding_validations",

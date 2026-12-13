@@ -9,7 +9,7 @@ import {
   iamSessionResolveLibrary,
   opsLibraryDashboard,
 } from '@/shared/api/mocks/fixtures'
-import { DASHBOARD_POLL_INTERVAL_MS } from '@/features/dashboard/DashboardPage'
+import { DASHBOARD_POLL_INTERVAL_MS } from '@/features/dashboard/model/dashboardPolling'
 import { server } from '@/shared/api/mocks/server'
 import App from './App'
 

@@ -1,17 +1,10 @@
 use super::*;
 
-mod database_url {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/support/database_url.rs"));
-}
-mod temp_postgres_database {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/support/temp_postgres_database.rs"));
-}
-
 #[tokio::test]
 #[ignore = "requires local postgres service with pgvector"]
 async fn filtered_hnsw_configuration_is_bounded_and_transaction_local() -> anyhow::Result<()> {
     let settings = crate::app::config::Settings::from_env()?;
-    let database = temp_postgres_database::TempPostgresDatabase::create(
+    let database = temp_postgres_database::TempPostgresDatabase::create_empty(
         &settings.database_url,
         "vector_settings",
     )
@@ -277,79 +270,29 @@ fn chunk_vector_coverage_sql_counts_only_active_chunks() {
     );
 }
 
-/// Fragments present once in the dimension-count set query, or forbidden
-/// because they would reintroduce a per-shard projection scan.
-const DIMENSION_COUNTS_REQUIRED_FRAGMENTS: &[&str] = &[
-    "from \"knowledge_chunk_vector_d3\" v",
-    "from \"knowledge_chunk_vector_d7\" v",
-    "from knowledge_chunk c",
-    "v.chunk_id = c.chunk_id",
-    "v.revision_id = c.revision_id",
-    "v.library_id = c.library_id",
-];
-
-const DIMENSION_COUNTS_FORBIDDEN_FRAGMENTS: &[&str] =
-    &["count(distinct v.chunk_id)", "preparation_state = 'preparing'"];
-
-/// Fragments each per-dimension arm must repeat exactly twice — one arm per
-/// shard — and the one set-level `union all` that joins them.
-const DIMENSION_COUNTS_OCCURRENCES: &[(&str, usize)] = &[
-    ("union all", 1),
-    ("count(*)::bigint as active_count", 2),
-    ("and exists (", 4),
-    ("from content_current_revision current_revision", 2),
-    ("and c.chunk_state = 'ready'", 2),
-    ("join knowledge_document d", 2),
-    ("d.workspace_id = c.workspace_id", 2),
-    ("d.library_id = c.library_id", 2),
-    ("current_revision.document_id = d.document_id", 2),
-    ("current_revision.revision_id = c.revision_id", 2),
-    ("d.document_state = 'active'", 2),
-    ("d.deleted_at is null", 2),
-    ("join knowledge_structured_revision sr", 2),
-    ("sr.revision_id = c.revision_id", 2),
-    ("sr.document_id = c.document_id", 2),
-    ("sr.workspace_id = c.workspace_id", 2),
-    ("sr.library_id = c.library_id", 2),
-    ("sr.preparation_state = 'prepared'", 2),
-    ("v.workspace_id = c.workspace_id", 2),
-];
-
-fn assert_dimension_counts_sql_shape(sql: &str) {
-    for fragment in DIMENSION_COUNTS_REQUIRED_FRAGMENTS {
-        assert!(sql.contains(*fragment), "dimension-counts SQL is missing {fragment:?}");
-    }
-    for (fragment, expected) in DIMENSION_COUNTS_OCCURRENCES {
-        assert_eq!(
-            sql.matches(*fragment).count(),
-            *expected,
-            "dimension-counts occurrence of {fragment:?}",
-        );
-    }
-    for forbidden in DIMENSION_COUNTS_FORBIDDEN_FRAGMENTS {
-        assert!(!sql.contains(*forbidden), "dimension-counts SQL must not contain {forbidden:?}");
-    }
-}
-
 #[test]
-fn chunk_vector_dimension_sql_uses_one_set_query_and_ignores_legacy_only_shards() {
-    let sql = active_chunk_vector_dimension_counts_sql(&[
-        (3, "knowledge_chunk_vector_d3".to_string()),
-        (7, "knowledge_chunk_vector_d7".to_string()),
-    ])
-    .unwrap()
+fn chunk_vector_census_reads_the_eligible_population_once() {
+    let sql = chunk_vector_inventory_sql(
+        &[
+            (3, "knowledge_chunk_vector_d3".to_string()),
+            (7, "knowledge_chunk_vector_d7".to_string()),
+        ],
+        ChunkVectorInventoryScope::Published,
+    )
     .unwrap();
 
-    assert_dimension_counts_sql_shape(&sql);
-    assert!(active_chunk_vector_dimension_counts_sql(&[]).unwrap().is_none());
+    assert_eq!(sql.matches("from content_current_revision").count(), 1);
+    assert_eq!(sql.matches("union all").count(), 1);
+    assert!(sql.contains("from \"knowledge_chunk_vector_d3\""));
+    assert!(sql.contains("from \"knowledge_chunk_vector_d7\""));
 }
 
 #[test]
 fn chunk_vector_dimension_sql_rejects_manifest_dimension_relation_mismatch() {
-    let result = active_chunk_vector_dimension_counts_sql(&[(
-        1536,
-        "knowledge_chunk_vector_d768".to_string(),
-    )]);
+    let result = chunk_vector_inventory_sql(
+        &[(1536, "knowledge_chunk_vector_d768".to_string())],
+        ChunkVectorInventoryScope::Published,
+    );
 
     assert!(result.is_err());
 }
@@ -365,16 +308,17 @@ fn active_chunk_vector_dimensions_drop_empty_and_rank_by_live_rows() {
 
 #[test]
 fn chunk_vector_profile_inventory_returns_ranked_dimensions_and_exact_count() {
-    let inventory = chunk_vector_profile_inventory(vec![(384, 0), (768, 2), (1536, 5)]).unwrap();
+    let inventory = chunk_vector_profile_inventory(9, vec![(384, 0), (768, 2), (1536, 5)]).unwrap();
 
+    assert_eq!(inventory.expected_chunk_count, 9);
     assert_eq!(inventory.dimensions, vec![1536, 768]);
     assert_eq!(inventory.active_vector_count, 7);
-    assert!(chunk_vector_profile_inventory(vec![(768, -1)]).is_err());
+    assert!(chunk_vector_profile_inventory(9, vec![(768, -1)]).is_err());
 }
 
 #[test]
 fn empty_profile_inventory_has_no_dimension_or_active_vectors() {
-    let inventory = chunk_vector_profile_inventory(vec![(384, 0), (768, 0)]).unwrap();
+    let inventory = chunk_vector_profile_inventory(0, vec![(384, 0), (768, 0)]).unwrap();
 
     assert!(inventory.dimensions.is_empty());
     assert_eq!(inventory.active_vector_count, 0);

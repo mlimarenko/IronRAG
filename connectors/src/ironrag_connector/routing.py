@@ -147,10 +147,18 @@ class ResolvedRoute(ResolvedLibraryTarget):
 
 @dataclass
 class PolicyOverrides:
-    """Resolved per-kind policy table built from YAML + env defaults."""
+    """Resolved per-kind policy table built from YAML + env defaults.
+
+    ``routing_match_keys`` is the fact demand of the active, accepted routing
+    snapshot. It advances only after a reload has been fully resolved, so an
+    adapter that can emit only a subset of facts can validate its projection
+    against the snapshot the router will actually use, not against a file that
+    may still be pending or rejected.
+    """
 
     default: PushPolicy
     by_kind: dict[str, PushPolicy]
+    routing_match_keys: frozenset[str] = frozenset()
 
     def for_kind(self, kind: str) -> PushPolicy:
         return self.by_kind.get(kind, self.default)
@@ -271,7 +279,11 @@ class Router:
             kind: defaults.merged_with(model.as_override())
             for kind, model in self._config.policies.items()
         }
-        return PolicyOverrides(default=defaults, by_kind=by_kind)
+        return PolicyOverrides(
+            default=defaults,
+            by_kind=by_kind,
+            routing_match_keys=_routing_match_keys(self._config),
+        )
 
 
 class RoutingReloader:
@@ -329,6 +341,7 @@ class RoutingReloader:
         updated = self._router.build_policies(self._defaults)
         self._policies.default = updated.default
         self._policies.by_kind = updated.by_kind
+        self._policies.routing_match_keys = updated.routing_match_keys
         self._mtime_ns = current_mtime_ns
         log.info(
             "routing.reloaded",
@@ -352,6 +365,10 @@ def _facts_match(criteria: dict[str, Any], facts: dict[str, Any]) -> bool:
             if actual != expected:
                 return False
     return True
+
+
+def _routing_match_keys(config: RoutingConfig) -> frozenset[str]:
+    return frozenset(key for rule in config.rules for key in rule.match)
 
 
 def _configured_library_refs(config: RoutingConfig) -> set[str]:

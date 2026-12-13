@@ -113,6 +113,34 @@ pub async fn get_mutation_by_id(
     .await
 }
 
+/// Immutable admission bytes of one `replace` mutation in the expected scope.
+#[derive(Debug, Clone, FromRow)]
+pub struct ContentMutationAdmissionIdentityRow {
+    pub request_identity: Option<serde_json::Value>,
+    pub request_fingerprint: Option<String>,
+}
+
+pub async fn get_admission_identity(
+    postgres: &PgPool,
+    mutation_id: Uuid,
+    workspace_id: Uuid,
+    library_id: Uuid,
+) -> Result<Option<ContentMutationAdmissionIdentityRow>, sqlx::Error> {
+    sqlx::query_as::<_, ContentMutationAdmissionIdentityRow>(
+        "select request_identity, request_fingerprint
+         from content_mutation
+         where id = $1
+           and operation_kind = 'replace'
+           and workspace_id = $2
+           and library_id = $3",
+    )
+    .bind(mutation_id)
+    .bind(workspace_id)
+    .bind(library_id)
+    .fetch_optional(postgres)
+    .await
+}
+
 pub async fn list_mutations_by_ids(
     postgres: &PgPool,
     mutation_ids: &[Uuid],
@@ -255,7 +283,7 @@ pub async fn acquire_content_document_lock(
     postgres: &PgPool,
     document_id: Uuid,
 ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
-    let mut transaction = postgres.begin().await?;
+    let mut transaction = super::admission_repository::begin_request_admission(postgres).await?;
     sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text, 0))")
         .bind(format!("content.document:{document_id}"))
         .execute(&mut *transaction)

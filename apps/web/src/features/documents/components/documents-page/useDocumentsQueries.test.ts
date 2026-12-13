@@ -10,16 +10,73 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { queries, type DocumentListPageResponse } from '@/shared/api'
-import { createAppQueryClient } from '@/shared/api/runtime'
+import { ApiError, createAppQueryClient } from '@/shared/api/runtime'
 import i18n from '@/shared/i18n'
+import type { DocumentItem } from '@/shared/types'
 import { useDocumentsPageUrlState } from './documentsPageState'
 import {
   buildDocumentListQuery,
   costSummaryPollInterval,
   useDocumentsQueries,
 } from './useDocumentsQueries'
+import { useInspectorQueries } from './useInspectorQueries'
 
 afterEach(() => vi.restoreAllMocks())
+
+describe('inspector revision metadata', () => {
+  it('shows only metadata from the visible detail of the selected document', async () => {
+    const row: DocumentItem = {
+      id: 'doc-1',
+      documentState: 'active',
+      status: 'failed',
+      readiness: 'failed',
+      uploadedAt: '2026-10-01T12:00:00Z',
+      cost: null,
+      fileName: 'previous.txt',
+      fileType: 'text/plain',
+      fileSize: 10,
+    }
+    const detail = {
+      document: { id: row.id },
+      fileName: 'stored.jpg',
+      activeRevision: { document_id: row.id, mime_type: 'image/jpeg', byte_size: 512 },
+    }
+    const queryFn = vi
+      .fn()
+      .mockResolvedValueOnce({ ...detail, document: { id: 'another-document' } })
+      .mockResolvedValueOnce(detail)
+      .mockRejectedValueOnce(new ApiError(404, { status: 404 }))
+    const getOptions = queries.getContentDocumentOptions
+    vi.spyOn(queries, 'getContentDocumentOptions').mockImplementation((options) => ({
+      ...getOptions(options),
+      queryFn,
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    function Wrapper({ children }: Readonly<{ children: ReactNode }>) {
+      return createElement(QueryClientProvider, { client }, children)
+    }
+    const { result, unmount } = renderHook(() => useInspectorQueries(row), { wrapper: Wrapper })
+    const unavailable = { fileName: null, fileType: null, fileSize: null }
+    await waitFor(() => expect(result.current.inspectorDetailPending).toBe(false))
+    expect(result.current.document).toMatchObject(unavailable)
+
+    await act(() => result.current.fetchSelectedDetail(row.id))
+    await waitFor(() =>
+      expect(result.current.document).toMatchObject({
+        fileName: 'stored.jpg',
+        fileType: 'image/jpeg',
+        fileSize: 512,
+        status: 'failed',
+      }),
+    )
+    expect(row.fileName).toBe('previous.txt')
+
+    await act(() => result.current.fetchSelectedDetail(row.id))
+    await waitFor(() => expect(result.current.document).toMatchObject(unavailable))
+    unmount()
+    client.clear()
+  })
+})
 
 describe('denied query disposal', () => {
   it.each([
@@ -71,7 +128,7 @@ describe('buildDocumentListQuery', () => {
       sortValue: 'cost:desc',
       derivation: { search: '', searchStatus: [], normalizedSearch: null, searchRanges: null },
       columnFilters: { cost: ['0.10'], status: ['ready'] },
-      listFilter: {},
+      indexing: undefined,
       snapshotAt: 'T0',
     })
     expect(query).toMatchObject({
@@ -84,7 +141,7 @@ describe('buildDocumentListQuery', () => {
     })
   })
 
-  it('forwards the derived search buckets, the normalized term and the status pill', () => {
+  it('forwards derived search and column filters inside an indexing scope', () => {
     const query = buildDocumentListQuery({
       cursor: null,
       pageSize: 25,
@@ -95,8 +152,8 @@ describe('buildDocumentListQuery', () => {
         normalizedSearch: '0.50',
         searchRanges: { pipelineTime: { min: 90_000, max: 91_000 } },
       },
-      columnFilters: undefined,
-      listFilter: { status: ['processing', 'queued'], indexing: 'vector_gap' },
+      columnFilters: { status: ['processing', 'queued'] },
+      indexing: 'vector_gap',
       snapshotAt: null,
     })
     expect(query).toMatchObject({
@@ -104,25 +161,26 @@ describe('buildDocumentListQuery', () => {
       searchStatus: 'ready',
       normalizedSearch: '0.50',
       searchRanges: '{"pipelineTime":{"min":90000,"max":91000}}',
-      status: 'processing,queued',
+      filters: '{"status":["processing","queued"]}',
       indexing: 'vector_gap',
     })
     expect(query.cursor).toBeUndefined()
-    expect(query.filters).toBeUndefined()
+    expect(query.status).toBeUndefined()
     expect(query.snapshotAt).toBeUndefined()
   })
 
-  it('omits the status pill for the indexing buckets that carry no status', () => {
+  it('does not narrow lifecycle status by default inside an indexing scope', () => {
     const query = buildDocumentListQuery({
       cursor: null,
       pageSize: 50,
       sortValue: 'finished_at:asc',
       derivation: { search: '', searchStatus: [], normalizedSearch: null, searchRanges: null },
       columnFilters: undefined,
-      listFilter: { indexing: 'graph_gap' },
+      indexing: 'graph_gap',
       snapshotAt: null,
     })
     expect(query.status).toBeUndefined()
+    expect(query.filters).toBeUndefined()
     expect(query.indexing).toBe('graph_gap')
     expect(query.sortBy).toBe('finished_at')
     expect(query.sortOrder).toBe('asc')
@@ -175,7 +233,6 @@ describe('server snapshot adoption', () => {
           tableState: {
             pageSize: 50,
             sort: { key: 'uploaded_at', direction: 'desc' },
-            showDetailColumns: false,
           },
           setTableState: vi.fn(),
         })
@@ -191,6 +248,7 @@ describe('server snapshot adoption', () => {
             missingBindingPurposes: [],
           },
           activeWorkspace: null,
+          webTabActive: false,
           locale: 'en',
           ...url,
           t: i18n.t,

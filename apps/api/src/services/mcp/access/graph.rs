@@ -7,14 +7,15 @@ use crate::{
     app::state::AppState,
     infra::repositories::{
         self, RuntimeGraphDocumentLinkRow, RuntimeGraphEdgeRow, RuntimeGraphNodeRow,
-        RuntimeGraphProjectionIdentity,
     },
     interfaces::http::router_support::ApiError,
     services::graph::normalized_projection::{
         normalize_runtime_graph_document_links, normalize_runtime_graph_nodes,
         normalize_runtime_graph_projection,
     },
-    services::knowledge::runtime_read::{ensure_selected_graph_current, selected_graph_projection},
+    services::knowledge::runtime_read::{
+        ReadableGraphProjection, ensure_selected_graph_current, readable_graph_projection,
+    },
 };
 
 const DEFAULT_GRAPH_ENTITY_LIMIT: usize = 200;
@@ -152,11 +153,15 @@ pub(crate) async fn get_graph_topology(
         return Ok(empty_graph_payload());
     };
 
-    if snapshot.graph_status == "empty" || snapshot.projection_version <= 0 {
+    if snapshot.graph_status == "empty" {
         return Ok(empty_graph_payload());
     }
+    if snapshot.projection_version <= 0 {
+        return Err(ApiError::Conflict("graph snapshot has no projection".to_string()));
+    }
 
-    let selected_projection = selected_graph_projection(&snapshot).map_err(ApiError::from)?;
+    let readable = readable_graph_projection(&snapshot).map_err(ApiError::from)?;
+    let selected_projection = readable.identity;
     let projection_version = selected_projection.projection_version;
     let entity_limit = limit.unwrap_or(DEFAULT_GRAPH_ENTITY_LIMIT).clamp(1, MAX_GRAPH_ENTITY_LIMIT);
     let total_entities = repositories::count_admitted_runtime_graph_entities_by_library(
@@ -241,8 +246,11 @@ pub(crate) async fn get_graph_topology(
             .then_with(|| left.external_key.cmp(&right.external_key))
     });
 
-    ensure_selected_graph_current(state, selected_projection).await.map_err(ApiError::from)?;
+    if !readable.stale {
+        ensure_selected_graph_current(state, selected_projection).await.map_err(ApiError::from)?;
+    }
     Ok(json!({
+        "graphStatus": if readable.stale { "stale" } else { "ready" },
         "documents": documents.iter().map(|doc| json!({
             "documentId": doc.document_id,
             "workspaceId": workspace_id,
@@ -285,7 +293,7 @@ pub(crate) async fn get_graph_topology(
 async fn load_nonempty_graph_projection(
     state: &AppState,
     library_id: Uuid,
-) -> Result<Option<RuntimeGraphProjectionIdentity>, ApiError> {
+) -> Result<Option<ReadableGraphProjection>, ApiError> {
     let Some(snapshot) =
         repositories::get_runtime_graph_snapshot(&state.persistence.postgres, library_id)
             .await
@@ -294,11 +302,14 @@ async fn load_nonempty_graph_projection(
         return Ok(None);
     };
 
-    if snapshot.graph_status == "empty" || snapshot.projection_version <= 0 {
+    if snapshot.graph_status == "empty" {
         return Ok(None);
     }
+    if snapshot.projection_version <= 0 {
+        return Err(ApiError::Conflict("graph snapshot has no projection".to_string()));
+    }
 
-    selected_graph_projection(&snapshot).map(Some).map_err(ApiError::from)
+    readable_graph_projection(&snapshot).map(Some).map_err(ApiError::from)
 }
 
 pub(crate) async fn search_entities(
@@ -307,9 +318,10 @@ pub(crate) async fn search_entities(
     query: &str,
     limit: usize,
 ) -> Result<Vec<serde_json::Value>, ApiError> {
-    let Some(selected_projection) = load_nonempty_graph_projection(state, library_id).await? else {
+    let Some(readable) = load_nonempty_graph_projection(state, library_id).await? else {
         return Ok(Vec::new());
     };
+    let selected_projection = readable.identity;
     let rows = repositories::search_admitted_runtime_graph_entities_by_query_text(
         &state.persistence.postgres,
         library_id,
@@ -322,7 +334,9 @@ pub(crate) async fn search_entities(
 
     let normalized_nodes = normalize_runtime_graph_nodes(rows);
 
-    ensure_selected_graph_current(state, selected_projection).await.map_err(ApiError::from)?;
+    if !readable.stale {
+        ensure_selected_graph_current(state, selected_projection).await.map_err(ApiError::from)?;
+    }
     Ok(normalized_nodes
         .nodes
         .into_iter()
@@ -343,9 +357,10 @@ pub(crate) async fn list_relations(
     library_id: Uuid,
     limit: usize,
 ) -> Result<Vec<serde_json::Value>, ApiError> {
-    let Some(selected_projection) = load_nonempty_graph_projection(state, library_id).await? else {
+    let Some(readable) = load_nonempty_graph_projection(state, library_id).await? else {
         return Ok(Vec::new());
     };
+    let selected_projection = readable.identity;
     let projection_version = selected_projection.projection_version;
     let relation_rows = repositories::list_top_admitted_runtime_graph_relations_by_library(
         &state.persistence.postgres,
@@ -376,7 +391,9 @@ pub(crate) async fn list_relations(
     let node_labels: HashMap<Uuid, &str> =
         normalized_projection.nodes.iter().map(|row| (row.id, row.label.as_str())).collect();
 
-    ensure_selected_graph_current(state, selected_projection).await.map_err(ApiError::from)?;
+    if !readable.stale {
+        ensure_selected_graph_current(state, selected_projection).await.map_err(ApiError::from)?;
+    }
     Ok(normalized_projection
         .edges
         .iter()
@@ -410,7 +427,8 @@ pub(crate) async fn get_communities(
     if snapshot.graph_status == "empty" {
         return Ok(Vec::new());
     }
-    let selected_projection = selected_graph_projection(&snapshot).map_err(ApiError::from)?;
+    let readable = readable_graph_projection(&snapshot).map_err(ApiError::from)?;
+    let selected_projection = readable.identity;
     let projection_version = selected_projection.projection_version;
 
     let communities = sqlx::query_as::<_, (Uuid, Option<String>, Vec<String>, i32, i64)>(
@@ -463,7 +481,9 @@ pub(crate) async fn get_communities(
     .await
     .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
 
-    ensure_selected_graph_current(state, selected_projection).await.map_err(ApiError::from)?;
+    if !readable.stale {
+        ensure_selected_graph_current(state, selected_projection).await.map_err(ApiError::from)?;
+    }
     Ok(communities
         .into_iter()
         .map(|(community_id, summary, top_entities, node_count, edge_count)| {
@@ -634,5 +654,59 @@ mod tests {
             vec![duplicate_stronger.id, distinct_relation.id]
         );
         assert!(!selected.relations.iter().any(|row| row.id == duplicate_weaker.id));
+    }
+}
+
+#[cfg(test)]
+mod readable_graph_tests {
+    use chrono::Utc;
+
+    use super::*;
+
+    fn snapshot(
+        status: &str,
+        projection: i64,
+        generation: i64,
+        nodes: i32,
+        edges: i32,
+    ) -> repositories::RuntimeGraphSnapshotRow {
+        repositories::RuntimeGraphSnapshotRow {
+            library_id: Uuid::now_v7(),
+            graph_status: status.to_string(),
+            projection_version: projection,
+            topology_generation: generation,
+            node_count: nodes,
+            edge_count: edges,
+            provenance_coverage_percent: None,
+            last_built_at: None,
+            last_error_message: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn stale_projection_is_readable_without_currentness_gate() {
+        let row = snapshot("stale", 7, 11, 2, 1);
+        let readable = readable_graph_projection(&row).expect("valid stale snapshot");
+        assert!(readable.stale);
+        assert_eq!(readable.identity, row.projection_identity());
+    }
+
+    #[test]
+    fn malformed_stale_projection_stays_fail_closed() {
+        let mut row = snapshot("stale", 7, 11, 2, 1);
+        row.topology_generation = 0;
+        assert!(readable_graph_projection(&row).is_err());
+        row = snapshot("stale", 7, 11, -1, 0);
+        assert!(readable_graph_projection(&row).is_err());
+    }
+
+    #[test]
+    fn ready_projection_keeps_the_published_gate() {
+        let row = snapshot("ready", 7, 11, 2, 1);
+        let readable = readable_graph_projection(&row).expect("valid ready snapshot");
+        assert!(!readable.stale);
+        assert_eq!(readable.identity, row.projection_identity());
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::query::effective_query::quoted_question_spans;
 
 pub(super) const PROVIDER_FREE_FALLBACK_LITERAL_LIMIT: usize = 8;
 pub(super) const PROVIDER_FREE_FALLBACK_TOKEN_MAX_CHARS: usize = 80;
@@ -41,11 +42,14 @@ pub(crate) fn provider_free_fallback_query_ir(question: &str) -> QueryIR {
 }
 
 pub(super) fn provider_free_fallback_literal_constraints(question: &str) -> Vec<LiteralSpan> {
-    let mut literals = provider_free_quoted_literals(question)
-        .into_iter()
-        .map(|text| LiteralSpan { kind: LiteralKind::infer(&text), text })
+    let mut literals = quoted_question_spans(question)
+        .take(PROVIDER_FREE_FALLBACK_LITERAL_LIMIT)
+        .map(|span| {
+            let text: String =
+                span.chars().take(PROVIDER_FREE_FALLBACK_QUOTED_LITERAL_MAX_CHARS).collect();
+            LiteralSpan { kind: LiteralKind::infer(&text), text }
+        })
         .collect::<Vec<_>>();
-    literals.truncate(PROVIDER_FREE_FALLBACK_LITERAL_LIMIT);
     for token in provider_free_structural_question_tokens(question) {
         if literals.len() >= PROVIDER_FREE_FALLBACK_LITERAL_LIMIT {
             break;
@@ -73,40 +77,6 @@ pub(super) fn provider_free_literal_kind_is_structural(kind: LiteralKind, text: 
     matches!(kind, LiteralKind::Url | LiteralKind::Path | LiteralKind::Version)
         || (matches!(kind, LiteralKind::Identifier)
             && text.chars().any(|ch| matches!(ch, '_' | '-' | '.' | '/' | ':') || ch.is_numeric()))
-}
-
-pub(super) fn provider_free_quoted_literals(question: &str) -> Vec<String> {
-    let mut literals = Vec::new();
-    let mut open: Option<(char, usize)> = None;
-    for (index, ch) in question.char_indices() {
-        if let Some((closing, start)) = open {
-            if ch == closing {
-                let literal = question[start..index].trim();
-                if !literal.is_empty() {
-                    literals.push(
-                        literal
-                            .chars()
-                            .take(PROVIDER_FREE_FALLBACK_QUOTED_LITERAL_MAX_CHARS)
-                            .collect(),
-                    );
-                }
-                open = None;
-            }
-        } else if let Some(closing) = provider_free_quote_closer(ch) {
-            open = Some((closing, index + ch.len_utf8()));
-        }
-    }
-    literals
-}
-
-pub(super) fn provider_free_quote_closer(opening: char) -> Option<char> {
-    match opening {
-        '`' | '"' => Some(opening),
-        '«' => Some('»'),
-        '“' => Some('”'),
-        '„' => Some('“'),
-        _ => None,
-    }
 }
 
 pub(super) fn provider_free_structural_question_tokens(question: &str) -> Vec<String> {

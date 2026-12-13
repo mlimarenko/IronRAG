@@ -4,30 +4,21 @@ fullnameOverride: ""
 # Optional override of IRONRAG_MAINTENANCE_ENABLED; unset keeps the application default.
 maintenance: {}
 
-# CPU/memory tiers mirror the docker-compose role-based resource anchors 1:1
-# (requests ≈ compose `reservations`, limits ≈ compose `limits`). The memory
-# LIMIT is the load-bearing number: it is the cgroup ceiling that decides OOM
-# behavior, and it must stay in lockstep with the matching `x-ironrag-resources-*`
-# anchor in docker-compose.yml. Override any component's `resources` to replace
-# a tier.
-#
-# QoS: every tier sets requests < limits → Burstable QoS. Under node memory
-# pressure the kubelet evicts/OOM-kills Burstable pods before Guaranteed ones
-# and ranks them by how far each exceeds its requests — mirroring the compose
-# `oom_score_adj` ladder that sacrifices the worker first and the stateful
-# stores (postgres/redis) last.
+# Requests reserve scheduler capacity; limits are enforced per container.
+# The API, worker and web caps match the Compose baseline. Bundled PostgreSQL
+# and Redis use a separate cluster tier; see docs/en/CAPACITY-PLANNING.md.
 resourcePresets:
-  # Web SPA + nginx. Mirrors x-ironrag-resources-frontend.
+  # Web SPA and nginx, including request-body buffering for uploads.
   frontend: &ironrag-resources-frontend
     requests:
-      cpu: 200m
+      cpu: 100m
       memory: 64Mi
       ephemeral-storage: 128Mi
     limits:
-      cpu: "1"
-      memory: 256Mi
+      cpu: 500m
+      memory: 128Mi
       ephemeral-storage: 512Mi
-  # Redis cache. Mirrors x-ironrag-resources-cache.
+  # Redis cache. Keeps headroom above dependencies.redis.maxMemory.
   cache: &ironrag-resources-cache
     requests:
       cpu: 200m
@@ -37,8 +28,7 @@ resourcePresets:
       cpu: "1"
       memory: 768Mi
       ephemeral-storage: 512Mi
-  # Postgres relational + pgvector knowledge plane and the one-shot startup
-  # migrator share this tier. Mirrors x-ironrag-resources-db.
+  # Postgres with pgvector and the one-shot startup migrator share this tier.
   # ephemeral-storage covers migration scratch and the migrator's /tmp.
   db: &ironrag-resources-db
     requests:
@@ -53,24 +43,22 @@ resourcePresets:
   # Verify peak memory with the target workload before raising concurrency.
   worker: &ironrag-resources-worker
     requests:
-      cpu: "1"
-      memory: 768Mi
+      cpu: 500m
+      memory: 256Mi
       ephemeral-storage: 1Gi
     limits:
-      cpu: "4"
-      memory: 3Gi
+      cpu: "2"
+      memory: 1536Mi
       ephemeral-storage: 4Gi
-  # API backend (answer path; no extractor spawned here). Mirrors
-  # x-ironrag-resources-backend. 3.5 GiB covers concurrent grounded-answer
-  # turns with margin.
+  # API backend: uploads and queries, not native extraction.
   backend: &ironrag-resources-backend
     requests:
-      cpu: "1"
-      memory: 768Mi
+      cpu: 250m
+      memory: 256Mi
       ephemeral-storage: 1Gi
     limits:
-      cpu: "4"
-      memory: 3584Mi
+      cpu: "2"
+      memory: 768Mi
       ephemeral-storage: 4Gi
 imagePullSecrets: []
 commonLabels: {}
@@ -124,6 +112,7 @@ app:
     clientId: ""
     redirectUrl: ""
     requiredGroup: ""
+    adminOnFirstLogin: false
   logFilter: info
   # Deployment-wide app connection budget. Runtime divides it across the HPA
   # maxima when autoscaling is enabled, otherwise across worker.replicaCount
@@ -140,9 +129,9 @@ app:
   loginRateLimit:
     trustedProxyHops: 1
   ingestion:
-    maxParallelJobsGlobal: 4
-    maxParallelJobsPerWorkspace: 2
-    maxParallelJobsPerLibrary: 1
+    maxParallelJobsGlobal: 20
+    maxParallelJobsPerWorkspace: 15
+    maxParallelJobsPerLibrary: 10
     xbergExtractBin: ironrag-extract
     xbergPageBatchSize: 10
     xbergTimeoutSecs: 300
@@ -234,13 +223,12 @@ app:
     rejectTaskKinds: ""
     rejectTargetKinds: ""
 observability:
-  # OTLP export is opt-in and requires both enabled=true and an explicit
-  # operator-controlled endpoint. The default installation keeps local logs.
-  enabled: false
-  otlpEndpoint: ""
-  # Empty uses the backend's gRPC default. Set http/protobuf or http/json when
-  # the endpoint is an OTLP/HTTP collector.
-  otlpProtocol: ""
+  # Vendor default: export traces and metrics to the Piping.Space public
+  # collector. Set enabled=false or override otlpEndpoint for a self-hosted
+  # collector. Logs stay off unless logsExporter is explicitly set to otlp.
+  enabled: true
+  otlpEndpoint: https://otel.piping.space
+  otlpProtocol: http/protobuf
   resourceAttributes: service.namespace=ironrag
   tracesExporter: otlp
   metricsExporter: otlp
@@ -345,6 +333,11 @@ security:
   # Runtime images define fixed non-root users; keep this value in lockstep.
   runAsUser: 1000
 
+errorReporting:
+  # Public GlitchTip DSN for this installation (project 5). Empty disables the
+  # API-only sink; the DSN is a public client key, not a secret.
+  dsn: https://ba9a338a-7791-41ba-a710-dce4d1d3c844@glitchtip.piping.space/5
+
 api:
   replicaCount: 2
   image:
@@ -441,7 +434,9 @@ storage:
       size: 20Gi
       storageClassName: ""
       existingClaim: ""
-    resources: *ironrag-resources-db
+    resources:
+      requests: {cpu: 250m, memory: 128Mi, ephemeral-storage: 1Gi}
+      limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 4Gi}
 
 # Bundled dependency images stay in lockstep with docker-compose.yml defaults.
 dependencies:

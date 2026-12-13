@@ -87,7 +87,6 @@ impl From<ApiError> for IngestServiceError {
             | ApiError::StaleRevision(message)
             | ApiError::ConflictingMutation(message)
             | ApiError::IdempotencyConflict(message)
-            | ApiError::MissingPrice(message)
             | ApiError::KnowledgeNotReady(message)
             | ApiError::GraphWriteContention(message)
             | ApiError::GraphPersistenceIntegrity(message)

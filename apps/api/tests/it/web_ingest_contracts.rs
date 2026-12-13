@@ -61,16 +61,20 @@ fn string_array_from<const N: usize>(values: [&str; N]) -> Vec<String> {
 
 #[test]
 fn web_ingest_rest_surface_keeps_authoritative_routes_and_runtime_defaults() -> anyhow::Result<()> {
-    let contract = greenfield_contracts::load_openapi_contract_text();
     let openapi = openapi_contract()?;
-
-    for path in [
-        "/v1/content/web-runs:",
-        "/v1/content/web-runs/{runId}:",
-        "/v1/content/web-runs/{runId}/pages:",
-        "/v1/content/web-runs/{runId}/cancel:",
-    ] {
-        assert!(contract.contains(path), "missing web ingest REST path `{path}`");
+    let paths = mapping_child(&openapi, "paths")?;
+    let runs = "/v1/content/web-runs";
+    for path in [runs, "/v1/content/web-runs/{runId}", "/v1/content/web-runs/{runId}/pages"] {
+        assert!(paths[path]["get"]["responses"]["200"].is_object(), "GET {path}");
+    }
+    for path in [runs, "/v1/content/web-runs/{runId}/cancel"] {
+        let responses = &paths[path]["post"]["responses"];
+        assert!(responses.get("200").is_none(), "POST {path} is asynchronous");
+        assert_eq!(
+            responses["202"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/WebIngestRunReceipt",
+            "POST {path}"
+        );
     }
 
     let request_schema = component_schema(&openapi, "CreateWebIngestRunRequest")?;

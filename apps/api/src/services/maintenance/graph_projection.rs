@@ -55,7 +55,11 @@ pub async fn reconcile(state: &AppState, library_id: Uuid) -> Result<(), GraphSe
             .rebuild_library_graph(
                 state,
                 library_id,
-                GraphRebuildRecovery::DerivedOnlyWithWriterFence { deadline },
+                GraphRebuildRecovery::DerivedOnly(
+                    runtime_graph_repository::RuntimeGraphRebuildCoordination::Scheduled {
+                        deadline,
+                    },
+                ),
             )
             .await?;
     }

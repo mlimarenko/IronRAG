@@ -11,7 +11,7 @@ use super::{
         upsert_document_head_without_generation_outcome,
     },
     content_document_repository::{
-        ContentDocumentRow, NewContentDocument, create_document_with_executor,
+        ContentDocumentRow, NewContentDocument, create_document_in_transaction,
         lock_document_by_id_with_executor,
     },
 };
@@ -304,7 +304,7 @@ pub async fn create_document_with_projection(
         transaction.rollback().await?;
         return Err(sqlx::Error::RowNotFound);
     }
-    let document = create_document_with_executor(&mut *transaction, new_document).await?;
+    let document = create_document_in_transaction(&mut transaction, new_document).await?;
     let source_file_name = source_file_name.map_or_else(
         || storage_file_name_component(&document.external_key),
         storage_file_name_component,
@@ -684,8 +684,7 @@ pub async fn materialize_knowledge_document_from_current_head_with_transaction(
 }
 
 /// Promotes the current document head and rematerializes its query projection in one
-/// parent-first transaction. Callers supply authoritative promotion pointers;
-/// null-head maintenance uses the conditional repair entry point below.
+/// parent-first transaction. Callers supply authoritative promotion pointers.
 pub async fn promote_document_head_with_projection(
     postgres: &PgPool,
     new_head: &NewContentDocumentHead,
@@ -754,11 +753,9 @@ pub async fn reconcile_failed_document_head_with_projection(
     }
 }
 
-/// Checks whether a NULL head is still eligible under the lifecycle locks.
-/// The operation deliberately does not promote a historical revision: a null
-/// readable head has no current publication owner, and publication belongs to
-/// the normal ingest/materialization lifecycle. Always returns `Ok(false)`.
-pub async fn repair_null_document_head_with_projection(
+/// Recheck after taking lifecycle locks. An eligible head has no publication
+/// owner; the result is diagnostic, not permission to promote a revision.
+pub async fn is_null_head_candidate(
     postgres: &PgPool,
     document_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
@@ -766,12 +763,10 @@ pub async fn repair_null_document_head_with_projection(
     let Some(_scope) = resolve_promotion_scope(&mut transaction, document_id).await? else {
         return Ok(false);
     };
-    let Some(head) =
-        get_document_head_for_update_with_executor(&mut *transaction, document_id).await?
-    else {
+    if get_document_head_for_update_with_executor(&mut *transaction, document_id).await?.is_none() {
         return Ok(false);
-    };
-    let eligible = sqlx::query_scalar::<_, bool>(concat!(
+    }
+    sqlx::query_scalar::<_, bool>(concat!(
         "select exists (
              select 1 from content_document_head h
              join content_document d on d.id = h.document_id
@@ -782,14 +777,7 @@ pub async fn repair_null_document_head_with_projection(
     ))
     .bind(document_id)
     .fetch_one(&mut *transaction)
-    .await?;
-    if !eligible {
-        return Ok(false);
-    }
-    // A null readable head has no published item owner. Maintenance must not
-    // manufacture one from the newest chunk-bearing historical revision.
-    let _ = head;
-    Ok(false)
+    .await
 }
 
 async fn promote_locked_head_with_projection(

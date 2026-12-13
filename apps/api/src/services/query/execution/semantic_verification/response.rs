@@ -5,6 +5,7 @@ use ironrag_contracts::assistant::semantic_verification::{
     SemanticCompleteness, SemanticEvidenceLink, SemanticEvidenceScope, SemanticFailureCode,
     SemanticMissingCaveat, SemanticPassageRef, SemanticResponseClassification, SemanticSourceEntry,
     SemanticUnitVerdict, SemanticVerificationOutcome, SemanticVerificationReport,
+    SemanticWordCountClaim,
 };
 use serde::{
     Deserialize, Deserializer,
@@ -93,6 +94,8 @@ struct ProviderUnitVerdict {
     support: SemanticClaimSupport,
     asserts_document_absence: bool,
     evidence: Vec<ProviderObject<ProviderEvidenceLink>>,
+    #[serde(default)]
+    word_count_claims: Vec<ProviderObject<SemanticWordCountClaim>>,
     #[serde(rename = "mustPreservePassages")]
     must_preserve: Vec<ProviderObject<ProviderEvidenceLink>>,
 }
@@ -184,8 +187,9 @@ pub(crate) fn response_json_schema(prepared: &PreparedSemanticVerification) -> V
     let unit_ids: Vec<_> = prepared.units().iter().map(|unit| &unit.unit_id).collect();
     let passage_ids: Vec<_> = prepared.passages().iter().map(|passage| &passage.handle).collect();
     let link_ref = json!({"$ref":"#/$defs/passageRef"});
-    let links = |minimum: usize| json!({"type":"array","minItems":minimum,"maxItems":MAX_LINKS_PER_UNIT,"items":link_ref});
-    json!({
+    let passage_limit = if passage_ids.is_empty() { 0 } else { MAX_LINKS_PER_UNIT };
+    let links = |minimum: usize| json!({"type":"array","minItems":minimum.min(passage_limit),"maxItems":passage_limit,"items":link_ref});
+    let mut schema = json!({
         "type":"object", "additionalProperties":false,
         "$defs":{
             "passageRef":{
@@ -221,7 +225,33 @@ pub(crate) fn response_json_schema(prepared: &PreparedSemanticVerification) -> V
             "responseClassification":{"type":"string","enum":["factual_answer","correct_source_bounded_abstention","false_refusal","unresolved_refusal"]}
         },
         "required":["protocolVersion","questionSha256","checkedAnswerSha256","evidenceManifestSha256","units","completeness","missingCaveats","responseClassification"]
-    })
+    });
+    if passage_ids.is_empty() {
+        schema["$defs"]["passageRef"]["properties"]["passageId"] = json!({"type":"string"});
+        schema["properties"]["missingCaveats"]["maxItems"] = json!(0);
+    }
+    if !prepared.word_counts.is_empty() {
+        let count_ids: Vec<_> =
+            prepared.word_counts.iter().map(|count| &count.evidence_id).collect();
+        let items = &mut schema["properties"]["units"]["items"];
+        items["properties"]["wordCountClaims"] = json!({
+            "type":"array", "maxItems":MAX_LINKS_PER_UNIT, "items":{
+                "type":"object", "additionalProperties":false,
+                "properties":{
+                    "evidenceId":{"type":"string","enum":count_ids},
+                    "documentIndex":{"type":["integer","null"],"minimum":0},
+                    "occurrences":{"type":"integer","minimum":0},
+                    "assertion":{"type":"string","minLength":1,"maxLength":512},
+                    "scope":{"type":"string","enum":["library","authorized_documents","document"]}
+                },
+                "required":["evidenceId","documentIndex","occurrences","assertion","scope"]
+            }
+        });
+        if let Some(required) = items["required"].as_array_mut() {
+            required.push(json!("wordCountClaims"));
+        }
+    }
+    schema
 }
 
 impl PreparedSemanticVerification {
@@ -256,6 +286,7 @@ impl PreparedSemanticVerification {
             self.units.iter().position(|unit| unit.unit_id == verdict.unit_id)
         });
         self.validate_assessment(&mut assessment)?;
+        self.normalize_excerpt_bounded_negative(&mut assessment);
         let mut report = self.report(
             SemanticVerificationOutcome::Completed { assessment },
             elapsed_ms,
@@ -263,6 +294,31 @@ impl PreparedSemanticVerification {
         );
         report.required_verbatim = required_verbatim;
         Ok(report)
+    }
+
+    /// A freshly generated supported answer drawn only from selected excerpts
+    /// cannot prove corpus-wide completeness. The verifier sometimes labels
+    /// that shape as a factual answer; the label decides whether strict
+    /// visibility keeps the supported body or replaces it with a refusal.
+    /// Recorded reports keep their stored label: only provider output is
+    /// normalized, so reading an existing receipt cannot change its meaning.
+    fn normalize_excerpt_bounded_negative(&self, assessment: &mut SemanticAssessment) {
+        let has_complete_document = self
+            .sources
+            .iter()
+            .any(|source| source.scope == SemanticEvidenceScope::CompleteDocument);
+        if assessment.response_classification == SemanticResponseClassification::FactualAnswer
+            && assessment.claim_support == SemanticClaimSupport::Supported
+            && assessment.completeness == SemanticCompleteness::Undetermined
+            && !has_complete_document
+            && assessment
+                .units
+                .iter()
+                .all(|unit| !unit.asserts_document_absence && unit.word_count_claims.is_empty())
+        {
+            assessment.response_classification =
+                SemanticResponseClassification::CorrectSourceBoundedAbstention;
+        }
     }
 
     /// One owner for every resolved assessment, whether it came from this
@@ -309,6 +365,7 @@ impl PreparedSemanticVerification {
         {
             assessment.completeness = SemanticCompleteness::Undetermined;
         }
+
         let claim_support = assessment.claim_support;
         validate_classification(assessment, claim_support, has_complete_document)
     }
@@ -353,6 +410,11 @@ impl PreparedSemanticVerification {
                     support: verdict.support,
                     asserts_document_absence: verdict.asserts_document_absence,
                     evidence,
+                    word_count_claims: verdict
+                        .word_count_claims
+                        .into_iter()
+                        .map(|claim| claim.0)
+                        .collect(),
                 })
             })
             .collect::<Result<Vec<_>, SemanticValidationError>>()?;
@@ -384,13 +446,11 @@ impl PreparedSemanticVerification {
             return Err(SemanticValidationError::InvalidUnitCoverage);
         }
         let mut seen = HashSet::new();
-        for verdict in units {
-            if !self.units.iter().any(|unit| unit.unit_id == verdict.unit_id)
-                || !seen.insert(&verdict.unit_id)
-            {
+        for (verdict, unit) in units.iter().zip(&self.units) {
+            if unit.unit_id != verdict.unit_id || !seen.insert(&verdict.unit_id) {
                 return Err(SemanticValidationError::InvalidUnitCoverage);
             }
-            self.validate_verdict(verdict)?;
+            self.validate_verdict(verdict, &unit.text)?;
         }
         Ok(())
     }
@@ -398,18 +458,21 @@ impl PreparedSemanticVerification {
     fn validate_verdict(
         &self,
         verdict: &SemanticUnitVerdict,
+        text: &str,
     ) -> Result<(), SemanticValidationError> {
         self.validate_links(&verdict.evidence)?;
+        super::word_count::validate_links(self, verdict, text)?;
+        let has_links = !verdict.evidence.is_empty() || !verdict.word_count_claims.is_empty();
         match verdict.support {
             SemanticClaimSupport::Supported
             | SemanticClaimSupport::Contradicted
             | SemanticClaimSupport::Mixed
-                if verdict.evidence.is_empty() =>
+                if !has_links =>
             {
                 return Err(SemanticValidationError::MissingEvidence);
             }
             SemanticClaimSupport::NoFactualClaims
-                if !verdict.evidence.is_empty() || verdict.asserts_document_absence =>
+                if has_links || verdict.asserts_document_absence =>
             {
                 return Err(SemanticValidationError::IncoherentAssessment);
             }
@@ -422,12 +485,13 @@ impl PreparedSemanticVerification {
                 verdict.support,
                 SemanticClaimSupport::Supported | SemanticClaimSupport::Mixed
             )
-            && !verdict.evidence.iter().all(|link| {
-                self.sources.iter().any(|source| {
-                    source.source_id == link.source_id
-                        && source.scope == SemanticEvidenceScope::CompleteDocument
-                })
-            })
+            && (verdict.evidence.is_empty()
+                || !verdict.evidence.iter().all(|link| {
+                    self.sources.iter().any(|source| {
+                        source.source_id == link.source_id
+                            && source.scope == SemanticEvidenceScope::CompleteDocument
+                    })
+                }))
         {
             return Err(SemanticValidationError::IncompleteDocumentScope);
         }

@@ -1,5 +1,4 @@
 use chrono::{DateTime, Utc};
-use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -92,15 +91,8 @@ pub struct EffectiveModelRow {
     pub model_max_output_tokens: Option<i32>,
     pub model_lifecycle_state: String,
     pub model_metadata_json: Value,
-    pub model_currency_code: String,
-    pub model_input_price_per_1m: Decimal,
-    pub model_cached_input_price_per_1m: Decimal,
-    pub model_cache_write_input_price_per_1m: Decimal,
-    pub model_output_price_per_1m: Decimal,
-    pub model_long_context_threshold_tokens: Option<i32>,
-    pub model_long_context_input_price_per_1m: Option<Decimal>,
-    pub model_long_context_cached_input_price_per_1m: Option<Decimal>,
-    pub model_long_context_output_price_per_1m: Option<Decimal>,
+    #[sqlx(flatten)]
+    pub pricing: super::ModelPricingRow,
     /// The model's own allowed-purpose contract, read from
     /// `ai_model_binding_purpose` rather than assumed from the requested
     /// purpose: a purpose an operator later removed from the model must be
@@ -240,15 +232,15 @@ const EFFECTIVE_PROVIDER_SELECTION_COLUMNS: &str = "
             model.max_output_tokens as model_max_output_tokens,
             model.lifecycle_state::text as model_lifecycle_state,
             model.metadata_json as model_metadata_json,
-            model.currency_code as model_currency_code,
-            model.input_price_per_1m as model_input_price_per_1m,
-            model.cached_input_price_per_1m as model_cached_input_price_per_1m,
-            model.cache_write_input_price_per_1m as model_cache_write_input_price_per_1m,
-            model.output_price_per_1m as model_output_price_per_1m,
-            model.long_context_threshold_tokens as model_long_context_threshold_tokens,
-            model.long_context_input_price_per_1m as model_long_context_input_price_per_1m,
-            model.long_context_cached_input_price_per_1m as model_long_context_cached_input_price_per_1m,
-            model.long_context_output_price_per_1m as model_long_context_output_price_per_1m,
+            model.currency_code,
+            model.input_price_per_1m,
+            model.cached_input_price_per_1m,
+            model.cache_write_input_price_per_1m,
+            model.output_price_per_1m,
+            model.long_context_threshold_tokens,
+            model.long_context_input_price_per_1m,
+            model.long_context_cached_input_price_per_1m,
+            model.long_context_output_price_per_1m,
             array(
                 select relation.binding_purpose::text
                 from ai_model_binding_purpose relation

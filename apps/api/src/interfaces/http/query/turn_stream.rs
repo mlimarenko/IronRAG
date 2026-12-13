@@ -181,13 +181,24 @@ pub(super) async fn create_session_turn_event_stream(
                             result_preview: None,
                         },
                     );
-                    send_required_turn_stream_event(
-                        &sender,
-                        AssistantTurnStreamEvent::Completed {
+                    let event = match ensure_live_query_count_scope_visible(
+                        &auth_for_task,
+                        &state_for_task,
+                        outcome.execution.id,
+                        outcome.execution.workspace_id,
+                        outcome.execution.library_id,
+                    )
+                    .await
+                    {
+                        Ok(()) => AssistantTurnStreamEvent::Completed {
                             detail: Box::new(map_ui_turn_execution_response(outcome)),
                         },
-                    )
-                    .await;
+                        Err(error) => AssistantTurnStreamEvent::Failed {
+                            code: error.kind(),
+                            message: error.to_string(),
+                        },
+                    };
+                    send_required_turn_stream_event(&sender, event).await;
                 }
                 Err(error) => {
                     send_assistant_activity(
@@ -204,7 +215,7 @@ pub(super) async fn create_session_turn_event_stream(
                             elapsed_ms: Some(progress_started_at.elapsed().as_millis() as u64),
                             is_error: Some(true),
                             child_execution_id: None,
-                            result_preview: Some(error.to_string()),
+                            result_preview: None,
                         },
                     );
                     send_required_turn_stream_event(
@@ -413,7 +424,6 @@ pub(super) fn map_agent_loop_activity(event: AgentLoopActivityEvent) -> Assistan
             elapsed_ms,
             is_error,
             child_execution_id,
-            result_preview,
         } => AssistantActivityEvent {
             event_type: "tool_call_finished",
             deadline_ms: None,
@@ -426,7 +436,7 @@ pub(super) fn map_agent_loop_activity(event: AgentLoopActivityEvent) -> Assistan
             elapsed_ms: Some(elapsed_ms),
             is_error: Some(is_error),
             child_execution_id,
-            result_preview,
+            result_preview: None,
         },
     }
 }

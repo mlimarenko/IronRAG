@@ -1,72 +1,123 @@
 use anyhow::{Context, Result};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use axum::{Router, body::Body, http::Request, response::Response};
+use sqlx::PgPool;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use ironrag_backend::{
     app::{config::Settings, state::AppState},
+    domains::content::ContentDocument,
     infra::persistence::Persistence,
     services::{
         catalog_service::{CreateLibraryCommand, CreateWorkspaceCommand},
-        content::service::CreateRevisionCommand,
+        content::service::{CreateDocumentCommand, CreateRevisionCommand},
     },
 };
+use ironrag_contracts::documents::VisibilityIntentReceipt;
 
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base_database_url: &str) -> Result<Self> {
-        let admin_url = replace_database_name(base_database_url, "postgres")?;
-        let database_name = format!("content_lifecycle_{}", Uuid::now_v7().simple());
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .context("failed to connect admin postgres for content lifecycle test")?;
-
-        terminate_database_connections(&admin_pool, &database_name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop stale test database {database_name}"))?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("create database \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to create test database {database_name}"))?;
-        admin_pool.close().await;
-
-        Ok(Self {
-            name: database_name.clone(),
-            admin_url,
-            database_url: replace_database_name(base_database_url, &database_name)?,
-        })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .context("failed to reconnect admin postgres for content lifecycle cleanup")?;
-        terminate_database_connections(&admin_pool, &self.name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop test database {}", self.name))?;
-        admin_pool.close().await;
-        Ok(())
-    }
-}
+use crate::{
+    iam_token_support::{MintedApiToken, mint_api_token},
+    temp_postgres_database::TempPostgresDatabase,
+};
 
 pub(crate) struct ContentLifecycleFixture {
     pub(crate) state: AppState,
-    temp_database: TempDatabase,
+    temp_database: TempPostgresDatabase,
     _content_storage_root: tempfile::TempDir,
     pub(crate) workspace_id: Uuid,
     pub(crate) library_id: Uuid,
+}
+
+pub(crate) struct PendingReplacement {
+    router: Router,
+    pub(crate) document: ContentDocument,
+    pub(crate) owner: MintedApiToken,
+    pub(crate) receipt: VisibilityIntentReceipt,
+}
+
+impl PendingReplacement {
+    pub(crate) async fn create(
+        fixture: &ContentLifecycleFixture,
+        external_key: String,
+    ) -> Result<Self> {
+        let owner = mint_api_token(
+            &fixture.state.persistence.postgres,
+            Some(fixture.workspace_id),
+            "workspace",
+            "intent-owner",
+            &["documents:write"],
+        )
+        .await?;
+        let document = fixture
+            .state
+            .application_services
+            .content
+            .create_document(
+                &fixture.state,
+                CreateDocumentCommand {
+                    workspace_id: fixture.workspace_id,
+                    library_id: fixture.library_id,
+                    external_key: Some(external_key),
+                    file_name: Some("source.txt".into()),
+                    created_by_principal_id: None,
+                    parent_external_key: None,
+                },
+            )
+            .await?;
+        let router =
+            ironrag_backend::interfaces::http::content::router().with_state(fixture.state.clone());
+        let intent = serde_json::json!({
+            "idempotencyKey":"accepted-intent", "sourceIdentity":"guarded-source",
+            "materializationToken":"v2", "replacement":{
+                "checksum":fixture_checksum("safe"), "byteSize":4, "mimeType":"text/plain",
+                "fileName":"source.txt", "title":null, "languageCode":null, "sourceUri":null, "documentHint":null
+            }
+        });
+        let accepted = router
+            .clone()
+            .oneshot(
+                Request::post(format!("/content/documents/{}/visibility-intents", document.id))
+                    .header("authorization", format!("Bearer {}", owner.plaintext))
+                    .header("content-type", "application/json")
+                    .body(Body::from(intent.to_string()))?,
+            )
+            .await?;
+        assert_eq!(accepted.status(), axum::http::StatusCode::CREATED);
+        let receipt =
+            serde_json::from_slice(&axum::body::to_bytes(accepted.into_body(), 65536).await?)?;
+        Ok(Self { router, document, owner, receipt })
+    }
+
+    pub(crate) async fn submit(
+        &self,
+        actor: &str,
+        key: &str,
+        condition: Option<Uuid>,
+    ) -> Result<Response> {
+        let part = |name: &str, value: &str| {
+            format!("--b\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+        };
+        let mut body = part("idempotency_key", key);
+        body += &part("visibility_intent_id", &self.receipt.visibility_intent_id.to_string());
+        if let Some(operation_id) = condition {
+            body += &part("pending_intent_operation_id", &operation_id.to_string());
+        }
+        body += "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"source.txt\"\r\nContent-Type: text/plain\r\n\r\nsafe\r\n--b--\r\n";
+        Ok(self
+            .router
+            .clone()
+            .oneshot(
+                Request::post(format!("/content/documents/{}/revisions", self.document.id))
+                    .header("authorization", format!("Bearer {actor}"))
+                    .header("content-type", "multipart/form-data; boundary=b")
+                    .body(Body::from(body))?,
+            )
+            .await?)
+    }
+
+    pub(crate) async fn send(&self) -> Result<Response> {
+        self.submit(&self.owner.plaintext, "first", Some(self.receipt.async_operation_id)).await
+    }
 }
 
 /// Imports a fixture descriptor before its revision becomes immutable.
@@ -449,7 +500,8 @@ impl ContentLifecycleFixture {
     pub(crate) async fn create() -> Result<Self> {
         let mut settings =
             Settings::from_env().context("failed to load settings for content lifecycle test")?;
-        let temp_database = TempDatabase::create(&settings.database_url).await?;
+        let temp_database =
+            TempPostgresDatabase::create(&settings.database_url, "content_lifecycle").await?;
         settings.database_url = temp_database.database_url.clone();
         // Lifecycle tests must never inherit an operator's S3 endpoint or
         // shared storage prefix from `.env`. A unique filesystem backend makes
@@ -462,16 +514,7 @@ impl ContentLifecycleFixture {
         settings.content_storage_topology = "single_node".to_string();
         settings.content_storage_key_prefix.clear();
         settings.content_storage_root = content_storage_root.path().to_string_lossy().into_owned();
-        let postgres = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&settings.database_url)
-            .await
-            .context("failed to connect content lifecycle postgres")?;
-
-        sqlx::migrate!("./migrations")
-            .run(&postgres)
-            .await
-            .context("failed to apply authoritative migrations for content lifecycle test")?;
+        let postgres = temp_database.migrated_pool().await?;
 
         let redis = redis::Client::open(settings.redis_url.clone())
             .context("failed to create redis client for content lifecycle test state")?;
@@ -521,35 +564,6 @@ impl ContentLifecycleFixture {
         self.state.persistence.postgres.close().await;
         self.temp_database.drop().await
     }
-}
-
-fn replace_database_name(database_url: &str, new_database: &str) -> Result<String> {
-    let (without_query, query_suffix) = database_url
-        .split_once('?')
-        .map_or((database_url, None), |(prefix, suffix)| (prefix, Some(suffix)));
-    let slash_index = without_query
-        .rfind('/')
-        .with_context(|| format!("database url is missing database name: {database_url}"))?;
-    let mut rebuilt = format!("{}{new_database}", &without_query[..=slash_index]);
-    if let Some(query) = query_suffix {
-        rebuilt.push('?');
-        rebuilt.push_str(query);
-    }
-    Ok(rebuilt)
-}
-
-async fn terminate_database_connections(postgres: &PgPool, database_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid)
-         from pg_stat_activity
-         where datname = $1
-           and pid <> pg_backend_pid()",
-    )
-    .bind(database_name)
-    .execute(postgres)
-    .await
-    .with_context(|| format!("failed to terminate connections for {database_name}"))?;
-    Ok(())
 }
 
 pub(crate) fn fixture_checksum(label: &str) -> String {

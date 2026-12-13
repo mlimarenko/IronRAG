@@ -22,8 +22,9 @@ use crate::{
 };
 
 use super::planning::{
-    CompiledIrPlanRefresh, build_compiled_ir_query_plan, graph_projection_store_unavailable,
-    refresh_query_plan_for_compiled_ir_with_hyde, validate_prepared_query_embedding,
+    CompiledIrPlanRefresh, build_compiled_ir_query_plan, degrade_graph_only_mode,
+    graph_projection_store_unavailable, refresh_query_plan_for_compiled_ir_with_hyde,
+    validate_prepared_query_embedding,
 };
 
 #[test]
@@ -34,6 +35,10 @@ fn graph_planning_only_degrades_explicit_projection_store_failures() {
     let unavailable =
         anyhow::Error::new(KnowledgeServiceError::Internal(RuntimeGraphStoreUnavailable.into()));
     assert!(graph_projection_store_unavailable(&unavailable));
+    let stale_snapshot = anyhow::Error::new(KnowledgeServiceError::GraphIntegrity {
+        message: "library 019f8aad-7a3f-7841-82a1-da7de1305314: snapshot is not published".into(),
+    });
+    assert!(graph_projection_store_unavailable(&stale_snapshot));
     for error in [
         KnowledgeServiceError::GraphNotReady { message: "stale".into() },
         KnowledgeServiceError::GraphIntegrity { message: "corrupt".into() },
@@ -41,6 +46,14 @@ fn graph_planning_only_degrades_explicit_projection_store_failures() {
     ] {
         assert!(!graph_projection_store_unavailable(&anyhow::Error::new(error)));
     }
+}
+
+#[test]
+fn unavailable_graph_downgrades_only_graph_only_modes() {
+    assert_eq!(degrade_graph_only_mode(RuntimeQueryMode::Local, true), RuntimeQueryMode::Hybrid);
+    assert_eq!(degrade_graph_only_mode(RuntimeQueryMode::Global, true), RuntimeQueryMode::Hybrid);
+    assert_eq!(degrade_graph_only_mode(RuntimeQueryMode::Local, false), RuntimeQueryMode::Local);
+    assert_eq!(degrade_graph_only_mode(RuntimeQueryMode::Mix, true), RuntimeQueryMode::Mix);
 }
 
 fn sample_embedding_result(profile_key: &str, embedding: Vec<f32>) -> QuestionEmbeddingResult {

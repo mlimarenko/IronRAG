@@ -347,7 +347,10 @@ pub(crate) fn authorize_snapshot_history_export(auth: &AuthContext) -> Result<()
     if auth.is_system_admin { Ok(()) } else { Err(ApiError::Unauthorized) }
 }
 
-/// Streams a library snapshot as `application/zstd` (tar.zst).
+/// Export a library snapshot.
+///
+/// Only system administrators can download the tar.zst archive. `include`
+/// defaults to `library_data,blobs`. Source files can include hidden revisions.
 #[utoipa::path(
     get,
     path = "/v1/content/libraries/{libraryId}/snapshot",
@@ -356,8 +359,8 @@ pub(crate) fn authorize_snapshot_history_export(auth: &AuthContext) -> Result<()
     params(("libraryId" = uuid::Uuid, Path, description = "Library identifier")),
     responses(
         (status = 200, description = "Streaming tar.zst archive of the library", content_type = "application/zstd", body = String),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 401, description = "System administrator access is required"),
+        (status = 403, description = "Request policy forbids snapshot export"),
         (status = 404, description = "Library not found"),
     ),
 )]
@@ -437,7 +440,11 @@ pub async fn export_library_snapshot(
     Ok(response)
 }
 
-/// Restores a library from a tar.zst snapshot body.
+/// Import a library snapshot.
+///
+/// Send the tar.zst archive as the request body. Only system administrators
+/// can restore a library. Import preserves text visibility and indexing state
+/// but does not resume unfinished ingest jobs.
 #[tracing::instrument(
     level = "info",
     name = "http.import_library_snapshot",
@@ -458,10 +465,10 @@ pub async fn export_library_snapshot(
         description = "tar.zst archive previously emitted by GET /v1/content/libraries/{libraryId}/snapshot",
     ),
     responses(
-        (status = 202, description = "Snapshot import accepted; poll /v1/ops/operations/{operationId} until it is terminal. The restore runs after this response, so every refusal — a populated target under overwrite=reject (`snapshot_target_populated`), an archive whose identities already live here (`snapshot_source_already_present`), an unsupported archive version (`snapshot_unsupported_schema_version`), a malformed archive (`snapshot_archive_invalid`) — surfaces as that operation's `failureCode`, never as a status on this request", body = SnapshotImportAcceptedResponse),
+        (status = 202, description = "Import accepted. Poll `GET /v1/ops/operations/{operationId}` for `status`. Check `resultJson` on success or `failureCode` on failure.", body = SnapshotImportAcceptedResponse),
         (status = 400, description = "Invalid overwrite mode"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 401, description = "System administrator access is required"),
+        (status = 403, description = "Request policy forbids snapshot import"),
         (status = 404, description = "Library not found"),
     ),
 )]
@@ -516,14 +523,7 @@ pub async fn import_library_snapshot(
     ))
 }
 
-/// Snapshot routes. Wired as a `Router` because the import route disables
-/// the global body-size limit — the caller can stream a multi-GB archive as
-/// the request body, and tar(-zst) is self-validating.
-///
-/// The whole-workspace snapshot pair (`GET`/`PUT
-/// /v1/catalog/workspaces/{workspaceId}/snapshot`) used to live here too;
-/// it has moved to `catalog::snapshot` (correct domain per the workspace
-/// scope of that resource) and is no longer part of this router.
+/// The snapshot spool enforces its own ingress limit for large archives.
 pub(super) fn routes() -> Router<AppState> {
     Router::new().route(
         "/content/libraries/{library_id}/snapshot",

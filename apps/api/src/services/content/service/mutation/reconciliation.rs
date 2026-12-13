@@ -1,7 +1,5 @@
 use super::*;
 
-use crate::infra::knowledge_plane::RevisionReadinessUpdate;
-
 impl ContentService {
     pub async fn reconcile_failed_ingest_mutation(
         &self,
@@ -157,18 +155,9 @@ impl ContentService {
             return Ok(());
         };
         let readiness = derive_failed_revision_readiness(&revision, stage_events);
-        let _ = state
+        state
             .document_store
-            .update_revision_readiness(RevisionReadinessUpdate {
-                revision_id,
-                text_state: &readiness.text_state,
-                vector_state: &readiness.vector_state,
-                graph_state: &readiness.graph_state,
-                text_readable_at: readiness.text_readable_at,
-                vector_ready_at: readiness.vector_ready_at,
-                graph_ready_at: readiness.graph_ready_at,
-                superseded_by_revision_id: revision.superseded_by_revision_id,
-            })
+            .update_revision_readiness(readiness)
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         Ok(())

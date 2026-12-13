@@ -1,4 +1,24 @@
 use super::*;
+use crate::interfaces::http::mcp::tools::source_evidence::{
+    admitted_search_document_references, admitted_source_texts,
+};
+
+#[derive(Debug, Clone)]
+pub(super) struct ToolExecutionOutcome {
+    pub(super) arguments_json: Option<String>,
+    pub(super) requested_arguments_json: Option<String>,
+    pub(super) message_content: String,
+    pub(super) result_text: Option<String>,
+    pub(super) result_json: Option<Value>,
+    pub(super) source_texts: Vec<String>,
+    pub(super) document_references: Vec<AssistantGroundingDocumentReference>,
+    pub(super) word_count: Option<Box<crate::mcp_types::McpWordCountResponse>>,
+    pub(super) is_error: bool,
+    pub(super) is_replay: bool,
+    pub(super) duration_ms: u64,
+    pub(super) child_query_execution_ids: Vec<Uuid>,
+    pub(super) child_runtime_execution_ids: Vec<Uuid>,
+}
 
 /// Per-iteration dispatch inputs for [`execute_tool_calls`]: the model's tool
 /// calls plus the budget, scope and dedup state for this batch.
@@ -7,8 +27,6 @@ pub(super) struct AgentToolDispatch<'a> {
     pub(super) tool_calls: &'a [ChatToolCall],
     pub(super) max_parallel_actions: usize,
     pub(super) deadline_started: Instant,
-    pub(super) focused_grounded_follow_up: bool,
-    pub(super) runtime_grounded_call: bool,
     pub(super) allowed_tool_names: &'a BTreeSet<String>,
 }
 
@@ -22,8 +40,6 @@ pub(super) async fn execute_tool_calls(
         tool_calls,
         max_parallel_actions,
         deadline_started,
-        focused_grounded_follow_up,
-        runtime_grounded_call,
         allowed_tool_names,
     } = dispatch;
     let mut outcomes: Vec<Option<ToolExecutionOutcome>> = vec![None; tool_calls.len()];
@@ -52,41 +68,28 @@ pub(super) async fn execute_tool_calls(
                         tool_name: pending.call.name.clone(),
                     },
                 );
-                let mut outcome = if grounded_call_blocked(
-                    &pending.call.name,
-                    runtime_grounded_call,
-                ) {
-                    tool_execution_error(
-                        "grounded_answer calls are owned by the bounded runtime sequence",
-                    )
-                } else {
-                    match deadline_remaining(deadline_started, input.deadline) {
-                        Some(remaining) => {
-                            // Bound the per-tool-call wait by the smaller of the
-                            // remaining turn deadline and the configured per-tool-call
-                            // max, so one hung tool future can never run past every
-                            // budget. On timeout produce a structured error outcome;
-                            // the error path clears the dedup fingerprint so a retry
-                            // of the same call is not suppressed.
-                            let per_call_wait = per_tool_call_wait_for_tool(
-                                &pending.call.name,
-                                remaining,
-                                input.soft_final_answer_deadline,
-                                focused_grounded_follow_up,
-                            );
-                            Box::pin(run_tool_call_within_budget(
-                                execute_one_tool_call(&input, &pending.call, allowed_tool_names),
-                                per_call_wait,
-                                &pending.call.name,
-                                iteration,
-                            ))
-                            .await
-                        }
-                        None => tool_execution_error(format!(
-                            "tool '{}' was not started because the assistant turn deadline expired",
-                            pending.call.name
-                        )),
+                let mut outcome = match deadline_remaining(deadline_started, input.deadline) {
+                    Some(remaining) => {
+                        // Bound the per-tool-call wait by the smaller of the
+                        // remaining turn deadline and the configured per-tool-call
+                        // max, so one hung tool future can never run past every
+                        // budget. On timeout produce a structured error outcome;
+                        // the error path clears the dedup fingerprint so a retry
+                        // of the same call is not suppressed.
+                        let per_call_wait =
+                            per_tool_call_wait_for_tool(&pending.call.name, remaining);
+                        Box::pin(run_tool_call_within_budget(
+                            execute_one_tool_call(&input, &pending.call, allowed_tool_names),
+                            per_call_wait,
+                            &pending.call.name,
+                            iteration,
+                        ))
+                        .await
                     }
+                    None => tool_execution_error(format!(
+                        "tool '{}' was not started because the assistant turn deadline expired",
+                        pending.call.name
+                    )),
                 };
                 let elapsed_ms = started_at.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
                 outcome.duration_ms = elapsed_ms;
@@ -98,7 +101,6 @@ pub(super) async fn execute_tool_calls(
                         elapsed_ms,
                         is_error: outcome.is_error,
                         child_execution_id: outcome.child_query_execution_ids.first().copied(),
-                        result_preview: outcome.result_text.as_deref().map(activity_result_preview),
                     },
                 );
                 let raw_args_key = raw_tool_call_argument_key(&pending.call.arguments_json);
@@ -131,10 +133,6 @@ pub(super) async fn execute_tool_calls(
         .collect()
 }
 
-pub(super) fn grounded_call_blocked(tool_name: &str, runtime_grounded_call: bool) -> bool {
-    tool_name == GROUNDED_ANSWER_TOOL_NAME && !runtime_grounded_call
-}
-
 /// Replay payload cached for a successfully completed tool call so a later
 /// effective-duplicate of the same call replays the real data instead of
 /// dead-ending the agent with a refusal message.
@@ -144,16 +142,9 @@ pub(super) struct CompletedToolPayload {
     pub(super) result_text: Option<String>,
     pub(super) result_json: Option<Value>,
     pub(super) source_texts: Vec<String>,
-    pub(super) document_reference:
-        Option<Box<super::super::assistant_grounding::AssistantGroundingDocumentReference>>,
-    pub(super) grounded_answer_body: Option<String>,
-    pub(super) grounded_answer_outcome: Option<AgentGroundedAnswerOutcome>,
-    pub(super) grounded_answer_ready: bool,
-    pub(super) grounded_answer_completed: bool,
-    pub(super) grounded_answer_needs_follow_up: bool,
-    pub(super) grounded_answer_repair_reason: Option<GroundedAnswerRepairReason>,
-    pub(super) grounded_answer_language: QueryLanguage,
-    pub(super) grounded_answer_clarification_required: bool,
+    pub(super) document_references: Vec<AssistantGroundingDocumentReference>,
+    pub(super) word_count: Option<Box<crate::mcp_types::McpWordCountResponse>>,
+    pub(super) child_query_execution_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone)]
@@ -291,16 +282,9 @@ pub(super) fn record_effective_tool_payload_outcome(
                 result_text: outcome.result_text.clone(),
                 result_json: outcome.result_json.clone(),
                 source_texts: outcome.source_texts.clone(),
-                document_reference: outcome.document_reference.clone(),
-                grounded_answer_body: outcome.grounded_answer_body.clone(),
-                grounded_answer_outcome: outcome.grounded_answer_outcome.clone(),
-                grounded_answer_ready: outcome.grounded_answer_ready,
-                grounded_answer_completed: outcome.grounded_answer_completed,
-                grounded_answer_needs_follow_up: outcome.grounded_answer_needs_follow_up,
-                grounded_answer_repair_reason: outcome.grounded_answer_repair_reason,
-                grounded_answer_language: outcome.grounded_answer_language,
-                grounded_answer_clarification_required: outcome
-                    .grounded_answer_clarification_required,
+                document_references: outcome.document_references.clone(),
+                word_count: outcome.word_count.clone(),
+                child_query_execution_ids: outcome.child_query_execution_ids.clone(),
             })),
         },
     );
@@ -320,8 +304,8 @@ pub(super) fn raw_tool_call_argument_key(arguments_json: &str) -> String {
 
 /// Rebuild a successful tool-execution outcome from a cached replay payload so a
 /// later effective-duplicate call receives the same data the original produced
-/// instead of a refusal. Replays carry no child execution ids: the authoritative result's
-/// child trace belongs to the original call, not the replay.
+/// instead of a refusal. Keep the child identity for evidence admission, but
+/// do not create a second runtime trace for the child.
 pub(super) fn replayed_tool_execution_outcome(
     payload: CompletedToolPayload,
 ) -> ToolExecutionOutcome {
@@ -332,20 +316,12 @@ pub(super) fn replayed_tool_execution_outcome(
         result_text: payload.result_text,
         result_json: payload.result_json,
         source_texts: payload.source_texts,
-        document_reference: payload.document_reference,
-        grounded_answer_body: payload.grounded_answer_body,
-        grounded_answer_outcome: payload.grounded_answer_outcome,
-        grounded_answer_ready: payload.grounded_answer_ready,
-        grounded_answer_completed: payload.grounded_answer_completed,
-        grounded_answer_needs_follow_up: payload.grounded_answer_needs_follow_up,
-        grounded_answer_repair_reason: payload.grounded_answer_repair_reason,
-        grounded_answer_repair_exhausted: false,
-        grounded_answer_language: payload.grounded_answer_language,
-        grounded_answer_clarification_required: payload.grounded_answer_clarification_required,
+        document_references: payload.document_references,
+        word_count: payload.word_count,
         is_error: false,
         is_replay: true,
         duration_ms: 0,
-        child_query_execution_ids: Vec::new(),
+        child_query_execution_ids: payload.child_query_execution_ids,
         child_runtime_execution_ids: Vec::new(),
     }
 }
@@ -416,33 +392,36 @@ pub(super) async fn execute_one_tool_call(
     };
     let result = result.result;
 
-    let result_text = tool_result_answer_text(&call.name, &result.content);
+    let result_text = tool_result_preview(&result.content);
     let child_query_execution_ids =
         extract_child_query_execution_ids(&call.name, &result.structured_content);
     let child_runtime_execution_ids =
         extract_child_runtime_execution_ids(&call.name, &result.structured_content);
-    let is_error = result.is_error;
-    let message_content = tool_result_model_message(&call.name, &result);
-    let source_texts = crate::interfaces::http::mcp::tools::source_evidence::admitted_source_texts(
-        &call.name, &result,
-    );
-    let document_reference = native_document_read_reference(&call.name, &result).map(Box::new);
-    let grounded_answer_body = grounded_answer_verbatim_body(&call.name, &result);
-    let grounded_answer_outcome = grounded_answer_typed_outcome(&call.name, &result);
-    let grounded_answer_repair_reason =
-        grounded_answer_repair_reason(&call.name, input.user_question, &result);
-    let grounded_answer_repair_exhausted = grounded_answer_repair_exhausted(&call.name, &result);
-    let grounded_answer_ready =
-        grounded_answer_ready_for_question(&call.name, input.user_question, &result);
-    let grounded_answer_completed = grounded_answer_completed(&call.name, &result);
-    let grounded_answer_needs_follow_up = grounded_answer_repair_reason.is_some()
-        || grounded_answer_needs_follow_up(&call.name, &result);
-    let grounded_answer_language = grounded_answer_query_language(&call.name, &result);
-    let grounded_answer_clarification_required =
-        grounded_answer_outcome.as_ref().is_some_and(|outcome| {
-            matches!(outcome.disposition, QueryAnswerDisposition::Clarification)
-        });
-    let result_json = Some(debug_tool_result_json(&result));
+    let projection = source_tool_result_for_model(&call.name, &result);
+    let model_result = projection.as_ref().unwrap_or(&result);
+    let is_error = model_result.is_error;
+    let message_content = tool_result_model_message(&call.name, model_result);
+    let source_texts = admitted_source_texts(&call.name, model_result);
+    let word_count = native_word_count_observation(&call.name, &result, model_result).map(Box::new);
+    let document_references = match call.name.as_str() {
+        SEARCH_DOCUMENTS_TOOL_NAME => admitted_search_document_references(model_result),
+        READ_DOCUMENT_TOOL_NAME => {
+            let reference = native_document_read_reference(&call.name, model_result);
+            if reference.is_none()
+                && !is_error
+                && model_result.structured_content["content"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+            {
+                return tool_execution_error(
+                    "document text was returned without a valid source window",
+                );
+            }
+            reference.into_iter().collect()
+        }
+        _ => Vec::new(),
+    };
+    let result_json = Some(debug_tool_result_json(if is_error { model_result } else { &result }));
     let arguments_json = Some(arguments.to_string());
     let requested_arguments_json =
         (requested_arguments != arguments).then(|| call.arguments_json.clone());
@@ -454,16 +433,8 @@ pub(super) async fn execute_one_tool_call(
         result_text,
         result_json,
         source_texts,
-        document_reference,
-        grounded_answer_body,
-        grounded_answer_outcome,
-        grounded_answer_ready,
-        grounded_answer_completed,
-        grounded_answer_needs_follow_up,
-        grounded_answer_repair_reason,
-        grounded_answer_repair_exhausted,
-        grounded_answer_language,
-        grounded_answer_clarification_required,
+        document_references,
+        word_count,
         is_error,
         is_replay: false,
         duration_ms: 0,

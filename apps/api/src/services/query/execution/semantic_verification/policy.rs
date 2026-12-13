@@ -61,7 +61,9 @@ fn assessment_state(
         Support::Supported
             if assessment.response_classification == Response::CorrectSourceBoundedAbstention =>
         {
-            (State::NotRun, Some("semantic_nonfactual_response"))
+            // A source-bounded abstention is the requested behavior, not a
+            // verification failure; the body is shown as a system statement.
+            (State::NotRun, None)
         }
         Support::Supported if assessment.completeness == Completeness::MissingEssentialCaveats => {
             (State::PartiallySupported, Some("semantic_missing_caveat"))
@@ -188,4 +190,22 @@ pub(crate) fn receipt_matches(
         && report.evidence_manifest_sha256 == prepared.manifest_sha256()
         && report.answer_units == prepared.units()
         && report.sources == prepared.sources()
+        && report.word_counts == prepared.word_counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_bounded_abstention_is_not_a_verification_failure() {
+        let assessment = ironrag_contracts::assistant::semantic_verification::SemanticAssessment {
+            claim_support: Support::Supported,
+            units: Vec::new(),
+            missing_caveats: Vec::new(),
+            completeness: Completeness::Undetermined,
+            response_classification: Response::CorrectSourceBoundedAbstention,
+        };
+        assert_eq!(assessment_state(&assessment), (State::NotRun, None));
+    }
 }

@@ -76,7 +76,7 @@ describe('generated SSE client', () => {
     })
   })
 
-  it('sends the latest event ID when reconnecting after a stream error', async () => {
+  it('sends the latest event ID on reconnect without mutating the caller headers', async () => {
     let firstPull = true
     const firstBody = new ReadableStream<Uint8Array>({
       pull(controller) {
@@ -98,8 +98,10 @@ describe('generated SSE client', () => {
       .fn()
       .mockResolvedValueOnce(new Response(firstBody, { status: 200 }))
       .mockResolvedValueOnce(new Response(secondBody, { status: 200 }))
+    const headers = new Headers({ Accept: 'text/event-stream' })
     const client = createSseClient<string>({
       fetch,
+      headers,
       sseMaxRetryAttempts: 2,
       sseSleepFn: vi.fn().mockResolvedValue(undefined),
       url: 'https://example.invalid/events',
@@ -110,5 +112,6 @@ describe('generated SSE client', () => {
 
     expect(secondRequest).toBeInstanceOf(Request)
     expect((secondRequest as Request).headers.get('Last-Event-ID')).toBe('event-1')
+    expect(headers.get('Last-Event-ID')).toBeNull()
   })
 })

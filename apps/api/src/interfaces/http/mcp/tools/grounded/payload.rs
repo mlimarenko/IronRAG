@@ -1,15 +1,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ironrag_contracts::assistant::semantic_verification::{
-    SemanticClaimSupport, SemanticSourceEntry, SemanticSourceLocator, SemanticVerificationOutcome,
+    SemanticClaimSupport, SemanticSourceEntry, SemanticVerificationOutcome,
     SemanticVerificationReport,
 };
 use uuid::Uuid;
 
 use crate::services::query::execution::semantic_verification::MAX_REQUIRED_VERBATIM_SPANS;
 use crate::services::query::reference_selection::{
-    ReferenceSelectionCandidate, chunk_group_key, document_group_key, entity_group_key,
-    relation_group_key, revision_group_key, segment_group_key, select_reference_indices,
+    ClaimReferenceIdentity, ReferenceSelectionCandidate, chunk_group_key, document_group_key,
+    entity_group_key, relation_group_key, revision_group_key, segment_group_key,
+    select_reference_indices,
 };
 
 use super::super::super::resync_tool_result_text;
@@ -199,14 +200,15 @@ fn grounded_answer_full_structured_content(
     envelope: &GroundedAnswerCompletionEnvelope,
 ) -> Value {
     let mut sanitized_execution_detail = json!(execution_detail);
-    if let Some(references) = sanitized_execution_detail
-        .get_mut("preparedSegmentReferences")
-        .and_then(Value::as_array_mut)
-    {
-        for reference in references {
-            if let Some(object) = reference.as_object_mut() {
-                object.remove("sourceUri");
-                object.remove("sourceAccess");
+    for field in ["preparedSegmentReferences", "documentWindowReferences"] {
+        if let Some(references) =
+            sanitized_execution_detail.get_mut(field).and_then(Value::as_array_mut)
+        {
+            for reference in references {
+                if let Some(object) = reference.as_object_mut() {
+                    object.remove("sourceUri");
+                    object.remove("sourceAccess");
+                }
             }
         }
     }
@@ -351,10 +353,10 @@ fn grounded_answer_compact_references(
             report.sources.iter().map(|source| (source.source_id.as_str(), source)).collect()
         })
         .unwrap_or_default();
-    let mut identity_index: HashMap<CompactReferenceIdentity, usize> = HashMap::new();
+    let mut identity_index = HashMap::new();
     for (index, candidate) in candidates.iter().enumerate() {
-        if let Some(identity) = candidate.identity {
-            identity_index.entry(identity).or_insert(index);
+        if let Some(identity) = &candidate.identity {
+            identity_index.entry(identity.clone()).or_insert(index);
         }
     }
     let mut projected_sources: HashMap<String, usize> = HashMap::new();
@@ -373,15 +375,7 @@ fn grounded_answer_compact_references(
                 let Some(source) = source_lookup.get(evidence.source_id.as_str()).copied() else {
                     continue;
                 };
-                let resolved = match &source.locator {
-                    SemanticSourceLocator::Chunk { chunk_id } => {
-                        identity_index.get(&CompactReferenceIdentity::Chunk(*chunk_id)).copied()
-                    }
-                    SemanticSourceLocator::Segment { segment_id } => {
-                        identity_index.get(&CompactReferenceIdentity::Segment(*segment_id)).copied()
-                    }
-                    SemanticSourceLocator::DocumentSlice { .. } => None,
-                };
+                let resolved = identity_index.get(&ClaimReferenceIdentity::from(source)).copied();
                 let index = match resolved {
                     Some(index) => index,
                     None => match projected_sources.get(&source.source_id) {
@@ -448,7 +442,12 @@ fn grounded_answer_compact_references(
                 if !candidate.source_ids.is_empty() {
                     object.insert("sourceIds".to_string(), json!(candidate.source_ids));
                 }
-                if !candidate.evidence_quotes.is_empty() {
+                if !candidate.evidence_quotes.is_empty()
+                    && !matches!(
+                        candidate.identity.as_ref(),
+                        Some(ClaimReferenceIdentity::DocumentWindow(_))
+                    )
+                {
                     let supporting_excerpt =
                         grounded_answer_compact_text(&candidate.evidence_quotes.join(" "));
                     object.insert("excerpt".to_string(), json!(supporting_excerpt));
@@ -473,18 +472,12 @@ struct CompactReferenceSelection {
     attribution: Value,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum CompactReferenceIdentity {
-    Chunk(Uuid),
-    Segment(Uuid),
-}
-
 struct CompactReferenceCandidate {
     rank: i32,
     kind_order: u8,
     group: String,
     document_backed: bool,
-    identity: Option<CompactReferenceIdentity>,
+    identity: Option<ClaimReferenceIdentity>,
     claim_unit_ids: Vec<String>,
     source_ids: Vec<String>,
     evidence_quotes: Vec<String>,
@@ -502,6 +495,15 @@ fn grounded_answer_compact_revision_documents(
         }
         if entry.1.is_none() {
             entry.1 = reference.document_title.clone();
+        }
+    }
+    for reference in &execution_detail.document_window_references {
+        let entry = documents.entry(reference.revision_id).or_insert((None, None));
+        if entry.0.is_none() {
+            entry.0 = Some(reference.document_id);
+        }
+        if entry.1.is_none() {
+            entry.1 = Some(reference.document_title.clone());
         }
     }
     if let Some(report) = execution_detail.semantic_verification.as_ref() {
@@ -530,7 +532,7 @@ fn grounded_answer_compact_reference_candidates(
                 .map(document_group_key)
                 .unwrap_or_else(|| chunk_group_key(reference.chunk_id)),
             document_backed: true,
-            identity: Some(CompactReferenceIdentity::Chunk(reference.chunk_id)),
+            identity: Some(ClaimReferenceIdentity::Chunk(reference.chunk_id)),
             claim_unit_ids: Vec::new(),
             source_ids: Vec::new(),
             evidence_quotes: Vec::new(),
@@ -559,7 +561,7 @@ fn grounded_answer_compact_reference_candidates(
                 .map(document_group_key)
                 .unwrap_or_else(|| segment_group_key(reference.segment_id)),
             document_backed: true,
-            identity: Some(CompactReferenceIdentity::Segment(reference.segment_id)),
+            identity: Some(ClaimReferenceIdentity::Segment(reference.segment_id)),
             claim_unit_ids: Vec::new(),
             source_ids: Vec::new(),
             evidence_quotes: Vec::new(),
@@ -577,6 +579,31 @@ fn grounded_answer_compact_reference_candidates(
                 "headingTrail": grounded_answer_compact_path(&reference.heading_trail),
                 "rank": reference.rank,
                 "score": reference.score,
+            }),
+        }
+    }));
+    candidates.extend(execution_detail.document_window_references.iter().map(|reference| {
+        CompactReferenceCandidate {
+            rank: reference.rank,
+            kind_order: 1,
+            group: document_group_key(reference.document_id),
+            document_backed: true,
+            identity: reference
+                .semantic_source_id
+                .clone()
+                .map(ClaimReferenceIdentity::DocumentWindow),
+            claim_unit_ids: Vec::new(),
+            source_ids: Vec::new(),
+            evidence_quotes: Vec::new(),
+            value: json!({
+                "kind": "document_window",
+                "documentId": reference.document_id,
+                "revisionId": reference.revision_id,
+                "documentTitle": grounded_answer_compact_text(&reference.document_title),
+                "sliceStartOffset": reference.slice_start_offset,
+                "sliceEndOffset": reference.slice_end_offset,
+                "excerpt": reference.excerpt,
+                "rank": reference.rank,
             }),
         }
     }));

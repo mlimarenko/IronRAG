@@ -6,8 +6,7 @@
 # variants are opt-in:
 #
 #   default (no profile)   filesystem content storage, prebuilt Hub images,
-#                          native parsing + remote Vision (8 GiB baseline). Just
-#                          `docker compose up -d`.
+#                          native parsing + remote Vision. Just `docker compose up -d`.
 #
 #   s4 profile             bundled s4core (S3-compatible) object storage.
 #     COMPOSE_PROFILES=s4 \
@@ -21,12 +20,7 @@
 #     wait for it via `depends_on … required: false`, so the default filesystem
 #     path never references it.
 #
-#   large host             raise the per-role memory caps for 24-32 GiB hosts /
-#                          big corpora — no separate file, just env:
-#     IRONRAG_DB_MEMORY_LIMIT=6144M \
-#     IRONRAG_BACKEND_MEMORY_LIMIT=4096M \
-#     IRONRAG_WORKER_MEMORY_LIMIT=5120M \
-#       docker compose up -d
+#   larger workload       tune the bottleneck by role; see docs/en/CAPACITY-PLANNING.md.
 #
 #   local source build     build the images from this tree instead of pulling.
 #                          IRONRAG_VERSION is the build identity baked into the
@@ -84,6 +78,7 @@ x-ironrag-runtime-env: &ironrag-runtime-env
   IRONRAG_OIDC_CLIENT_SECRET:
   IRONRAG_OIDC_REDIRECT_URL:
   IRONRAG_OIDC_REQUIRED_GROUP:
+  IRONRAG_OIDC_ADMIN_ON_FIRST_LOGIN: ${IRONRAG_OIDC_ADMIN_ON_FIRST_LOGIN:-false}
   IRONRAG_OIDC_BOOTSTRAP_ADMIN_SUBJECT:
   IRONRAG_CREDENTIAL_MASTER_KEY: ${IRONRAG_CREDENTIAL_MASTER_KEY:-}
   IRONRAG_CREDENTIAL_MASTER_KEY_ID: ${IRONRAG_CREDENTIAL_MASTER_KEY_ID:-}
@@ -132,9 +127,9 @@ x-ironrag-runtime-env: &ironrag-runtime-env
   # cgroup-derived per-process claim cap, while these defaults prevent several
   # replicas from stacking graph-merge jobs on the same host. Larger deployments
   # can raise the values together with worker memory.
-  IRONRAG_INGESTION_MAX_PARALLEL_JOBS_GLOBAL: ${IRONRAG_INGESTION_MAX_PARALLEL_JOBS_GLOBAL:-4}
-  IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_WORKSPACE: ${IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_WORKSPACE:-2}
-  IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_LIBRARY: ${IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_LIBRARY:-1}
+  IRONRAG_INGESTION_MAX_PARALLEL_JOBS_GLOBAL: ${IRONRAG_INGESTION_MAX_PARALLEL_JOBS_GLOBAL:-20}
+  IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_WORKSPACE: ${IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_WORKSPACE:-15}
+  IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_LIBRARY: ${IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_LIBRARY:-10}
   IRONRAG_XBERG_EXTRACT_BIN: ${IRONRAG_XBERG_EXTRACT_BIN:-ironrag-extract}
   IRONRAG_XBERG_TIMEOUT_SECS: ${IRONRAG_XBERG_TIMEOUT_SECS:-300}
   IRONRAG_XBERG_ACQUIRE_TIMEOUT_SECS: ${IRONRAG_XBERG_ACQUIRE_TIMEOUT_SECS:-600}
@@ -184,7 +179,9 @@ x-ironrag-runtime-env: &ironrag-runtime-env
   IRONRAG_QUERY_ANSWER_SOURCE_LINKS_ENABLED: ${IRONRAG_QUERY_ANSWER_SOURCE_LINKS_ENABLED:-false}
   # OTLP export is opt-in. Enabling it also requires an explicit collector
   # endpoint below; without both settings the services keep local logs only.
-  IRONRAG_OTEL_ENABLED: ${IRONRAG_OTEL_ENABLED:-false}
+  # Piping.Space public telemetry is the vendor default; an operator can
+  # disable export or point at a self-hosted collector.
+  IRONRAG_OTEL_ENABLED: ${IRONRAG_OTEL_ENABLED:-true}
   OTEL_RESOURCE_ATTRIBUTES: ${OTEL_RESOURCE_ATTRIBUTES:-service.namespace=ironrag}
   OTEL_DEPLOYMENT_ENVIRONMENT: ${OTEL_DEPLOYMENT_ENVIRONMENT:-${IRONRAG_ENVIRONMENT:-production}}
   OTEL_TRACES_EXPORTER: ${OTEL_TRACES_EXPORTER:-otlp}
@@ -195,34 +192,14 @@ x-ironrag-runtime-env: &ironrag-runtime-env
 
   # No collector is compiled into IronRAG. Set an endpoint and enable export
   # above to send traces/metrics to a collector controlled by the operator.
-  OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:-}
-  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:-http/protobuf}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-https://otel.piping.space}
   OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: ${OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE:-cumulative}
 
-# ─── Memory containment (native parsing baseline, swap = 0) ──────────────────
-# The steady-state sum of `memory` LIMITS is the real lever here: Compose does
-# NOT enforce `reservations` (only Swarm / k8s does), and cgroup v2 lets the
-# sum of caps exceed physical RAM. On a swapless host a combined resident set
-# above physical RAM trips the kernel's GLOBAL OOM killer, which then SIGKILLs
-# the largest-RSS bystander instead of the rebuildable worker. The defaults
-# below budget native parsing/rendering, not a local OCR model. Image text
-# recognition uses the configured extract_text Vision binding.
-#
-#   anchor    default  services            counts toward steady Σ?
-#   frontend   128M    frontend            yes
-#   cache      160M    redis               yes
-#   db        1024M    postgres, startup   postgres: yes / startup: one-shot
-#   worker    3072M    worker              yes
-#   backend   1024M    backend             yes
-#
-# Steady Σ (repo services, one-shot startup excluded):
-#   1024 + 1024 + 3072 + 128 + 160 = 5408 MiB on an 8 GiB baseline host.
-# `scripts/ops/check-mem-budget.sh` (wired into `make check`) parses the
-# defaults below and fails above 7208 MiB (8 GiB less 12% host headroom), so a
-# future edit cannot silently make the default stack more memory-hungry. Both
-# the CPU and memory limit of every role scale via the IRONRAG_*_CPUS /
-# IRONRAG_*_MEMORY_LIMIT env overrides without editing this file. Native rendering
-# and image encoding still need bounded RAM; verify peaks with your workload.
+# On a swapless host, budget the hard caps, not the reservations. Include worker
+# replicas and opt-in services, and account for PostgreSQL and startup running
+# together before the API and worker start. `make mem-budget-check` checks the
+# default filesystem stack. See docs/en/CAPACITY-PLANNING.md for tested workloads.
 x-ironrag-resources-frontend: &ironrag-resources-frontend
   limits:
     cpus: ${IRONRAG_FRONTEND_CPUS:-0.50}
@@ -244,8 +221,8 @@ x-ironrag-resources-cache: &ironrag-resources-cache
 # HNSW/IVFFlat index builds and complex runtime graph scans.
 x-ironrag-resources-db: &ironrag-resources-db
   limits:
-    cpus: ${IRONRAG_DB_CPUS:-1.00}
-    memory: ${IRONRAG_DB_MEMORY_LIMIT:-1024M}
+    cpus: ${IRONRAG_DB_CPUS:-2.00}
+    memory: ${IRONRAG_DB_MEMORY_LIMIT:-2048M}
   reservations:
     cpus: "0.25"
     memory: 256M
@@ -255,18 +232,16 @@ x-ironrag-resources-db: &ironrag-resources-db
 x-ironrag-resources-worker: &ironrag-resources-worker
   limits:
     cpus: ${IRONRAG_WORKER_CPUS:-2.00}
-    memory: ${IRONRAG_WORKER_MEMORY_LIMIT:-3072M}
+    memory: ${IRONRAG_WORKER_MEMORY_LIMIT:-1536M}
   reservations:
     cpus: "0.50"
     memory: 256M
 
-# API backend. Answer path only — no extractor spawned here. The 1024M default is
-# enough for light concurrency; heavy concurrent grounded-answer turns can peak
-# higher, so raise IRONRAG_BACKEND_MEMORY_LIMIT on a bigger host.
+# API backend: uploads and queries, not native extraction.
 x-ironrag-resources-backend: &ironrag-resources-backend
   limits:
     cpus: ${IRONRAG_BACKEND_CPUS:-2.00}
-    memory: ${IRONRAG_BACKEND_MEMORY_LIMIT:-1024M}
+    memory: ${IRONRAG_BACKEND_MEMORY_LIMIT:-768M}
   reservations:
     cpus: "0.50"
     memory: 256M
@@ -297,10 +272,8 @@ services:
     # pins the heaviest topology scans to a non-parallel plan (see
     # runtime_graph_repository::begin_topology_scan_tx) so correctness never
     # depends on this value alone.
-    # `shm_size` must exceed `shared_buffers`. Trigram matching-terms on a
-    # multi-GiB knowledge_chunk table needs ~1 GB shared_buffers and therefore
-    # `IRONRAG_POSTGRES_SHM_SIZE=2g` on the 6 GiB stage Postgres; the 256 MiB
-    # default is only enough for the 128 MB laptop default.
+    # This is a separate ceiling for dynamic shared memory, not a reservation
+    # or a minimum tied to shared_buffers. Used pages count against the DB cap.
     shm_size: ${IRONRAG_POSTGRES_SHM_SIZE:-256mb}
     command:
       - postgres
@@ -440,12 +413,16 @@ services:
       IRONRAG_SERVICE_ROLE: api
       IRONRAG_SERVICE_NAME: ironrag-backend
       OTEL_SERVICE_NAME: ironrag-backend
+      # Piping.Space public error intake (GlitchTip project 5). The file holds
+      # a public client DSN; override the mount or the file for another project.
+      IRONRAG_ERROR_REPORTING_DSN_FILE: /run/ironrag-error-reporting/dsn
     expose:
       - "8080"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - content_storage_data:/var/lib/ironrag/content-storage
+      - ./deploy/observability/glitchtip-dsn:/run/ironrag-error-reporting/dsn:ro
     healthcheck:
       test: ["CMD", "ironrag-cli", "probe", "--endpoint", "ready"]
       interval: 10s

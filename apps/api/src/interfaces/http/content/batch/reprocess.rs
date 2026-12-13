@@ -12,69 +12,22 @@ pub(super) async fn execute_batch_reprocess(
     timeout: Duration,
 ) -> bool {
     let total = operation.document_ids.len();
+    let expected_children = i64::try_from(total).expect("batch selection exceeds i64");
     log_batch_reprocess_started(&operation, total);
     let parent_id = operation.parent_id;
     let state = Arc::new(state);
 
     let worker = async {
         let failure_count = run_batch_reprocess_children(state.clone(), operation).await;
-
-        // Batch semantics: the parent row tracks the ADMIT phase. It
-        // stays in `processing` until every child async_op reaches a
-        // terminal state — the GET /ops/operations/{id} endpoint derives
-        // the effective final status from the child progress aggregate.
-        // We only touch the parent here when the admit phase itself
-        // surfaces non-recoverable fan-out errors, i.e. every single doc
-        // failed to even enter the pipeline. Mixed / partial admit
-        // failures still leave the parent as `processing`; the children
-        // that DID admit will settle on their own and the aggregate will
-        // reflect both buckets correctly.
-        let admit_settled = if failure_count == total && total > 0 {
-            let fallback = format!("admit_failed:{failure_count}/{total}");
-            match state
-                .application_services
-                .ops
-                .settle_fan_out_parent_from_children(
-                    state.as_ref(),
-                    parent_id,
-                    crate::services::ops::service::FanOutParentSettle {
-                        fallback_failure_code: Some(&fallback),
-                        childless_status: None,
-                        detail: None,
-                        guard: ops_repository::FanOutSettleGuard::InFlight,
-                    },
-                )
-                .await
-            {
-                Ok(_) => true,
-                Err(error) => {
-                    log_batch_reprocess_admit_settle_failed(parent_id, &error);
-                    false
-                }
-            }
-        } else {
-            false
-        };
         log_batch_reprocess_admit_completed(parent_id, failure_count, total);
-
-        // Once all docs were admitted, the child async_op rows own the
-        // remaining work. The parent row stayed `processing` forever on
-        // happy paths before this — the HTTP endpoint derived the
-        // effective final status from child progress, but any direct
-        // SQL reader (metrics, admin tools, `completed_at IS NULL`
-        // queries) saw a row stuck for the library's full life. Poll
-        // the aggregate count and settle the parent once every child
-        // reaches a terminal state. `in_flight == 0` means every
-        // `ops_async_operation` row with `parent_async_operation_id =
-        // parent_id` has a `completed_at`.
-        admit_settled || settle_parent_when_children_terminal(state.clone(), parent_id).await
+        settle_parent_when_children_terminal(&state, parent_id, expected_children).await
     };
 
     match tokio::time::timeout(timeout, worker).await {
         Ok(settled) => settled,
         Err(_) => {
             log_batch_reprocess_timeout(parent_id, timeout);
-            settle_batch_reprocess_timeout(&state, parent_id).await
+            settle_batch_parent(&state, parent_id, "batch_timeout").await
         }
     }
 }
@@ -98,66 +51,16 @@ fn log_batch_reprocess_timeout(parent_id: Uuid, timeout: Duration) {
     );
 }
 
-fn log_batch_reprocess_admit_settle_failed(parent_id: Uuid, error: &impl std::fmt::Display) {
-    error!(%parent_id, error = %error, "failed to settle batch parent async operation");
-}
-
 fn log_batch_reprocess_admit_completed(parent_id: Uuid, failure_count: usize, total: usize) {
     info!(%parent_id, failures = failure_count, total, "batch reprocess admit phase completed");
 }
 
-fn log_batch_reprocess_timeout_settle_failed(parent_id: Uuid, error: &impl std::fmt::Display) {
-    error!(%parent_id, error = %error, "failed to mark batch parent as timed out");
-}
-
-/// Force-settles a timed-out batch-reprocess parent as failed with
-/// `batch_timeout`.
-async fn settle_batch_reprocess_timeout(state: &AppState, parent_id: Uuid) -> bool {
-    match state
-        .application_services
-        .ops
-        .settle_fan_out_parent_from_children(
-            state,
-            parent_id,
-            crate::services::ops::service::FanOutParentSettle {
-                fallback_failure_code: Some("batch_timeout"),
-                childless_status: None,
-                detail: None,
-                guard: ops_repository::FanOutSettleGuard::InFlight,
-            },
-        )
-        .await
-    {
-        Ok(_) => true,
-        Err(error) => {
-            log_batch_reprocess_timeout_settle_failed(parent_id, &error);
-            false
-        }
-    }
-}
-
-/// Poll the batch parent's child-progress aggregate and flip the
-/// parent to a terminal state once every child row settles. The
-/// aggregate already exposed the effective status on the HTTP read
-/// path — this routine closes the gap for any consumer that reads
-/// `ops_async_operation` directly (SQL dashboards, admin tools,
-/// `completed_at IS NULL` metrics).
-///
-/// Bounded by a fresh wall-clock budget independent of the admit
-/// phase: the children run asynchronously through the ingest queue
-/// long after admit returns, and the admit timeout is usually seconds
-/// while child processing can take minutes. The outer
-/// `tokio::time::timeout` on the worker future still fires if the
-/// admit phase itself hangs; this inner loop fires only when admit
-/// completed normally.
-///
-/// On poll-budget exhaustion the parent is LEFT as-is — the HTTP
-/// read path keeps deriving the effective status from child progress
-/// so UX is unchanged, and a future poll (e.g. a restart of the
-/// backend process with a stale parent) can resume. No partial
-/// settle: the parent either transitions to a terminal state based
-/// on real child counts or stays `processing`.
-async fn settle_parent_when_children_terminal(state: Arc<AppState>, parent_id: Uuid) -> bool {
+/// Settle only after all selected children have been durably recorded and finished.
+async fn settle_parent_when_children_terminal(
+    state: &AppState,
+    parent_id: Uuid,
+    expected_children: i64,
+) -> bool {
     // 30 min cap: matches the worst observed reference-scale batch rerun
     // wall time (9929 docs × graph rebuild). Past this window the
     // aggregate polling itself is the bigger cost; fall through.
@@ -166,23 +69,20 @@ async fn settle_parent_when_children_terminal(state: Arc<AppState>, parent_id: U
 
     let deadline = tokio::time::Instant::now() + SETTLE_BUDGET;
     loop {
-        let Some(progress) = load_batch_parent_progress(&state, parent_id).await else {
+        let Some(progress) = load_batch_parent_progress(state, parent_id).await else {
             return false;
         };
-        if progress.total == 0 {
-            return false;
-        }
-        if progress.in_flight == 0 {
-            return settle_terminal_batch_parent(&state, parent_id).await;
+        if progress.total != expected_children || progress.in_flight == 0 {
+            return settle_batch_parent(state, parent_id, "children_unconfirmed").await;
         }
         if tokio::time::Instant::now() >= deadline {
             warn!(
                 %parent_id,
                 total = progress.total,
                 in_flight = progress.in_flight,
-                "batch parent settle budget exhausted; leaving row unsettled (effective status still derived from children)"
+                "batch parent settle budget exhausted"
             );
-            return false;
+            return settle_batch_parent(state, parent_id, "batch_timeout").await;
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
@@ -205,12 +105,11 @@ async fn load_batch_parent_progress(
     }
 }
 
-/// Settles the parent through the shared fan-out aggregate — the same function
-/// the batch-delete worker, the abnormal-exit guard and the operator repair
-/// use. Called only once every child is terminal, so the aggregate always
-/// derives the state. Returns `true` when the parent's terminal state is
-/// written.
-async fn settle_terminal_batch_parent(state: &AppState, parent_id: Uuid) -> bool {
+async fn settle_batch_parent(
+    state: &AppState,
+    parent_id: Uuid,
+    fallback_failure_code: &str,
+) -> bool {
     match state
         .application_services
         .ops
@@ -218,7 +117,7 @@ async fn settle_terminal_batch_parent(state: &AppState, parent_id: Uuid) -> bool
             state,
             parent_id,
             crate::services::ops::service::FanOutParentSettle {
-                fallback_failure_code: None,
+                fallback_failure_code: Some(fallback_failure_code),
                 childless_status: None,
                 detail: None,
                 guard: ops_repository::FanOutSettleGuard::InFlight,
@@ -263,6 +162,8 @@ async fn run_batch_reprocess_children(
 
     let parent_id = operation.parent_id;
     let principal_id = operation.principal_id;
+    let workspace_id = operation.workspace_id;
+    let library_id = operation.library_id;
     let parallelism = operation.parallelism.max(1);
     let failure_count = stream::iter(operation.document_ids)
         .map(|document_id| {
@@ -280,6 +181,33 @@ async fn run_batch_reprocess_children(
                     Ok(_) => 0usize,
                     Err(error) => {
                         error!(%parent_id, %document_id, error = %error, "batch child rerun failed");
+                        let failure_code = match &error {
+                            ApiError::ServiceUnavailable { kind: "source_unavailable", .. }
+                            | ApiError::VisibilityIntentRequired(_)
+                            | ApiError::VisibilityIntentSuperseded(_)
+                            | ApiError::VisibilityBindingConflict(_)
+                            | ApiError::ConflictingMutation(_)
+                            | ApiError::StaleRevision(_) => error.kind(),
+                            _ => "admission_refused",
+                        };
+                        if let Err(record_error) = state.application_services.ops.create_async_operation(
+                            &state,
+                            CreateAsyncOperationCommand {
+                                workspace_id,
+                                library_id: Some(library_id),
+                                operation_kind: "content_mutation".to_owned(),
+                                surface_kind: "rest".to_owned(),
+                                requested_by_principal_id: Some(principal_id),
+                                status: "failed".to_owned(),
+                                subject_kind: "document".to_owned(),
+                                subject_id: Some(document_id),
+                                parent_async_operation_id: Some(parent_id),
+                                completed_at: Some(chrono::Utc::now()),
+                                failure_code: Some(failure_code.to_owned()),
+                            },
+                        ).await {
+                            error!(%parent_id, %document_id, error = %record_error, "failed to record batch admission refusal");
+                        }
                         1usize
                     }
                 }

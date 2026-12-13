@@ -1,4 +1,5 @@
 import { Plus } from 'lucide-react'
+import { Field, Select, Textarea, TextField } from '@/components/ui'
 import { useId, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -9,11 +10,21 @@ import {
   providerCapabilityLabel,
   providerModeLabel,
 } from '@/shared/lib/enumLabels'
+import { Tooltip } from '@/shared/Tooltip'
 import type { AiBindingPurpose, AIAccount, AIModelOption, AIProvider } from '@/shared/types'
 import { purposeLabel } from '../model/aiConfig'
-import { Badge, Button, Modal, Panel, SettingsList, SettingsListItem } from '@/shared/ui'
+import {
+  Badge,
+  Button,
+  ConfirmAction,
+  Modal,
+  Panel,
+  SettingsList,
+  SettingsListItem,
+} from '@/shared/ui'
 import { useAiAdminMutations, useProviderDetail } from './api'
-import { errorText, parseJsonObject } from './utils'
+import { DataBoundary } from './common'
+import { editorRecord, errorText, parseJsonObject } from './utils'
 
 type ProviderForm = {
   displayName: string
@@ -72,11 +83,13 @@ function ProviderMetadata({ provider }: Readonly<{ provider: AIProvider }>) {
       </div>
       <div className="ai-capabilities">
         {Object.entries(provider.capabilities).map(([name, state]) => (
-          <span key={name} title={capabilityStateLabel(state ?? 'unknown', t)}>
-            <Badge tone={state === 'supported' ? 'ready' : 'neutral'}>
-              {providerCapabilityLabel(name, t)}
-            </Badge>
-          </span>
+          <Tooltip key={name} content={capabilityStateLabel(state ?? 'unknown', t)}>
+            <span>
+              <Badge tone={state === 'supported' ? 'ready' : 'neutral'}>
+                {providerCapabilityLabel(name, t)}
+              </Badge>
+            </span>
+          </Tooltip>
         ))}
       </div>
       {/* Split by kind, because the two read as opposites. "Cannot serve" is a
@@ -127,34 +140,44 @@ export function ProvidersSection({
   const formId = useId()
   const [open, setOpen] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
-  const [form, setForm] = useState<ProviderForm>(EMPTY_FORM)
+  const [draft, setForm] = useState<ProviderForm | null>(null)
   const [error, setError] = useState('')
   const detail = useProviderDetail(editingId)
+  const { record: provider, loading, unavailable } = editorRecord(editingId, detail)
+  const saving = mutations.providerCreate.isPending || mutations.providerUpdate.isPending
+  const form: ProviderForm =
+    draft ??
+    (provider
+      ? {
+          displayName: provider.displayName,
+          providerKind: provider.kind,
+          apiStyle: provider.apiStyle,
+          lifecycleState: provider.lifecycleState,
+          defaultBaseUrl: provider.defaultBaseUrl ?? '',
+          profileJson: JSON.stringify(providerProfile(provider), null, 2),
+        }
+      : EMPTY_FORM)
 
   const close = () => {
     setOpen(false)
     setEditingId(null)
-    setForm(EMPTY_FORM)
+    setForm(null)
     setError('')
   }
   const edit = (provider: AIProvider) => {
     setEditingId(provider.id)
-    setForm({
-      displayName: provider.displayName,
-      providerKind: provider.kind,
-      apiStyle: provider.apiStyle,
-      lifecycleState: provider.lifecycleState,
-      defaultBaseUrl: provider.defaultBaseUrl ?? '',
-      profileJson: JSON.stringify(providerProfile(provider), null, 2),
-    })
     setOpen(true)
   }
   const save = async (event: FormEvent) => {
     event.preventDefault()
+    if (loading || unavailable || saving) return
     setError('')
     try {
       const profile = parseJsonObject(form.profileJson)
-      if (!profile) throw new Error(t('admin.aiPanel.messages.invalidJson'))
+      if (!profile) {
+        setError(t('admin.aiPanel.messages.invalidJson'))
+        return
+      }
       const body = {
         displayName: form.displayName.trim(),
         providerKind: form.providerKind.trim(),
@@ -172,16 +195,12 @@ export function ProvidersSection({
     }
   }
   const remove = async (provider: AIProvider) => {
-    if (
-      !window.confirm(
-        t('admin.aiPanel.dialogs.deleteProviderDescription', { provider: provider.displayName }),
-      )
-    )
-      return
     try {
       await mutations.providerDelete.mutateAsync(provider.id)
     } catch (deleteError) {
-      toast.error(errorText(deleteError, t('admin.aiPanel.messages.providerDeleteFailed'), t))
+      toast.error(
+        errorText(deleteError, t('admin.aiPanel.messages.providerDeleteFailed'), t, 'delete'),
+      )
     }
   }
 
@@ -192,7 +211,7 @@ export function ProvidersSection({
           <h2>{t('admin.providers')}</h2>
           <p>{t('admin.aiPanel.dialogs.providerDescription')}</p>
         </div>
-        <Button variant="primary" onClick={() => setOpen(true)}>
+        <Button variant="default" onClick={() => setOpen(true)}>
           <Plus size={14} />
           {t('admin.aiPanel.actions.addProvider')}
         </Button>
@@ -232,14 +251,15 @@ export function ProvidersSection({
             }
           >
             <ProviderMetadata provider={provider} />
-            <Button
-              size="sm"
-              variant="danger"
-              aria-label={`${t('admin.delete')}: ${provider.displayName}`}
-              onClick={() => void remove(provider)}
-            >
-              {t('admin.delete')}
-            </Button>
+            <ConfirmAction
+              action={t('common.delete')}
+              label={`${t('common.delete')}: ${provider.displayName}`}
+              description={t('admin.aiPanel.dialogs.deleteProviderDescription', {
+                provider: provider.displayName,
+              })}
+              disabled={mutations.providerDelete.isPending}
+              onConfirm={() => void remove(provider)}
+            />
           </SettingsListItem>
         ))}
       </SettingsList>
@@ -259,10 +279,10 @@ export function ProvidersSection({
               {t('admin.cancel')}
             </Button>
             <Button
-              variant="primary"
+              variant="default"
               type="submit"
               form={formId}
-              disabled={mutations.providerCreate.isPending || mutations.providerUpdate.isPending}
+              disabled={loading || unavailable || saving}
             >
               {t('admin.save')}
             </Button>
@@ -270,80 +290,79 @@ export function ProvidersSection({
         }
       >
         <form id={formId} className="ai-form" onSubmit={(event) => void save(event)}>
-          {editingId && detail.isPending ? (
-            <div className="ai-empty">{t('admin.loading')}</div>
-          ) : (
-            <>
-              <div className="field-grid">
-                <label className="field">
-                  <span>{t('admin.aiPanel.fields.displayName')}</span>
-                  <input
-                    className="input"
-                    required
-                    value={form.displayName}
-                    onChange={(event) => setForm({ ...form, displayName: event.target.value })}
-                  />
-                </label>
-                <label className="field">
-                  <span>{t('admin.aiPanel.fields.providerKind')}</span>
-                  <input
-                    className="input"
-                    required
-                    value={form.providerKind}
-                    onChange={(event) => setForm({ ...form, providerKind: event.target.value })}
-                  />
-                </label>
-                <label className="field">
-                  <span>{t('admin.aiPanel.fields.apiStyle')}</span>
-                  <input
-                    className="input"
-                    required
-                    value={form.apiStyle}
-                    onChange={(event) => setForm({ ...form, apiStyle: event.target.value })}
-                  />
-                </label>
-                <label className="field">
-                  <span>{t('admin.aiPanel.fields.lifecycle')}</span>
-                  <select
-                    className="input"
+          <DataBoundary
+            loading={loading}
+            error={unavailable}
+            errorTitle={t('admin.aiPanel.messages.providerLoadFailed')}
+            onRetry={() => void detail.refetch()}
+          >
+            <div className="field-grid">
+              <TextField
+                label={t('admin.aiPanel.fields.displayName')}
+                required
+                value={form.displayName}
+                onChange={(event) => setForm({ ...form, displayName: event.target.value })}
+              />
+              <TextField
+                label={t('admin.aiPanel.fields.providerKind')}
+                required
+                value={form.providerKind}
+                onChange={(event) => setForm({ ...form, providerKind: event.target.value })}
+              />
+              <TextField
+                label={t('admin.aiPanel.fields.apiStyle')}
+                required
+                value={form.apiStyle}
+                onChange={(event) => setForm({ ...form, apiStyle: event.target.value })}
+              />
+              <Field label={t('admin.aiPanel.fields.lifecycle')}>
+                {(control) => (
+                  <Select
+                    {...control}
                     value={form.lifecycleState}
-                    onChange={(event) =>
+                    onValueChange={(value) =>
                       setForm({
                         ...form,
-                        lifecycleState: event.target.value as ProviderForm['lifecycleState'],
+                        lifecycleState: value,
                       })
                     }
-                  >
-                    {(['active', 'preview', 'deprecated', 'disabled'] as const).map((state) => (
-                      <option key={state} value={state}>
-                        {lifecycleStateLabel(state, t)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field field--wide">
-                  <span>{t('admin.aiPanel.fields.baseUrlOptional')}</span>
-                  <input
-                    className="input"
-                    value={form.defaultBaseUrl}
-                    onChange={(event) => setForm({ ...form, defaultBaseUrl: event.target.value })}
+                    options={(['active', 'preview', 'deprecated', 'disabled'] as const).map(
+                      (state) => ({
+                        value: state,
+                        label: lifecycleStateLabel(state, t),
+                      }),
+                    )}
                   />
-                </label>
-                <label className="field field--wide">
-                  <span>{t('admin.aiPanel.fields.providerProfileJson')}</span>
-                  <textarea
-                    className="input code-input"
-                    required
+                )}
+              </Field>
+              <TextField
+                fieldClassName="field--wide"
+                label={t('admin.aiPanel.fields.baseUrlOptional')}
+                value={form.defaultBaseUrl}
+                onChange={(event) => setForm({ ...form, defaultBaseUrl: event.target.value })}
+              />
+              <Field
+                className="field--wide"
+                label={t('admin.aiPanel.fields.providerProfileJson')}
+                required
+              >
+                {(control) => (
+                  <Textarea
+                    {...control}
+                    className="code-input"
                     rows={14}
                     value={form.profileJson}
                     onChange={(event) => setForm({ ...form, profileJson: event.target.value })}
                   />
-                </label>
-              </div>
-              {detail.data && <ProviderMetadata provider={detail.data} />}
-              {error && <p className="ai-inline-error">{error}</p>}
-            </>
-          )}
+                )}
+              </Field>
+            </div>
+            {error && (
+              <p className="ai-inline-error" role="alert">
+                {error}
+              </p>
+            )}
+          </DataBoundary>
         </form>
       </Modal>
     </Panel>

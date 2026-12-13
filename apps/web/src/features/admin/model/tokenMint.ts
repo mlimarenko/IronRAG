@@ -1,7 +1,6 @@
 import type { MintTokenRequest } from '@/shared/api/admin'
 import type { IamPermissionKind } from '@/shared/api/generated'
-
-type TokenScope = 'workspace' | 'library'
+import type { TokenScope } from './accessModel'
 
 interface BuildMintTokenRequestInput {
   label: string

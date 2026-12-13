@@ -4,10 +4,13 @@ import type { ComponentProps } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import i18n from '@/shared/i18n'
+import { chooseOption } from '@/shared/test/chooseOption'
 import { ApiError } from '@/shared/api'
 import type { AIAccount, AIBinding, AIProvider } from '@/shared/types'
 import type { AdminModelOption } from '../model/aiAdapter'
+import type { BindingModelCard } from './bindingForm'
 import { BindingsSection } from './BindingsSection'
+import { ValidationHistory } from './BindingSupport'
 
 const createMutation = () => ({ isPending: false, mutateAsync: vi.fn() })
 const mutations = {
@@ -16,15 +19,30 @@ const mutations = {
   bindingCreate: createMutation(),
   bindingUpdate: createMutation(),
   bindingDelete: createMutation(),
-  bindingValidate: createMutation(),
+  bindingValidate: { ...createMutation(), mutate: vi.fn() },
 }
+const fetchModelCard = vi.hoisted(() => vi.fn())
+const bindingDetail = vi.hoisted(() => vi.fn())
+const history = vi.hoisted(() => vi.fn().mockReturnValue({ data: [], isPending: false }))
+const validation = vi.hoisted(() => vi.fn().mockReturnValue({ data: undefined, isPending: false }))
+const discovered = vi.hoisted(() => ({
+  models: [] as Array<{ modelName: string; inputModalities: string[]; pricing: null }>,
+  failed: false,
+  refetch: vi.fn(),
+}))
 
 vi.mock('./api', () => ({
+  fetchBindingModelCard: fetchModelCard,
   useAiAdminMutations: () => mutations,
-  useAvailableProviderModels: () => ({ data: [], isFetching: false, isError: false }),
-  useBindingDetail: () => ({ data: undefined, isPending: false }),
-  useBindingValidations: () => ({ data: [], isPending: false }),
-  useBindingValidation: () => ({ data: undefined, isPending: false }),
+  useAvailableProviderModels: () => ({
+    data: discovered.models,
+    isFetching: false,
+    isError: discovered.failed,
+    refetch: discovered.refetch,
+  }),
+  useBindingDetail: bindingDetail,
+  useBindingValidations: history,
+  useBindingValidation: validation,
 }))
 
 vi.mock('@/shared/contexts/app-context', () => ({
@@ -103,6 +121,7 @@ const instanceBinding: AIBinding = {
 }
 
 function renderSection(overrides: Partial<ComponentProps<typeof BindingsSection>> = {}) {
+  bindingDetail.mockReturnValue({ data: overrides.bindingsForScope?.[0], isPending: false })
   return render(
     <BindingsSection
       selectedScope="library"
@@ -120,7 +139,42 @@ function renderSection(overrides: Partial<ComponentProps<typeof BindingsSection>
 describe('BindingsSection override dialog', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
+    discovered.models = []
+    discovered.failed = false
     await i18n.changeLanguage('en')
+  })
+
+  it('offers retry without stale provider rows or an empty-catalog notice after a listing failure', async () => {
+    discovered.failed = true
+    discovered.models = [{ modelName: 'Stale model', inputModalities: [], pricing: null }]
+    const user = userEvent.setup()
+    renderSection()
+    const row = screen.getByRole('listitem', { name: 'Answer Generation' })
+    await user.click(within(row).getByRole('button', { name: 'Edit' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByRole('alert')).toHaveTextContent('Could not load models from the provider')
+    expect(dialog.getByRole('row', { name: /Model One/ })).toBeVisible()
+    expect(dialog.queryByText('Stale model')).toBeNull()
+    expect(dialog.queryByText(/No models found/)).toBeNull()
+    await user.click(dialog.getByRole('button', { name: 'Try again' }))
+    expect(discovered.refetch).toHaveBeenCalledOnce()
+  })
+
+  it('creates a discovered model without inventing a zero price', async () => {
+    discovered.models = [{ modelName: 'Unpriced model', inputModalities: [], pricing: null }]
+    mutations.modelCreate.mutateAsync.mockResolvedValue({ id: 'created-model' })
+    const user = userEvent.setup()
+    renderSection()
+    const row = screen.getByRole('listitem', { name: 'Answer Generation' })
+    await user.click(within(row).getByRole('button', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog')
+    await user.click(within(dialog).getByText('Unpriced model'))
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() =>
+      expect(mutations.modelCreate.mutateAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ modelName: 'Unpriced model', pricing: null }),
+      ),
+    )
   })
 
   it('puts the dialog actions in the shared footer, outside the scrolling body', async () => {
@@ -193,11 +247,15 @@ describe('BindingsSection override dialog', () => {
     const row = screen.getByRole('listitem', { name: 'Answer Generation' })
     await user.click(within(row).getByRole('button', { name: 'Edit' }))
     const dialog = await screen.findByRole('dialog')
-    await user.selectOptions(within(dialog).getByLabelText('Account'), '')
+    const selector = within(dialog).getByRole('combobox', { name: 'Account' })
+    await chooseOption(user, selector, 'Select account')
     expect(within(dialog).queryByRole('table')).not.toBeInTheDocument()
-    expect(within(dialog).getByText('Select account', { selector: 'p' })).toBeVisible()
-    await user.selectOptions(within(dialog).getByLabelText('Account'), account.id)
-    expect(within(dialog).getByRole('status')).not.toHaveTextContent('Model One')
+    expect(selector).toHaveTextContent('Select account')
+    const save = within(dialog).getByRole('button', { name: 'Save' })
+    expect(save).toBeDisabled()
+    await chooseOption(user, selector, `${account.label} · Instance`)
+    expect(save).toBeDisabled()
+    expect(within(dialog).queryByRole('status', { name: 'Model' })).toBeNull()
     expect(within(dialog).getByRole('table')).toBeVisible()
   })
 
@@ -240,8 +298,8 @@ describe('BindingsSection override dialog', () => {
     } as const
     renderSection({ bindingsForScope: [local] })
     const row = screen.getByRole('listitem', { name: 'Answer Generation' })
-    expect(row).toHaveTextContent('Custom setting')
-    expect(row).toHaveTextContent('Disabled')
+    expect(row).toHaveTextContent('Inherited · Instance')
+    expect(row).toHaveTextContent('Model One')
     expect(within(row).getByRole('checkbox', { hidden: true })).not.toBeVisible()
     await user.click(within(row).getByRole('button', { name: 'Answer Generation' }))
     await user.click(within(row).getByRole('checkbox', { name: 'Enable this binding' }))
@@ -253,16 +311,98 @@ describe('BindingsSection override dialog', () => {
         bindingState: 'active',
       }),
     })
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
-    await user.click(within(row).getByRole('button', { name: 'Use inherited settings' }))
+    const reset = within(row).getByRole('button', { name: 'Use inherited settings' })
+    await user.click(reset)
     expect(mutations.bindingDelete.mutateAsync).not.toHaveBeenCalled()
-    expect(confirm).toHaveBeenCalledWith(
+    const dialog = screen.getByRole('dialog', { name: 'Use inherited settings' })
+    expect(dialog).toHaveAccessibleDescription(
       'Remove the custom setting for Answer Generation and use the inherited model and parameters?',
     )
-    confirm.mockReturnValue(true)
-    await user.click(within(row).getByRole('button', { name: 'Use inherited settings' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(mutations.bindingDelete.mutateAsync).not.toHaveBeenCalled()
+    await user.click(reset)
+    await user.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Use inherited settings' }),
+    )
     expect(mutations.bindingDelete.mutateAsync).toHaveBeenCalledWith(local.id)
-    confirm.mockRestore()
+  })
+
+  it('edits the disabled local record rather than the inherited record', async () => {
+    const user = userEvent.setup()
+    const local = {
+      ...instanceBinding,
+      id: 'local-1',
+      scopeKind: 'library',
+      state: 'disabled',
+    } as const
+    renderSection({ bindingsForScope: [local] })
+    const row = screen.getByRole('listitem', { name: 'Answer Generation' })
+    await user.click(within(row).getByRole('button', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('Inherited from level: Instance')
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() =>
+      expect(mutations.bindingUpdate.mutateAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ id: local.id }),
+      ),
+    )
+    expect(mutations.bindingCreate.mutateAsync).not.toHaveBeenCalled()
+  })
+
+  it('keeps a disabled local record editable when no parent exists', async () => {
+    const user = userEvent.setup()
+    const local = {
+      ...instanceBinding,
+      id: 'local-1',
+      scopeKind: 'library',
+      state: 'disabled',
+    } as const
+    renderSection({ bindingsForScope: [local], instanceBindings: [] })
+    const row = screen.getByRole('listitem', { name: 'Answer Generation' })
+    expect(row).toHaveTextContent('Not configured')
+    await user.click(within(row).getByRole('button', { name: 'Edit' }))
+    expect(await screen.findByRole('dialog')).toBeVisible()
+  })
+
+  it('only edits a fresh matching binding and retries a failed read without saving list values', async () => {
+    const user = userEvent.setup()
+    const local = { ...libraryBinding({}), systemPrompt: 'From list' }
+    const refetch = vi.fn()
+    renderSection({ bindingsForScope: [local] })
+    const result = { data: local, isFetching: true, isError: false, refetch }
+    bindingDetail.mockReturnValue(result)
+    const row = screen.getByRole('listitem', { name: 'Answer Generation' })
+    const edit = within(row).getByRole('button', { name: 'Edit' })
+    await user.click(edit)
+    const save = () => within(screen.getByRole('dialog')).getByRole('button', { name: 'Save' })
+    expect(save()).toBeDisabled()
+    expect(screen.queryByDisplayValue('From list')).toBeNull()
+    await user.keyboard('{Escape}')
+    result.isFetching = false
+    result.isError = true
+    await user.click(edit)
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Could not load the current binding settings',
+    )
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(refetch).toHaveBeenCalledOnce()
+    expect(save()).toBeDisabled()
+    await user.keyboard('{Escape}')
+    result.isError = false
+    result.data = { ...local, id: 'other' }
+    await user.click(edit)
+    expect(save()).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Validate binding' })).toBeNull()
+    await user.keyboard('{Escape}')
+    result.data = { ...local, systemPrompt: 'From detail' }
+    const dialog = await openAnswerDialog(user)
+    expect(within(dialog).getByDisplayValue('From detail')).toBeVisible()
+    await user.click(save())
+    expect(mutations.bindingUpdate.mutateAsync).toHaveBeenCalledOnce()
+    expect(mutations.bindingUpdate.mutateAsync).toHaveBeenCalledWith({
+      id: local.id,
+      body: expect.objectContaining({ systemPrompt: 'From detail' }),
+    })
   })
 
   it('does not offer inheritance reset for an instance binding', async () => {
@@ -274,6 +414,42 @@ describe('BindingsSection override dialog', () => {
     expect(
       within(row).queryByRole('button', { name: 'Use inherited settings' }),
     ).not.toBeInTheDocument()
+  })
+
+  it('resumes a pending check once, retries a read failure and replaces the same result in place', async () => {
+    const user = userEvent.setup()
+    const attempt = {
+      id: 'check',
+      bindingId: 'local',
+      validationState: 'pending',
+      checkedAt: '2026-01-05T00:00:00Z',
+    }
+    const list = { data: [attempt], refetch: vi.fn() }
+    const current = { data: attempt, isError: false, refetch: vi.fn() }
+    history.mockReturnValue(list)
+    validation.mockReturnValue(current)
+    const section = () => <ValidationHistory bindingId="local" />
+    const { rerender } = render(section())
+    const validate = screen.getByRole('button', { name: 'Validate binding' })
+    expect(validate).toBeDisabled()
+    expect(screen.getAllByText('Waiting for the provider')).toHaveLength(1)
+    expect(validation).toHaveBeenCalledWith('local', 'check')
+    current.isError = true
+    rerender(section())
+    expect(screen.queryByText('Waiting for the provider')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(current.refetch).toHaveBeenCalledOnce()
+    expect(mutations.bindingValidate.mutate).not.toHaveBeenCalled()
+    current.isError = false
+    current.data = { ...attempt, validationState: 'succeeded' }
+    rerender(section())
+    expect(screen.queryByText('Waiting for the provider')).toBeNull()
+    expect(screen.getByText('Succeeded')).toBeVisible()
+    expect(list.refetch).toHaveBeenCalledOnce()
+    await user.click(validate)
+    expect(mutations.bindingValidate.mutate).toHaveBeenCalledWith('local')
+    history.mockReturnValue({ data: [], isPending: false })
+    validation.mockReturnValue({ data: undefined, isPending: false })
   })
 })
 
@@ -335,7 +511,7 @@ describe('BindingsSection reasoning selector', () => {
     })
     const dialog = await openAnswerDialog(user)
 
-    expect(within(dialog).getByLabelText('Reasoning mode')).toHaveValue('none')
+    expect(within(dialog).getByLabelText('Reasoning mode')).toHaveTextContent('Off')
     const raw = within(dialog).getByLabelText<HTMLTextAreaElement>(/Additional parameters/)
     expect(raw.value).toContain('"seed": 7')
     expect(raw.value).not.toContain('reasoningMode')
@@ -356,7 +532,7 @@ describe('BindingsSection reasoning selector', () => {
     renderSection({ models: [confirmedModel], availableAccounts: [chatAccount] })
     const dialog = await openAnswerDialog(user)
 
-    await user.selectOptions(within(dialog).getByLabelText('Reasoning mode'), 'none')
+    await chooseOption(user, within(dialog).getByLabelText('Reasoning mode'), 'Off')
     await user.click(within(dialog).getByRole('button', { name: 'Save' }))
     await waitFor(() =>
       expect(mutations.bindingCreate.mutateAsync).toHaveBeenCalledWith(
@@ -389,14 +565,15 @@ describe('BindingsSection reasoning selector', () => {
       }
       return persisted
     })
+    bindingDetail.mockImplementation(() => ({ data: persisted, isPending: false }))
     const view = render(<BindingsSection {...props} />)
     const dialog = await openAnswerDialog(user)
-    await user.selectOptions(within(dialog).getByLabelText('Reasoning mode'), 'none')
+    await chooseOption(user, within(dialog).getByLabelText('Reasoning mode'), 'Off')
     await user.click(within(dialog).getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     view.rerender(<BindingsSection {...props} bindingsForScope={[persisted]} />)
     const reopened = await openAnswerDialog(user)
-    expect(within(reopened).getByLabelText('Reasoning mode')).toHaveValue('none')
+    expect(within(reopened).getByLabelText('Reasoning mode')).toHaveTextContent('Off')
     expect(
       within(reopened).getByLabelText<HTMLTextAreaElement>(/Additional parameters/).value,
     ).toContain('"keep": 7')
@@ -447,7 +624,7 @@ describe('BindingsSection reasoning selector', () => {
     renderSection({ models: [confirmedModel, secondModel], availableAccounts: [chatAccount] })
     const dialog = await openAnswerDialog(user)
 
-    await user.selectOptions(within(dialog).getByLabelText('Reasoning mode'), 'none')
+    await chooseOption(user, within(dialog).getByLabelText('Reasoning mode'), 'Off')
     await user.click(within(dialog).getByRole('button', { name: /Model Two/ }))
 
     expect(await within(dialog).findByText(/The selected mode is not confirmed/)).toBeVisible()
@@ -470,7 +647,7 @@ describe('BindingsSection reasoning selector', () => {
       } as AdminModelOption
       renderSection({ models: [confirmedModel, other], availableAccounts: [chatAccount] })
       const dialog = await openAnswerDialog(user)
-      await user.selectOptions(within(dialog).getByLabelText('Reasoning mode'), 'none')
+      await chooseOption(user, within(dialog).getByLabelText('Reasoning mode'), 'Off')
       await user.click(within(dialog).getByRole('button', { name: /Model Two/ }))
       const save = within(dialog).getByRole('button', { name: 'Save' })
       expect(save).toBeDisabled()
@@ -523,8 +700,12 @@ describe('BindingsSection reasoning selector', () => {
         models: change === 'provider' ? [firstModel, otherModel] : [firstModel],
       })
       const dialog = await openAnswerDialog(user)
-      await user.selectOptions(within(dialog).getByLabelText('Reasoning mode'), 'none')
-      await user.selectOptions(within(dialog).getByLabelText('Account'), otherAccount.id)
+      await chooseOption(user, within(dialog).getByLabelText('Reasoning mode'), 'Off')
+      await chooseOption(
+        user,
+        within(dialog).getByRole('combobox', { name: 'Account' }),
+        `${otherAccount.label} · Instance`,
+      )
       await user.click(
         within(dialog).getByRole('button', { name: new RegExp(otherModel.modelName) }),
       )
@@ -589,7 +770,9 @@ describe('BindingsSection reasoning selector', () => {
     const dialog = await openAnswerDialog(user)
 
     expect(within(dialog).getByText(/not a readable form/)).toBeVisible()
-    expect(within(dialog).getByLabelText('Reasoning mode')).toHaveValue('')
+    expect(within(dialog).getByLabelText('Reasoning mode')).toHaveTextContent(
+      'Default (provider policy)',
+    )
     expect(within(dialog).getByLabelText('Reasoning mode')).toBeDisabled()
     const save = within(dialog).getByRole('button', { name: 'Save' })
     expect(save).toBeDisabled()
@@ -685,11 +868,13 @@ describe('BindingsSection reasoning selector', () => {
 
     const select = within(dialog).getByLabelText('Reasoning mode')
     expect(select).toHaveAccessibleName('Reasoning mode')
-    expect(select).toHaveAccessibleDescription(/Unset keeps the provider/)
+    expect(select).toHaveAccessibleDescription(/Default lets the provider decide/)
     select.focus()
     expect(select).toHaveFocus()
-    await user.selectOptions(select, 'none')
-    expect(select).toHaveValue('none')
+    await chooseOption(user, select, 'Off')
+    expect(select).toHaveTextContent('Off')
+    await chooseOption(user, select, 'Default (provider policy)')
+    expect(select).toHaveTextContent('Default (provider policy)')
   })
 
   it('does not surface the raw backend reasoning error to the operator', async () => {
@@ -712,5 +897,189 @@ describe('BindingsSection reasoning selector', () => {
       await within(dialog).findByText(/The server rejected this reasoning selection/),
     ).toBeVisible()
     expect(within(dialog).queryByText(/not confirmed for provider/)).not.toBeInTheDocument()
+  })
+})
+
+describe('BindingsSection model purpose extension', () => {
+  const purposeModel: AdminModelOption = {
+    ...model,
+    allowedBindingPurposes: ['agent'],
+    seeded: false,
+  }
+  const freshCard: BindingModelCard = {
+    lifecycleState: 'preview',
+    purposes: ['agent', 'embed_chunk'],
+    contextWindow: 131072,
+    maxOutputTokens: 8192,
+    pricing: {
+      currencyCode: 'EUR',
+      inputPricePer1m: '1.50',
+      cachedInputPricePer1m: '0.30',
+      cacheWriteInputPricePer1m: null,
+      outputPricePer1m: '9.00',
+      longContext: {
+        thresholdTokens: 200000,
+        inputPricePer1m: '3.00',
+        cachedInputPricePer1m: '0.60',
+        outputPricePer1m: '18.00',
+      },
+    },
+  }
+  const localBinding = { ...libraryBinding({}), purpose: 'query_answer' as const }
+
+  function renderExtensionDialog() {
+    return renderSection({ models: [purposeModel], bindingsForScope: [localBinding] })
+  }
+
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    fetchModelCard.mockReset()
+    for (const mutation of Object.values(mutations)) {
+      mutation.mutateAsync.mockReset()
+      mutation.mutateAsync.mockResolvedValue(undefined)
+    }
+    await i18n.changeLanguage('en')
+  })
+
+  it('extends the purpose from a fresh card, repeating its limits and tariff', async () => {
+    const user = userEvent.setup()
+    fetchModelCard.mockResolvedValue(freshCard)
+    renderExtensionDialog()
+    const dialog = await openAnswerDialog(user)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() =>
+      expect(mutations.modelUpdate.mutateAsync).toHaveBeenCalledWith({
+        id: model.id,
+        body: {
+          lifecycleState: 'preview',
+          allowedBindingPurposes: ['agent', 'embed_chunk', 'query_answer'],
+          contextWindow: 131072,
+          maxOutputTokens: 8192,
+          pricing: freshCard.pricing,
+        },
+      }),
+    )
+    expect(fetchModelCard).toHaveBeenCalledWith({
+      modelId: model.id,
+      providerCatalogId: provider.id,
+      modelName: model.modelName,
+    })
+    expect(mutations.modelUpdate.mutateAsync.mock.calls[0]?.[0].body).not.toHaveProperty(
+      'metadataJson',
+    )
+    await waitFor(() =>
+      expect(mutations.bindingUpdate.mutateAsync).toHaveBeenCalledWith({
+        id: 'local-1',
+        body: expect.objectContaining({ accountId: account.id, modelCatalogId: model.id }),
+      }),
+    )
+  })
+
+  it('skips the model PATCH when the fresh card already carries the purpose', async () => {
+    const user = userEvent.setup()
+    fetchModelCard.mockResolvedValue({
+      ...freshCard,
+      purposes: [...freshCard.purposes, 'query_answer'],
+    })
+    renderExtensionDialog()
+    const dialog = await openAnswerDialog(user)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() =>
+      expect(mutations.bindingUpdate.mutateAsync).toHaveBeenCalledWith({
+        id: 'local-1',
+        body: expect.objectContaining({ modelCatalogId: model.id }),
+      }),
+    )
+    expect(mutations.modelUpdate.mutateAsync).not.toHaveBeenCalled()
+  })
+
+  it('changes nothing when the fresh card is incomplete', async () => {
+    const user = userEvent.setup()
+    fetchModelCard.mockResolvedValue(null)
+    renderExtensionDialog()
+    const dialog = await openAnswerDialog(user)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    expect(
+      await within(dialog).findByText('Could not load the current model settings.'),
+    ).toBeVisible()
+    expect(mutations.modelUpdate.mutateAsync).not.toHaveBeenCalled()
+    expect(mutations.bindingUpdate.mutateAsync).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog')).toBeVisible()
+  })
+
+  it('changes nothing when the fresh card cannot be read', async () => {
+    const user = userEvent.setup()
+    fetchModelCard.mockRejectedValue(new Error('network down'))
+    renderExtensionDialog()
+    const dialog = await openAnswerDialog(user)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    expect(
+      await within(dialog).findByText('Could not load the current model settings.'),
+    ).toBeVisible()
+    expect(mutations.modelUpdate.mutateAsync).not.toHaveBeenCalled()
+    expect(mutations.bindingUpdate.mutateAsync).not.toHaveBeenCalled()
+  })
+
+  it('recovers when a later save reads a complete card', async () => {
+    const user = userEvent.setup()
+    fetchModelCard.mockResolvedValueOnce(null).mockResolvedValueOnce(freshCard)
+    renderExtensionDialog()
+    const dialog = await openAnswerDialog(user)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+    expect(
+      await within(dialog).findByText('Could not load the current model settings.'),
+    ).toBeVisible()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(mutations.modelUpdate.mutateAsync).toHaveBeenCalledTimes(1)
+    expect(mutations.bindingUpdate.mutateAsync).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the dialog open when the model PATCH fails and does not save the binding', async () => {
+    const user = userEvent.setup()
+    fetchModelCard.mockResolvedValue(freshCard)
+    mutations.modelUpdate.mutateAsync.mockRejectedValue(new Error('model update failed'))
+    renderExtensionDialog()
+    const dialog = await openAnswerDialog(user)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Failed to save model.')
+    expect(mutations.bindingUpdate.mutateAsync).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog')).toBeVisible()
+  })
+
+  it('retries the binding save without repeating a PATCH that already landed', async () => {
+    const user = userEvent.setup()
+    fetchModelCard
+      .mockResolvedValueOnce(freshCard)
+      .mockResolvedValueOnce({ ...freshCard, purposes: [...freshCard.purposes, 'query_answer'] })
+    mutations.bindingUpdate.mutateAsync
+      .mockRejectedValueOnce(new Error('binding save failed'))
+      .mockResolvedValueOnce(undefined)
+    renderExtensionDialog()
+    const dialog = await openAnswerDialog(user)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Failed to save binding.')
+    expect(mutations.modelUpdate.mutateAsync).toHaveBeenCalledTimes(1)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(mutations.modelUpdate.mutateAsync).toHaveBeenCalledTimes(1)
+    expect(mutations.bindingUpdate.mutateAsync).toHaveBeenCalledTimes(2)
+    expect(fetchModelCard).toHaveBeenCalledTimes(2)
   })
 })

@@ -67,6 +67,7 @@ fn literal_revision_and_verification_use_graph_statements_not_hints_or_the_promp
         format!("Question: queryOnlyField?\n{}", prepared.structured.context_text);
     prepared.structured.graph_relation_references.push(edge);
     let grounding = AssistantGroundingEvidence {
+        word_counts: Vec::new(),
         verification_corpus: vec![
             "[MCP tool result: grounded_answer]\ncontent:\ninvented claim".to_owned(),
         ],

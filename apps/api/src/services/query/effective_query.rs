@@ -5,6 +5,29 @@ pub(crate) fn current_question_segment(query_text: &str) -> &str {
     structured_current_question_segment(query_text).unwrap_or_else(|| query_text.trim())
 }
 
+pub(crate) fn quoted_question_spans(question: &str) -> impl Iterator<Item = &str> {
+    let mut open: Option<(char, usize)> = None;
+    question.char_indices().filter_map(move |(offset, ch)| {
+        if let Some((closing, start)) = open {
+            if ch != closing {
+                return None;
+            }
+            open = None;
+            let span = question[start..offset].trim();
+            return (!span.is_empty()).then_some(span);
+        }
+        let closing = match ch {
+            '`' | '"' => ch,
+            '«' => '»',
+            '“' => '”',
+            '„' => '“',
+            _ => return None,
+        };
+        open = Some((closing, offset + ch.len_utf8()));
+        None
+    })
+}
+
 pub(crate) fn structured_current_question_segment(query_text: &str) -> Option<&str> {
     let trimmed = query_text.trim();
     if !trimmed

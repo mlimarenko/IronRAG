@@ -101,8 +101,7 @@ routing file uses mode `0644` so container UID 10001 can read the bind mount.
 
 ## 3. Build and test the connector container
 
-Stage the exact ConnectorTemplate v0.1.0 release in the ignored Docker build
-directory, then start the connector on both isolated Docker networks:
+Start the connector built from this tree on both isolated Docker networks:
 
 ```bash
 set -a

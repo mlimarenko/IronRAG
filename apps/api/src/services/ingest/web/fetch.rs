@@ -107,29 +107,15 @@ impl WebIngestService {
             "sha256:{}",
             hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&payload_bytes))
         );
-        // Mirror the inline pipeline sites: take the per-library content
-        // storage lock and arm the guard *before* the blob write so a
-        // concurrent reclaim of the same content-addressed key serializes
-        // behind the lock and an abort during or after the write reclaims it.
-        let storage_lock = content_mutation_repository::acquire_content_library_storage_lock(
-            &state.persistence.postgres,
-            library_id,
-        )
-        .await
-        .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
         let storage_key = ContentStorageService::build_web_snapshot_storage_key(
             workspace_id,
             library_id,
             &final_url,
             &checksum,
         );
-        let guard = PersistedRevisionSourceGuard::arm(
-            state,
-            workspace_id,
-            library_id,
-            storage_key.clone(),
-            storage_lock,
-        );
+        let guard =
+            PersistedRevisionSourceGuard::arm(state, workspace_id, library_id, storage_key.clone())
+                .await?;
         let persisted_storage_key = state
             .content_storage
             .persist_web_snapshot(workspace_id, library_id, &final_url, &checksum, &payload_bytes)

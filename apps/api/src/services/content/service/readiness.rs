@@ -1,46 +1,22 @@
-use chrono::Utc;
-
 use crate::{
     domains::ingest::IngestStageEvent,
-    infra::knowledge_rows::KnowledgeRevisionRow,
+    infra::{knowledge_plane::RevisionReadinessUpdate, knowledge_rows::KnowledgeRevisionRow},
     services::graph::{
         extract::{GRAPH_EXTRACTION_CONTRACT_VERSION, GRAPH_EXTRACTION_VERSION},
         rebuild::RevisionGraphReconcileOutcome,
     },
 };
 
-use super::{FailedRevisionReadiness, RevisionGraphCandidateMaterialization};
+use super::RevisionGraphCandidateMaterialization;
 
 pub(crate) fn derive_failed_revision_readiness(
     revision: &KnowledgeRevisionRow,
     stage_events: &[IngestStageEvent],
-) -> FailedRevisionReadiness {
-    let now = Utc::now();
-    let extract_completed = has_completed_stage(stage_events, "extract_content");
-
-    let text_state = if revision.text_state == "text_readable" || extract_completed {
-        "text_readable"
-    } else {
-        "failed"
-    };
-    let vector_state = if revision.vector_state == "ready" { "ready" } else { "failed" };
-    let graph_state = if revision.graph_state == "ready" { "ready" } else { "failed" };
-
-    FailedRevisionReadiness {
-        text_state: text_state.to_string(),
-        vector_state: vector_state.to_string(),
-        graph_state: graph_state.to_string(),
-        text_readable_at: (text_state == "text_readable")
-            .then(|| revision.text_readable_at.unwrap_or(now)),
-        vector_ready_at: (vector_state == "ready").then(|| revision.vector_ready_at.unwrap_or(now)),
-        graph_ready_at: (graph_state == "ready").then(|| revision.graph_ready_at.unwrap_or(now)),
-    }
-}
-
-fn has_completed_stage(stage_events: &[IngestStageEvent], stage_name: &str) -> bool {
-    stage_events
+) -> RevisionReadinessUpdate<'static> {
+    let extracted = stage_events
         .iter()
-        .any(|event| event.stage_name == stage_name && event.stage_state == "completed")
+        .any(|event| event.stage_name == "extract_content" && event.stage_state == "completed");
+    RevisionReadinessUpdate::after_failure(revision, extracted)
 }
 
 pub(crate) const fn graph_extract_success_message(graph_ready: bool) -> &'static str {

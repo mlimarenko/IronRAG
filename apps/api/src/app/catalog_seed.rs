@@ -5,11 +5,10 @@
 //! retires its own rows that a later manifest drops and leaves operator-created
 //! and runtime-discovered rows alone. A router's chat set is seeded from one
 //! listing and may lag it, so the binding screen still reads the live listing
-//! for what the account reaches now. Pricing is part of the model row itself:
-//! every seeded model carries its current vendor rates, and startup refreshes
-//! them.
+//! for what the account reaches now. Startup refreshes only catalog-managed
+//! prices. Unpublished rates stay NULL; zero is an explicit price.
 //!
-//! Vendor sources behind every seeded rate, fetched 2026-09-17:
+//! Vendor pricing sources:
 //!   OpenAI     <https://platform.openai.com/docs/pricing> (+ /docs/models)
 //!   Anthropic  <https://platform.claude.com/docs/en/about-claude/pricing>
 //!   Gemini     <https://ai.google.dev/gemini-api/docs/pricing> (+ /docs/models)
@@ -28,6 +27,8 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::BTreeSet;
 use uuid::Uuid;
+
+use crate::domains::provider_profiles::{CatalogCacheWriteMultipliers, ProviderToolProtocol};
 
 const SEED_NAMESPACE: Uuid = Uuid::NAMESPACE_DNS;
 
@@ -233,14 +234,13 @@ const fn preset_with(
     BootstrapPreset { purpose, model_name, parameters }
 }
 
-/// Vendor rates carried by every seeded model. Zero is an honest price
-/// (local models, embedding output); "no price" is unrepresentable.
+/// `None` leaves usage unpriced. `Some("0")` records an explicit zero rate.
 #[derive(Clone, Copy)]
 struct PricingSeed {
-    input: &'static str,
-    cached_input: &'static str,
-    cache_write_input: &'static str,
-    output: &'static str,
+    input: Option<&'static str>,
+    cached_input: Option<&'static str>,
+    cache_write_input: Option<&'static str>,
+    output: Option<&'static str>,
     long_context: Option<LongContextSeed>,
 }
 
@@ -253,20 +253,53 @@ struct LongContextSeed {
 }
 
 impl PricingSeed {
-    const fn flat(input: &'static str, output: &'static str) -> Self {
-        Self { input, cached_input: "0", cache_write_input: "0", output, long_context: None }
+    fn currency(&self, listed: &'static str) -> Option<&'static str> {
+        self.input.zip(self.output).map(|_| listed)
     }
 
+    const fn flat(input: &'static str, output: &'static str) -> Self {
+        Self {
+            input: Some(input),
+            cached_input: None,
+            cache_write_input: None,
+            output: Some(output),
+            long_context: None,
+        }
+    }
+
+    const fn unpriced() -> Self {
+        Self {
+            input: None,
+            cached_input: None,
+            cache_write_input: None,
+            output: None,
+            long_context: None,
+        }
+    }
+
+    /// Cache writes are included in the input rate.
     const fn with_cached(
         input: &'static str,
         cached_input: &'static str,
         output: &'static str,
     ) -> Self {
-        Self { input, cached_input, cache_write_input: "0", output, long_context: None }
+        Self {
+            input: Some(input),
+            cached_input: Some(cached_input),
+            cache_write_input: Some("0"),
+            output: Some(output),
+            long_context: None,
+        }
     }
 
     const fn embedding(input: &'static str) -> Self {
-        Self { input, cached_input: "0", cache_write_input: "0", output: "0", long_context: None }
+        Self {
+            input: Some(input),
+            cached_input: Some("0"),
+            cache_write_input: Some("0"),
+            output: Some("0"),
+            long_context: None,
+        }
     }
 }
 
@@ -345,6 +378,7 @@ struct OpenAiProfileSeed {
     embedding_discovery: bool,
     allow_private_network: bool,
     native_capabilities: bool,
+    tool_protocol: Option<ProviderToolProtocol>,
     token_limit_parameter: &'static str,
     structured_output: &'static str,
     /// Whether the endpoint accepts the half-price `service_tier: "flex"`
@@ -356,6 +390,7 @@ struct OpenAiProfileSeed {
     /// half the standard rate and `priority` at double
     /// (<https://platform.openai.com/docs/pricing>).
     service_tier_multipliers: &'static [(&'static str, &'static str)],
+    catalog_cache_write_multipliers: Option<CatalogCacheWriteMultipliers>,
     /// Whether saving an account is checked against the provider by listing
     /// its models. Discovery and validation used to share one flag, which made
     /// "the binding screen can list your models" also mean "you cannot save an
@@ -489,11 +524,9 @@ const DEEPSEEK_BOOTSTRAP_PRESETS: &[BootstrapPreset] = &[
     preset(BindingPurpose::Agent, "deepseek-v4-pro"),
 ];
 
-/// One GPT-6 model: every tier shares a 1.05M-token context, a 128K output
-/// ceiling, text and image input, and a long-context tier above 272K input
-/// tokens. `short` is input, cached input, cache write and output; `long` is
-/// input, cached input and output of the long-context tier.
-const fn gpt6_chat(
+/// `short`: input, cached input, 30-minute write, output.
+/// `long`: input, cached input, output above 272K input tokens.
+const fn openai_tiered_chat(
     model_name: &'static str,
     short: [&'static str; 4],
     long: [&'static str; 3],
@@ -505,10 +538,10 @@ const fn gpt6_chat(
         Some(128_000),
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
         PricingSeed {
-            input: short[0],
-            cached_input: short[1],
-            cache_write_input: short[2],
-            output: short[3],
+            input: Some(short[0]),
+            cached_input: Some(short[1]),
+            cache_write_input: Some(short[2]),
+            output: Some(short[3]),
             long_context: Some(LongContextSeed {
                 threshold_tokens: 272_000,
                 input: long[0],
@@ -519,78 +552,14 @@ const fn gpt6_chat(
     )
 }
 
-// Vendor rates as of 2026-09-17 (standard sync API, USD per 1M tokens), read
-// from the pricing table at https://platform.openai.com/docs/pricing. The page
-// prints short- and long-context columns separately, cached input included, so
-// every number below is published rather than derived: the 5.6 family bills
-// cache writes at 1.25x input, and above the 272K-token long-context threshold
-// input doubles and output rises by half. The 5.4 small tiers have no
-// long-context tier and no billed cache writes.
+// Standard USD per million tokens: https://platform.openai.com/docs/pricing
 const OPENAI_MODELS: &[ModelSeed] = &[
-    // Astra, the current frontier tier.
-    gpt6_chat("gpt-6-astra", ["10", "1", "12.5", "50"], ["20", "2", "75"]),
-    // Sol and Luna, the GPT-6 mid and efficient tiers (published 2026-09-27).
-    gpt6_chat("gpt-6-sol", ["2", "0.2", "2.5", "10"], ["4", "0.4", "15"]),
-    gpt6_chat("gpt-6-luna", ["0.1", "0.01", "0.125", "0.5"], ["0.2", "0.02", "0.75"]),
-    // Sol's promotional input rate runs to 2026-11-21; the seed carries the
-    // promotional price because that is what the account is billed today.
-    ModelSeed::chat(
-        "gpt-5.6-sol",
-        TEXT_AND_IMAGE,
-        Some(1_050_000),
-        Some(128_000),
-        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        PricingSeed {
-            input: "4",
-            cached_input: "0.4",
-            cache_write_input: "5",
-            output: "20",
-            long_context: Some(LongContextSeed {
-                threshold_tokens: 272_000,
-                input: "8",
-                cached_input: "0.8",
-                output: "30",
-            }),
-        },
-    ),
-    ModelSeed::chat(
-        "gpt-5.6-terra",
-        TEXT_AND_IMAGE,
-        Some(1_050_000),
-        Some(128_000),
-        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        PricingSeed {
-            input: "2",
-            cached_input: "0.2",
-            cache_write_input: "2.5",
-            output: "12",
-            long_context: Some(LongContextSeed {
-                threshold_tokens: 272_000,
-                input: "4",
-                cached_input: "0.4",
-                output: "18",
-            }),
-        },
-    ),
-    ModelSeed::chat(
-        "gpt-5.6-luna",
-        TEXT_AND_IMAGE,
-        Some(1_050_000),
-        Some(128_000),
-        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        PricingSeed {
-            input: "0.2",
-            cached_input: "0.02",
-            cache_write_input: "0.25",
-            output: "1.2",
-            long_context: Some(LongContextSeed {
-                threshold_tokens: 272_000,
-                input: "0.4",
-                cached_input: "0.04",
-                output: "1.8",
-            }),
-        },
-    ),
+    openai_tiered_chat("gpt-6-astra", ["10", "1", "12.5", "50"], ["20", "2", "75"]),
+    openai_tiered_chat("gpt-6-sol", ["2", "0.2", "2.5", "10"], ["4", "0.4", "15"]),
+    openai_tiered_chat("gpt-6-luna", ["0.1", "0.01", "0.125", "0.5"], ["0.2", "0.02", "0.75"]),
+    openai_tiered_chat("gpt-5.6-sol", ["5", "0.5", "6.25", "30"], ["10", "1", "45"]),
+    openai_tiered_chat("gpt-5.6-terra", ["2", "0.2", "2.5", "12"], ["4", "0.4", "18"]),
+    openai_tiered_chat("gpt-5.6-luna", ["0.2", "0.02", "0.25", "1.2"], ["0.4", "0.04", "1.8"]),
     // Cyber bills at the frontier rate with no long-context tier. The vendor
     // publishes no context ceiling for it, so the seed records none rather
     // than inventing one.
@@ -601,10 +570,10 @@ const OPENAI_MODELS: &[ModelSeed] = &[
         None,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
         PricingSeed {
-            input: "12.5",
-            cached_input: "1.25",
-            cache_write_input: "15.625",
-            output: "75",
+            input: Some("12.5"),
+            cached_input: Some("1.25"),
+            cache_write_input: Some("15.625"),
+            output: Some("75"),
             long_context: None,
         },
     ),
@@ -638,7 +607,13 @@ const fn anthropic_pricing(
     cache_write_input: &'static str,
     output: &'static str,
 ) -> PricingSeed {
-    PricingSeed { input, cached_input, cache_write_input, output, long_context: None }
+    PricingSeed {
+        input: Some(input),
+        cached_input: Some(cached_input),
+        cache_write_input: Some(cache_write_input),
+        output: Some(output),
+        long_context: None,
+    }
 }
 
 const FABLE_PRICES: PricingSeed = anthropic_pricing("10", "0.25", "12.5", "50");
@@ -668,10 +643,10 @@ const GEMINI_MODELS: &[ModelSeed] = &[
         Some(65_536),
         NATIVE_MULTIMODAL_PURPOSES,
         PricingSeed {
-            input: "2",
-            cached_input: "0.2",
-            cache_write_input: "0",
-            output: "12",
+            input: Some("2"),
+            cached_input: Some("0.2"),
+            cache_write_input: Some("0"),
+            output: Some("12"),
             long_context: Some(LongContextSeed {
                 threshold_tokens: 200_000,
                 input: "4",
@@ -725,10 +700,10 @@ const MINIMAX_MODELS: &[ModelSeed] = &[
         Some(262_144),
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
         PricingSeed {
-            input: "0.3",
-            cached_input: "0.06",
-            cache_write_input: "0",
-            output: "1.2",
+            input: Some("0.3"),
+            cached_input: Some("0.06"),
+            cache_write_input: Some("0"),
+            output: Some("1.2"),
             long_context: Some(LongContextSeed {
                 threshold_tokens: 512_000,
                 input: "0.6",
@@ -746,10 +721,10 @@ const MINIMAX_MODELS: &[ModelSeed] = &[
         Some(196_608),
         OPENAI_COMPATIBLE_TEXT_PURPOSES,
         PricingSeed {
-            input: "0.3",
-            cached_input: "0.06",
-            cache_write_input: "0.375",
-            output: "1.2",
+            input: Some("0.3"),
+            cached_input: Some("0.06"),
+            cache_write_input: Some("0.375"),
+            output: Some("1.2"),
             long_context: None,
         },
     ),
@@ -760,10 +735,10 @@ const MINIMAX_MODELS: &[ModelSeed] = &[
         None,
         OPENAI_COMPATIBLE_TEXT_PURPOSES,
         PricingSeed {
-            input: "0.6",
-            cached_input: "0.06",
-            cache_write_input: "0.375",
-            output: "2.4",
+            input: Some("0.6"),
+            cached_input: Some("0.06"),
+            cache_write_input: Some("0.375"),
+            output: Some("2.4"),
             long_context: None,
         },
     ),
@@ -796,12 +771,6 @@ const DEEPSEEK_MODELS: &[ModelSeed] = &[
     ),
 ];
 
-// Ollama serves models the operator pulled locally, so the catalog cannot
-// enumerate its chat models. Its embedding models are the exception worth
-// seeding: they are the two the ecosystem actually standardised on, and
-// without at least one embedding model a local-only deployment cannot ingest
-// anything at all. Zero is the honest price for a model running on your own
-// hardware.
 /// GPTunnel publishes no authless price list, so the catalog seeds none of its
 /// models and declares every chat purpose operator-supplied; the setup screen
 /// then says so instead of showing an empty model list with no explanation.
@@ -1010,9 +979,10 @@ const fn router_chat(
 
 // OpenRouter publishes its catalogue as public JSON with per-token US-dollar
 // rates the router bills directly. These are the current chat ids with a
-// verified upstream rate; cached input is zero because the listing carries no
-// separate cached rate and the seed does not invent one. The two OpenAI
-// embedding ids stay seeded so a router-only deployment can ingest.
+// verified upstream rate; the listing carries no separate cached rate, so both
+// cache columns stay NULL rather than inventing a free cache read or write.
+// The two OpenAI embedding ids stay seeded so a router-only deployment can
+// ingest.
 const OPENROUTER_MODELS: &[ModelSeed] = &[
     router_chat(
         "openai/gpt-6-astra",
@@ -1384,12 +1354,17 @@ const QWEN_MODELS: &[ModelSeed] = &[
 const OPENAI_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileSeed {
     flex_tier: true,
     service_tier_multipliers: &[("flex", "0.5"), ("priority", "2")],
+    catalog_cache_write_multipliers: Some(CatalogCacheWriteMultipliers {
+        long_context: rust_decimal::Decimal::TWO,
+        ttl_12h: rust_decimal::Decimal::TWO,
+    }),
     base_url_mode: BaseUrlMode::Fixed,
     api_key_required: true,
     model_discovery: true,
     embedding_discovery: true,
     allow_private_network: false,
     native_capabilities: true,
+    tool_protocol: Some(ProviderToolProtocol::OpenAiResponses),
     token_limit_parameter: "max_completion_tokens",
     validate_credentials_on_save: true,
     listed_pricing_currency: None,
@@ -1402,12 +1377,14 @@ const OPENAI_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileS
 const COMPATIBLE_SEED: OpenAiProfileSeed = OpenAiProfileSeed {
     flex_tier: false,
     service_tier_multipliers: &[],
+    catalog_cache_write_multipliers: None,
     base_url_mode: BaseUrlMode::Fixed,
     api_key_required: true,
     model_discovery: true,
     embedding_discovery: false,
     allow_private_network: false,
     native_capabilities: false,
+    tool_protocol: None,
     token_limit_parameter: "max_completion_tokens",
     structured_output: "prompt_only_json_object",
     validate_credentials_on_save: true,
@@ -1421,12 +1398,14 @@ const COMPATIBLE_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(COMPATIBLE
 const DEEPSEEK_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileSeed {
     flex_tier: false,
     service_tier_multipliers: &[],
+    catalog_cache_write_multipliers: None,
     base_url_mode: BaseUrlMode::Fixed,
     api_key_required: true,
     model_discovery: true,
     embedding_discovery: false,
     allow_private_network: false,
     native_capabilities: false,
+    tool_protocol: None,
     token_limit_parameter: "max_tokens",
     validate_credentials_on_save: true,
     listed_pricing_currency: None,
@@ -1445,12 +1424,14 @@ const DEEPSEEK_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfil
 const OLLAMA_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileSeed {
     flex_tier: false,
     service_tier_multipliers: &[],
+    catalog_cache_write_multipliers: None,
     base_url_mode: BaseUrlMode::Required,
     api_key_required: false,
     model_discovery: true,
     embedding_discovery: false,
     allow_private_network: true,
     native_capabilities: false,
+    tool_protocol: None,
     token_limit_parameter: "max_completion_tokens",
     validate_credentials_on_save: false,
     listed_pricing_currency: None,
@@ -1469,12 +1450,14 @@ const OLLAMA_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileS
 const LITELLM_PROFILE: ProfileSeed = ProfileSeed::OpenAiCompatible(OpenAiProfileSeed {
     flex_tier: false,
     service_tier_multipliers: &[],
+    catalog_cache_write_multipliers: None,
     base_url_mode: BaseUrlMode::Required,
     api_key_required: true,
     model_discovery: true,
     embedding_discovery: false,
     allow_private_network: true,
     native_capabilities: false,
+    tool_protocol: None,
     token_limit_parameter: "max_completion_tokens",
     validate_credentials_on_save: false,
     listed_pricing_currency: None,
@@ -1504,9 +1487,8 @@ const TYPESAFE_MODELS: &[ModelSeed] = &[ModelSeed {
     max_output_tokens: None,
     embedding_dimensions: None,
     binding_purposes: TYPESAFE_JEV_PURPOSES,
-    // Unpriced: TypeSafe Jev publishes no per-token rate, and the schema
-    // represents "no price" as zero (see `PricingSeed`'s own doc comment).
-    pricing: PricingSeed::flat("0", "0"),
+    // TypeSafe Jev publishes no per-token rate.
+    pricing: PricingSeed::unpriced(),
     lifecycle_state: "preview",
 }];
 
@@ -1883,25 +1865,64 @@ async fn upsert_model(
     }
     let pricing = row.model.pricing;
     let long_context = pricing.long_context;
-    sqlx::query("insert into ai_model_catalog (id, provider_catalog_id, model_name, context_window, max_output_tokens, lifecycle_state, metadata_json, currency_code, input_price_per_1m, cached_input_price_per_1m, cache_write_input_price_per_1m, output_price_per_1m, long_context_threshold_tokens, long_context_input_price_per_1m, long_context_cached_input_price_per_1m, long_context_output_price_per_1m) values ($1, $2, $3, $4, $5, $16::ai_model_lifecycle_state, $6, $7, $8::numeric, $9::numeric, $10::numeric, $11::numeric, $12, $13::numeric, $14::numeric, $15::numeric) on conflict (provider_catalog_id, model_name) do update set context_window = excluded.context_window, max_output_tokens = excluded.max_output_tokens, lifecycle_state = excluded.lifecycle_state, metadata_json = excluded.metadata_json, currency_code = excluded.currency_code, input_price_per_1m = excluded.input_price_per_1m, cached_input_price_per_1m = excluded.cached_input_price_per_1m, cache_write_input_price_per_1m = excluded.cache_write_input_price_per_1m, output_price_per_1m = excluded.output_price_per_1m, long_context_threshold_tokens = excluded.long_context_threshold_tokens, long_context_input_price_per_1m = excluded.long_context_input_price_per_1m, long_context_cached_input_price_per_1m = excluded.long_context_cached_input_price_per_1m, long_context_output_price_per_1m = excluded.long_context_output_price_per_1m where (ai_model_catalog.context_window, ai_model_catalog.max_output_tokens, ai_model_catalog.lifecycle_state, ai_model_catalog.metadata_json, ai_model_catalog.currency_code, ai_model_catalog.input_price_per_1m, ai_model_catalog.cached_input_price_per_1m, ai_model_catalog.cache_write_input_price_per_1m, ai_model_catalog.output_price_per_1m, ai_model_catalog.long_context_threshold_tokens, ai_model_catalog.long_context_input_price_per_1m, ai_model_catalog.long_context_cached_input_price_per_1m, ai_model_catalog.long_context_output_price_per_1m) is distinct from (excluded.context_window, excluded.max_output_tokens, excluded.lifecycle_state, excluded.metadata_json, excluded.currency_code, excluded.input_price_per_1m, excluded.cached_input_price_per_1m, excluded.cache_write_input_price_per_1m, excluded.output_price_per_1m, excluded.long_context_threshold_tokens, excluded.long_context_input_price_per_1m, excluded.long_context_cached_input_price_per_1m, excluded.long_context_output_price_per_1m)")
-        .bind(seeded_model_id).bind(provider_id).bind(row.model.model_name).bind(row.model.context_window).bind(row.model.max_output_tokens).bind(metadata)
-        .bind(row.provider.listed_pricing_currency())
-        .bind(pricing.input).bind(pricing.cached_input).bind(pricing.cache_write_input).bind(pricing.output)
-        .bind(long_context.map(|tier| tier.threshold_tokens))
-        .bind(long_context.map(|tier| tier.input))
-        .bind(long_context.map(|tier| tier.cached_input))
-        .bind(long_context.map(|tier| tier.output))
-        .bind(row.model.lifecycle_state)
-        .execute(&mut **transaction).await?;
-    // `on conflict do update ... where` skips the write when the row already
-    // matches, so `returning id` would return no row on the no-op path. Read the
-    // identity back instead; the unique `(provider_catalog_id, model_name)`
-    // constraint makes it exactly one row.
+    let currency = pricing.currency(row.provider.listed_pricing_currency());
+    sqlx::query(
+        "insert into ai_model_catalog as model (
+            id, provider_catalog_id, model_name, context_window, max_output_tokens,
+            lifecycle_state, metadata_json, pricing_from_catalog
+         ) values ($1, $2, $3, $4, $5, $6::ai_model_lifecycle_state, $7, true)
+         on conflict (provider_catalog_id, model_name) do update set
+            context_window = excluded.context_window,
+            max_output_tokens = excluded.max_output_tokens,
+            lifecycle_state = excluded.lifecycle_state,
+            metadata_json = excluded.metadata_json
+         where (model.context_window, model.max_output_tokens, model.lifecycle_state, model.metadata_json)
+           is distinct from (excluded.context_window, excluded.max_output_tokens, excluded.lifecycle_state, excluded.metadata_json)",
+    )
+    .bind(seeded_model_id)
+    .bind(provider_id)
+    .bind(row.model.model_name)
+    .bind(row.model.context_window)
+    .bind(row.model.max_output_tokens)
+    .bind(row.model.lifecycle_state)
+    .bind(metadata)
+    .execute(&mut **transaction)
+    .await?;
+    // The conflict lock covers the price refresh. Even an unchanged or manually
+    // priced model needs its existing id for the binding purposes below.
     let model_id = sqlx::query_scalar::<_, Uuid>(
-        "select id from ai_model_catalog where provider_catalog_id = $1 and model_name = $2",
+        "with refreshed as (
+            update ai_model_catalog set
+                currency_code = $3,
+                input_price_per_1m = $4::numeric,
+                cached_input_price_per_1m = $5::numeric,
+                cache_write_input_price_per_1m = $6::numeric,
+                output_price_per_1m = $7::numeric,
+                long_context_threshold_tokens = $8,
+                long_context_input_price_per_1m = $9::numeric,
+                long_context_cached_input_price_per_1m = $10::numeric,
+                long_context_output_price_per_1m = $11::numeric
+            where provider_catalog_id = $1 and model_name = $2 and pricing_from_catalog
+              and (currency_code, input_price_per_1m, cached_input_price_per_1m,
+                   cache_write_input_price_per_1m, output_price_per_1m, long_context_threshold_tokens,
+                   long_context_input_price_per_1m, long_context_cached_input_price_per_1m,
+                   long_context_output_price_per_1m)
+                  is distinct from ($3, $4::numeric, $5::numeric, $6::numeric, $7::numeric, $8,
+                                    $9::numeric, $10::numeric, $11::numeric)
+         )
+         select id from ai_model_catalog where provider_catalog_id = $1 and model_name = $2",
     )
     .bind(provider_id)
     .bind(row.model.model_name)
+    .bind(currency)
+    .bind(pricing.input)
+    .bind(pricing.cached_input)
+    .bind(pricing.cache_write_input)
+    .bind(pricing.output)
+    .bind(long_context.map(|tier| tier.threshold_tokens))
+    .bind(long_context.map(|tier| tier.input))
+    .bind(long_context.map(|tier| tier.cached_input))
+    .bind(long_context.map(|tier| tier.output))
     .fetch_one(&mut **transaction)
     .await?;
     let binding_purposes = row
@@ -1975,19 +1996,20 @@ pub(crate) fn seeded_provider(kind: &str) -> Option<SeededProviderView> {
 }
 
 /// Seeded vendor rate of one model as `(input, output)` per one million tokens
-/// in the provider's listed currency; `None` when the model is not seeded.
+/// in the provider's listed currency; `None` when the model is not seeded or
+/// publishes no rate.
 #[cfg(test)]
 pub(crate) fn seeded_model_rate(
     provider_kind: &str,
     model_name: &str,
 ) -> Option<(&'static str, &'static str)> {
-    PROVIDERS
+    let model = PROVIDERS
         .iter()
         .find(|provider| provider.kind == provider_kind)?
         .models
         .iter()
-        .find(|model| model.model_name == model_name)
-        .map(|model| (model.pricing.input, model.pricing.output))
+        .find(|model| model.model_name == model_name)?;
+    Some((model.pricing.input?, model.pricing.output?))
 }
 
 fn native_profile(profile: NativeProfileSeed) -> serde_json::Value {
@@ -2020,7 +2042,14 @@ fn openai_profile(profile: OpenAiProfileSeed) -> serde_json::Value {
             ((*tier).to_string(), serde_json::Value::String((*multiplier).to_string()))
         })
         .collect::<serde_json::Map<String, serde_json::Value>>();
-    serde_json::json!({"runtime": {"kind": "openai_compatible", "authScheme": "bearer", "tokenLimitParameter": profile.token_limit_parameter, "structuredOutput": profile.structured_output, "chatPath": "/chat/completions", "embeddingsPath": "/embeddings", "modelsPath": profile.model_discovery.then_some("/models")}, "credentials": {"apiKeyRequired": profile.api_key_required, "baseUrlRequired": !profile.base_url_mode.is_fixed(), "baseUrlMode": profile.base_url_mode.as_str(), "validationMode": if profile.validate_credentials_on_save { "model_list" } else { "none" }}, "baseUrl": {"allowOverride": !profile.base_url_mode.is_fixed(), "requireHttps": !profile.allow_private_network, "allowPrivateNetwork": profile.allow_private_network, "trimSuffixes": ["/v1/chat/completions", "/chat/completions", "/v1/models", "/models"]}, "modelDiscovery": {"mode": if profile.model_discovery { "credential" } else { "unsupported" }, "paths": model_paths, "listedPricingCurrency": profile.listed_pricing_currency}, "capabilities": {"chat": "supported", "embeddings": if profile.embedding_discovery { "supported" } else { "unknown" }, "vision": if profile.native_capabilities { "supported" } else { "unknown" }, "streaming": "unknown", "tools": if profile.native_capabilities { "supported" } else { "unknown" }, "modelDiscovery": if profile.model_discovery { "supported" } else { "unsupported" }, "flexTier": if profile.flex_tier { "supported" } else { "unsupported" }}, "uiHints": {"credentialFields": if profile.api_key_required { serde_json::json!(["api_key"]) } else { serde_json::json!([]) }, "baseUrlEditable": !profile.base_url_mode.is_fixed()}, "requestPolicy": {"sampling": profile.sampling, "reasoning": profile.reasoning, "toolChoice": profile.tool_choice, "syntheticToolHistory": profile.synthetic_tool_history}, "serviceTierMultipliers": service_tier_multipliers})
+    let mut result = serde_json::json!({"runtime": {"kind": "openai_compatible", "authScheme": "bearer", "tokenLimitParameter": profile.token_limit_parameter, "structuredOutput": profile.structured_output, "chatPath": "/chat/completions", "embeddingsPath": "/embeddings", "modelsPath": profile.model_discovery.then_some("/models")}, "credentials": {"apiKeyRequired": profile.api_key_required, "baseUrlRequired": !profile.base_url_mode.is_fixed(), "baseUrlMode": profile.base_url_mode.as_str(), "validationMode": if profile.validate_credentials_on_save { "model_list" } else { "none" }}, "baseUrl": {"allowOverride": !profile.base_url_mode.is_fixed(), "requireHttps": !profile.allow_private_network, "allowPrivateNetwork": profile.allow_private_network, "trimSuffixes": ["/v1/chat/completions", "/chat/completions", "/v1/models", "/models"]}, "modelDiscovery": {"mode": if profile.model_discovery { "credential" } else { "unsupported" }, "paths": model_paths, "listedPricingCurrency": profile.listed_pricing_currency}, "capabilities": {"chat": "supported", "embeddings": if profile.embedding_discovery { "supported" } else { "unknown" }, "vision": if profile.native_capabilities { "supported" } else { "unknown" }, "streaming": "unknown", "tools": if profile.native_capabilities { "supported" } else { "unknown" }, "modelDiscovery": if profile.model_discovery { "supported" } else { "unsupported" }, "flexTier": if profile.flex_tier { "supported" } else { "unsupported" }}, "uiHints": {"credentialFields": if profile.api_key_required { serde_json::json!(["api_key"]) } else { serde_json::json!([]) }, "baseUrlEditable": !profile.base_url_mode.is_fixed()}, "requestPolicy": {"sampling": profile.sampling, "reasoning": profile.reasoning, "toolChoice": profile.tool_choice, "syntheticToolHistory": profile.synthetic_tool_history}, "serviceTierMultipliers": service_tier_multipliers});
+    if let Some(protocol) = profile.tool_protocol {
+        result["runtime"]["toolProtocol"] = serde_json::json!(protocol);
+    }
+    if let Some(multipliers) = profile.catalog_cache_write_multipliers {
+        result["catalogCacheWriteMultipliers"] = serde_json::json!(multipliers);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -2072,20 +2101,18 @@ mod tests {
         );
         assert_eq!(embedding.embedding_dimensions, Some(3_072));
         assert_eq!(embedding.observed_input_modalities, TEXT);
-        assert_eq!(embedding.pricing.input, "0.13");
-        assert_eq!(embedding.pricing.output, "0");
+        assert_eq!(embedding.pricing.input, Some("0.13"));
+        assert_eq!(embedding.pricing.output, Some("0"));
     }
 
-    /// `PricingSeed::with_cached` keeps the cached rate and leaves the
-    /// cache-write rate at its zero default.
     fn assert_pricing_with_cached_constructor_fields() {
         let cached = PricingSeed::with_cached(
             std::hint::black_box("0.2"),
             std::hint::black_box("0.02"),
             std::hint::black_box("1.25"),
         );
-        assert_eq!(cached.cached_input, "0.02");
-        assert_eq!(cached.cache_write_input, "0");
+        assert_eq!(cached.cached_input, Some("0.02"));
+        assert_eq!(cached.cache_write_input, Some("0"));
     }
 
     /// `ProviderSeed::hosted_openai_compatible` publishes the caller's base
@@ -2280,6 +2307,7 @@ mod tests {
 
         assert_eq!(profile["capabilities"]["embeddings"], "supported");
         assert_eq!(profile["capabilities"]["tools"], "supported");
+        assert_eq!(profile["runtime"]["toolProtocol"], "openai_responses");
         assert_eq!(profile["capabilities"]["vision"], "supported");
         assert_eq!(
             profile["bootstrapPresets"],
@@ -2426,9 +2454,9 @@ mod tests {
                         "query_answer",
                         "agent",
                     ],
-                    "1.32",
-                    "0.044",
-                    "3.96",
+                    Some("1.32"),
+                    Some("0.044"),
+                    Some("3.96"),
                 ),
                 (
                     "deepseek-flash",
@@ -2444,9 +2472,9 @@ mod tests {
                         "query_answer",
                         "agent",
                     ],
-                    "0.3",
-                    "0.006",
-                    "1.2",
+                    Some("0.3"),
+                    Some("0.006"),
+                    Some("1.2"),
                 ),
             ]
         );
@@ -2483,22 +2511,23 @@ mod tests {
     }
 
     #[test]
-    fn every_seeded_model_carries_explicit_pricing() {
+    fn every_seeded_model_carries_explicit_or_absent_pricing() {
         for row in model_rows() {
             assert_row_prices_are_non_negative(row);
         }
 
         assert_listed_pricing_currency_is_declared();
         assert_bootstrap_models_carry_real_rates();
+        assert_unpriced_cache_rates_are_absent();
         assert_luna_carries_its_long_context_tier();
     }
 
-    /// Every price a seeded row carries parses as a non-negative number, and a
-    /// long-context tier bills above a positive token threshold.
     fn assert_row_prices_are_non_negative(row: ModelRow) {
         let pricing = row.model.pricing;
         for value in
             [pricing.input, pricing.cached_input, pricing.cache_write_input, pricing.output]
+                .into_iter()
+                .flatten()
         {
             assert!(
                 value.parse::<f64>().is_ok_and(|price| price >= 0.0),
@@ -2506,6 +2535,11 @@ mod tests {
                 row.provider.kind,
                 row.model.model_name
             );
+        }
+        assert_eq!(pricing.input.is_some(), pricing.output.is_some());
+        if pricing.input.is_none() {
+            assert!(pricing.cached_input.is_none() && pricing.cache_write_input.is_none());
+            assert!(pricing.long_context.is_none());
         }
         if let Some(tier) = pricing.long_context {
             assert!(tier.threshold_tokens > 0);
@@ -2537,6 +2571,24 @@ mod tests {
             .to_string()
     }
 
+    fn assert_unpriced_cache_rates_are_absent() {
+        for kind in ["openrouter", "routerai"] {
+            let provider = provider_seed(kind).expect("router seed must exist");
+            for model in provider
+                .models
+                .iter()
+                .filter(|model| !model.binding_purposes.contains(&BindingPurpose::EmbedChunk))
+            {
+                assert!(
+                    model.pricing.cached_input.is_none()
+                        && model.pricing.cache_write_input.is_none(),
+                    "{kind}/{} publishes no cached rate and must keep both cache columns NULL",
+                    model.model_name
+                );
+            }
+        }
+    }
+
     /// The zero-cost incident started with bootstrap models seeded without
     /// prices, so the two the presets bind must carry a real vendor rate.
     fn assert_bootstrap_models_carry_real_rates() {
@@ -2546,7 +2598,14 @@ mod tests {
                 .find(|row| row.provider.kind == "openai" && row.model.model_name == name)
                 .expect("bootstrap model must be seeded");
             assert!(
-                model.model.pricing.input.parse::<f64>().unwrap() > 0.0,
+                model
+                    .model
+                    .pricing
+                    .input
+                    .expect("a bootstrap model must carry a published rate")
+                    .parse::<f64>()
+                    .unwrap()
+                    > 0.0,
                 "{name} must carry a real vendor rate: the zero-cost incident \
                  started with bootstrap models seeded without prices"
             );
@@ -2561,7 +2620,7 @@ mod tests {
             .pricing;
         let tier = luna.long_context.expect("luna has a long-context tier");
         assert_eq!(tier.threshold_tokens, 272_000);
-        assert_eq!((luna.input, luna.output), ("0.2", "1.2"));
+        assert_eq!((luna.input, luna.output), (Some("0.2"), Some("1.2")));
         assert_eq!((tier.input, tier.output), ("0.4", "1.8"));
     }
 
@@ -2917,14 +2976,20 @@ mod tests {
     #[test]
     fn openai_manifest_refreshes_the_frontier_generation_and_long_context_tiers() {
         let openai = provider_seed("openai").expect("openai seed must exist");
-        assert_openai_astra_frontier_tier(openai);
         for (name, short, long) in [
+            ("gpt-6-astra", ("10", "1", "12.5", "50"), ("20", "2", "75")),
             ("gpt-6-sol", ("2", "0.2", "2.5", "10"), ("4", "0.4", "15")),
             ("gpt-6-luna", ("0.1", "0.01", "0.125", "0.5"), ("0.2", "0.02", "0.75")),
+            ("gpt-5.6-sol", ("5", "0.5", "6.25", "30"), ("10", "1", "45")),
         ] {
-            assert_openai_gpt6_tier_model(openai, name, short, long);
+            assert_openai_tier_model(openai, name, short, long);
         }
-        assert_openai_previous_generation_rates(openai);
+        let cyber = openai_model(openai, "gpt-5.6-cyber").pricing;
+        assert_eq!(
+            (cyber.input, cyber.cached_input, cyber.cache_write_input, cyber.output),
+            (Some("12.5"), Some("1.25"), Some("15.625"), Some("75"))
+        );
+        assert!(cyber.long_context.is_none());
         assert!(openai.models.iter().any(|model| model.model_name == "gpt-5.4-mini"));
     }
 
@@ -2936,30 +3001,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} must be part of the current OpenAI generation"))
     }
 
-    /// The frontier `gpt-6-astra` row carries the multimodal window and the
-    /// short/long rate pair the manifest publishes for it.
-    fn assert_openai_astra_frontier_tier(openai: &ProviderSeed) {
-        let astra = openai_model(openai, "gpt-6-astra");
-        assert_eq!(astra.observed_input_modalities, TEXT_AND_IMAGE);
-        assert_eq!(astra.context_window, Some(1_050_000));
-        assert_eq!(astra.max_output_tokens, Some(128_000));
-        assert_eq!(
-            (
-                astra.pricing.input,
-                astra.pricing.cached_input,
-                astra.pricing.cache_write_input,
-                astra.pricing.output,
-            ),
-            ("10", "1", "12.5", "50")
-        );
-        let tier = astra.pricing.long_context.expect("astra has a long-context tier");
-        assert_eq!(tier.threshold_tokens, 272_000);
-        assert_eq!((tier.input, tier.cached_input, tier.output), ("20", "2", "75"));
-    }
-
-    /// A `gpt-6` tier row shares the frontier window but carries its own short
-    /// and long-context rate pair.
-    fn assert_openai_gpt6_tier_model(
+    fn assert_openai_tier_model(
         openai: &ProviderSeed,
         name: &str,
         short: (&str, &str, &str, &str),
@@ -2978,42 +3020,12 @@ mod tests {
                 seeded.pricing.cache_write_input,
                 seeded.pricing.output,
             ),
-            short,
+            (Some(short.0), Some(short.1), Some(short.2), Some(short.3)),
             "{name} short-context rates"
         );
-        let tier = seeded.pricing.long_context.expect("GPT-6 tiers carry a long-context rate");
+        let tier = seeded.pricing.long_context.expect("long-context rate");
         assert_eq!(tier.threshold_tokens, 272_000);
         assert_eq!((tier.input, tier.cached_input, tier.output), long, "{name} long-context rates");
-    }
-
-    /// The previous generation keeps its own rates: `gpt-5.6-sol` bills a
-    /// long-context tier, `gpt-5.6-cyber` bills none.
-    fn assert_openai_previous_generation_rates(openai: &ProviderSeed) {
-        let sol = openai_model(openai, "gpt-5.6-sol");
-        assert_eq!(
-            (
-                sol.pricing.input,
-                sol.pricing.cached_input,
-                sol.pricing.cache_write_input,
-                sol.pricing.output,
-            ),
-            ("4", "0.4", "5", "20")
-        );
-        let tier = sol.pricing.long_context.expect("sol has a long-context tier");
-        assert_eq!(tier.threshold_tokens, 272_000);
-        assert_eq!((tier.input, tier.cached_input, tier.output), ("8", "0.8", "30"));
-
-        let cyber = openai_model(openai, "gpt-5.6-cyber");
-        assert_eq!(
-            (
-                cyber.pricing.input,
-                cyber.pricing.cached_input,
-                cyber.pricing.cache_write_input,
-                cyber.pricing.output,
-            ),
-            ("12.5", "1.25", "15.625", "75")
-        );
-        assert!(cyber.pricing.long_context.is_none());
     }
 
     #[test]
@@ -3034,7 +3046,7 @@ mod tests {
             .expect("fable-5-1 seed");
         // Fable 5.1 is the cache-read exception: 0.025x input, not the family's
         // 0.1x.
-        assert_eq!(fable.pricing.cached_input, "0.25");
+        assert_eq!(fable.pricing.cached_input, Some("0.25"));
         assert_eq!(fable.context_window, Some(1_000_000));
 
         let haiku = anthropic
@@ -3081,8 +3093,16 @@ mod tests {
             );
             assert!(
                 chat.iter().all(|model| {
-                    model.pricing.input.parse::<f64>().unwrap() > 0.0
-                        && model.pricing.output.parse::<f64>().unwrap() > 0.0
+                    model
+                        .pricing
+                        .input
+                        .and_then(|rate| rate.parse::<f64>().ok())
+                        .is_some_and(|rate| rate > 0.0)
+                        && model
+                            .pricing
+                            .output
+                            .and_then(|rate| rate.parse::<f64>().ok())
+                            .is_some_and(|rate| rate > 0.0)
                 }),
                 "{kind} chat rows must carry the listing's real rates"
             );
@@ -3109,7 +3129,11 @@ mod tests {
             );
             assert!(
                 embeddings.iter().all(|model| {
-                    model.pricing.input.parse::<f64>().unwrap() > 0.0
+                    model
+                        .pricing
+                        .input
+                        .and_then(|rate| rate.parse::<f64>().ok())
+                        .is_some_and(|rate| rate > 0.0)
                         && model.embedding_dimensions.is_some()
                 }),
                 "{kind} embedding rows must carry the listing's real input rate and a width"
@@ -3129,7 +3153,10 @@ mod tests {
                 .iter()
                 .map(|model| (model.model_name, model.pricing.input))
                 .collect::<Vec<_>>(),
-            [("openai/text-embedding-3-large", "14.23"), ("openai/text-embedding-3-small", "2.19")]
+            [
+                ("openai/text-embedding-3-large", Some("14.23")),
+                ("openai/text-embedding-3-small", Some("2.19"))
+            ]
         );
     }
 
@@ -3224,7 +3251,7 @@ mod tests {
         assert_eq!((pro.context_window, pro.max_output_tokens), (Some(1_048_576), Some(65_536)));
         assert_eq!(
             (pro.pricing.input, pro.pricing.cached_input, pro.pricing.output),
-            ("2", "0.2", "12")
+            (Some("2"), Some("0.2"), Some("12"))
         );
         let tier = pro.pricing.long_context.expect("Pro bills more above 200K tokens");
         assert_eq!(tier.threshold_tokens, 200_000);
@@ -3237,14 +3264,14 @@ mod tests {
         );
         assert_eq!(
             (flash.pricing.input, flash.pricing.cached_input, flash.pricing.output),
-            ("0.75", "0.075", "3.75")
+            (Some("0.75"), Some("0.075"), Some("3.75"))
         );
         assert!(flash.pricing.long_context.is_none(), "Flash bills no long-context tier");
 
         let lite = gemini_model(gemini, "gemini-3.5-flash-lite");
         assert_eq!(
             (lite.pricing.input, lite.pricing.cached_input, lite.pricing.output),
-            ("0.3", "0.03", "2.5")
+            (Some("0.3"), Some("0.03"), Some("2.5"))
         );
     }
 
@@ -3256,7 +3283,7 @@ mod tests {
         assert!(embedding.binding_purposes.contains(&BindingPurpose::EmbedChunk));
         let multimodal_embedding = gemini_model(gemini, "gemini-embedding-2");
         assert_eq!(multimodal_embedding.embedding_dimensions, Some(3_072));
-        assert_eq!(multimodal_embedding.pricing.input, "0.20");
+        assert_eq!(multimodal_embedding.pricing.input, Some("0.20"));
         assert!(multimodal_embedding.binding_purposes.contains(&BindingPurpose::EmbedChunk));
     }
 
@@ -3384,8 +3411,6 @@ mod tests {
         );
     }
 
-    /// Jev seeds exactly its one preview decision model, allowing only the two
-    /// decision purposes and pricing it at zero.
     fn assert_typesafe_jev_decision_model(provider: &ProviderSeed) {
         assert_eq!(provider.models.len(), 1, "TypeSafe seeds exactly its one decision model");
         let model = &provider.models[0];
@@ -3396,8 +3421,20 @@ mod tests {
             ["graph_entity_type", "query_rerank"],
             "jev-latest allows exactly the two decision purposes"
         );
-        assert_eq!(model.pricing.input, "0");
-        assert_eq!(model.pricing.output, "0");
+        assert_eq!(model.pricing.input, None);
+        assert_eq!(model.pricing.cached_input, None);
+        assert_eq!(model.pricing.cache_write_input, None);
+        assert_eq!(model.pricing.output, None);
+        assert_eq!(
+            model.pricing.currency(provider.listed_pricing_currency()),
+            None,
+            "an unpriced model must not carry a currency"
+        );
+        assert_eq!(
+            seeded_model_rate("typesafe", "jev-latest"),
+            None,
+            "a zero-cost estimate must not stand in for TypeSafe's unpublished rate"
+        );
     }
 
     /// Six declared `provider_cannot` gaps, and neither live systemone

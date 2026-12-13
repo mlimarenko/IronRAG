@@ -1,28 +1,32 @@
+import { getBranding } from '@/app/branding'
+import { CheckboxGroup, Field, Select, TextField } from '@/components/ui'
 import { useQuery } from '@tanstack/react-query'
 import type { TFunction } from 'i18next'
-import { AlertTriangle, Copy, Eye, EyeOff, KeyRound, Plus, Trash2 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { Eye, EyeOff, KeyRound, Plus, Trash2 } from 'lucide-react'
+import { useCallback, useId, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { queries } from '@/shared/api'
-import type {
-  CatalogLibraryResponse,
-  IamPermissionKind,
-  TokenResponse,
-} from '@/shared/api/generated'
+import type { IamPermissionKind, TokenResponse } from '@/shared/api/generated'
 import { useApp } from '@/shared/contexts/app-context'
-import {
-  DataGrid,
-  useDataGridState,
-  type GridColumn,
-  type GridServiceColumn,
-} from '@/shared/data-grid'
+import { DataGrid, GridRowOpen, useDataGridState, type GridColumn } from '@/shared/data-grid'
 import { formatDate, formatRelative } from '@/shared/format'
 import { tokenStatusLabel } from '@/shared/lib/enumLabels'
-import { errorMessage } from '@/shared/lib/errorMessage'
 import type { APIToken } from '@/shared/types'
-import { Badge, Button, Drawer, LoadingState, Modal, PageHeader, Panel } from '@/shared/ui'
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  CopyButton,
+  Drawer,
+  ErrorState,
+  IconButton,
+  LoadingState,
+  Modal,
+  PageHeader,
+} from '@/shared/ui'
 import { useAccessMutations } from './api/access'
+import { useLibraryPicker } from './api/useLibraryPicker'
 import {
   dateInputFromExpiresAt,
   expiresAtFromDateInput,
@@ -80,160 +84,184 @@ function dateSearchText(raw: string | undefined, display: string): string {
   return raw ? `${raw} ${display}` : display
 }
 
-function TokenEditorForm({
-  token,
-  onDeleted,
-}: Readonly<{ token: APIToken; onDeleted: () => void }>) {
+function TokenInspector({
+  tokenId,
+  title,
+  onClose,
+  fallbackFocus,
+}: Readonly<{
+  tokenId: string
+  title: string
+  onClose: () => void
+  fallbackFocus: () => HTMLElement | null
+}>) {
   const { t } = useTranslation()
   const { patchToken, deleteToken } = useAccessMutations()
-  const tokenId = token.id
-  const [label, setLabel] = useState(token.label)
-  const [expiresAt, setExpiresAt] = useState(dateInputFromExpiresAt(token.expiresAt))
+  const formId = useId()
+  const tokenQuery = useQuery({
+    ...queries.getIamTokenOptions({ path: { tokenId } }),
+    select: mapAdminToken,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: false,
+  })
+  const token =
+    tokenQuery.isSuccess && tokenQuery.isFetchedAfterMount && tokenQuery.data.id === tokenId
+      ? tokenQuery.data
+      : undefined
+  const [draft, setDraft] = useState<{ label: string; expiresAt: string } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const revokeRef = useRef<HTMLButtonElement>(null)
+  const currentExpiry = dateInputFromExpiresAt(token?.expiresAt)
+  const label = draft?.label ?? token?.label ?? ''
+  const expiresAt = draft?.expiresAt ?? currentExpiry
+  const canSave = Boolean(
+    token && label.trim() && (label.trim() !== token.label || expiresAt !== currentExpiry),
+  )
+  const pending = patchToken.isPending || deleteToken.isPending
+  const blocked = pending || confirmDelete
 
-  const save = () => {
-    if (!label.trim()) return
+  const save = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!token || !canSave || blocked) return
     patchToken.mutate(
       {
         path: { tokenId },
-        body: { label: label.trim(), expiresAt: expiresAtFromDateInput(expiresAt) },
+        body: {
+          label: label.trim(),
+          expiresAt:
+            expiresAt === currentExpiry
+              ? (token.expiresAt ?? null)
+              : expiresAtFromDateInput(expiresAt),
+        },
       },
       {
-        onSuccess: () => toast.success(t('admin.access.tokenUpdated')),
-        onError: (error) => toast.error(errorMessage(error, t('admin.access.tokenUpdateFailed'))),
+        onSuccess: () => {
+          setDraft(null)
+          toast.success(t('admin.access.tokenUpdated'))
+        },
+        onError: () => toast.error(t('admin.access.tokenUpdateFailed')),
       },
     )
   }
 
   return (
-    <div className="token-inspector">
-      <div className="copy-row">
-        <code>{token.tokenPrefix}</code>
-      </div>
-      <dl>
-        <div>
-          <dt>{t('common.status')}</dt>
-          <dd>
-            <Badge tone={statusTone(token.status)}>{tokenStatusLabel(token.status, t)}</Badge>
-          </dd>
-        </div>
-        <div>
-          <dt>{t('common.scope')}</dt>
-          <dd>{tokenScopeLabel(token, t)}</dd>
-        </div>
-        <div>
-          <dt>{t('admin.issuedBy')}</dt>
-          <dd>{token.issuedBy?.displayLabel ?? t('admin.system')}</dd>
-        </div>
-        <div>
-          <dt>{t('admin.access.tokenId')}</dt>
-          <dd>
-            <code>{token.id}</code>
-          </dd>
-        </div>
-      </dl>
-      <div className="form-section">
-        <label className="field">
-          <span>{t('admin.label')}</span>
-          <input
-            className="input"
-            value={label}
-            onChange={(event) => setLabel(event.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>{t('admin.expires')}</span>
-          <input
-            className="input"
-            type="date"
-            value={expiresAt}
-            onChange={(event) => setExpiresAt(event.target.value)}
-          />
-        </label>
-        <Button variant="primary" disabled={!label.trim() || patchToken.isPending} onClick={save}>
-          {patchToken.isPending ? t('admin.saving') : t('common.save')}
-        </Button>
-      </div>
-      <Button
-        variant="danger"
-        className="danger-wide"
-        disabled={deleteToken.isPending}
-        onClick={() => setConfirmDelete(true)}
-      >
-        <Trash2 size={15} />
-        {t('admin.revokeDelete')}
-      </Button>
-      <Modal
-        open={confirmDelete}
-        onOpenChange={setConfirmDelete}
-        title={t('admin.access.deleteTitle')}
-        description={t('admin.access.deleteDescription', { label: token.label })}
-        footer={
+    <Drawer
+      open
+      fallbackFocus={fallbackFocus}
+      onOpenChange={(open) => {
+        if (!open) onClose()
+      }}
+      onEscapeKeyDown={(event) => {
+        if (!confirmDelete) return
+        event.preventDefault()
+        if (!pending) setConfirmDelete(false)
+      }}
+      title={token?.label ?? title}
+      description={token ? <code>{token.tokenPrefix}</code> : undefined}
+      footer={
+        token && (
           <>
-            <Button onClick={() => setConfirmDelete(false)}>{t('common.cancel')}</Button>
             <Button
-              variant="danger"
-              disabled={deleteToken.isPending}
-              onClick={() =>
+              ref={revokeRef}
+              className="me-auto"
+              disabled={blocked}
+              onClick={() => {
+                deleteToken.reset()
+                setConfirmDelete(true)
+              }}
+            >
+              <Trash2 size={15} aria-hidden="true" />
+              {t('admin.revokeDelete')}
+            </Button>
+            <Button type="submit" form={formId} variant="default" disabled={!canSave || blocked}>
+              {patchToken.isPending ? t('admin.saving') : t('common.save')}
+            </Button>
+          </>
+        )
+      }
+    >
+      {tokenQuery.isLoading || (!tokenQuery.isFetchedAfterMount && tokenQuery.isFetching) ? (
+        <LoadingState />
+      ) : !token ? (
+        <ErrorState
+          title={t('admin.access.detailLoadFailed')}
+          onRetry={() => void tokenQuery.refetch()}
+          retrying={tokenQuery.isFetching}
+        />
+      ) : (
+        <>
+          <dl className="detail-facts">
+            <div>
+              <dt>{t('common.status')}</dt>
+              <dd>
+                <Badge tone={statusTone(token.status)}>{tokenStatusLabel(token.status, t)}</Badge>
+              </dd>
+            </div>
+            <div>
+              <dt>{t('common.scope')}</dt>
+              <dd>{tokenScopeLabel(token, t)}</dd>
+            </div>
+            <div>
+              <dt>{t('admin.issuedBy')}</dt>
+              <dd>{token.issuedBy?.displayLabel ?? t('admin.system')}</dd>
+            </div>
+            <div>
+              <dt>{t('admin.access.tokenId')}</dt>
+              <dd>
+                <code>{token.id}</code>
+              </dd>
+            </div>
+          </dl>
+          <form id={formId} className="drawer-form" onSubmit={save}>
+            <TextField
+              label={t('admin.label')}
+              value={label}
+              required
+              disabled={blocked}
+              onChange={(event) => setDraft({ label: event.target.value, expiresAt })}
+            />
+            <TextField
+              label={t('admin.expires')}
+              type="date"
+              value={expiresAt}
+              disabled={blocked}
+              onChange={(event) => setDraft({ label, expiresAt: event.target.value })}
+            />
+          </form>
+          {confirmDelete && (
+            <ConfirmDialog
+              label={t('admin.access.deleteTitle')}
+              action={t('admin.revokeDelete')}
+              description={t('admin.access.deleteDescription', { label: token.label })}
+              pending={deleteToken.isPending}
+              error={deleteToken.isError ? t('admin.deleteTokenFailed') : undefined}
+              fallbackFocus={() => revokeRef.current}
+              onClose={() => setConfirmDelete(false)}
+              onConfirm={() =>
                 deleteToken.mutate(
                   { path: { tokenId } },
                   {
                     onSuccess: () => {
                       toast.success(t('admin.access.tokenDeleted'))
-                      setConfirmDelete(false)
-                      onDeleted()
+                      onClose()
                     },
-                    onError: (error) =>
-                      toast.error(errorMessage(error, t('admin.deleteTokenFailed'))),
                   },
                 )
               }
-            >
-              {t('admin.revokeDelete')}
-            </Button>
-          </>
-        }
-      >
-        <div className="inline-alert">
-          <AlertTriangle size={15} />
-          {t('admin.access.deleteWarning')}
-        </div>
-      </Modal>
-    </div>
+            />
+          )}
+        </>
+      )}
+    </Drawer>
   )
 }
 
-function TokenEditor({ tokenId, onDeleted }: Readonly<{ tokenId: string; onDeleted: () => void }>) {
-  const { t } = useTranslation()
-  const tokenQuery = useQuery({
-    ...queries.getIamTokenOptions({ path: { tokenId } }),
-    select: mapAdminToken,
-  })
-  if (tokenQuery.isLoading) return <LoadingState />
-  if (tokenQuery.isError || !tokenQuery.data) {
-    return (
-      <div className="inline-alert">
-        <AlertTriangle size={15} />
-        {t('admin.access.detailLoadFailed')}
-      </div>
-    )
-  }
-  return (
-    <TokenEditorForm
-      key={`${tokenQuery.data.id}-${tokenQuery.data.label}-${tokenQuery.data.expiresAt ?? ''}`}
-      token={tokenQuery.data}
-      onDeleted={onDeleted}
-    />
-  )
-}
-
-function MintTokenDialog({
-  open,
-  onOpenChange,
-}: Readonly<{ open: boolean; onOpenChange: (open: boolean) => void }>) {
+function MintTokenDialog({ onClose }: Readonly<{ onClose: () => void }>) {
   const { t } = useTranslation()
   const { activeWorkspace } = useApp()
   const { mintToken } = useAccessMutations()
+  const label = useRef<HTMLInputElement>(null)
+  const hintId = useId()
   const [form, setForm] = useState<MintForm>({
     ...EMPTY_MINT_FORM,
     workspaceId: activeWorkspace?.id ?? '',
@@ -242,38 +270,31 @@ function MintTokenDialog({
   const [showToken, setShowToken] = useState(true)
   const workspacesQuery = useQuery({
     ...queries.listCatalogWorkspacesOptions(),
-    enabled: open && !plaintext,
+    enabled: !plaintext,
+    refetchOnMount: 'always',
   })
   const workspaces = workspacesQuery.data ?? []
-  const selectedWorkspaceId = form.workspaceId || activeWorkspace?.id || workspaces[0]?.id || ''
-  const librariesQuery = useQuery({
-    ...queries.listCatalogLibrariesOptions({
-      path: { workspaceId: selectedWorkspaceId },
-      query: { limit: 200, offset: 0 },
-    }),
-    enabled: open && !plaintext && form.scope === 'library' && Boolean(selectedWorkspaceId),
-  })
-  const libraries = librariesQuery.data?.items ?? []
+  const selectedWorkspaceId = workspaces.find(({ id }) => id === form.workspaceId)?.id ?? ''
+  const workspaceReady =
+    workspacesQuery.isSuccess && !workspacesQuery.isFetching && !!selectedWorkspaceId
+  const libraryScope = form.scope === 'library'
+  const picker = useLibraryPicker(selectedWorkspaceId, !plaintext && libraryScope && workspaceReady)
   const availablePermissions = permissionsForScope(form.scope)
-
-  const close = (nextOpen: boolean) => {
-    if (!nextOpen) {
-      setForm({ ...EMPTY_MINT_FORM, workspaceId: activeWorkspace?.id ?? '' })
-      setPlaintext(null)
-      setShowToken(true)
-    }
-    onOpenChange(nextOpen)
-  }
-
-  const canMint = Boolean(
-    form.label.trim() &&
-    selectedWorkspaceId &&
-    form.permissions.length > 0 &&
-    (form.scope === 'workspace' || form.libraryIds.length > 0),
+  const missingLibrary = form.libraryIds.some(
+    (id) => !picker.options.some(({ value }) => value === id),
   )
+  const selectionReady = workspaceReady && (!libraryScope || (picker.ready && !missingLibrary))
+  const missing = !form.label.trim()
+    ? 'admin.access.labelRequired'
+    : libraryScope && !form.libraryIds.length
+      ? 'admin.access.libraryRequired'
+      : !form.permissions.length
+        ? 'admin.access.permissionRequired'
+        : null
+  const canMint = selectionReady && !missing
 
   const mint = () => {
-    if (!canMint) return
+    if (!canMint || mintToken.isPending) return
     const request = buildMintTokenRequest({
       label: form.label,
       expiryDays: form.expiry,
@@ -287,30 +308,46 @@ function MintTokenDialog({
       {
         onSuccess: (result) => {
           setPlaintext(result.token)
-          setShowToken(true)
-          toast.success(t('admin.tokenCreated'))
         },
-        onError: (error) => toast.error(errorMessage(error, t('admin.createTokenFailed'))),
+        onError: () => toast.error(t('admin.createTokenFailed')),
       },
     )
   }
 
   return (
     <Modal
-      open={open}
-      onOpenChange={close}
+      open
+      onOpenChange={onClose}
+      dismissible={!mintToken.isPending}
+      initialFocus={label}
       title={plaintext ? t('admin.tokenCreated') : t('admin.mint')}
-      description={plaintext ? t('admin.tokenCreatedDesc') : t('admin.accessSubtitlePolished')}
+      description={
+        plaintext
+          ? t('admin.access.plaintextWarning', { productName: getBranding().displayName })
+          : undefined
+      }
       wide
       footer={
         plaintext ? (
-          <Button variant="primary" onClick={() => close(false)}>
+          <Button autoFocus variant="default" onClick={onClose}>
             {t('admin.done')}
           </Button>
         ) : (
           <>
-            <Button onClick={() => close(false)}>{t('common.cancel')}</Button>
-            <Button variant="primary" disabled={!canMint || mintToken.isPending} onClick={mint}>
+            {selectionReady && missing && (
+              <span id={hintId} role="status" className="me-auto text-sm text-muted-foreground">
+                {t(missing)}
+              </span>
+            )}
+            <Button disabled={mintToken.isPending} onClick={onClose}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="default"
+              aria-describedby={selectionReady && missing ? hintId : undefined}
+              disabled={!canMint || mintToken.isPending}
+              onClick={mint}
+            >
               {mintToken.isPending ? t('admin.creating') : t('admin.mint')}
             </Button>
           </>
@@ -319,168 +356,144 @@ function MintTokenDialog({
     >
       {plaintext ? (
         <div className="token-reveal">
-          <KeyRound size={28} />
-          <strong>{t('admin.tokenOnce')}</strong>
-          <p>{t('admin.access.plaintextWarning', { productName: getBranding().displayName })}</p>
-          <div>
-            <code>{showToken ? plaintext : '••••••••••••••••••••••••••••••••'}</code>
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={t('admin.access.toggleToken')}
-              onClick={() => setShowToken((current) => !current)}
-            >
-              {showToken ? <EyeOff size={15} /> : <Eye size={15} />}
-            </Button>
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label={t('common.copy')}
-              onClick={() => {
-                void navigator.clipboard.writeText(plaintext)
-                toast.success(t('common.copied'))
-              }}
-            >
-              <Copy size={15} />
-            </Button>
-          </div>
+          <code>{showToken ? plaintext : '••••••••••••'}</code>
+          <IconButton
+            label={showToken ? t('admin.access.hideToken') : t('admin.access.showToken')}
+            onClick={() => setShowToken((current) => !current)}
+          >
+            {showToken ? <EyeOff size={15} /> : <Eye size={15} />}
+          </IconButton>
+          <CopyButton value={plaintext} iconOnly />
         </div>
       ) : (
-        <div className="field-grid">
-          <label className="field field--wide">
-            <span>{t('admin.tokenLabel')}</span>
-            <input
-              className="input"
-              value={form.label}
-              onChange={(event) =>
-                setForm((current) => ({ ...current, label: event.target.value }))
-              }
+        <div className="field-grid" inert={mintToken.isPending}>
+          <TextField
+            ref={label}
+            label={t('admin.tokenLabel')}
+            value={form.label}
+            required
+            onChange={(event) => setForm({ ...form, label: event.target.value })}
+          />
+          <Field label={t('admin.tokenExpiry')}>
+            {(control) => (
+              <Select<TokenExpiry>
+                {...control}
+                value={form.expiry}
+                options={[
+                  { value: '30', label: t('admin.tokenExpiry30') },
+                  { value: '90', label: t('admin.tokenExpiry90') },
+                  { value: '365', label: t('admin.tokenExpiry365') },
+                  { value: 'never', label: t('admin.never') },
+                ]}
+                onValueChange={(expiry) => setForm({ ...form, expiry })}
+              />
+            )}
+          </Field>
+          {workspacesQuery.isError ? (
+            <ErrorState
+              title={t('admin.libraries.create.workspacesFailed')}
+              onRetry={() => void workspacesQuery.refetch()}
+              retrying={workspacesQuery.isFetching}
             />
-          </label>
-          <label className="field">
-            <span>{t('admin.tokenExpiry')}</span>
-            <select
-              className="input"
-              value={form.expiry}
-              onChange={(event) =>
-                setForm((current) => ({ ...current, expiry: event.target.value as TokenExpiry }))
-              }
-            >
-              <option value="30">{t('admin.tokenExpiry30')}</option>
-              <option value="90">{t('admin.tokenExpiry90')}</option>
-              <option value="365">{t('admin.tokenExpiry365')}</option>
-              <option value="never">{t('admin.never')}</option>
-            </select>
-          </label>
-          <label className="field">
-            <span>{t('common.scope')}</span>
-            <select
-              className="input"
-              value={form.scope}
-              onChange={(event) => {
-                const scope = event.target.value as TokenScope
-                setForm((current) => ({
-                  ...current,
-                  scope,
-                  libraryIds: [],
-                  permissions: current.permissions.filter((permission) =>
-                    permissionsForScope(scope).includes(permission),
-                  ),
-                }))
-              }}
-            >
-              <option value="workspace">{t('common.workspace')}</option>
-              <option value="library">{t('common.library')}</option>
-            </select>
-          </label>
-          <label className="field field--wide">
-            <span>{t('common.workspace')}</span>
-            <select
-              className="input"
-              value={selectedWorkspaceId}
-              onChange={(event) =>
-                setForm((current) => ({
-                  ...current,
-                  workspaceId: event.target.value,
-                  libraryIds: [],
-                }))
-              }
-            >
-              {workspaces.map((workspace) => (
-                <option key={workspace.id} value={workspace.id}>
-                  {workspace.displayName}
-                </option>
-              ))}
-            </select>
-          </label>
-          {form.scope === 'library' && (
-            <label className="field field--wide">
-              <span>{t('admin.tokenLibraries')}</span>
-              <select
-                className="input"
-                multiple
-                value={form.libraryIds}
-                onChange={(event) =>
-                  setForm((current) => ({
-                    ...current,
-                    libraryIds: Array.from(
-                      event.currentTarget.selectedOptions,
-                      (option) => option.value,
-                    ),
-                  }))
-                }
-              >
-                {libraries.map((library: CatalogLibraryResponse) => (
-                  <option key={library.id} value={library.id}>
-                    {library.displayName}
-                  </option>
-                ))}
-              </select>
-              {librariesQuery.data && librariesQuery.data.totalCount > libraries.length && (
-                <small className="aicfg-library-limit-warning">
-                  {t('admin.libraryPicker.partial', {
-                    shown: libraries.length,
-                    total: librariesQuery.data.totalCount,
-                  })}
-                </small>
+          ) : (
+            <Field label={t('common.workspace')} required>
+              {(control) => (
+                <Select
+                  {...control}
+                  value={selectedWorkspaceId}
+                  disabled={!workspaces.length}
+                  pending={workspacesQuery.isFetching}
+                  placeholder={
+                    workspacesQuery.isPending
+                      ? t('common.loading')
+                      : workspaces.length
+                        ? t('admin.libraries.create.workspacePlaceholder')
+                        : t('shell.noWorkspace')
+                  }
+                  options={workspaces.map(({ id, displayName }) => ({
+                    value: id,
+                    label: displayName,
+                  }))}
+                  onValueChange={(workspaceId) => setForm({ ...form, workspaceId, libraryIds: [] })}
+                />
               )}
-            </label>
+            </Field>
           )}
-          <div className="field field--wide">
-            <span>{t('admin.tokenPermissions')}</span>
-            <div className="permission-grid">
-              {availablePermissions.map((permission) => (
-                <label key={permission}>
-                  <input
-                    type="checkbox"
-                    checked={form.permissions.includes(permission)}
-                    onChange={(event) =>
-                      setForm((current) => ({
-                        ...current,
-                        permissions: event.target.checked
-                          ? [...current.permissions, permission]
-                          : current.permissions.filter((candidate) => candidate !== permission),
-                      }))
-                    }
-                  />
-                  {t(`admin.permissionLabels.${permission}`)}
-                </label>
-              ))}
-            </div>
-          </div>
-          {!canMint && (
-            <div className="inline-alert">
-              <AlertTriangle size={15} />
-              {t('admin.access.completeMintForm')}
+          <Field label={t('common.scope')}>
+            {(control) => (
+              <Select<TokenScope>
+                {...control}
+                value={form.scope}
+                options={[
+                  { value: 'workspace', label: t('common.workspace') },
+                  { value: 'library', label: t('common.library') },
+                ]}
+                onValueChange={(scope) =>
+                  setForm({
+                    ...form,
+                    scope,
+                    libraryIds: [],
+                    permissions: form.permissions.filter((permission) =>
+                      permissionsForScope(scope).includes(permission),
+                    ),
+                  })
+                }
+              />
+            )}
+          </Field>
+          {libraryScope && selectedWorkspaceId && workspacesQuery.isSuccess && (
+            <div className="field--wide">
+              {picker.failed ? (
+                <ErrorState
+                  title={t('admin.libraries.loadFailed')}
+                  onRetry={() => void picker.query.refetch()}
+                  retrying={picker.query.isFetching}
+                />
+              ) : !picker.complete ? (
+                <LoadingState />
+              ) : picker.options.length === 0 ? (
+                <output>{t('shell.noLibraries')}</output>
+              ) : (
+                <CheckboxGroup
+                  key={selectedWorkspaceId}
+                  label={t('admin.tokenLibraries')}
+                  required
+                  value={form.libraryIds}
+                  options={picker.options}
+                  searchPlaceholder={
+                    picker.options.length > 8 ? t('shell.searchLibraries') : undefined
+                  }
+                  onValueChange={(libraryIds) => setForm({ ...form, libraryIds })}
+                />
+              )}
+              {missingLibrary && picker.complete && !picker.failed && (
+                <div role="alert" className="inline-alert">
+                  {t('admin.access.libraryUnavailable')}
+                  <Button size="sm" onClick={() => setForm({ ...form, libraryIds: [] })}>
+                    {t('admin.access.resetLibraries')}
+                  </Button>
+                </div>
+              )}
             </div>
           )}
+          <CheckboxGroup
+            className="field--wide"
+            label={t('admin.tokenPermissions')}
+            required
+            value={form.permissions}
+            options={availablePermissions.map((value) => ({
+              value,
+              label: t(`admin.permissionLabels.${value}`),
+            }))}
+            onValueChange={(permissions) => setForm({ ...form, permissions })}
+          />
         </div>
       )}
     </Modal>
   )
 }
 
-function useTokenColumns(): GridColumn<APIToken>[] {
+function useTokenColumns(onOpen: (token: APIToken) => void): GridColumn<APIToken>[] {
   const { t } = useTranslation()
   const { locale } = useApp()
   return useMemo(
@@ -491,13 +504,13 @@ function useTokenColumns(): GridColumn<APIToken>[] {
         value: (token) => token.label,
         searchText: (token) => `${token.label} ${token.tokenPrefix}`,
         cell: (token) => (
-          <div className="token-name">
+          <GridRowOpen label={token.label} onOpen={() => onOpen(token)}>
             <KeyRound size={15} aria-hidden="true" />
-            <div className="cell-title">
+            <span className="cell-title">
               <strong>{token.label}</strong>
               <code>{token.tokenPrefix}</code>
-            </div>
-          </div>
+            </span>
+          </GridRowOpen>
         ),
       },
       {
@@ -555,25 +568,8 @@ function useTokenColumns(): GridColumn<APIToken>[] {
           ),
       },
     ],
-    [t, locale],
+    [t, locale, onOpen],
   )
-}
-
-function tokenServiceColumns(
-  t: TFunction,
-  onSelect: (id: string) => void,
-): GridServiceColumn<APIToken>[] {
-  return [
-    {
-      id: 'details',
-      label: t('common.details'),
-      cell: (token) => (
-        <Button size="sm" variant="ghost" onClick={() => onSelect(token.id)}>
-          {t('common.details')}
-        </Button>
-      ),
-    },
-  ]
 }
 
 export default function AccessAdmin() {
@@ -581,64 +577,61 @@ export default function AccessAdmin() {
   const adminBreadcrumb = useAdminBreadcrumb()
   const grid = useDataGridState()
   const [mintOpen, setMintOpen] = useState(false)
+  const createRef = useRef<HTMLButtonElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
   const [selectedTokenId, setSelectedTokenId] = useState<string | null>(null)
   const tokensQuery = useQuery({
     ...queries.listIamTokensOptions(),
     select: (tokens: TokenResponse[]) => tokens.map((token) => mapAdminToken(token)),
   })
   const tokens = useMemo(() => tokensQuery.data ?? [], [tokensQuery.data])
-  const columns = useTokenColumns()
-  const serviceColumns = useMemo<GridServiceColumn<APIToken>[]>(
-    () => tokenServiceColumns(t, setSelectedTokenId),
-    [t],
-  )
+  const openToken = useCallback((token: APIToken) => setSelectedTokenId(token.id), [])
+  const columns = useTokenColumns(openToken)
 
   return (
-    <div className="aicfg-readable-labels">
+    <div className="aicfg-readable-labels table-page">
       <PageHeader
         eyebrow={adminBreadcrumb}
         title={t('admin.accessTitle')}
-        description={t('admin.accessSubtitlePolished')}
         actions={
-          <Button variant="primary" onClick={() => setMintOpen(true)}>
+          <Button ref={createRef} variant="default" onClick={() => setMintOpen(true)}>
             <Plus size={15} />
             {t('admin.mint')}
           </Button>
         }
       />
-      <Panel>
-        <DataGrid<APIToken>
-          rows={tokens}
-          rowId={tokenRowId}
-          columns={columns}
-          serviceColumns={serviceColumns}
-          state={grid.state}
-          onStateChange={grid.setState}
-          ariaLabel={t('admin.accessTitle')}
-          emptyText={t('admin.noTokens')}
-          noMatchText={t('common.noMatches')}
-          pending={tokensQuery.isPending}
-          {...(tokensQuery.isError
-            ? {
-                errorText: errorMessage(tokensQuery.error, t('admin.loadTokensFailed')),
-                onRetry: () => void tokensQuery.refetch(),
-              }
-            : {})}
+      <DataGrid<APIToken>
+        rows={tokens}
+        rowId={tokenRowId}
+        columns={columns}
+        onOpenRow={openToken}
+        state={grid.state}
+        onStateChange={grid.setState}
+        ariaLabel={t('admin.accessTitle')}
+        searchPlaceholder={t('admin.tokenSearchPlaceholder')}
+        searchRef={searchRef}
+        emptyText={t('admin.noTokens')}
+        noMatchText={t('common.noMatches')}
+        pending={tokensQuery.isPending}
+        {...(tokensQuery.isError
+          ? {
+              errorText: t('admin.loadTokensFailed'),
+              onRetry: () => void tokensQuery.refetch(),
+            }
+          : {})}
+      />
+      {mintOpen && <MintTokenDialog onClose={() => setMintOpen(false)} />}
+      {selectedTokenId && (
+        <TokenInspector
+          key={selectedTokenId}
+          tokenId={selectedTokenId}
+          fallbackFocus={() => searchRef.current ?? createRef.current}
+          title={
+            tokens.find((token) => token.id === selectedTokenId)?.label ?? t('admin.tokenLabel')
+          }
+          onClose={() => setSelectedTokenId(null)}
         />
-      </Panel>
-      <MintTokenDialog open={mintOpen} onOpenChange={setMintOpen} />
-      <Drawer
-        open={selectedTokenId !== null}
-        onOpenChange={(open) => {
-          if (!open) setSelectedTokenId(null)
-        }}
-        title={tokens.find((token) => token.id === selectedTokenId)?.label ?? t('admin.tokenLabel')}
-      >
-        {selectedTokenId && (
-          <TokenEditor tokenId={selectedTokenId} onDeleted={() => setSelectedTokenId(null)} />
-        )}
-      </Drawer>
+      )}
     </div>
   )
 }
-import { getBranding } from '@/app/branding'

@@ -1,4 +1,5 @@
 use sqlx::{PgPool, Postgres, Transaction, pool::PoolConnection};
+use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::infra::knowledge_plane::IngestRevisionWriteAuthority;
@@ -52,9 +53,13 @@ impl RuntimeGraphSqlDeadline {
 ///
 /// The transaction is intentionally opaque: only the ingest publication
 /// repository consumes it. Dropping it rolls back the guard transaction and
-/// releases its row/advisory locks without changing lifecycle state.
+/// releases its row/advisory locks without changing lifecycle state. The
+/// optional same-process admission permit travels with the guard so a caller
+/// cannot release it at the transaction hand-off; it stays alive beside the
+/// moved transaction until lifecycle commit or rollback.
 pub struct IngestRevisionGraphPublicationGuard {
     transaction: Transaction<'static, Postgres>,
+    admission: Option<OwnedMutexGuard<()>>,
     pub authority: IngestRevisionWriteAuthority,
     pub document_id: Uuid,
 }
@@ -130,9 +135,19 @@ impl IngestRevisionGraphPublicationGuard {
         &mut self.transaction
     }
 
+    /// Attaches the same-process library admission that must outlive the
+    /// guarded lifecycle transaction.
     #[must_use]
-    pub fn into_transaction(self) -> Transaction<'static, Postgres> {
-        self.transaction
+    pub fn with_reconcile_admission(mut self, admission: OwnedMutexGuard<()>) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    /// Consumes the guard into its transaction and the same-process admission
+    /// that must stay alive beside it until lifecycle commit or rollback.
+    #[must_use]
+    pub fn into_transaction(self) -> (Transaction<'static, Postgres>, Option<OwnedMutexGuard<()>>) {
+        (self.transaction, self.admission)
     }
 
     /// Explicitly abandons every graph mutation performed under this guard.
@@ -202,6 +217,7 @@ pub async fn acquire_ingest_revision_graph_reconcile_guard(
     sqlx::query("savepoint ingest_graph_projection").execute(&mut *transaction).await?;
     Ok(IngestRevisionGraphGuardAcquireOutcome::Acquired(IngestRevisionGraphPublicationGuard {
         transaction,
+        admission: None,
         authority,
         document_id,
     }))
@@ -500,9 +516,15 @@ pub struct RuntimeGraphRebuildGuard {
 pub enum RuntimeGraphRebuildCoordination {
     /// Do not defer lifecycle writers; concurrent changes can reject publication.
     Optimistic,
+    /// Rebuild an active library in the background. Yield to writers at publication.
+    Scheduled { deadline: chrono::DateTime<chrono::Utc> },
     /// Hold the canonical library lifecycle lock through publication or rollback.
     FenceWriters { deadline: chrono::DateTime<chrono::Utc> },
 }
+
+const LOCK_ACTIVE_LIBRARY_FOR_PUBLICATION: &str =
+    "select id from catalog_library where id = $1 and lifecycle_state = 'active'
+     for no key update nowait";
 
 // PostgreSQL enforces both pre-transaction statement waits and the full
 // transaction server-side. Each installation derives from the same absolute
@@ -511,9 +533,14 @@ pub enum RuntimeGraphRebuildCoordination {
 // disarm it before computing and installing the fresh budget in one statement.
 async fn install_rebuild_deadline(
     connection: &mut sqlx::PgConnection,
-    deadline: chrono::DateTime<chrono::Utc>,
+    policy: RuntimeGraphRebuildCoordination,
     rearm_transaction: bool,
 ) -> Result<(), sqlx::Error> {
+    let deadline = match policy {
+        RuntimeGraphRebuildCoordination::Optimistic => return Ok(()),
+        RuntimeGraphRebuildCoordination::Scheduled { deadline }
+        | RuntimeGraphRebuildCoordination::FenceWriters { deadline } => deadline,
+    };
     let (remaining, _, _) = sqlx::query_as::<_, (i64, Option<String>, Option<String>)>(
         "with disarm as materialized (
             select case when $2 then set_config('transaction_timeout', '0', false)
@@ -528,7 +555,7 @@ async fn install_rebuild_deadline(
     ).bind(deadline).bind(rearm_transaction).fetch_one(&mut *connection).await?;
     if !(1..=i64::from(i32::MAX)).contains(&remaining) {
         return Err(sqlx::Error::Protocol(
-            "writer fence deadline is expired or outside PostgreSQL timeout range".into(),
+            "graph rebuild deadline is expired or outside PostgreSQL timeout range".into(),
         ));
     }
     Ok(())
@@ -542,6 +569,23 @@ impl RuntimeGraphRebuildGuard {
     #[must_use]
     pub fn connection(&mut self) -> &mut sqlx::PgConnection {
         &mut self.connection
+    }
+
+    /// In `REPEATABLE READ` an intervening update rejects the lock with `40001`.
+    /// `NOWAIT` also yields to a writer that has not committed yet.
+    pub(crate) async fn advance_source_truth(&mut self) -> Result<(), sqlx::Error> {
+        if matches!(self.policy, RuntimeGraphRebuildCoordination::Scheduled { .. }) {
+            sqlx::query(LOCK_ACTIVE_LIBRARY_FOR_PUBLICATION)
+                .bind(self.library_id)
+                .fetch_one(&mut *self.connection)
+                .await?;
+        }
+        catalog_repository::touch_library_source_truth_version_with_executor(
+            &mut *self.connection,
+            self.library_id,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Commits rebuild data before closing the session and releasing its locks.
@@ -604,8 +648,8 @@ pub enum RuntimeGraphRebuildGuardAcquireOutcome {
 /// lock so multiple rebuild waiters cannot occupy pooled connections while
 /// waiting. It then
 /// takes the blocking graph-merge and raw-graph session locks in that fixed
-/// order before entering `REPEATABLE READ`. Optimistic callers take a library
-/// lifetime key-share lock. The explicit writer-fence policy attempts the
+/// order before entering `REPEATABLE READ`. Optimistic and scheduled rebuilds
+/// take a lifetime key-share lock. Only the explicit writer fence attempts the
 /// canonical lifecycle row lock with NOWAIT on this same connection: no
 /// library row is held while waiting for either graph lock, and contention
 /// rolls back the fresh snapshot and releases the session locks as `Busy`.
@@ -619,10 +663,6 @@ pub enum RuntimeGraphRebuildGuardAcquireOutcome {
 /// Returns any `SQLx` error raised while acquiring or closing the dedicated
 /// session, starting its transaction, locking the library row, or acquiring an
 /// advisory lock.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "guard acquisition coordinates advisory locks, timeouts, and transaction setup"
-)]
 pub async fn acquire_runtime_library_graph_rebuild_guard(
     pool: &PgPool,
     library_id: Uuid,
@@ -630,9 +670,7 @@ pub async fn acquire_runtime_library_graph_rebuild_guard(
 ) -> Result<RuntimeGraphRebuildGuardAcquireOutcome, sqlx::Error> {
     let mut connection = pool.acquire().await?;
     connection.close_on_drop();
-    if let RuntimeGraphRebuildCoordination::FenceWriters { deadline } = policy {
-        install_rebuild_deadline(&mut connection, deadline, false).await?;
-    }
+    install_rebuild_deadline(&mut connection, policy, false).await?;
     let admitted = sqlx::query_scalar::<_, bool>(
         "select pg_try_advisory_lock(
             hashtextextended('graph-rebuild-admission', 0)
@@ -645,9 +683,7 @@ pub async fn acquire_runtime_library_graph_rebuild_guard(
         return Ok(RuntimeGraphRebuildGuardAcquireOutcome::Busy);
     }
 
-    if let RuntimeGraphRebuildCoordination::FenceWriters { deadline } = policy {
-        install_rebuild_deadline(&mut connection, deadline, false).await?;
-    }
+    install_rebuild_deadline(&mut connection, policy, false).await?;
     sqlx::query(
         "select pg_advisory_lock(
             hashtextextended('graph-merge:' || $1::text, 0)
@@ -656,30 +692,25 @@ pub async fn acquire_runtime_library_graph_rebuild_guard(
     .bind(library_id.to_string())
     .execute(&mut *connection)
     .await?;
-    if let RuntimeGraphRebuildCoordination::FenceWriters { deadline } = policy {
-        install_rebuild_deadline(&mut connection, deadline, false).await?;
-    }
+    install_rebuild_deadline(&mut connection, policy, false).await?;
     sqlx::query("select pg_advisory_lock(hashtextextended($1::text, 0))")
         .bind(library_id.to_string())
         .execute(&mut *connection)
         .await?;
 
-    if let RuntimeGraphRebuildCoordination::FenceWriters { deadline } = policy {
-        install_rebuild_deadline(&mut connection, deadline, false).await?;
-    }
+    install_rebuild_deadline(&mut connection, policy, false).await?;
     let backend_pid =
         sqlx::query_scalar::<_, i32>("select pg_backend_pid()").fetch_one(&mut *connection).await?;
     sqlx::query("begin isolation level repeatable read").execute(&mut *connection).await?;
-    if let RuntimeGraphRebuildCoordination::FenceWriters { deadline } = policy {
-        install_rebuild_deadline(&mut connection, deadline, true).await?;
-    }
+    install_rebuild_deadline(&mut connection, policy, true).await?;
     let statement = match policy {
         RuntimeGraphRebuildCoordination::Optimistic => {
             "select id from catalog_library where id = $1 for key share"
         }
-        RuntimeGraphRebuildCoordination::FenceWriters { .. } => {
-            "select id from catalog_library where id = $1 and lifecycle_state = 'active' for no key update nowait"
+        RuntimeGraphRebuildCoordination::Scheduled { .. } => {
+            "select id from catalog_library where id = $1 and lifecycle_state = 'active' for key share nowait"
         }
+        RuntimeGraphRebuildCoordination::FenceWriters { .. } => LOCK_ACTIVE_LIBRARY_FOR_PUBLICATION,
     };
     let library_locked = sqlx::query_scalar::<_, Uuid>(statement)
         .bind(library_id)
@@ -722,6 +753,31 @@ pub async fn acquire_runtime_library_graph_lock(
         .execute(&mut *transaction)
         .await?;
     Ok(transaction)
+}
+
+/// Attempts to acquire the library graph publication lock without waiting.
+///
+/// Callers that already hold row locks must use this variant: blocking on the
+/// advisory lock while a competing publisher waits for those rows forms a
+/// cross-connection wait cycle that PostgreSQL cannot detect. Returning `None`
+/// lets the caller roll back and retry after the competing publication ends.
+pub async fn try_acquire_runtime_library_graph_lock(
+    pool: &PgPool,
+    library_id: Uuid,
+) -> Result<Option<Transaction<'static, Postgres>>, sqlx::Error> {
+    let mut transaction = pool.begin().await?;
+    let acquired = sqlx::query_scalar::<_, bool>(
+        "select pg_try_advisory_xact_lock(hashtextextended($1::text, 0))",
+    )
+    .bind(library_id.to_string())
+    .fetch_one(&mut *transaction)
+    .await?;
+    if acquired {
+        Ok(Some(transaction))
+    } else {
+        transaction.rollback().await?;
+        Ok(None)
+    }
 }
 
 pub enum RuntimeGraphGcQuiescenceAcquireOutcome {
@@ -929,7 +985,9 @@ mod tests {
             .await?;
         super::install_rebuild_deadline(
             &mut guarded,
-            chrono::Utc::now() + chrono::Duration::milliseconds(900),
+            super::RuntimeGraphRebuildCoordination::Scheduled {
+                deadline: chrono::Utc::now() + chrono::Duration::milliseconds(900),
+            },
             true,
         )
         .await?;

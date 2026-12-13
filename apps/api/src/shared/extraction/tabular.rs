@@ -839,6 +839,7 @@ mod tests {
                     units,
                     visual_inputs: Vec::new(),
                     warnings: Vec::new(),
+                    html: None,
                 })
             })
         })()

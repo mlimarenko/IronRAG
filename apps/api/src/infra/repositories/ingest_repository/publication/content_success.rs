@@ -199,7 +199,7 @@ pub async fn publish_content_ingest_success_revision_fenced_with_graph_guard(
         "content-ingest graph publication guard identity mismatch"
     );
     ensure_valid_content_publication_fence(input)?;
-    let mut transaction = guard.into_transaction();
+    let (mut transaction, _admission) = guard.into_transaction();
     let request = PublicationRequest::from(input);
     // The guard already holds a library KEY SHARE lifetime lock. Acquiring
     // the vector advisory lock here would invert the ordinary
@@ -371,7 +371,6 @@ pub async fn publish_content_ingest_base(
             &request,
             &job,
             input,
-            text_readable_at,
             decision.mutation_completed,
         )
         .await?;
@@ -442,7 +441,7 @@ pub async fn finalize_content_ingest_enrichment_with_graph_guard(
             && guard.document_id == input.document_id,
         "content-ingest graph publication guard identity mismatch"
     );
-    let mut transaction = guard.into_transaction();
+    let (mut transaction, _admission) = guard.into_transaction();
     let request = PublicationRequest::from(input);
     let observed_source_truth_version =
         lock_guarded_publication_source(&mut transaction, &request).await?;
@@ -533,8 +532,8 @@ async fn finalize_content_ingest_enrichment_in_transaction(
             request: &request,
             job: &job,
             completed_at: input.completed_at,
-            revision_ready_event_at: None,
             mutation_completed: false,
+            operation_status: "ready",
             attempt_degradation_code: &input.graph_state,
             terminal_stage_events: &effects.terminal_stage_events,
         },
@@ -733,6 +732,7 @@ async fn publish_visible_base_revision(
             request,
             input.completed_at,
             async_operation_id,
+            "ready",
         )
         .await?;
     }
@@ -748,7 +748,6 @@ async fn complete_withheld_base_revision(
     request: &PublicationRequest,
     job: &PublicationJobAuthorityRow,
     input: &PublishContentIngestBase,
-    text_readable_at: DateTime<Utc>,
     mutation_completed: bool,
 ) -> anyhow::Result<()> {
     complete_content_ingest_lifecycle(
@@ -757,8 +756,8 @@ async fn complete_withheld_base_revision(
             request,
             job,
             completed_at: input.completed_at,
-            revision_ready_event_at: Some(text_readable_at),
             mutation_completed,
+            operation_status: "superseded",
             attempt_degradation_code: "",
             terminal_stage_events: &[],
         },
@@ -866,6 +865,7 @@ async fn publish_content_ingest_success_in_transaction(
     );
     if decision.publicly_visible {
         publish_visible_success_revision(&mut transaction, &request, effects).await?;
+        enqueue_revision_ready_event(&mut transaction, &request, input.completed_at).await?;
     }
 
     let mutation_completed = decision.mutation_completed;
@@ -876,8 +876,8 @@ async fn publish_content_ingest_success_in_transaction(
             request: &request,
             job: &job,
             completed_at: input.completed_at,
-            revision_ready_event_at: Some(input.completed_at),
             mutation_completed,
+            operation_status: if publicly_visible { "ready" } else { "superseded" },
             attempt_degradation_code: &input.graph_state,
             terminal_stage_events: &effects.terminal_stage_events,
         },
@@ -1367,19 +1367,14 @@ struct ContentIngestLifecycleCompletion<'a> {
     request: &'a PublicationRequest,
     job: &'a PublicationJobAuthorityRow,
     completed_at: DateTime<Utc>,
-    /// Timestamp of the revision-ready lifecycle event, or `None` when the event
-    /// was already emitted by the step that published the revision. It is the
-    /// revision's readable timestamp so a resumed attempt re-emits an identical
-    /// event instead of a conflicting one.
-    revision_ready_event_at: Option<DateTime<Utc>>,
     mutation_completed: bool,
+    operation_status: &'a str,
     attempt_degradation_code: &'a str,
     terminal_stage_events: &'a [NewIngestStageEvent],
 }
 
-/// Completes the publication attempt and the leased job, transitions the linked
-/// async operation, and emits the revision-ready lifecycle event. It never writes
-/// the document head: the head belongs to publication, not to completion.
+/// Completes the attempt, leased job and linked operation. Only publication
+/// changes the document head or emits `revision.ready`.
 async fn complete_content_ingest_lifecycle(
     transaction: &mut Transaction<'_, Postgres>,
     completion: ContentIngestLifecycleCompletion<'_>,
@@ -1388,8 +1383,8 @@ async fn complete_content_ingest_lifecycle(
         request,
         job,
         completed_at,
-        revision_ready_event_at,
         mutation_completed,
+        operation_status,
         attempt_degradation_code,
         terminal_stage_events,
     } = completion;
@@ -1442,12 +1437,14 @@ async fn complete_content_ingest_lifecycle(
     anyhow::ensure!(job_update.rows_affected() == 1, "publication job lost its lease");
 
     if mutation_completed && let Some(async_operation_id) = job.async_operation_id {
-        complete_content_mutation_operation(transaction, request, completed_at, async_operation_id)
-            .await?;
-    }
-
-    if let Some(event_occurred_at) = revision_ready_event_at {
-        enqueue_revision_ready_event(transaction, request, event_occurred_at).await?;
+        complete_content_mutation_operation(
+            transaction,
+            request,
+            completed_at,
+            async_operation_id,
+            operation_status,
+        )
+        .await?;
     }
 
     Ok(())
@@ -1487,20 +1484,19 @@ async fn enqueue_revision_ready_event(
 /// completed its aggregate mutation. The exact operation identity row must
 /// exist and still be owned by the publication's mutation.
 ///
-/// The write is an idempotent ready transition, not a one-shot claim: repeating
-/// it sets the same identity row back to `ready`, so a resumed base publication
-/// never fails because the operation is already complete.
+/// The transition is idempotent: a resumed publication writes the same outcome.
 async fn complete_content_mutation_operation(
     transaction: &mut Transaction<'_, Postgres>,
     request: &PublicationRequest,
     completed_at: DateTime<Utc>,
     async_operation_id: Uuid,
+    status: &str,
 ) -> anyhow::Result<()> {
     let operation = sqlx::query(
         "update ops_async_operation
-             set status = 'ready',
+             set status = $6::ops_async_operation_status,
                  completed_at = $2,
-                 failure_code = null
+                 failure_code = case when $6 = 'superseded' then 'publication_withheld' else null end
              where id = $1
                and workspace_id = $3
                and library_id = $4
@@ -1512,6 +1508,7 @@ async fn complete_content_mutation_operation(
     .bind(request.workspace_id)
     .bind(request.library_id)
     .bind(request.mutation_id)
+    .bind(status)
     .execute(&mut **transaction)
     .await
     .context("complete linked content-mutation async operation")?;

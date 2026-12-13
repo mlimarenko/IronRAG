@@ -79,7 +79,7 @@ pub async fn list_library_documents_needing_graph_reextract_for_version(
     limit: i64,
 ) -> Result<Vec<(Uuid, Uuid, Uuid)>, sqlx::Error> {
     let query = graph_reextract_candidates_query(selection_mode);
-    let mut transaction = begin_reextract_timeout_tx(pool).await?;
+    let mut transaction = begin_reextract_read_tx(pool).await?;
     // The durable terminal-failure history is scoped to the calling path's own
     // repair priority: automatic projection repair counts priority-250 jobs,
     // explicit version recovery counts priority-200 jobs. The ceiling and
@@ -115,7 +115,7 @@ pub async fn get_library_graph_reextract_progress(
     extraction_version: &str,
 ) -> Result<GraphReextractProgressRow, sqlx::Error> {
     let query = graph_reextract_progress_query();
-    let mut transaction = begin_reextract_timeout_tx(pool).await?;
+    let mut transaction = begin_reextract_read_tx(pool).await?;
     let row = sqlx::query_as::<_, GraphReextractProgressRow>(sqlx::AssertSqlSafe(&*query))
         .bind(library_id)
         .bind(extraction_version)
@@ -178,12 +178,24 @@ fn parse_graph_contribution_count(value: Option<&str>) -> Option<usize> {
     value?.parse().ok()
 }
 
-async fn begin_reextract_timeout_tx(
-    pool: &PgPool,
-) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
+/// Opens the transaction shared by the re-extract read queries.
+///
+/// Both queries aggregate one whole library, and the planner estimates their
+/// `ready_documents`/`latest_current_completion` CTEs at one row because the
+/// `content_current_revision` view carries jsonb predicates it cannot
+/// estimate. With that estimate it picks a nested loop and rescans every
+/// completion row for every document: on a 17k-document library the progress
+/// query took 75 s and the candidate query 100 s, over the 60 s statement
+/// timeout. Hash joins are the correct shape for these library-wide reads, so
+/// the transaction disables nested loops; the same statements then take
+/// 0.4-0.6 s on that library (and tens of milliseconds more on small ones).
+async fn begin_reextract_read_tx(pool: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
     let mut transaction = pool.begin().await?;
     sqlx::query("select set_config('statement_timeout', $1, true)")
         .bind(format!("{GRAPH_REEXTRACT_STATEMENT_TIMEOUT_MS}ms"))
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("select set_config('enable_nestloop', 'off', true)")
         .execute(&mut *transaction)
         .await?;
     Ok(transaction)

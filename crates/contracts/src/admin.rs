@@ -7,19 +7,19 @@ use crate::ai::AiBindingPurpose;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
-/// Billing coverage rendered for an administration library row.
+/// How much of the library's usage has a confirmed price.
 pub enum AdminLibraryCostCoverage {
     /// Every provider call is priced.
     Complete,
-    /// Some provider calls are not priced.
+    /// Confirmed charges give a positive lower bound.
     Partial,
-    /// No provider call has a configured price.
+    /// Some costs are unresolved and no positive amount is confirmed.
     Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// Workspace identity rendered beside an administration library row.
+/// Workspace that owns the library.
 pub struct AdminLibraryWorkspaceSummary {
     /// Workspace identifier.
     pub id: Uuid,
@@ -31,7 +31,7 @@ pub struct AdminLibraryWorkspaceSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// Ingestion binding state rendered for an administration library row.
+/// Model bindings needed to ingest documents.
 pub struct AdminLibraryIngestionReadiness {
     /// Whether every ingestion binding required by the library is available.
     pub ready: bool,
@@ -41,44 +41,40 @@ pub struct AdminLibraryIngestionReadiness {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// Billed usage rendered for one administration library row.
+/// Recorded provider calls and confirmed charges.
 pub struct AdminLibraryCostSummary {
-    /// Decimal cost encoded as a string to preserve precision.
-    pub total_cost: String,
-    /// ISO currency code shared by the priced calls.
-    pub currency_code: String,
-    /// Documents represented by the billing rollup.
+    /// Unrounded decimal string, or `null` when coverage is `unknown`.
+    pub total_cost: Option<String>,
+    /// Currency code, or `null` if there is no confirmed amount.
+    pub currency_code: Option<String>,
+    /// Documents with recorded usage, including those since deleted.
     pub document_count: i64,
-    /// Provider calls represented by the billing rollup.
+    /// Completed calls, including ones with incomplete charges.
     pub provider_call_count: i64,
-    /// Provider calls for which no price was configured.
+    /// Calls with incomplete charges or usage, including unresolved attempts.
     pub unpriced_provider_call_count: i64,
     /// Whether the reported total covers all provider calls.
     pub cost_coverage: AdminLibraryCostCoverage,
 }
 
-/// Displayed cost identity shared by cells, facets, filters, search and sorting.
-///
-/// `amount` is the rounded display decimal (two fraction digits by default),
-/// kept as source text
-/// so no float ever touches it, and `currency_code` scopes it so an amount never
-/// silently matches another currency's row.
+/// The library list displays and filters by the rounded `amount` and
+/// `currencyCode`. Use `costSummary.totalCost` for the unrounded amount.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminLibraryCostValue {
-    /// Rounded display amount, exact decimal source string.
+    /// Rounded amount as a decimal string.
     pub amount: String,
-    /// ISO 4217 code of the single currency the amount is denominated in.
+    /// ISO 4217 currency code.
     pub currency_code: String,
     /// Whether the amount covers all provider calls.
     pub coverage: AdminLibraryCostCoverage,
-    /// Provider calls for which no price was configured.
+    /// Calls with incomplete charges or usage, including unresolved attempts.
     pub unpriced_call_count: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// Narrow library row rendered by the administration list.
+/// Library status, current document count and recorded usage.
 pub struct AdminLibraryListItem {
     /// Library identifier.
     pub id: Uuid,
@@ -94,12 +90,13 @@ pub struct AdminLibraryListItem {
     pub workspace: AdminLibraryWorkspaceSummary,
     /// Ingestion readiness shown by the list and filters.
     pub ingestion_readiness: AdminLibraryIngestionReadiness,
-    /// Ingest jobs waiting in this library's queue (`queue_state = 'queued'`).
+    /// Current, non-deleted documents in all processing states, including those without usage.
+    pub document_count: i64,
+    /// Ingest jobs in the `queued` state.
     pub queued_job_count: i64,
-    /// Cost summary when the billing rollup is readable and uses one currency.
+    /// `null` if totals are out of date, currencies differ or no calls were recorded.
     pub cost_summary: Option<AdminLibraryCostSummary>,
-    /// Canonical cost projection for the grid; null when the rollup is blocked,
-    /// mixes currencies, or is completely unpriced (the cell's unknown label).
+    /// Rounded cost for display and filtering. Omitted when no amount is available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_value: Option<AdminLibraryCostValue>,
 }
@@ -118,7 +115,7 @@ pub struct AdminLibraryFacets {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// Bounded administration library page.
+/// One page of libraries with totals for all matching libraries.
 pub struct AdminLibraryPageResponse {
     /// Rows in the requested page.
     pub items: Vec<AdminLibraryListItem>,
@@ -126,13 +123,11 @@ pub struct AdminLibraryPageResponse {
     pub total_count: i64,
     /// Counts for the current server-side filter set.
     pub facets: AdminLibraryFacets,
-    /// Aggregate billed usage for the filtered result when it is safe to report.
+    /// Usage across all matching libraries, not just this page.
     pub aggregate_cost_summary: Option<AdminLibraryCostSummary>,
 }
 
-/// Columns the administration library grid can sort, filter and facet on. Ids
-/// are the server's own vocabulary: the grid column id, the sort key and the
-/// facet column all agree on one name.
+/// Column names for sorting, filtering and listing filter values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AdminLibraryFacetColumn {
@@ -140,7 +135,7 @@ pub enum AdminLibraryFacetColumn {
     Library,
     /// Owning workspace display name.
     Workspace,
-    /// Documents represented by the billing rollup.
+    /// Current, non-deleted documents.
     Documents,
     /// Queued ingest jobs.
     Queue,
@@ -156,12 +151,8 @@ pub enum AdminLibraryFacetColumn {
 
 /// Multi-value filters for each library grid column.
 ///
-/// A nullable array per column: an absent key, whole-key `null` or `[]` means
-/// "no constraint"; a `null` element
-/// selects the column's own NULL bucket; several values are OR within the column
-/// and AND across columns. Values are the canonical displayed values, so a
-/// decimal cost keeps its source text and a blocked cost's documents/calls stay
-/// a real NULL rather than a fabricated zero.
+/// An absent key, `null` or `[]` leaves a column unrestricted. A `null` element
+/// selects unavailable values. Values within a column use OR; columns use AND.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdminLibraryColumnFilters {
@@ -169,13 +160,13 @@ pub struct AdminLibraryColumnFilters {
     pub library: Option<Vec<Option<String>>>,
     /// Workspace display names.
     pub workspace: Option<Vec<Option<String>>>,
-    /// Billed document counts; `null` is the blocked-rollup bucket.
+    /// Current document counts. An empty library has zero documents.
     pub documents: Option<Vec<Option<i64>>>,
     /// Queued ingest job counts.
     pub queue: Option<Vec<Option<i64>>>,
     /// Billed cost values as `{amount, currencyCode, coverage, unpricedCallCount}`.
     pub cost: Option<Vec<Option<AdminLibraryCostValue>>>,
-    /// Billed provider call counts; `null` is the blocked-rollup bucket.
+    /// Completed provider calls. Use `[null]` to select unavailable counts.
     pub calls: Option<Vec<Option<i64>>>,
     /// Ingestion readiness booleans.
     pub readiness: Option<Vec<Option<bool>>>,
@@ -198,14 +189,8 @@ pub struct AdminLibraryCostSearch {
     pub unpriced_call_count: Option<i64>,
 }
 
-/// Typed alternatives to literal whole-table search.
-///
-/// Hints derived from the term the operator typed: the canonical numbers a
-/// formatted documents/queue/calls
-/// label spells, the canonical rounded decimals a cost label carries, whether
-/// the term names the unavailable/unknown label, and the readiness / lifecycle
-/// values whose localized label matches. Each present group is an OR
-/// alternative to the literal text search, never a lexicon.
+/// Numeric values and localized labels that match a library search term.
+/// A row matches if it satisfies the literal search or any supplied hint.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdminLibrarySearchHints {
@@ -223,15 +208,9 @@ pub struct AdminLibrarySearchHints {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// One distinct facet value with its row count.
-///
-/// Exactly the typed slots the column owns are present: `text` for
-/// library/workspace/lifecycle, `number`
-/// for documents/queue/calls, and `decimal` + `currencyCode` + `coverage` +
-/// `unpricedCallCount` for cost. `flag` is readiness. The
-/// column's NULL bucket carries none of them.
+/// One distinct value and its row count. A missing value has only `count`.
 pub struct AdminLibraryFacetValue {
-    /// Libraries carrying this value within the self-excluded filter set.
+    /// Matching libraries after excluding this column's filter.
     pub count: i64,
     /// A text value (library, workspace, lifecycle).
     #[serde(skip_serializing_if = "Option::is_none")]

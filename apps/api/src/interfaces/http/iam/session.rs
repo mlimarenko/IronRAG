@@ -150,6 +150,10 @@ fn session_login_audit_command(
     }
 }
 
+/// Resolve the browser session context.
+///
+/// Reports whether setup, sign-in or an authenticated session applies.
+/// Only a browser session cookie identifies the signed-in user.
 #[utoipa::path(
     get,
     path = "/v1/iam/context",
@@ -158,7 +162,7 @@ fn session_login_audit_command(
     security(),
     params(SessionContextQuery),
     responses(
-        (status = 200, description = "Composite session view (mode + session + me + shell bootstrap + bootstrap status). Always 200 — the UI shell calls this on every navigation.", body = ironrag_contracts::auth::SessionResolveResponse),
+        (status = 200, description = "Setup status and session context, including the current user when signed in", body = ironrag_contracts::auth::SessionResolveResponse),
     ),
 )]
 #[tracing::instrument(level = "info", name = "http.resolve_session", skip_all)]
@@ -241,6 +245,10 @@ pub async fn resolve_session(
     }
 }
 
+/// Get the bootstrap status.
+///
+/// Check whether the first administrator still needs to be created and
+/// whether OIDC sign-in is available. No sign-in is required.
 #[utoipa::path(
     get,
     path = "/v1/iam/bootstrap",
@@ -283,6 +291,10 @@ fn created_session_response(
     )
 }
 
+/// Set up the first administrator.
+///
+/// Setup is available only before the first administrator is configured.
+/// The `201` response starts a browser session and sets its cookie.
 #[utoipa::path(
     post,
     path = "/v1/iam/bootstrap",
@@ -373,6 +385,10 @@ pub async fn setup_bootstrap_admin(
     Ok(created_session_response(response_headers, outcome))
 }
 
+/// Start a browser session.
+///
+/// A successful password sign-in sets the session cookie. If the server
+/// returns `429`, respect `Retry-After` before trying again.
 #[utoipa::path(
     post,
     path = "/v1/iam/sessions",
@@ -381,7 +397,7 @@ pub async fn setup_bootstrap_admin(
     security(),
     request_body = LoginSessionRequest,
     responses(
-        (status = 200, description = "Login succeeded; sets the UI session cookie", body = SessionResponse),
+        (status = 201, description = "Login succeeded; sets the UI session cookie", body = SessionResponse),
         (status = 401, description = "Invalid credentials"),
         (status = 429, description = "Rate limited by login, by source, or by concurrent verification admission; retry after the given `Retry-After` interval"),
     ),
@@ -430,6 +446,10 @@ pub(crate) async fn login_session(
     Ok(created_session_response(response_headers, outcome))
 }
 
+/// Get the current browser session.
+///
+/// Use the browser cookie to retrieve the session ID, expiry and user.
+/// A bearer token cannot identify a browser session.
 #[utoipa::path(
     get,
     path = "/v1/iam/session",
@@ -449,13 +469,16 @@ pub async fn get_session(
     Ok(Json(map_contract_session_response(session)))
 }
 
+/// End the current browser session.
+///
+/// Revokes the session and clears its cookie. The `204` response has no body.
 #[utoipa::path(
     delete,
     path = "/v1/iam/session",
     tag = "iam",
     operation_id = "deleteIamSession",
     responses(
-        (status = 200, description = "Session revoked; clears the session cookie"),
+        (status = 204, description = "Session revoked; clears the session cookie"),
         (status = 401, description = "Caller is not authenticated"),
     ),
 )]

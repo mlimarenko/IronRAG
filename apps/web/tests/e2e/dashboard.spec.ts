@@ -1,7 +1,160 @@
 import { expect, test } from '@playwright/test'
 
+import { catalogLibrary } from '../../src/shared/api/mocks/fixtures/catalog-library'
+import { shellViewerFixture } from '../../src/shared/api/mocks/fixtures/iam-session-resolve'
 import opsLibraryDashboard from '../../src/shared/api/mocks/fixtures/ops-library-dashboard'
 import { loadDocumentGrid, openMockedApp, watchBrowserIssues } from './mock-app'
+
+const dashboardRequest = '**/v1/ops/libraries/*/dashboard'
+
+for (const { status, locale, theme, width, title, refresh, afterFirstRead } of [
+  {
+    status: 401,
+    locale: 'ru',
+    theme: 'dark',
+    width: 320,
+    title: 'Нет доступа к сводке',
+    refresh: 'Обновить',
+    afterFirstRead: false,
+  },
+  {
+    status: 403,
+    locale: 'en',
+    theme: 'light',
+    width: 1440,
+    title: 'You don’t have access to this dashboard',
+    refresh: 'Refresh',
+    afterFirstRead: true,
+  },
+] as const) {
+  test(`dashboard stops automatic requests after ${status}`, async ({ page }, testInfo) => {
+    const libraryId = 'library-demo-1'
+    const deniedPath = `/v1/ops/libraries/${libraryId}/dashboard`
+    const errors: string[] = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    page.on('console', (message) => {
+      if (
+        message.type() === 'error' &&
+        !(
+          message.location().url.endsWith(deniedPath) &&
+          message.text().includes(`status of ${status}`)
+        )
+      )
+        errors.push(message.text())
+    })
+    await page.setViewportSize({ width, height: 844 })
+    await page.addInitScript(
+      ({ locale, theme }) => {
+        localStorage.setItem('ironrag.v1.locale', locale)
+        localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
+      },
+      { locale, theme },
+    )
+    const deniedResponse = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === deniedPath && res.status() === status,
+    )
+    await openMockedApp(page, '/dashboard', {
+      authenticated: true,
+      telemetryConsent: 'denied',
+      viewer: { ...shellViewerFixture, role: 'viewer', isAdmin: false, accessLabel: 'Viewer' },
+      dashboardDenial: { libraryId, status, afterFirstRead },
+      libraries: ['Default Library', 'Other Library'].map((displayName, index) =>
+        catalogLibrary({
+          id: `library-demo-${index + 1}`,
+          displayName,
+          workspaceId: 'workspace-alpha',
+          slug: `library-${index}`,
+        }),
+      ),
+    })
+
+    const main = page.getByRole('main')
+    if (afterFirstRead)
+      await expect(main.getByRole('button', { name: /^Answer-ready/ })).toBeVisible()
+    await deniedResponse
+    const notice = main.getByText(title, { exact: true })
+    await expect(notice).toBeVisible()
+
+    const repeated = page.waitForRequest(dashboardRequest, { timeout: 5_500 })
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'))
+      window.dispatchEvent(new Event('online'))
+    })
+    await expect(repeated).rejects.toThrow(/Timeout/)
+    await expect(notice).toBeVisible()
+    await expect(main.getByRole('alert')).toHaveCount(0)
+    await expect(main.locator('.dashboard-distribution-trigger')).toHaveCount(0)
+    await expect(main.getByRole('button', { name: refresh, exact: true })).toHaveCount(0)
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await page.screenshot({ path: testInfo.outputPath(`dashboard-denied-${status}.png`) })
+
+    if (afterFirstRead) {
+      await page
+        .getByRole('banner')
+        .getByRole('button', { name: /Default Library$/ })
+        .click()
+      await page
+        .getByRole('dialog')
+        .getByRole('option', { name: 'Other Library', exact: true })
+        .click()
+      await expect(main.getByRole('heading', { name: 'Other Library', level: 1 })).toBeVisible()
+      await expect(main.getByRole('button', { name: /^Answer-ready/ })).toBeVisible()
+      await expect(notice).toHaveCount(0)
+    }
+    const ask = main.getByRole('link', {
+      name: locale === 'ru' ? 'Задать вопрос' : 'Ask a question',
+    })
+    await ask.focus()
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(/\/assistant$/)
+    expect(errors).toEqual([])
+  })
+}
+
+test('dashboard polls only when visible and does not overlap a slow response', async ({ page }) => {
+  const issues = watchBrowserIssues(page, { readOnly: true })
+  await openMockedApp(page, '/dashboard', {
+    authenticated: true,
+    telemetryConsent: 'denied',
+    dashboardPollDelayMs: 4_000,
+  })
+  await expect(page.getByRole('button', { name: /^Answer-ready/ })).toBeVisible()
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await expect(page.waitForRequest(dashboardRequest, { timeout: 3_000 })).rejects.toThrow(/Timeout/)
+
+  const resumed = page.waitForRequest(dashboardRequest)
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document, 'visibilityState')
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  const slowPoll = await resumed
+  await expect(page.waitForRequest(dashboardRequest, { timeout: 3_000 })).rejects.toThrow(/Timeout/)
+  expect((await slowPoll.response())?.status()).toBe(200)
+  await issues.assertClean()
+})
+
+test('idle dashboard does not refetch the summary on every paint', async ({ page }) => {
+  const requests: string[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.startsWith('/v1/ops/libraries/') && url.pathname.endsWith('/dashboard')) {
+      requests.push(request.url())
+    }
+  })
+  await openMockedApp(page, '/dashboard', {
+    authenticated: true,
+    telemetryConsent: 'denied',
+  })
+  await expect(page.getByRole('button', { name: /^Answer-ready/ })).toBeVisible()
+  const initial = requests.length
+  await page.waitForTimeout(3_500)
+  expect(requests.length - initial).toBe(0)
+})
 
 // Independent page fixtures must not share one browser deadline or mock state.
 for (const locale of ['en', 'ru']) {
@@ -16,16 +169,7 @@ for (const locale of ['en', 'ru']) {
           test(`indexing notices keep explanation and action readable for ${bucket} ${empty ? 'empty' : 'populated'} in ${locale} ${theme} at ${width}px`, async ({
             page,
           }, testInfo) => {
-            const issues = watchBrowserIssues(page)
-            const writes: string[] = []
-            page.on('request', (request) => {
-              if (
-                new URL(request.url()).pathname.startsWith('/v1/') &&
-                request.method() !== 'GET'
-              ) {
-                writes.push(request.method())
-              }
-            })
+            const issues = watchBrowserIssues(page, { readOnly: true })
             await page.setViewportSize({ width, height: 844 })
             // The stored choice must win over the system colour scheme.
             await page.emulateMedia({ colorScheme: theme === 'dark' ? 'light' : 'dark' })
@@ -42,6 +186,7 @@ for (const locale of ['en', 'ru']) {
               (path) =>
                 openMockedApp(page, path, {
                   authenticated: true,
+                  telemetryConsent: 'denied',
                   documents: {
                     ...(empty ? { items: [] } : {}),
                     document: {
@@ -58,18 +203,20 @@ for (const locale of ['en', 'ru']) {
               indexing,
             )
             await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
-            const notice = page.getByRole('note')
+            const panel = page.getByRole('tabpanel')
+            const notice = panel.getByRole(empty ? 'status' : 'note')
             await expect(notice).toBeVisible()
             if (empty) {
-              await expect(page.getByRole('table')).toHaveAttribute('aria-busy', 'false')
-              await expect(page.locator('.data-grid__state[role="status"]')).toBeVisible()
+              await expect(panel.getByRole('table')).toHaveCount(0)
+              await expect(panel.getByRole('note')).toHaveCount(0)
+              await expect(notice.locator('strong')).not.toBeEmpty()
+            } else {
+              await expect(panel.getByRole('table')).toBeVisible()
+              const body = notice.locator('.documents-filter-notice__body')
+              await expect(body).toBeVisible()
+              expect((await body.boundingBox())!.width).toBeGreaterThan(180)
             }
-            await expect(page.locator('tbody tr[data-row-id]')).toHaveCount(empty ? 0 : 1)
-            const body = notice.locator('.documents-filter-notice__body')
-            await expect(body).toBeVisible()
-            const bounds = await body.boundingBox()
-            expect(bounds).not.toBeNull()
-            expect(bounds!.width).toBeGreaterThan(180)
+            await expect(page.locator('tbody').getByRole('checkbox')).toHaveCount(empty ? 0 : 1)
             const noticeBounds = await notice.boundingBox()
             expect(noticeBounds!.height).toBeLessThan(500)
             for (const part of await notice.locator('strong, p, small, button').all()) {
@@ -78,21 +225,44 @@ for (const locale of ['en', 'ru']) {
               expect(box!.x + box!.width).toBeLessThanOrEqual(width)
             }
             if (!empty && bucket !== 'graphready') {
-              const select = notice.getByRole('button')
+              const select = notice.getByRole('button', {
+                name: locale === 'ru' ? /для повторной обработки/ : /to reprocess/,
+              })
               await select.focus()
               await page.keyboard.press('Enter')
               await expect(page.locator('.bulk-bar')).toBeVisible()
             } else {
-              await expect(notice.getByRole('button')).toHaveCount(0)
+              await expect(notice.getByRole('button')).toHaveCount(1)
             }
             expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
             await notice.screenshot({
               path: testInfo.outputPath(`${bucket}-${empty ? 'empty' : 'select'}.png`),
             })
-            if (bucket === 'vectorgap' && empty) {
-              await page.screenshot({ path: testInfo.outputPath('notice-viewport.png') })
+            if (width === 390 && bucket === 'vectorgap' && locale === 'ru') {
+              await page.setViewportSize({ width: 320, height: 844 })
+              await page.evaluate(() => {
+                document.documentElement.style.fontSize = '200%'
+              })
+              await notice.screenshot({ path: testInfo.outputPath('notice-320-200.png') })
+              for (const control of await notice.getByRole('button').all()) {
+                expect(await control.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(
+                  true,
+                )
+              }
+              expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
             }
-            expect(writes).toEqual([])
+            if (empty) {
+              if (bucket === 'vectorgap')
+                await page.screenshot({ path: testInfo.outputPath('notice-viewport.png') })
+              const clear = notice.getByRole('button', {
+                name: locale === 'ru' ? 'Снять фильтр по индексу' : 'Clear indexing filter',
+              })
+              await clear.focus()
+              await page.keyboard.press('Enter')
+              await expect(clear).toHaveCount(0)
+              await expect(page).not.toHaveURL(/[?&]status=/)
+              await expect(panel).toBeFocused()
+            }
             await issues.assertClean()
           })
         }
@@ -101,7 +271,7 @@ for (const locale of ['en', 'ru']) {
   }
 }
 
-test('renders 63% readiness for 43 of 68 documents even with complete relationships', async ({
+test('separates document and graph totals with accessible breakdowns', async ({
   page,
 }, testInfo) => {
   const issues = watchBrowserIssues(page)
@@ -115,6 +285,7 @@ test('renders 63% readiness for 43 of 68 documents even with complete relationsh
       processing: 8,
       queued: 17,
       ready: 43,
+      readable: 43,
       total: 68,
     },
     attention: [],
@@ -124,42 +295,40 @@ test('renders 63% readiness for 43 of 68 documents even with complete relationsh
 
   await openMockedApp(page, '/dashboard', { authenticated: true, dashboard })
 
-  const donut = page.getByRole('progressbar', {
-    name: 'Share of all library documents ready for answers',
-  })
-  await expect(donut).toBeVisible()
-  await expect(donut).toHaveAttribute('aria-valuemin', '0')
-  await expect(donut).toHaveAttribute('aria-valuemax', '100')
-  await expect(donut).toHaveAttribute('aria-valuenow', '63')
-  await expect(donut).toHaveAttribute('aria-valuetext', 'Documents ready for answers: 43 of 68')
-  await expect(donut).toContainText('63%')
-  await expect(page.locator('.coverage-panel .badge')).toHaveText(
-    'Ready documents have relationships',
+  const ready = page.getByRole('button', { name: 'Answer-ready 43 of 68' })
+  const graph = page.getByRole('button', { name: 'Graph-ready 43 of 43' })
+  await expect(graph).toBeVisible()
+  const track = ready.locator('.dashboard-distribution-track')
+  const first = track.locator('[data-status="ready"]')
+  expect((await first.boundingBox())!.width / (await track.boundingBox())!.width).toBeCloseTo(
+    43 / 68,
+    3,
   )
-  await expect(
-    page.getByRole('progressbar', { name: 'With fact relationships', exact: true }),
-  ).toHaveAttribute('aria-valuenow', '63')
-
-  const visual = await donut.evaluate((element) => {
-    const inline = element as HTMLElement
-    return {
-      coverage: inline.style.getPropertyValue('--coverage-percent'),
-      backgroundImage: getComputedStyle(element).backgroundImage,
-    }
-  })
-  expect(visual.coverage).toBe('63%')
-  expect(visual.backgroundImage).toContain('conic-gradient')
-  const stops = visual.backgroundImage.match(
-    /^conic-gradient\((.+?) 0deg, \1 63%, (.+?) 63%, \2 100%\)$/u,
-  )
-  expect(stops).not.toBeNull()
-  expect(stops?.[1]).not.toBe(stops?.[2])
+  await first.hover()
+  await expect(page.getByRole('tooltip')).toContainText('Ready for answers: 43 (63.2%)')
+  await track.locator('[data-status="queued"]').hover()
+  await expect(page.getByRole('tooltip')).toContainText('17 (25%)')
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('tooltip')).toHaveCount(0)
+  await ready.focus()
+  await page.keyboard.press('Enter')
+  const details = page.getByRole('dialog', { name: 'Answer-ready' })
+  await expect(details.getByRole('link').first()).toBeFocused()
+  await expect(details.getByRole('link').first()).toHaveAttribute('href', '/documents?status=ready')
+  await page.keyboard.press('Escape')
+  await expect(ready).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(graph).toBeFocused()
+  await page.keyboard.press('Space')
+  await expect(page.getByRole('dialog').getByRole('link')).toContainText('100%')
+  await page.keyboard.press('Escape')
+  await expect(graph).toBeFocused()
+  await expect(page.getByRole('tooltip')).toHaveCount(0)
   await page
     .locator('.coverage-panel')
     .screenshot({ path: testInfo.outputPath('readiness-desktop.png') })
   await page.setViewportSize({ width: 390, height: 844 })
-  await expect(donut).toBeVisible()
-  await expect(page.locator('.coverage-panel .badge')).toBeVisible()
+  await expect(ready).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await page
     .locator('.coverage-panel')
@@ -171,12 +340,8 @@ test('renders 63% readiness for 43 of 68 documents even with complete relationsh
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.reload()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
-  const russianRing = page.getByRole('progressbar', {
-    name: 'Доля готовых к ответам документов во всей библиотеке',
-  })
-  await expect(russianRing).toHaveAttribute('aria-valuenow', '63')
-  await expect(russianRing).toHaveAttribute('aria-valuetext', 'Готовых документов: 43 из 68')
-  await expect(page.locator('.coverage-panel .badge')).toHaveText('Связи у готовых документов')
+  await expect(page.getByRole('button', { name: 'К ответам 43 из 68' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'К графу 43 из 43' })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await page
     .locator('.coverage-panel')
@@ -185,7 +350,48 @@ test('renders 63% readiness for 43 of 68 documents even with complete relationsh
   await page
     .locator('.coverage-panel')
     .screenshot({ path: testInfo.outputPath('readiness-desktop-ru-dark.png') })
+  await page.setViewportSize({ width: 320, height: 844 })
+  await page.addStyleTag({ content: 'html { font-size: 200% }' })
+  await page.getByRole('button', { name: 'К ответам 43 из 68' }).click()
+  const breakdown = page.getByRole('dialog', { name: 'К ответам' })
+  await expect(breakdown.getByRole('link').first()).toBeFocused()
+  await expect(breakdown.getByRole('link').first()).toBeInViewport({ ratio: 1 })
+  await breakdown.screenshot({ path: testInfo.outputPath('readiness-large-text.png') })
+  for (const element of [breakdown, page.locator('.coverage-panel'), page.locator('main')]) {
+    expect(await element.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  }
+  await page.keyboard.press('Escape')
   await issues.assertClean()
+})
+
+test('distinguishes the covered share from the remainder in forced colors', async ({
+  page,
+}, testInfo) => {
+  await openMockedApp(page, '/dashboard', { authenticated: true })
+  const panel = page.locator('.coverage-panel')
+  const tracks = panel.locator('.dashboard-distribution-track')
+  await expect(tracks).toHaveCount(2)
+  for (const [width, colorScheme] of [
+    [320, 'dark'],
+    [1440, 'light'],
+  ] as const) {
+    await page.setViewportSize({ width, height: 844 })
+    await page.emulateMedia({ forcedColors: 'active', colorScheme })
+    for (const track of await tracks.all()) {
+      const [covered, ...rest] = await track.locator('> span').evaluateAll((segments) =>
+        segments.map((segment) => {
+          const style = getComputedStyle(segment)
+          return { fill: style.backgroundColor, outline: style.outlineStyle }
+        }),
+      )
+      expect(rest.length).toBeGreaterThan(0)
+      for (const segment of rest) {
+        expect(segment.fill).not.toBe(covered!.fill)
+        expect(segment.outline).not.toBe('none')
+      }
+    }
+    await panel.screenshot({ path: testInfo.outputPath(`readiness-forced-${width}.png`) })
+  }
 })
 
 test('explains memory readiness in everyday language and keeps technical terms optional', async ({
@@ -201,13 +407,13 @@ test('explains memory readiness in everyday language and keeps technical terms o
   // The sidebar entry carries the same wording now, so this has to name the
   // header specifically rather than match "Dashboard" anywhere on screen.
   await expect(page.locator('.page-header .eyebrow')).toHaveText('Dashboard')
-  await expect(page.getByRole('heading', { name: 'Document readiness' })).toBeVisible()
-  await expect(readinessPanel.getByRole('link', { name: /^Ready for answers/ })).toBeVisible()
-  await expect(
-    readinessPanel.getByText('Without fact relationships', { exact: true }),
-  ).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Readiness' })).toBeVisible()
+  await expect(readinessPanel.getByRole('button', { name: /^Answer-ready/ })).toBeVisible()
+  await expect(readinessPanel.getByRole('button', { name: 'Graph-ready 1 of 2' })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Notices' })).toBeVisible()
-  await expect(statusPanel.getByRole('heading', { name: 'Need attention' })).toBeVisible()
+  await expect(
+    statusPanel.getByRole('link', { name: /Documents with incomplete graph coverage: 1/ }),
+  ).toHaveAttribute('href', '/documents?status=graphgap')
   await expect(
     statusPanel.getByText('Some documents were not added', { exact: true }),
   ).toBeVisible()
@@ -220,14 +426,12 @@ test('explains memory readiness in everyday language and keeps technical terms o
   expect(new Set(noticeTitles).size).toBe(noticeTitles.length)
 
   const technicalSummary = readinessPanel.getByText('Technical details', { exact: true })
-  const technicalStatus = readinessPanel.getByText('Graph state', {
-    exact: true,
-  })
+  const technicalStat = readinessPanel.getByText('Objects and concepts', { exact: true })
   await expect(technicalSummary).toBeVisible()
-  await expect(technicalStatus).toBeHidden()
+  await expect(technicalStat).toBeHidden()
 
   await technicalSummary.click()
-  await expect(technicalStatus).toBeVisible()
+  await expect(technicalStat).toBeVisible()
   await issues.assertClean()
 })
 
@@ -258,31 +462,84 @@ test('boots an authenticated shell and navigates without browser or API errors',
   await issues.assertClean()
 })
 
+test.describe('graph coverage on touch screens', () => {
+  test.use({ hasTouch: true, viewport: { width: 320, height: 844 } })
+
+  test('traces a gap to a readable document even when its readiness flag is graph_ready', async ({
+    page,
+  }, testInfo) => {
+    const issues = watchBrowserIssues(page, { readOnly: true })
+    await openMockedApp(page, '/dashboard', {
+      authenticated: true,
+      telemetryConsent: 'denied',
+      documents: {
+        document: {
+          id: 'graph-gap',
+          fileName: 'workshop.md',
+          body: 'Workshop notes',
+          graphGap: true,
+          readiness: 'graph_ready',
+          failureCode: 'graph_refresh_failed',
+        },
+        revisions: [],
+      },
+    })
+    const graph = page.getByRole('button', { name: 'Graph-ready 1 of 2' })
+    await graph.tap()
+    const breakdown = page.getByRole('dialog')
+    await expect(breakdown).toBeVisible()
+    await expect(page.getByRole('tooltip')).toHaveCount(0)
+    await breakdown.getByRole('link', { name: /^Missing some or all relationships/ }).tap()
+    await expect(page).toHaveURL(/\/documents\?status=graphgap/)
+    await expect(page.getByText('Documents with incomplete graph coverage')).toBeVisible()
+    await page.getByRole('button', { name: 'Ready: Graph update failed' }).tap()
+    const inspector = page.getByRole('dialog')
+    await expect(inspector.getByRole('heading', { name: 'workshop.md' })).toBeVisible()
+    await expect(inspector.getByText('Ready', { exact: true })).toBeVisible()
+    await expect(inspector.getByText(/Search and answers still use the text/)).toBeVisible()
+    await expect(inspector).not.toContainText('cannot be queried')
+    await expect(page.getByRole('tooltip')).toHaveCount(0)
+    await expect(inspector.getByText(/Select “Reprocess” for this document/)).toBeVisible()
+    await expect(inspector.getByRole('button', { name: 'Reprocess' })).toBeEnabled()
+    await page.screenshot({ path: testInfo.outputPath('graph-gap-inspector.png') })
+    await inspector.getByRole('button', { name: 'Close', exact: true }).tap()
+    await page.goBack()
+    await expect(graph).toBeVisible()
+    await issues.assertClean()
+  })
+})
+
 const routes = [
-  { label: /^Ready for answers/, bucket: 'ready', key: 'status', value: 'ready' },
   {
-    label: /^Other statuses/,
-    bucket: 'notready',
-    key: 'status',
-    value: 'processing,queued,paused,pending_materialization,failed,canceled,empty',
+    label: /^Ready for answers/,
+    bucket: 'ready',
+    key: 'filters',
+    value: '{"status":["ready"]}',
   },
   {
-    label: /^With fact relationships/,
+    label: /^Not ready/,
+    bucket: 'notready',
+    key: 'filters',
+    value:
+      '{"status":["processing","queued","paused","pending_materialization","failed","canceled","empty"]}',
+  },
+  {
+    label: /^Included in the graph/,
     bucket: 'graphready',
     key: 'indexing',
     value: 'graph_ready',
   },
   {
-    label: /^Without fact relationships/,
+    label: /^Missing some or all relationships/,
     bucket: 'graphgap',
     key: 'indexing',
     value: 'graph_gap',
   },
   {
-    label: /^Of the not-ready documents/,
+    label: /^Processing or queued/,
     bucket: 'inflight',
-    key: 'status',
-    value: 'processing,queued',
+    key: 'filters',
+    value: '{"status":["processing","queued"]}',
   },
 ] as const
 for (const route of routes) {
@@ -312,7 +569,11 @@ for (const route of routes) {
         url.searchParams.get(route.key) === route.value
       )
     })
-    await page.locator('.coverage-list').getByRole('link', { name: route.label }).click()
+    if (route.bucket !== 'notready') {
+      const name = route.key === 'indexing' ? /^Graph-ready/ : /^Answer-ready/
+      await page.getByRole('button', { name }).click()
+    }
+    await page.getByRole('link', { name: route.label }).click()
     await request
     await expect(page).toHaveURL(new RegExp(`/documents\\?status=${route.bucket}(?:&|$)`))
     await expect(page.getByRole('heading', { name: 'Documents', exact: true })).toBeVisible()

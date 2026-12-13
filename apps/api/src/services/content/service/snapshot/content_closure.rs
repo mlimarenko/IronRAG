@@ -362,15 +362,7 @@ impl SnapshotContentClosure {
                     "snapshot published admission is not above intent floor"
                 );
                 validate_replacement(&identity, revision, true)?;
-                anyhow::ensure!(
-                    knowledge["vector_state"] == "ready"
-                        && knowledge.get("vector_ready_at").is_some_and(|value| !value.is_null())
-                        && matches!(
-                            knowledge["graph_state"].as_str(),
-                            Some("ready" | "graph_degraded")
-                        ),
-                    "snapshot bound published revision is not READY"
-                );
+                validate_bound_enrichment(knowledge)?;
             }
         } else if obligation.is_some() {
             anyhow::ensure!(
@@ -436,6 +428,26 @@ impl SnapshotContentClosure {
         );
         Ok(identity)
     }
+}
+
+// Text is published before enrichment. A bounded plan never requests a graph.
+fn validate_bound_enrichment(knowledge: &Value) -> anyhow::Result<()> {
+    let vectors = match knowledge["vector_state"].as_str() {
+        Some("ready") => knowledge["vector_ready_at"].as_str().is_some_and(|s| !s.is_empty()),
+        Some("accepted" | "processing" | "failed") => {
+            knowledge.get("vector_ready_at") == Some(&Value::Null)
+        }
+        _ => false,
+    };
+    anyhow::ensure!(vectors, "snapshot has invalid vector readiness");
+    anyhow::ensure!(
+        matches!(
+            knowledge["graph_state"].as_str(),
+            Some("accepted" | "processing" | "ready" | "graph_degraded" | "failed")
+        ),
+        "snapshot has invalid graph state"
+    );
+    Ok(())
 }
 
 fn nonnegative_integer(row: &Value, field: &str) -> anyhow::Result<i64> {

@@ -1,82 +1,10 @@
 """Persistent source cursor and materialized-document registry backed by SQLite.
 
-Why persistent
-==============
-
-The connector's diff stage compares each source item's ``change_token``
-(typically ``updated_at``) against the value stored at the last successful
-push. If the value matches, the item is skipped without downloading
-bytes. Keeping that cursor across restarts means a connector that restarts
-nightly does not re-push every item every morning.
-
-SQLite over JSON
-================
-
-JSON is fine until two writers touch the file at once (multi-worker
-deployments, manual /sync/run hitting a sweep already in progress).
-SQLite gives us atomic upsert at zero ops cost -- single file, no daemon,
-and serialized writes -- while WAL mode with ``synchronous=NORMAL`` keeps
-readers independent of those writes. It is already part of the stdlib.
-
-State model
-===========
-
-``cursor`` stores the last successfully applied source token and current route.
-It deliberately does not own IronRAG document identities: one source item can
-temporarily have materialized copies in more than one library after a route
-move, especially when ``on_missing=ignore``. ``document_location`` is the sole
-durable registry of those known copies, so a later source-required delete can
-remove every copy even after its old library disappeared from routing.
-
-Schema
-======
-
-::
-
-    CREATE TABLE cursor (
-        kind TEXT NOT NULL,
-        item_id TEXT NOT NULL,
-        change_token TEXT,
-        external_key TEXT NOT NULL,
-        current_library_id TEXT NOT NULL,
-        last_pushed_at TEXT NOT NULL,
-        PRIMARY KEY (kind, item_id)
-    );
-
-    CREATE TABLE document_location (
-        kind TEXT NOT NULL,
-        item_id TEXT NOT NULL,
-        external_key TEXT NOT NULL,
-        ironrag_library_id TEXT NOT NULL,
-        ironrag_document_id TEXT NOT NULL,
-        observed_at TEXT NOT NULL,
-        PRIMARY KEY (kind, item_id, ironrag_library_id)
-    );
-
-    CREATE TABLE parent_census (
-        kind TEXT NOT NULL,
-        item_id TEXT NOT NULL,
-        change_token TEXT,
-        dependents_token TEXT,
-        observed_at TEXT NOT NULL,
-        PRIMARY KEY (kind, item_id)
-    );
-
-    CREATE TABLE dependent_membership (
-        parent_kind TEXT NOT NULL,
-        parent_item_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        item_id TEXT NOT NULL,
-        external_key TEXT NOT NULL,
-        ironrag_library_id TEXT NOT NULL,
-        observed_at TEXT NOT NULL,
-        PRIMARY KEY (parent_kind, parent_item_id, kind, item_id, ironrag_library_id)
-    );
-
-All tables use the framework identity ``(kind, item_id)``. A cursor has one
-current route, while a location adds ``ironrag_library_id`` to permit one known
-copy per library. The backend's ``(library_id, external_key)`` uniqueness makes
-that the complete multiplicity we need to represent.
+``cursor`` records the last applied token and route for each ``(kind, item_id)``.
+Required sources still recheck the source and public head on a token match.
+``document_location`` tracks every known copy, including those in libraries
+no longer on the route. A hidden copy keeps its scheduling priority across
+source changes. Requests and receipts belong to a single observation episode.
 
 Dependent membership
 ====================
@@ -100,26 +28,35 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from .ironrag import (
+    DocumentResource,
     OperationHandle,
+    OperationStatus,
     ReplacementIdentity,
     VisibilityIntentReceipt,
     VisibilityIntentRequest,
 )
 
+# A null scope on an older REQUIRED replacement does not prove omission.
+OMITTED_SCOPE = "omitted"
+type RevisionScope = Literal["omitted", "full", "text_and_embedding"]
+
 _DELETE_EMPTY_FETCH_SQL = "DELETE FROM empty_fetch WHERE kind = ? AND item_id = ?"
 _DELETE_ITEM_TIMEOUT_SQL = "DELETE FROM item_timeout WHERE kind = ? AND item_id = ?"
-_SELECT_VISIBILITY_ATTEMPT_SQL = (
-    "SELECT * FROM visibility_attempt WHERE episode_id = ? AND document_id = ?"
+_SELECT_ATTEMPTS = (
+    "SELECT a.episode_id, a.document_id, a.library_id, a.phase, a.request_json, a.receipt_json, "
+    "a.payload_key, a.payload_receipt_json, a.intent_required, a.payload_identity_json, "
+    "a.prior_revision_json FROM visibility_attempt a "
 )
+_SELECT_VISIBILITY_ATTEMPT_SQL = _SELECT_ATTEMPTS + "WHERE a.episode_id = ? AND a.document_id = ?"
 _SELECT_ITEM_TIMEOUT_ATTEMPTS_SQL = (
     "SELECT attempts FROM item_timeout WHERE kind = ? AND item_id = ?"
 )
@@ -189,6 +126,17 @@ class ParentCensus:
     observed_at: str
 
 
+class ReadyRevision(BaseModel):
+    """The last verified head while a different plan awaits admission."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    key: str
+    enrichment_scope: RevisionScope
+    receipt: OperationHandle
+    applied: bool
+    pending_intent_operation_id: UUID | None = Field(default=None, exclude_if=lambda op: op is None)
+
+
 class PayloadIdentity(BaseModel):
     """Complete client request semantics, not the backend fingerprint algorithm."""
 
@@ -197,8 +145,10 @@ class PayloadIdentity(BaseModel):
     operation: Literal["create", "replace", "append"]
     replacement: ReplacementIdentity
     caller_key: str | None = None
-    enrichment_scope: str | None = None
+    enrichment_scope: RevisionScope | None = None
+    parent_external_key: str | None = Field(default=None, exclude_if=lambda key: key is None)
     visibility_intent_id: UUID | None = None
+    pending_intent_operation_id: UUID | None = Field(default=None, exclude_if=lambda op: op is None)
     base_revision_id: UUID | None = None
     appended_text: str | None = None
 
@@ -230,6 +180,69 @@ class MaterializationAttempt:
     payload_receipt: OperationHandle | None = None
     intent_required: bool = True
     payload_identity: PayloadIdentity | None = None
+    prior_revision: ReadyRevision | None = None
+
+    @property
+    def payload_applied(self) -> bool:
+        """Only a successful cursor commit retains a terminal payload receipt."""
+        return self.phase == "payload_terminal" and self.payload_receipt is not None
+
+    @property
+    def needs_pending_intent(self) -> bool:
+        return self.phase == "intent_superseded" or (
+            self.payload_receipt is None
+            and self.payload_identity is not None
+            and self.payload_identity.pending_intent_operation_id is not None
+        )
+
+    def owns_restored_denial(self, head: DocumentResource) -> bool:
+        """Only an unknown send can replay after a readable head appears."""
+        if self.request is None or self.receipt is None:
+            return False
+        self.receipt.validate_binding(UUID(self.document_id), self.request)
+        if self.phase == "intent_superseded":
+            if self.payload_identity is not None:
+                return False
+        elif (
+            self.payload_identity is None
+            or self.payload_identity.pending_intent_operation_id != self.receipt.async_operation_id
+        ):
+            return False
+        return (
+            self.intent_required
+            and self.payload_receipt is None
+            and self.prior_revision is None
+            and bool(self.receipt.materialization_token)
+            and self.receipt.document_id == head.id
+            and head.library_id == UUID(self.library_id)
+            and head.visibility_intent_id == self.receipt.visibility_intent_id
+            and (head.readable_revision_id is None or self.phase == "payload_submitting")
+        )
+
+    def prior_to_check(self) -> MaterializationAttempt | None:
+        """A missing response never authorizes switching back to the old head."""
+        prior = self.prior_revision
+        if (
+            prior is None
+            or self.payload_receipt is not None
+            or self.phase not in {"intent_accepted", "payload_terminal"}
+        ):
+            return None
+        if self.payload_identity is None:
+            raise ValueError("missing identity for the pending enrichment plan")
+        return replace(
+            self,
+            phase="payload_terminal" if prior.applied else "payload_submitting",
+            payload_key=prior.key,
+            payload_receipt=prior.receipt,
+            payload_identity=self.payload_identity.model_copy(
+                update={
+                    "enrichment_scope": prior.enrichment_scope,
+                    "pending_intent_operation_id": prior.pending_intent_operation_id,
+                }
+            ),
+            prior_revision=None,
+        )
 
 
 class StateStore:
@@ -265,6 +278,8 @@ class StateStore:
         payload_receipt_json TEXT,
         intent_required INTEGER NOT NULL DEFAULT 1 CHECK (intent_required IN (0, 1)),
         payload_identity_json TEXT,
+        retired_at_commit INTEGER NOT NULL DEFAULT 0 CHECK (retired_at_commit IN (0, 1)),
+        prior_revision_json TEXT,
         PRIMARY KEY (episode_id, document_id)
     );
     CREATE TABLE IF NOT EXISTS cursor (
@@ -286,6 +301,7 @@ class StateStore:
         ironrag_library_id TEXT NOT NULL,
         ironrag_document_id TEXT NOT NULL,
         observed_at TEXT NOT NULL,
+        move_pending INTEGER NOT NULL DEFAULT 0 CHECK (move_pending IN (0, 1)),
         PRIMARY KEY (kind, item_id, ironrag_library_id)
     );
     CREATE INDEX IF NOT EXISTS document_location_external_key_idx
@@ -488,14 +504,7 @@ class StateStore:
             cur.execute("ALTER TABLE cursor_next RENAME TO cursor")
 
     def _upgrade_document_location_ownership(self) -> None:
-        """Invalidate document ids recorded before exact-key provenance.
-
-        Legacy duplicate-content handling could record another source item's
-        id as if it were owned. Clearing the derived registry and installing
-        its trust-generation marker in one write transaction makes every row
-        visible after this point come only from exact discovery or a validated
-        create/revision. The cursor's library remains available as scan scope.
-        """
+        """Discard unverified ownership before restoring interrupted moves."""
         with self._transaction() as cur:
             row = cur.execute(
                 "SELECT value FROM state_metadata WHERE key = ?",
@@ -510,6 +519,63 @@ class StateStore:
                         "document_location_ownership_contract",
                         self._DOCUMENT_LOCATION_OWNERSHIP_CONTRACT,
                     ),
+                )
+            columns = {col[1] for col in cur.execute("PRAGMA table_info(document_location)")}
+            if "move_pending" not in columns:
+                cur.execute(
+                    "ALTER TABLE document_location ADD COLUMN move_pending "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK (move_pending IN (0, 1))"
+                )
+                # Admission alone cannot confirm publication on a returning route.
+                # Older receipts must agree: past episodes have no reliable order.
+                cur.execute(
+                    """
+                    WITH evidence AS (
+                        SELECT loc.rowid AS copy_id, a.episode_id = o.episode_id AS current_episode,
+                               a.phase = 'intent_accepted' AND a.retired_at_commit = 0
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM cursor c
+                                   JOIN visibility_attempt target
+                                     ON target.episode_id = a.episode_id
+                                    AND target.library_id = c.current_library_id
+                                   JOIN document_location dest
+                                     ON dest.kind = c.kind AND dest.item_id = c.item_id
+                                    AND dest.ironrag_library_id = c.current_library_id
+                                    AND dest.ironrag_document_id = target.document_id
+                                   WHERE c.kind = loc.kind AND c.item_id = loc.item_id
+                                     AND target.library_id <> a.library_id
+                                     AND target.phase = 'payload_terminal'
+                                     AND target.payload_receipt_json IS NOT NULL
+                                     AND CASE WHEN a.episode_id = o.episode_id THEN
+                                         c.current_library_id = o.library_id
+                                         AND c.change_token IS o.materialization_token
+                                         AND target.document_id = o.target_document_id
+                                     ELSE c.change_token IS
+                                         json_extract(a.receipt_json, '$.materializationToken')
+                                     END
+                               ) AS pending
+                        FROM document_location loc
+                        JOIN visibility_observation o USING (kind, item_id)
+                        JOIN visibility_attempt a ON a.library_id = loc.ironrag_library_id
+                            AND a.document_id = loc.ironrag_document_id
+                        WHERE (a.phase = 'payload_terminal' AND a.payload_receipt_json IS NOT NULL)
+                           OR (a.receipt_json IS NOT NULL AND (
+                               (a.episode_id = o.episode_id AND (
+                                   a.library_id <> o.library_id
+                                   OR a.phase = 'intent_superseded'
+                               ))
+                               OR (a.episode_id <> o.episode_id
+                                   AND a.phase IN ('intent_accepted', 'intent_superseded')
+                                   AND json_extract(a.receipt_json, '$.sourceIdentity')
+                                       = o.source_identity)
+                           ))
+                    )
+                    UPDATE document_location SET move_pending = 1
+                    WHERE rowid IN (
+                        SELECT copy_id FROM evidence GROUP BY copy_id
+                        HAVING coalesce(max(pending) FILTER (WHERE current_episode), min(pending))
+                    )
+                    """
                 )
 
     def _upgrade_source_delete_cache(self) -> None:
@@ -587,6 +653,13 @@ class StateStore:
                 )
             if "payload_identity_json" not in attempt_columns:
                 cur.execute("ALTER TABLE visibility_attempt ADD COLUMN payload_identity_json TEXT")
+            if "retired_at_commit" not in attempt_columns:
+                cur.execute(
+                    "ALTER TABLE visibility_attempt ADD COLUMN retired_at_commit "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK (retired_at_commit IN (0, 1))"
+                )
+            if "prior_revision_json" not in attempt_columns:
+                cur.execute("ALTER TABLE visibility_attempt ADD COLUMN prior_revision_json TEXT")
             if any(
                 row[1] == "request_json" and row[3]
                 for row in cur.execute("PRAGMA table_info(visibility_attempt)")
@@ -607,6 +680,14 @@ class StateStore:
                 )
                 cur.execute("DROP TABLE materialization_attempt_previous_format")
 
+    @staticmethod
+    def _source_identity(adapter: str, kind: str, item_id: str, external_key: str) -> str:
+        if not all((adapter, kind, item_id, external_key)):
+            raise ValueError("visibility source identity components must be nonempty")
+        return json.dumps(
+            [adapter, kind, item_id, external_key], ensure_ascii=True, separators=(",", ":")
+        )
+
     def observe_materialization(
         self,
         *,
@@ -625,14 +706,10 @@ class StateStore:
         Retransmission of the last observation reuses its episode. Backend
         supersession is not a source observation and cannot roll this nonce.
         """
-        if not all((adapter, kind, item_id, external_key)):
-            raise ValueError("visibility source identity components must be nonempty")
+        source_identity = self._source_identity(adapter, kind, item_id, external_key)
         UUID(library_id)
         if target_document_id is not None:
             UUID(target_document_id)
-        source_identity = json.dumps(
-            [adapter, kind, item_id, external_key], ensure_ascii=True, separators=(",", ":")
-        )
         descriptor = replacement.model_dump_json(by_alias=True)
         identity_json = None if payload_identity is None else payload_identity.model_dump_json()
         with self._transaction() as cur:
@@ -686,6 +763,33 @@ class StateStore:
         )
 
     @staticmethod
+    def _set_move_pending(
+        cur: sqlite3.Cursor, attempt: MaterializationAttempt, *, pending: bool
+    ) -> None:
+        """Only a historical copy can gain priority. A route back can clear it."""
+        cur.execute(
+            """
+            UPDATE document_location SET move_pending = :pending
+            WHERE ironrag_library_id = :library AND ironrag_document_id = :document
+              AND (kind, item_id) = (
+                  SELECT kind, item_id FROM visibility_observation
+                  WHERE episode_id = :episode AND (NOT :pending OR library_id <> :library)
+              )
+            """,
+            {
+                "pending": pending,
+                "library": attempt.library_id,
+                "document": attempt.document_id,
+                "episode": attempt.episode_id,
+            },
+        )
+
+    def clear_move_priority(self, attempt: MaterializationAttempt) -> None:
+        """Keep ownership and receipts for a full rescan after a conflicting head read."""
+        with self._transaction() as cur:
+            self._set_move_pending(cur, attempt, pending=False)
+
+    @staticmethod
     def _materialization_attempt(row: tuple[Any, ...]) -> MaterializationAttempt:
         return MaterializationAttempt(
             row[0],
@@ -698,6 +802,7 @@ class StateStore:
             None if row[7] is None else OperationHandle.model_validate_json(row[7]),
             bool(row[8]),
             None if row[9] is None else PayloadIdentity.model_validate_json(row[9]),
+            None if row[10] is None else ReadyRevision.model_validate_json(row[10]),
         )
 
     def prepare_materialization_attempt(
@@ -725,8 +830,9 @@ class StateStore:
         )
         with self._transaction() as cur:
             cur.execute(
-                "INSERT INTO visibility_attempt VALUES "
-                "(?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?) "
+                "INSERT INTO visibility_attempt (episode_id, document_id, library_id, phase, "
+                "request_json, payload_key, intent_required, payload_identity_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(episode_id, document_id) DO NOTHING",
                 (
                     observation.episode_id,
@@ -776,7 +882,12 @@ class StateStore:
             "intent_prepared": {"intent_submitting"},
             "intent_submitting": {"intent_submitting", "intent_accepted"},
             "intent_accepted": {"payload_submitting", "intent_superseded"},
-            "payload_submitting": {"payload_submitting", "payload_terminal", "intent_superseded"},
+            "payload_submitting": {
+                "payload_submitting",
+                "payload_terminal",
+                "intent_superseded",
+                "intent_accepted",
+            },
             "payload_terminal": {"payload_submitting", "intent_superseded"},
             "intent_superseded": set(),
         }
@@ -784,6 +895,8 @@ class StateStore:
             raise ValueError("invalid visibility attempt phase transition")
         if not attempt.intent_required and phase.startswith("intent_"):
             raise ValueError("ordinary materialization cannot enter an intent phase")
+        if phase == "intent_accepted" and attempt.payload_receipt is not None:
+            raise ValueError("an accepted payload cannot be rejected")
         effective_receipt = receipt if receipt is not None else attempt.receipt
         if effective_receipt is not None:
             if attempt.request is None:
@@ -839,17 +952,14 @@ class StateStore:
             )
             if cur.rowcount != 1:
                 raise ValueError("visibility attempt changed concurrently")
-        return MaterializationAttempt(
-            attempt.episode_id,
-            attempt.document_id,
-            attempt.library_id,
-            phase,
-            attempt.request,
-            effective_receipt,
-            payload_key,
-            None if phase == "payload_terminal" else attempt.payload_receipt,
-            attempt.intent_required,
-            attempt.payload_identity,
+            if phase in {"intent_accepted", "intent_superseded"}:
+                self._set_move_pending(cur, attempt, pending=phase == "intent_accepted")
+        return replace(
+            attempt,
+            phase=phase,
+            receipt=effective_receipt,
+            payload_key=payload_key,
+            payload_receipt=None if phase == "payload_terminal" else attempt.payload_receipt,
         )
 
     def record_payload_receipt(
@@ -861,14 +971,16 @@ class StateStore:
         ):
             raise ValueError("payload receipt requires accepted intent and submitting phase")
         expected_checksum = None
+        expected_visibility_intent_id = None
         if attempt.receipt is not None:
             expected_checksum = attempt.receipt.replacement.checksum
+            expected_visibility_intent_id = attempt.receipt.visibility_intent_id
         elif attempt.payload_identity is not None:
             expected_checksum = attempt.payload_identity.replacement.checksum
+            expected_visibility_intent_id = attempt.payload_identity.visibility_intent_id
         if (
             handle.document_id != UUID(attempt.document_id)
-            or handle.visibility_intent_id
-            != (attempt.receipt.visibility_intent_id if attempt.receipt is not None else None)
+            or handle.visibility_intent_id != expected_visibility_intent_id
             or handle.result_revision_id is None
             or handle.mutation_item_id is None
             or handle.result_checksum != expected_checksum
@@ -897,27 +1009,68 @@ class StateStore:
             )
             if cur.rowcount != 1:
                 raise ValueError("payload receipt changed concurrently")
-        return MaterializationAttempt(
-            attempt.episode_id,
-            attempt.document_id,
-            attempt.library_id,
-            attempt.phase,
-            attempt.request,
-            attempt.receipt,
-            attempt.payload_key,
-            handle,
-            attempt.intent_required,
-            attempt.payload_identity,
-        )
+        return replace(attempt, payload_receipt=handle)
 
     def bind_payload_identity(
-        self, attempt: MaterializationAttempt, identity: PayloadIdentity
+        self,
+        attempt: MaterializationAttempt,
+        identity: PayloadIdentity,
+        *,
+        restored_head: DocumentResource | None = None,
     ) -> MaterializationAttempt:
         """Persist one exact complete body under its durable key before sending."""
         if identity.document_id != UUID(attempt.document_id):
             raise ValueError("payload identity target mismatch")
         if attempt.payload_identity is not None and attempt.payload_identity != identity:
             raise ValueError("payload identity is immutable")
+        if restored_head is not None and (
+            attempt.phase != "intent_superseded"
+            or not attempt.owns_restored_denial(restored_head)
+            or attempt.receipt is None
+            or identity.operation != "replace"
+            or identity.replacement != attempt.receipt.replacement
+            or identity.visibility_intent_id != attempt.receipt.visibility_intent_id
+            or identity.pending_intent_operation_id != attempt.receipt.async_operation_id
+        ):
+            raise ValueError("payload does not match the restored intent")
+        return self._store_payload_identity(attempt, identity, restore=restored_head is not None)
+
+    def verify_revision_admission(
+        self, attempt: MaterializationAttempt, status: OperationStatus, workspace_id: UUID
+    ) -> MaterializationAttempt:
+        """Check the accepted request and fill a missing plan from that mutation only."""
+        handle, identity = attempt.payload_receipt, attempt.payload_identity
+        proof = status.revision_admission
+        if (
+            attempt.phase not in {"payload_submitting", "payload_terminal"}
+            or attempt.receipt is None
+            or identity is None
+            or identity.operation != "replace"
+            or identity.document_id != UUID(attempt.document_id)
+            or identity.replacement != attempt.receipt.replacement
+            or identity.visibility_intent_id != attempt.receipt.visibility_intent_id
+            or handle is None
+            or handle.mutation_id is None
+            or not status.matches_content_mutation(
+                handle.operation_id, handle.mutation_id, workspace_id, UUID(attempt.library_id)
+            )
+            or proof is None
+            or proof.request_fingerprint != handle.request_fingerprint
+        ):
+            raise ValueError("operation does not prove the original request")
+        scope = proof.enrichment_scope or OMITTED_SCOPE
+        if identity.enrichment_scope is None:
+            return self._store_payload_identity(
+                attempt, identity.model_copy(update={"enrichment_scope": scope})
+            )
+        if identity.enrichment_scope != scope:
+            raise ValueError("accepted enrichment plan differs from the submitted plan")
+        return attempt
+
+    def _store_payload_identity(
+        self, attempt: MaterializationAttempt, identity: PayloadIdentity, *, restore: bool = False
+    ) -> MaterializationAttempt:
+        phase = "intent_accepted" if restore else attempt.phase
         with self._transaction() as cur:
             row = cur.execute(
                 _SELECT_VISIBILITY_ATTEMPT_SQL,
@@ -925,23 +1078,98 @@ class StateStore:
             ).fetchone()
             if row is None or self._materialization_attempt(row) != attempt:
                 raise ValueError("materialization attempt changed concurrently")
+            if identity.pending_intent_operation_id is not None and attempt.payload_receipt is None:
+                # The exact scan retires missing locations, not their attempt history.
+                current = cur.execute(
+                    """SELECT 1 FROM visibility_observation o
+                       JOIN visibility_attempt a USING (episode_id)
+                       JOIN document_location loc ON loc.kind = o.kind AND loc.item_id = o.item_id
+                         AND loc.ironrag_library_id = a.library_id
+                         AND loc.ironrag_document_id = a.document_id
+                       WHERE o.episode_id = ? AND o.target_document_id = a.document_id
+                         AND o.library_id = a.library_id AND a.document_id = ?
+                         AND a.retired_at_commit = 0 AND NOT EXISTS (
+                             SELECT 1 FROM document_location other
+                             WHERE other.kind = o.kind AND other.item_id = o.item_id
+                               AND other.ironrag_library_id <> a.library_id
+                         )""",
+                    (attempt.episode_id, attempt.document_id),
+                ).fetchone()
+                if current is None:
+                    raise ValueError("restored intent no longer owns the observation")
+            # A restart must never see a restored intent without the admission condition.
             cur.execute(
-                "UPDATE visibility_attempt SET payload_identity_json = ? "
+                "UPDATE visibility_attempt SET payload_identity_json = ?, phase = ? "
                 "WHERE episode_id = ? AND document_id = ?",
-                (identity.model_dump_json(), attempt.episode_id, attempt.document_id),
+                (identity.model_dump_json(), phase, attempt.episode_id, attempt.document_id),
             )
-        return MaterializationAttempt(
-            attempt.episode_id,
-            attempt.document_id,
-            attempt.library_id,
-            attempt.phase,
-            attempt.request,
-            attempt.receipt,
-            attempt.payload_key,
-            attempt.payload_receipt,
-            attempt.intent_required,
-            identity,
-        )
+        return replace(attempt, payload_identity=identity, phase=phase)
+
+    def change_revision_plan(
+        self, attempt: MaterializationAttempt, enrichment_scope: str
+    ) -> MaterializationAttempt:
+        """Select a rechecked head or start a distinct request under the same intent."""
+        identity = attempt.payload_identity
+        if (
+            attempt.receipt is None
+            or identity is None
+            or identity.operation != "replace"
+            or identity.enrichment_scope == enrichment_scope
+            or attempt.phase not in {"intent_accepted", "payload_submitting", "payload_terminal"}
+            or (attempt.phase == "payload_submitting" and attempt.payload_receipt is None)
+        ):
+            raise ValueError("revision attempt cannot change enrichment plan")
+        updated = attempt.prior_to_check()
+        if updated is None:
+            prior = None
+            if attempt.payload_receipt is not None:
+                prior = ReadyRevision(
+                    key=attempt.payload_key,
+                    enrichment_scope=identity.enrichment_scope,
+                    receipt=attempt.payload_receipt,
+                    applied=attempt.payload_applied,
+                    pending_intent_operation_id=identity.pending_intent_operation_id,
+                )
+            changes: dict[str, Any] = {"enrichment_scope": enrichment_scope}
+            if prior is not None:
+                changes["pending_intent_operation_id"] = None
+            updated = replace(
+                attempt,
+                phase="intent_accepted",
+                payload_key=str(uuid4()),
+                payload_receipt=None,
+                payload_identity=identity.model_copy(update=changes),
+                prior_revision=prior,
+            )
+        if (
+            updated.payload_identity is None
+            or updated.payload_identity.enrichment_scope != enrichment_scope
+        ):
+            raise ValueError("previous revision has a different enrichment plan")
+        with self._transaction() as cur:
+            row = cur.execute(
+                _SELECT_ATTEMPTS + "JOIN visibility_observation o "
+                "ON o.episode_id = a.episode_id AND o.target_document_id = a.document_id "
+                "WHERE a.episode_id = ? AND a.document_id = ?",
+                (attempt.episode_id, attempt.document_id),
+            ).fetchone()
+            if row is None or self._materialization_attempt(row) != attempt:
+                raise ValueError("revision attempt changed before enrichment plan switch")
+            cur.execute(
+                "UPDATE visibility_attempt SET phase = ?, payload_key = ?, "
+                "payload_receipt_json = ?, payload_identity_json = ?, prior_revision_json = ? "
+                "WHERE episode_id = ? AND document_id = ?",
+                (
+                    updated.phase,
+                    updated.payload_key,
+                    updated.payload_receipt.model_dump_json() if updated.payload_receipt else None,
+                    updated.payload_identity.model_dump_json(),
+                    updated.prior_revision.model_dump_json() if updated.prior_revision else None,
+                    attempt.episode_id,
+                    attempt.document_id,
+                ),
+            )
+        return updated
 
     def record_created_admission(
         self,
@@ -967,26 +1195,78 @@ class StateStore:
         )
         return self.record_payload_receipt(attempt, handle)
 
-    def finalize_created_admission(self, attempt: MaterializationAttempt) -> MaterializationAttempt:
-        """Settle the existing journal entry once its operation is terminal."""
+    def discard_created_admission(self, attempt: MaterializationAttempt) -> MaterializationAttempt:
+        """A terminal failure cannot prove publication."""
         if attempt.phase != "payload_submitting" or attempt.payload_receipt is None:
-            raise ValueError("only a pending created admission can be finalized")
+            raise ValueError("only a pending created admission can be discarded")
         return self.transition_materialization_attempt(attempt, phase="payload_terminal")
 
-    def pending_created_admission(
-        self, document_id: str, replacement: ReplacementIdentity
-    ) -> MaterializationAttempt | None:
-        """The still-unpublished create admission matching this exact payload."""
-        for attempt in self.materialization_attempts_for_document(document_id):
-            if (
-                attempt.payload_receipt is not None
-                and attempt.phase == "payload_submitting"
-                and attempt.payload_identity is not None
-                and attempt.payload_identity.operation == "create"
-                and attempt.payload_identity.replacement == replacement
-            ):
-                return attempt
-        return None
+    def created_admission(
+        self,
+        *,
+        adapter: str,
+        kind: str,
+        item_id: str,
+        external_key: str,
+        library_id: str,
+        document_id: str,
+        materialization_token: str | None,
+        replacement: ReplacementIdentity,
+    ) -> tuple[MaterializationObservation, MaterializationAttempt] | None:
+        """Only the current source episode can own a pending or published create."""
+        source = self._source_identity(adapter, kind, item_id, external_key)
+        with self._cursor() as cur:
+            row = cur.execute(
+                _SELECT_ATTEMPTS
+                + """
+                JOIN visibility_observation o ON a.episode_id = o.episode_id
+                    AND a.library_id = o.library_id
+                WHERE o.kind = ? AND o.item_id = ? AND o.source_identity = ?
+                    AND o.library_id = ? AND o.materialization_token IS ?
+                    AND o.replacement_json = ? AND a.document_id = ?
+                    AND a.intent_required = 0 AND a.payload_receipt_json IS NOT NULL
+                    AND ((a.phase = 'payload_submitting' AND
+                          (o.target_document_id IS NULL OR o.target_document_id = a.document_id))
+                         OR (a.phase = 'payload_terminal' AND o.target_document_id = a.document_id
+                             AND o.payload_identity_json = a.payload_identity_json))
+                """,
+                (
+                    kind,
+                    item_id,
+                    source,
+                    library_id,
+                    materialization_token,
+                    replacement.model_dump_json(by_alias=True),
+                    document_id,
+                ),
+            ).fetchone()
+        if row is None:
+            return None
+        attempt = self._materialization_attempt(row)
+        identity = attempt.payload_identity
+        if (
+            identity is None
+            or identity.operation != "create"
+            or identity.replacement != replacement
+        ):
+            return None
+        observation = MaterializationObservation(
+            attempt.episode_id, source, library_id, document_id, materialization_token, replacement
+        )
+        return observation, attempt
+
+    def retirement_attempts(
+        self, observation: MaterializationObservation
+    ) -> tuple[MaterializationAttempt, ...]:
+        with self._cursor() as cur:
+            return tuple(
+                self._materialization_attempt(row)
+                for row in cur.execute(
+                    _SELECT_ATTEMPTS + "WHERE episode_id = ? AND library_id <> ? "
+                    "AND retired_at_commit = 1",
+                    (observation.episode_id, observation.library_id),
+                )
+            )
 
     def materialization_attempts_for_document(
         self, document_id: str
@@ -999,7 +1279,7 @@ class StateStore:
         UUID(document_id)
         with self._cursor() as cur:
             rows = cur.execute(
-                "SELECT * FROM visibility_attempt WHERE document_id = ?", (document_id,)
+                _SELECT_ATTEMPTS + "WHERE document_id = ?", (document_id,)
             ).fetchall()
         return [self._materialization_attempt(row) for row in rows]
 
@@ -1065,6 +1345,16 @@ class StateStore:
             ).fetchall()
         return [DocumentLocation(*row) for row in rows]
 
+    def observation_order(self, kind: str) -> dict[str, tuple[int, str]]:
+        """Return each item's scheduling tier and latest observation across libraries."""
+        query = """
+            SELECT item_id, CASE WHEN MAX(move_pending) THEN 1 ELSE 2 END, MAX(observed_at)
+            FROM document_location WHERE kind = ? GROUP BY item_id
+        """
+        with self._cursor() as cur:
+            rows = cur.execute(query, (kind,)).fetchall()
+        return {str(row[0]): (int(row[1]), str(row[2])) for row in rows}
+
     @staticmethod
     def _record_location(
         cur: sqlite3.Cursor,
@@ -1075,6 +1365,7 @@ class StateStore:
         ironrag_document_id: str,
         ironrag_library_id: str,
         observed_at: str,
+        applied: bool = False,
     ) -> None:
         cur.execute(
             """
@@ -1083,6 +1374,10 @@ class StateStore:
                 ironrag_document_id, observed_at
             ) VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(kind, item_id, ironrag_library_id) DO UPDATE SET
+                move_pending = CASE
+                    WHEN ? OR ironrag_document_id <> excluded.ironrag_document_id
+                           OR external_key <> excluded.external_key THEN 0
+                    ELSE move_pending END,
                 external_key = excluded.external_key,
                 ironrag_document_id = excluded.ironrag_document_id,
                 observed_at = excluded.observed_at
@@ -1094,6 +1389,7 @@ class StateStore:
                 ironrag_library_id,
                 ironrag_document_id,
                 observed_at,
+                applied,
             ),
         )
 
@@ -1106,7 +1402,7 @@ class StateStore:
         ironrag_document_id: str,
     ) -> None:
         """Forget exactly the copy whose absence IronRAG established."""
-        with self._cursor() as cur:
+        with self._transaction() as cur:
             cur.execute(
                 "DELETE FROM document_location WHERE kind = ? AND item_id = ? "
                 "AND ironrag_library_id = ? AND ironrag_document_id = ?",
@@ -1323,14 +1619,14 @@ class StateStore:
                 (kind, item_id),
             )
 
-    def _validate_applied_attempt(
+    def _apply_attempt(
         self,
         cur: sqlite3.Cursor,
         expected: MaterializationAttempt,
         episode_id: str,
         document_id: str,
     ) -> None:
-        """Prove one immutable accepted attempt under the applied-token transaction."""
+        """Commit the exact READY receipt and retired copies with the cursor."""
         if expected.episode_id != episode_id:
             raise ValueError("visibility commit attempt belongs to another observation")
         row = cur.execute(
@@ -1343,12 +1639,37 @@ class StateStore:
             expected.phase == "intent_superseded"
         ):
             raise ValueError("visibility commit requires accepted current intents")
-        if expected.document_id == document_id and (
-            expected.phase != "payload_submitting" or expected.payload_receipt is None
-        ):
+        if expected.document_id != document_id:
+            cur.execute(
+                "UPDATE visibility_attempt SET retired_at_commit = 1 "
+                "WHERE episode_id = ? AND document_id = ? AND retired_at_commit = 0",
+                (episode_id, expected.document_id),
+            )
+            self._set_move_pending(cur, expected, pending=False)
+            return
+        if expected.payload_applied:
+            return
+        if expected.phase != "payload_submitting" or expected.payload_receipt is None:
             raise ValueError("visibility commit requires the exact accepted payload receipt")
+        identity = expected.payload_identity
+        if not expected.intent_required and (identity is None or identity.operation != "create"):
+            return
+        cur.execute(
+            "UPDATE visibility_attempt SET phase = 'payload_terminal', prior_revision_json = NULL "
+            "WHERE episode_id = ? AND document_id = ?",
+            (episode_id, document_id),
+        )
+        if expected.intent_required:
+            return
+        # A later replacement has no create identity and starts a distinct episode.
+        assert identity is not None
+        cur.execute(
+            "UPDATE visibility_observation SET target_document_id = ?, "
+            "payload_identity_json = ? WHERE episode_id = ?",
+            (document_id, identity.model_dump_json(), episode_id),
+        )
 
-    def _validate_applied_observation(
+    def _apply_observation(
         self,
         cur: sqlite3.Cursor,
         *,
@@ -1374,7 +1695,7 @@ class StateStore:
             if episode_id is None or document_id is None:
                 raise ValueError("visibility commit requires observation and current document")
             for expected in attempts:
-                self._validate_applied_attempt(cur, expected, episode_id, document_id)
+                self._apply_attempt(cur, expected, episode_id, document_id)
         if copy_membership is not None:
             if episode_id is None or attempts is None:
                 raise ValueError("copy membership commit requires observation and attempts")
@@ -1409,7 +1730,7 @@ class StateStore:
         """
         now = datetime.now(tz=UTC).isoformat()
         with self._transaction() as cur:
-            self._validate_applied_observation(
+            self._apply_observation(
                 cur,
                 kind=kind,
                 item_id=item_id,
@@ -1450,6 +1771,7 @@ class StateStore:
                     ironrag_document_id=ironrag_document_id,
                     ironrag_library_id=ironrag_library_id,
                     observed_at=now,
+                    applied=True,
                 )
                 cur.execute(
                     _DELETE_EMPTY_FETCH_SQL,

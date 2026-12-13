@@ -243,6 +243,11 @@ where
     .map(|_| ())
 }
 
+#[tracing::instrument(
+    name = "graph.recalculate_target_support",
+    skip_all,
+    fields(nodes = node_ids.len(), edges = edge_ids.len())
+)]
 pub async fn recalculate_runtime_graph_support_counts_by_ids_with_executor(
     connection: &mut sqlx::PgConnection,
     library_id: Uuid,
@@ -273,42 +278,51 @@ pub async fn recalculate_runtime_graph_support_counts_by_ids_with_executor(
     Ok((node_rows_affected, edge_rows_affected))
 }
 
-/// Recalculates support counts for a targeted set of graph nodes.
-///
-/// # Errors
-/// Returns any `SQLx` error raised while updating support counts.
-pub const RECALCULATE_RUNTIME_GRAPH_NODE_SUPPORT_COUNTS_BY_IDS_SQL: &str = "with target_nodes as (
-            select id, support_count
-            from runtime_graph_node
-            where library_id = $1
-              and projection_version = $2
-              and id = any($3)
-         ),
-         evidence_counts as (
-            select evidence.target_id, count(*)::int as support_count
-            from runtime_graph_evidence as evidence
-            join content_document as document
-              on document.id = evidence.document_id
-             and document.library_id = $1
-             and document.document_state = 'active'
-             and document.deleted_at is null
-            where evidence.library_id = $1
-              and evidence.target_kind = 'node'
-              and evidence.target_id = any($3)
-            group by evidence.target_id
-         ),
-         desired_counts as (
-            select target_nodes.id,
-                   coalesce(evidence_counts.support_count, 0) as support_count
-            from target_nodes
-            left join evidence_counts on evidence_counts.target_id = target_nodes.id
-         )
-         update runtime_graph_node as node
-         set support_count = desired_counts.support_count,
-             updated_at = now()
-         from desired_counts
-         where node.id = desired_counts.id
-           and node.support_count is distinct from desired_counts.support_count";
+// Probe the evidence index by one exact target id at a time. With a generic
+// plan, `evidence.target_id = any($3)` let Postgres rescan the entire batch for
+// each source document while the publication transaction held the library lock.
+macro_rules! recalculate_target_support_sql {
+    ($table:literal, $kind:literal) => {
+        concat!(
+            "with desired_counts as (
+                 select target.id, support.support_count
+                 from ",
+            $table,
+            " as target
+                 cross join lateral (
+                     select count(*)::int as support_count
+                     from runtime_graph_evidence as evidence
+                     join content_document as document
+                       on document.id = evidence.document_id
+                      and document.library_id = $1
+                      and document.document_state = 'active'
+                      and document.deleted_at is null
+                     where evidence.library_id = $1
+                       and evidence.target_kind = '",
+            $kind,
+            "'
+                       and evidence.target_id = target.id
+                 ) support
+                 where target.library_id = $1
+                   and target.projection_version = $2
+                   and target.id = any($3)
+              )
+              update ",
+            $table,
+            " as target
+              set support_count = desired_counts.support_count,
+                  updated_at = now()
+              from desired_counts
+              where target.id = desired_counts.id
+                and target.support_count is distinct from desired_counts.support_count"
+        )
+    };
+}
+
+const RECALCULATE_RUNTIME_GRAPH_NODE_SUPPORT_COUNTS_BY_IDS_SQL: &str =
+    recalculate_target_support_sql!("runtime_graph_node", "node");
+const RECALCULATE_RUNTIME_GRAPH_EDGE_SUPPORT_COUNTS_BY_IDS_SQL: &str =
+    recalculate_target_support_sql!("runtime_graph_edge", "edge");
 
 const SUPPORT_COUNT_RECALCULATION_BATCH_SIZE: usize = 1_000;
 
@@ -359,43 +373,6 @@ pub async fn recalculate_runtime_graph_node_support_counts_by_ids(
     )
     .await
 }
-
-/// Recalculates support counts for a targeted set of graph edges.
-///
-/// # Errors
-/// Returns any `SQLx` error raised while updating support counts.
-pub const RECALCULATE_RUNTIME_GRAPH_EDGE_SUPPORT_COUNTS_BY_IDS_SQL: &str = "with target_edges as (
-            select id, support_count
-            from runtime_graph_edge
-            where library_id = $1
-              and projection_version = $2
-              and id = any($3)
-         ),
-         evidence_counts as (
-            select evidence.target_id, count(*)::int as support_count
-            from runtime_graph_evidence as evidence
-            join content_document as document
-              on document.id = evidence.document_id
-             and document.library_id = $1
-             and document.document_state = 'active'
-             and document.deleted_at is null
-            where evidence.library_id = $1
-              and evidence.target_kind = 'edge'
-              and evidence.target_id = any($3)
-            group by evidence.target_id
-         ),
-         desired_counts as (
-            select target_edges.id,
-                   coalesce(evidence_counts.support_count, 0) as support_count
-            from target_edges
-            left join evidence_counts on evidence_counts.target_id = target_edges.id
-         )
-         update runtime_graph_edge as edge
-         set support_count = desired_counts.support_count,
-             updated_at = now()
-         from desired_counts
-         where edge.id = desired_counts.id
-           and edge.support_count is distinct from desired_counts.support_count";
 
 pub async fn recalculate_runtime_graph_edge_support_counts_by_ids(
     pool: &PgPool,

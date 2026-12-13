@@ -236,6 +236,7 @@ pub struct OidcSettings {
     pub client_secret: String,
     pub redirect_url: String,
     pub required_group: String,
+    pub admin_on_first_login: bool,
     pub bootstrap_admin_subject: Option<String>,
 }
 
@@ -248,6 +249,7 @@ impl std::fmt::Debug for OidcSettings {
             .field("client_secret", &"<redacted>")
             .field("redirect_url", &self.redirect_url)
             .field("required_group", &self.required_group)
+            .field("admin_on_first_login", &self.admin_on_first_login)
             .field(
                 "bootstrap_admin_subject",
                 &self.bootstrap_admin_subject.as_ref().map(|_| "<redacted>"),
@@ -318,6 +320,8 @@ pub struct Settings {
     pub oidc_client_secret: Option<String>,
     pub oidc_redirect_url: Option<String>,
     pub oidc_required_group: Option<String>,
+    /// Grants admin to new identities admitted by the required OIDC group.
+    pub oidc_admin_on_first_login: bool,
     /// Stable OIDC `sub` which receives `admin` only at first provisioning.
     pub oidc_bootstrap_admin_subject: Option<String>,
     pub ui_bootstrap_extract_text_provider_kind: Option<String>,

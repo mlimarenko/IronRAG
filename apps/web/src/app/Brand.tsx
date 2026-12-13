@@ -1,3 +1,4 @@
+import { Tooltip } from '@/shared/Tooltip'
 import { getBranding } from './branding'
 
 export function BrandMark({
@@ -19,20 +20,24 @@ export function BrandMark({
   )
 }
 
-export function Brand({ compact = false }: Readonly<{ compact?: boolean }>) {
+export function Brand({
+  compact = false,
+  hint = true,
+}: Readonly<{ compact?: boolean; hint?: boolean }>) {
   const branding = getBranding()
   return (
-    <div className={`brand ${compact ? 'brand--compact' : ''}`} aria-label={branding.displayName}>
+    <span className="brand" aria-label={branding.displayName}>
       <BrandMark compact={compact} />
       {!compact && (
-        <span
-          className="brand-type"
-          title={branding.displayName}
-          style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}
-        >
-          <strong>{branding.displayName}</strong>
-        </span>
+        <Tooltip content={branding.displayName} disabled={!hint}>
+          <span
+            className="brand-type"
+            style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}
+          >
+            <strong>{branding.displayName}</strong>
+          </span>
+        </Tooltip>
       )}
-    </div>
+    </span>
   )
 }

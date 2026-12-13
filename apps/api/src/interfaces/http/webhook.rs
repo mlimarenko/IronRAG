@@ -355,6 +355,8 @@ pub struct SubscriptionResponse {
     pub target_url: String,
     pub event_types: Vec<String>,
     pub active: bool,
+    /// Deletion was accepted but has not finished. Retry DELETE to complete it.
+    pub deletion_pending: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -399,6 +401,10 @@ pub struct DeliveryAttemptListPageResponse {
     pub next_cursor: Option<String>,
 }
 
+/// Subscribe to workspace events.
+///
+/// Set `libraryId` to restrict deliveries to one library. The response
+/// omits the signing secret and custom headers.
 #[utoipa::path(
     post,
     path = "/v1/webhooks/workspaces/{workspaceId}/subscriptions",
@@ -476,6 +482,10 @@ pub async fn create_subscription(
     Ok(response)
 }
 
+/// List webhook subscriptions for a workspace.
+///
+/// Subscriptions appear oldest first. Pass `nextCursor` as `cursor`
+/// to continue.
 #[utoipa::path(
     get,
     path = "/v1/webhooks/workspaces/{workspaceId}/subscriptions",
@@ -526,6 +536,10 @@ pub async fn list_subscriptions(
     Ok(Json(SubscriptionListPageResponse { items, next_cursor }))
 }
 
+/// Get a webhook subscription.
+///
+/// Check the destination, event types and active status without retrieving
+/// the signing secret or custom headers.
 #[utoipa::path(
     get,
     path = "/v1/webhooks/subscriptions/{subscriptionId}",
@@ -548,6 +562,10 @@ pub async fn get_subscription(
     Ok(Json(subscription_row_to_response(row)))
 }
 
+/// Update a webhook subscription.
+///
+/// Omit `secret` to keep the current signing secret. Set `active` to
+/// `false` to disable delivery without deleting the subscription.
 #[utoipa::path(
     patch,
     path = "/v1/webhooks/subscriptions/{subscriptionId}",
@@ -638,6 +656,10 @@ pub async fn update_subscription(
     Ok(Json(subscription_row_to_response(row)))
 }
 
+/// Delete a webhook subscription.
+///
+/// A `202` means a delivery is still in progress. Repeat `DELETE` until
+/// the server returns `204`.
 #[utoipa::path(
     delete,
     path = "/v1/webhooks/subscriptions/{subscriptionId}",
@@ -681,6 +703,10 @@ pub async fn delete_subscription(
     }
 }
 
+/// List webhook delivery attempts.
+///
+/// Attempts appear newest first. Use `state` to filter the history for
+/// this subscription.
 #[utoipa::path(
     get,
     path = "/v1/webhooks/subscriptions/{subscriptionId}/attempts",
@@ -800,6 +826,7 @@ fn subscription_row_to_response(
         target_url: std::mem::take(&mut row.target_url),
         event_types: std::mem::take(&mut row.event_types),
         active: row.active,
+        deletion_pending: row.delete_requested_at.is_some(),
         created_at: row.created_at,
         updated_at: row.updated_at,
     }

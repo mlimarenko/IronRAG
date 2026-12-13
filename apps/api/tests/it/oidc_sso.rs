@@ -102,9 +102,12 @@ impl OidcFixture {
     async fn create_oidc_with_provider(
         suite_name: &str,
         provider: &MockOidcProvider,
+        admin_on_first_login: bool,
     ) -> Result<Self> {
         let mut fixture = Self::create_oidc(suite_name).await?;
-        fixture.state = fixture.state.with_oidc_settings_for_tests(provider.settings());
+        let mut settings = provider.settings();
+        settings.admin_on_first_login = admin_on_first_login;
+        fixture.state = fixture.state.with_oidc_settings_for_tests(settings);
         Ok(fixture)
     }
 
@@ -203,6 +206,7 @@ fn base_settings() -> Result<Settings> {
     settings.oidc_client_secret = None;
     settings.oidc_redirect_url = None;
     settings.oidc_required_group = None;
+    settings.oidc_admin_on_first_login = false;
     settings.oidc_bootstrap_admin_subject = None;
     Ok(settings)
 }
@@ -1478,6 +1482,33 @@ async fn configured_sso_admin_mints_bearer_token_with_issuer_and_revocation() ->
 
 #[tokio::test]
 #[ignore = "requires local postgres and redis services"]
+async fn required_group_can_grant_admin_at_first_sign_in() -> Result<()> {
+    let provider = MockOidcProvider::start(MockScenario::default()).await?;
+    let fixture =
+        OidcFixture::create_oidc_with_provider("oidc_group_admin", &provider, true).await?;
+    let result = async {
+        provider.expect_exchange("test-pkce-verifier", "test-nonce")?;
+        let state = format!("state-{}", Uuid::now_v7());
+        let binding = format!("binding-{}", Uuid::now_v7());
+        fixture.redis_set_attempt(&state, &binding, "/graph").await?;
+        let response = fixture.callback(&state, Some(MOCK_AUTHORIZATION_CODE), &binding).await?;
+        ensure!(redirect_location(&response)? == "/graph", "group member was not signed in");
+        let role: String =
+            sqlx::query_scalar("select role::text from iam_user where external_subject = $1")
+                .bind(MOCK_SUBJECT)
+                .fetch_one(&fixture.state.persistence.postgres)
+                .await?;
+        ensure!(role == "admin", "an admitted new identity did not receive the admin role");
+        Ok(())
+    }
+    .await;
+
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis services"]
 async fn callback_tells_the_browser_denied_from_failed_without_identity_details() -> Result<()> {
     let provider = MockOidcProvider::start(MockScenario {
         userinfo: UserInfoScenario::MissingGroup,
@@ -1485,7 +1516,7 @@ async fn callback_tells_the_browser_denied_from_failed_without_identity_details(
     })
     .await?;
     let fixture =
-        OidcFixture::create_oidc_with_provider("oidc_callback_verdict", &provider).await?;
+        OidcFixture::create_oidc_with_provider("oidc_callback_verdict", &provider, true).await?;
     let result = async {
         let return_path = "/graph?layout=force";
         let pkce_verifier = "test-pkce-verifier";
@@ -1527,6 +1558,12 @@ async fn callback_tells_the_browser_denied_from_failed_without_identity_details(
         )?;
         ensure!(provider.metrics().userinfo() == 1, "denied callback skipped userinfo");
         ensure!(!fixture.redis_attempt_exists(&state).await?, "denied attempt was not consumed");
+        let provisioned: bool =
+            sqlx::query_scalar("select exists(select 1 from iam_user where external_subject = $1)")
+                .bind(MOCK_SUBJECT)
+                .fetch_one(&fixture.state.persistence.postgres)
+                .await?;
+        ensure!(!provisioned, "a user without the required group was provisioned");
         Ok(())
     }
     .await;

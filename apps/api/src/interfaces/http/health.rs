@@ -68,7 +68,7 @@ const QUERY_RUNTIME_ENV_KEYS: [&str; 4] = [
     "IRONRAG_PG_HNSW_SCAN_MEM_MULTIPLIER",
 ];
 
-fn running_binary_sha256() -> Option<String> {
+pub(crate) fn running_binary_sha256() -> Option<String> {
     BINARY_SHA256
         .get_or_init(|| {
             #[cfg(target_os = "linux")]
@@ -93,7 +93,7 @@ fn open_file_sha256(mut file: File) -> Option<String> {
     Some(hex::encode(digest.finalize()))
 }
 
-fn resolved_config_sha256(state: &AppState) -> String {
+pub(crate) fn resolved_config_sha256(state: &AppState) -> String {
     // This is deliberately an allow-list of non-secret settings that can
     // change query latency, throughput, or answer selection. Adding such a
     // setting without adding it here makes benchmark runs falsely comparable.
@@ -295,7 +295,7 @@ fn host_memory_total_bytes() -> Option<u64> {
     kilobytes.checked_mul(1024)
 }
 
-fn runtime_resources() -> RuntimeResources {
+pub(crate) fn runtime_resources() -> RuntimeResources {
     RuntimeResources {
         available_parallelism: std::thread::available_parallelism().map(usize::from).unwrap_or(1),
         cgroup_cpu_max: read_trimmed("/sys/fs/cgroup/cpu.max"),
@@ -305,7 +305,7 @@ fn runtime_resources() -> RuntimeResources {
     }
 }
 
-fn runtime_resources_sha256(resources: &RuntimeResources) -> String {
+pub(crate) fn runtime_resources_sha256(resources: &RuntimeResources) -> String {
     let identity = BTreeMap::from([
         ("availableParallelism", serde_json::json!(resources.available_parallelism)),
         ("cgroupCpuMax", serde_json::json!(resources.cgroup_cpu_max)),
@@ -359,6 +359,9 @@ fn current_release_version() -> &'static str {
     ReleaseIdentity::current().reported_version()
 }
 
+/// Check whether the service is running.
+///
+/// Returns the service name, environment and role without probing dependencies.
 #[utoipa::path(
     get,
     path = "/v1/health",
@@ -378,6 +381,10 @@ pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
+/// Check whether the service can accept traffic.
+///
+/// Inspect the dependency, storage and startup checks in the response
+/// body even when the status is `503`.
 #[utoipa::path(
     get,
     path = "/v1/ready",
@@ -400,6 +407,10 @@ pub async fn readiness(
     }
 }
 
+/// Identify the running build.
+///
+/// Returns the service version, role, content visibility contract and
+/// runtime limits. Certificate hashes are null when no pins are configured.
 #[utoipa::path(
     get,
     path = "/v1/version",
@@ -452,6 +463,10 @@ impl From<ReleaseUpdateSnapshot> for ReleaseUpdateResponse {
     }
 }
 
+/// Check for a newer release.
+///
+/// Compare the running version with the latest release known to the server.
+/// The release version and URL may be absent.
 #[utoipa::path(
     get,
     path = "/v1/version/latest",

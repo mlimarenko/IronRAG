@@ -406,7 +406,11 @@ async fn full_document_reads_return_complete_content_and_stable_revision_identit
             .mcp_tool_call(
                 &token,
                 "read_document",
-                json!({ "documentId": document_id, "mode": "full" }),
+                json!({
+                    "documentId": document_id,
+                    "expectedRevisionId": revision_id,
+                    "mode": "full"
+                }),
             )
             .await?;
         assert_eq!(response["result"]["isError"], json!(false));
@@ -423,6 +427,17 @@ async fn full_document_reads_return_complete_content_and_stable_revision_identit
         assert_eq!(payload["totalContentLength"], json!(content.chars().count()));
         assert_eq!(payload["hasMore"], json!(false));
         assert!(payload["continuationToken"].is_null());
+
+        let changed = fixture
+            .mcp_tool_call(
+                &token,
+                "read_document",
+                json!({ "documentId": document_id, "expectedRevisionId": Uuid::now_v7() }),
+            )
+            .await?;
+        assert_eq!(changed["result"]["isError"], json!(true));
+        assert_eq!(changed["result"]["structuredContent"]["errorKind"], json!("stale_revision"));
+        assert!(changed["result"]["structuredContent"]["content"].is_null());
 
         Ok(())
     }
@@ -467,6 +482,23 @@ async fn excerpt_reads_respect_requested_window_and_offsets() -> anyhow::Result<
         assert_eq!(payload["hasMore"], json!(true));
         assert!(payload["continuationToken"].is_string());
 
+        let conflicting = fixture
+            .mcp_tool_call(
+                &token,
+                "read_document",
+                json!({
+                    "continuationToken": payload["continuationToken"],
+                    "expectedRevisionId": Uuid::now_v7()
+                }),
+            )
+            .await?;
+        assert_eq!(conflicting["result"]["isError"], json!(true));
+        assert_eq!(
+            conflicting["result"]["structuredContent"]["errorKind"],
+            json!("invalid_continuation_token")
+        );
+        assert!(conflicting["result"]["structuredContent"]["content"].is_null());
+
         Ok(())
     }
     .await;
@@ -485,15 +517,15 @@ async fn continuation_reads_reconstruct_large_documents_without_gaps_or_duplicat
 
     let result = async {
         let token = fixture.bearer_token(&["documents:read"], "read-continuation").await?;
-        let content = (0..12).map(|index| format!("segment-{index}|")).collect::<String>();
-        let (document_id, _) =
+        let content = (0..1_700).map(|index| format!(" строка-{index}\n")).collect::<String>();
+        let (document_id, revision_id) =
             fixture.create_document_state("continuation-read", "ready", Some(&content)).await?;
 
         let mut reconstructed = String::new();
         let mut next_arguments = json!({
             "documentId": document_id,
             "mode": "full",
-            "length": 9
+            "length": 7_000
         });
         let mut expected_start_offset = 0usize;
 
@@ -513,14 +545,26 @@ async fn continuation_reads_reconstruct_large_documents_without_gaps_or_duplicat
             .context("sliceEndOffset overflow")?;
             assert_eq!(slice_start_offset, expected_start_offset);
 
-            let slice = payload["content"].as_str().context("content slice missing")?;
-            reconstructed.push_str(slice);
+            let text = response["result"]["content"][0]["text"].as_str().context("missing text")?;
+            let json_offset = text.find("\n{").context("text fallback payload missing")?;
+            let header = &text[..json_offset];
+            let text_payload: Value = serde_json::from_str(&text[json_offset + 1..])?;
+            assert!(&text_payload == payload, "text-only window differs from structured window");
+            reconstructed.push_str(text_payload["content"].as_str().context("text slice missing")?);
             expected_start_offset = slice_end_offset;
 
             if payload["hasMore"] == json!(true) {
                 let continuation_token =
                     payload["continuationToken"].as_str().context("continuation token missing")?;
-                next_arguments = json!({ "continuationToken": continuation_token });
+                let text_token = header
+                    .lines()
+                    .find_map(|line| line.strip_prefix("continuationToken: "))
+                    .context("text-only client cannot continue the read")?;
+                assert_eq!(text_token, continuation_token);
+                next_arguments = json!({
+                    "continuationToken": text_token,
+                    "expectedRevisionId": revision_id
+                });
                 continue;
             }
 

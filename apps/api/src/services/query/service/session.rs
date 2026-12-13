@@ -478,8 +478,12 @@ pub(crate) async fn load_prior_grounded_answer_context(
     )
     .await
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+    let ids = executions.iter().map(|execution| execution.id).collect::<Vec<_>>();
+    let excluded =
+        crate::services::mcp::access::non_replayable_count_execution_ids(state, &ids).await?;
+    let visible = executions.into_iter().filter(|execution| !excluded.contains(&execution.id));
     let selected = select_prior_grounded_answer_replay_executions(
-        executions,
+        visible,
         library_id,
         PRIOR_GROUNDED_REPLAY_EXECUTION_LIMIT,
     );

@@ -3,11 +3,12 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import i18n from '@/shared/i18n'
-import { gridFacetKey } from '@/shared/data-grid'
+import { gridFacetKey, parseGridFilters } from '@/shared/data-grid'
 import type { DocumentItem } from '@/shared/types'
 
 import {
   documentsColumnFilters,
+  documentFacetDecoders,
   documentFacetLabel,
   documentFacetOptions,
   documentGridColumns,
@@ -63,7 +64,7 @@ describe('documentsColumnFilters', () => {
 })
 
 describe('documentFacetOptions', () => {
-  it('derives the UI key from the typed value and keeps the exact decimal as the title', () => {
+  it('uses the exact decimal as the facet key and formats only the label', () => {
     const options = documentFacetOptions(
       'cost',
       [
@@ -74,7 +75,7 @@ describe('documentFacetOptions', () => {
       'en',
     )
     expect(options).toEqual([
-      { key: gridFacetKey('0.10'), value: '0.10', label: '$0.10', title: '0.10', count: 2 },
+      { key: gridFacetKey('0.10'), value: '0.10', label: '$0.10', count: 2 },
       { key: gridFacetKey(null), value: null, label: '', count: 1 },
     ])
   })
@@ -134,9 +135,9 @@ describe('documentSelectedFacets', () => {
   })
 
   it('drops a boolean selection no document column can hold instead of rendering it', () => {
-    expect(documentSelectedFacets({ status: [gridFacetKey(true)] }, i18n.t, 'en')).toEqual({
-      status: [{ key: gridFacetKey(true), value: null, label: '', count: -1 }],
-    })
+    const filters = parseGridFilters('{"status":["boolean:true"]}', documentFacetDecoders)
+    expect(documentSelectedFacets(filters, i18n.t, 'en')).toEqual({})
+    expect(documentsColumnFilters(filters)).toBeUndefined()
   })
 
   it('leaves out a column with an empty selection', () => {
@@ -161,7 +162,6 @@ const document: DocumentItem = {
 const DEFAULT_CLOCK_MS = Date.parse('2026-08-20T10:00:00.000Z')
 
 interface ColumnOptions {
-  showDetailColumns?: boolean
   onOpen?: (item: DocumentItem) => void
   processingClockMs?: number
 }
@@ -170,7 +170,6 @@ function columns(options: ColumnOptions = {}) {
   return documentGridColumns({
     locale: 'en',
     t: i18n.t,
-    showDetailColumns: options.showDetailColumns ?? true,
     onOpen: options.onOpen ?? (() => {}),
     processingClockMs: options.processingClockMs ?? DEFAULT_CLOCK_MS,
   })
@@ -183,7 +182,7 @@ function column(id: string, options: ColumnOptions = {}) {
 }
 
 describe('document grid columns', () => {
-  it('adds the detail columns only when the caller asks for them', () => {
+  it('includes every sortable column in the list', () => {
     expect(columns().map((candidate) => candidate.id)).toEqual([
       'file_name',
       'file_type',
@@ -193,13 +192,6 @@ describe('document grid columns', () => {
       'cost',
       'pipeline_time',
       'finished_at',
-    ])
-    expect(columns({ showDetailColumns: false }).map((candidate) => candidate.id)).toEqual([
-      'file_name',
-      'file_type',
-      'file_size',
-      'uploaded_at',
-      'status',
     ])
   })
 
@@ -247,17 +239,40 @@ describe('document grid columns', () => {
     expect(status.displayText?.(document)).toBe('Ready')
   })
 
-  it('renders the uploaded instant with a full-date hover title', () => {
+  it('shows the full date on focus without a native tooltip', async () => {
     const { container } = render(<div>{column('uploaded_at').cell?.(document)}</div>)
-    const cell = container.querySelector('span')!
-    expect(cell).toHaveAttribute('title', expect.stringContaining('2026'))
+    const cell = container.querySelector('time')!
+    expect(cell).not.toHaveAttribute('title')
     expect(cell).toHaveTextContent('2026')
-    expect(cell.getAttribute('title')).not.toBe(cell.textContent)
+    await userEvent.tab()
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('2026')
   })
 
   it('renders the status through the shared translated label and badge tone', () => {
     render(<div>{column('status').cell?.({ ...document, status: 'processing' })}</div>)
     expect(screen.getByText('Processing').closest('.badge')).toHaveClass('badge--processing')
+  })
+
+  it('opens the failed document from its status without expanding or selecting the row', async () => {
+    const user = userEvent.setup()
+    const onOpen = vi.fn()
+    const onRowClick = vi.fn()
+    const reason = 'The document parser could not extract usable content.'
+    const failed: DocumentItem = {
+      ...document,
+      status: 'failed',
+      failureCode: 'parser_failed',
+      statusReason: reason,
+    }
+    render(<div onClick={onRowClick}>{column('status', { onOpen }).cell?.(failed)}</div>)
+
+    expect(screen.queryByText(reason)).not.toBeInTheDocument()
+    const status = screen.getByRole('button', { name: 'Failed: Details' })
+    expect(status).toHaveTextContent('Failed')
+    status.focus()
+    await user.keyboard('{Enter}')
+    expect(onOpen).toHaveBeenCalledWith(failed)
+    expect(onRowClick).not.toHaveBeenCalled()
   })
 
   it('keeps an unknown type or size visible as a dash', () => {
@@ -326,7 +341,6 @@ describe('canonical row and facet values', () => {
     const gridColumns = documentGridColumns({
       locale: 'en',
       t: i18n.t,
-      showDetailColumns: true,
       onOpen: () => {},
       processingClockMs: 0,
     })

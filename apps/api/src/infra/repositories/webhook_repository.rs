@@ -119,7 +119,7 @@ pub async fn create_webhook_subscription(
         ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         returning
             id, workspace_id, library_id, display_name, target_url,
-            event_types, active, created_at, updated_at",
+            event_types, active, delete_requested_at, created_at, updated_at",
     )
     .bind(input.id)
     .bind(input.workspace_id)
@@ -149,7 +149,7 @@ pub async fn get_webhook_subscription_view_by_id_in_workspace_scope(
 ) -> Result<Option<WebhookSubscriptionViewRow>, sqlx::Error> {
     sqlx::query_as::<_, WebhookSubscriptionViewRow>(
         "select id, workspace_id, library_id, display_name, target_url,
-                event_types, active, created_at, updated_at
+                event_types, active, delete_requested_at, created_at, updated_at
          from webhook_subscription
          where id = $1
            and ($2::uuid[] is null or workspace_id = any($2))",
@@ -216,7 +216,7 @@ pub async fn list_webhook_subscriptions_by_workspace(
     let fetch_limit = i64::from(bounded_limit) + 1;
     let mut rows = sqlx::query_as::<_, WebhookSubscriptionViewRow>(
         "select id, workspace_id, library_id, display_name, target_url,
-                event_types, active, created_at, updated_at
+                event_types, active, delete_requested_at, created_at, updated_at
          from webhook_subscription
          where workspace_id = $1
            and (
@@ -311,7 +311,7 @@ async fn update_webhook_subscription_in_scope(
            and not (coalesce($7, false) and delete_requested_at is not null)
          returning
              id, workspace_id, library_id, display_name, target_url,
-             event_types, active, created_at, updated_at",
+             event_types, active, delete_requested_at, created_at, updated_at",
     )
     .bind(id)
     .bind(input.display_name.as_deref())

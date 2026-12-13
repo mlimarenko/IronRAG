@@ -25,9 +25,26 @@ describe('accessModel', () => {
     expect(ACTIVE_TOKEN.status).toBe('active')
   })
 
-  it('never offers iam_admin for workspace-scoped tokens', () => {
-    expect(permissionsForScope('workspace')).not.toContain('iam_admin')
-    expect(permissionsForScope('library')).toContain('iam_admin')
+  it('offers only the grants accepted for each token scope', () => {
+    const library = permissionsForScope('library')
+    const workspace = permissionsForScope('workspace')
+    expect(library).toEqual([
+      'library_read',
+      'library_write',
+      'document_read',
+      'document_write',
+      'connector_admin',
+      'binding_admin',
+      'query_run',
+    ])
+    expect(workspace).toEqual(expect.arrayContaining([...library]))
+    expect(workspace.filter((permission) => !library.includes(permission))).toEqual([
+      'workspace_admin',
+      'workspace_read',
+      'credential_admin',
+      'ops_read',
+      'audit_read',
+    ])
   })
 
   it('converts editable expiry dates consistently', () => {

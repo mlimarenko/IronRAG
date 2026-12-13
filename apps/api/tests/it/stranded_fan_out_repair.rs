@@ -9,9 +9,8 @@
 //! transitions a `library`-subject parent, so the operator repair must derive
 //! the parent's terminal state from the persisted children.
 //!
-//! This suite proves the repair settles exactly that cohort through the shared
-//! aggregate, reports it without writing in dry-run, leaves a parent with a live
-//! child (or no child) alone, and is idempotent. No provider is called.
+//! A reprocess parent can also outlive its admission timeout with no children.
+//! Repair must distinguish that case from a worker still admitting the selection.
 //!
 //! Run with:
 //! `cargo test -p ironrag-backend --features test-support --test it -- --ignored stranded_fan_out_repair::`
@@ -22,6 +21,11 @@ use anyhow::{Context, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use ironrag_backend::domains::ops::DocumentBatchKind;
+use ironrag_backend::infra::repositories::{
+    iam_repository,
+    ops_repository::{self, FanOutSettleGuard},
+};
 use ironrag_backend::services::maintenance::repair;
 
 const STRANDED_FAN_OUT_OPERATION_KIND: &str = "batch_delete_documents";
@@ -53,6 +57,16 @@ async fn plant_fan_out(
     .execute(pool)
     .await
     .context("failed to plant a fan-out parent")?;
+    plant_fan_out_children(fixture, parent_id, child_statuses).await?;
+    Ok(parent_id)
+}
+
+async fn plant_fan_out_children(
+    fixture: &ContentLifecycleFixture,
+    parent_id: Uuid,
+    child_statuses: &[&str],
+) -> Result<()> {
+    let pool = &fixture.state.persistence.postgres;
     for child_status in child_statuses {
         sqlx::query(
             "insert into ops_async_operation (
@@ -73,7 +87,31 @@ async fn plant_fan_out(
         .await
         .context("failed to plant a fan-out child")?;
     }
-    Ok(parent_id)
+    Ok(())
+}
+
+async fn plant_reprocess_batch(
+    fixture: &ContentLifecycleFixture,
+    principal_id: Uuid,
+    expected: usize,
+    child_statuses: &[&str],
+) -> Result<Uuid> {
+    let parent = fixture
+        .state
+        .application_services
+        .ops
+        .create_document_batch_parent(
+            &fixture.state,
+            fixture.workspace_id,
+            fixture.library_id,
+            principal_id,
+            expected,
+            DocumentBatchKind::Reprocess { timeout: std::time::Duration::from_hours(2) },
+        )
+        .await?;
+    assert!(parent.result_json.is_none(), "a pending operation exposes no result");
+    plant_fan_out_children(fixture, parent.id, child_statuses).await?;
+    Ok(parent.id)
 }
 
 async fn operation_status_and_code(
@@ -178,11 +216,167 @@ async fn settles_ready_parent_when_every_child_is_ready() -> Result<()> {
             operation_status_and_code(&fixture.state.persistence.postgres, parent_id).await?;
         assert_eq!(status, "ready", "a fan-out with only successful children settles ready");
         assert_eq!(failure_code, None, "a ready parent carries no failure code");
+
+        let pool = &fixture.state.persistence.postgres;
+        let principal = iam_repository::create_principal(
+            pool, "api_token", "Batch reprocess recovery", None,
+        ).await?;
+        let partial = plant_reprocess_batch(&fixture, principal.id, 2, &["ready"]).await?;
+        let timeout = ops_repository::settle_fan_out_operation_from_children(
+            pool, partial, Some("batch_timeout"), None, None, FanOutSettleGuard::InFlight,
+        ).await?.context("timeout must settle partial selection")?;
+        assert_eq!(timeout.status, "failed");
+        assert_eq!(timeout.failure_code.as_deref(), Some("batch_timeout"));
+
+        let complete = plant_reprocess_batch(&fixture, principal.id, 2, &["ready", "ready"]).await?;
+        let failed = plant_reprocess_batch(&fixture, principal.id, 1, &["failed"]).await?;
+        let without_receipt = plant_fan_out(
+            &fixture, "batch_reprocess_documents", "processing", &["ready"],
+        ).await?;
+        let incomplete = plant_reprocess_batch(&fixture, principal.id, 2, &["ready"]).await?;
+        sqlx::query("update ops_async_operation set result_json = result_json - 'timeoutSeconds' where id = $1")
+            .bind(incomplete).execute(pool).await?;
+        sqlx::query("update ops_async_operation set failure_code = 'source_unavailable' where parent_async_operation_id = $1")
+            .bind(failed).execute(pool).await?;
+        let recovered = repair::reconcile_stranded_fan_out_operations(&fixture.state, false).await?;
+        assert_eq!(recovered.settled, 4);
+        assert_eq!(operation_status_and_code(pool, complete).await?, ("ready".into(), None));
+        assert_eq!(
+            operation_status_and_code(pool, failed).await?,
+            ("failed".into(), Some("source_unavailable".into())),
+        );
+        for id in [without_receipt, incomplete] {
+            assert_eq!(
+                operation_status_and_code(pool, id).await?,
+                ("failed".into(), Some("children_unconfirmed".into())),
+            );
+        }
+
         Ok(())
     }
     .await;
     fixture.cleanup().await?;
     result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service"]
+async fn incomplete_reprocess_waits_for_its_saved_deadline_even_without_children() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let principal =
+            iam_repository::create_principal(pool, "api_token", "Reprocess deadline", None).await?;
+        let empty = plant_reprocess_batch(&fixture, principal.id, 2, &[]).await?;
+        let partial = plant_reprocess_batch(&fixture, principal.id, 2, &["ready"]).await?;
+        let active = plant_reprocess_batch(&fixture, principal.id, 2, &["processing"]).await?;
+        let ids = [empty, partial, active];
+        for (minutes, expected) in [(90, 0), (121, 2)] {
+            sqlx::query(
+                "update ops_async_operation set created_at = now() - make_interval(mins => $2)
+                  where id = any($1)",
+            )
+            .bind(&ids[..])
+            .bind(minutes)
+            .execute(pool)
+            .await?;
+            let dry = repair::reconcile_stranded_fan_out_operations(&fixture.state, true).await?;
+            assert_eq!((dry.candidates, dry.settled), (expected, 0));
+            for id in ids {
+                assert_eq!(operation_status_and_code(pool, id).await?, ("processing".into(), None));
+            }
+            let run = repair::reconcile_stranded_fan_out_operations(&fixture.state, false).await?;
+            assert_eq!((run.candidates, run.settled), (expected, expected));
+        }
+        for id in [empty, partial] {
+            assert_eq!(
+                operation_status_and_code(pool, id).await?,
+                ("failed".into(), Some("children_unconfirmed".into())),
+            );
+        }
+        assert_eq!(operation_status_and_code(pool, active).await?, ("processing".into(), None));
+        let rerun = repair::reconcile_stranded_fan_out_operations(&fixture.state, false).await?;
+        assert_eq!(rerun.candidates, 0);
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service"]
+async fn repair_rechecks_children_after_concurrent_admission() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let pool = &fixture.state.persistence.postgres;
+    let principal = iam_repository::create_principal(pool, "api_token", "Batch", None).await?;
+    let parent = plant_reprocess_batch(&fixture, principal.id, 1, &[]).await?;
+    sqlx::query(
+        "update ops_async_operation set created_at = now() - interval '3 hours' where id = $1",
+    )
+    .bind(parent)
+    .execute(pool)
+    .await?;
+    let child = ops_repository::NewOpsAsyncOperation {
+        workspace_id: fixture.workspace_id,
+        library_id: Some(fixture.library_id),
+        operation_kind: "content_mutation",
+        surface_kind: "rest",
+        requested_by_principal_id: Some(principal.id),
+        status: "accepted",
+        subject_kind: "document",
+        subject_id: Some(Uuid::now_v7()),
+        parent_async_operation_id: Some(parent),
+        completed_at: None,
+        failure_code: None,
+    };
+    let mut admission = pool.begin().await?;
+    let accepted =
+        ops_repository::create_async_operation_with_transaction(&mut admission, &child).await?;
+    let writer = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let pid = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&writer).await?;
+    let settle = ops_repository::settle_fan_out_operation_from_children(
+        &writer,
+        parent,
+        Some("children_unconfirmed"),
+        None,
+        None,
+        FanOutSettleGuard::Stranded,
+    );
+    let commit = async {
+        crate::postgres_activity::wait_for_backend_lock(pool, pid, "ops_async_operation").await?;
+        admission.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (settled, committed) = tokio::join!(settle, commit);
+    writer.close().await;
+    assert!(settled?.is_none());
+    committed?;
+    assert_eq!(operation_status_and_code(pool, parent).await?, ("processing".into(), None));
+
+    sqlx::query("update ops_async_operation set status = 'ready' where id = $1")
+        .bind(accepted.id)
+        .execute(pool)
+        .await?;
+    let report = repair::reconcile_stranded_fan_out_operations(&fixture.state, false).await?;
+    assert_eq!(report.settled, 1);
+    assert_eq!(operation_status_and_code(pool, parent).await?, ("ready".into(), None));
+    let refused = ops_repository::NewOpsAsyncOperation {
+        status: "failed",
+        failure_code: Some("admission_refused"),
+        completed_at: Some(chrono::Utc::now()),
+        subject_id: Some(Uuid::now_v7()),
+        ..child
+    };
+    assert!(matches!(
+        ops_repository::create_async_operation(pool, &refused).await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+    assert_eq!(ops_repository::get_async_operation_progress(pool, parent).await?.total, 1);
+    fixture.cleanup().await
 }
 
 #[tokio::test]

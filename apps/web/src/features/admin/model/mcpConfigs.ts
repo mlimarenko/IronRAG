@@ -5,7 +5,7 @@ export function getMcpConfigs(origin: string): McpClientConfig[] {
   return [
     {
       name: 'Claude Code',
-      config: `claude mcp add ironrag ${mcpUrl} \\\n+  --transport http \\\n+  --header "Authorization: Bearer $IRONRAG_MCP_TOKEN"`,
+      config: `claude mcp add --transport http ironrag ${mcpUrl} \\\n  --header "Authorization: Bearer $IRONRAG_MCP_TOKEN"`,
     },
     {
       name: 'Claude Desktop',
@@ -25,7 +25,7 @@ export function getMcpConfigs(origin: string): McpClientConfig[] {
     },
     {
       name: 'OpenClaw',
-      config: `openclaw mcp set ironrag '{"url":"${mcpUrl}","headers":{"Authorization":"Bearer $IRONRAG_MCP_TOKEN"}}'`,
+      config: `openclaw mcp set ironrag '{"url":"${mcpUrl}","transport":"streamable-http","headers":{"Authorization":"Bearer \${IRONRAG_MCP_TOKEN}"}}'`,
     },
     {
       name: 'Hermes',

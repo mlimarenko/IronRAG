@@ -1,4 +1,3 @@
-import { Field, Textarea } from '@piping-space/ui'
 import { ExternalLink, FileUp, FolderUp, RotateCw, UploadCloud } from 'lucide-react'
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -6,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { formatBytes } from '@/shared/format'
 import { Button, Modal } from '@/shared/ui'
 import { DOCUMENT_FILE_INPUT_ACCEPT } from './model/uploadAccept'
+import { DocumentHintField } from './components/documents-page/DocumentHintField'
 import type { UploadQueueController } from './components/documents-page/useUploadQueueController'
 
 export function UploadDialog({ controller }: Readonly<{ controller: UploadQueueController }>) {
@@ -34,30 +34,24 @@ export function UploadDialog({ controller }: Readonly<{ controller: UploadQueueC
     <>
       <input
         ref={fileInputRef}
-        className="visually-hidden"
+        hidden
         type="file"
         multiple
         accept={DOCUMENT_FILE_INPUT_ACCEPT}
         onChange={handleFileSelect}
       />
-      <input
-        ref={folderInputRef}
-        className="visually-hidden"
-        type="file"
-        multiple
-        onChange={handleFolderSelect}
-      />
+      <input ref={folderInputRef} hidden type="file" multiple onChange={handleFolderSelect} />
       <Modal
         open={uploadDialogOpen}
         onOpenChange={(open) => {
           if (!open) cancelUploadDialog()
         }}
-        title={t('documents.uploadDialogTitle')}
+        title={t('documents.uploadDocuments')}
         description={t('documents.uploadDialogChosenFiles', { count: uploadDialogFileCount })}
         footer={
           <>
             <Button onClick={cancelUploadDialog}>{t('common.cancel')}</Button>
-            <Button variant="primary" onClick={() => void confirmUploadDialog()}>
+            <Button variant="default" onClick={() => void confirmUploadDialog()}>
               <UploadCloud size={15} />
               {t('documents.uploadDialogConfirm')}
             </Button>
@@ -76,21 +70,7 @@ export function UploadDialog({ controller }: Readonly<{ controller: UploadQueueC
             <span>{t('documents.uploadDialogHintAppliesToAll')}</span>
           </button>
         </div>
-        <Field
-          className="upload-hint"
-          label={t('documents.documentHint')}
-          description={t('documents.documentHintHelp')}
-        >
-          {(control) => (
-            <Textarea
-              {...control}
-              maxLength={1024}
-              value={uploadDialogHint}
-              onChange={(event) => setUploadDialogHint(event.target.value)}
-              placeholder={t('documents.documentHintEditPlaceholder')}
-            />
-          )}
-        </Field>
+        <DocumentHintField value={uploadDialogHint} onChange={setUploadDialogHint} />
       </Modal>
       <Modal
         open={Boolean(duplicateConflict)}
@@ -103,7 +83,7 @@ export function UploadDialog({ controller }: Readonly<{ controller: UploadQueueC
         })}
         footer={
           <>
-            <Button variant="primary" onClick={() => void resolveDuplicate('replace')}>
+            <Button variant="default" onClick={() => void resolveDuplicate('replace')}>
               <RotateCw size={14} />
               {t('documents.duplicateReplace')}
             </Button>

@@ -433,6 +433,7 @@ pub(super) async fn store_query_result_cache_winner(
     {
         if let Err(error) = result_cache::put_cached_execution_id(
             &state.persistence.redis,
+            Some(&state.persistence.process_witness),
             &cache_context.cache_key,
             row.source_execution_id,
             remaining_ttl_seconds,
@@ -461,6 +462,7 @@ pub(super) async fn evict_query_result_cache_entry(
 ) {
     if let Err(error) = result_cache::delete_cached_execution_id_if_matches(
         &state.persistence.redis,
+        Some(&state.persistence.process_witness),
         &cache_context.cache_key,
         source_execution_id,
     )
@@ -482,6 +484,7 @@ pub(super) async fn evict_query_result_cache_entry(
 pub(super) fn query_detail_has_grounding_references(detail: &QueryExecutionDetail) -> bool {
     !detail.chunk_references.is_empty()
         || !detail.prepared_segment_references.is_empty()
+        || !detail.document_window_references.is_empty()
         || !detail.technical_fact_references.is_empty()
         || !detail.graph_node_references.is_empty()
         || !detail.graph_edge_references.is_empty()

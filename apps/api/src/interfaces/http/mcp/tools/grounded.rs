@@ -475,7 +475,8 @@ async fn append_grounded_answer_audit(
                 context_bundle_id: outcome.context_bundle_id,
                 workspace_id: outcome.execution.workspace_id,
                 library_id: outcome.execution.library_id,
-                question_preview: Some(outcome.request_turn.content_text.clone()),
+                question_preview: (routing.runtime_surface == RuntimeSurfaceKind::Mcp)
+                    .then(|| outcome.request_turn.content_text.clone()),
             },
         )
         .await

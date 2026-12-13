@@ -5,6 +5,7 @@ import type { AssistantMessage } from '@/shared/types'
 import type { AssistantEvidenceView } from '@/features/assistant/model/assistantAdapter'
 
 import {
+  advanceTurnElapsed,
   applyTurnResultToMessages,
   ASSISTANT_IN_PROGRESS_LIMIT_MS,
   countAvailableEvidenceRecords,
@@ -15,11 +16,22 @@ import {
   serverTurnDurationMs,
 } from './assistantPageState'
 
+it('does not count the wait for session creation against the stream timeout', () => {
+  const pending = createPendingAssistantMessage(0)
+  const now = performance.now() + 30_000 + 170_000
+  const working = { ...pending, ...advanceTurnElapsed(pending, 170_000, now) }
+  expect(isInProgressAssistantTurn(working)).toBe(true)
+  expect(working.elapsedMs).toBe(170_000)
+  const expired = advanceTurnElapsed(working, ASSISTANT_IN_PROGRESS_LIMIT_MS, now + 25_000)
+  expect(isInProgressAssistantTurn({ ...working, ...expired })).toBe(false)
+})
+
 function turnResult(): AssistantTurnExecutionResponse {
   return {
     chunkReferences: [],
     entityReferences: [],
     preparedSegmentReferences: [],
+    documentWindowReferences: [],
     relationReferences: [],
     technicalFactReferences: [],
     runtimeStageSummaries: [],
@@ -123,6 +135,7 @@ function evidenceMessage(evidence: Partial<AssistantEvidenceView> = {}): Assista
       referenceSummary: null,
       relationRefs: [],
       segmentRefs: [],
+      documentWindowRefs: [],
       verificationState: 'verified',
       verificationWarnings: [],
       ...evidence,

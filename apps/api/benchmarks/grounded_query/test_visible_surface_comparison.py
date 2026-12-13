@@ -309,7 +309,7 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
         self.assertEqual(ui["visibleTextSha256"], sha256_text("answer"))
         self.assertEqual(ui["capture"]["kind"], "ui_dom")
         self.assertEqual(ui["capture"]["artifactSha256"], CAPTURE_SHA256["ui"])
-        self.assertEqual(ui["scope"]["workspaceId"], None)
+        self.assertIsNone(ui["scope"]["workspaceId"])
         self.assertEqual(ui["scope"]["workspaceStatus"], "absent")
         self.assertEqual(ui["references"]["items"][0]["byteStart"], 0)
         self.assertEqual(ui["links"]["sourcePanel"]["items"][0]["href"], SOURCE_HREF)
@@ -397,6 +397,49 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
             )
         self.assertEqual(result["cases"][0]["status"], "rejected")
 
+    def test_references_validate_each_item(self):
+        case = self.load_case(answerRequiredAll=["answer"])
+        references = receipt_for(case, "ui", expected_surface("ui", 1))["references"]
+        first = references["items"][0]
+        second = {**first, "id": uuid_value(42)}
+        validated = comparison.validate_references(
+            {**references, "items": [first, second]}, {REVISION_ID}, "receipt.references"
+        )
+        self.assertEqual([item["id"] for item in validated["items"]], [first["id"], second["id"]])
+
+        for changes, reason in (
+            ({"kind": "unknown"}, "invalid receipt.references.kind"),
+            ({"revisionId": uuid_value(98)}, "foreign or stale revision"),
+            ({"byteEnd": None}, "byte range requires both bounds"),
+            ({"byteStart": -1}, "invalid receipt.references.byteStart"),
+            ({"byteEnd": 0}, "invalid receipt.references byte range"),
+            ({"textSha256": "invalid"}, "invalid receipt.references.textSha256"),
+        ):
+            candidate = {**references, "items": [first, {**second, **changes}]}
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
+                comparison.validate_references(candidate, {REVISION_ID}, "receipt.references")
+
+    def test_reference_range_status_covers_all_items(self):
+        case = self.load_case(answerRequiredAll=["answer"])
+        references = receipt_for(case, "ui", expected_surface("ui", 1))["references"]
+        bounded = references["items"][0]
+        unbounded = {**bounded, "id": uuid_value(42), "byteStart": None, "byteEnd": None}
+        for ranges_status, items, reason in (
+            ("present", [bounded, unbounded], "declared present ranges but some items lack them"),
+            ("absent", [bounded], "declared missing ranges but some items carry them"),
+            ("not_applicable", [bounded], "declared missing ranges but some items carry them"),
+            ("present", [], "without items cannot declare present ranges"),
+        ):
+            candidate = {
+                "status": "present" if items else "none",
+                "rangesStatus": ranges_status,
+                "items": items,
+            }
+            with self.subTest(ranges_status=ranges_status, item_count=len(items)), self.assertRaisesRegex(
+                ValueError, reason
+            ):
+                comparison.validate_references(candidate, {REVISION_ID}, "receipt.references")
+
     def test_question_and_case_definition_mismatch_are_rejected(self):
         case = self.load_case(answerRequiredAll=["answer"])
         surfaces = {"ui": expected_surface("ui", 1)}
@@ -417,12 +460,10 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
         surfaces = {"ui": expected_surface("ui", 1)}
         manifest = manifest_for(case, surfaces)
         manifest["cases"][0]["questionSha256"] = "0" * 64
+        receipt = receipt_for(case, "ui", surfaces["ui"])
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ValueError, "questionSha256"):
-                self.compare(
-                    Path(directory), manifest,
-                    [receipt_for(case, "ui", surfaces["ui"])],
-                )
+                self.compare(Path(directory), manifest, [receipt])
 
     def test_missing_capture_is_incomplete_and_not_reconstructed(self):
         case = self.load_case(answerRequiredAll=["answer"])
@@ -548,6 +589,38 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
                     },
                 )
 
+    def test_missing_preserve_spans_are_reported_once_per_surface(self):
+        case = self.load_case(answerRequiredAll=["answer"])
+        surfaces = {
+            "ui": expected_surface("ui", 1),
+            "external_mcp": expected_surface("external_mcp", 10),
+        }
+        manifest = manifest_for(case, surfaces)
+        for span_status, incomplete_surfaces in (
+            ("absent", ("external_mcp", "ui")),
+            ("not_applicable", ("external_mcp",)),
+            ("none", ()),
+        ):
+            with self.subTest(span_status=span_status), tempfile.TemporaryDirectory() as directory:
+                receipts = [
+                    receipt_for(case, surface, expected)
+                    for surface, expected in surfaces.items()
+                ]
+                for receipt in receipts:
+                    receipt["preserveSpans"] = {"status": span_status, "items": []}
+                case_result = self.compare(Path(directory), manifest, receipts, case)["cases"][0]
+                for surface, result in case_result["surfaces"].items():
+                    expected_gaps = ["preserveSpans"] if surface in incomplete_surfaces else []
+                    self.assertEqual(result["evidenceGaps"], expected_gaps, surface)
+                self.assertEqual(
+                    case_result["evidenceGaps"],
+                    [f"{surface}:preserveSpans" for surface in incomplete_surfaces],
+                )
+                self.assertEqual(
+                    case_result["status"], "incomplete" if incomplete_surfaces else "passed"
+                )
+                self.assertEqual(case_result["comparisonPass"], not incomplete_surfaces)
+
     def test_present_preserve_span_does_not_override_failed_answer_rubric(self):
         case = self.load_case(answerRequiredAll=["required"])
         surfaces = {
@@ -608,6 +681,32 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
         case_result = result["cases"][0]
         self.assertEqual(case_result["status"], "rejected")
         self.assertIn("visible text", case_result["rejections"][0]["reason"])
+
+    def test_manifest_surface_capture_requires_text_and_matching_kind(self):
+        surface = expected_surface("ui", 1)
+        validated = comparison.validate_manifest_surface(surface, "ui", "manifest.ui")
+        self.assertEqual(validated["capture"], surface["capture"])
+        absent = {**surface, "visibleTextSha256": None, "capture": None}
+        self.assertIsNone(
+            comparison.validate_manifest_surface(absent, "ui", "manifest.ui")["capture"]
+        )
+        for changes, reason in (
+            ({"visibleTextSha256": None}, "capture requires an expected visible text"),
+            ({"visibleTextSha256": "invalid"}, "invalid manifest.ui.visibleTextSha256"),
+            (
+                {"capture": {**surface["capture"], "kind": "mcp_content"}},
+                "invalid manifest.ui.capture.kind",
+            ),
+            (
+                {"capture": {**surface["capture"], "artifactSha256": "invalid"}},
+                "invalid manifest.ui.capture.artifactSha256",
+            ),
+            ({"capture": {"kind": "ui_dom"}}, "invalid manifest.ui.capture fields"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
+                comparison.validate_manifest_surface(
+                    {**surface, **changes}, "ui", "manifest.ui"
+                )
 
     def test_capture_artifact_mismatch_is_rejected(self):
         case = self.load_case(answerRequiredAll=["answer"])
@@ -691,6 +790,7 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
                 self.assertEqual(result["status"], status)
                 self.assertIsNone(result["surfaces"]["ui"]["linkOpening"]["pass"])
                 answer = result["surfaces"]["external_mcp"]
+                self.assertEqual(answer["status"], status)
                 self.assertTrue(answer["answerPass"])
                 self.assertIs(answer["linkOpening"]["pass"], opened)
                 self.assertEqual(
@@ -719,6 +819,7 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
                 case_result = result["cases"][0]
                 surface_result = case_result["surfaces"]["ui"]
                 self.assertEqual(case_result["status"], "incomplete")
+                self.assertEqual(surface_result["status"], "incomplete")
                 self.assertIn(
                     "ui:links.sourcePanel.items[0].opened", case_result["evidenceGaps"]
                 )
@@ -760,6 +861,7 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
             ["links.sourcePanel.items[0].opened"],
         )
         self.assertEqual(case_result["status"], "incomplete")
+        self.assertEqual(surface_result["status"], "incomplete")
 
     def test_observed_empty_link_group_is_not_a_failed_link(self):
         case = self.load_case(answerRequiredAll=["answer"])
@@ -805,6 +907,58 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
         self.assertEqual(case_result["status"], "incomplete")
         self.assertIn("ui:links.sourcePanel", case_result["evidenceGaps"])
         self.assertIsNone(case_result["surfaces"]["ui"]["linkOpening"]["pass"])
+
+    def test_receipt_identity_and_warnings_are_checked(self):
+        case = self.load_case(answerRequiredAll=["answer"])
+        surfaces = {"ui": expected_surface("ui", 1)}
+        manifest = manifest_for(case, surfaces)
+        for mutate, reason in (
+            (lambda receipt: receipt["build"].update({"release": "other"}), "build identity"),
+            (lambda receipt: receipt.update({"sourceRevision": "0" * 40}), "sourceRevision"),
+            (
+                lambda receipt: receipt.update(
+                    {"warnings": ["warning"] * (comparison.MAX_WARNINGS + 1)}
+                ),
+                "warnings bound",
+            ),
+            (lambda receipt: receipt.update({"warnings": [1]}), "warning type"),
+        ):
+            receipt = receipt_for(case, "ui", surfaces["ui"])
+            mutate(receipt)
+            with tempfile.TemporaryDirectory() as directory:
+                result = self.compare(Path(directory), manifest, [receipt])
+            self.assertEqual(result["cases"][0]["status"], "rejected", reason)
+
+    def test_manifest_case_identity_and_surface_guards(self):
+        case = self.load_case(answerRequiredAll=["answer"])
+        surfaces = {
+            "ui": expected_surface("ui", 1),
+            "external_mcp": expected_surface("external_mcp", 10),
+        }
+        base = manifest_for(case, surfaces)
+
+        def reuse_primary(manifest):
+            execution = manifest["cases"][0]["surfaces"]["external_mcp"]["execution"]
+            execution["primaryExecutionId"] = uuid_value(1)
+            execution["visibleExecutionId"] = uuid_value(1)
+
+        for mutate, reason in (
+            (lambda manifest: manifest["cases"].append(copy.deepcopy(manifest["cases"][0])),
+             "duplicate manifest case"),
+            (lambda manifest: manifest["cases"][0].update({"caseId": "other"}),
+             "does not exist in the trusted suite"),
+            (lambda manifest: manifest["cases"][0]["surfaces"].update(
+                {"graph": copy.deepcopy(manifest["cases"][0]["surfaces"]["ui"])}),
+             "unsupported surface"),
+            (reuse_primary, "reuses an execution identifier"),
+        ):
+            with self.subTest(reason=reason):
+                manifest = copy.deepcopy(base)
+                mutate(manifest)
+                with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(
+                    ValueError, reason
+                ):
+                    self.compare(Path(directory), manifest, [])
 
     def test_manifest_must_cover_every_suite_case(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -879,8 +1033,9 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 invalid = copy.deepcopy(surfaces)
                 invalid["ui"]["execution"][field] = value
+                manifest = manifest_for(case, invalid)
                 with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, message):
-                    self.compare(Path(directory), manifest_for(case, invalid), [])
+                    self.compare(Path(directory), manifest, [])
 
         for field in ("primaryExecutionId", "repair"):
             with self.subTest(external_field=field):
@@ -891,8 +1046,9 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
                     external["visibleExecutionId"] = uuid_value(5)
                 else:
                     external[field] = uuid_value(2)
+                manifest = manifest_for(case, invalid)
                 with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, "across surfaces"):
-                    self.compare(Path(directory), manifest_for(case, invalid), [])
+                    self.compare(Path(directory), manifest, [])
 
         receipts = [receipt_for(case, surface, expected) for surface, expected in surfaces.items()]
         for ids in ([uuid_value(1), uuid_value(2), uuid_value(5), uuid_value(5)],
@@ -902,6 +1058,32 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as directory:
                     result = self.compare(Path(directory), manifest_for(case, surfaces), receipts)
                 self.assertEqual(result["cases"][0]["status"], "rejected")
+
+    def test_execution_rejects_children_status_from_other_surface(self):
+        for surface, other_surface, message in (
+            ("ui", "external_mcp", "UI children cannot be not_applicable"),
+            ("external_mcp", "ui", "external MCP children must be not_applicable"),
+        ):
+            execution = execution_for(surface, 1)
+            execution["children"] = execution_for(other_surface, 1)["children"]
+            with self.subTest(surface=surface), self.assertRaisesRegex(ValueError, message):
+                comparison.validate_execution(execution, surface, "execution")
+
+    def test_external_mcp_rejects_mismatched_execution_ids(self):
+        surface = "external_mcp"
+        primary_only = execution_for(surface, 10)
+        self.assertEqual(
+            comparison.validate_execution(primary_only, surface, "execution"), primary_only
+        )
+        for execution, message in (
+            ({**primary_only, "visibleExecutionId": uuid_value(31)}, "must be the primary execution"),
+            (
+                execution_for(surface, 10, repair_ids=[uuid_value(10), uuid_value(31)]),
+                "requires unique execution identifiers",
+            ),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                comparison.validate_execution(execution, surface, "execution")
 
     def test_visible_execution_id_follows_repair_chain(self):
         case = self.load_case(answerRequiredAll=["answer"])
@@ -951,6 +1133,24 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     comparison.load_json_file(path, comparison.MAX_RECEIPT_BYTES, "receipt")
 
+    def test_receipt_hygiene_checks_keys_inside_lists(self):
+        for key, reason in (
+            (1, "requires string keys"),
+            ("Hea-ders", "contains transport credentials"),
+            ("Execution_Detail", "contains a forbidden payload field"),
+        ):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"^receipt {reason}$"):
+                comparison.validate_hygiene({"entries": [{key: None}]}, "receipt")
+
+    def test_receipt_hygiene_checks_depth_even_for_scalar_leaves(self):
+        nested: object = None
+        for depth in range(comparison.native.MAX_JSON_DEPTH):
+            nested = {"entry": nested} if depth % 2 == 0 else [nested]
+
+        comparison.validate_hygiene(nested, "receipt")
+        with self.assertRaisesRegex(ValueError, "^receipt nesting exceeds bound$"):
+            comparison.validate_hygiene({"entry": nested}, "receipt")
+
     def test_receipts_for_unknown_cases_are_refused(self):
         case = self.load_case(answerRequiredAll=["answer"])
         surfaces = {"ui": expected_surface("ui", 1)}
@@ -961,28 +1161,49 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "absent from the trusted manifest"):
                 self.compare(Path(directory), manifest, [receipt])
 
-    def test_manifest_latency_source_requires_latency_and_the_receipt_source(self):
+    def test_manifest_latency_source_requires_latency(self):
         case = self.load_case(answerRequiredAll=["answer"])
         surfaces = {"ui": expected_surface("ui", 1, latency_source=UI_CLOCK)}
-        manifest = manifest_for(case, surfaces)
         receipt = receipt_for(case, "ui", surfaces["ui"])
-        with tempfile.TemporaryDirectory() as directory:
-            result = self.compare(Path(directory), manifest, [receipt])
-        self.assertEqual(result["cases"][0]["rejections"], [])
-
         surfaces["ui"].pop("latencyMs")
+        manifest = manifest_for(case, surfaces)
         with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(
             ValueError, "latencySource requires latencyMs"
         ):
-            self.compare(Path(directory), manifest_for(case, surfaces), [receipt])
+            self.compare(Path(directory), manifest, [receipt], case)
 
-        surfaces = {"ui": expected_surface("ui", 1, latency_source=UI_CLOCK)}
+    def test_receipt_latency_and_ledger_must_match_manifest(self):
+        case = self.load_case(answerRequiredAll=["answer"])
+        surfaces = {"ui": expected_surface("ui", 1, latency_ms=0.0, latency_source=UI_CLOCK)}
+        manifest = manifest_for(case, surfaces)
         receipt = receipt_for(case, "ui", surfaces["ui"])
-        receipt["lineage"]["latency"]["source"] = UI_READBACK_CLOCK
         with tempfile.TemporaryDirectory() as directory:
-            result = self.compare(Path(directory), manifest_for(case, surfaces), [receipt])
-        self.assertEqual(result["cases"][0]["status"], "rejected")
-        self.assertIn("latency source", result["cases"][0]["rejections"][0]["reason"])
+            result = self.compare(Path(directory), manifest, [receipt], case)
+        self.assertEqual(result["cases"][0]["rejections"], [])
+        self.assertIn("ui", result["cases"][0]["surfaces"])
+
+        for field, update, reason in (
+            ("latency", {"answerLatencyMs": 1.0}, "latency"),
+            ("latency", {"source": UI_READBACK_CLOCK}, "latency source"),
+            ("ledger", {"entrySha256": "e" * 64}, "ledger"),
+            ("latency", None, "latency"),
+            ("ledger", None, "ledger"),
+        ):
+            with self.subTest(field=field, update=update), tempfile.TemporaryDirectory() as directory:
+                candidate = copy.deepcopy(receipt)
+                lineage = candidate["lineage"]
+                if update is None:
+                    lineage[field] = {"status": "absent"}
+                else:
+                    lineage[field].update(update)
+                result = self.compare(Path(directory), manifest, [candidate], case)
+                case_result = result["cases"][0]
+                self.assertEqual(case_result["status"], "rejected")
+                self.assertFalse(case_result["comparisonPass"])
+                self.assertEqual(
+                    case_result["rejections"][0]["reason"],
+                    f"receipt {reason} does not match the manifest",
+                )
 
     def test_non_opt_in_report_has_no_performance_section(self):
         case = self.load_case(answerRequiredAll=["answer"])

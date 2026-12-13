@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use redis::Client as RedisClient;
@@ -8,7 +8,10 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 
-use super::tls_pin_proxy::{TlsPinProxies, UpstreamProtocol, start_tls_pin_proxy};
+use super::{
+    process_witness::ProcessWitness,
+    tls_pin_proxy::{TlsPinProxies, UpstreamProtocol, start_tls_pin_proxy},
+};
 use crate::{app::config::Settings, domains::deployment::ServiceRole};
 
 // Forces the crate to rebuild whenever the required schema baseline changes.
@@ -26,7 +29,11 @@ const STARTUP_CONTROL_POOL_CONNECTIONS: u32 = 1;
 // process budget permits. The minimum four-connection layout is one main, two
 // heartbeat/reaper, and one scheduler connection.
 const WORKER_CONTROL_POOL_MIN_CONNECTIONS: u32 = 3;
-const WORKER_CONTROL_POOL_MAX_CONNECTIONS: u32 = 12;
+// Each in-flight graph publication holds one guarded control connection until
+// its lifecycle commit. A 12-connection ceiling silently capped ingestion at 11
+// jobs regardless of the configured budget. Keep the ceiling high enough for the
+// admitted worker wave while the balanced split still reserves main lanes.
+const WORKER_CONTROL_POOL_MAX_CONNECTIONS: u32 = 64;
 const WORKER_CONTROL_RESERVED_CONNECTIONS: u32 = 1;
 const WORKER_SCHEDULER_CONTROL_CONNECTIONS: u32 = 1;
 const REQUIRED_SNAPSHOT_TABLES: [&str; 8] = [
@@ -174,6 +181,10 @@ pub struct Persistence {
     /// otherwise-idle extra connection.
     pub scheduler_postgres: PgPool,
     pub redis: RedisClient,
+    /// Physical-connection witness for the serving process. It never gates
+    /// connection creation or query execution; an absent or drifting identity
+    /// only makes the process's ordinary receipt unavailable.
+    pub process_witness: Arc<ProcessWitness>,
     pub dependency_tls: DependencyTlsAttestation,
     _tls_pin_proxies: Vec<TlsPinProxies>,
 }
@@ -316,6 +327,7 @@ async fn connect_redis(
     settings: &Settings,
     redis_leaf_der: Option<Vec<u8>>,
     tls_pin_proxies: &mut Vec<TlsPinProxies>,
+    process_witness: &ProcessWitness,
 ) -> anyhow::Result<RedisClient> {
     let redis = if let Some(der) = redis_leaf_der {
         let (url, proxy) =
@@ -325,8 +337,16 @@ async fn connect_redis(
     } else {
         RedisClient::open(settings.redis_url.clone())?
     };
+    if matches!(redis.get_connection_info().addr(), redis::ConnectionAddr::TcpTls { .. })
+        && rustls::crypto::CryptoProvider::get_default().is_none()
+    {
+        // redis builds TLS with `ClientConfig::builder()`; install atomically and
+        // keep the first provider.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
     let mut conn = redis.get_multiplexed_async_connection().await?;
     let _: String = redis::cmd("PING").query_async(&mut conn).await?;
+    process_witness.observe_redis(&mut conn).await;
     Ok(redis)
 }
 
@@ -347,6 +367,7 @@ impl Persistence {
             settings.ingestion_max_parallel_jobs_global,
         );
         let worker_process_db_job_limit = worker_process_db_job_limit_for(service_role, &pool_plan);
+        let process_witness = Arc::new(ProcessWitness::new());
         tracing::info!(
             service_role = %service_role,
             configured_database_max_connections = settings.database_max_connections,
@@ -384,12 +405,20 @@ impl Persistence {
         // of Postgres processes resident after a query/ingest burst
         // can push the host into global OOM even though the app has
         // returned to idle.
+        let postgres_witness = Arc::clone(&process_witness);
         let postgres = PgPoolOptions::new()
             .max_connections(pool_plan.main_max_connections)
             .min_connections(pool_plan.main_min_connections)
             .acquire_timeout(Duration::from_secs(8))
             .idle_timeout(Some(pool_plan.idle_timeout))
             .max_lifetime(Some(pool_plan.max_lifetime))
+            .after_connect(move |connection, _metadata| {
+                let witness = Arc::clone(&postgres_witness);
+                Box::pin(async move {
+                    witness.observe_postgres(connection).await;
+                    Ok::<(), sqlx::Error>(())
+                })
+            })
             .connect_with(postgres_options.clone())
             .await?;
 
@@ -416,13 +445,15 @@ impl Persistence {
         let scheduler_postgres =
             scheduler_postgres_pool(&pool_plan, &heartbeat_postgres, postgres_options).await?;
 
-        let redis = connect_redis(settings, redis_leaf_der, &mut tls_pin_proxies).await?;
+        let redis =
+            connect_redis(settings, redis_leaf_der, &mut tls_pin_proxies, &process_witness).await?;
 
         Ok(Self {
             postgres,
             heartbeat_postgres,
             scheduler_postgres,
             redis,
+            process_witness,
             dependency_tls,
             _tls_pin_proxies: tls_pin_proxies,
         })
@@ -440,6 +471,7 @@ impl Persistence {
             heartbeat_postgres: postgres.clone(),
             scheduler_postgres: postgres,
             redis,
+            process_witness: Arc::new(ProcessWitness::new()),
             dependency_tls: DependencyTlsAttestation::default(),
             _tls_pin_proxies: Vec::new(),
         }
@@ -447,25 +479,24 @@ impl Persistence {
 }
 
 pub async fn run_postgres_migrations(postgres: &PgPool) -> anyhow::Result<()> {
-    if !prepare_clean_database_baseline(postgres).await? {
-        return Ok(());
-    }
+    ensure_managed_or_empty_database(postgres).await?;
 
-    // The sole schema path is the fresh `0001_init.sql` baseline.
-    // `sqlx::migrate!` expands at compile time; the migration fingerprint
-    // above ensures Cargo rebuilds when that baseline changes.
+    // `0001_init.sql` is the frozen v1 baseline; additive schema changes live
+    // in strictly sequential `0002_*.sql`+ files. `sqlx::migrate!` acquires its
+    // own PostgreSQL advisory lock, verifies applied checksums and dirty flags,
+    // and applies only pending migrations (including `-- no-transaction` ones).
     POSTGRES_MIGRATOR.run(postgres).await?;
+    validate_postgres_migration_state(postgres).await?;
     Ok(())
 }
 
-async fn prepare_clean_database_baseline(postgres: &PgPool) -> anyhow::Result<bool> {
+async fn ensure_managed_or_empty_database(postgres: &PgPool) -> anyhow::Result<()> {
     let has_sqlx_history =
         sqlx::query_scalar::<_, bool>("select to_regclass('public._sqlx_migrations') is not null")
             .fetch_one(postgres)
             .await?;
     if has_sqlx_history {
-        validate_postgres_migration_state(postgres).await?;
-        return Ok(false);
+        return Ok(());
     }
 
     let user_table_count =
@@ -476,7 +507,7 @@ async fn prepare_clean_database_baseline(postgres: &PgPool) -> anyhow::Result<bo
         user_table_count == 0,
         "clean database baseline v1 requires an empty database; found {user_table_count} existing public tables"
     );
-    Ok(true)
+    Ok(())
 }
 
 pub async fn validate_postgres_migration_state(postgres: &PgPool) -> anyhow::Result<()> {
@@ -1356,11 +1387,62 @@ mod tests {
     }
 
     #[test]
+    fn production_budget_admits_the_configured_worker_wave() {
+        let plan = postgres_pool_plan(ServiceRole::Worker, 240, 1, 1, 32);
+
+        let job_limit = u32::try_from(plan.worker_job_slot_limit()).unwrap();
+        assert!(job_limit >= 32, "{plan:?}");
+        assert!(
+            plan.control_max_connections >= job_limit + WORKER_CONTROL_RESERVED_CONNECTIONS,
+            "{plan:?}",
+        );
+        assert!(plan.main_max_connections >= job_limit, "{plan:?}");
+    }
+
+    #[test]
     fn startup_pool_plan_does_not_inherit_runtime_budget() {
         let plan = postgres_pool_plan(ServiceRole::Startup, 60, 1, 1, 64);
 
         assert_eq!(plan.main_max_connections, 3);
         assert_eq!(plan.control_max_connections, 1);
         assert_eq!(plan.scheduler_control_max_connections, 0);
+    }
+
+    #[tokio::test]
+    async fn redis_tls_connect_reaches_client_hello_and_surfaces_a_closed_peer()
+    -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mut settings = Settings::from_env()?;
+        settings.redis_url = format!("rediss://{address}/0");
+        let witness = ProcessWitness::new();
+        let mut proxies = Vec::new();
+
+        let (header, result) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                async {
+                    let (mut stream, _) = listener.accept().await?;
+                    let mut record_header = [0_u8; 6];
+                    tokio::io::AsyncReadExt::read_exact(&mut stream, &mut record_header).await?;
+                    Ok::<_, std::io::Error>(record_header)
+                },
+                connect_redis(&settings, None, &mut proxies, &witness),
+            )
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Redis TLS connect did not reach the listener"))?;
+
+        let record_header = header?;
+        assert!(result.is_err(), "a TLS peer that closes must return a connection error");
+        assert_eq!(
+            record_header[..2],
+            [0x16, 0x03],
+            "the client must start the TLS handshake, got {record_header:?}",
+        );
+        assert_eq!(
+            record_header[5], 1,
+            "the first handshake message must be ClientHello, got {record_header:?}",
+        );
+        Ok(())
     }
 }

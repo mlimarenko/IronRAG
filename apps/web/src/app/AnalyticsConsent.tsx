@@ -41,7 +41,7 @@ export function AnalyticsConsent() {
         <Button size="sm" onClick={() => decide('denied')}>
           {t('analytics.consentDecline')}
         </Button>
-        <Button size="sm" variant="primary" onClick={() => decide('granted')}>
+        <Button size="sm" variant="default" onClick={() => decide('granted')}>
           {t('analytics.consentAllow')}
         </Button>
       </ActionGroup>

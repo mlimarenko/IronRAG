@@ -23,9 +23,11 @@ use ironrag_backend::{
 const STAGE_NAME: &str = "extract_content";
 
 fn extraction_identity() -> serde_json::Value {
-    use ironrag_backend::integrations::extraction_protocol::{CONTRACT, ENGINE, PRODUCER, PROFILE};
+    use ironrag_backend::integrations::extraction_protocol::{
+        CONTRACT, PRODUCER, PROFILE, engine_identity,
+    };
     serde_json::json!({"source_sha256":"a".repeat(64),"contract":CONTRACT,"producer":PRODUCER,
-        "engine":ENGINE,"profile":PROFILE,"local_ocr":true,"policy":{"rasterImageEngine":"xberg"},
+        "engine":engine_identity(),"profile":PROFILE,"local_ocr":true,"policy":{"rasterImageEngine":"xberg"},
         "page_batch_size":2,"source_unit_count":2})
 }
 

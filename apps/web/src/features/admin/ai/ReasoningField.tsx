@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next'
 
+import { Field, Select } from '@/components/ui'
 import { Button } from '@/shared/ui'
 import type { ManagedReasoningMode, ReasoningJournal } from './bindingForm'
 
@@ -12,7 +13,6 @@ import type { ManagedReasoningMode, ReasoningJournal } from './bindingForm'
  * disabled Save is never a dead end.
  */
 export function ReasoningField({
-  formId,
   journal,
   mode,
   onSelectMode,
@@ -22,7 +22,6 @@ export function ReasoningField({
   onRemoveConflict,
   onRemoveManagedKey,
 }: Readonly<{
-  formId: string
   journal: ReasoningJournal
   mode: ManagedReasoningMode
   onSelectMode: (mode: ManagedReasoningMode) => void
@@ -33,9 +32,6 @@ export function ReasoningField({
   onRemoveManagedKey: () => void
 }>) {
   const { t } = useTranslation()
-  const labelId = `${formId}-reasoning-label`
-  const descriptionId = `${formId}-reasoning-description`
-  const hintId = `${formId}-reasoning-hint`
   let conflictText = ''
   let conflictParameter = ''
   if (journal.rawConflict) {
@@ -49,32 +45,34 @@ export function ReasoningField({
           })
   }
   return (
-    <div className="field field--wide">
-      <span id={labelId}>{t('admin.aiPanel.reasoning.label')}</span>
+    <div className="field--wide ai-reasoning">
       {journal.confirmed ? (
-        <select
-          className="input"
-          aria-labelledby={labelId}
-          aria-describedby={hintId}
-          disabled={journal.storedInvalid}
-          value={mode}
-          onChange={(event) => onSelectMode(event.target.value as ManagedReasoningMode)}
+        <Field
+          label={t('admin.aiPanel.reasoning.label')}
+          description={t('admin.aiPanel.reasoning.hint')}
         >
-          <option value="">{t('admin.aiPanel.reasoning.unset')}</option>
-          {journal.modes.map((candidate) => (
-            <option key={candidate} value={candidate}>
-              {t(`admin.aiPanel.reasoning.mode.${candidate}`)}
-            </option>
-          ))}
-        </select>
+          {(control) => (
+            <Select<ManagedReasoningMode>
+              {...control}
+              disabled={journal.storedInvalid}
+              value={mode}
+              options={[
+                { value: '', label: t('admin.aiPanel.reasoning.unset') },
+                ...journal.modes.map((candidate) => ({
+                  value: candidate,
+                  label: t(`admin.aiPanel.reasoning.mode.${candidate}`),
+                })),
+              ]}
+              onValueChange={onSelectMode}
+            />
+          )}
+        </Field>
       ) : (
-        <p className="ai-empty" id={descriptionId}>
-          {t(`admin.aiPanel.reasoning.readonly.${journal.readonlyKey}`)}
-        </p>
+        <>
+          <strong>{t('admin.aiPanel.reasoning.label')}</strong>
+          <p className="ai-empty">{t(`admin.aiPanel.reasoning.readonly.${journal.readonlyKey}`)}</p>
+        </>
       )}
-      <small className="field-hint" id={hintId}>
-        {t('admin.aiPanel.reasoning.hint')}
-      </small>
       {journal.storedInvalid && (
         <p className="ai-inline-error" role="alert">
           {t('admin.aiPanel.reasoning.storedInvalid')}{' '}

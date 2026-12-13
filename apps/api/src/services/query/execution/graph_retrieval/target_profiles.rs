@@ -336,9 +336,8 @@ pub(super) fn graph_target_entity_profile_field_score(
             {
                 return Some(graph_target_entity_exact_field_score(field.kind));
             }
-            let field_token_set = field_tokens.iter().cloned().collect::<BTreeSet<_>>();
             if !profile.related_tokens.is_empty()
-                && profile.related_tokens.matches_tokens(&field_token_set)
+                && profile.related_tokens.matches_tokens(&field_tokens.into_iter().collect())
             {
                 return Some(graph_target_entity_related_field_score(field.kind));
             }

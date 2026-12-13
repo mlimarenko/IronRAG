@@ -69,7 +69,7 @@ from ironrag_connector import (
     dependents_token_from,
 )
 from ironrag_connector.observability import get_logger
-from ironrag_connector.routing import load_routing_config
+from ironrag_connector.routing import PolicyOverrides, load_routing_config
 
 from .bookstack import (
     FORMAT_EXTENSION,
@@ -92,9 +92,11 @@ from .mapping import (
 )
 from .markdown import collect_bookstack_image_urls
 from .page_context import PageContextBuilder, ShelfIndex
+from .public import PublicAttachmentLink, PublicBookToc, PublicPageLink
 
 log = get_logger(__name__)
 FULL_CONTEXT_ROUTING_KEYS = {"shelf", "shelf_ids", "tag"}
+GUEST_UNSUPPORTED_ROUTING_KEYS = frozenset({"shelf", "shelf_ids", "tag"})
 
 
 class BookStackAdapter(SourceAdapter):
@@ -105,8 +107,14 @@ class BookStackAdapter(SourceAdapter):
     # fetches prove.
     primary_kinds = (KIND_PAGE,)
 
-    def __init__(self, settings: BookStackSettings) -> None:
+    def __init__(
+        self,
+        settings: BookStackSettings,
+        policies: PolicyOverrides | None = None,
+    ) -> None:
         self._settings = settings
+        self._guest = settings.bookstack_guest_polling
+        self._policies = policies
         self._client = BookStackClient(settings)
         # Browser-facing base URL: same canonicalization as the REST
         # client (strip trailing slash, drop /api suffix) but computed
@@ -138,17 +146,18 @@ class BookStackAdapter(SourceAdapter):
         raise ValueError(f"unsupported {self.name} item kind: {kind}")
 
     async def iter_items(self) -> AsyncIterator[SourceItemRef]:
+        if self._guest:
+            async for ref in self._iter_public_items():
+                yield ref
+            return
+
         # Routing is hot-reloaded by the framework. Refresh the fact demand at
         # each sweep as well so a newly introduced shelf/tag rule immediately
         # receives the full BookStack context it needs. Keep demand monotonic:
         # the framework may reject a candidate later during catalog resolution,
         # and dropping facts required by its still-active snapshot would make
         # that snapshot route incorrectly. Extra context is safe and bounded.
-        refreshed_keys = _load_routing_match_keys(self._settings.routing_config_path)
-        if self._routing_match_keys is None or refreshed_keys is None:
-            self._routing_match_keys = None
-        else:
-            self._routing_match_keys.update(refreshed_keys)
+        self._refresh_routing_match_keys()
         attachment_index = await self._attachment_index()
         empty_set_token = dependents_token_from(())
         malformed_records = 0
@@ -177,6 +186,10 @@ class BookStackAdapter(SourceAdapter):
 
     async def _attachment_index(self) -> dict[int, str]:
         """Per-page dependents token from the instance-wide attachment listing."""
+        if self._guest:
+            raise BookStackError(
+                "BookStack attachment index requires the REST API, not guest polling"
+            )
         entries: dict[int, list[str]] = {}
         async for attachment in self._client.list_attachments():
             page_id = attachment.get("uploaded_to")
@@ -189,7 +202,124 @@ class BookStackAdapter(SourceAdapter):
             entries.setdefault(page_id, []).append(f"{attachment_id}:{updated_at}")
         return {page_id: dependents_token_from(lines) for page_id, lines in entries.items()}
 
+    def _refresh_routing_match_keys(self) -> set[str] | None:
+        refreshed_keys = _load_routing_match_keys(self._settings.routing_config_path)
+        if self._routing_match_keys is None or refreshed_keys is None:
+            self._routing_match_keys = None
+        else:
+            self._routing_match_keys.update(refreshed_keys)
+        return self._routing_match_keys
+
+    def _guest_routing_match_keys(self) -> set[str] | None:
+        if self._policies is not None:
+            return set(self._policies.routing_match_keys)
+        return _load_routing_match_keys(self._settings.routing_config_path)
+
+    async def _iter_public_items(self) -> AsyncIterator[SourceItemRef]:
+        """Enumerate pages reachable from the anonymous BookStack catalogue.
+
+        A catalogue or book that cannot be read withdraws the census proof: the
+        generator yields what it could prove and then raises
+        :class:`IncompleteCensusError`, so the framework skips the reaper for
+        this sweep instead of deleting pages that merely became unreadable.
+
+        Guest routing is validated against the active accepted policy snapshot:
+        a hot reload that removes an unsupported fact takes effect on the next
+        sweep, and a reload the framework rejected leaves the previous demand
+        in force. The authenticated mode keeps its separate monotonic demand.
+        """
+        match_keys = self._guest_routing_match_keys()
+        if match_keys is None:
+            raise IncompleteCensusError(
+                "guest BookStack polling cannot inspect routing demand; "
+                "public facts cannot prove shelf or tag rules"
+            )
+        unsupported = match_keys & GUEST_UNSUPPORTED_ROUTING_KEYS
+        if unsupported:
+            raise IncompleteCensusError(
+                "guest BookStack polling cannot provide routing keys: "
+                + ", ".join(sorted(unsupported))
+            )
+
+        scopes: list[str] = []
+        malformed = 0
+        seen_pages: dict[int, PublicPageLink] = {}
+        try:
+            async for book in self._client.list_public_books():
+                try:
+                    toc = await self._client.get_public_book(book.path, book_slug=book.slug)
+                except Exception as exc:
+                    log.warning(
+                        "bookstack.public.book_unreadable",
+                        book=book.slug,
+                        path=book.path,
+                        error_type=type(exc).__name__,
+                        error=str(exc) or repr(exc),
+                    )
+                    scopes.append(book.path)
+                    continue
+                for page in toc.pages:
+                    existing = seen_pages.get(page.page_id)
+                    if existing is not None:
+                        if existing.path != page.path:
+                            malformed += 1
+                        continue
+                    seen_pages[page.page_id] = page
+                    yield self._public_page_ref(page, toc, book.book_id)
+        except Exception as exc:
+            log.warning(
+                "bookstack.public.catalogue_unreadable",
+                error_type=type(exc).__name__,
+                error=str(exc) or repr(exc),
+            )
+            raise IncompleteCensusError(f"BookStack public catalogue unreadable: {exc}") from exc
+
+        if scopes or malformed:
+            detail = f"{len(scopes)} unreadable book(s)"
+            if malformed:
+                detail += f", {malformed} conflicting page link(s)"
+            raise IncompleteCensusError(detail, scopes=tuple(scopes))
+
+    def _public_page_ref(
+        self, page: PublicPageLink, toc: PublicBookToc, catalogue_book_id: int | None
+    ) -> SourceItemRef:
+        facts: dict[str, Any] = {
+            "page_id": page.page_id,
+            "page_slug": page.slug,
+            "book": toc.book_slug,
+        }
+        if page.name:
+            facts["name"] = page.name
+        book_id = toc.book_id if toc.book_id is not None else catalogue_book_id
+        if book_id is not None:
+            facts["book_id"] = book_id
+        if page.chapter_id is not None:
+            facts["chapter_id"] = page.chapter_id
+        if page.chapter_slug is not None:
+            facts["chapter"] = page.chapter_slug
+        return SourceItemRef(
+            item_id=str(page.page_id),
+            kind=KIND_PAGE,
+            external_key=page_external_key(page.page_id),
+            # The public table of contents exposes no change timestamp and no
+            # attachment index. Leaving both tokens unset makes the framework
+            # re-fetch and re-prove the page every sweep; inventing a token
+            # from a slug or the TOC would suppress a real content change.
+            change_token=None,
+            dependents_token=None,
+            routing_facts=facts,
+            raw={
+                "page_id": page.page_id,
+                "page_slug": page.slug,
+                "name": page.name,
+                "book_slug": toc.book_slug,
+                "page_path": page.path,
+            },
+        )
+
     async def fetch(self, ref: SourceItemRef) -> SourceFetchResult:
+        if self._guest:
+            return await self._fetch_public(ref)
         if ref.kind != KIND_PAGE:
             log.warning("bookstack.fetch.unexpected_kind", kind=ref.kind)
             return SourceFetchDeferred(f"unexpected ref kind: {ref.kind}")
@@ -239,9 +369,119 @@ class BookStackAdapter(SourceAdapter):
             )
         )
 
+    async def _fetch_public(self, ref: SourceItemRef) -> SourceFetchResult:
+        if ref.kind != KIND_PAGE:
+            log.warning("bookstack.fetch.unexpected_kind", kind=ref.kind)
+            return SourceFetchDeferred(f"unexpected ref kind: {ref.kind}")
+        try:
+            page_id = int(ref.item_id)
+        except ValueError:
+            return SourceFetchDeferred("BookStack page id is not an integer")
+        page_path = ref.raw.get("page_path")
+        if not isinstance(page_path, str) or not page_path:
+            return SourceFetchDeferred("public page ref has no page path")
+
+        try:
+            page = await self._client.get_public_page(page_path, expected_page_id=page_id)
+        except BookStackPageNotFoundError:
+            # A listed page that answers 404 in this read is ambiguous: the
+            # enumeration that listed it may have been incomplete, and an
+            # authenticated view could have changed. Let a later complete
+            # guest enumeration prove disappearance before the reaper acts.
+            return SourceFetchDeferred(
+                "listed public page answered 404 during fetch; absence not yet proven"
+            )
+        except Exception as exc:
+            log.warning(
+                "bookstack.public.page_unreadable",
+                page_id=page_id,
+                path=page_path,
+                error_type=type(exc).__name__,
+                error=str(exc) or repr(exc),
+            )
+            return SourceFetchDeferred(f"public page unreadable: {exc}")
+
+        content_bytes = page.content_html.encode("utf-8")
+        mime_type = "text/html"
+        page_slug = ref.raw.get("page_slug")
+        slug = page_slug if isinstance(page_slug, str) and page_slug else f"page-{page_id}"
+        dependents: list[SourceItem] = []
+        images = await self._build_image_dependents_from_urls(page_id, page.title, page.images, ref)
+        if isinstance(images, SourceFetchDeferred):
+            return images
+        dependents.extend(images)
+        attachments = await self._build_public_attachment_dependents(
+            page_id, page.title, page.attachments, ref
+        )
+        if isinstance(attachments, SourceFetchDeferred):
+            return attachments
+        dependents.extend(attachments)
+
+        return SourceFetchMaterialized(
+            SourceItem(
+                ref=ref,
+                payload=content_bytes,
+                mime_type=mime_type,
+                file_name=f"{slug}.html",
+                title=page.title,
+                document_hint=self._page_document_hint(page_id, ref),
+                dependents=tuple(dependents),
+            )
+        )
+
+    async def _build_public_attachment_dependents(
+        self,
+        page_id: int,
+        page_name: str | None,
+        attachments: tuple[PublicAttachmentLink, ...],
+        parent: SourceItemRef,
+    ) -> list[SourceItem] | SourceFetchDeferred:
+        items: list[SourceItem] = []
+        for attachment in attachments:
+            try:
+                att_bytes, att_mime, att_filename = await self._client.get_public_attachment(
+                    attachment.path
+                )
+            except Exception as exc:
+                log.warning(
+                    "bookstack.fetch.public_attachment_unreadable",
+                    page_id=page_id,
+                    attachment_id=attachment.attachment_id,
+                    error_type=type(exc).__name__,
+                    error=str(exc) or repr(exc),
+                )
+                return SourceFetchDeferred(
+                    f"public attachment {attachment.attachment_id} unreadable: {exc}"
+                )
+            if not att_bytes:
+                return SourceFetchDeferred(
+                    f"public attachment {attachment.attachment_id} returned no bytes"
+                )
+            items.append(
+                SourceItem(
+                    ref=SourceItemRef(
+                        item_id=str(attachment.attachment_id),
+                        kind=KIND_ATTACHMENT,
+                        external_key=attachment_external_key(attachment.attachment_id),
+                        change_token=None,
+                        routing_facts=parent.routing_facts,
+                        raw={"page_id": page_id, "name": attachment.name},
+                    ),
+                    payload=att_bytes,
+                    mime_type=att_mime,
+                    file_name=att_filename,
+                    title=f"{page_name or 'Page'}: {attachment.name}",
+                    document_hint=f"{self._browser_base_url}/attachments/"
+                    f"{attachment.attachment_id}",
+                )
+            )
+        return items
+
     async def _routing_facts_for_page(
         self, page_id: int, summary: dict[str, Any]
     ) -> dict[str, Any]:
+        if self._guest:
+            raise BookStackError("guest BookStack polling has no authenticated page context")
         try:
             ctx = await self._context_builder.build(page_id)
         except BookStackPageNotFoundError:
@@ -285,7 +525,15 @@ class BookStackAdapter(SourceAdapter):
                 error=str(exc),
             )
             return SourceFetchDeferred(f"inline image references unreadable: {exc}")
+        return await self._build_image_dependents_from_urls(page_id, page_name, urls, parent)
 
+    async def _build_image_dependents_from_urls(
+        self,
+        page_id: int,
+        page_name: str | None,
+        urls: tuple[str, ...] | list[str],
+        parent: SourceItemRef,
+    ) -> list[SourceItem] | SourceFetchDeferred:
         items: list[SourceItem] = []
         for url in urls:
             try:

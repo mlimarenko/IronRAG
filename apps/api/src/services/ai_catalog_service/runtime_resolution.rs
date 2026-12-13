@@ -52,15 +52,7 @@ fn map_effective_model_row(
         lifecycle_state: std::mem::take(&mut row.model_lifecycle_state),
         metadata_json: std::mem::take(&mut row.model_metadata_json),
         allowed_binding_purposes: std::mem::take(&mut row.model_allowed_binding_purposes),
-        currency_code: std::mem::take(&mut row.model_currency_code),
-        input_price_per_1m: row.model_input_price_per_1m,
-        cached_input_price_per_1m: row.model_cached_input_price_per_1m,
-        cache_write_input_price_per_1m: row.model_cache_write_input_price_per_1m,
-        output_price_per_1m: row.model_output_price_per_1m,
-        long_context_threshold_tokens: row.model_long_context_threshold_tokens,
-        long_context_input_price_per_1m: row.model_long_context_input_price_per_1m,
-        long_context_cached_input_price_per_1m: row.model_long_context_cached_input_price_per_1m,
-        long_context_output_price_per_1m: row.model_long_context_output_price_per_1m,
+        pricing: std::mem::take(&mut row.pricing),
     })
 }
 

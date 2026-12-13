@@ -400,15 +400,7 @@ pub struct CancelDisposition<'a> {
     /// `failure_message` written to the canceled attempts and pending items.
     pub failure_message: &'a str,
     /// Whether this cancellation also owns the mutation's terminal state.
-    ///
-    /// The retry (`SUPERSEDED_BY_RETRY`) and unrecoverable
-    /// (`UNRECOVERABLE_NO_SOURCE`) callers immediately run
-    /// `reconcile_failed_ingest_mutation`, which owns the mutation, its items,
-    /// its operation, the document head and revision readiness. Terminalizing
-    /// the mutation here first would make that reconcile a no-op and silently
-    /// drop the head/readiness repair, so those two defer (`false`). The
-    /// deletion and operator-cancel callers have no reconcile to follow and
-    /// must own the mutation here (`true`).
+    /// Only orphan cleanup defers finalization to `reconcile_failed_ingest_mutation`.
     pub finalize_mutation: bool,
 }
 
@@ -440,7 +432,7 @@ impl CancelDisposition<'static> {
         operation_status: "failed",
         failure_code: "superseded_by_retry",
         failure_message: "document retry requested by user while previous ingest was still inflight",
-        finalize_mutation: false,
+        finalize_mutation: true,
     };
 
     /// An orphan document with no recoverable source is retired.
@@ -489,14 +481,113 @@ pub async fn cancel_jobs_for_document_with_executor<'e, E>(
 where
     E: Executor<'e, Database = Postgres>,
 {
+    cancel_document_jobs(executor, document_id, None, disposition).await
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::infra::repositories) struct RetryMutationTarget {
+    pub workspace_id: Uuid,
+    pub library_id: Uuid,
+    pub document_id: Uuid,
+    pub base_revision_id: Uuid,
+    pub mutation_id: Uuid,
+}
+
+/// Admission holds the library, document and head locks and has already
+/// ruled out a replay. Retire only the job observed before source preparation.
+pub(in crate::infra::repositories) async fn cancel_jobs_for_current_retry(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
+    target: RetryMutationTarget,
+) -> Result<(), sqlx::Error> {
+    let current = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "select j.id, j.knowledge_revision_id
+           from content_document_head h
+           join content_mutation m on m.id = h.latest_mutation_id
+           join ingest_job j on j.mutation_id = m.id and j.knowledge_document_id = h.document_id
+           join content_mutation_item i on i.id = j.mutation_item_id and i.mutation_id = m.id
+                and i.document_id = h.document_id and i.result_revision_id = j.knowledge_revision_id
+          where h.document_id = $1
+            and h.visibility_intent_id is null
+            and m.id = $2 and m.workspace_id = $3 and m.library_id = $4
+            and h.readable_revision_id = $5
+            and m.mutation_state in ('accepted', 'running')
+            and j.job_kind = 'content_mutation' and j.workspace_id = m.workspace_id
+            and j.library_id = m.library_id
+            and j.queue_state in ('queued', 'leased', 'paused') and j.completed_at is null
+            and i.item_state = 'pending'
+          for update of j",
+    )
+    .bind(target.document_id)
+    .bind(target.mutation_id)
+    .bind(target.workspace_id)
+    .bind(target.library_id)
+    .bind(target.base_revision_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some((job_id, revision_id)) = current else {
+        return Ok(());
+    };
+    cancel_document_jobs(
+        &mut **transaction,
+        target.document_id,
+        Some(job_id),
+        CancelDisposition::SUPERSEDED_BY_RETRY,
+    )
+    .await?;
+    #[cfg(feature = "test-support")]
+    crate::shared::cancellation::one_shot_pause_probe::pause().await;
+    // The background reconciliation skips locked preparations. A retry must
+    // either own this row or roll back the cancellation on lock timeout.
+    let (extracted, preparing) = sqlx::query_as::<_, (bool, bool)>(
+        "select exists (
+             select 1 from ingest_stage_event
+              where attempt_id = (select id from ingest_attempt where job_id = $1
+                                  order by attempt_number desc limit 1)
+                and stage_name = 'extract_content' and stage_state = 'completed'
+         ), exists (
+             select 1 from knowledge_structured_revision
+              where revision_id = $2 and preparation_state = 'preparing' for update
+         )",
+    )
+    .bind(job_id)
+    .bind(revision_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if preparing {
+        super::reconcile_terminal_failed_preparations_in_transaction(
+            transaction,
+            Some(revision_id),
+            Some(target.library_id),
+        )
+        .await?;
+    }
+    crate::infra::postgres::pg_document_store::PgDocumentStore::fail_superseded_revision(
+        transaction,
+        target.document_id,
+        revision_id,
+        extracted,
+    )
+    .await
+}
+
+async fn cancel_document_jobs<'e, E>(
+    executor: E,
+    document_id: Uuid,
+    job_id: Option<Uuid>,
+    disposition: CancelDisposition<'_>,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
     let affected = sqlx::query_scalar::<_, i64>(
         "with target_jobs as materialized (
              SELECT j.id FROM ingest_job j
              WHERE j.mutation_id IN (
                  SELECT m.id FROM content_mutation m
                  JOIN content_mutation_item mi ON mi.mutation_id = m.id
-                 WHERE mi.document_id = $1
-             )
+                  WHERE mi.document_id = $1
+              )
+              AND ($8::uuid IS NULL OR j.id = $8)
              AND j.queue_state IN ('queued', 'leased', 'paused')
              AND j.completed_at IS NULL
              order by j.id
@@ -570,7 +661,7 @@ where
          items_finalized AS (
              UPDATE content_mutation_item
              SET item_state = $5::content_mutation_item_state,
-                 message = coalesce(message, $3)
+                 message = $3
              WHERE mutation_id IN (SELECT id FROM mutations_finalized)
                AND item_state = 'pending'
              returning id
@@ -578,7 +669,7 @@ where
          document_items_skipped AS (
              UPDATE content_mutation_item
              SET item_state = 'skipped',
-                 message = coalesce(message, $3)
+                 message = $3
              WHERE $7
                AND document_id = $1
                AND item_state = 'pending'
@@ -615,6 +706,7 @@ where
     .bind(disposition.item_state)
     .bind(disposition.operation_status)
     .bind(disposition.finalize_mutation)
+    .bind(job_id)
     .fetch_one(executor)
     .await?;
     u64::try_from(affected)

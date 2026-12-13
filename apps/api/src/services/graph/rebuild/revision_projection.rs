@@ -135,10 +135,28 @@ pub(super) async fn execute_authorized_revision_projection(
                 targeted_edge_ids,
             )
             .await?;
-            project_authorized_snapshot(connection, scope, authority, document_id, false).await
+            project_authorized_snapshot(
+                connection,
+                scope,
+                authority,
+                document_id,
+                false,
+                snapshot,
+                true,
+            )
+            .await
         }
         RevisionReconcileProjectionPlan::TargetedFresh => {
-            project_authorized_snapshot(connection, scope, authority, document_id, false).await
+            project_authorized_snapshot(
+                connection,
+                scope,
+                authority,
+                document_id,
+                false,
+                snapshot,
+                true,
+            )
+            .await
         }
         RevisionReconcileProjectionPlan::Full => {
             repositories::synchronize_runtime_graph_support_and_prune_with_connection(
@@ -147,13 +165,31 @@ pub(super) async fn execute_authorized_revision_projection(
                 scope.projection_version,
             )
             .await?;
-            project_authorized_snapshot(connection, scope, authority, document_id, false).await
+            project_authorized_snapshot(
+                connection,
+                scope,
+                authority,
+                document_id,
+                false,
+                snapshot,
+                false,
+            )
+            .await
         }
         RevisionReconcileProjectionPlan::Preserve => {
             authorized_preserve_or_empty_snapshot(connection, scope, snapshot).await
         }
         RevisionReconcileProjectionPlan::Empty => {
-            project_authorized_snapshot(connection, scope, authority, document_id, true).await
+            project_authorized_snapshot(
+                connection,
+                scope,
+                authority,
+                document_id,
+                true,
+                snapshot,
+                false,
+            )
+            .await
         }
     }
 }
@@ -232,31 +268,38 @@ async fn project_authorized_snapshot(
     authority: IngestRevisionWriteAuthority,
     document_id: Uuid,
     force_empty: bool,
+    snapshot: Option<&RuntimeGraphSnapshotRow>,
+    reuse_snapshot_counts: bool,
 ) -> Result<GraphProjectionOutcome, GraphServiceError> {
-    let counts = repositories::count_authorized_runtime_graph_projection_with_connection(
-        &mut *connection,
-        authority,
-        document_id,
-        scope.projection_version,
-    )
-    .await?;
-    let node_count = if force_empty {
-        0
+    // The exact authorized count walks every evidence row and every admitted
+    // edge of the library (measured 60 s on a 60k-evidence library) while the
+    // reconcile's source-truth lock is held. A targeted refresh changes one
+    // document's footprint, so carrying the previous snapshot totals keeps the
+    // publication bounded; full rebuilds and the empty path still recount.
+    let (node_count, edge_count) = if force_empty {
+        (0, 0)
+    } else if reuse_snapshot_counts {
+        snapshot.map_or((0, 0), |row| (row.node_count.max(0), row.edge_count.max(0)))
     } else {
-        i32::try_from(counts.node_count.max(0)).map_err(|_| {
-            GraphServiceError::PersistenceIntegrity {
-                message: "runtime graph node count exceeds snapshot capacity".to_string(),
-            }
-        })?
-    };
-    let edge_count = if force_empty {
-        0
-    } else {
-        i32::try_from(counts.edge_count.max(0)).map_err(|_| {
-            GraphServiceError::PersistenceIntegrity {
-                message: "runtime graph edge count exceeds snapshot capacity".to_string(),
-            }
-        })?
+        let counts = repositories::count_authorized_runtime_graph_projection_with_connection(
+            &mut *connection,
+            authority,
+            document_id,
+            scope.projection_version,
+        )
+        .await?;
+        (
+            i32::try_from(counts.node_count.max(0)).map_err(|_| {
+                GraphServiceError::PersistenceIntegrity {
+                    message: "runtime graph node count exceeds snapshot capacity".to_string(),
+                }
+            })?,
+            i32::try_from(counts.edge_count.max(0)).map_err(|_| {
+                GraphServiceError::PersistenceIntegrity {
+                    message: "runtime graph edge count exceeds snapshot capacity".to_string(),
+                }
+            })?,
+        )
     };
     persist_projected_snapshot_counts(connection, scope, node_count, edge_count).await
 }

@@ -214,7 +214,6 @@ impl From<ApiError> for QueryServiceError {
             | ApiError::ConflictingMutation(message)
             | ApiError::BootstrapAlreadyClaimed(message)
             | ApiError::IdempotencyConflict(message)
-            | ApiError::MissingPrice(message)
             | ApiError::GraphWriteContention(message)
             | ApiError::GraphPersistenceIntegrity(message) => Self::StateConflict { message },
             ApiError::SettlementRefreshFailed(message) => Self::StateConflict { message },

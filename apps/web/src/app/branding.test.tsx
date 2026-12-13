@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { cleanup, render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Brand, BrandMark } from './Brand'
 import { getBranding, initializeBranding, parseBranding } from './branding'
@@ -193,18 +194,25 @@ describe('branding bootstrap and components', () => {
     expect(document.title).toBe('IronRAG')
   })
 
-  it('keeps a long deployment name accessible when its visible label is truncated', async () => {
+  it('keeps a long deployment name readable when its visible label is truncated', async () => {
     const displayName = 'A'.repeat(120)
     serveConfig({ displayName })
     await initializeBranding()
-    render(<Brand />)
+    const { container } = render(<Brand />)
     expect(screen.getByLabelText(displayName)).toBeInTheDocument()
-    expect(screen.getByTitle(displayName)).toHaveTextContent(displayName)
-    expect(screen.getByTitle(displayName)).toHaveStyle({
+    const label = container.querySelector('.brand-type')
+    expect(label).not.toBeNull()
+    expect(label).toHaveTextContent(displayName)
+    expect(label).not.toHaveAttribute('title')
+    expect(label).not.toHaveAttribute('tabindex')
+    expect(label).toHaveStyle({
       minWidth: '0',
       overflow: 'hidden',
       textOverflow: 'ellipsis',
     })
+
+    await userEvent.hover(label!)
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(displayName)
   })
 
   it.each(['http', 'json', 'schema', 'network'])(

@@ -950,7 +950,12 @@ async fn aggregate_library_generation_signals_cached(
     use redis::AsyncCommands;
     let cache_key = library_generation_signals_cache_key(library_id);
 
-    if let Ok(mut conn) = state.persistence.redis.get_multiplexed_async_connection().await
+    if let Ok(mut conn) = crate::infra::process_witness::witnessed_multiplexed_connection(
+        &state.persistence.redis,
+        Some(&state.persistence.process_witness),
+        "connect to redis for library generation signals read",
+    )
+    .await
         && let Ok(Some(bytes)) = conn.get::<_, Option<Vec<u8>>>(&cache_key).await
         && let Ok(signals) =
             serde_json::from_slice::<crate::infra::knowledge_rows::LibraryGenerationSignals>(&bytes)
@@ -964,7 +969,12 @@ async fn aggregate_library_generation_signals_cached(
         .await
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
 
-    if let Ok(mut conn) = state.persistence.redis.get_multiplexed_async_connection().await
+    if let Ok(mut conn) = crate::infra::process_witness::witnessed_multiplexed_connection(
+        &state.persistence.redis,
+        Some(&state.persistence.process_witness),
+        "connect to redis for library generation signals write",
+    )
+    .await
         && let Ok(encoded) = serde_json::to_vec(&signals)
     {
         let _: Result<(), _> = conn

@@ -73,8 +73,10 @@ function AppContextProbe() {
     setActiveWorkspace,
     setLocale,
     beginSelectionWrite,
+    refreshSession,
   } = useApp()
   const [selectResult, setSelectResult] = useState('none')
+  const [refreshError, setRefreshError] = useState('none')
   const [writeGuard, setWriteGuard] = useState<ReturnType<typeof beginSelectionWrite> | null>(null)
   const [writeResult, setWriteResult] = useState('none')
   const alternate = libraries.find(({ id }) => id === 'lib-default-alt')
@@ -85,6 +87,8 @@ function AppContextProbe() {
       <div data-testid="select-result">{selectResult}</div>
       <div data-testid="active-workspace">{activeWorkspace?.id ?? 'none'}</div>
       <div data-testid="active-library">{activeLibrary?.id ?? 'none'}</div>
+      <div data-testid="active-library-name">{activeLibrary?.name ?? 'none'}</div>
+      <div data-testid="refresh-error">{refreshError}</div>
       <div data-testid="authenticated">{isAuthenticated ? 'yes' : 'no'}</div>
       <div data-testid="loading">{isLoading ? 'yes' : 'no'}</div>
       <div data-testid="session-error">{sessionError ?? 'none'}</div>
@@ -128,6 +132,16 @@ function AppContextProbe() {
       </button>
       <button type="button" onClick={() => void logout()}>
         Log out
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          void refreshSession().catch((error: unknown) => {
+            setRefreshError(error instanceof Error ? error.message : 'Session refresh failed')
+          })
+        }
+      >
+        Refresh session
       </button>
       <button type="button" onClick={() => selectLibrary('lib-qg-2')}>
         Open QG library
@@ -270,8 +284,8 @@ function makeSession(
           workspaceId: 'ws-qg',
           slug: 'extract-text-missing',
           name: 'Extract Text Missing',
-          ingestionReady: true,
-          missingBindingPurposes: ['extract_text'],
+          ingestionReady: false,
+          missingBindingPurposes: ['extract_text', 'extract_graph'],
         },
         {
           id: 'lib-agent-missing',
@@ -345,7 +359,7 @@ function unloadedSession() {
 
 // The server's answer for one pinned workspace: its own active workspace, its
 // own library sample.
-function sessionInWorkspace(workspaceId: string, libraryId: string) {
+function sessionInWorkspace(workspaceId: string, libraryId: string, name = `Library ${libraryId}`) {
   const session = makeSession()
   session.shellBootstrap.workspaces = [...session.shellBootstrap.workspaces, ARCHIVE_WORKSPACE]
   session.shellBootstrap.activeWorkspaceId = workspaceId
@@ -355,7 +369,7 @@ function sessionInWorkspace(workspaceId: string, libraryId: string) {
       id: libraryId,
       workspaceId,
       slug: `slug-${libraryId}`,
-      name: `Library ${libraryId}`,
+      name,
       ingestionReady: true,
       missingBindingPurposes: [],
     },
@@ -1024,6 +1038,38 @@ describe('AppContext workspace-library scoping', () => {
     )
   })
 
+  it.each(['success', 'failure'])(
+    'ignores a late refresh %s after another save',
+    async (outcome) => {
+      const saved = (name: string) => sessionInWorkspace('ws-qg', 'lib-qg-2', name)
+      const earlier = deferred<SessionAnswer>()
+      authApiMock.resolveSession
+        .mockResolvedValueOnce(saved('Original name'))
+        .mockReturnValueOnce(earlier.promise)
+        .mockResolvedValueOnce(saved('Newest name'))
+
+      await renderProbe()
+      const refreshError = () =>
+        container.querySelector('[data-testid="refresh-error"]')?.textContent
+
+      await act(async () => clickButton('Refresh session'))
+      await act(async () => clickButton('Refresh session'))
+      await act(async () => {
+        if (outcome === 'success') earlier.resolve(saved('Earlier name'))
+        else earlier.reject(new Error('Earlier refresh failed'))
+      })
+      await flushUi()
+      expect(refreshError()).toBe('none')
+      expect(container.querySelector('[data-testid="active-library-name"]')?.textContent).toBe(
+        'Newest name',
+      )
+
+      authApiMock.resolveSession.mockRejectedValueOnce(new Error('Current refresh failed'))
+      await act(async () => clickButton('Refresh session'))
+      expect(refreshError()).toBe('Current refresh failed')
+    },
+  )
+
   it('preserves missing binding purposes while deriving readiness from executable query bindings', async () => {
     storeScope({ workspaceId: 'ws-qg' })
     authApiMock.resolveSession.mockImplementation((selection = {}) =>
@@ -1039,7 +1085,7 @@ describe('AppContext workspace-library scoping', () => {
       'lib-embed-missing:blocked:embed_chunk',
     )
     expect(container.querySelector('[data-testid="library-readiness"]')?.textContent).toContain(
-      'lib-extract-text-missing:ready:extract_text',
+      'lib-extract-text-missing:ready:extract_text|extract_graph',
     )
     expect(container.querySelector('[data-testid="library-readiness"]')?.textContent).toContain(
       'lib-agent-missing:blocked:agent',

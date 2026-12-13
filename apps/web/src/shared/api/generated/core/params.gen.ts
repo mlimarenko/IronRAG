@@ -62,8 +62,10 @@ type KeyMap = Map<
     }
 >;
 
-const buildKeyMap = (fields: FieldsConfig, map?: KeyMap): KeyMap => {
-  map ??= new Map();
+function buildKeyMap(fields: FieldsConfig, map?: KeyMap): KeyMap {
+  if (!map) {
+    map = new Map();
+  }
 
   for (const config of fields) {
     if ('in' in config) {
@@ -83,64 +85,41 @@ const buildKeyMap = (fields: FieldsConfig, map?: KeyMap): KeyMap => {
   }
 
   return map;
-};
+}
 
 interface Params {
-  body: unknown;
+  body?: unknown;
   headers: Record<string, unknown>;
   path: Record<string, unknown>;
   query: Record<string, unknown>;
 }
 
-const stripEmptySlots = (params: Params) => {
+function stripEmptySlots(params: Params): void {
   for (const [slot, value] of Object.entries(params)) {
+    if (slot === 'body') continue;
     if (value && typeof value === 'object' && !Array.isArray(value) && !Object.keys(value).length) {
       delete params[slot as Slot];
     }
-  }
-};
-
-function writeExtraParam(params: Params, config: FieldsConfig[number], key: string, value: unknown): void {
-  const extra = extraPrefixes.find(([prefix]) => key.startsWith(prefix));
-  if (extra) { ensureSlot(params, extra[1])[key.slice(extra[0].length)] = value; return; }
-  if ('allowExtra' in config && config.allowExtra) {
-    const slot = (Object.entries(config.allowExtra) as Array<[Slot, boolean]>).find(([, allowed]) => allowed)?.[0];
-    if (slot) ensureSlot(params, slot)[key] = value;
-  }
-}
-
-function ensureSlot(params: Params, slot: Slot): Record<string, unknown> {
-  const record = params[slot] as Record<string, unknown> | undefined;
-  if (record) return record;
-  const created = Object.create(null) as Record<string, unknown>;
-  params[slot] = created;
-  return created;
-}
-
-function writeMappedParam(params: Params, map: KeyMap, config: FieldsConfig[number], arg: unknown): void {
-  if ('in' in config) {
-    if (!config.key) { params.body = arg; return; }
-    const field = map.get(config.key);
-    if (field?.in) ensureSlot(params, field.in)[field.map || config.key] = arg;
-    return;
-  }
-  for (const [key, value] of Object.entries(arg ?? {})) {
-    const field = map.get(key);
-    if (field?.in) { ensureSlot(params, field.in)[field.map || key] = value; continue; }
-    if (field) { params[field.map] = value; continue; }
-    writeExtraParam(params, config, key, value);
   }
 }
 
 export function buildClientParams(args: ReadonlyArray<unknown>, fields: FieldsConfig): Params {
   const params: Params = {
-    body: Object.create(null),
     headers: Object.create(null),
     path: Object.create(null),
     query: Object.create(null),
   };
 
   const map = buildKeyMap(fields);
+
+  function writeSlot(slot: Slot, key: string, value: unknown): void {
+    let record = params[slot] as Record<string, unknown> | undefined;
+    if (record === undefined) {
+      record = Object.create(null) as Record<string, unknown>;
+      params[slot] = record;
+    }
+    record[key] = value;
+  }
 
   let config: FieldsConfig[number] | undefined;
 
@@ -153,10 +132,47 @@ export function buildClientParams(args: ReadonlyArray<unknown>, fields: FieldsCo
       continue;
     }
 
-    writeMappedParam(params, map, config, arg);
+    if ('in' in config) {
+      if (config.key) {
+        const field = map.get(config.key)!;
+        const name = field.map || config.key;
+        if (field.in) {
+          writeSlot(field.in, name, arg);
+        }
+      } else {
+        params.body = arg;
+      }
+    } else {
+      for (const [key, value] of Object.entries(arg ?? {})) {
+        const field = map.get(key);
+
+        if (field) {
+          if (field.in) {
+            const name = field.map || key;
+            writeSlot(field.in, name, value);
+          } else {
+            params[field.map] = value;
+          }
+        } else {
+          const extra = extraPrefixes.find(([prefix]) => key.startsWith(prefix));
+
+          if (extra) {
+            const [prefix, slot] = extra;
+            writeSlot(slot, key.slice(prefix.length), value);
+          } else if ('allowExtra' in config && config.allowExtra) {
+            for (const [slot, allowed] of Object.entries(config.allowExtra)) {
+              if (allowed) {
+                writeSlot(slot as Slot, key, value);
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   stripEmptySlots(params);
 
   return params;
-};
+}

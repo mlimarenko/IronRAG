@@ -1,14 +1,16 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
-import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClientProvider } from '@tanstack/react-query'
 import { createElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { Admin, Catalog, Ops, type CatalogLibraryResponse } from '@/shared/api/generated'
 import { adminLibraryFacetsInfiniteOptions } from '@/shared/api/libraries'
 import { librarySnapshotApi, queries } from '@/shared/api'
+import { createAppQueryClient } from '@/shared/api/runtime'
 import { adaptLibrarySettings } from '../model/librariesAdapter'
 import i18n from '@/shared/i18n'
-import { formatCost } from '@/shared/format'
+import { formatCost, formatUnpricedCalls } from '@/shared/format'
+import { useLibraryPicker } from '@/features/admin/api/useLibraryPicker'
 import {
   useLibraryFacets,
   useLibraryAdminMutations,
@@ -31,7 +33,7 @@ const options = {
   t,
 }
 
-const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+const queryClient = createAppQueryClient()
 const wrapper = ({ children }: Readonly<{ children: ReactNode }>) =>
   createElement(QueryClientProvider, { client: queryClient }, children)
 
@@ -50,7 +52,7 @@ function partialLabel(amount: string, currencyCode: string, unpricedCallCount: n
       costCoverage: 'partial',
     },
     i18n.t('common.costUnknown'),
-    i18n.t('documents.unpriced'),
+    (count) => formatUnpricedCalls(count, i18n.getFixedT('en'), 'en'),
     'en',
   )
 }
@@ -190,7 +192,6 @@ describe('library mutation facet cache', () => {
       mutation = result.current.mutations.saveSettings
         .mutateAsync({
           libraryId: library.id,
-          current: library,
           draft: { ...adaptLibrarySettings(library, library.retrievalConfig), displayName: 'B' },
         })
         .catch((failure: unknown) => {
@@ -231,6 +232,11 @@ describe('library mutation facet cache', () => {
       } as never)
       vi.spyOn(Ops, 'getAsyncOperation').mockResolvedValue({ data: { status: 'ready' } } as never)
       const facets = adminLibraryFacetsInfiniteOptions({ column: 'cost' })
+      const completeKey = [
+        ...queries.listCatalogLibrariesQueryKey({ path: { workspaceId: 'workspace' } }),
+        'complete',
+      ]
+      queryClient.setQueryData(completeKey, [library])
       await queryClient.fetchInfiniteQuery(facets)
       expect(queryClient.getQueryState(facets.queryKey)?.isInvalidated).toBe(false)
       const { result } = renderHook(useLibraryAdminMutations, { wrapper })
@@ -249,6 +255,7 @@ describe('library mutation facet cache', () => {
         })
       }
       expect(queryClient.getQueryState(facets.queryKey)?.isInvalidated).toBe(true)
+      await waitFor(() => expect(queryClient.getQueryState(completeKey)?.isInvalidated).toBe(true))
     },
   )
   it('creates the library in the exact workspace and invalidates the admin list', async () => {
@@ -256,7 +263,12 @@ describe('library mutation facet cache', () => {
       .spyOn(Catalog, 'createCatalogLibrary')
       .mockResolvedValue({ data: library } as never)
     const listKey = queries.listAdminLibrariesQueryKey()
+    const completeKey = [
+      ...queries.listCatalogLibrariesQueryKey({ path: { workspaceId: 'workspace' } }),
+      'complete',
+    ]
     queryClient.setQueryData(listKey, {})
+    queryClient.setQueryData(completeKey, [library])
     const { result } = renderHook(useLibraryAdminMutations, { wrapper })
     let created: CatalogLibraryResponse | undefined
     await act(async () => {
@@ -272,6 +284,71 @@ describe('library mutation facet cache', () => {
     })
     expect(created).toEqual(library)
     expect(queryClient.getQueryState(listKey)?.isInvalidated).toBe(true)
+    await waitFor(() => expect(queryClient.getQueryState(completeKey)?.isInvalidated).toBe(true))
+  })
+
+  it('re-reads the complete picker on mount after a create', async () => {
+    const created = { ...library, id: 'created', displayName: 'Created', slug: 'created' }
+    const completeKey = [
+      ...queries.listCatalogLibrariesQueryKey({ path: { workspaceId: 'workspace' } }),
+      'complete',
+    ]
+    queryClient.setQueryData(completeKey, [library])
+    vi.spyOn(Catalog, 'createCatalogLibrary').mockResolvedValue({ data: created } as never)
+    const listLibraries = vi.spyOn(Catalog, 'listCatalogLibraries').mockResolvedValue({
+      data: { items: [library, created], limit: 100, offset: 0, totalCount: 2 },
+    } as never)
+    const { result: mutations } = renderHook(useLibraryAdminMutations, { wrapper })
+
+    await act(async () => {
+      await mutations.current.createLibrary.mutateAsync({
+        name: 'Created',
+        workspaceId: 'workspace',
+      })
+    })
+    await waitFor(() => expect(queryClient.getQueryState(completeKey)?.isInvalidated).toBe(true))
+
+    const { result } = renderHook(() => useLibraryPicker('workspace', true), { wrapper })
+    await waitFor(() =>
+      expect(result.current.options.map((option) => option.value)).toEqual([
+        library.id,
+        created.id,
+      ]),
+    )
+    expect(listLibraries).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: { workspaceId: 'workspace' },
+        query: { limit: 100, offset: 0 },
+      }),
+    )
+  })
+
+  it('re-reads the complete picker after delete removes the library', async () => {
+    const completeKey = [
+      ...queries.listCatalogLibrariesQueryKey({ path: { workspaceId: 'workspace' } }),
+      'complete',
+    ]
+    queryClient.setQueryData(completeKey, [library])
+    vi.spyOn(Catalog, 'deleteCatalogLibrary').mockResolvedValue({
+      data: { operationId: 'operation' },
+    } as never)
+    vi.spyOn(Ops, 'getAsyncOperation').mockResolvedValue({ data: { status: 'ready' } } as never)
+    const listLibraries = vi.spyOn(Catalog, 'listCatalogLibraries').mockResolvedValue({
+      data: { items: [], limit: 100, offset: 0, totalCount: 0 },
+    } as never)
+    const { result: mutations } = renderHook(useLibraryAdminMutations, { wrapper })
+
+    await act(async () => {
+      await mutations.current.deleteLibrary.mutateAsync({
+        libraryId: library.id,
+        workspaceId: 'workspace',
+      })
+    })
+    await waitFor(() => expect(queryClient.getQueryState(completeKey)?.isInvalidated).toBe(true))
+
+    const { result } = renderHook(() => useLibraryPicker('workspace', true), { wrapper })
+    await waitFor(() => expect(result.current.options).toEqual([]))
+    expect(listLibraries).toHaveBeenCalled()
   })
 
   it('invalidates the authoritative list when a create result is uncertain', async () => {
@@ -279,9 +356,12 @@ describe('library mutation facet cache', () => {
     // still mean the library exists. The list must be re-read either way.
     vi.spyOn(Catalog, 'createCatalogLibrary').mockRejectedValue(new Error('readiness read failed'))
     const listKey = queries.listAdminLibrariesQueryKey()
-    const catalogKey = queries.listCatalogLibrariesQueryKey({ path: { workspaceId: 'workspace' } })
+    const catalogKey = [
+      ...queries.listCatalogLibrariesQueryKey({ path: { workspaceId: 'workspace' } }),
+      'complete',
+    ]
     queryClient.setQueryData(listKey, {})
-    queryClient.setQueryData(catalogKey, {})
+    queryClient.setQueryData(catalogKey, [library])
     const { result } = renderHook(useLibraryAdminMutations, { wrapper })
 
     await act(async () => {
@@ -369,7 +449,6 @@ describe('library mutation facet cache', () => {
       // Closing the shared menu leaves this observer enabled on the same key.
       const input = {
         libraryId: library.id,
-        current: library,
         draft: { ...adaptLibrarySettings(library, library.retrievalConfig), displayName: 'B' },
       }
       await act(async () => {

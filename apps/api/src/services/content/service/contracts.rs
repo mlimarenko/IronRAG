@@ -8,7 +8,10 @@ use crate::domains::{
     },
     knowledge::StructuredDocumentRevision,
 };
-use crate::infra::repositories::admission_repository::RevisionAdmission;
+use crate::infra::repositories::{
+    admission_repository::RevisionAdmission,
+    ingest_repository::ContentRevisionIngestUnitCompletedArtifact,
+};
 
 #[derive(Debug, Clone)]
 pub struct CreateDocumentCommand {
@@ -83,16 +86,6 @@ pub struct ReconcileFailedIngestMutationCommand {
     pub mutation_id: Uuid,
     pub failure_code: String,
     pub failure_message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FailedRevisionReadiness {
-    pub text_state: String,
-    pub vector_state: String,
-    pub graph_state: String,
-    pub text_readable_at: Option<DateTime<Utc>>,
-    pub vector_ready_at: Option<DateTime<Utc>>,
-    pub graph_ready_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +178,7 @@ pub struct ReplaceInlineMutationCommand {
     pub workspace_id: Uuid,
     pub library_id: Uuid,
     pub document_id: Uuid,
+    pub base_revision_id: Option<Uuid>,
     pub idempotency_key: Option<String>,
     pub requested_by_principal_id: Option<Uuid>,
     pub request_surface: String,
@@ -197,6 +191,7 @@ pub struct ReplaceInlineMutationCommand {
     pub mime_type: Option<String>,
     pub file_bytes: Vec<u8>,
     pub visibility_intent_id: Option<Uuid>,
+    pub pending_intent_operation_id: Option<Uuid>,
     /// Absent means [`crate::domains::content::EnrichmentScope::Full`].
     pub enrichment_scope: Option<crate::domains::content::EnrichmentScope>,
 }
@@ -243,6 +238,7 @@ pub struct MaterializeWebCaptureCommand {
     pub byte_size: i64,
     pub title: Option<String>,
     pub storage_key: String,
+    pub admitted_html: Option<ContentRevisionIngestUnitCompletedArtifact>,
 }
 
 #[derive(Debug, Clone)]

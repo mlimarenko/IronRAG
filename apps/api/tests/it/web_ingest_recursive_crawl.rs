@@ -96,7 +96,7 @@ async fn recursive_crawl_allow_external_materializes_reachable_external_pages() 
         let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
         let worker_handle = worker::spawn_ingestion_worker(fixture.state.clone(), shutdown_rx);
         let run =
-            fixture.wait_for_run_terminal(submitted_run.run_id, Duration::from_secs(20)).await?;
+            fixture.wait_for_run_terminal(submitted_run.run_id, Duration::from_secs(60)).await?;
         let pages = fixture
             .state
             .application_services

@@ -638,8 +638,15 @@ pub async fn retire_superseded_revision_graph_extractions_fenced(
     .bind(authority.attempt_id.to_string())
     .execute(&mut *transaction)
     .await?;
-    transaction.commit().await?;
-    Ok(IngestAttemptMutationOutcome::Applied(result.rows_affected()))
+    // The readable revision can stay the same while a rebuild loses its extraction set.
+    let retired = result.rows_affected();
+    super::coordination::commit_runtime_graph_source_mutation(
+        transaction,
+        authority.library_id,
+        retired > 0,
+    )
+    .await?;
+    Ok(IngestAttemptMutationOutcome::Applied(retired))
 }
 
 /// Lists graph extraction records for one document.

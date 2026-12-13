@@ -1,11 +1,18 @@
 import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 import path from 'node:path'
+import { availableParallelism } from 'node:os'
 import { readFileSync } from 'node:fs'
 
-const packageJson = JSON.parse(readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as {
-  version?: string
-}
+const packageJson = JSON.parse(
+  readFileSync(new URL('./package.json', import.meta.url), 'utf8'),
+) as { version?: string }
+
+// Vitest defaults to availableParallelism() - 1 workers, which follows the CPU
+// count visible to Node rather than the CI runner's budget. Cap the CI pool so
+// per-file jsdom environments share the runner instead of starving tests;
+// per-file isolation stays on.
+const ciMaxWorkers = Math.min(availableParallelism(), 4)
 
 export default defineConfig({
   define: {
@@ -15,6 +22,7 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    maxWorkers: process.env.CI ? ciMaxWorkers : undefined,
     setupFiles: ['./src/shared/test/setup.ts'],
     include: [
       'src/**/*.{test,spec}.{ts,tsx}',
@@ -30,7 +38,7 @@ export default defineConfig({
         'text',
         'json-summary',
         'html',
-        ['lcov', { projectRoot: path.resolve(__dirname, '../..') }],
+        ['lcov', { projectRoot: path.resolve(import.meta.dirname, '../..') }],
       ],
       reportsDirectory: 'coverage',
       exclude: [
@@ -51,6 +59,6 @@ export default defineConfig({
     },
   },
   resolve: {
-    alias: { '@': path.resolve(__dirname, './src') },
+    alias: { '@': path.resolve(import.meta.dirname, './src') },
   },
 })

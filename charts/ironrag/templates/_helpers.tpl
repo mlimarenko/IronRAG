@@ -407,10 +407,14 @@ checksum/bundled-dependency-secret: {{ include (print $.Template.BasePath "/bund
   (trim (toString .Values.app.oidc.redirectUrl))
   (trim (toString .Values.app.oidc.requiredGroup))
 -}}
-{{- if and (gt (len (compact $oidcRawValues)) 0) (ne (len (compact $oidcTrimmedValues)) 4) -}}
+{{- $oidcConfigured := gt (len (compact $oidcRawValues)) 0 -}}
+{{- if and .Values.app.oidc.adminOnFirstLogin (not $oidcConfigured) -}}
+{{- fail "app.oidc.adminOnFirstLogin requires complete OIDC configuration" -}}
+{{- end -}}
+{{- if and $oidcConfigured (ne (len (compact $oidcTrimmedValues)) 4) -}}
 {{- fail "app.oidc.issuerUrl, app.oidc.clientId, app.oidc.redirectUrl, and app.oidc.requiredGroup must either all be nonblank or all be empty" -}}
 {{- end -}}
-{{- if and (gt (len (compact $oidcRawValues)) 0) (empty .Values.runtimeSecret.existingSecret) -}}
+{{- if and $oidcConfigured (empty .Values.runtimeSecret.existingSecret) -}}
 {{- fail "app.oidc requires runtimeSecret.existingSecret: the chart-managed runtime Secret has no field for IRONRAG_OIDC_CLIENT_SECRET, so OIDC needs an operator-managed Secret carrying it" -}}
 {{- end -}}
 {{- if and .Values.observability.enabled (empty .Values.observability.otlpEndpoint) -}}

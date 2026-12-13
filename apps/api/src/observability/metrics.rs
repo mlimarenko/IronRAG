@@ -163,6 +163,35 @@ impl ProviderCallStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IssueReportOutcome {
+    Disabled,
+    QueueFull,
+    QueueClosed,
+    InvalidEnvelope,
+    Receiver2xx,
+    ReceiverNon2xx,
+    RateLimited,
+    Timeout,
+    TransportError,
+}
+
+impl IssueReportOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::QueueFull => "queue_full",
+            Self::QueueClosed => "queue_closed",
+            Self::InvalidEnvelope => "invalid_envelope",
+            Self::Receiver2xx => "receiver_2xx",
+            Self::ReceiverNon2xx => "receiver_non_2xx",
+            Self::RateLimited => "rate_limited",
+            Self::Timeout => "timeout",
+            Self::TransportError => "transport_error",
+        }
+    }
+}
+
 /// Age bucket of the oldest non-terminal row in an aggregate sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgeBucket {
@@ -189,6 +218,15 @@ impl AgeBucket {
     }
 }
 
+/// The five bounded ingest job kinds, in deterministic export order.
+pub const INGEST_JOB_KINDS: [&str; 5] = [
+    "content_mutation",
+    "graph_refresh",
+    "web_discovery",
+    "web_materialize_page",
+    "webhook_delivery",
+];
+
 /// The five bounded ingest job kinds. Anything else is reported as `other` so a
 /// new kind cannot silently widen the label set.
 #[must_use]
@@ -199,6 +237,44 @@ pub fn normalize_job_kind(job_kind: &str) -> &'static str {
         "web_discovery" => "web_discovery",
         "web_materialize_page" => "web_materialize_page",
         "webhook_delivery" => "webhook_delivery",
+        _ => "other",
+    }
+}
+
+/// Bounded ingest queue states exported on queue depth and age gauges.
+#[must_use]
+pub fn normalize_ingest_queue_state(queue_state: &str) -> &'static str {
+    match queue_state {
+        "queued" => "queued",
+        "leased" => "leased",
+        "paused" => "paused",
+        _ => "other",
+    }
+}
+
+/// Bounded canonical ingest pipeline stages.
+#[must_use]
+pub fn normalize_ingest_stage(stage: &str) -> &'static str {
+    match stage {
+        "extract_content" => "extract_content",
+        "prepare_structure" => "prepare_structure",
+        "chunk_content" => "chunk_content",
+        "extract_technical_facts" => "extract_technical_facts",
+        "embed_chunk" => "embed_chunk",
+        "extract_graph" => "extract_graph",
+        "finalizing" => "finalizing",
+        _ => "other",
+    }
+}
+
+/// Bounded ingest stage event states.
+#[must_use]
+pub fn normalize_ingest_stage_state(state: &str) -> &'static str {
+    match state {
+        "started" => "started",
+        "completed" => "completed",
+        "failed" => "failed",
+        "skipped" => "skipped",
         _ => "other",
     }
 }
@@ -248,6 +324,10 @@ struct Metrics {
     ingest_attempts: Counter<u64>,
     ingest_attempt_duration: Histogram<f64>,
     ingest_lease_recoveries: Counter<u64>,
+    ingest_queue_pending: Gauge<u64>,
+    ingest_queue_oldest_age: Gauge<f64>,
+    ingest_stages: Counter<u64>,
+    ingest_stage_duration: Histogram<f64>,
     reap_stale_leases: Counter<u64>,
     reap_stale_query_executions: Counter<u64>,
     nonterminal_records: Gauge<u64>,
@@ -263,6 +343,7 @@ struct Metrics {
     query_execution_duration: Histogram<f64>,
     query_stages: Counter<u64>,
     query_stage_duration: Histogram<f64>,
+    issue_reports: Counter<u64>,
 }
 
 /// The meters one process needs, grouped so [`Metrics::new`] keeps a stable
@@ -275,6 +356,7 @@ struct Meters {
     retrieval: Meter,
     db: Meter,
     query: Meter,
+    reporting: Meter,
 }
 
 impl Meters {
@@ -287,6 +369,7 @@ impl Meters {
             retrieval: global::meter("ironrag.retrieval"),
             db: global::meter("ironrag.db"),
             query: global::meter("ironrag.query"),
+            reporting: global::meter("ironrag.reporting"),
         }
     }
 
@@ -300,6 +383,7 @@ impl Meters {
             retrieval: meter.clone(),
             db: meter.clone(),
             query: meter.clone(),
+            reporting: meter.clone(),
         }
     }
 }
@@ -314,6 +398,7 @@ impl Metrics {
             retrieval: retrieval_meter,
             db: db_meter,
             query: query_meter,
+            reporting,
         } = meters;
         Self {
             ingest_attempts: ingest_meter
@@ -330,6 +415,28 @@ impl Metrics {
                 .u64_counter("ironrag.ingest.lease_recoveries")
                 .with_description("Stale ingest leases recovered by the runtime or external reaper")
                 .with_unit("{lease}")
+                .build(),
+            ingest_queue_pending: ingest_meter
+                .u64_gauge("ironrag.ingest.queue.pending")
+                .with_description("Pending ingest jobs sampled by job kind and queue state")
+                .with_unit("{job}")
+                .build(),
+            ingest_queue_oldest_age: ingest_meter
+                .f64_gauge("ironrag.ingest.queue.oldest_age")
+                .with_description(
+                    "Age in seconds of the oldest ingest job by job kind and queue state",
+                )
+                .with_unit("s")
+                .build(),
+            ingest_stages: ingest_meter
+                .u64_counter("ironrag.ingest.stages")
+                .with_description("Ingest pipeline stage transitions by stage and state")
+                .with_unit("{stage}")
+                .build(),
+            ingest_stage_duration: ingest_meter
+                .f64_histogram("ironrag.ingest.stage_duration")
+                .with_description("Elapsed duration of an ingest pipeline stage in seconds")
+                .with_unit("s")
                 .build(),
             reap_stale_leases: maintenance_meter
                 .u64_counter("ironrag.maintenance.reap_stale_leases")
@@ -412,7 +519,16 @@ impl Metrics {
                 )
                 .with_unit("s")
                 .build(),
+            issue_reports: reporting
+                .u64_counter("ironrag.issue_reports")
+                .with_description("Terminal outcome of an eligible issue report")
+                .with_unit("{report}")
+                .build(),
         }
+    }
+
+    fn record_issue_report_outcome(&self, outcome: IssueReportOutcome) {
+        self.issue_reports.add(1, &[KeyValue::new("outcome", outcome.as_str())]);
     }
 
     fn record_ingest_attempt(
@@ -555,6 +671,37 @@ impl Metrics {
         );
     }
 
+    fn record_ingest_queue_state(
+        &self,
+        job_kind: &str,
+        queue_state: &str,
+        pending: u64,
+        oldest_age_seconds: f64,
+    ) {
+        let attributes = [
+            KeyValue::new("job_kind", normalize_job_kind(job_kind)),
+            KeyValue::new("queue_state", normalize_ingest_queue_state(queue_state)),
+        ];
+        self.ingest_queue_pending.record(pending, &attributes);
+        let age = if oldest_age_seconds.is_finite() && oldest_age_seconds >= 0.0 {
+            oldest_age_seconds
+        } else {
+            0.0
+        };
+        self.ingest_queue_oldest_age.record(age, &attributes);
+    }
+
+    fn record_ingest_stage(&self, stage: &str, state: &str, elapsed_ms: Option<i64>) {
+        let attributes = [
+            KeyValue::new("stage", normalize_ingest_stage(stage)),
+            KeyValue::new("state", normalize_ingest_stage_state(state)),
+        ];
+        self.ingest_stages.add(1, &attributes);
+        if let Some(ms) = elapsed_ms.filter(|value| *value >= 0) {
+            self.ingest_stage_duration.record(ms as f64 / 1_000.0, &attributes);
+        }
+    }
+
     fn record_query_execution(
         &self,
         context: QueryMetricContext,
@@ -660,6 +807,10 @@ pub(crate) fn reset_after_meter_provider_install() {
     *guard = None;
 }
 
+pub(crate) fn record_issue_report_outcome(outcome: IssueReportOutcome) {
+    metrics().record_issue_report_outcome(outcome);
+}
+
 /// Records one terminal ingest attempt and its duration in seconds.
 pub fn record_ingest_attempt(
     job_kind: &str,
@@ -701,6 +852,23 @@ pub fn record_reap_stale_query_executions(reaped: u64) {
 /// Records the current count of non-terminal records for one table/state/bucket.
 pub fn record_nonterminal_records(table: &str, state: &str, age_bucket: AgeBucket, count: u64) {
     metrics().record_nonterminal_records(table, state, age_bucket, count);
+}
+
+/// Records the pending job count and oldest job age (seconds) for one bounded
+/// `(job_kind, queue_state)` pair in the ingest queue.
+pub fn record_ingest_queue_state(
+    job_kind: &str,
+    queue_state: &str,
+    pending: u64,
+    oldest_age_seconds: f64,
+) {
+    metrics().record_ingest_queue_state(job_kind, queue_state, pending, oldest_age_seconds);
+}
+
+/// Records one ingest pipeline stage event and, when `elapsed_ms` is present
+/// and non-negative, its duration in seconds.
+pub fn record_ingest_stage(stage: &str, state: &str, elapsed_ms: Option<i64>) {
+    metrics().record_ingest_stage(stage, state, elapsed_ms);
 }
 
 /// Records one graph-extraction semantic-cache lookup result.
@@ -814,6 +982,11 @@ mod tests {
                     (point.attributes().map(kv_pair).collect(), point.value() as f64)
                 });
             }
+            AggregatedMetrics::F64(MetricData::Gauge(gauge)) => {
+                push_points(metric, gauge.data_points(), points, |point| {
+                    (point.attributes().map(kv_pair).collect(), point.value())
+                });
+            }
             _ => {}
         }
     }
@@ -847,6 +1020,21 @@ mod tests {
                 point.name == name && point.attributes.iter().any(|(k, v)| k == key && v == value)
             })
             .unwrap_or_else(|| panic!("no {name} data point with {key}={value}"))
+    }
+
+    #[test]
+    fn issue_reports_export_only_the_terminal_outcome_label() {
+        let (provider, exporter, metrics) = test_fixture();
+        metrics.record_issue_report_outcome(IssueReportOutcome::Receiver2xx);
+        metrics.record_issue_report_outcome(IssueReportOutcome::QueueFull);
+        metrics.record_issue_report_outcome(IssueReportOutcome::QueueFull);
+        let points = collect(&provider, &exporter);
+        let accepted = find(&points, "ironrag.issue_reports", "outcome", "receiver_2xx");
+        let dropped = find(&points, "ironrag.issue_reports", "outcome", "queue_full");
+        assert_eq!(accepted.value, 1.0);
+        assert_eq!(dropped.value, 2.0);
+        assert_eq!(accepted.attributes, [("outcome".to_string(), "receiver_2xx".to_string())]);
+        assert_eq!(dropped.attributes, [("outcome".to_string(), "queue_full".to_string())]);
     }
 
     #[test]
@@ -1148,5 +1336,40 @@ mod tests {
     fn sanitize_label_replaces_unbounded_characters() {
         assert_eq!(sanitize_label("a b\tc"), "a_b_c");
         assert_eq!(sanitize_label(""), "unknown");
+    }
+
+    #[test]
+    fn ingest_queue_and_stage_metrics_export_bounded_labels() {
+        let (provider, exporter, metrics) = test_fixture();
+        metrics.record_ingest_queue_state("content_mutation", "queued", 14, 912.5);
+        metrics.record_ingest_queue_state("unknown-kind", "weird-state", 1, f64::NAN);
+        metrics.record_ingest_stage("extract_graph", "completed", Some(2500));
+        metrics.record_ingest_stage("unbounded-stage", "started", None);
+
+        let points = collect(&provider, &exporter);
+        assert_eq!(
+            find(&points, "ironrag.ingest.queue.pending", "job_kind", "content_mutation").value,
+            14.0
+        );
+        assert_eq!(
+            find(&points, "ironrag.ingest.queue.oldest_age", "job_kind", "content_mutation").value,
+            912.5
+        );
+        assert_eq!(
+            find(&points, "ironrag.ingest.queue.oldest_age", "job_kind", "other").value,
+            0.0
+        );
+        assert_eq!(find(&points, "ironrag.ingest.stages", "stage", "extract_graph").value, 1.0);
+        assert_eq!(
+            find(&points, "ironrag.ingest.stage_duration", "stage", "extract_graph").value,
+            1.0
+        );
+        assert_eq!(find(&points, "ironrag.ingest.stages", "stage", "other").value, 1.0);
+        assert!(
+            !points
+                .iter()
+                .flat_map(|point| &point.attributes)
+                .any(|(_, value)| value.contains("unbounded") || value.contains("unknown-kind"))
+        );
     }
 }

@@ -9,8 +9,12 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    app::state::AppState, domains::ai::AiBindingPurpose, infra::repositories::catalog_repository,
-    services::graph::error::GraphServiceError,
+    app::state::AppState,
+    domains::ai::AiBindingPurpose,
+    infra::repositories::{
+        catalog_repository, runtime_graph_repository::RuntimeGraphRebuildCoordination,
+    },
+    services::graph::{error::GraphServiceError, service::GraphRebuildRecovery},
 };
 
 /// Reconcile per-dim vector relation dimensions with a source library's active
@@ -98,20 +102,14 @@ async fn rebuild_one_library_graph(
     library: &catalog_repository::CatalogLibraryRow,
     fence_deadline: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), GraphServiceError> {
+    let coordination = match fence_deadline {
+        Some(deadline) => RuntimeGraphRebuildCoordination::FenceWriters { deadline },
+        None => RuntimeGraphRebuildCoordination::Optimistic,
+    };
     let outcome = state
         .application_services
         .graph
-        .rebuild_library_graph(
-            state,
-            library.id,
-            if let Some(deadline) = fence_deadline {
-                crate::services::graph::service::GraphRebuildRecovery::DerivedOnlyWithWriterFence {
-                    deadline,
-                }
-            } else {
-                crate::services::graph::service::GraphRebuildRecovery::DerivedOnly
-            },
-        )
+        .rebuild_library_graph(state, library.id, GraphRebuildRecovery::DerivedOnly(coordination))
         .await?;
     log_runtime_graph_rebuild_completed(library.id, &outcome);
     Ok(())

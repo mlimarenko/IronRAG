@@ -94,6 +94,10 @@ pub fn router() -> Router<AppState> {
         .route("/iam/tokens/{tokenId}", get(get_token).patch(patch_token).delete(delete_token))
 }
 
+/// Get the authenticated principal.
+///
+/// Inspect workspace memberships and effective grants. Only browser
+/// sessions include `sessionId`.
 #[utoipa::path(
     get,
     path = "/v1/iam/me",

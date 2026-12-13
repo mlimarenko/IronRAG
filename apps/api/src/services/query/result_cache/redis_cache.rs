@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use futures::StreamExt as _;
@@ -6,6 +6,11 @@ use redis::AsyncCommands;
 use tokio::sync::oneshot;
 use tracing::warn;
 use uuid::Uuid;
+
+use crate::infra::process_witness::{
+    ProcessWitness, mark_ordinary_unobservable, ordinary_guard_active,
+    witnessed_multiplexed_connection,
+};
 
 use super::{
     CachedQueryResult, QUERY_RESULT_CACHE_LOCK_RENEW_INTERVAL, QUERY_RESULT_CACHE_LOCK_TTL_SECONDS,
@@ -42,6 +47,9 @@ pub(crate) async fn subscribe_fill_notifications(
     client: &redis::Client,
     key: &str,
 ) -> Result<QueryResultCacheWaiter> {
+    if ordinary_guard_active() {
+        mark_ordinary_unobservable();
+    }
     let mut pubsub = client
         .get_async_pubsub()
         .await
@@ -56,6 +64,7 @@ pub(crate) async fn subscribe_fill_notifications(
 #[derive(Debug)]
 pub(crate) struct QueryResultCacheFillGuard {
     client: redis::Client,
+    witness: Option<Arc<ProcessWitness>>,
     cache_key: String,
     owner: Uuid,
     stop_renewal: Option<oneshot::Sender<()>>,
@@ -63,10 +72,16 @@ pub(crate) struct QueryResultCacheFillGuard {
 
 impl QueryResultCacheFillGuard {
     #[must_use]
-    fn new(client: redis::Client, cache_key: &str, owner: Uuid) -> Self {
+    fn new(
+        client: redis::Client,
+        witness: Option<Arc<ProcessWitness>>,
+        cache_key: &str,
+        owner: Uuid,
+    ) -> Self {
         let cache_key = cache_key.to_string();
-        let stop_renewal = spawn_fill_lock_renewal(client.clone(), cache_key.clone(), owner);
-        Self { client, cache_key, owner, stop_renewal }
+        let stop_renewal =
+            spawn_fill_lock_renewal(client.clone(), witness.clone(), cache_key.clone(), owner);
+        Self { client, witness, cache_key, owner, stop_renewal }
     }
 }
 
@@ -76,12 +91,15 @@ impl Drop for QueryResultCacheFillGuard {
             let _ = stop_renewal.send(());
         }
         let client = self.client.clone();
+        let witness = self.witness.clone();
         let cache_key = self.cache_key.clone();
         let owner = self.owner;
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
-                    if let Err(error) = release_fill_lock(&client, &cache_key, owner).await {
+                    if let Err(error) =
+                        release_fill_lock(&client, witness.as_ref(), &cache_key, owner).await
+                    {
                         warn!(
                             error = %error,
                             cache_key = %cache_key,
@@ -105,6 +123,7 @@ impl Drop for QueryResultCacheFillGuard {
 
 fn spawn_fill_lock_renewal(
     client: redis::Client,
+    witness: Option<Arc<ProcessWitness>>,
     cache_key: String,
     owner: Uuid,
 ) -> Option<oneshot::Sender<()>> {
@@ -115,7 +134,14 @@ fn spawn_fill_lock_renewal(
                 loop {
                     tokio::select! {
                         () = tokio::time::sleep(QUERY_RESULT_CACHE_LOCK_RENEW_INTERVAL) => {
-                            match renew_fill_lock(&client, &cache_key, owner).await {
+                            match renew_fill_lock(
+                                &client,
+                                witness.as_ref(),
+                                &cache_key,
+                                owner,
+                            )
+                            .await
+                            {
                                 Ok(true) => {}
                                 Ok(false) => {
                                     warn!(
@@ -176,16 +202,19 @@ pub(crate) async fn get_cached_execution_id(
 
 pub(crate) async fn put_cached_execution_id(
     client: &redis::Client,
+    witness: Option<&Arc<ProcessWitness>>,
     key: &str,
     source_execution_id: Uuid,
     ttl_seconds: u64,
 ) -> Result<()> {
     anyhow::ensure!(ttl_seconds > 0, "query result cache TTL must be positive");
     let ttl_seconds = ttl_seconds.min(QUERY_RESULT_CACHE_TTL_SECONDS);
-    let mut conn = client
-        .get_multiplexed_async_connection()
-        .await
-        .context("connect to redis for query result cache write")?;
+    let mut conn = witnessed_multiplexed_connection(
+        client,
+        witness,
+        "connect to redis for query result cache write",
+    )
+    .await?;
     let bytes = serde_json::to_vec(&CachedQueryResult { source_execution_id })
         .context("encode query result cache payload")?;
     let _: () =
@@ -212,13 +241,16 @@ pub(crate) fn bounded_db_remaining_ttl_seconds(remaining_seconds: i64) -> Option
 /// caller inspected. A concurrent replacement must survive old-reader cleanup.
 pub(crate) async fn delete_cached_execution_id_if_matches(
     client: &redis::Client,
+    witness: Option<&Arc<ProcessWitness>>,
     key: &str,
     expected_source_execution_id: Uuid,
 ) -> Result<bool> {
-    let mut conn = client
-        .get_multiplexed_async_connection()
-        .await
-        .context("connect to redis for conditional query result cache delete")?;
+    let mut conn = witnessed_multiplexed_connection(
+        client,
+        witness,
+        "connect to redis for conditional query result cache delete",
+    )
+    .await?;
     let expected = serde_json::to_vec(&CachedQueryResult {
         source_execution_id: expected_source_execution_id,
     })
@@ -273,13 +305,16 @@ pub(crate) fn fill_lock_error_fails_open(error: &anyhow::Error) -> bool {
 
 pub(crate) async fn try_acquire_fill_guard(
     client: &redis::Client,
+    witness: Option<&Arc<ProcessWitness>>,
     key: &str,
     owner: Uuid,
 ) -> Result<Option<QueryResultCacheFillGuard>> {
-    let mut conn = client
-        .get_multiplexed_async_connection()
-        .await
-        .context("connect to redis for query result cache lock")?;
+    let mut conn = witnessed_multiplexed_connection(
+        client,
+        witness,
+        "connect to redis for query result cache lock",
+    )
+    .await?;
     let response: Option<String> = redis::cmd("SET")
         .arg(lock_key(key))
         .arg(owner.to_string())
@@ -289,14 +324,23 @@ pub(crate) async fn try_acquire_fill_guard(
         .query_async(&mut conn)
         .await
         .context("redis SET NX query result cache lock")?;
-    Ok(response.is_some().then(|| QueryResultCacheFillGuard::new(client.clone(), key, owner)))
+    Ok(response
+        .is_some()
+        .then(|| QueryResultCacheFillGuard::new(client.clone(), witness.cloned(), key, owner)))
 }
 
-async fn release_fill_lock(client: &redis::Client, key: &str, owner: Uuid) -> Result<bool> {
-    let mut conn = client
-        .get_multiplexed_async_connection()
-        .await
-        .context("connect to redis for query result cache lock release")?;
+async fn release_fill_lock(
+    client: &redis::Client,
+    witness: Option<&Arc<ProcessWitness>>,
+    key: &str,
+    owner: Uuid,
+) -> Result<bool> {
+    let mut conn = witnessed_multiplexed_connection(
+        client,
+        witness,
+        "connect to redis for query result cache lock release",
+    )
+    .await?;
     let released: i64 = redis::cmd("EVAL")
         .arg(
             "if redis.call('GET', KEYS[1]) == ARGV[1] \
@@ -312,11 +356,18 @@ async fn release_fill_lock(client: &redis::Client, key: &str, owner: Uuid) -> Re
     Ok(released > 0)
 }
 
-async fn renew_fill_lock(client: &redis::Client, key: &str, owner: Uuid) -> Result<bool> {
-    let mut conn = client
-        .get_multiplexed_async_connection()
-        .await
-        .context("connect to redis for query result cache lock renewal")?;
+async fn renew_fill_lock(
+    client: &redis::Client,
+    witness: Option<&Arc<ProcessWitness>>,
+    key: &str,
+    owner: Uuid,
+) -> Result<bool> {
+    let mut conn = witnessed_multiplexed_connection(
+        client,
+        witness,
+        "connect to redis for query result cache lock renewal",
+    )
+    .await?;
     let renewed: i64 = redis::cmd("EVAL")
         .arg(
             "if redis.call('GET', KEYS[1]) == ARGV[1] \

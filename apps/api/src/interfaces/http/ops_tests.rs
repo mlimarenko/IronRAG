@@ -1,10 +1,17 @@
 use crate::{
-    domains::ops::{
-        OpsAsyncOperation, OpsAsyncOperationProgress, OpsAsyncOperationStatus,
-        OpsFailureDisposition, OpsLibraryState, OpsLibraryWarning,
+    domains::{
+        content::EnrichmentScope,
+        ops::{
+            OpsAsyncOperation, OpsAsyncOperationProgress, OpsAsyncOperationStatus,
+            OpsFailureDisposition, OpsLibraryState, OpsLibraryWarning,
+        },
+    },
+    infra::repositories::{
+        admission_repository, content_mutation_repository::ContentMutationAdmissionIdentityRow,
     },
     interfaces::http::ops::{
-        AsyncOperationDetailResponse, build_attention_items_bounded, map_attention_item,
+        AsyncOperationDetailResponse, RevisionAdmissionResponse, build_attention_items_bounded,
+        map_attention_item, revision_admission_from_identity, revision_admission_subject,
     },
 };
 use chrono::Utc;
@@ -73,11 +80,16 @@ fn get_async_operation_response_serializes_failure_disposition_as_camel_case()
             result_json: None,
         },
         progress: OpsAsyncOperationProgress { total: 0, completed: 0, failed: 0, in_flight: 0 },
+        revision_admission: None,
     };
 
     let serialized = serde_json::to_value(&response)?;
 
     assert_eq!(serialized.get("failureDisposition"), Some(&json!("content_unsupported")));
+    assert!(
+        serialized.get("revisionAdmission").is_none(),
+        "an operation without recorded evidence must not grow the field",
+    );
     assert_eq!(serialized.get("failureCode"), Some(&json!("upload_extraction_failed")));
     Ok(())
 }
@@ -302,4 +314,166 @@ fn dashboard_attention_warning_items_link_to_their_recovery_actions() {
         assert_eq!(item.detail, detail, "unexpected detail for {kind}");
         assert_eq!(item.route_path, route_path, "unexpected route for {kind}");
     }
+}
+
+fn content_mutation_operation() -> OpsAsyncOperation {
+    OpsAsyncOperation {
+        id: Uuid::now_v7(),
+        workspace_id: Uuid::now_v7(),
+        library_id: Some(Uuid::now_v7()),
+        operation_kind: "content_mutation".to_string(),
+        status: OpsAsyncOperationStatus::Ready,
+        surface_kind: Some("rest".to_string()),
+        subject_kind: Some("content_mutation".to_string()),
+        subject_id: Some(Uuid::now_v7()),
+        parent_async_operation_id: None,
+        failure_code: None,
+        failure_disposition: None,
+        created_at: Utc::now(),
+        completed_at: Some(Utc::now()),
+        result_json: None,
+    }
+}
+
+fn replace_identity(
+    operation: &OpsAsyncOperation,
+    enrichment_scope: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut identity = json!({
+        "workspaceId": operation.workspace_id,
+        "libraryId": operation.library_id.expect("test operation targets a library"),
+        "operationKind": "replace",
+        "sourceIdentity": null,
+        "materializationToken": null,
+        "target": {"kind": "existing", "documentId": Uuid::now_v7()},
+        "revision": {
+            "contentSourceKind": "replace",
+            "visibilityIntentId": null,
+            "baseRevisionId": null,
+        },
+        "replacement": {
+            "checksum": format!("sha256:{}", "a".repeat(64)),
+            "byteSize": 14,
+            "mimeType": "text/plain",
+            "fileName": "generic.txt",
+            "title": "Example",
+            "languageCode": null,
+            "sourceUri": null,
+            "documentHint": null,
+        },
+    });
+    if let Some(scope) = enrichment_scope {
+        identity["enrichmentScope"] = scope.clone();
+    }
+    identity
+}
+
+fn admission_evidence(
+    operation: &OpsAsyncOperation,
+    enrichment_scope: Option<&serde_json::Value>,
+) -> ContentMutationAdmissionIdentityRow {
+    let identity = replace_identity(operation, enrichment_scope);
+    let request_fingerprint =
+        admission_repository::fingerprint(&identity).expect("test identity must be canonical");
+    ContentMutationAdmissionIdentityRow {
+        request_identity: Some(identity),
+        request_fingerprint: Some(request_fingerprint),
+    }
+}
+
+#[test]
+fn revision_admission_keeps_an_absent_plan_distinct_from_an_explicit_full() {
+    let operation = content_mutation_operation();
+
+    let absent = revision_admission_from_identity(&operation, admission_evidence(&operation, None))
+        .expect("a valid stored identity is evidence");
+    assert_eq!(absent.enrichment_scope, None);
+
+    let full = revision_admission_from_identity(
+        &operation,
+        admission_evidence(&operation, Some(&json!("full"))),
+    )
+    .expect("a valid stored identity is evidence");
+    assert_eq!(full.enrichment_scope, Some(EnrichmentScope::Full));
+
+    let bounded = revision_admission_from_identity(
+        &operation,
+        admission_evidence(&operation, Some(&json!("text_and_embedding"))),
+    )
+    .expect("a valid stored identity is evidence");
+    assert_eq!(bounded.enrichment_scope, Some(EnrichmentScope::TextAndEmbedding));
+
+    let serialized = serde_json::to_value(&absent).expect("response serializes");
+    assert_eq!(
+        serialized,
+        json!({
+            "requestFingerprint": absent.request_fingerprint,
+            "enrichmentScope": null,
+        })
+    );
+    let serialized_full = serde_json::to_value(&full).expect("response serializes");
+    assert_eq!(serialized_full.get("enrichmentScope"), Some(&json!("full")));
+
+    // The endpoint flattens the operation and adds the admission alongside
+    // `progress`; the connector reads it at the top level under this exact key.
+    let response = AsyncOperationDetailResponse {
+        operation: operation.clone(),
+        progress: OpsAsyncOperationProgress { total: 0, completed: 0, failed: 0, in_flight: 0 },
+        revision_admission: Some(RevisionAdmissionResponse {
+            request_fingerprint: absent.request_fingerprint.clone(),
+            enrichment_scope: absent.enrichment_scope,
+        }),
+    };
+    let serialized = serde_json::to_value(&response).expect("response serializes");
+    assert_eq!(
+        serialized.get("revisionAdmission"),
+        Some(&json!({
+            "requestFingerprint": absent.request_fingerprint,
+            "enrichmentScope": null,
+        }))
+    );
+}
+
+#[test]
+fn revision_admission_is_omitted_when_the_stored_proof_does_not_match() {
+    let operation = content_mutation_operation();
+
+    let mut mismatched = admission_evidence(&operation, Some(&json!("full")));
+    mismatched.request_fingerprint = Some(format!("v1:sha256:{}", "0".repeat(64)));
+    assert!(revision_admission_from_identity(&operation, mismatched).is_none());
+
+    let mut empty = admission_evidence(&operation, None);
+    empty.request_fingerprint = Some(String::new());
+    assert!(revision_admission_from_identity(&operation, empty).is_none());
+
+    let mut missing = admission_evidence(&operation, None);
+    missing.request_fingerprint = None;
+    assert!(revision_admission_from_identity(&operation, missing).is_none());
+
+    let mut missing_identity = admission_evidence(&operation, None);
+    missing_identity.request_identity = None;
+    assert!(revision_admission_from_identity(&operation, missing_identity).is_none());
+
+    let mut invalid_scope = admission_evidence(&operation, Some(&json!("full")));
+    invalid_scope.request_identity.as_mut().expect("identity present")["enrichmentScope"] =
+        json!("not_a_plan");
+    assert!(revision_admission_from_identity(&operation, invalid_scope).is_none());
+}
+
+#[test]
+fn revision_admission_is_queried_only_for_a_content_mutation_subject() {
+    let operation = content_mutation_operation();
+    assert_eq!(revision_admission_subject(&operation), operation.subject_id);
+
+    let mut other_operation = content_mutation_operation();
+    other_operation.operation_kind = "batch_delete_documents".to_string();
+    assert!(revision_admission_subject(&other_operation).is_none());
+
+    let mut other_subject = content_mutation_operation();
+    other_subject.subject_kind = Some("library".to_string());
+    assert!(revision_admission_subject(&other_subject).is_none());
+
+    let mut missing_subject = content_mutation_operation();
+    missing_subject.subject_id = None;
+    assert!(revision_admission_subject(&missing_subject).is_none());
 }

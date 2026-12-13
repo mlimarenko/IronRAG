@@ -76,7 +76,14 @@ async fn finish_selected_answer_inner(
     } = context;
     let mut iterations = snapshot.take_iterations()?;
     if let Err(error) = verify_selected_candidate(
-        SemanticCandidateContext { state, execution, question, reuse: None },
+        SemanticCandidateContext {
+            state,
+            execution,
+            question,
+            reuse: None,
+            count_authority: None,
+            verification_level: stage.generation.query_ir.verification_level(),
+        },
         &mut stage,
         calls,
         &mut iterations,
@@ -463,6 +470,8 @@ async fn revise_unsupported_semantic_claims(
                         execution: context.execution,
                         question: context.question,
                         reuse: None,
+                        count_authority: None,
+                        verification_level: revised_stage.generation.query_ir.verification_level(),
                     },
                     &mut revised_stage,
                     calls,
@@ -634,6 +643,8 @@ async fn revise_incomplete_supported_answer(
                         execution: context.execution,
                         question: context.question,
                         reuse: None,
+                        count_authority: None,
+                        verification_level: revised_stage.generation.query_ir.verification_level(),
                     },
                     &mut revised_stage,
                     calls,
@@ -753,6 +764,11 @@ async fn enforce_applicable_preserved_spans(
                                 execution: context.execution,
                                 question: context.question,
                                 reuse: None,
+                                count_authority: None,
+                                verification_level: revised_stage
+                                    .generation
+                                    .query_ir
+                                    .verification_level(),
                             },
                             &mut revised_stage,
                             calls,
@@ -910,6 +926,7 @@ mod tests {
         let statement = "Retain the calibration record.";
         let source_text = format!("{statement} The switch was also replaced.");
         let report = SemanticVerificationReport {
+            word_counts: Vec::new(),
             protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
             question_sha256: "a".repeat(64),
             checked_answer_sha256: "b".repeat(64),
@@ -940,6 +957,7 @@ mod tests {
                     missing_caveats: Vec::new(),
                     response_classification: SemanticResponseClassification::FactualAnswer,
                     units: vec![SemanticUnitVerdict {
+                        word_count_claims: Vec::new(),
                         unit_id: "u1".to_string(),
                         support: SemanticClaimSupport::Supported,
                         asserts_document_absence: false,
@@ -1261,6 +1279,7 @@ mod tests {
         };
 
         let build = |units: Vec<(&str, &str, SemanticClaimSupport)>| SemanticVerificationReport {
+            word_counts: Vec::new(),
             protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
             question_sha256: "a".repeat(64),
             checked_answer_sha256: "b".repeat(64),
@@ -1288,6 +1307,7 @@ mod tests {
                     units: units
                         .into_iter()
                         .map(|(id, _, support)| SemanticUnitVerdict {
+                            word_count_claims: Vec::new(),
                             unit_id: id.to_string(),
                             support,
                             asserts_document_absence: false,
@@ -1332,6 +1352,7 @@ mod tests {
                           formal_warning: Option<&str>| {
             let source_text = "1. Open the lantern settings.\n2. Set brightness to medium.\nApplies only in local mode.";
             let report = SemanticVerificationReport {
+                word_counts: Vec::new(),
                 protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
                 question_sha256: "a".repeat(64),
                 checked_answer_sha256: "b".repeat(64),
@@ -1372,6 +1393,7 @@ mod tests {
                             .collect(),
                         response_classification: SemanticResponseClassification::FactualAnswer,
                         units: vec![SemanticUnitVerdict {
+                            word_count_claims: Vec::new(),
                             unit_id: "u1".to_string(),
                             support: claim_support,
                             asserts_document_absence: false,

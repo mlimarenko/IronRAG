@@ -352,6 +352,7 @@ fn verify_answer_rejects_simple_assignment_without_exact_support() {
 #[test]
 fn verify_answer_accepts_quoted_literals_grounded_by_decoded_read_document_content() {
     let grounding = AssistantGroundingEvidence {
+        word_counts: Vec::new(),
         verification_corpus: vec![
             r#"surface_kind = "bootstrap" and result_kind = "succeeded""#.to_string(),
         ],
@@ -374,6 +375,7 @@ fn verify_answer_accepts_quoted_literals_grounded_by_decoded_read_document_conte
 #[test]
 fn verify_answer_accepts_markdown_escaped_path_literals() {
     let grounding = AssistantGroundingEvidence {
+        word_counts: Vec::new(),
         verification_corpus: vec![r#"share path: \\ host\_name \scan-share"#.to_string()],
         document_references: Vec::new(),
     };

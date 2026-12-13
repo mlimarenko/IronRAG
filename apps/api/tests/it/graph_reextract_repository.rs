@@ -34,6 +34,14 @@ fn fence_deadline() -> chrono::DateTime<Utc> {
     Utc::now() + Duration::minutes(5)
 }
 
+fn fenced_rebuild() -> GraphRebuildRecovery {
+    GraphRebuildRecovery::DerivedOnly(
+        runtime_graph_repository::RuntimeGraphRebuildCoordination::FenceWriters {
+            deadline: fence_deadline(),
+        },
+    )
+}
+
 #[tokio::test]
 #[ignore = "requires local postgres service"]
 async fn fenced_rebuild_waits_for_raw_graph_before_taking_library_row() -> Result<()> {
@@ -283,11 +291,7 @@ async fn derived_only_coverage_refusal_preserves_graph_without_admitting_jobs() 
             .state
             .application_services
             .graph
-            .rebuild_library_graph(
-                &fixture.state,
-                fixture.library_id,
-                GraphRebuildRecovery::DerivedOnlyWithWriterFence { deadline: fence_deadline() },
-            )
+            .rebuild_library_graph(&fixture.state, fixture.library_id, fenced_rebuild())
             .await;
         anyhow::ensure!(
             matches!(&outcome, Err(GraphServiceError::StateConflict { .. })),
@@ -342,7 +346,7 @@ async fn rebuild_excludes_withdrawn_readability_and_preserves_current_source() -
         sqlx::query("update runtime_graph_extraction set normalized_output_json = '{\"entities\":[42]}'::jsonb where id=$1")
             .bind(stale).execute(&fixture.pool).await?;
         fixture.state.application_services.graph.rebuild_library_graph(
-            &fixture.state, fixture.library_id, GraphRebuildRecovery::DerivedOnlyWithWriterFence { deadline: fence_deadline() },
+            &fixture.state, fixture.library_id, fenced_rebuild(),
         ).await?;
         let before = runtime_graph_repository::get_runtime_graph_snapshot(&fixture.pool, fixture.library_id)
             .await?.context("published snapshot")?;
@@ -363,7 +367,7 @@ async fn rebuild_excludes_withdrawn_readability_and_preserves_current_source() -
             &fixture.pool, before.projection_identity(),
         ).await?, "withdrawn readability must invalidate the original projection");
         fixture.state.application_services.graph.rebuild_library_graph(
-            &fixture.state, fixture.library_id, GraphRebuildRecovery::DerivedOnlyWithWriterFence { deadline: fence_deadline() },
+            &fixture.state, fixture.library_id, fenced_rebuild(),
         ).await?;
         let after = runtime_graph_repository::get_runtime_graph_snapshot(&fixture.pool, fixture.library_id)
             .await?.context("successor snapshot")?;

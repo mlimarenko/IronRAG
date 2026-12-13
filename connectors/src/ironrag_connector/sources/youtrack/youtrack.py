@@ -17,6 +17,10 @@ log = get_logger(__name__)
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 VISIBILITY_FIELDS = "$type"
+# Article access chains need the actual permitted principal, not only the
+# Limited/Unlimited flag: YouTrack's built-in "Registered users" group is the
+# broad internal audience every authenticated user already belongs to.
+ARTICLE_VISIBILITY_PROJECTION = "$type,permittedUsers(id,login),permittedGroups(id,name,$type)"
 USER_IDENTITY_FIELDS = "id,login"
 PROJECT_FIELDS = "id,name,shortName,archived"
 TAG_FIELDS = "id,name"
@@ -35,11 +39,13 @@ ARTICLE_SUMMARY_FIELDS = ",".join(
         f"updatedBy({USER_IDENTITY_FIELDS})",
         "parentArticle(id,idReadable)",
         f"tags({TAG_FIELDS})",
-        f"visibility({VISIBILITY_FIELDS})",
+        f"visibility({ARTICLE_VISIBILITY_PROJECTION})",
     )
 )
 ARTICLE_DETAIL_FIELDS = f"{ARTICLE_SUMMARY_FIELDS},content"
-ARTICLE_ANCESTOR_DESCRIPTOR_FIELDS = "id,parentArticle(id),visibility($type)"
+ARTICLE_ANCESTOR_DESCRIPTOR_FIELDS = (
+    f"id,parentArticle(id),visibility({ARTICLE_VISIBILITY_PROJECTION})"
+)
 
 # Project custom fields are not built-in issue properties: they only come
 # back inside `customFields(...)`. The repeated top-level `customFields=`
@@ -133,6 +139,18 @@ ISSUE_LIST_QUERY = "sort by: created asc, {issue id} asc"
 
 class YouTrackError(RuntimeError):
     """YouTrack request or response violated the connector contract."""
+
+
+class YouTrackHttpError(YouTrackError):
+    """YouTrack returned an unsuccessful HTTP status."""
+
+
+class YouTrackTransportError(YouTrackError):
+    """No response arrived within the request retry budget."""
+
+
+class YouTrackPaginationError(YouTrackError):
+    """A page repeated IDs or did not advance."""
 
 
 class YouTrackNotFoundError(YouTrackError):
@@ -353,10 +371,7 @@ class YouTrackClient:
             seen_ids.update(page_id_set)
             for item in page:
                 yield item
-            next_offset = offset + len(page_id_set)
-            if next_offset <= offset:  # pragma: no cover - guarded by a non-empty page
-                raise YouTrackError(f"YouTrack {item_name} pagination made no progress")
-            offset = next_offset
+            offset += len(page_id_set)
 
     async def _request(
         self,
@@ -378,7 +393,7 @@ class YouTrackClient:
                     raise request_error
             except httpx.RequestError as exc:
                 if attempt >= self._settings.youtrack_retry_max:
-                    raise YouTrackError(
+                    raise YouTrackTransportError(
                         f"YouTrack request failed after {attempt + 1} attempt(s)"
                     ) from exc
                 delay = backoff_delay(
@@ -406,6 +421,8 @@ class YouTrackClient:
                 backoff_seconds=self._settings.youtrack_retry_backoff_seconds,
                 max_sleep_seconds=self._settings.youtrack_retry_max_sleep_seconds,
             )
+            if response.status_code == 429:
+                self._throttle.penalize(delay)
             log.warning(
                 "youtrack.retry",
                 status=response.status_code,
@@ -422,7 +439,7 @@ class YouTrackClient:
     @staticmethod
     def _raise_for_status(response: httpx.Response, *, operation: str) -> None:
         if response.status_code >= 400:
-            raise YouTrackError(f"YouTrack {operation} failed with HTTP {response.status_code}")
+            raise YouTrackHttpError(f"YouTrack {operation} failed with HTTP {response.status_code}")
 
 
 def _json_object(response: httpx.Response, *, operation: str) -> dict[str, Any]:
@@ -463,9 +480,9 @@ def _validated_page_ids(
             duplicate_ids.add(item_id)
         page_ids.add(item_id)
     if not page_ids.difference(seen_ids):
-        raise YouTrackError(f"YouTrack {item_name} pagination made no progress")
+        raise YouTrackPaginationError(f"YouTrack {item_name} pagination made no progress")
     if duplicate_ids:
-        raise YouTrackError(
+        raise YouTrackPaginationError(
             f"YouTrack {item_name} pagination returned a duplicate {item_name} id; retry next sweep"
         )
     return page_ids

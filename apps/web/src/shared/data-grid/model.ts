@@ -12,6 +12,8 @@ const NUMBER_PREFIX = 'number:'
 const BOOLEAN_PREFIX = 'boolean:'
 const NULL_KEY = 'null'
 
+export const GRID_PAGE_SIZES: readonly number[] = [25, 50, 100]
+
 /**
  * Canonical, typed key for a facet value. The type prefix is what keeps the
  * real string `"null"` out of the null bucket, `"true"` out of the boolean one
@@ -205,22 +207,14 @@ export function gridPageCount(total: number, pageSize: number): number {
   return Math.max(1, Math.ceil(total / pageSize))
 }
 
-function clampGridPage(page: number, pageCount: number): number {
-  return Math.min(Math.max(1, page), pageCount)
-}
-
-function gridPageRows<Row>(rows: Row[], page: number, pageSize: number): Row[] {
-  const safeSize = Math.max(1, pageSize)
-  const start = (clampGridPage(page, gridPageCount(rows.length, safeSize)) - 1) * safeSize
-  return rows.slice(start, start + safeSize)
-}
-
 export interface ResolvedGridData<Row> {
   /** The rows of the requested page. */
   rows: Row[]
   /** Size of the full filtered set, not of one page. */
   total: number
+  page: number
   pageCount: number
+  shown: { from: number; to: number } | null
   facets: GridFacets
 }
 
@@ -234,48 +228,19 @@ export function resolveGridData<Row>(
   const filtered = filterGridRows(rows, columns, state)
   const sorted = sortGridRows(filtered, columns, state.sort, rowId)
   const total = sorted.length
-  const pageCount = gridPageCount(total, state.pageSize)
+  const pageSize = Math.max(1, state.pageSize)
+  const pageCount = gridPageCount(total, pageSize)
+  const page = Math.min(Math.max(1, state.page), pageCount)
+  const start = (page - 1) * pageSize
+  const end = Math.min(start + pageSize, total)
   return {
-    rows: gridPageRows(sorted, state.page, state.pageSize),
+    rows: sorted.slice(start, end),
     total,
+    page,
     pageCount,
+    shown: total ? { from: start + 1, to: end } : null,
     facets: buildGridFacets(rows, columns, state),
   }
-}
-
-export interface GridFilterChip {
-  columnId: string
-  columnLabel: string
-  key: string
-  value: GridValue
-  label: string
-}
-
-/**
- * The active-filter chips the toolbar shows, in column order. A chip's label is
- * the same display text the facet menu offered, so a translated status reads
- * back translated rather than as its storage token.
- */
-export function gridFilterChips<Row>(
-  columns: GridColumn<Row>[],
-  state: GridState,
-  facets: GridFacets,
-): GridFilterChip[] {
-  const chips: GridFilterChip[] = []
-  for (const column of columns) {
-    for (const key of state.filters[column.id] ?? []) {
-      const option = facets[column.id]?.find((candidate) => candidate.key === key)
-      const value = gridFacetValue(key)
-      chips.push({
-        columnId: column.id,
-        columnLabel: column.label,
-        key,
-        value,
-        label: option?.label ?? (value === null ? '' : String(value)),
-      })
-    }
-  }
-  return chips
 }
 
 /** Every way the controlled state can move. */

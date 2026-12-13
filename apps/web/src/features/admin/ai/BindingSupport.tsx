@@ -1,12 +1,13 @@
 import { AlertTriangle, ArrowRight, CheckCircle2, CircleAlert } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { useApp } from '@/shared/contexts/app-context'
+import { Tooltip } from '@/shared/Tooltip'
 import { formatDate } from '@/shared/format'
 import { modelAvailabilityStateLabel, validationStateLabel } from '@/shared/lib/enumLabels'
 import type { AIAccount } from '@/shared/types'
-import { Badge, Button } from '@/shared/ui'
+import { Badge, Button, ErrorState, LoadingState } from '@/shared/ui'
 import type { AdminModelOption } from '../model/aiAdapter'
 import { bindingRequestTuning } from './bindingForm'
 import type { BindingResolution } from '../model/aiConfig'
@@ -15,18 +16,23 @@ import { useAiAdminMutations, useBindingValidation, useBindingValidations } from
 export function ValidationHistory({ bindingId }: Readonly<{ bindingId: string }>) {
   const { t } = useTranslation()
   const { locale } = useApp()
-  const mutations = useAiAdminMutations()
+  const { bindingValidate } = useAiAdminMutations()
   const history = useBindingValidations(bindingId)
-  const [activeId, setActiveId] = useState<string | null>(null)
+  const attempts = history.data ?? []
+  const activeId =
+    bindingValidate.data?.id ??
+    attempts.find((attempt) => attempt.validationState === 'pending')?.id ??
+    null
   const active = useBindingValidation(bindingId, activeId)
+  const latest = active.data
+  const pending = activeId !== null && (!latest || latest.validationState === 'pending')
   const refetchHistory = history.refetch
   useEffect(() => {
-    if (active.data && active.data.validationState !== 'pending') void refetchHistory()
-  }, [active.data, refetchHistory])
-  const validate = async () => {
-    const result = await mutations.bindingValidate.mutateAsync(bindingId)
-    setActiveId(result.id)
-  }
+    if (latest && latest.validationState !== 'pending') void refetchHistory()
+  }, [latest, refetchHistory])
+  const rows = latest
+    ? [latest, ...attempts.filter((attempt) => attempt.id !== latest.id)]
+    : attempts
   return (
     <div className="validation-history">
       <div className="validation-history__heading">
@@ -34,38 +40,53 @@ export function ValidationHistory({ bindingId }: Readonly<{ bindingId: string }>
         <Button
           size="sm"
           type="button"
-          onClick={() => void validate()}
-          disabled={mutations.bindingValidate.isPending}
+          onClick={() => bindingValidate.mutate(bindingId)}
+          disabled={bindingValidate.isPending || pending || history.isPending || history.isError}
+          aria-busy={bindingValidate.isPending}
         >
           {t('admin.validate')}
         </Button>
       </div>
-      {active.data?.validationState === 'pending' && (
-        <div className="aicfg-validation-entry">
-          <CircleAlert size={15} />
-          <span>{t('admin.aiPanel.validation.pending')}</span>
-          <time dateTime={active.data.checkedAt} title={formatDate(active.data.checkedAt, locale)}>
-            {formatDate(active.data.checkedAt, locale, { dateStyle: 'short', timeStyle: 'short' })}
-          </time>
-        </div>
+      {bindingValidate.isError && (
+        <p className="ai-inline-error" role="alert">
+          {t('admin.aiPanel.validation.startFailed')}
+        </p>
       )}
-      {(history.data ?? []).map((attempt) => (
-        <div className="aicfg-validation-entry" key={attempt.id}>
-          {attempt.validationState === 'succeeded' ? (
-            <CheckCircle2 size={15} />
-          ) : (
-            <CircleAlert size={15} />
-          )}
-          <div>
-            <strong>{validationStateLabel(attempt.validationState, t)}</strong>
-            {attempt.failureCode && <code>{attempt.failureCode}</code>}
-            {attempt.message && <span>{attempt.message}</span>}
+      {history.isError || active.isError ? (
+        <ErrorState
+          title={t('admin.aiPanel.validation.readFailed')}
+          onRetry={() => void (history.isError ? history.refetch() : active.refetch())}
+          retrying={history.isFetching || active.isFetching}
+        />
+      ) : history.isPending || (activeId && active.isPending) ? (
+        <LoadingState />
+      ) : rows.length === 0 ? (
+        <p className="ai-empty">{t('admin.aiPanel.validation.empty')}</p>
+      ) : (
+        rows.map((attempt) => (
+          <div className="aicfg-validation-entry" key={attempt.id}>
+            {attempt.validationState === 'succeeded' ? (
+              <CheckCircle2 size={15} />
+            ) : (
+              <CircleAlert size={15} />
+            )}
+            <div>
+              <strong>
+                {attempt.validationState === 'pending'
+                  ? t('admin.aiPanel.validation.pending')
+                  : validationStateLabel(attempt.validationState, t)}
+              </strong>
+              {attempt.failureCode && <code>{attempt.failureCode}</code>}
+              {attempt.message && <span>{attempt.message}</span>}
+            </div>
+            <Tooltip content={formatDate(attempt.checkedAt, locale)}>
+              <time dateTime={attempt.checkedAt}>
+                {formatDate(attempt.checkedAt, locale, { dateStyle: 'short', timeStyle: 'short' })}
+              </time>
+            </Tooltip>
           </div>
-          <time dateTime={attempt.checkedAt} title={formatDate(attempt.checkedAt, locale)}>
-            {formatDate(attempt.checkedAt, locale, { dateStyle: 'short', timeStyle: 'short' })}
-          </time>
-        </div>
-      ))}
+        ))
+      )}
     </div>
   )
 }

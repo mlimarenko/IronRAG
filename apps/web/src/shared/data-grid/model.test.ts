@@ -1,9 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import {
+  numberFacet,
+  parseGridFilters,
+  parseGridSort,
+  serializeGridFilters,
+  textFacet,
+} from './gridUrl'
+import {
   buildGridFacets,
   gridFacetKey,
   gridFacetValue,
-  gridFilterChips,
   gridPageCount,
   reduceGridState,
   resolveGridData,
@@ -49,6 +55,40 @@ describe('typed grid facets', () => {
   )
   it.each([NaN, Infinity, -Infinity])('rejects non-finite raw numbers', (value) => {
     expect(() => gridFacetKey(value)).toThrow('must be finite')
+  })
+})
+
+describe('shared grid URLs', () => {
+  const facets = { name: textFacet, amount: numberFacet }
+
+  it('ignores malformed selections without dropping valid keys or inventing nulls', () => {
+    for (const raw of [null, '', 'not json', '[]', '42', 'null', '"text"', '{"name":"x"}']) {
+      expect(parseGridFilters(raw, facets)).toEqual({})
+    }
+    const raw = JSON.stringify({
+      name: ['null', null, 'string:null', 'number:2', 'invalid'],
+      amount: ['string:abc', 'number:NaN', 'number:0', 2],
+      unknown: ['string:x'],
+      constructor: ['string:x'],
+    })
+    expect(parseGridFilters(raw, facets)).toEqual({
+      name: ['null', 'string:null'],
+      amount: ['number:0'],
+    })
+    expect(serializeGridFilters({ name: [], amount: [] })).toBeNull()
+  })
+
+  it('rejects unknown columns, invalid directions and extra sort fields', () => {
+    for (const raw of [
+      null,
+      'missing:asc',
+      'constructor:asc',
+      'name:sideways',
+      'name:asc:',
+      'amount:desc:asc',
+    ]) {
+      expect(parseGridSort(raw, facets)).toBeNull()
+    }
   })
 })
 
@@ -111,6 +151,7 @@ describe('whole-set grid processing', () => {
   it('clamps a stale page after the source shrinks without claiming the dataset is empty', () => {
     const result = resolveGridData(rows, columns, createGridState({ page: 50, pageSize: 2 }), rowId)
     expect(result.rows.map(rowId)).toEqual(['c', 'd'])
+    expect(result).toMatchObject({ page: 2, shown: { from: 3, to: 4 } })
     expect(result.total).toBe(4)
   })
 })
@@ -275,32 +316,7 @@ describe('sort fallbacks and ties', () => {
   })
 })
 
-describe('filter chips', () => {
-  it('reads the label the facet menu offered, including a translated display text', () => {
-    const state = createGridState({ filters: { active: [gridFacetKey(true)] } })
-    const facets = buildGridFacets(rows, columns, state)
-    expect(gridFilterChips(columns, state, facets)).toEqual([
-      {
-        columnId: 'active',
-        columnLabel: 'Status',
-        key: gridFacetKey(true),
-        value: true,
-        label: 'Enabled',
-      },
-    ])
-  })
-
-  it('falls back to the raw value when the facet list no longer carries the selection', () => {
-    const state = createGridState({
-      filters: { amount: [gridFacetKey(2), gridFacetKey(null)], active: [gridFacetKey(false)] },
-    })
-    expect(gridFilterChips(columns, state, {}).map((chip) => chip.label)).toEqual([
-      '2',
-      '',
-      'false',
-    ])
-  })
-
+describe('facet selection', () => {
   it('prints a selected zero-count NULL bucket without inventing a label', () => {
     const facets = buildGridFacets(
       rows.filter((row) => row.amount !== null),

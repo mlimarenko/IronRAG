@@ -26,9 +26,9 @@ use ironrag_backend::{
     infra::repositories::{self, ai_repository, iam_repository},
     infra::{
         knowledge_plane::{
-            ChunkLexicalQuery, DocumentPointersUpdate, DocumentStore, EvidenceEdgeTargets,
-            GraphStore, IngestAttemptMutationOutcome, IngestVectorWriteFence, LexicalQueryOrigin,
-            RevisionReadinessUpdate, SearchStore, StagedVectorRebuildPromotion,
+            ChunkLexicalQuery, ChunkVectorInventoryScope, DocumentPointersUpdate, DocumentStore,
+            EvidenceEdgeTargets, GraphStore, IngestAttemptMutationOutcome, IngestVectorWriteFence,
+            LexicalQueryOrigin, RevisionReadinessUpdate, SearchStore, StagedVectorRebuildPromotion,
             VECTOR_PLANE_DATA_ADVISORY_LOCK_PREFIX, VECTOR_REBUILD_STAGING_PROFILE_PREFIX,
             VectorSimilaritySearchInput, VectorWriteFence,
         },
@@ -2130,6 +2130,137 @@ async fn metadata_filename_search_is_literal_and_orders_versions_from_the_matchi
         assert!(
             wildcard_rows.is_empty(),
             "SQL wildcard characters in user input must remain literal"
+        );
+        Ok(())
+    }
+    .await;
+
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service with required extensions"]
+async fn metadata_filename_stem_matches_only_the_exact_current_identifier_revision() -> Result<()> {
+    let fixture = KnowledgeSearchFixture::create().await?;
+    let result = async {
+        let suffix = Uuid::now_v7().simple().to_string();
+        let workspace = repositories::catalog_repository::create_workspace(
+            &fixture.postgres,
+            &format!("metadata-stem-workspace-{suffix}"),
+            "Metadata Stem Workspace",
+            None,
+        )
+        .await?;
+        let library = repositories::catalog_repository::create_library(
+            &fixture.postgres,
+            workspace.id,
+            &format!("metadata-stem-library-{suffix}"),
+            "Metadata Stem Library",
+            None,
+            None,
+        )
+        .await?;
+        let foreign_library = repositories::catalog_repository::create_library(
+            &fixture.postgres,
+            workspace.id,
+            &format!("metadata-stem-foreign-library-{suffix}"),
+            "Metadata Stem Foreign Library",
+            None,
+            None,
+        )
+        .await?;
+
+        let foreign_document = seed_metadata_search_document(
+            &fixture.postgres,
+            workspace.id,
+            foreign_library.id,
+            "IRG-524.md",
+            "MCP search_documents возвращает conflict: dispatch_attribution",
+            "active",
+        )
+        .await?;
+        seed_metadata_search_document(
+            &fixture.postgres,
+            workspace.id,
+            library.id,
+            "IRG-524.md",
+            "MCP search_documents возвращает conflict: dispatch_attribution",
+            "active",
+        )
+        .await?;
+        for deceptive_name in ["IRG-524-old.md", "IRG-5240.md"] {
+            seed_metadata_search_document(
+                &fixture.postgres,
+                workspace.id,
+                library.id,
+                deceptive_name,
+                "Unrelated manual",
+                "active",
+            )
+            .await?;
+        }
+        // Only the current revision contributes its filename. An older
+        // revision named IRG-524.md must not surface the document whose
+        // current revision keeps another filename.
+        let stale_revision_document = seed_metadata_search_document(
+            &fixture.postgres,
+            workspace.id,
+            library.id,
+            "notes.md",
+            "Unrelated manual",
+            "active",
+        )
+        .await?;
+        crate::content_repository::create_imported_fixture_revision(
+            &fixture.postgres,
+            &repositories::content_revision_repository::NewContentRevision {
+                admission_identity: None,
+                document_id: stale_revision_document,
+                workspace_id: workspace.id,
+                library_id: library.id,
+                revision_number: 2,
+                parent_revision_id: None,
+                content_source_kind: "upload",
+                checksum: &format!("sha256:{}", "8".repeat(64)),
+                mime_type: "application/pdf",
+                byte_size: 1,
+                title: Some("Stale revision manual"),
+                language_code: None,
+                source_uri: None,
+                document_hint: None,
+                storage_key: None,
+                created_by_principal_id: None,
+            },
+            "IRG-524.md",
+        )
+        .await?;
+
+        let rows = repositories::content_metadata_search_repository::search_document_metadata_rows(
+            &fixture.postgres,
+            library.id,
+            "IRG-524 живая проверка тот же поиск MCP до после исправления Taskonaut таймаут пайплайн выложили исправление",
+            10,
+        )
+        .await?;
+
+        assert_eq!(
+            rows.first().map(|row| row.matched_text.as_str()),
+            Some("IRG-524.md"),
+            "the exact identifier stem must outrank fuzzy matches from a mixed question"
+        );
+        assert!(
+            !rows.iter().any(|row| row.document_id == stale_revision_document),
+            "a non-current revision filename must not admit the document"
+        );
+        assert!(
+            rows.iter().all(|row| row.library_id == library.id)
+                && !rows.iter().any(|row| row.document_id == foreign_document),
+            "the metadata lane must stay inside the requested library"
+        );
+        assert!(
+            rows.iter().filter(|row| row.matched_text == "IRG-524.md").count() == 1,
+            "suffixes such as IRG-524-old.md must not be equated with the exact stem"
         );
         Ok(())
     }
@@ -6751,6 +6882,42 @@ async fn vector_lanes_require_ready_vector_channel_on_the_current_revision() -> 
             )
             .await?;
 
+            let published_inventory = fixture
+                .search_store
+                .inspect_chunk_vector_profile(
+                    library_id,
+                    &embedding_profile_key,
+                    KNOWLEDGE_CHUNK_VECTOR_KIND,
+                    ChunkVectorInventoryScope::Published,
+                )
+                .await?;
+            let searchable = 1 + u64::from(admitted);
+            assert_eq!(published_inventory.expected_chunk_count, searchable, "{label}");
+            assert_eq!(published_inventory.active_vector_count, searchable, "{label}");
+            let missing_profile = synthetic_embedding_profile_key(Uuid::now_v7());
+            let missing_inventory = fixture
+                .search_store
+                .inspect_chunk_vector_profile(
+                    library_id,
+                    &missing_profile,
+                    KNOWLEDGE_CHUNK_VECTOR_KIND,
+                    ChunkVectorInventoryScope::Published,
+                )
+                .await?;
+            assert_eq!(missing_inventory.expected_chunk_count, searchable, "{label}");
+            assert_eq!(missing_inventory.active_vector_count, 0, "{label}");
+            let rebuild_inventory = fixture
+                .search_store
+                .inspect_chunk_vector_profile(
+                    library_id,
+                    &embedding_profile_key,
+                    KNOWLEDGE_CHUNK_VECTOR_KIND,
+                    ChunkVectorInventoryScope::Rebuild,
+                )
+                .await?;
+            assert_eq!(rebuild_inventory.expected_chunk_count, 2, "{label}");
+            assert_eq!(rebuild_inventory.active_vector_count, 2, "{label}");
+
             assert_eq!(
                 fixture.search_store.list_chunk_vectors_by_chunk(candidate.chunk_id).await?.len(),
                 1,
@@ -6824,6 +6991,52 @@ async fn vector_lanes_require_ready_vector_channel_on_the_current_revision() -> 
                 lexical_hits.iter().any(|hit| hit.chunk_id == candidate.chunk_id),
                 "readable text stays lexical-searchable while vector enrichment is {label}"
             );
+
+            if admitted {
+                sqlx::query("update content_document set deleted_at = $1 where id = $2")
+                    .bind(now)
+                    .bind(candidate.document_id)
+                    .execute(&fixture.postgres)
+                    .await?;
+                assert_eq!(
+                    fixture
+                        .search_store
+                        .list_chunk_vectors_by_chunk(candidate.chunk_id)
+                        .await?
+                        .len(),
+                    1,
+                    "the canonically hidden revision retains its vector in storage"
+                );
+                for scope in
+                    [ChunkVectorInventoryScope::Published, ChunkVectorInventoryScope::Rebuild]
+                {
+                    let inventory = fixture
+                        .search_store
+                        .inspect_chunk_vector_profile(
+                            library_id,
+                            &embedding_profile_key,
+                            KNOWLEDGE_CHUNK_VECTOR_KIND,
+                            scope,
+                        )
+                        .await?;
+                    assert_eq!(
+                        (inventory.expected_chunk_count, inventory.active_vector_count),
+                        (1, 1)
+                    );
+                }
+                assert_eq!(
+                    fixture.document_store.count_active_chunks_by_library(library_id).await?,
+                    1
+                );
+                let page = fixture
+                    .document_store
+                    .list_active_chunks_by_library_page(library_id, None, 2)
+                    .await?;
+                assert_eq!(
+                    page.iter().map(|row| row.chunk_id).collect::<Vec<_>>(),
+                    [anchor.chunk_id]
+                );
+            }
         }
         Ok(())
     }

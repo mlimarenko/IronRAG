@@ -1,14 +1,5 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
-import {
-  AlertCircle,
-  ArrowRight,
-  Check,
-  KeyRound,
-  Languages,
-  LoaderCircle,
-  LockKeyhole,
-  Server,
-} from 'lucide-react'
+import { AlertCircle, KeyRound, Languages, LoaderCircle, LockKeyhole, Server } from 'lucide-react'
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useLocation, useNavigate, type Location } from 'react-router-dom'
@@ -17,13 +8,14 @@ import { z } from 'zod'
 import { usePreferences } from '@/app/preferences-context'
 import { Brand } from '@/app/Brand'
 import { DEFAULT_SIGNED_IN_ROUTE, returnToFromLocation } from '@/app/returnTo'
+import { Field, Select, TextField } from '@/components/ui'
 import { authApi, getApiProblem, queries } from '@/shared/api'
 import type { BootstrapProviderBindingBundle } from '@/shared/api/auth'
 import type { AiBindingPurpose } from '@/shared/api/generated'
 import { useApp } from '@/shared/contexts/app-context'
 import { buildBootstrapAiSetup } from '@/shared/lib/ai-provider'
 import { screenPhase } from '@/shared/lib/screenPhase'
-import { Badge, Button } from '@/shared/ui'
+import { Badge, Button, ErrorState, LoadingState } from '@/shared/ui'
 import { loginNoticeKind, ssoErrorFromSearch } from './model/loginNotice'
 
 type LoginValues = {
@@ -155,40 +147,6 @@ function isBootstrapAccessFailure(error: unknown): 'forbidden' | 'claimed' | nul
   return null
 }
 
-function Field({
-  id,
-  label,
-  error,
-  hint,
-  ...inputProps
-}: Readonly<
-  {
-    id: string
-    label: string
-    error?: string | undefined
-    hint?: string | undefined
-  } & React.InputHTMLAttributes<HTMLInputElement>
->) {
-  const descriptionId = error || hint ? `${id}-description` : undefined
-  return (
-    <label className="field" htmlFor={id}>
-      <span>{label}</span>
-      <input
-        {...inputProps}
-        aria-describedby={descriptionId}
-        aria-invalid={Boolean(error)}
-        className="input"
-        id={id}
-      />
-      {(error || hint) && (
-        <small className={error ? 'field-error' : 'field-hint'} id={descriptionId}>
-          {error || hint}
-        </small>
-      )}
-    </label>
-  )
-}
-
 function LoginHeader() {
   const { t } = useTranslation()
   const { locale, setLocale } = usePreferences()
@@ -205,7 +163,7 @@ function LoginHeader() {
         variant="ghost"
       >
         <Languages aria-hidden="true" size={16} />
-        {locale === 'en' ? t('login.languageEnglish') : t('login.languageRussian')}
+        {nextLocale === 'en' ? t('login.languageEnglish') : t('login.languageRussian')}
       </Button>
     </header>
   )
@@ -273,9 +231,12 @@ function LoginForm({
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (loginMutation.isPending) return
     setFormError('')
     if (!values.login.trim() || !values.password) {
       setFormError(t('login.fillAllFields'))
+      const missing = !values.login.trim() ? 'login' : 'password'
+      event.currentTarget.querySelector<HTMLInputElement>(`#${missing}`)?.focus()
       return
     }
     loginMutation.mutate({ ...values, login: values.login.trim() })
@@ -291,32 +252,26 @@ function LoginForm({
           {formError || notice}
         </div>
       )}
-      <Field
+      <TextField
         autoComplete="username"
         autoFocus
         id="login"
         label={t('login.loginField')}
         name="login"
         onChange={(event) => setValues((current) => ({ ...current, login: event.target.value }))}
-        placeholder={t('login.loginPlaceholder')}
         value={values.login}
       />
-      <Field
+      <TextField
         autoComplete="current-password"
         id="password"
         label={t('login.password')}
         name="password"
         onChange={(event) => setValues((current) => ({ ...current, password: event.target.value }))}
-        placeholder={t('login.passwordPlaceholder')}
         type="password"
         value={values.password}
       />
-      <Button disabled={loginMutation.isPending} type="submit" variant="primary">
-        {loginMutation.isPending ? (
-          <LoaderCircle aria-hidden="true" className="spin" size={15} />
-        ) : (
-          <ArrowRight aria-hidden="true" size={15} />
-        )}
+      <Button disabled={loginMutation.isPending} type="submit" variant="default">
+        {loginMutation.isPending && <LoaderCircle aria-hidden="true" className="spin" size={15} />}
         {t('login.submit')}
       </Button>
       {ssoAvailable && (
@@ -324,10 +279,12 @@ function LoginForm({
           <div aria-hidden="true" className="login-auth-separator">
             <span>{t('login.ssoSeparator')}</span>
           </div>
-          <a className="button button--secondary button--md login-sso-button" href={ssoHref}>
-            <KeyRound aria-hidden="true" size={15} />
-            {t('login.ssoSignIn')}
-          </a>
+          <Button asChild>
+            <a href={ssoHref}>
+              <KeyRound aria-hidden="true" size={15} />
+              {t('login.ssoSignIn')}
+            </a>
+          </Button>
         </>
       )}
     </form>
@@ -370,7 +327,6 @@ function ProviderSummary({
   values,
 }: Readonly<{ bundle: BootstrapProviderBindingBundle; values: BootstrapValues }>) {
   const { t } = useTranslation()
-  const ready = providerReadiness(bundle, values)
   const credential = {
     env: t('login.summaryCredentialEnv'),
     provided: t('login.summaryCredentialProvided'),
@@ -392,39 +348,24 @@ function ProviderSummary({
   } as const
 
   return (
-    <div className="bootstrap-summary">
-      <div className="bootstrap-summary__heading">
-        <div>
-          <strong>{bundle.displayName}</strong>
-          <span>
-            {bundle.credentialSource === 'env'
-              ? t('login.bundleConfiguredInEnv')
-              : t('login.bundleReadyPreview')}
-          </span>
-        </div>
-        <Badge tone={ready ? 'ready' : 'warning'}>
-          {ready ? t('login.summaryReady') : t('login.summaryNeedsInput')}
-        </Badge>
+    <dl className="bootstrap-summary">
+      <div>
+        <dt>{t('login.summaryCredential')}</dt>
+        <dd>{credential}</dd>
       </div>
-      <dl>
-        <div>
-          <dt>{t('login.summaryCredential')}</dt>
-          <dd>{credential}</dd>
-        </div>
-        <div>
-          <dt>{t('login.summaryEndpoint')}</dt>
-          <dd>{endpoint}</dd>
-        </div>
-        <div>
-          <dt>{t('login.summaryDiscovery')}</dt>
-          <dd>{t(discoveryKey[bundle.modelDiscovery.mode])}</dd>
-        </div>
-        <div>
-          <dt>{t('login.summaryBindings')}</dt>
-          <dd>{bundle.bindings.length}</dd>
-        </div>
-      </dl>
-    </div>
+      <div>
+        <dt>{t('login.summaryEndpoint')}</dt>
+        <dd>{endpoint}</dd>
+      </div>
+      <div>
+        <dt>{t('login.summaryDiscovery')}</dt>
+        <dd>{t(discoveryKey[bundle.modelDiscovery.mode])}</dd>
+      </div>
+      <div>
+        <dt>{t('login.summaryBindings')}</dt>
+        <dd>{bundle.bindings.length}</dd>
+      </div>
+    </dl>
   )
 }
 
@@ -442,22 +383,12 @@ function ProviderFields({
   update: (field: BootstrapField, value: string) => void
 }>) {
   const { t } = useTranslation()
-  if (bundle.credentialSource === 'env') {
-    return (
-      <div className="bootstrap-preconfigured">
-        <Check aria-hidden="true" size={16} />
-        <div>
-          <strong>{t('login.preconfigured')}</strong>
-          <span>{t('login.bundleConfiguredInEnv')}</span>
-        </div>
-      </div>
-    )
-  }
+  if (bundle.credentialSource === 'env') return null
 
   const mode = bundle.credentialPolicy.baseUrlMode
   return (
     <div className="field-grid bootstrap-provider-fields">
-      <Field
+      <TextField
         autoComplete="off"
         error={touched.has('apiKey') ? errors.apiKey : undefined}
         id="bootstrap-api-key"
@@ -467,27 +398,21 @@ function ProviderFields({
             : t('login.providerTokenOptional')
         }
         name="apiKey"
+        required={bundle.credentialPolicy.apiKeyRequired}
         onBlur={() => update('apiKey', values.apiKey)}
         onChange={(event) => update('apiKey', event.target.value)}
         type="password"
         value={values.apiKey}
       />
-      {mode === 'fixed' ? (
-        <Field
-          id="bootstrap-base-url"
-          label={t('login.providerAddress')}
-          readOnly
-          value={bundle.defaultBaseUrl ?? ''}
-          hint={t('login.providerAddressFixedHint')}
-        />
-      ) : (
-        <Field
+      {mode !== 'fixed' && (
+        <TextField
           error={touched.has('baseUrl') ? errors.baseUrl : undefined}
           id="bootstrap-base-url"
           label={
             mode === 'required' ? t('login.providerAddress') : t('login.providerAddressOptional')
           }
           name="baseUrl"
+          required={mode === 'required'}
           onBlur={() => update('baseUrl', values.baseUrl)}
           onChange={(event) => update('baseUrl', event.target.value)}
           type="url"
@@ -502,16 +427,20 @@ function BootstrapForm({
   bundles,
   loading,
   statusError,
+  retry,
+  retrying,
   onAccessFailure,
 }: Readonly<{
   bundles: BootstrapProviderBindingBundle[]
   loading: boolean
-  statusError: string
+  statusError: boolean
+  retry: () => void
+  retrying: boolean
   onAccessFailure: (kind: 'forbidden' | 'claimed') => void
 }>) {
   const { t } = useTranslation()
   const { bootstrapSetup } = useApp()
-  const bundlesPhase = screenPhase({ loading, failed: false, empty: bundles.length === 0 })
+  const bundlesPhase = screenPhase({ loading, failed: statusError, empty: bundles.length === 0 })
   const [values, setValues] = useState(INITIAL_BOOTSTRAP)
   const [touched, setTouched] = useState<ReadonlySet<BootstrapField>>(new Set())
   const [formError, setFormError] = useState('')
@@ -525,7 +454,12 @@ function BootstrapForm({
       : { ...values, providerKey: effectiveProviderKey }
   const validation = bootstrapSchema(selectedBundle, t).safeParse(effectiveValues)
   const errors = errorMap(validation.error)
-  const isReady = selectedBundle ? providerReadiness(selectedBundle, effectiveValues) : false
+  const isReady =
+    bundlesPhase === 'ready' &&
+    selectedBundle &&
+    !errors.apiKey &&
+    !errors.baseUrl &&
+    providerReadiness(selectedBundle, effectiveValues)
 
   const setupMutation = useMutation({
     mutationFn: async (validValues: BootstrapValues) => {
@@ -549,6 +483,8 @@ function BootstrapForm({
     },
   })
 
+  const canSubmit = !setupMutation.isPending && validation.success && isReady
+
   const update = (field: BootstrapField, value: string) => {
     setValues((current) => ({ ...current, [field]: value }))
     setTouched((current) => new Set(current).add(field))
@@ -556,7 +492,12 @@ function BootstrapForm({
 
   const selectProvider = (providerKey: string) => {
     setValues((current) => ({ ...current, providerKey, apiKey: '', baseUrl: '' }))
-    setTouched((current) => new Set(current).add('providerKey'))
+    setTouched((current) => {
+      const next = new Set(current)
+      next.delete('apiKey')
+      next.delete('baseUrl')
+      return next
+    })
     setFormError('')
   }
 
@@ -564,7 +505,7 @@ function BootstrapForm({
     event.preventDefault()
     setTouched(new Set(Object.keys(INITIAL_BOOTSTRAP) as BootstrapField[]))
     setFormError('')
-    if (!validation.success || !isReady) return
+    if (!canSubmit) return
     setupMutation.mutate(validation.data)
   }
 
@@ -573,10 +514,10 @@ function BootstrapForm({
       <LoginHeader />
       <h1>{t('login.initialSetup')}</h1>
       <p>{t('login.initialSetupDesc')}</p>
-      {(formError || statusError) && (
+      {formError && (
         <div className="login-error" role="alert">
           <AlertCircle aria-hidden="true" size={15} />
-          {formError || statusError}
+          {formError}
         </div>
       )}
 
@@ -586,19 +527,20 @@ function BootstrapForm({
           <strong>{t('login.adminAccount')}</strong>
         </div>
         <div className="field-grid">
-          <Field
+          <TextField
             autoComplete="username"
+            required
             error={touched.has('login') ? errors.login : undefined}
             id="admin-login"
             label={t('login.adminLogin')}
             name="login"
             onBlur={() => update('login', values.login)}
             onChange={(event) => update('login', event.target.value)}
-            placeholder={t('login.loginPlaceholder')}
             value={values.login}
           />
-          <Field
+          <TextField
             autoComplete="email"
+            required
             error={touched.has('email') ? errors.email : undefined}
             id="admin-email"
             label={t('login.email')}
@@ -609,7 +551,7 @@ function BootstrapForm({
             type="email"
             value={values.email}
           />
-          <Field
+          <TextField
             autoComplete="name"
             error={touched.has('displayName') ? errors.displayName : undefined}
             id="admin-display-name"
@@ -617,18 +559,17 @@ function BootstrapForm({
             name="displayName"
             onBlur={() => update('displayName', values.displayName)}
             onChange={(event) => update('displayName', event.target.value)}
-            placeholder={t('login.adminNamePlaceholder')}
             value={values.displayName}
           />
-          <Field
+          <TextField
             autoComplete="new-password"
+            required
             error={touched.has('password') ? errors.password : undefined}
             id="admin-password"
             label={t('login.password')}
             name="password"
             onBlur={() => update('password', values.password)}
             onChange={(event) => update('password', event.target.value)}
-            placeholder={t('login.passwordPlaceholder')}
             type="password"
             value={values.password}
           />
@@ -640,45 +581,41 @@ function BootstrapForm({
           <Server aria-hidden="true" size={16} />
           <strong>{t('login.aiConfig')}</strong>
         </div>
-        <p className="bootstrap-section__description">{t('login.providerHelp')}</p>
-        {bundlesPhase === 'loading' && (
-          <div className="bootstrap-placeholder">
-            <LoaderCircle aria-hidden="true" className="spin" size={16} />
-            {t('login.bootstrapStatusLoading')}
-          </div>
+        {bundlesPhase === 'loading' && <LoadingState label={t('login.bootstrapStatusLoading')} />}
+        {bundlesPhase === 'error' && (
+          <ErrorState
+            title={t('login.bootstrapStatusFetchFailed')}
+            onRetry={retry}
+            retrying={retrying}
+          />
         )}
         {bundlesPhase === 'empty' && (
           <div className="bootstrap-placeholder">{t('login.noBootstrapBundles')}</div>
         )}
         {bundlesPhase === 'ready' && (
           <>
-            <div className="provider-cards">
-              {bundles.map((bundle) => {
-                const active = bundle.providerCatalogId === selectedBundle?.providerCatalogId
-                const ready = providerReadiness(
-                  bundle,
-                  active ? effectiveValues : INITIAL_BOOTSTRAP,
-                )
-                return (
-                  <button
-                    aria-pressed={active}
-                    className={active ? 'is-active' : ''}
-                    key={bundle.providerCatalogId}
-                    onClick={() => selectProvider(bundle.providerCatalogId)}
-                    type="button"
-                  >
-                    <div>
-                      <strong>{bundle.displayName}</strong>
-                      <Badge tone={bundle.credentialSource === 'env' ? 'ready' : 'warning'}>
-                        {bundle.credentialSource === 'env'
-                          ? t('login.preconfigured')
-                          : t('login.needsInput')}
-                      </Badge>
-                    </div>
-                    <small>{ready ? t('login.summaryReady') : t('login.summaryNeedsInput')}</small>
-                  </button>
-                )
-              })}
+            <div className="bootstrap-provider">
+              {bundles.length === 1 && selectedBundle ? (
+                <strong>{selectedBundle.displayName}</strong>
+              ) : (
+                <Field label={t('admin.provider')} required>
+                  {(control) => (
+                    <Select
+                      {...control}
+                      value={selectedBundle?.providerCatalogId ?? ''}
+                      placeholder={t('admin.selectProvider')}
+                      options={bundles.map((bundle) => ({
+                        value: bundle.providerCatalogId,
+                        label: bundle.displayName,
+                      }))}
+                      onValueChange={selectProvider}
+                    />
+                  )}
+                </Field>
+              )}
+              <Badge tone={isReady ? 'ready' : 'warning'}>
+                {isReady ? t('login.summaryReady') : t('login.summaryNeedsInput')}
+              </Badge>
             </div>
             {selectedBundle && (
               <>
@@ -695,7 +632,6 @@ function BootstrapForm({
                     const [labelKey, descriptionKey] = PURPOSE_TRANSLATIONS[binding.bindingPurpose]
                     return (
                       <div key={binding.bindingPurpose}>
-                        <Check aria-hidden="true" size={14} />
                         <div>
                           <strong>{t(labelKey)}</strong>
                           <span>{t(descriptionKey)}</span>
@@ -711,16 +647,8 @@ function BootstrapForm({
         )}
       </section>
 
-      <Button
-        disabled={loading || setupMutation.isPending || !validation.success || !isReady}
-        type="submit"
-        variant="primary"
-      >
-        {setupMutation.isPending ? (
-          <LoaderCircle aria-hidden="true" className="spin" size={15} />
-        ) : (
-          <ArrowRight aria-hidden="true" size={15} />
-        )}
+      <Button disabled={!canSubmit} type="submit" variant="default">
+        {setupMutation.isPending && <LoaderCircle aria-hidden="true" className="spin" size={15} />}
         {setupMutation.isPending ? t('login.completeSetupPending') : t('login.completeSetup')}
       </Button>
       {/* Validating the key and reading the provider catalogue can take half a
@@ -763,11 +691,6 @@ export default function LoginPage() {
     () => bootstrapQuery.data?.aiSetup?.bindingBundles ?? [],
     [bootstrapQuery.data],
   )
-  const bootstrapStatusError =
-    bootstrapQuery.error && !isBootstrapAccessFailure(bootstrapQuery.error)
-      ? t('login.bootstrapStatusFetchFailed')
-      : ''
-
   return (
     <main className="login-page">
       <section className="login-panel">
@@ -782,7 +705,9 @@ export default function LoginPage() {
             bundles={bundles}
             loading={bootstrapQuery.isLoading}
             onAccessFailure={handleAccessFailure}
-            statusError={bootstrapStatusError}
+            statusError={bootstrapQuery.isError}
+            retry={() => void bootstrapQuery.refetch()}
+            retrying={bootstrapQuery.isFetching}
           />
         )}
         {!isLoading && !showBootstrap && (

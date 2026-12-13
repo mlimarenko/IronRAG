@@ -1,6 +1,11 @@
 use std::{sync::OnceLock, time::Duration};
 
 use opentelemetry::{KeyValue, global, metrics::Counter};
+use tokio::{
+    sync::broadcast,
+    task::JoinHandle,
+    time::{Instant, sleep_until},
+};
 use tracing::{info, warn};
 
 use crate::{app::state::AppState, infra::repositories::billing_repository};
@@ -14,7 +19,49 @@ pub(super) const STALE_BILLING_PROVIDER_CALL_BATCH_LIMIT: i64 =
 const DIRTY_EXECUTION_COST_REPAIR_BATCH_LIMIT: i64 =
     billing_repository::MAX_DIRTY_EXECUTION_COST_REPAIR_BATCH_LIMIT;
 const DIRTY_EXECUTION_COST_CLAIM_LEASE: Duration = Duration::from_mins(1);
+const EXECUTION_COST_BACKLOG_INTERVAL: Duration = Duration::from_millis(250);
 pub(super) const DIRTY_EXECUTION_COST_MAX_BACKOFF: Duration = Duration::from_mins(5);
+
+/// Run billing maintenance independently of library and graph sweeps.
+#[must_use]
+pub fn spawn_billing_maintenance(
+    state: AppState,
+    mut shutdown: broadcast::Receiver<()>,
+) -> Option<JoinHandle<()>> {
+    if !state.settings.runs_maintenance_scheduler() {
+        return None;
+    }
+
+    let interval = Duration::from_secs(state.settings.maintenance_tick_interval_seconds.max(1));
+    info!(
+        tick_interval_secs = interval.as_secs(),
+        stale_provider_call_after_secs = STALE_BILLING_PROVIDER_CALL_AFTER.as_secs(),
+        stale_provider_call_batch_limit = STALE_BILLING_PROVIDER_CALL_BATCH_LIMIT,
+        "billing maintenance starting",
+    );
+    Some(tokio::spawn(async move {
+        let mut next_reap_at = Instant::now();
+        let mut next_repair_at = next_reap_at;
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.recv() => return,
+                () = sleep_until(next_reap_at) => {
+                    reap_stale_billing_provider_calls(&state).await;
+                    next_reap_at = Instant::now() + interval;
+                }
+                () = sleep_until(next_repair_at) => {
+                    let delay = if repair_dirty_billing_execution_costs(&state).await {
+                        EXECUTION_COST_BACKLOG_INTERVAL
+                    } else {
+                        interval
+                    };
+                    next_repair_at = Instant::now() + delay;
+                }
+            }
+        }
+    }))
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BillingProviderCallReaperReport {
@@ -117,7 +164,7 @@ pub async fn reap_stale_billing_provider_calls_once(
     Ok(report)
 }
 
-pub(super) async fn reap_stale_billing_provider_calls(state: &AppState) {
+async fn reap_stale_billing_provider_calls(state: &AppState) {
     let metrics = billing_provider_call_reaper_metrics();
     match reap_stale_billing_provider_calls_once(
         state,
@@ -243,11 +290,20 @@ pub async fn repair_dirty_billing_execution_costs_once(
                     report.failed += 1;
                     log_rollup_repair_failure(&repair, backoff, &error);
                 } else {
-                    // Another concurrent write or repair advanced the
-                    // generation while this attempt was running. Its current
-                    // state owns the next decision; never back off that newer
-                    // work using a stale failure.
-                    report.superseded += 1;
+                    // A terminal result can acknowledge the generation while
+                    // the execution-cost read still returns an error.
+                    let still_dirty = billing_repository::get_execution_cost_rollup_state(
+                        &state.persistence.postgres,
+                        &repair.owning_execution_kind,
+                        repair.owning_execution_id,
+                    )
+                    .await?
+                    .is_some_and(|current| current.applied_generation < current.dirty_generation);
+                    if still_dirty {
+                        report.superseded += 1;
+                    } else {
+                        report.repaired += 1;
+                    }
                 }
             }
         }
@@ -277,12 +333,18 @@ pub(super) fn dirty_execution_cost_retry_backoff(repair_attempts: i32) -> Durati
     Duration::from_secs(seconds.min(DIRTY_EXECUTION_COST_MAX_BACKOFF.as_secs()))
 }
 
-pub(super) async fn repair_dirty_billing_execution_costs(state: &AppState) {
+async fn repair_dirty_billing_execution_costs(state: &AppState) -> bool {
     match repair_dirty_billing_execution_costs_once(state, DIRTY_EXECUTION_COST_REPAIR_BATCH_LIMIT)
         .await
     {
-        Ok(report) => log_dirty_execution_cost_repair(&report),
-        Err(error) => log_dirty_execution_cost_repair_failed(&error),
+        Ok(report) => {
+            log_dirty_execution_cost_repair(&report);
+            report.repaired > 0 && report.examined == DIRTY_EXECUTION_COST_REPAIR_BATCH_LIMIT as u64
+        }
+        Err(error) => {
+            log_dirty_execution_cost_repair_failed(&error);
+            false
+        }
     }
 }
 

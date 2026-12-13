@@ -33,12 +33,12 @@ pub fn router() -> Router<AppState> {
     tag = "query",
     operation_id = "renameQuerySession",
     summary = "Rename an assistant session.",
-    description = "Persists a bounded, non-empty display title for one UI assistant session. The caller must have query access to the session scope and must either own the session or hold library-management permission.",
+    description = "Session owners and library writers need query access. Viewers cannot rename sessions. The title must contain 1–72 characters after whitespace is collapsed.",
     params(("sessionId" = uuid::Uuid, Path, description = "Assistant session identifier")),
-    request_body(content = ironrag_contracts::assistant::RenameAssistantSessionRequest, description = "New durable session title."),
+    request_body(content = ironrag_contracts::assistant::RenameAssistantSessionRequest, description = "New session title."),
     responses(
-        (status = 200, description = "Renamed assistant session in the same shape session lists use", body = ironrag_contracts::assistant::AssistantSessionListItem),
-        (status = 400, description = "Title is empty or exceeds the contract limit"),
+        (status = 200, description = "Renamed session with its current turn count", body = ironrag_contracts::assistant::AssistantSessionListItem),
+        (status = 400, description = "Title is empty or exceeds 72 characters"),
         (status = 401, description = "Caller is not authenticated or lacks scope access"),
         (status = 403, description = "Caller may not mutate this session"),
         (status = 404, description = "UI session not found"),
@@ -100,14 +100,14 @@ pub async fn rename_session(
     tag = "query",
     operation_id = "deleteQuerySession",
     summary = "Delete an assistant session.",
-    description = "Deletes one owned UI assistant session and its query-owned turns, executions, caches, and context snapshots. Active executions and sessions retained as provenance for an external replay are rejected with a conflict; independent audit and runtime records remain available under their retention policies.",
+    description = "Session owners and library writers with query access can delete the session and its query history. Viewers cannot delete sessions. Audit and runtime records expire separately.",
     params(("sessionId" = uuid::Uuid, Path, description = "Assistant session identifier")),
     responses(
         (status = 204, description = "Assistant session deleted"),
         (status = 401, description = "Caller is not authenticated or lacks scope access"),
         (status = 403, description = "Caller may not mutate this session"),
         (status = 404, description = "UI session not found"),
-        (status = 409, description = "Session has active work or retained replay provenance"),
+        (status = 409, description = "Work is still running or another session needs an execution for replay"),
     ),
 )]
 #[tracing::instrument(
@@ -232,6 +232,7 @@ mod tests {
             created_by_principal_id: Some(owner),
             title: Some("Session".to_string()),
             conversation_state: QueryConversationState::Active,
+            request_surface: "ui".to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

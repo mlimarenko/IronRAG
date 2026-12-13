@@ -1,4 +1,4 @@
-use super::{extract_html_preferred_url, payload_looks_like_html_document};
+use super::{inspect_html_crawl_targets, payload_looks_like_html_document};
 
 // Test the product projection with real native conversion, never a second parser.
 fn extract_html_main_content(
@@ -7,14 +7,15 @@ fn extract_html_main_content(
 ) -> anyhow::Result<crate::shared::extraction::ExtractionOutput> {
     let prepared = super::prepare_html_main_content(bytes, mime)?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let content = runtime.block_on(async {
-        let config = xberg::ExtractionConfig {
+    let document = runtime.block_on(async {
+        let mut config = xberg::ExtractionConfig {
             use_cache: false,
             output_format: xberg::OutputFormat::Markdown,
             ..Default::default()
         };
+        super::configure_html_conversion(&mut config);
         let mut result = Box::pin(xberg::engine::Engine::new_default().extract(
-            xberg::ExtractInput::from_bytes(prepared.source.into_bytes(), "text/html", None),
+            xberg::ExtractInput::from_bytes(prepared.source.as_bytes().to_vec(), "text/html", None),
             &config,
         ))
         .await?;
@@ -22,11 +23,12 @@ fn extract_html_main_content(
             result.errors.is_empty() && result.results.len() == 1,
             "native HTML result"
         );
-        Ok::<_, anyhow::Error>(
-            result.results.pop().ok_or_else(|| anyhow::anyhow!("missing native HTML"))?.content,
-        )
+        result.results.pop().ok_or_else(|| anyhow::anyhow!("missing native HTML"))
     })?;
-    super::extract_html_main_content(bytes, mime, &content)
+    let (content, metadata, warnings) = prepared.finish(&document);
+    let mut output = super::project_html_content(&content, &metadata)?;
+    output.warnings.extend(warnings);
+    Ok(output)
 }
 
 mod media;
@@ -35,6 +37,55 @@ mod media;
 fn detects_html_payload_by_prefix() {
     assert!(payload_looks_like_html_document("<!DOCTYPE html><html><body>Hello</body></html>"));
     assert!(!payload_looks_like_html_document("plain text payload"));
+}
+
+#[test]
+fn product_metadata_is_preserved_without_becoming_searchable_body() {
+    let html = br#"<!doctype html><html><head>
+      <meta name="title" content="Draft">
+      <meta property="og:title" content="Pressure valve">
+      <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","sku":"CATALOG-SKU"}</script>
+      </head><body><main><p>Rated for 15 bar.</p></main></body></html>"#;
+    let output = extract_html_main_content(html, Some("text/html")).expect("HTML extraction");
+    assert_eq!(output.source_map["title"], "Pressure valve");
+    assert_eq!(output.source_map["openGraph"]["title"], "Pressure valve");
+    assert_eq!(output.source_map["structuredData"][0]["schema_type"], "Product");
+    assert!(output.content_text.contains("Rated for 15 bar."));
+    assert!(!output.content_text.contains("CATALOG-SKU"));
+    assert!(!output.content_text.contains("meta-og:title:"));
+}
+
+#[test]
+fn canonical_link_metadata_does_not_enter_searchable_body() {
+    for head in [
+        r#"<link rel="canonical" href="/manual">"#,
+        r#"<title>Guide</title><link rel="canonical" href="/manual">"#,
+    ] {
+        let html = format!(
+            "<!doctype html><html><head>{head}</head><body><main>Read the guide.</main></body></html>"
+        );
+        let output =
+            extract_html_main_content(html.as_bytes(), Some("text/html")).expect("HTML extraction");
+        assert!(output.content_text.contains("Read the guide."));
+        assert!(!output.content_text.contains("canonical:"));
+    }
+}
+
+#[test]
+fn thematic_breaks_without_head_metadata_do_not_discard_body() {
+    let html = b"<!doctype html><main><hr><p>title: text from the body</p><hr></main>";
+    let output = extract_html_main_content(html, Some("text/html")).expect("HTML extraction");
+    assert!(output.content_text.contains("title: text from the body"));
+}
+
+#[test]
+fn title_streamed_after_body_text_does_not_index_generated_front_matter() {
+    let html = b"<!doctype html><html><head></head><body><main>\
+        <p>Guide text.</p><title>Guide</title></main></body></html>";
+    let output = extract_html_main_content(html, Some("text/html")).expect("HTML extraction");
+    assert_eq!(output.source_map["title"], "Guide");
+    assert!(output.content_text.contains("Guide text."));
+    assert!(!output.content_text.contains("title: Guide"));
 }
 
 #[test]
@@ -391,21 +442,34 @@ fn extracts_html_preferred_url_against_base_url() {
             <link rel="canonical" href="/pages/viewpage.action?pageId=44597523" />
           </head>
           <body>
-            <main>Docs home</main>
+            <nav><a href="/elsewhere">Unrelated</a></nav>
+            <main><a href="/chapter">Chapter</a></main>
           </body>
         </html>
     "#;
 
-    let preferred_url = extract_html_preferred_url(
+    let targets = inspect_html_crawl_targets(
         html.as_bytes(),
         Some("text/html"),
         "https://docs.example.test/",
+        "index.html",
+        true,
     );
 
     assert_eq!(
-        preferred_url.as_deref(),
+        targets.preferred_url.as_deref(),
         Some("https://docs.example.test/pages/viewpage.action?pageId=44597523")
     );
+    assert_eq!(targets.outbound, ["/chapter"]);
+    let as_plain_text = inspect_html_crawl_targets(
+        html.as_bytes(),
+        Some("text/plain"),
+        "https://docs.example.test/",
+        "index.html",
+        true,
+    );
+    assert_eq!(as_plain_text.preferred_url, targets.preferred_url);
+    assert!(as_plain_text.outbound.is_empty());
 }
 
 #[test]

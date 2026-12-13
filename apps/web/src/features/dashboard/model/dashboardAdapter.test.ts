@@ -173,30 +173,17 @@ describe('dashboardAdapter', () => {
   })
 
   it.each([
-    [0, 0, 0, 0, 0, 'empty', { labelKey: 'dashboard.factMapNotAvailable', tone: 'neutral' }],
-    [4, 4, 0, 0, 0, 'ready', { labelKey: 'dashboard.factMapComplete', tone: 'ready' }],
-    [4, 2, 2, 0, 0, 'ready', { labelKey: 'dashboard.factMapIncomplete', tone: 'neutral' }],
-    // Full coverage with a graph verdict other than `ready`: the relationships
-    // exist, they just no longer match the current revisions. Reporting that as
-    // missing coverage contradicted the 100% ring next to the badge.
-    [4, 4, 0, 0, 0, 'stale', { labelKey: 'dashboard.factMapBehind', tone: 'neutral' }],
-    // Full coverage while the graph itself is being rebuilt: the attempt is
-    // graph-level, so both document counters are zero and only the status says
-    // anything is running.
-    [4, 4, 0, 0, 0, 'rebuilding', { labelKey: 'dashboard.factMapBuilding', tone: 'processing' }],
-    [4, 2, 2, 0, 0, 'building', { labelKey: 'dashboard.factMapBuilding', tone: 'processing' }],
-    // Ingest work does not establish that any relationship construction runs.
-    [4, 2, 2, 1, 0, 'partial', { labelKey: 'dashboard.factMapIncomplete', tone: 'neutral' }],
-    [4, 2, 2, 0, 3, 'partial', { labelKey: 'dashboard.factMapIncomplete', tone: 'neutral' }],
-    [4, 4, 0, 1, 3, 'partial', { labelKey: 'dashboard.factMapComplete', tone: 'ready' }],
-    // Same coverage gap with an idle queue: nothing is running, so nothing may
-    // claim to be.
-    [4, 2, 2, 0, 0, 'partial', { labelKey: 'dashboard.factMapIncomplete', tone: 'neutral' }],
+    [0, 'empty', null],
+    [0, 'building', null],
+    [4, 'ready', null],
+    [4, 'partial', null],
+    [4, 'stale', { labelKey: 'dashboard.factMapBehind', tone: 'neutral' }],
+    [4, 'rebuilding', { labelKey: 'dashboard.factMapBuilding', tone: 'processing' }],
+    [4, 'building', { labelKey: 'dashboard.factMapBuilding', tone: 'processing' }],
   ] as const)(
-    'maps ready=%s complete=%s limited=%s processing=%s queued=%s status=%s to a truthful fact-map badge',
-    (ready, graphReady, graphSparse, processing, queued, status, expected) => {
-      const metrics = { ready, graphReady, graphSparse, processing, queued }
-      expect(dashboardFactMapPresentation(metrics, status)).toEqual(expected)
+    'shows a distinct graph badge only when needed: ready=%s status=%s',
+    (ready, status, expected) => {
+      expect(dashboardFactMapPresentation(ready, status)).toEqual(expected)
     },
   )
 

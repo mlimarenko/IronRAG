@@ -1322,6 +1322,70 @@ async fn migration_state_rejects_a_current_checksum_without_its_baseline_object(
     result
 }
 
+#[tokio::test]
+#[ignore = "requires local postgres service"]
+async fn run_postgres_migrations_applies_pending_incremental_migration_on_existing_db() -> Result<()>
+{
+    let settings =
+        Settings::from_env().context("failed to load settings for incremental migration test")?;
+    let temp_database = TempDatabase::create(&settings.database_url).await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&temp_database.database_url)
+        .await
+        .context("failed to connect incremental migration test postgres")?;
+
+    let result = async {
+        // An unmanaged non-empty database without `_sqlx_migrations` must fail closed.
+        sqlx::query("create table public.unmanaged_probe (id int primary key)")
+            .execute(&pool)
+            .await?;
+        let unmanaged_err = persistence::run_postgres_migrations(&pool)
+            .await
+            .expect_err("unmanaged non-empty database must be rejected");
+        assert!(
+            format!("{unmanaged_err:#}").contains("requires an empty database"),
+            "unexpected unmanaged database error: {unmanaged_err:#}"
+        );
+        sqlx::query("drop table public.unmanaged_probe").execute(&pool).await?;
+
+        // Start from the last schema with advisory projection locks. Removing
+        // an old history row would replay that migration over newer definitions.
+        let migrations = sqlx::migrate!("./migrations");
+        migrations.run_to(12, &pool).await?;
+        let pending_err = persistence::validate_postgres_migration_state(&pool)
+            .await
+            .expect_err("readiness must reject a pending migration");
+        assert!(
+            format!("{pending_err:#}").contains("migration 13 has not been applied"),
+            "unexpected pending migration error: {pending_err:#}"
+        );
+
+        persistence::run_postgres_migrations(&pool)
+            .await
+            .context("incremental migration on existing database must succeed")?;
+        persistence::run_postgres_migrations(&pool)
+            .await
+            .context("idempotent re-run on up-to-date database must succeed")?;
+
+        let applied_versions: Vec<i64> = sqlx::query_scalar(
+            "select version from _sqlx_migrations where success order by version",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            applied_versions,
+            migrations.iter().map(|migration| migration.version).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+    .await;
+
+    pool.close().await;
+    temp_database.drop().await?;
+    result
+}
+
 /// The upgrade runs against a live database, so every lock it waits for also
 /// queues the statements that arrive behind it: one `ALTER TABLE` parked in
 /// front of `iam_service_identity` stalls authentication for the whole
@@ -3437,6 +3501,19 @@ async fn migration_state_rejects_query_rerank_checksum_when_enum_value_absent() 
         let shipped_hex =
             hex::encode(Sha384::digest(include_str!("../../migrations/0001_init.sql").as_bytes()));
         record_baseline_checksum(&pool, &shipped_hex).await?;
+        // Simulate a current ledger on a schema still missing the enum value.
+        // Use the packaged migrations so an added ledger row cannot mask that check.
+        for migration in sqlx::migrate!("./migrations").iter().filter(|entry| entry.version > 1) {
+            sqlx::query(
+                "insert into _sqlx_migrations (version, description, success, checksum, execution_time) \
+                 values ($1, $2, true, $3, 0)",
+            )
+            .bind(migration.version)
+            .bind(migration.description.as_ref())
+            .bind(migration.checksum.as_ref())
+            .execute(&pool)
+            .await?;
+        }
         assert!(
             !binding_purpose_has_query_rerank(&pool).await?,
             "the IRG-173 predecessor must not carry query_rerank"

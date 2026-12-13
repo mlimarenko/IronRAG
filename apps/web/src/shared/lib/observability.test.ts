@@ -6,8 +6,8 @@ type Handler = (metric: { value: number; rating: string }) => void
 
 const otelModules = [
   '@opentelemetry/api',
-  '@opentelemetry/api-logs',
-  '@opentelemetry/sdk-trace-web',
+  '@opentelemetry/sdk-trace',
+  '@opentelemetry/core',
   '@opentelemetry/exporter-trace-otlp-http',
   '@opentelemetry/resources',
   '@opentelemetry/semantic-conventions',
@@ -43,12 +43,14 @@ function mockSdk() {
   }
   const registerInstrumentations = vi.fn()
   const resourceFromAttributes = vi.fn((attrs: Record<string, unknown>) => attrs)
+  const setGlobalTracerProvider = vi.fn()
+  const setGlobalPropagator = vi.fn()
+  const setGlobalContextManager = vi.fn()
   const setGlobalMeterProvider = vi.fn()
   const setGlobalLoggerProvider = vi.fn()
   const disableTrace = vi.fn()
   const disableMetrics = vi.fn()
   const disableLogs = vi.fn()
-  const register = vi.fn()
   const forceFlush = vi.fn().mockResolvedValue(undefined)
   const shutdown = vi.fn().mockResolvedValue(undefined)
   const span = {
@@ -74,26 +76,39 @@ function mockSdk() {
 
   vi.doMock('@opentelemetry/api', () => ({
     SpanStatusCode: { ERROR: 2 },
-    trace: { getTracer: vi.fn(() => tracer), disable: disableTrace },
-    metrics: { setGlobalMeterProvider, disable: disableMetrics },
-  }))
-  vi.doMock('@opentelemetry/api-logs', () => ({
     SeverityNumber: { INFO: 9, ERROR: 17 },
+    trace: {
+      getTracer: vi.fn(() => tracer),
+      disable: disableTrace,
+      setGlobalTracerProvider,
+    },
+    metrics: { setGlobalMeterProvider, disable: disableMetrics },
     logs: {
       setGlobalLoggerProvider,
       getLogger: vi.fn(() => ({ emit: loggerEmit })),
       disable: disableLogs,
     },
+    propagation: { setGlobalPropagator },
+    context: { setGlobalContextManager },
   }))
-  vi.doMock('@opentelemetry/sdk-trace-web', () => ({
-    WebTracerProvider: vi.fn(function (this: Record<string, unknown>) {
-      this.register = register
+  vi.doMock('@opentelemetry/sdk-trace', () => ({
+    TracerProvider: vi.fn(function (this: Record<string, unknown>) {
       this.forceFlush = forceFlush
       this.shutdown = shutdown
     }),
-    BatchSpanProcessor: vi.fn(function (exporter: { export: (...args: unknown[]) => void }) {
-      batchSpanExporter.current = exporter
+    BatchSpanProcessor: vi.fn(function (options: {
+      exporter: { export: (...args: unknown[]) => void }
+    }) {
+      batchSpanExporter.current = options.exporter
     }),
+    StackContextManager: vi.fn(function (this: Record<string, unknown>) {
+      this.enable = vi.fn()
+    }),
+  }))
+  vi.doMock('@opentelemetry/core', () => ({
+    CompositePropagator: vi.fn(),
+    W3CTraceContextPropagator: vi.fn(),
+    W3CBaggagePropagator: vi.fn(),
   }))
   vi.doMock('@opentelemetry/exporter-trace-otlp-http', () => ({
     OTLPTraceExporter: otlpTraceExporter,
@@ -167,7 +182,9 @@ function mockSdk() {
     disableTrace,
     disableMetrics,
     disableLogs,
-    register,
+    setGlobalTracerProvider,
+    setGlobalPropagator,
+    setGlobalContextManager,
     forceFlush,
     shutdown,
     span,
@@ -209,7 +226,7 @@ describe('observability', () => {
     expect(sdk.otlpMetricExporter).not.toHaveBeenCalled()
     expect(sdk.otlpLogExporter).not.toHaveBeenCalled()
     expect(sdk.registerInstrumentations).not.toHaveBeenCalled()
-    expect(sdk.register).not.toHaveBeenCalled()
+    expect(sdk.setGlobalTracerProvider).not.toHaveBeenCalled()
   })
 
   it('does not load exporters after an explicit denial', async () => {
@@ -259,7 +276,7 @@ describe('observability', () => {
     })
     expect(sdk.setGlobalMeterProvider).toHaveBeenCalled()
     expect(sdk.setGlobalLoggerProvider).toHaveBeenCalled()
-    expect(sdk.register).toHaveBeenCalled()
+    expect(sdk.setGlobalTracerProvider).toHaveBeenCalled()
     expect(sdk.registerInstrumentations).toHaveBeenCalled()
     expect(sdk.counters.has('ironrag.web.js_errors')).toBe(true)
     expect(sdk.counters.has('ironrag.web.page_loads')).toBe(true)
@@ -468,7 +485,7 @@ describe('observability', () => {
     window.dispatchEvent(new Event('load'))
 
     expect(sdk.otlpTraceExporter).toHaveBeenCalledTimes(2)
-    expect(sdk.register).toHaveBeenCalledTimes(2)
+    expect(sdk.setGlobalTracerProvider).toHaveBeenCalledTimes(2)
     expect(sdk.setGlobalMeterProvider).toHaveBeenCalledTimes(2)
     expect(sdk.setGlobalLoggerProvider).toHaveBeenCalledTimes(2)
     expect(sdk.loggerEmit).toHaveBeenCalledWith(expect.objectContaining({ body: 'session_start' }))

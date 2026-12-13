@@ -320,10 +320,11 @@ fn spawn_semantic_rerank_shadow(
         return false;
     };
     let state = state.clone();
-    tokio::spawn(async move {
+    let shadow = async move {
         let _shadow_permit = shadow_permit;
         let _distributed_lease = match try_acquire_distributed_shadow_lease(
             &state.persistence.redis,
+            Some(&state.persistence.process_witness),
         )
         .await
         {
@@ -387,7 +388,8 @@ fn spawn_semantic_rerank_shadow(
                 "semantic rerank shadow failed without affecting answer order"
             ),
         }
-    });
+    };
+    tokio::spawn(crate::services::query::provider_billing::inherit_portal_count_dispatch(shadow));
     true
 }
 

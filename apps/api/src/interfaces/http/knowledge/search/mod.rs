@@ -91,20 +91,18 @@ const DOCUMENT_SOFT_TITLE_SCORE_MAX: f64 = 50.5;
 const DOCUMENT_SOFT_TITLE_LOW_EVIDENCE_MIN_SCALE: f64 = 0.25;
 const DOCUMENT_SOFT_TITLE_IDENTITY_PRESERVE_THRESHOLD: f64 = 1.0;
 
-/// JSON body for `POST /v1/knowledge/libraries/{libraryId}/search` — the
-/// single hybrid lexical+vector search interface (plan §1.5.1: the one
-/// sanctioned `POST`-that-reads exception in the whole redesign, because
-/// free-text query input does not fit a query string safely/practically).
-/// `text` replaces the former `query` field name to match the plan's wire
-/// contract.
+/// Search text must not be empty.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeSearchRequest {
     text: String,
+    /// Maximum document hits. Defaults to 10, minimum 1.
     #[serde(default)]
     limit: Option<usize>,
+    /// Matching passages per document. Defaults to 10, minimum 1.
     #[serde(default)]
     chunk_hit_limit_per_document: Option<usize>,
+    /// Evidence samples per document. Defaults to 5. Set to 0 to omit samples.
     #[serde(default)]
     evidence_sample_limit: Option<usize>,
 }
@@ -126,9 +124,8 @@ pub struct KnowledgeSearchRevisionSummary {
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Wire-facing projection of [`KnowledgeDocumentRow`]: camelCase and without
-/// the internal `workspace_id` tenancy column, which the raw infra row
-/// carries only for storage-layer scoping.
+/// Source and revision IDs for a matching document. The active revision
+/// can differ from the one available to readers.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeSearchDocumentSummary {
@@ -176,8 +173,7 @@ impl From<KnowledgeDocumentRow> for KnowledgeSearchDocumentSummary {
     }
 }
 
-/// Wire-facing projection of [`KnowledgeChunkSearchRow`] (camelCase, no
-/// `workspace_id`).
+/// Matching passage with its original text, normalized text and score.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeSearchChunkHit {
@@ -208,9 +204,7 @@ impl From<KnowledgeChunkSearchRow> for KnowledgeSearchChunkHit {
     }
 }
 
-/// Wire-facing projection of [`KnowledgeChunkVectorSearchRow`] (camelCase, no
-/// `workspace_id`). Shared by the per-document hit and the top-level
-/// response, mirroring the single raw row it wraps.
+/// Vector match for a passage, with the embedding model and score.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeSearchVectorChunkHit {
@@ -239,8 +233,7 @@ impl From<KnowledgeChunkVectorSearchRow> for KnowledgeSearchVectorChunkHit {
     }
 }
 
-/// Wire-facing projection of [`KnowledgeEvidenceRow`] (camelCase, no
-/// `workspace_id`).
+/// Supporting quote and its location in the source revision.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeSearchEvidenceSample {
@@ -289,14 +282,13 @@ impl From<KnowledgeEvidenceRow> for KnowledgeSearchEvidenceSample {
     }
 }
 
-/// Wire-facing projection of [`KnowledgeEntitySearchRow`] (camelCase, no
-/// `workspace_id`).
+/// Matching entity with its label, type and score.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeSearchEntityHit {
     entity_id: Uuid,
     library_id: Uuid,
-    #[serde(rename = "\u{63}anonicalLabel")]
+    #[serde(rename = "canonicalLabel")]
     primary_label: String,
     entity_type: String,
     summary: Option<String>,
@@ -316,8 +308,7 @@ impl From<KnowledgeEntitySearchRow> for KnowledgeSearchEntityHit {
     }
 }
 
-/// Wire-facing projection of [`KnowledgeRelationSearchRow`] (camelCase, no
-/// `workspace_id`).
+/// Matching relation with its predicate, normalized assertion and score.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeSearchRelationHit {
@@ -342,8 +333,7 @@ impl From<KnowledgeRelationSearchRow> for KnowledgeSearchRelationHit {
     }
 }
 
-/// Wire-facing projection of [`KnowledgeEntityVectorSearchRow`] (camelCase,
-/// no `workspace_id`).
+/// Vector match for an entity, with the embedding model and score.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeSearchVectorEntityHit {
@@ -469,6 +459,10 @@ struct DocumentIdentifierRankSignals {
     declares_rare_exact_identifier: bool,
 }
 
+/// Search documents and graph facts in a library.
+///
+/// Set `limit` for document hits and `chunkHitLimitPerDocument` for
+/// matching passages. Retry the search if the sources change during the request.
 #[tracing::instrument(
     level = "info",
     name = "http.search_library",

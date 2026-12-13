@@ -28,14 +28,6 @@ pub(super) fn terminal_agent_loop_error_for_state(
     state: &McpAgentLoopState,
     message: String,
 ) -> QueryServiceError {
-    if matches!(state.stopped_reason, AgentStopReason::ToolError | AgentStopReason::IterationCap)
-        && state.focused_grounded_follow_up.is_exhausted()
-        && !state.grounded_answer_evidence_ledger.has_guardable_evidence()
-        && state.last_tool_failure.is_none()
-        && state.last_model_tool_validation_failure.is_none()
-    {
-        return QueryServiceError::AnswerUnverified;
-    }
     terminal_agent_loop_error(
         state.stopped_reason,
         message,
@@ -68,7 +60,10 @@ pub(super) fn terminal_agent_loop_error(
             QueryServiceError::Provider(ProviderFailure::unavailable(message))
         }
         _ => {
-            if let Some(failure) = last_model_tool_validation_failure {
+            if let Some(failure) = last_model_tool_validation_failure
+                && last_tool_failure
+                    .is_none_or(|tool| static_terminal_tool_error_kind(tool.kind).is_none())
+            {
                 return QueryServiceError::Internal(anyhow::anyhow!(
                     "assistant agent exhausted its bounded tool-call recovery budget; {failure}"
                 ));
@@ -129,6 +124,20 @@ pub(super) fn tool_failure_classification_from_result_json(
     let message =
         structured_content.get("message").and_then(Value::as_str).unwrap_or(kind).to_string();
     Some(ToolFailureClassification { kind, message })
+}
+
+pub(super) fn terminal_financial_tool_failure(
+    calls: &[ChatToolCall],
+    outcomes: &[ToolExecutionOutcome],
+) -> Option<ToolFailureClassification> {
+    calls
+        .iter()
+        .zip(outcomes)
+        .filter(|(_, outcome)| outcome.is_error)
+        .filter_map(|(call, outcome)| {
+            tool_failure_classification_from_result_json(&call.name, outcome.result_json.as_ref())
+        })
+        .find(|failure| static_terminal_tool_error_kind(failure.kind).is_some())
 }
 
 /// Map a tool result's `errorKind` string to one of the stable, known

@@ -45,6 +45,7 @@ pub(super) async fn augment_with_source_coverage_chunks(
         return Ok(chunks);
     }
 
+    let started = std::time::Instant::now();
     let mut seen_chunk_ids = chunks.iter().map(|chunk| chunk.chunk_id).collect::<HashSet<_>>();
     let mut coverage_rank = 0_usize;
     let coverage_rows_by_revision = load_source_coverage_rows_by_revision(
@@ -72,6 +73,7 @@ pub(super) async fn augment_with_source_coverage_chunks(
         initial_chunk_count,
         &chunks,
         coverage_rank,
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     );
     Ok(chunks)
 }
@@ -90,9 +92,11 @@ fn log_source_coverage_augmented(
     initial_chunk_count: usize,
     chunks: &[RuntimeMatchedChunk],
     coverage_rank: usize,
+    elapsed_ms: u64,
 ) {
     tracing::info!(
         stage = "source_coverage_augmented",
+        elapsed_ms,
         initial_chunk_count,
         final_chunk_count = chunks.len(),
         added_chunk_count = chunks.len().saturating_sub(initial_chunk_count),

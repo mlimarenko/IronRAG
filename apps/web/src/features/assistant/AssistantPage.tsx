@@ -1,10 +1,11 @@
 import { AlertTriangle, Bug, FileText, MessageSquarePlus, PanelLeft, Send } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router-dom'
 
 import { useLibraryDeepLink } from '@/shared/hooks/useLibraryDeepLink'
 
+import { DocumentsLink, LibraryBindingsLink, LibraryRequired } from '@/app/LibraryState'
 import { usePreferences } from '@/app/preferences-context'
 // The assistant must use the labels maintained by the AI configuration feature.
 // eslint-disable-next-line no-restricted-imports
@@ -13,7 +14,9 @@ import { countAvailableEvidenceRecords } from '@/features/assistant/components/a
 import { useAssistantSession } from '@/features/assistant/components/assistant-page/useAssistantSession'
 import { useCan } from '@/shared/auth/useCan'
 import { useApp } from '@/shared/contexts/app-context'
-import { ActionGroup, Button, Drawer, PageHeader, ScreenState } from '@/shared/ui'
+import { isQueryPurpose } from '@/shared/lib/library'
+import { Tooltip } from '@/shared/Tooltip'
+import { ActionGroup, Button, Drawer, NoticeState, PageHeader, ScreenState } from '@/shared/ui'
 import type { AssistantMessage } from '@/shared/types'
 
 import { DebugPanel } from './DebugPanel'
@@ -48,12 +51,56 @@ type ComposerState = {
   error?: string
 }
 
+function composerForScope(state: ComposerState, scope: string | null): ComposerState {
+  return state.scope === scope ? state : { scope, value: '' }
+}
+
+function sessionScreenScenario(loading: boolean, error: unknown) {
+  if (loading) return 'loading'
+  return error ? 'error' : 'empty'
+}
+
+function useComposerAttachment() {
+  const composerRef = useRef<HTMLTextAreaElement | null>(null)
+  const resizeComposer = useCallback((element = composerRef.current) => {
+    if (!element) return
+    // Reset first so a shrinking draft loses its old height.
+    element.style.height = 'auto'
+    element.style.height = `${element.scrollHeight}px`
+  }, [])
+  const attachComposer = useCallback(
+    (element: HTMLTextAreaElement | null) => {
+      composerRef.current = element
+      if (!element) return
+      resizeComposer(element)
+      let width = element.clientWidth
+      let frame = 0
+      const observer = new ResizeObserver(() => {
+        // Defer writes to avoid ResizeObserver's undelivered notification loop.
+        if (frame !== 0) return
+        frame = requestAnimationFrame(() => {
+          frame = 0
+          if (!element.isConnected || element.clientWidth === width) return
+          width = element.clientWidth
+          resizeComposer(element)
+        })
+      })
+      observer.observe(element)
+      return () => {
+        observer.disconnect()
+        cancelAnimationFrame(frame)
+      }
+    },
+    [resizeComposer],
+  )
+  return { attachComposer, resizeComposer }
+}
+
 export default function AssistantPage() {
   const { t } = useTranslation()
   const { activeLibrary, activeWorkspace, locale, selectLibrary } = useApp()
   const { can, isAdmin } = useCan()
   const preferences = usePreferences()
-  const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   // A ?lib= link now lands here too, not only on the AI configuration screen.
   useLibraryDeepLink({
@@ -73,51 +120,13 @@ export default function AssistantPage() {
     scope: composerScope,
     value: params.get('prompt') ?? '',
   }))
-  const composer = composerState.scope === composerScope ? composerState.value : ''
-  const composerError = composerState.scope === composerScope ? composerState.error : undefined
+  const { value: composer, error: composerError } = composerForScope(composerState, composerScope)
   const composerErrorId = useId()
   const setComposer = useCallback(
     (value: string) => setComposerState({ scope: composerScope, value }),
     [composerScope],
   )
-  const composerRef = useRef<HTMLTextAreaElement | null>(null)
-  const resizeComposer = useCallback((element = composerRef.current) => {
-    if (!element) return
-    // The stylesheet owns the compact minimum and the viewport-relative cap.
-    // Resetting to `auto` first lets a shrinking draft lose its old height;
-    // the content height then wins wherever the cap allows it.
-    element.style.height = 'auto'
-    element.style.height = `${element.scrollHeight}px`
-  }, [])
-  // The field is replaced whenever the early returns swap to the chat surface,
-  // so the sizing follows the node itself instead of one effect per draft value.
-  const attachComposer = useCallback(
-    (element: HTMLTextAreaElement | null) => {
-      composerRef.current = element
-      if (!element) return
-      resizeComposer(element)
-      let width = element.clientWidth
-      let frame = 0
-      const observer = new ResizeObserver(() => {
-        // Defer to the next frame: writing the height in the observer's own
-        // delivery would schedule another notification and trip the browser's
-        // "undelivered notifications" loop warning.
-        if (frame !== 0) return
-        frame = requestAnimationFrame(() => {
-          frame = 0
-          if (!element.isConnected || element.clientWidth === width) return
-          width = element.clientWidth
-          resizeComposer(element)
-        })
-      })
-      observer.observe(element)
-      return () => {
-        observer.disconnect()
-        cancelAnimationFrame(frame)
-      }
-    },
-    [resizeComposer],
-  )
+  const { attachComposer, resizeComposer } = useComposerAttachment()
   useLayoutEffect(() => {
     resizeComposer()
   }, [composer, resizeComposer])
@@ -154,6 +163,10 @@ export default function AssistantPage() {
     )
   }, [assistant.activeSession, assistant.sessions, t])
   const lastMessage = assistant.messages.at(-1)
+  const sessionScenario = sessionScreenScenario(
+    assistant.sessionLoading,
+    assistant.sessionLoadError,
+  )
   const scrollSignature = `${assistant.messages.length}:${lastMessage?.id ?? ''}:${lastMessage?.content.length ?? 0}`
 
   useLayoutEffect(() => {
@@ -220,43 +233,28 @@ export default function AssistantPage() {
     },
   }
 
-  if (!activeLibrary) {
-    return (
-      <div className="state-card">
-        <FileText size={22} />
-        <div>
-          <strong>{t('assistant.noLibrary')}</strong>
-          <p>{t('assistant.noLibraryDesc')}</p>
-          <Button size="sm" onClick={() => navigate('/documents')}>
-            {t('assistant.goToDocuments')}
-          </Button>
-        </div>
-      </div>
-    )
-  }
+  if (!activeLibrary) return <LibraryRequired title={t('assistant.title')} />
 
   if (!queryReady) {
+    const missing = activeLibrary.missingBindingPurposes
+      .filter(isQueryPurpose)
+      .map((purpose) => purposeLabel(purpose, t))
+      .join(', ')
     return (
       <>
-        <PageHeader title={t('assistant.title')} description={t('assistant.subtitle')} />
-        <div className="state-card state-card--error" role="alert">
-          <AlertTriangle size={22} />
-          <div>
-            <strong>{t('assistant.queryNotReady')}</strong>
-            {canConfigureAi && <p>{t('assistant.queryNotConfiguredHumanDesc')}</p>}
-            {activeLibrary.missingBindingPurposes.length > 0 && (
-              <p>
-                {activeLibrary.missingBindingPurposes
-                  .map((purpose) => purposeLabel(purpose, t))
-                  .join(', ')}
-              </p>
-            )}
-            {canConfigureAi && (
-              <Button size="sm" onClick={() => navigate('/admin/ai')}>
-                {t('assistant.goToAdmin')}
-              </Button>
-            )}
-          </div>
+        <PageHeader title={t('assistant.title')} />
+        <div role="alert">
+          <NoticeState
+            title={t('assistant.queryNotReady')}
+            icon={<AlertTriangle size={26} aria-hidden="true" />}
+            description={
+              canConfigureAi
+                ? missing &&
+                  t('admin.aiPanel.readiness.missingBindingsDetail', { purposes: missing })
+                : t('assistant.askAdminForBindings')
+            }
+            action={canConfigureAi && <LibraryBindingsLink libraryId={activeLibrary.id} />}
+          />
         </div>
       </>
     )
@@ -264,16 +262,17 @@ export default function AssistantPage() {
 
   if (assistant.libraryContentUnavailable) {
     return (
-      <div className="state-card state-card--error" role="alert">
-        <FileText size={22} />
-        <div>
-          <strong>{t('assistant.libraryContentUnavailable')}</strong>
-          <p>{t('assistant.libraryContentUnavailableDesc')}</p>
-          <Button size="sm" onClick={() => navigate('/documents')}>
-            {t('assistant.goToDocuments')}
-          </Button>
+      <>
+        <PageHeader title={t('assistant.title')} />
+        <div role="alert">
+          <NoticeState
+            title={t('assistant.libraryContentUnavailable')}
+            description={t('assistant.libraryContentUnavailableDesc')}
+            icon={<FileText size={26} aria-hidden="true" />}
+            action={<DocumentsLink />}
+          />
         </div>
-      </div>
+      </>
     )
   }
 
@@ -281,9 +280,9 @@ export default function AssistantPage() {
     <div className="assistant-layout page-fill">
       <section className="chat-surface">
         <header className="chat-toolbar">
-          <h1 className="chat-toolbar__title" title={activeSessionTitle}>
-            {activeSessionTitle}
-          </h1>
+          <Tooltip content={activeSessionTitle}>
+            <h1 className="chat-toolbar__title">{activeSessionTitle}</h1>
+          </Tooltip>
           <Button
             className="chat-toolbar__history"
             size="sm"
@@ -309,17 +308,18 @@ export default function AssistantPage() {
               {t('assistant.newSession')}
             </Button>
             {canDebug && executionId !== null && (
-              <Button
-                size="icon"
-                variant={debugVisible ? 'secondary' : 'ghost'}
-                aria-label={t('assistant.debug')}
-                aria-expanded={debugVisible}
-                aria-haspopup="dialog"
-                title={t('assistant.debug')}
-                onClick={() => setPanel({ kind: 'details', executionId })}
-              >
-                <Bug size={16} />
-              </Button>
+              <Tooltip content={t('assistant.debug')}>
+                <Button
+                  size="icon-sm"
+                  variant={debugVisible ? 'secondary' : 'ghost'}
+                  aria-label={t('assistant.debug')}
+                  aria-expanded={debugVisible}
+                  aria-haspopup="dialog"
+                  onClick={() => setPanel({ kind: 'details', executionId })}
+                >
+                  <Bug size={16} />
+                </Button>
+              </Tooltip>
             )}
           </ActionGroup>
         </header>
@@ -335,13 +335,7 @@ export default function AssistantPage() {
           assistant.messages.length === 0 ? (
             <div className="chat-empty">
               <ScreenState
-                scenario={
-                  assistant.sessionLoading
-                    ? 'loading'
-                    : assistant.sessionLoadError
-                      ? 'error'
-                      : 'empty'
-                }
+                scenario={sessionScenario}
                 emptyText={t('assistant.emptyTitle')}
                 errorText={t('assistant.loadSessionsFailed')}
                 onRetry={() => void assistant.refetchSession()}
@@ -397,7 +391,7 @@ export default function AssistantPage() {
             />
             <Button
               size="icon"
-              variant="primary"
+              variant="default"
               disabled={!composer.trim() || !assistant.canSend}
               onClick={send}
               aria-label={t('assistant.send')}

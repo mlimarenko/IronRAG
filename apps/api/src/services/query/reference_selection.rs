@@ -8,7 +8,30 @@
 
 use std::collections::HashMap;
 
+use ironrag_contracts::assistant::semantic_verification::{
+    SemanticSourceEntry, SemanticSourceLocator,
+};
 use uuid::Uuid;
+
+/// Identity used to attach a server-resolved claim to an emitted reference.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ClaimReferenceIdentity {
+    Chunk(Uuid),
+    Segment(Uuid),
+    DocumentWindow(String),
+}
+
+impl From<&SemanticSourceEntry> for ClaimReferenceIdentity {
+    fn from(source: &SemanticSourceEntry) -> Self {
+        match source.locator {
+            SemanticSourceLocator::Chunk { chunk_id } => Self::Chunk(chunk_id),
+            SemanticSourceLocator::Segment { segment_id } => Self::Segment(segment_id),
+            SemanticSourceLocator::DocumentSlice { .. } => {
+                Self::DocumentWindow(source.source_id.clone())
+            }
+        }
+    }
+}
 
 /// Group key for one authorized document's chunk and segment references.
 pub(crate) fn document_group_key(document_id: Uuid) -> String {

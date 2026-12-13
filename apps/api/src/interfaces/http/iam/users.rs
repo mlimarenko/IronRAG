@@ -1,5 +1,8 @@
 use super::*;
 
+/// List IAM users.
+///
+/// Returns every user principal with its system role. Requires a system administrator.
 #[utoipa::path(
     get,
     path = "/v1/iam/users",
@@ -26,6 +29,10 @@ pub async fn list_users(
     Ok(Json(rows.into_iter().map(map_user_row).collect()))
 }
 
+/// Create an IAM user.
+///
+/// The login must be unique after conversion to lowercase. The email
+/// address must also be unique.
 #[utoipa::path(
     post,
     path = "/v1/iam/users",
@@ -135,6 +142,10 @@ pub async fn create_user(
     Ok(Json(map_user_row(row)))
 }
 
+/// Delete an IAM user.
+///
+/// Disables the principal and revokes sessions and grants (`204`, no body).
+/// The last administrator cannot be deleted.
 #[tracing::instrument(
     level = "info",
     name = "http.delete_user",
@@ -216,6 +227,10 @@ pub async fn delete_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Change a user's system role.
+///
+/// Promote another user before demoting the last administrator or the
+/// update returns `409`.
 #[utoipa::path(
     patch,
     path = "/v1/iam/users/{userId}",

@@ -25,20 +25,32 @@ from __future__ import annotations
 import asyncio
 import base64
 import mimetypes
+import re
 from collections.abc import AsyncIterator, Mapping
 from typing import Any, cast
+from urllib.parse import unquote
 
 import httpx
 
 from ironrag_connector.download_policy import (
     CrossOriginDownloadError,
     DownloadPolicyError,
+    Origin,
     fetch_within_origin,
 )
 from ironrag_connector.http_retry import RequestThrottle, retry_delay
 from ironrag_connector.observability import get_logger
 
 from .config import BookStackSettings, ExportFormat
+from .public import (
+    PublicBookLink,
+    PublicBookToc,
+    PublicPageDocument,
+    parse_public_book_catalog,
+    parse_public_book_toc,
+    parse_public_page,
+    public_upload_image_url,
+)
 
 log = get_logger(__name__)
 
@@ -57,6 +69,27 @@ FORMAT_EXTENSION = {
 }
 
 RETRYABLE_STATUS = {429, 502, 503, 504}
+
+_FILENAME_RE = re.compile(r"filename\*?=(?:UTF-8''|\"?)([^;\"]+)", re.IGNORECASE)
+
+
+def _looks_like_html(response: httpx.Response) -> bool:
+    content_type = response.headers.get("content-type", "").lower()
+    if "text/html" in content_type:
+        return True
+    prefix = response.content.lstrip()[:32].lower()
+    return prefix.startswith((b"<!doctype html", b"<html"))
+
+
+def _attachment_disposition_name(response: httpx.Response) -> str | None:
+    content_disposition = response.headers.get("content-disposition", "")
+    if content_disposition.partition(";")[0].strip().lower() != "attachment":
+        return None
+    match = _FILENAME_RE.search(content_disposition)
+    if not match:
+        return None
+    candidate = unquote(match.group(1).strip())
+    return candidate or None
 
 
 class BookStackError(RuntimeError):
@@ -111,21 +144,39 @@ class BookStackClient:
         self, settings: BookStackSettings, client: httpx.AsyncClient | None = None
     ) -> None:
         self._settings = settings
+        self._guest = settings.bookstack_guest_polling
         self._owns_client = client is None
         self._base_url = self._normalise_base_url(settings.bookstack_base_url)
+        headers: dict[str, str] = {"Accept": "text/html"}
+        if not self._guest:
+            token_id = settings.bookstack_token_id
+            token_secret = settings.bookstack_token_secret
+            if not token_id or not token_secret:
+                raise BookStackError("BookStack API credentials are missing")
+            headers = {
+                "Authorization": f"Token {token_id}:{token_secret}",
+                "Accept": "application/json",
+            }
         self._client = client or httpx.AsyncClient(
             base_url=self._base_url,
             timeout=settings.request_timeout_seconds,
-            headers={
-                "Authorization": (
-                    f"Token {settings.bookstack_token_id}:{settings.bookstack_token_secret}"
-                ),
-                "Accept": "application/json",
-            },
+            headers=headers,
         )
         # Rate-limit gate: a minimum interval between outbound request starts;
         # concurrent callers queue for distinct start times, then overlap.
         self._throttle = RequestThrottle(settings.bookstack_min_request_interval_seconds)
+
+    def _require_api_mode(self) -> None:
+        if self._guest:
+            raise BookStackError(
+                "BookStack REST API is unavailable while BOOKSTACK_GUEST_POLLING=true"
+            )
+
+    def _require_guest_mode(self) -> None:
+        if not self._guest:
+            raise BookStackError(
+                "BookStack public HTML is unavailable unless BOOKSTACK_GUEST_POLLING=true"
+            )
 
     @staticmethod
     def _normalise_base_url(base_url: str) -> str:
@@ -174,6 +225,8 @@ class BookStackClient:
             )
             if retryable:
                 delay = self._retry_delay(response.headers, attempt)
+                if response.status_code == 429:
+                    self._throttle.penalize(delay)
                 log.warning(
                     "bookstack.retry",
                     status=response.status_code,
@@ -195,15 +248,19 @@ class BookStackClient:
         )
 
     async def get_page_metadata(self, page_id: int) -> dict[str, Any]:
+        self._require_api_mode()
         return await self._get_json(f"/api/pages/{page_id}", entity=f"page {page_id}")
 
     async def get_book_metadata(self, book_id: int) -> dict[str, Any]:
+        self._require_api_mode()
         return await self._get_json(f"/api/books/{book_id}", entity=f"book {book_id}")
 
     async def get_chapter_metadata(self, chapter_id: int) -> dict[str, Any]:
+        self._require_api_mode()
         return await self._get_json(f"/api/chapters/{chapter_id}", entity=f"chapter {chapter_id}")
 
     async def get_shelf_metadata(self, shelf_id: int) -> dict[str, Any]:
+        self._require_api_mode()
         return await self._get_json(f"/api/shelves/{shelf_id}", entity=f"shelf {shelf_id}")
 
     async def _get_json(self, path: str, *, entity: str) -> dict[str, Any]:
@@ -217,6 +274,7 @@ class BookStackClient:
         return cast(dict[str, Any], response.json())
 
     async def export_page(self, page_id: int, fmt: ExportFormat) -> tuple[bytes, str]:
+        self._require_api_mode()
         response = await self._request(
             "GET",
             f"/api/pages/{page_id}/export/{fmt}",
@@ -232,20 +290,24 @@ class BookStackClient:
         return response.content, FORMAT_MIME[fmt]
 
     async def list_pages(self, page_size: int = 100) -> AsyncIterator[dict[str, Any]]:
+        self._require_api_mode()
         async for item in self._iterate("/api/pages", page_size):
             yield item
 
     async def list_shelves(self, page_size: int = 100) -> AsyncIterator[dict[str, Any]]:
+        self._require_api_mode()
         async for item in self._iterate("/api/shelves", page_size):
             yield item
 
     async def list_attachments(self, page_size: int = 100) -> AsyncIterator[dict[str, Any]]:
         """Every attachment in the instance; ``uploaded_to`` names the owning page."""
+        self._require_api_mode()
         async for item in self._iterate("/api/attachments", page_size):
             yield item
 
     async def list_page_attachments(self, page_id: int) -> list[dict[str, Any]]:
         """All attachments belonging to one page via /api/attachments?filter[uploaded_to]=<id>."""
+        self._require_api_mode()
         results: list[dict[str, Any]] = []
         async for item in self._iterate(
             "/api/attachments", 100, extra_params={"filter[uploaded_to]": str(page_id)}
@@ -260,6 +322,7 @@ class BookStackClient:
         For external attachments (URL pointer), download from the URL.
         MIME type is guessed from the file extension.
         """
+        self._require_api_mode()
         detail = await self._get_json(
             f"/api/attachments/{attachment_id}",
             entity=f"attachment {attachment_id}",
@@ -321,10 +384,37 @@ class BookStackClient:
         return raw_bytes, mime_type, file_name
 
     async def download_image(self, image_url: str) -> tuple[bytes, str]:
-        """Fetch a BookStack /uploads/... image using the same Authorization header.
+        """Fetch a BookStack image.
 
-        Returns (bytes, mime_type).  On 404 returns (b"", "") as a soft miss.
+        The authenticated mode uses the REST client's Authorization header.
+        Guest polling requests the public upload directly, requires the exact
+        URL to answer 200 without a redirect, and requires image bytes.
+
+        Returns (bytes, mime_type).  On 404 the authenticated mode returns
+        (b"", "") as a soft miss.
         """
+        if self._guest:
+            try:
+                admitted_url = public_upload_image_url(
+                    Origin.of(self._base_url), self._base_url, image_url
+                )
+                if admitted_url is None:
+                    raise BookStackError("BookStack guest image is outside public uploads")
+                image_url = admitted_url
+                response = await self._guest_get(image_url, accept="*/*")
+            except DownloadPolicyError as exc:
+                raise BookStackError(
+                    f"BookStack public image download {image_url} refused: {exc}"
+                ) from exc
+            self._require_public_success(response, image_url)
+            mime_type = response.headers.get("content-type", "").split(";")[0].strip()
+            if not response.content:
+                raise BookStackError(f"BookStack public image {image_url} returned no bytes")
+            if not mime_type.startswith("image/"):
+                raise BookStackError(
+                    f"BookStack public image {image_url} answered with {mime_type or 'no type'}"
+                )
+            return response.content, mime_type
         try:
             response = await self._download(image_url)
         except DownloadPolicyError as exc:
@@ -340,6 +430,130 @@ class BookStackClient:
         content_type = response.headers.get("content-type", "")
         mime_type = content_type.split(";")[0].strip() or "application/octet-stream"
         return response.content, mime_type
+
+    # --- Public HTML mode -------------------------------------------------
+    #
+    # Guest polling never calls /api and never sends Authorization. Every
+    # request goes through the same throttle and same-origin policy as the
+    # authenticated downloads, so an advertised link cannot hand the client
+    # to another host.
+
+    async def list_public_books(self) -> AsyncIterator[PublicBookLink]:
+        self._require_guest_mode()
+        page = 1
+        seen_previous: set[str] = set()
+        while True:
+            reference = "/books" if page == 1 else f"/books?page={page}"
+            response = await self._guest_get(reference)
+            if response.status_code == 404:
+                raise BookStackError(f"BookStack public catalogue {reference} not found")
+            self._require_public_success(response, reference, content_type="text/html")
+            catalog = parse_public_book_catalog(
+                response.text, base_url=self._base_url, current_page=page
+            )
+            repeated = seen_previous.intersection(book.path for book in catalog.books)
+            if repeated:
+                raise BookStackError(
+                    "BookStack public catalogue pagination repeated book(s): "
+                    + ", ".join(sorted(repeated))
+                )
+            if page > 1 and not catalog.books:
+                raise BookStackError(
+                    f"BookStack public catalogue page {page} was empty before pagination ended"
+                )
+            for book in catalog.books:
+                seen_previous.add(book.path)
+                yield book
+            if catalog.next_page is None:
+                return
+            page = catalog.next_page
+
+    async def get_public_book(self, path: str, *, book_slug: str) -> PublicBookToc:
+        self._require_guest_mode()
+        response = await self._guest_get(path)
+        if response.status_code >= 400:
+            raise BookStackError(
+                f"BookStack public book {book_slug!r} → {response.status_code}: "
+                f"{response.text[:400]}"
+            )
+        self._require_public_success(response, path, content_type="text/html")
+        return parse_public_book_toc(response.text, base_url=self._base_url, book_slug=book_slug)
+
+    async def get_public_page(self, path: str, *, expected_page_id: int) -> PublicPageDocument:
+        self._require_guest_mode()
+        response = await self._guest_get(path)
+        if response.status_code == 404:
+            raise BookStackPageNotFoundError(f"BookStack public page at {path} not found")
+        if response.status_code >= 400:
+            raise BookStackError(
+                f"BookStack public page {path} → {response.status_code}: {response.text[:400]}"
+            )
+        self._require_public_success(response, path, content_type="text/html")
+        return parse_public_page(
+            response.text, page_url=str(response.request.url), expected_page_id=expected_page_id
+        )
+
+    async def get_public_attachment(self, path: str) -> tuple[bytes, str, str]:
+        self._require_guest_mode()
+        response = await self._guest_get(path, accept="*/*")
+        if response.status_code >= 400:
+            raise BookStackError(
+                f"BookStack public attachment {path} → {response.status_code}: "
+                f"{response.text[:400]}"
+            )
+        self._require_public_success(response, path)
+        file_name = _attachment_disposition_name(response)
+        if file_name is None:
+            raise BookStackError(
+                f"BookStack public attachment {path} has no attachment disposition"
+            )
+        if not response.content:
+            raise BookStackError(f"BookStack public attachment {path} returned no bytes")
+        if _looks_like_html(response):
+            raise BookStackError(
+                f"BookStack public attachment {path} answered with HTML instead of a file"
+            )
+        mime_type = response.headers.get("content-type", "").split(";")[0].strip()
+        if not mime_type or mime_type == "application/octet-stream":
+            mime_type = mimetypes.guess_type(file_name)[0] or "application/octet-stream"
+        return response.content, mime_type, file_name
+
+    def _require_public_success(
+        self,
+        response: httpx.Response,
+        reference: str,
+        *,
+        content_type: str | None = None,
+    ) -> None:
+        if response.status_code != 200:
+            raise BookStackError(
+                f"BookStack public {reference} → {response.status_code}: {response.text[:400]}"
+            )
+        expected = str(self._client.build_request("GET", reference).url)
+        actual = str(response.request.url)
+        if actual != expected:
+            raise BookStackError(
+                f"BookStack public {reference} answered from {actual} instead of {expected}"
+            )
+        if content_type is not None:
+            response_type = response.headers.get("content-type", "").lower()
+            if content_type not in response_type:
+                raise BookStackError(
+                    f"BookStack public {reference} answered with content type "
+                    f"{response_type or '<missing>'}"
+                )
+
+    async def _guest_get(self, reference: str, *, accept: str = "text/html") -> httpx.Response:
+        async def send(target: str) -> httpx.Response:
+            return await self._request("GET", target, accept=accept, follow_redirects=False)
+
+        return await fetch_within_origin(
+            self._client,
+            self._base_url,
+            reference,
+            send=send,
+            follow_redirects=False,
+        )
 
     async def _download(self, url: str) -> httpx.Response:
         """GET a URL taken from source data, held to the BookStack origin.

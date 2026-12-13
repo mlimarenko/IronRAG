@@ -1,9 +1,10 @@
 //! Neutral protocol fixtures: mock judgments prove validation, not semantic truth.
 
 use ironrag_contracts::assistant::semantic_verification::{
-    SemanticClaimSupport, SemanticCompleteness, SemanticEvidenceScope, SemanticFailureCode,
-    SemanticNotRunReason, SemanticPreparationLimit, SemanticResponseClassification,
-    SemanticSourceLocator, SemanticVerificationOutcome,
+    SemanticAssessment, SemanticClaimSupport, SemanticCompleteness, SemanticEvidenceLink,
+    SemanticEvidenceScope, SemanticFailureCode, SemanticNotRunReason, SemanticPreparationLimit,
+    SemanticResponseClassification, SemanticSourceLocator, SemanticUnitVerdict,
+    SemanticVerificationOutcome,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -171,6 +172,16 @@ fn sentence_level_units_isolate_each_assertion() -> TestResult {
     assert_eq!(input.units().len(), 3);
     assert_eq!(input.units().iter().map(|unit| unit.text.as_str()).collect::<String>(), answer);
     assert!(input.units()[2].text.contains("distributed memory"));
+    Ok(())
+}
+
+#[test]
+fn decimal_measurements_do_not_create_orphan_answer_units() -> TestResult {
+    let answer = "Живая проверка заняла 28.6 с. Предел остался 120 с.";
+    let input = prepared(answer)?;
+    assert_eq!(input.units().len(), 2);
+    assert!(input.units()[0].text.contains("28.6 с"));
+    assert!(input.units().iter().all(|unit| !unit.text.trim_start().starts_with("6 ")));
     Ok(())
 }
 
@@ -522,6 +533,66 @@ fn correct_bounded_abstention_needs_complete_scope_and_does_not_verify_missing_f
         SemanticResponseClassification::CorrectSourceBoundedAbstention
     );
     assert_eq!(assessment.completeness, SemanticCompleteness::Undetermined);
+
+    // The provider can label this exact shape as a factual answer. Strict
+    // visibility would then replace a fully supported body with a refusal, so
+    // the server owns the classification the contract already prescribes.
+    let mut mislabelled = excerpt_abstention.clone();
+    mislabelled["responseClassification"] = json!("factual_answer");
+    let report = parse(&excerpt, &mislabelled)?;
+    let SemanticVerificationOutcome::Completed { assessment } = report.outcome else {
+        return Err("expected completed".into());
+    };
+    assert_eq!(
+        assessment.response_classification,
+        SemanticResponseClassification::CorrectSourceBoundedAbstention
+    );
+
+    // A whole-document source keeps the factual label: completeness may be
+    // undetermined there without turning the answer into an excerpt abstention.
+    let mut complete_document = response(&full);
+    complete_document["completeness"] = json!("undetermined");
+    complete_document["units"][0]["assertsDocumentAbsence"] = json!(false);
+    let report = parse(&full, &complete_document)?;
+    let SemanticVerificationOutcome::Completed { assessment } = report.outcome else {
+        return Err("expected completed".into());
+    };
+    assert_eq!(assessment.response_classification, SemanticResponseClassification::FactualAnswer);
+    Ok(())
+}
+
+#[test]
+fn recorded_validation_keeps_the_stored_factual_label() -> TestResult {
+    let input = prepare("Q", "A candidate answer.", vec![source("A neutral excerpt.")])?;
+    let passage = &input.passages()[0];
+    let quote = input.sources()[0]
+        .text
+        .get(passage.span.start..passage.span.end)
+        .ok_or("passage span outside source")?
+        .to_owned();
+    let mut assessment = SemanticAssessment {
+        claim_support: SemanticClaimSupport::Supported,
+        units: input
+            .units()
+            .iter()
+            .map(|unit| SemanticUnitVerdict {
+                word_count_claims: Vec::new(),
+                unit_id: unit.unit_id.clone(),
+                support: SemanticClaimSupport::Supported,
+                asserts_document_absence: false,
+                evidence: vec![SemanticEvidenceLink {
+                    source_id: passage.source_id.clone(),
+                    quote: quote.clone(),
+                    span: passage.span.clone(),
+                }],
+            })
+            .collect(),
+        missing_caveats: Vec::new(),
+        completeness: SemanticCompleteness::Undetermined,
+        response_classification: SemanticResponseClassification::FactualAnswer,
+    };
+    input.validate_assessment(&mut assessment)?;
+    assert_eq!(assessment.response_classification, SemanticResponseClassification::FactualAnswer);
     Ok(())
 }
 
@@ -1086,7 +1157,7 @@ fn preparation_failure_reports_map_every_error_without_semantic_success() {
         assert_eq!(report.outcome, expected);
         assert_eq!(report.question_sha256, preparation::sha256(question.as_bytes()));
         assert_eq!(report.checked_answer_sha256, preparation::sha256(answer.as_bytes()));
-        assert_eq!(report.evidence_manifest_sha256, preparation::manifest_sha256(&[]));
+        assert_eq!(report.evidence_manifest_sha256, preparation::manifest_sha256(&[], &[]));
         assert!(report.answer_units.is_empty());
         assert!(report.sources.is_empty());
         assert_eq!(report.provider_call_id, None);
@@ -1124,7 +1195,7 @@ fn preparation_failure_reports_do_not_retain_oversized_answers_or_invalid_source
         report.outcome,
         SemanticVerificationOutcome::Failed { code: SemanticFailureCode::InvalidProvenance }
     );
-    assert_eq!(report.evidence_manifest_sha256, preparation::manifest_sha256(&[]));
+    assert_eq!(report.evidence_manifest_sha256, preparation::manifest_sha256(&[], &[]));
     assert!(report.answer_units.is_empty());
     assert!(report.sources.is_empty());
     assert_eq!(report.provider_call_id, None);

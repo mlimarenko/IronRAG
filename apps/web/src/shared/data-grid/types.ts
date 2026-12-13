@@ -1,4 +1,4 @@
-import type { Dispatch, ReactNode, SetStateAction } from 'react'
+import type { Dispatch, ReactNode, Ref, SetStateAction } from 'react'
 
 /**
  * A value a grid column can sort, filter and search on. Dates travel as the
@@ -65,7 +65,6 @@ export interface GridColumn<Row> {
 export interface GridServiceColumn<Row> {
   id: string
   label: string
-  header?: ReactNode
   cell: (row: Row) => ReactNode
   align?: 'start' | 'end'
 }
@@ -75,8 +74,6 @@ export interface GridFacetOption {
   value: GridValue
   /** The row's display text for this value; empty for the null bucket. */
   label: string
-  /** Exact raw value for a hover title when the label is a formatted one. */
-  title?: string
   count: number
 }
 
@@ -109,14 +106,22 @@ export interface GridServerFacets {
   onLoadMore: (columnId: string) => void
 }
 
-/** Cursor pagination of a remote list. There is no page number or page count. */
-interface GridRemotePagination {
+/** Only the visible range and available moves are known for a cursor page. */
+export interface GridNavigation {
   canPrevious: boolean
   canNext: boolean
   onPrevious: () => void
   onNext: () => void
   /** The rows in view, e.g. `{ from: 1, to: 50 }`; null when nothing is shown. */
   shown: { from: number; to: number } | null
+  /**
+   * The 1-based page in view and the numbers this cursor chain can open
+   * directly. Both stay absent when the server supplied no total: an unknown
+   * total cannot state a page or a count the chain has not proven.
+   */
+  page?: number
+  pageTargets?: readonly number[]
+  onPage?: (page: number) => void
 }
 
 interface GridSelectionShared<Row> {
@@ -154,7 +159,7 @@ type DataGridMode =
       /** Static server facets. Prefer `serverFacets` for lazy, searchable menus. */
       facets?: GridFacets
       serverFacets?: GridServerFacets
-      pagination?: GridRemotePagination
+      pagination?: GridNavigation
     }
 
 export type DataGridProps<Row> = {
@@ -164,13 +169,16 @@ export type DataGridProps<Row> = {
   columns: GridColumn<Row>[]
   serviceColumns?: GridServiceColumn<Row>[]
   selection?: GridSelection<Row>
+  /** Opens the row's details without changing its checkbox selection. */
+  onOpenRow?: (row: Row) => void
   state: GridState
   onStateChange: Dispatch<SetStateAction<GridState>>
   /** Accessible name of the `<table>`; every screen states what it lists. */
   ariaLabel: string
-  searchLabel?: string
-  searchPlaceholder?: string
+  searchPlaceholder: string
+  searchRef?: Ref<HTMLInputElement>
   emptyText: string
+  emptyDescription?: string
   noMatchText: string
   errorText?: string
   onRetry?: () => void

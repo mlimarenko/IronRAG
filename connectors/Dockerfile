@@ -12,25 +12,29 @@
 # and nothing to stage.
 
 # Build the virtualenv on musl, in the same pinned base all targets run.
-FROM python@sha256:1b668429b3511ab407d8e00648891631b0b1a4d7e15e3ca70f38ab5b91ad4ab4 AS runtime-base
+FROM python:3.13-alpine AS runtime-base
 
 ARG APP_VERSION
-# `apk upgrade` is what ships patched musl and zlib: the pinned base digest
-# predates the published fixes, so the scan reports them until this runs.
+# Connector builds run on runners with Alpine/PyPI egress; upgrade Alpine base
+# packages to pick up security fixes (busybox, openssl) while keeping the pinned
+# Python 3.13 base tag.
 RUN if [ -z "$(printf '%s' "${APP_VERSION}" | tr -d '[:space:]')" ]; then \
         echo "APP_VERSION is blank: this image would report an unidentifiable build at /health." >&2; \
         echo "Pass the release tag, for example --build-arg APP_VERSION=v0.6.0." >&2; \
         exit 1; \
     fi \
-    && apk upgrade --no-cache \
-    && apk add --no-cache ca-certificates curl
+    && apk upgrade --no-cache
 
-COPY --from=ghcr.io/astral-sh/uv:0.9.22 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.14 /uv /usr/local/bin/uv
 
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 COPY src/ ./src/
-RUN uv sync --frozen --no-dev --no-editable
+RUN uv sync --frozen --no-dev --no-editable \
+    && rm -rf /usr/local/bin/uv /usr/local/bin/pip* \
+        /usr/local/lib/python3.13/ensurepip \
+        /usr/local/lib/python3.13/site-packages/pip* \
+        /usr/local/lib/python3.13/site-packages/setuptools*
 
 ENV PATH=/app/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
@@ -56,7 +60,7 @@ VOLUME ["/var/lib/ironrag-connector"]
 EXPOSE 8088
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:${PORT}/health || exit 1
+    CMD wget -q -O /dev/null http://127.0.0.1:${PORT}/health || exit 1
 
 # Only the git source needs the git CLI and HTTPS/SSH remote support.
 FROM runtime-base AS vcs-base

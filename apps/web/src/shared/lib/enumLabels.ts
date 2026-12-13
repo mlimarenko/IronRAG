@@ -325,6 +325,8 @@ export function healthStatusLabel(status: string, t: TFunction): string {
 }
 
 const SYSTEM_DETAIL_KEYS: Record<string, string> = {
+  postgres: 'admin.enumLabels.systemDetail.postgres',
+  local: 'admin.enumLabels.systemDetail.local',
   bundled: 'admin.enumLabels.systemDetail.bundled',
   external: 'admin.enumLabels.systemDetail.external',
   disabled: 'admin.enumLabels.systemDetail.disabled',
@@ -426,6 +428,7 @@ export function validationStateLabel(state: string, t: TFunction): string {
 }
 
 const TOKEN_KIND_KEYS: Record<string, string> = {
+  system: 'admin.enumLabels.tokenKind.system',
   session: 'admin.enumLabels.tokenKind.session',
   user: 'admin.enumLabels.tokenKind.user',
   api_token: 'admin.enumLabels.tokenKind.apiToken',

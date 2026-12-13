@@ -1,3 +1,6 @@
+import type { ContentDocumentDetailResponse } from '@/shared/api/generated'
+import { getDocumentSourceFormat } from '../../model/documentAdapter'
+
 export type EditorSurfaceMode = 'prose' | 'table' | 'code' | 'raw_text'
 
 type ResolveEditorSurfaceModeOptions = {
@@ -14,6 +17,11 @@ const CODE_SOURCE_FORMATS = new Set([
   'js',
   'jsx',
   'json',
+  'jsonl',
+  'ndjson',
+  'xml',
+  'html',
+  'htm',
   'py',
   'go',
   'java',
@@ -34,20 +42,14 @@ const CODE_SOURCE_FORMATS = new Set([
   'yml',
   'toml',
 ])
-const RASTER_IMAGE_SOURCE_FORMATS = new Set([
-  'png',
-  'jpg',
-  'jpeg',
-  'gif',
-  'bmp',
-  'webp',
-  'svg',
-  'tif',
-  'tiff',
-  'heic',
-  'heif',
+const EDITABLE_TEXT_FORMATS = new Set([
+  ...PLAIN_TEXT_SOURCE_FORMATS,
+  ...CODE_SOURCE_FORMATS,
+  'md',
+  'markdown',
+  'csv',
+  'tsv',
 ])
-const NON_EDITABLE_SOURCE_FORMATS = new Set(['pdf', ...RASTER_IMAGE_SOURCE_FORMATS])
 const MIME_SOURCE_FORMATS = new Map<string, string>([
   ['application/pdf', 'pdf'],
   ['application/json', 'json'],
@@ -95,67 +97,66 @@ function isTableLikeSourceFormat(sourceFormat?: string): boolean {
   return normalized ? TABLE_SOURCE_FORMATS.has(normalized) : false
 }
 
-export function isCodeLikeSourceFormat(sourceFormat?: string): boolean {
+function isCodeLikeSourceFormat(sourceFormat?: string): boolean {
   const normalized = normalizeSourceFormat(sourceFormat)
   return normalized ? CODE_SOURCE_FORMATS.has(normalized) : false
 }
 
-export function isPlainTextSourceFormat(sourceFormat?: string): boolean {
-  const normalized = normalizeSourceFormat(sourceFormat)
-  return normalized ? PLAIN_TEXT_SOURCE_FORMATS.has(normalized) : false
+export function editableRevision(detail: ContentDocumentDetailResponse | null) {
+  if (!detail) return null
+  const revision = detail.activeRevision
+  if (
+    !revision?.id ||
+    detail.document.document_state !== 'active' ||
+    detail.document.id !== revision.document_id ||
+    detail.document.library_id !== revision.library_id ||
+    detail.document.workspace_id !== revision.workspace_id ||
+    detail.head?.readable_revision_id !== revision.id ||
+    detail.head.document_id !== revision.document_id ||
+    detail.head.visibility_intent_id
+  )
+    return null
+  return revision
 }
 
-export function isEditorEditableSourceFormat(sourceFormat?: string): boolean {
-  const normalized = normalizeSourceFormat(sourceFormat)
-  return normalized ? !NON_EDITABLE_SOURCE_FORMATS.has(normalized) : true
-}
+// A rendered Markdown preview is not a replacement for the original file.
+export function editableSource(detail: ContentDocumentDetailResponse | null) {
+  if (!detail) return null
+  const revision = editableRevision(detail)
+  const { fileName, sourceAccess: access } = detail
+  if (
+    !revision ||
+    !fileName?.trim() ||
+    detail.webPageProvenance ||
+    !['upload', 'replace', 'append', 'edit'].includes(revision.content_source_kind) ||
+    !revision.storage_key?.trim() ||
+    access?.kind !== 'stored_document' ||
+    access.href !== `/v1/content/documents/${revision.document_id}/source?revisionId=${revision.id}`
+  )
+    return null
 
-export function codeLanguageForSourceFormat(sourceFormat?: string): string | undefined {
-  const normalized = normalizeSourceFormat(sourceFormat)
-  if (!normalized) {
-    return undefined
-  }
+  const mime = revision.mime_type.split(';')[0]?.trim().toLowerCase() ?? ''
+  const format = getDocumentSourceFormat({ fileName, fileType: mime })
+  if (
+    !EDITABLE_TEXT_FORMATS.has(format) ||
+    !(
+      mime.startsWith('text/') ||
+      mime === 'application/octet-stream' ||
+      EDITABLE_TEXT_FORMATS.has(MIME_SOURCE_FORMATS.get(mime) ?? '')
+    )
+  )
+    return null
 
-  switch (normalized) {
-    case 'rs':
-      return 'rust'
-    case 'py':
-      return 'python'
-    case 'rb':
-      return 'ruby'
-    case 'yml':
-      return 'yaml'
-    case 'sh':
-    case 'bash':
-    case 'zsh':
-      return 'bash'
-    case 'js':
-    case 'jsx':
-    case 'ts':
-    case 'tsx':
-    case 'json':
-    case 'go':
-    case 'java':
-    case 'c':
-    case 'cc':
-    case 'cpp':
-    case 'cxx':
-    case 'h':
-    case 'hpp':
-    case 'cs':
-    case 'php':
-    case 'sql':
-    case 'toml':
-      return normalized
-    default:
-      return undefined
-  }
+  return { fileName, revision, href: access.href }
 }
 
 export function resolveEditorSurfaceMode({
   markdown,
   sourceFormat,
 }: ResolveEditorSurfaceModeOptions): EditorSurfaceMode {
+  if (PLAIN_TEXT_SOURCE_FORMATS.has(normalizeSourceFormat(sourceFormat) ?? '')) {
+    return 'raw_text'
+  }
   if (isTableLikeSourceFormat(sourceFormat)) {
     return 'table'
   }

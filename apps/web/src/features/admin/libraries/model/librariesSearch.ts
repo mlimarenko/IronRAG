@@ -5,6 +5,7 @@ import type {
   AdminLibraryFacetColumn,
   AdminLibrarySearchHints,
 } from '@/shared/api/generated'
+import { unpricedCallsLabelForms } from '@/shared/format'
 import { libraryLifecycleStateLabel } from '@/shared/lib/enumLabels'
 import type { Locale } from '@/shared/types'
 
@@ -157,30 +158,32 @@ function deriveNumberHint(term: string, locale: string): number | null {
  * fragment. The fragment is matched in the same direction as the enum labels:
  * the displayed label must *contain* what the operator typed, so `unpriced` and
  * `unpriced calls` are genuine fragments while `notes about unpriced calls` is
- * not. `allowCountOnly` admits the separator form's `<count>` prefix, which the
- * formatter always prints before the label.
+ * not. The label vocabulary is the shared plural form's own noun phrases, so
+ * every grammatical number it prints stays searchable. `allowCountOnly` admits
+ * the separator form's `<count>` prefix, which the formatter always prints
+ * before the label.
  */
 function parseLabelTail(
   text: string,
-  labelLower: string,
+  labelForms: readonly string[],
   locale: Locale,
   allowCountOnly: boolean,
 ): { count: number | null } | null {
   const rest = text.trim()
   if (rest === '') return allowCountOnly ? { count: null } : null
-  const withLabel = /^(\d+)\s+(\S.*)$/u.exec(rest)
-  if (withLabel) {
-    const numeric = Number(withLabel[1])
-    if (!Number.isSafeInteger(numeric) || numeric < 0) return null
-    const fragment = withLabel[2]!.trim()
-    return labelLower.includes(fragment.toLocaleLowerCase(locale)) ? { count: numeric } : null
-  }
-  if (/^\d+$/u.test(rest)) {
-    if (!allowCountOnly) return null
-    const numeric = Number(rest)
-    return Number.isSafeInteger(numeric) && numeric >= 0 ? { count: numeric } : null
-  }
-  return labelLower.includes(rest.toLocaleLowerCase(locale)) ? { count: null } : null
+  const matchesLabel = (fragment: string) =>
+    labelForms.some((label) => label.includes(fragment.toLocaleLowerCase(locale)))
+  if (!/^\d/u.test(rest)) return matchesLabel(rest) ? { count: null } : null
+  const { group } = localeSeparators(locale)
+  const separator = /\s/u.test(group)
+    ? '[ \\u00a0\\u202f\\u2009]'
+    : group.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const match = new RegExp(`^(\\d{1,3}(?:${separator}\\d{3})+|\\d+)(?:\\s+(\\S.*))?$`, 'u').exec(
+    rest,
+  )
+  if (!match || (match[2] ? !matchesLabel(match[2]) : !allowCountOnly)) return null
+  const count = deriveNumberHint(match[1]!, locale)
+  return count === null ? null : { count }
 }
 
 /** The cost constraint a `<marker?> <amount> · <count?> <label?>` partial names. */
@@ -198,13 +201,13 @@ function derivePartialCost(
 /** A leading partial marker can stand alone or qualify an amount or label tail. */
 function deriveMarkedCost(
   rest: string,
-  labelLower: string,
+  labelForms: readonly string[],
   locale: Locale,
 ): AdminLibraryCostSearch | null {
   if (rest === '') return { coverage: 'partial' }
   const expression = parseAmountExpression(rest, locale)
   if (expression) return derivePartialCost(expression, null)
-  const tail = parseLabelTail(rest, labelLower, locale, false)
+  const tail = parseLabelTail(rest, labelForms, locale, false)
   return tail ? derivePartialCost(null, tail) : null
 }
 
@@ -250,7 +253,7 @@ function deriveCostHints(
 ): AdminLibraryCostSearch | null {
   const trimmed = term.trim()
   if (!trimmed) return null
-  const labelLower = t('documents.unpriced').toLocaleLowerCase(locale)
+  const labelForms = unpricedCallsLabelForms(t, locale)
   const startsWithMarker = trimmed.startsWith(PARTIAL_MARKER)
   const hasMarker = trimmed.includes(PARTIAL_MARKER)
   const segments = trimmed.split(FIELD_SEPARATOR)
@@ -263,18 +266,18 @@ function deriveCostHints(
     const left = segments[0]!.trim().replace(PARTIAL_MARKER, ' ').trim()
     const expression = parseAmountExpression(left, locale)
     if (!expression) return null
-    const tail = parseLabelTail(segments[1]!, labelLower, locale, true)
+    const tail = parseLabelTail(segments[1]!, labelForms, locale, true)
     if (!tail) return null
     return derivePartialCost(expression, tail)
   }
 
   if (startsWithMarker) {
-    return deriveMarkedCost(trimmed.slice(PARTIAL_MARKER.length).trim(), labelLower, locale)
+    return deriveMarkedCost(trimmed.slice(PARTIAL_MARKER.length).trim(), labelForms, locale)
   }
 
   // No marker: the term is either a genuine unpriced-label fragment (optionally
   // led by the printed count) or a complete-form amount expression.
-  const labelTail = parseLabelTail(trimmed, labelLower, locale, false)
+  const labelTail = parseLabelTail(trimmed, labelForms, locale, false)
   if (labelTail) return derivePartialCost(null, labelTail)
 
   return deriveAmountCost(parseAmountExpression(trimmed, locale))
@@ -304,7 +307,6 @@ function matchingLifecycle(needle: string, locale: Locale, t: TFunction): string
   )
 }
 
-/** Count columns share integer parsing; only documents and calls can be unavailable. */
 function deriveCountFacetSearch(
   column: 'documents' | 'calls' | 'queue',
   search: string,
@@ -315,7 +317,7 @@ function deriveCountFacetSearch(
   const hints: AdminLibrarySearchHints = {}
   if (number !== null) hints.numbers = [number]
   if (
-    column !== 'queue' &&
+    column === 'calls' &&
     labelMatches(search.toLocaleLowerCase(locale), locale, NOT_AVAILABLE_LABEL_KEYS, t)
   ) {
     hints.unavailable = true
@@ -323,16 +325,7 @@ function deriveCountFacetSearch(
   return Object.keys(hints).length > 0 ? hints : null
 }
 
-/**
- * One whole-table search derived once for the server: the raw term over the
- * text columns, an Intl-derived canonical number spelling, and the typed hints
- * whose displayed value the term spells — the numbers a documents/queue/calls
- * label formats, the typed cost constraints a cost label carries, whether the
- * term names the unavailable label the blocked columns show, and the readiness /
- * lifecycle values whose localized label contains it. No handwritten language
- * keyword dictionary is involved: every label comes from the page's own label
- * formatter and every separator/symbol from `Intl`.
- */
+/** Keep the raw term for text columns and translate localized labels into typed server filters. */
 export function deriveLibrarySearch(
   raw: string,
   locale: Locale,
@@ -361,14 +354,7 @@ export function deriveLibrarySearch(
   }
 }
 
-/**
- * The typed hints one facet column's own menu search derives, scoped to exactly
- * that column: `cost` carries typed cost constraints and the cost-unknown
- * bucket, `documents`/`calls` carry numbers and their not-available bucket,
- * `queue` carries numbers, `readiness` carries booleans, `lifecycle` carries
- * states, and `library`/`workspace` are text-only. Independently derived from
- * the column's raw term, never a copy of the whole-table hints.
- */
+/** Only the cost and call count menus can match unavailable values. */
 export function deriveLibraryFacetSearch(
   column: AdminLibraryFacetColumn,
   raw: string,

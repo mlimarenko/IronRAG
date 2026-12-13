@@ -1,10 +1,8 @@
 use super::*;
 
-/// Return a typed empty/ready preflight for the exact active profile and fail
-/// closed for every partial or mixed inventory. An actually empty library is
-/// healthy and skips provider embedding plus ANN. A same-model or
-/// same-dimension lane is intentionally not a fallback: operators must rebuild
-/// before semantic lookup resumes.
+/// Prove the exact profile over the published vector channel. Current text
+/// whose vectors are not published is not part of this inventory; a gap or
+/// mixed dimensions in the published channel still fail closed.
 pub(crate) async fn ensure_library_embedding_profile_indexed(
     state: &AppState,
     library_id: Uuid,
@@ -88,35 +86,36 @@ async fn resolve_embedding_profile_index_state(
         state,
         library_id,
         embedding_profile_key,
+        ChunkVectorInventoryScope::Published,
     )
     .await?;
     validate_index_state_against_generation(library_id, version, index_state)
 }
 
-/// Maintenance-only exact proof before revision readiness is promoted. Query
-/// paths must use the generation-fenced cached wrapper above.
+/// The rebuild verifies its full current text inventory before marking the
+/// vector channel ready. Query preflight uses the cached published scope.
 pub(crate) async fn inspect_library_embedding_profile_indexed_uncached(
     state: &AppState,
     library_id: Uuid,
     embedding_profile_key: &str,
+    scope: ChunkVectorInventoryScope,
 ) -> AnyhowResult<EmbeddingProfileIndexState> {
-    let (inventory, expected_chunk_count) = tokio::try_join!(
-        state.search_store.inspect_chunk_vector_profile(
+    let inventory = state
+        .search_store
+        .inspect_chunk_vector_profile(
             library_id,
             embedding_profile_key,
             KNOWLEDGE_CHUNK_VECTOR_KIND,
-        ),
-        state.document_store.count_active_chunks_by_library(library_id),
-    )
-    .with_context(|| {
-        format!(
-            "failed to inspect exact embedding-profile vector inventory for library {library_id}"
+            scope,
         )
-    })?;
+        .await
+        .with_context(|| {
+            format!("failed to inspect exact embedding-profile vector inventory for library {library_id}")
+        })?;
     validate_embedding_profile_inventory(
         library_id,
         &inventory.dimensions,
-        expected_chunk_count,
+        inventory.expected_chunk_count,
         inventory.active_vector_count,
     )
 }

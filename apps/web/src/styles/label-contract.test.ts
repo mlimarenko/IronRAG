@@ -15,7 +15,7 @@ function styles(file: string): string {
 /** The declaration block of an exact selector, with no nested braces in these rules. */
 function ruleBody(css: string, selector: string): string {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-  const match = new RegExp(`${escaped}\\s*\\{`, 'u').exec(css)
+  const match = new RegExp(`^${escaped}\\s*\\{`, 'mu').exec(css)
   if (!match) throw new Error(`selector not found: ${selector}`)
   const start = match.index + match[0].length - 1
   const end = css.indexOf('}', start)
@@ -27,11 +27,6 @@ const rows: Array<{
   selector: string
   declarations: Record<string, string | null>
 }> = [
-  {
-    file: 'data-grid.css',
-    selector: '.data-grid__scroll',
-    declarations: { position: 'relative', 'overflow-x': 'auto' },
-  },
   // The badge may shrink so the label below can ellipsize at all.
   {
     file: 'components.css',
@@ -50,56 +45,50 @@ const rows: Array<{
     selector: '.node-metrics strong',
     declarations: { overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' },
   },
-  // The merged sibling fixes, guarded here because they had no test.
   {
     file: 'admin.css',
     selector: '.token-reveal code',
-    declarations: { overflow: 'hidden', 'overflow-wrap': 'anywhere' },
+    declarations: { 'overflow-wrap': 'anywhere', overflow: null, 'white-space': null },
   },
   {
     file: 'admin.css',
     selector: '.mcp-endpoints code',
-    declarations: { overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' },
+    declarations: { 'overflow-wrap': 'anywhere', overflow: null, 'white-space': null },
+  },
+  {
+    file: 'components.css',
+    selector: '.settings-row__identity,\n.settings-row__summary,\n.settings-row__details',
+    declarations: { 'min-width': '0', 'overflow-wrap': 'anywhere' },
+  },
+  {
+    file: 'components.css',
+    selector: '.settings-row__toggle',
+    declarations: { 'max-width': '100%', 'white-space': null },
+  },
+  {
+    file: 'components.css',
+    selector: '.settings-row__actions',
+    declarations: { 'min-width': '0', 'flex-wrap': 'wrap' },
   },
   {
     file: 'admin.css',
-    selector: '.client-configs summary,\n.system-prompt-header',
-    declarations: { 'flex-wrap': 'wrap', 'overflow-wrap': 'anywhere' },
+    selector: '.model-picker-field__name strong',
+    declarations: {
+      'min-width': '0',
+      overflow: 'hidden',
+      'text-overflow': 'ellipsis',
+      'white-space': 'nowrap',
+    },
   },
   {
     file: 'admin.css',
-    selector: '.client-configs summary .button,\n.system-prompt-header .button',
-    declarations: { 'min-width': '0', 'max-width': '100%', 'white-space': 'normal' },
-  },
-  {
-    file: 'admin.css',
-    selector: '.model-picker-field__mark',
-    declarations: { 'min-width': '0', overflow: 'hidden', 'text-overflow': 'ellipsis' },
+    selector: '.model-picker-field__selection .model-picker-field__name strong',
+    declarations: { overflow: 'visible', 'white-space': 'normal', 'overflow-wrap': 'anywhere' },
   },
   {
     file: 'data-grid.css',
-    selector: '.data-grid__head-label',
-    declarations: { 'min-width': '0', overflow: 'hidden', 'text-overflow': 'ellipsis' },
-  },
-  {
-    file: 'data-grid.css',
-    selector: '.data-grid__filter-label',
-    declarations: { 'min-width': '0', overflow: 'hidden', 'text-overflow': 'ellipsis' },
-  },
-  {
-    file: 'data-grid.css',
-    selector: '.data-grid__chip-label',
-    declarations: { 'min-width': '0', overflow: 'hidden', 'text-overflow': 'ellipsis' },
-  },
-  {
-    file: 'documents.css',
-    selector: '.page-size-select',
-    declarations: { 'min-width': '0' },
-  },
-  {
-    file: 'documents.css',
-    selector: '.page-size-select > span',
-    declarations: { overflow: 'hidden', 'text-overflow': 'ellipsis' },
+    selector: '.data-grid__page-size',
+    declarations: { 'min-inline-size': '0', 'overflow-wrap': 'anywhere' },
   },
   {
     file: 'graph.css',

@@ -366,7 +366,7 @@ async fn replace_chunks_with_projection_in_transaction(
             "select document_id, workspace_id, library_id
              from content_revision
              where id = $1
-             for update",
+             for no key update",
         )
         .bind(revision_id)
         .fetch_optional(&mut **transaction)

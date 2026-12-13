@@ -1,8 +1,19 @@
 # syntax=docker/dockerfile:1.7
 
+# ── Stage 0: canonical manifest inputs ─────────────────────────────────
+# BuildKit keys a COPY layer on the source file mode. The k8s checkout runs
+# with umask 0000 (0666) and the external runner with 0644, so the raw
+# context produced two seed layers for identical bytes and the dependency
+# cache alternated between them on every runner change. Pin the modes here;
+# the builder keys on this stage's output instead of the checkout.
+FROM scratch AS build-inputs
+COPY --chmod=0644 Cargo.toml Cargo.lock rust-toolchain.toml /workspace/
+COPY --chmod=0644 apps/api/Cargo.toml /workspace/apps/api/Cargo.toml
+COPY --chmod=0644 crates/contracts/Cargo.toml /workspace/crates/contracts/Cargo.toml
+
 # ── Stage 1: Rust builder ──────────────────────────────────────────────
 # rust:1.100.0-bookworm
-FROM rust@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
+FROM rust:1.100.0-bookworm AS builder
 WORKDIR /workspace
 
 # Wild 0.9.0 linker for fast native-speed dockerfile builds (~2x mold on incremental link).
@@ -47,18 +58,18 @@ RUN test "$(rustc --version | awk '{print $2}')" = "1.100.0"
 
 # BuildKit cache mounts live in the job container and start empty on every
 # fresh CI worker, so compiled third-party crates must be a real layer the
-# registry cache can import. Only manifests, the lock and the toolchain key it:
-# the external crates are compiled against stubs of the workspace targets, and
-# the stubs are replaced by real source below and cleaned before use.
+# registry cache can import. Only manifests, the lock and the toolchain key it,
+# copied through the mode-canonical stage above: a raw COPY also keys on the
+# checkout umask, which differs between runner families. The external crates
+# are compiled against stubs of the workspace targets, and the stubs are
+# replaced by real source below and cleaned before use.
 # CARGO_FEATURES is an opt-in build-arg for diagnostic builds (e.g. `heap-profile`
 # wires dhat-rs as the global allocator). Empty by default → stock build. Pass
 # `--build-arg CARGO_FEATURES=heap-profile` to produce a profiling image; see
 # docs/perf/README.md. It is declared here so a feature change rekeys this layer
 # and the priming compile resolves exactly the crates the real build will use.
 ARG CARGO_FEATURES=
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
-COPY apps/api/Cargo.toml apps/api/Cargo.toml
-COPY crates/contracts/Cargo.toml crates/contracts/Cargo.toml
+COPY --from=build-inputs /workspace/ ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,id=ironrag-cargo-git,sharing=locked \
     mkdir -p apps/api/src/bin/ironrag_extract apps/api/src/bin/ironrag_maintenance \
@@ -125,35 +136,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=ironrag-cargo-reg,sha
  && cp target/release/ironrag-extract /out/
 
 # ── Stage 2: pinned Debian SQLite package acquisition ──────────────────
-# trixie ships libsqlite3-0 3.46.1-7+deb13u2; Debian still marks it vulnerable
-# to CVE-2026-119373/119374/119379 (source bug #1152790). The fix is in
-# unstable 3.54.1-2. Fetch that exact package from Debian's signed archive in a
-# throwaway stage: no sid source or index reaches the runtime image, and the
-# sha256 pins the bytes, so a removed or changed package fails the build
-# instead of silently resolving another version. Delete this stage and the
-# runtime install once trixie ships the fix.
-FROM debian@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad AS sqlite-package
-ARG SQLITE_VERSION=3.54.1-2
-ARG SQLITE_SHA256=7789bf0b2338b781de388d83d7c473f9386c9ef638af110b5c1b3d1debb36f00
-RUN printf '%s\n' \
-        'Types: deb' \
-        'URIs: http://deb.debian.org/debian' \
-        'Suites: sid' \
-        'Components: main' \
-        'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
-        > /etc/apt/sources.list.d/debian-sid.sources \
-    && apt-get update \
-    && mkdir -p /out \
-    && cd /out \
-    && apt-get download "libsqlite3-0=${SQLITE_VERSION}" \
-    && echo "${SQLITE_SHA256}  libsqlite3-0_${SQLITE_VERSION}_amd64.deb" | sha256sum -c - \
-    && test "$(dpkg-deb -f "libsqlite3-0_${SQLITE_VERSION}_amd64.deb" Version)" = "${SQLITE_VERSION}" \
-    && test "$(dpkg-deb -f "libsqlite3-0_${SQLITE_VERSION}_amd64.deb" Architecture)" = amd64 \
-    && mv "libsqlite3-0_${SQLITE_VERSION}_amd64.deb" /out/libsqlite3-0.deb \
-    && rm -rf /var/lib/apt/lists/*
+# Until trixie fixes Debian #1152790, use the verified sid package from
+# snapshot.debian.org. The live sid index drops superseded versions.
+FROM scratch AS sqlite-package
+ADD --checksum=sha256:7789bf0b2338b781de388d83d7c473f9386c9ef638af110b5c1b3d1debb36f00 \
+    https://snapshot.debian.org/file/a20ce6080f324fec313559502446a666b67599f4 /out/libsqlite3-0.deb
 
 # ── Stage 3: native parsing runtime; image recognition uses LLM Vision ──
-FROM debian@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad AS runtime
+FROM debian:trixie-slim AS runtime
 WORKDIR /app
 ARG APT_CACHEBUST=20261022
 COPY --from=sqlite-package /out/libsqlite3-0.deb /tmp/libsqlite3-0.deb
@@ -166,6 +156,8 @@ RUN echo "apt cache bust: ${APT_CACHEBUST}" \
     && apt-get install -y --no-install-recommends \
         adduser ca-certificates libssl3t64 libstdc++6 util-linux procps \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge "1.5.7+dfsg-1+deb13u1" \
+    && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Version)" = "3.54.1-2" \
+    && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Architecture)" = amd64 \
     && dpkg -i /tmp/libsqlite3-0.deb \
     && rm -f /tmp/libsqlite3-0.deb \
     && test "$(dpkg-query -W -f='${Version}' libsqlite3-0)" = "3.54.1-2" \

@@ -1,25 +1,20 @@
-# Confluence connector — operational notes
+# Коннектор Confluence
 
-Deployment quick-start, `.env`/`routing.yaml` setup — see [`docker-compose.yml`](docker-compose.yml)
-here and the [connectors README](../../README.md#running-one).
+Подготовьте `.env` и `routing.yaml` по [инструкции запуска](../../README.md#run-a-connector).
+В этом каталоге [Compose](./docker-compose.yml) запускает `confluence-connector`
+и публикует порт `8088` на `127.0.0.1`. Для приема вебхуков через
+`/webhook/confluence` выберите `RUN_MODE=webhook` или `RUN_MODE=both` и
+настройте внешний прокси с HTTPS.
 
-## Права state-volume
+```sh
+curl -fsS http://127.0.0.1:8088/health
+```
 
-State-volume должен быть доступен для записи uid/gid `10001`. Процедура — в
-[`connectors/README.md`](../../README.md#state-volume-permissions).
-Для volume этого коннектора: `docker run --rm -v
-<volume>:/state alpine chown -R 10001:10001 /state`. Ошибка прав проявляется как
-`sqlite3.OperationalError: attempt to write a readonly
-database` и restart-loop.
+Сверьте `connector` и `version` с источником и тегом `IRONRAG_VERSION`.
+Если контейнер перезапускается с `sqlite3.OperationalError: attempt to write a readonly database`,
+проверьте [права на том состояния](../../README.md#state-volume-permissions).
+Вместо `bookstack-connector` укажите `confluence-connector`.
 
-## Аутентификация для API-smoke
-
-`POST /v1/iam/sessions` с учётными данными пользователя выдаёт cookie
-`ironrag_ui_session`. Передавайте её при ручных smoke-проверках API.
-
-## Как узнать текущий тег образа
-
-Не фиксированное значение — см. [connectors README](../../README.md#running-one):
-`GET /health` отвечает именем источника и версией сборки, которая реально
-запущена; тег образа — это `IRONRAG_VERSION`, под которым был выпущен
-используемый релиз IronRAG.
+Для ручной проверки API IronRAG используйте [вход по паролю](../../../docs/ru/IAM.md#маршруты-сессии-и-токенов)
+и сессионную cookie `ironrag_ui_session`. Для синхронизации коннектору нужен
+отдельный `IRONRAG_API_TOKEN`.

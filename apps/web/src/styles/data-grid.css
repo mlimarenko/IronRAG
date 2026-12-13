@@ -1,15 +1,3 @@
-/*
- * The shared data grid: one toolbar, one semantic table, one pagination footer
- * for every list screen. Narrow viewports scroll the same table horizontally
- * rather than swapping in a second, hand-written card layout, so the columns,
- * the header menus and the state are the only source of truth at every width.
- */
-
-/* A grid inside a two-column form field needs the dialog's whole width. */
-.field:has(.model-picker-field) {
-  grid-column: 1 / -1;
-}
-
 .data-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -17,282 +5,182 @@
   min-width: 0;
 }
 
-.data-grid__toolbar {
-  margin-bottom: 0;
+.data-grid .pui-data-table__region {
+  border-color: var(--pui-subtle-border);
 }
 
-.data-grid__toolbar > * {
-  min-width: 0;
-  max-width: 100%;
-}
-
-.data-grid__count {
-  color: var(--muted);
-  font-size: 0.75rem;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.data-grid__chips {
+/* Page tables use the space left by the shell, headers and pager. Embedded
+   tables keep DataTable's bounded scroll region. */
+:is(
+  .table-page,
+  .table-page__body,
+  .table-page > .page-tabs,
+  .table-page > .page-tabs > [role='tabpanel']:not([hidden])
+) {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-block-size: 0;
+  min-inline-size: 0;
 }
 
-.data-grid__chips .badge {
-  padding: 0;
+.table-page > .page-tabs > [role='tabpanel'] {
+  padding-block-end: 0;
 }
 
-.data-grid__chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 26px;
-  padding: 0 9px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-size: 0.75rem;
-  cursor: pointer;
+.table-page > .pui-error-state {
+  margin-block-end: 0.75rem;
 }
 
-.data-grid__chip-label {
-  min-width: 0;
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.table-page > :not(.page-tabs, .table-page__body, .data-grid),
+.table-page__body > :not(.data-grid),
+.table-page > .page-tabs > :not([role='tabpanel']) {
+  flex-shrink: 0;
 }
 
-.data-grid__surface {
-  min-width: 0;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
+:is(.table-page, .table-page__body) > .data-grid {
+  /* Keep a focused two-line action clear of the sticky header at large text sizes. */
+  grid-template-rows: max-content minmax(7rem, 1fr);
+  grid-auto-rows: max-content;
+  min-block-size: 0;
 }
 
-.data-grid__scroll {
-  position: relative;
-  width: 100%;
-  overflow-x: auto;
+:is(.table-page, .table-page__body) > .data-grid > .pui-data-table {
+  grid-row: span 2;
+  grid-template-rows: subgrid;
+  row-gap: normal;
 }
 
-.data-grid__scroll:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: -2px;
+:is(.table-page, .table-page__body) > .data-grid .pui-data-table__region {
+  max-block-size: none;
+  min-block-size: 0;
 }
 
-.data-grid__state {
-  min-width: 0;
-  margin: 12px;
+.data-grid .cell-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: min(11.25rem, 80cqi);
+  max-inline-size: min(32rem, 80cqi);
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 
-.data-grid__table {
-  width: 100%;
-  min-width: 640px;
-  border-collapse: collapse;
-}
-
-.data-grid__table th {
-  height: 40px;
-  padding: 0 6px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--muted);
-  text-align: left;
-  letter-spacing: 0;
-  font-size: 0.75rem;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.data-grid__table td {
-  padding: 11px 13px;
-  border-bottom: 1px solid var(--border);
-  vertical-align: middle;
+.data-grid .cell-title strong {
   font-size: 0.875rem;
-  white-space: nowrap;
-  overflow-wrap: normal;
+  font-weight: 500;
 }
 
-.data-grid__table td.is-end,
-.data-grid__table th.is-end {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
+.data-grid .cell-title small {
+  color: var(--muted);
+  font-size: 0.75rem;
 }
 
-.data-grid__table tbody tr:last-child td {
-  border-bottom: 0;
-}
-
-.data-grid__row:hover {
-  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
-}
-
-.data-grid__row.is-selected {
-  background: var(--accent-soft);
-}
-
-.data-grid__row.is-blocked {
-  opacity: 0.55;
-}
-
-.data-grid__head-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 28px;
-  max-width: 100%;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-transform: inherit;
-  letter-spacing: inherit;
-  cursor: pointer;
-}
-
-.data-grid__head-button:hover,
-.data-grid__head-button[data-state='open'] {
-  background: var(--surface-3);
-}
-
-.data-grid__head-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.data-grid__head-filter {
-  color: var(--accent);
-}
-
-.data-grid__menu {
-  z-index: 70;
-  min-width: 232px;
-  max-width: 320px;
-  max-height: var(--radix-dropdown-menu-content-available-height);
-  overflow-y: auto;
-  padding: 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
-}
-
-.data-grid__menu-item {
-  min-height: 32px;
-  padding: 0 8px;
+.data-grid__row-open {
   display: flex;
   align-items: center;
   gap: 8px;
-  border-radius: var(--radius-sm);
-  color: var(--text);
-  font-size: 0.75rem;
+  scroll-margin-inline: 5px;
+  max-inline-size: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
   cursor: pointer;
-  outline: none;
 }
 
-.data-grid__menu-item[data-highlighted] {
-  background: var(--accent-soft);
+.data-grid__row-open > svg {
+  flex: none;
   color: var(--accent);
 }
 
-.data-grid__menu-item[data-disabled] {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.data-grid__menu-check {
-  margin-left: auto;
-  color: var(--accent);
-}
-
-.data-grid__menu-separator {
-  height: 1px;
-  margin: 5px 4px;
-  background: var(--border);
-}
-
-.data-grid__menu-empty {
-  margin: 0;
-  padding: 8px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.data-grid__row-open code {
   color: var(--muted);
   font-size: 0.75rem;
 }
 
-.data-grid__filter {
-  display: grid;
-  gap: 4px;
+.data-grid__row-open:is(:hover, :focus-visible) strong {
+  text-decoration: underline;
 }
 
-.data-grid__filter-search {
-  position: relative;
-  display: flex;
+.data-grid__row-open:focus-visible {
+  outline: 2px solid var(--pui-focus);
+  outline-offset: 3px;
+}
+
+@media (pointer: coarse) {
+  .data-grid__row-open {
+    min-block-size: 2.75rem;
+  }
+}
+
+.pui-data-table__toolbar > .search-box {
+  flex: 1 1 13rem;
+  max-inline-size: 32rem;
+}
+.pui-data-table__toolbar:has(> [data-slot='select-trigger']) {
   align-items: center;
-  margin: 2px 2px 4px;
+  gap: 8px;
+}
+.pui-data-table__toolbar > [data-slot='select-trigger'] {
+  flex: 1 1 13rem;
 }
 
-.data-grid__filter-search svg {
-  position: absolute;
-  left: 9px;
+.data-grid__count {
+  order: 1;
+  align-self: center;
+  margin-inline-start: auto;
   color: var(--muted);
-  pointer-events: none;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
-.data-grid__filter-search .input {
-  width: 100%;
-  padding-left: 27px;
+.data-grid__count:empty {
+  display: none;
 }
 
-.data-grid__filter-list {
-  display: grid;
-  gap: 1px;
-  max-height: 240px;
-  overflow-y: auto;
+/*
+ * Status content sits inside the design system's own status cell. It carries
+ * no card of its own: the table already has one frame, and a second stretched
+ * one reads as a nested panel.
+ */
+.data-grid__state-message {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  max-inline-size: min(52ch, 100%);
+  text-align: start;
 }
 
-.data-grid__menu-item--check {
-  justify-content: flex-start;
+.data-grid__state-message strong {
+  color: var(--text);
+  overflow-wrap: anywhere;
 }
 
-.data-grid__menu-item--check .data-grid__menu-check {
-  margin-left: 0;
-  width: 14px;
-  min-width: 14px;
+.data-grid__state-message--error svg {
+  color: var(--failed);
 }
 
-.data-grid__filter-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.data-grid__service-cell {
+  display: inline-flex;
+  inline-size: max-content;
+  align-items: center;
+  gap: 4px;
   white-space: nowrap;
 }
 
-.data-grid__filter-count {
-  margin-left: auto;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
+.data-grid__service-cell > .pui-button {
+  max-inline-size: calc(100cqi - 1.5rem);
 }
 
-.data-grid__table th.data-grid__select-head,
-.data-grid__table td.data-grid__select-cell {
-  width: 40px;
-  padding-left: 12px;
-  padding-right: 0;
-}
-
+/*
+ * The single-select picker is a real button, not a checkbox column: the model
+ * picker keeps one active row and never implies multiple selection.
+ */
 .data-grid__select {
   display: inline-flex;
   align-items: center;
@@ -320,22 +208,40 @@
 .data-grid__pagination {
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 6px;
   color: var(--muted);
   font-size: 0.75rem;
 }
 
-.data-grid__pagination-controls {
+.data-grid__page-navigation {
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+  flex: none;
+  max-inline-size: 100%;
+}
+
+.data-grid__page-numbers {
+  display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.data-grid__page-gap {
+  padding-inline: 2px;
+  font-variant-numeric: tabular-nums;
 }
 
 .data-grid__pagination [aria-disabled='true'] {
   opacity: 0.55;
+}
+
+.data-grid__pagination[aria-busy='true'] [aria-disabled='true'] {
   cursor: wait;
 }
 
@@ -343,34 +249,42 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  white-space: nowrap;
-}
-
-.data-grid__page-size .input {
-  width: auto;
-  min-width: 66px;
-}
-
-.data-grid__page-label {
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-@media (max-width: 700px) {
-  .data-grid__count {
-    order: 3;
-  }
-  .data-grid__pagination {
-    justify-content: flex-start;
-  }
-  .data-grid__filter-label {
-    max-width: 160px;
-  }
-}
-.data-grid__chips,
-.data-grid__filter-list {
   min-inline-size: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
+  overflow-wrap: anywhere;
+}
+
+.data-grid__page-size .pui-input {
+  inline-size: auto;
+  flex: none;
+}
+
+@media (pointer: coarse) {
+  .data-grid :is(.pui-data-table__check-target, .data-grid__select) {
+    min-inline-size: 2.75rem;
+    min-block-size: 2.75rem;
+  }
+}
+@media (max-width: 700px) {
+  .data-grid__pagination:has(.data-grid__page-numbers) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  .data-grid__page-navigation:has(.data-grid__page-numbers) {
+    display: contents;
+  }
+
+  .data-grid__page-navigation:has(.data-grid__page-numbers) .data-grid__previous {
+    grid-column: 2;
+  }
+
+  .data-grid__page-numbers {
+    grid-area: 1 / 1 / 2 / -1;
+    justify-content: center;
+  }
+
+  .data-grid__page-navigation .pui-button {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
 }

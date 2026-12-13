@@ -167,19 +167,21 @@ def uuid_list(value: Any, label: str, *, maximum: int = MAX_EXECUTION_IDS) -> li
 def validate_hygiene(value: Any, label: str, depth: int = 0) -> None:
     if depth > native.MAX_JSON_DEPTH:
         raise ValueError(f"{label} nesting exceeds bound")
-    if isinstance(value, dict):
-        for key, child in value.items():
-            if not isinstance(key, str):
-                raise ValueError(f"{label} requires string keys")
-            normalized = native.normalized_field_name(key)
-            if normalized in native.TRANSPORT_CREDENTIAL_FIELDS:
-                raise ValueError(f"{label} contains transport credentials")
-            if normalized in FORBIDDEN_PAYLOAD_FIELDS:
-                raise ValueError(f"{label} contains a forbidden payload field")
-            validate_hygiene(child, label, depth + 1)
-    elif isinstance(value, list):
+    if isinstance(value, list):
         for child in value:
             validate_hygiene(child, label, depth + 1)
+        return
+    if not isinstance(value, dict):
+        return
+    for key, child in value.items():
+        if not isinstance(key, str):
+            raise ValueError(f"{label} requires string keys")
+        normalized = native.normalized_field_name(key)
+        if normalized in native.TRANSPORT_CREDENTIAL_FIELDS:
+            raise ValueError(f"{label} contains transport credentials")
+        if normalized in FORBIDDEN_PAYLOAD_FIELDS:
+            raise ValueError(f"{label} contains a forbidden payload field")
+        validate_hygiene(child, label, depth + 1)
 
 
 def load_json_file(path: Path, maximum: int, label: str) -> tuple[dict, str]:
@@ -239,6 +241,22 @@ def validate_event(value: Any, label: str, key: str, statuses: Sequence[str]) ->
     return {"status": status, key: identifiers}
 
 
+def validate_external_mcp_execution_ids(
+    primary: str, visible_execution: str, children: dict, repair: dict, label: str
+) -> None:
+    if children["status"] != STATUS_NOT_APPLICABLE:
+        raise ValueError("external MCP children must be not_applicable")
+    repair_ids = repair["executionIds"]
+    if repair["status"] == STATUS_PRESENT:
+        required_visible, required_origin = repair_ids[-1], "the last repair"
+    else:
+        required_visible, required_origin = primary, "the primary execution"
+    if visible_execution != required_visible:
+        raise ValueError(f"{label}.visibleExecutionId must be {required_origin}")
+    if primary in repair_ids:
+        raise ValueError(f"{label} requires unique execution identifiers")
+
+
 def validate_execution(value: Any, surface: str, label: str) -> dict:
     value = object_fields(
         value,
@@ -263,15 +281,7 @@ def validate_execution(value: Any, surface: str, label: str) -> dict:
     children = validate_event(value["children"], f"{label}.children", "executionIds", EVENT_STATUSES)
     repair = validate_event(value["repair"], f"{label}.repair", "executionIds", EVENT_STATUSES)
     if surface == "external_mcp":
-        if children["status"] != STATUS_NOT_APPLICABLE:
-            raise ValueError("external MCP children must be not_applicable")
-        if repair["status"] == STATUS_PRESENT:
-            if visible_execution != repair["executionIds"][-1]:
-                raise ValueError(f"{label}.visibleExecutionId must be the last repair")
-        elif visible_execution != primary:
-            raise ValueError(f"{label}.visibleExecutionId must be the primary execution")
-        if primary in repair["executionIds"]:
-            raise ValueError(f"{label} requires unique execution identifiers")
+        validate_external_mcp_execution_ids(primary, visible_execution, children, repair, label)
     else:
         if children["status"] == STATUS_NOT_APPLICABLE:
             raise ValueError("UI children cannot be not_applicable")
@@ -420,6 +430,55 @@ def validate_links(value: Any, label: str) -> dict:
     }
 
 
+def validate_reference_item(raw_item: Any, expected_revision_ids: set[str], label: str) -> dict:
+    item = object_fields(
+        raw_item,
+        {
+            "kind", "id", "documentId", "revisionId", "sourceId", "textSha256",
+            "byteStart", "byteEnd", "label", "entityType", "predicate",
+            "normalizedAssertion",
+        },
+        {"kind", "id", "revisionId"},
+        f"{label}.item",
+    )
+    kind = item["kind"]
+    if kind not in REFERENCE_KINDS:
+        raise ValueError(f"invalid {label}.kind")
+    revision_id = require_uuid(item["revisionId"], f"{label}.revisionId")
+    if revision_id not in expected_revision_ids:
+        raise ValueError(f"{label} contains a foreign or stale revision")
+    byte_start = item.get("byteStart")
+    byte_end = item.get("byteEnd")
+    if (byte_start is None) != (byte_end is None):
+        raise ValueError(f"{label} byte range requires both bounds")
+    if byte_start is not None:
+        require_nonnegative_int(byte_start, f"{label}.byteStart")
+        require_nonnegative_int(byte_end, f"{label}.byteEnd")
+        if byte_start >= byte_end:
+            raise ValueError(f"invalid {label} byte range")
+    text_sha256 = item.get("textSha256")
+    if text_sha256 is not None and not benchmark.valid_sha256(text_sha256):
+        raise ValueError(f"invalid {label}.textSha256")
+    return {
+        "kind": kind,
+        "id": require_uuid(item["id"], f"{label}.id"),
+        "documentId": optional_uuid(item.get("documentId"), f"{label}.documentId"),
+        "revisionId": revision_id,
+        "sourceId": optional_string(item.get("sourceId"), f"{label}.sourceId"),
+        "textSha256": text_sha256,
+        "byteStart": byte_start,
+        "byteEnd": byte_end,
+        "label": optional_string(item.get("label"), f"{label}.label", maximum=MAX_LONG_STRING),
+        "entityType": optional_string(item.get("entityType"), f"{label}.entityType"),
+        "predicate": optional_string(item.get("predicate"), f"{label}.predicate", maximum=MAX_LONG_STRING),
+        "normalizedAssertion": optional_string(
+            item.get("normalizedAssertion"),
+            f"{label}.normalizedAssertion",
+            maximum=MAX_LONG_STRING,
+        ),
+    }
+
+
 def validate_references(value: Any, expected_revision_ids: set[str], label: str) -> dict:
     value = object_fields(
         value, {"status", "rangesStatus", "items"}, {"status", "rangesStatus", "items"}, label
@@ -438,54 +497,10 @@ def validate_references(value: Any, expected_revision_ids: set[str], label: str)
     if status != STATUS_PRESENT and raw_items:
         raise ValueError(f"{label} items require present status")
 
-    items = []
-    for raw_item in raw_items:
-        item = object_fields(
-            raw_item,
-            {
-                "kind", "id", "documentId", "revisionId", "sourceId", "textSha256",
-                "byteStart", "byteEnd", "label", "entityType", "predicate",
-                "normalizedAssertion",
-            },
-            {"kind", "id", "revisionId"},
-            f"{label}.item",
-        )
-        kind = item["kind"]
-        if kind not in REFERENCE_KINDS:
-            raise ValueError(f"invalid {label}.kind")
-        revision_id = require_uuid(item["revisionId"], f"{label}.revisionId")
-        if revision_id not in expected_revision_ids:
-            raise ValueError(f"{label} contains a foreign or stale revision")
-        byte_start = item.get("byteStart")
-        byte_end = item.get("byteEnd")
-        if (byte_start is None) != (byte_end is None):
-            raise ValueError(f"{label} byte range requires both bounds")
-        if byte_start is not None:
-            require_nonnegative_int(byte_start, f"{label}.byteStart")
-            require_nonnegative_int(byte_end, f"{label}.byteEnd")
-            if byte_start >= byte_end:
-                raise ValueError(f"invalid {label} byte range")
-        text_sha256 = item.get("textSha256")
-        if text_sha256 is not None and not benchmark.valid_sha256(text_sha256):
-            raise ValueError(f"invalid {label}.textSha256")
-        items.append({
-            "kind": kind,
-            "id": require_uuid(item["id"], f"{label}.id"),
-            "documentId": optional_uuid(item.get("documentId"), f"{label}.documentId"),
-            "revisionId": revision_id,
-            "sourceId": optional_string(item.get("sourceId"), f"{label}.sourceId"),
-            "textSha256": text_sha256,
-            "byteStart": byte_start,
-            "byteEnd": byte_end,
-            "label": optional_string(item.get("label"), f"{label}.label", maximum=MAX_LONG_STRING),
-            "entityType": optional_string(item.get("entityType"), f"{label}.entityType"),
-            "predicate": optional_string(item.get("predicate"), f"{label}.predicate", maximum=MAX_LONG_STRING),
-            "normalizedAssertion": optional_string(
-                item.get("normalizedAssertion"),
-                f"{label}.normalizedAssertion",
-                maximum=MAX_LONG_STRING,
-            ),
-        })
+    items = [
+        validate_reference_item(raw_item, expected_revision_ids, label)
+        for raw_item in raw_items
+    ]
 
     ranges = [item for item in items if item["byteStart"] is not None]
     if ranges_status == STATUS_PRESENT and len(ranges) != len(items):
@@ -671,6 +686,25 @@ def validate_lineage(value: Any, execution_ids: set[str], label: str) -> dict:
     }
 
 
+def validate_manifest_capture(
+    visible_text_sha256: Any, capture: Any, surface: str, label: str
+) -> dict | None:
+    if visible_text_sha256 is None:
+        if capture is not None:
+            raise ValueError(f"{label}.capture requires an expected visible text")
+        return None
+    if not benchmark.valid_sha256(visible_text_sha256):
+        raise ValueError(f"invalid {label}.visibleTextSha256")
+    fields = object_fields(
+        capture, {"kind", "artifactSha256"}, {"kind", "artifactSha256"}, f"{label}.capture"
+    )
+    if fields["kind"] != CAPTURE_KINDS[surface]:
+        raise ValueError(f"invalid {label}.capture.kind")
+    if not benchmark.valid_sha256(fields["artifactSha256"]):
+        raise ValueError(f"invalid {label}.capture.artifactSha256")
+    return {"kind": fields["kind"], "artifactSha256": fields["artifactSha256"]}
+
+
 def validate_manifest_surface(
     value: Any, surface: str, label: str
 ) -> dict:
@@ -689,25 +723,9 @@ def validate_manifest_surface(
     execution = validate_execution(value["execution"], surface, f"{label}.execution")
     revision_ids = uuid_list(value["revisionIds"], f"{label}.revisionIds")
     visible_text_sha256 = value["visibleTextSha256"]
-    if visible_text_sha256 is None:
-        if value["capture"] is not None:
-            raise ValueError(f"{label}.capture requires an expected visible text")
-        capture = None
-    else:
-        if not benchmark.valid_sha256(visible_text_sha256):
-            raise ValueError(f"invalid {label}.visibleTextSha256")
-        capture = object_fields(
-            value["capture"], {"kind", "artifactSha256"},
-            {"kind", "artifactSha256"}, f"{label}.capture",
-        )
-        if capture["kind"] != CAPTURE_KINDS[surface]:
-            raise ValueError(f"invalid {label}.capture.kind")
-        if not benchmark.valid_sha256(capture["artifactSha256"]):
-            raise ValueError(f"invalid {label}.capture.artifactSha256")
-        capture = {
-            "kind": capture["kind"],
-            "artifactSha256": capture["artifactSha256"],
-        }
+    capture = validate_manifest_capture(
+        visible_text_sha256, value["capture"], surface, label
+    )
     ledger_sha256 = value.get("ledgerSha256")
     if ledger_sha256 is not None and not benchmark.valid_sha256(ledger_sha256):
         raise ValueError(f"invalid {label}.ledgerSha256")
@@ -733,6 +751,74 @@ def validate_manifest_surface(
         "latencySource": latency_source,
         "replay": replay,
         "recovery": recovery,
+    }
+
+
+def validate_manifest_case_identity(
+    raw_case: dict, case: benchmark.BenchmarkCase
+) -> tuple[str, str]:
+    definition_sha256 = raw_case["caseDefinitionSha256"]
+    if (
+        not benchmark.valid_sha256(definition_sha256)
+        or definition_sha256 != benchmark.case_definition_sha256(case)
+    ):
+        raise ValueError("manifest caseDefinitionSha256 does not match the trusted suite")
+    question_sha256 = raw_case["questionSha256"]
+    if (
+        not benchmark.valid_sha256(question_sha256)
+        or question_sha256 != sha256_text(case.question)
+    ):
+        raise ValueError("manifest questionSha256 does not match the trusted suite")
+    return definition_sha256, question_sha256
+
+
+def validate_manifest_case_surfaces(raw_surfaces: Any) -> dict:
+    if not isinstance(raw_surfaces, dict) or not raw_surfaces:
+        raise ValueError("manifest case requires surfaces")
+    if set(raw_surfaces) - set(SURFACES):
+        raise ValueError("manifest contains an unsupported surface")
+    surfaces = {
+        surface: validate_manifest_surface(
+            raw_surfaces[surface], surface, f"manifest.{surface}"
+        )
+        for surface in raw_surfaces
+    }
+    identifiers = set()
+    for surface in surfaces.values():
+        surface_ids = execution_id_set(surface["execution"])
+        if identifiers & surface_ids:
+            raise ValueError("manifest reuses an execution identifier across surfaces")
+        identifiers.update(surface_ids)
+    return surfaces
+
+
+def validate_manifest_case(
+    raw_case: Any,
+    cases_by_id: Mapping[str, benchmark.BenchmarkCase],
+    seen_cases: set[str],
+) -> dict:
+    raw_case = object_fields(
+        raw_case,
+        {"caseId", "caseDefinitionSha256", "questionSha256", "scope", "surfaces"},
+        {"caseId", "caseDefinitionSha256", "questionSha256", "scope", "surfaces"},
+        "manifest.case",
+    )
+    case_id = require_string(raw_case["caseId"], "manifest.caseId")
+    if case_id in seen_cases:
+        raise ValueError("duplicate manifest case")
+    seen_cases.add(case_id)
+    case = cases_by_id.get(case_id)
+    if case is None:
+        raise ValueError("manifest case does not exist in the trusted suite")
+    if case.preceding_turns:
+        raise ValueError("visible receipts do not support preceding turns")
+    definition_sha256, question_sha256 = validate_manifest_case_identity(raw_case, case)
+    return {
+        "caseId": case_id,
+        "caseDefinitionSha256": definition_sha256,
+        "questionSha256": question_sha256,
+        "scope": validate_scope(raw_case["scope"], "manifest.scope"),
+        "surfaces": validate_manifest_case_surfaces(raw_case["surfaces"]),
     }
 
 
@@ -763,61 +849,11 @@ def validate_manifest(
     if not isinstance(raw_cases, list) or not 0 < len(raw_cases) <= MAX_CASES:
         raise ValueError("invalid manifest cases")
 
-    normalized_cases = []
     seen_cases: set[str] = set()
-    for raw_case in raw_cases:
-        raw_case = object_fields(
-            raw_case,
-            {"caseId", "caseDefinitionSha256", "questionSha256", "scope", "surfaces"},
-            {"caseId", "caseDefinitionSha256", "questionSha256", "scope", "surfaces"},
-            "manifest.case",
-        )
-        case_id = require_string(raw_case["caseId"], "manifest.caseId")
-        if case_id in seen_cases:
-            raise ValueError("duplicate manifest case")
-        seen_cases.add(case_id)
-        case = cases_by_id.get(case_id)
-        if case is None:
-            raise ValueError("manifest case does not exist in the trusted suite")
-        if case.preceding_turns:
-            raise ValueError("visible receipts do not support preceding turns")
-        definition_sha256 = raw_case["caseDefinitionSha256"]
-        if (
-            not benchmark.valid_sha256(definition_sha256)
-            or definition_sha256 != benchmark.case_definition_sha256(case)
-        ):
-            raise ValueError("manifest caseDefinitionSha256 does not match the trusted suite")
-        question_sha256 = raw_case["questionSha256"]
-        if (
-            not benchmark.valid_sha256(question_sha256)
-            or question_sha256 != sha256_text(case.question)
-        ):
-            raise ValueError("manifest questionSha256 does not match the trusted suite")
-        scope = validate_scope(raw_case["scope"], "manifest.scope")
-        raw_surfaces = raw_case["surfaces"]
-        if not isinstance(raw_surfaces, dict) or not raw_surfaces:
-            raise ValueError("manifest case requires surfaces")
-        if set(raw_surfaces) - set(SURFACES):
-            raise ValueError("manifest contains an unsupported surface")
-        surfaces = {
-            surface: validate_manifest_surface(
-                raw_surfaces[surface], surface, f"manifest.{surface}"
-            )
-            for surface in raw_surfaces
-        }
-        identifiers = set()
-        for surface in surfaces.values():
-            surface_ids = execution_id_set(surface["execution"])
-            if identifiers & surface_ids:
-                raise ValueError("manifest reuses an execution identifier across surfaces")
-            identifiers.update(surface_ids)
-        normalized_cases.append({
-            "caseId": case_id,
-            "caseDefinitionSha256": definition_sha256,
-            "questionSha256": question_sha256,
-            "scope": scope,
-            "surfaces": surfaces,
-        })
+    normalized_cases = [
+        validate_manifest_case(raw_case, cases_by_id, seen_cases)
+        for raw_case in raw_cases
+    ]
     manifest_case_ids = {case["caseId"] for case in normalized_cases}
     if manifest_case_ids != set(cases_by_id):
         raise ValueError("manifest cases must exactly match the trusted suite cases")
@@ -832,12 +868,104 @@ def validate_manifest(
     }
 
 
+def validate_receipt_identity(
+    receipt: dict, manifest: dict, manifest_case: dict, surface: str, expected_surface: dict
+) -> None:
+    if receipt["schemaVersion"] != RECEIPT_SCHEMA_VERSION:
+        raise ValueError("unsupported receipt schema")
+    if receipt["surface"] != surface or receipt["role"] != expected_surface["role"]:
+        raise ValueError("receipt surface or role mismatch")
+    if receipt["suiteId"] != manifest["suiteId"] or receipt["caseId"] != manifest_case["caseId"]:
+        raise ValueError("receipt suite or case identity mismatch")
+    if receipt["caseDefinitionSha256"] != manifest_case["caseDefinitionSha256"]:
+        raise ValueError("receipt caseDefinitionSha256 mismatch")
+    if receipt["questionSha256"] != manifest_case["questionSha256"]:
+        raise ValueError("receipt questionSha256 mismatch")
+    if receipt["sourceRevision"] != manifest["sourceRevision"]:
+        raise ValueError("receipt sourceRevision mismatch")
+
+
+def validate_receipt_lineage_identity(
+    receipt: dict, manifest: dict, manifest_case: dict, surface: str, expected_surface: dict
+) -> tuple[dict, dict, str | None, dict]:
+    build = validate_build(receipt["build"], "receipt.build")
+    if build != manifest["build"]:
+        raise ValueError("receipt build identity mismatch")
+    scope = validate_scope(receipt["scope"], "receipt.scope")
+    if scope != manifest_case["scope"]:
+        raise ValueError("receipt scope mismatch")
+    receipt_case_set = receipt.get("caseSetSha256")
+    if receipt_case_set is not None and not benchmark.valid_sha256(receipt_case_set):
+        raise ValueError("invalid receipt.caseSetSha256")
+    if (
+        manifest["caseSetSha256"] is not None
+        and receipt_case_set is not None
+        and receipt_case_set != manifest["caseSetSha256"]
+    ):
+        raise ValueError("receipt caseSetSha256 mismatch")
+    execution = validate_execution(receipt["execution"], surface, "receipt.execution")
+    if execution != expected_surface["execution"]:
+        raise ValueError("receipt execution lineage mismatch")
+    return build, scope, receipt_case_set, execution
+
+
+def validate_receipt_visible(value: Any, expected_surface: dict, surface: str) -> dict:
+    visible = validate_visible(value, surface, "receipt.visible")
+    expected_text_sha256 = expected_surface["visibleTextSha256"]
+    if expected_text_sha256 is None:
+        if visible["status"] == STATUS_PRESENT:
+            raise ValueError("receipt visible text is absent from the trusted manifest")
+        return visible
+    if visible["status"] != STATUS_PRESENT:
+        return visible
+    if visible["sha256"] != expected_text_sha256:
+        raise ValueError("receipt visible text does not match the trusted manifest")
+    if visible["capture"]["status"] != STATUS_PRESENT:
+        return visible
+    expected_capture = expected_surface["capture"]
+    if (
+        visible["capture"]["kind"] != expected_capture["kind"]
+        or visible["capture"]["artifactSha256"] != expected_capture["artifactSha256"]
+    ):
+        raise ValueError("receipt capture does not match the trusted manifest")
+    return visible
+
+
+def validate_receipt_warnings(value: Any) -> list[str]:
+    if not isinstance(value, list) or len(value) > MAX_WARNINGS:
+        raise ValueError("invalid receipt.warnings")
+    return [require_string(item, "receipt.warning", maximum=2_000) for item in value]
+
+
+def validate_receipt_manifest_lineage(lineage: dict, expected_surface: dict) -> None:
+    latency = lineage["latency"]
+    if expected_surface["latencyMs"] is not None and (
+        latency["status"] != STATUS_PRESENT
+        or latency["answerLatencyMs"] != expected_surface["latencyMs"]
+    ):
+        raise ValueError("receipt latency does not match the manifest")
+    if expected_surface["latencySource"] is not None and (
+        latency["status"] != STATUS_PRESENT
+        or latency["source"] != expected_surface["latencySource"]
+    ):
+        raise ValueError("receipt latency source does not match the manifest")
+    ledger = lineage["ledger"]
+    if expected_surface["ledgerSha256"] is not None and (
+        ledger["status"] != STATUS_PRESENT
+        or ledger["entrySha256"] != expected_surface["ledgerSha256"]
+    ):
+        raise ValueError("receipt ledger does not match the manifest")
+    for name in ("replay", "recovery"):
+        expected_event = expected_surface[name]
+        if expected_event is not None and lineage[name] != expected_event:
+            raise ValueError(f"receipt {name} does not match the manifest")
+
+
 def validate_receipt(
     receipt: dict,
     *,
     manifest: dict,
     manifest_case: dict,
-    case: benchmark.BenchmarkCase,
     surface: str,
     expected_surface: dict,
     path_name: str,
@@ -860,53 +988,11 @@ def validate_receipt(
         },
         "visible receipt",
     )
-    if receipt["schemaVersion"] != RECEIPT_SCHEMA_VERSION:
-        raise ValueError("unsupported receipt schema")
-    if receipt["surface"] != surface or receipt["role"] != expected_surface["role"]:
-        raise ValueError("receipt surface or role mismatch")
-    if receipt["suiteId"] != manifest["suiteId"] or receipt["caseId"] != manifest_case["caseId"]:
-        raise ValueError("receipt suite or case identity mismatch")
-    if receipt["caseDefinitionSha256"] != manifest_case["caseDefinitionSha256"]:
-        raise ValueError("receipt caseDefinitionSha256 mismatch")
-    if receipt["questionSha256"] != manifest_case["questionSha256"]:
-        raise ValueError("receipt questionSha256 mismatch")
-    if receipt["sourceRevision"] != manifest["sourceRevision"]:
-        raise ValueError("receipt sourceRevision mismatch")
-    build = validate_build(receipt["build"], "receipt.build")
-    if build != manifest["build"]:
-        raise ValueError("receipt build identity mismatch")
-    scope = validate_scope(receipt["scope"], "receipt.scope")
-    if scope != manifest_case["scope"]:
-        raise ValueError("receipt scope mismatch")
-    receipt_case_set = receipt.get("caseSetSha256")
-    if receipt_case_set is not None and not benchmark.valid_sha256(receipt_case_set):
-        raise ValueError("invalid receipt.caseSetSha256")
-    if (
-        manifest["caseSetSha256"] is not None
-        and receipt_case_set is not None
-        and receipt_case_set != manifest["caseSetSha256"]
-    ):
-        raise ValueError("receipt caseSetSha256 mismatch")
-    execution = validate_execution(receipt["execution"], surface, "receipt.execution")
-    if execution != expected_surface["execution"]:
-        raise ValueError("receipt execution lineage mismatch")
-
-    visible = validate_visible(receipt["visible"], surface, "receipt.visible")
-    expected_text_sha256 = expected_surface["visibleTextSha256"]
-    if expected_text_sha256 is None:
-        if visible["status"] == STATUS_PRESENT:
-            raise ValueError("receipt visible text is absent from the trusted manifest")
-    elif visible["status"] == STATUS_PRESENT:
-        if visible["sha256"] != expected_text_sha256:
-            raise ValueError("receipt visible text does not match the trusted manifest")
-        if visible["capture"]["status"] == STATUS_PRESENT:
-            expected_capture = expected_surface["capture"]
-            if (
-                visible["capture"]["kind"] != expected_capture["kind"]
-                or visible["capture"]["artifactSha256"]
-                != expected_capture["artifactSha256"]
-            ):
-                raise ValueError("receipt capture does not match the trusted manifest")
+    validate_receipt_identity(receipt, manifest, manifest_case, surface, expected_surface)
+    build, scope, receipt_case_set, execution = validate_receipt_lineage_identity(
+        receipt, manifest, manifest_case, surface, expected_surface
+    )
+    visible = validate_receipt_visible(receipt["visible"], expected_surface, surface)
     references = validate_references(
         receipt["references"],
         set(expected_surface["revisionIds"]),
@@ -916,36 +1002,9 @@ def validate_receipt(
     preserve_spans = validate_preserve_spans(receipt["preserveSpans"], "receipt.preserveSpans")
     verification = validate_verification(receipt["verification"], "receipt.verification")
     readiness = validate_readiness(receipt["readiness"], "receipt.readiness")
-    raw_warnings = receipt["warnings"]
-    if not isinstance(raw_warnings, list) or len(raw_warnings) > MAX_WARNINGS:
-        raise ValueError("invalid receipt.warnings")
-    warnings = [
-        require_string(item, "receipt.warning", maximum=2_000)
-        for item in raw_warnings
-    ]
+    warnings = validate_receipt_warnings(receipt["warnings"])
     lineage = validate_lineage(receipt["lineage"], execution_id_set(execution), "receipt.lineage")
-    if expected_surface["latencyMs"] is not None:
-        if (
-            lineage["latency"]["status"] != STATUS_PRESENT
-            or lineage["latency"]["answerLatencyMs"] != expected_surface["latencyMs"]
-        ):
-            raise ValueError("receipt latency does not match the manifest")
-    if expected_surface["latencySource"] is not None:
-        if (
-            lineage["latency"]["status"] != STATUS_PRESENT
-            or lineage["latency"]["source"] != expected_surface["latencySource"]
-        ):
-            raise ValueError("receipt latency source does not match the manifest")
-    if expected_surface["ledgerSha256"] is not None:
-        if (
-            lineage["ledger"]["status"] != STATUS_PRESENT
-            or lineage["ledger"]["entrySha256"] != expected_surface["ledgerSha256"]
-        ):
-            raise ValueError("receipt ledger does not match the manifest")
-    for name in ("replay", "recovery"):
-        expected_event = expected_surface[name]
-        if expected_event is not None and lineage[name] != expected_event:
-            raise ValueError(f"receipt {name} does not match the manifest")
+    validate_receipt_manifest_lineage(lineage, expected_surface)
 
     return {
         "surface": surface,
@@ -1005,6 +1064,17 @@ def link_opening_evidence(links: dict) -> dict:
     }
 
 
+def readiness_evidence_gaps(readiness: dict) -> list[str]:
+    if readiness["status"] != STATUS_PRESENT:
+        return ["readiness"]
+    gaps = []
+    if readiness.get("visible") is False:
+        gaps.append("readiness.visible")
+    if readiness.get("isError") is True:
+        gaps.append("readiness.error")
+    return gaps
+
+
 def surface_evidence_gaps(receipt: dict, link_opening: dict) -> list[str]:
     gaps = []
     if receipt["visible"]["status"] != STATUS_PRESENT:
@@ -1019,20 +1089,12 @@ def surface_evidence_gaps(receipt: dict, link_opening: dict) -> list[str]:
         and receipt["references"]["rangesStatus"] == STATUS_ABSENT
     ):
         gaps.append("references.ranges")
-    if receipt["preserveSpans"]["status"] == STATUS_ABSENT:
-        gaps.append("preserveSpans")
-    if (
-        receipt["surface"] == "external_mcp"
-        and receipt["preserveSpans"]["status"] not in (STATUS_PRESENT, STATUS_NONE)
+    span_status = receipt["preserveSpans"]["status"]
+    if span_status == STATUS_ABSENT or (
+        receipt["surface"] == "external_mcp" and span_status == STATUS_NOT_APPLICABLE
     ):
         gaps.append("preserveSpans")
-    if receipt["readiness"]["status"] != STATUS_PRESENT:
-        gaps.append("readiness")
-    else:
-        if receipt["readiness"].get("visible") is False:
-            gaps.append("readiness.visible")
-        if receipt["readiness"].get("isError") is True:
-            gaps.append("readiness.error")
+    gaps.extend(readiness_evidence_gaps(receipt["readiness"]))
     if receipt["verification"]["status"] == STATUS_ABSENT:
         gaps.append("verification")
     for name in ("latency", "ledger", "replay", "recovery"):
@@ -1045,78 +1107,104 @@ def surface_evidence_gaps(receipt: dict, link_opening: dict) -> list[str]:
     return gaps
 
 
+def visible_entity_references(items: list[dict]) -> list[dict]:
+    return [
+        {"label": item["label"], "entityType": item["entityType"]}
+        for item in items if item["kind"] == "entity"
+    ]
+
+
+def visible_relation_references(items: list[dict]) -> list[dict]:
+    return [
+        {"predicate": item["predicate"], "normalizedAssertion": item["normalizedAssertion"]}
+        for item in items if item["kind"] == "relation"
+    ]
+
+
+def absent_visible_evaluation() -> dict:
+    return {
+        "answerPass": False,
+        "answerCompleteness": {"status": "unavailable"},
+        "failedChecks": ["visible_absent"],
+        "graphUsagePass": False,
+        "structuredEvidencePass": False,
+        "verificationPass": False,
+    }
+
+
+def evaluate_visible_evidence(
+    case: benchmark.BenchmarkCase, receipt: dict
+) -> tuple[dict, list[str], list[str], str | None]:
+    items = receipt["references"]["items"]
+    verification_state = (
+        receipt["verification"]["state"]
+        if receipt["verification"]["status"] == STATUS_PRESENT else None
+    )
+    not_evaluated: list[str] = []
+    if verification_state is None:
+        not_evaluated.append("verification_state")
+    clarification_required = (
+        receipt["readiness"]["clarificationRequired"]
+        if receipt["readiness"]["status"] == STATUS_PRESENT else None
+    )
+    evaluation = benchmark.evaluate_answer_evidence(
+        case,
+        answer_text=receipt["visible"]["text"],
+        chunk_reference_count=sum(item["kind"] == "chunk" for item in items),
+        prepared_segment_reference_count=sum(
+            item["kind"] == "prepared_segment" for item in items
+        ),
+        technical_fact_reference_count=sum(
+            item["kind"] == "technical_fact" for item in items
+        ),
+        entity_references=visible_entity_references(items),
+        relation_references=visible_relation_references(items),
+        verification_state=verification_state,
+        verification_warnings=[],
+        clarification_required=clarification_required,
+    )
+    return evaluation, list(evaluation["failedChecks"]), not_evaluated, verification_state
+
+
+def missing_preserve_spans(receipt: dict) -> list[str]:
+    if receipt["preserveSpans"]["status"] != STATUS_PRESENT:
+        return []
+    text = receipt["visible"]["text"]
+    return [span for span in receipt["preserveSpans"]["items"] if span not in text]
+
+
+def surface_status(gaps: list[str], failed_checks: list[str], answer_pass: bool) -> str:
+    if gaps:
+        return "incomplete"
+    if failed_checks or not answer_pass:
+        return "failed"
+    return "passed"
+
+
 def evaluate_surface(case: benchmark.BenchmarkCase, receipt: dict) -> dict:
     link_opening = link_opening_evidence(receipt["links"])
     gaps = surface_evidence_gaps(receipt, link_opening)
     not_evaluated: list[str] = []
     missing_spans: list[str] = []
     if receipt["visible"]["status"] == STATUS_PRESENT:
-        text = receipt["visible"]["text"]
-        items = receipt["references"]["items"]
-        entity_references = [
-            {"label": item["label"], "entityType": item["entityType"]}
-            for item in items if item["kind"] == "entity"
-        ]
-        relation_references = [
-            {"predicate": item["predicate"], "normalizedAssertion": item["normalizedAssertion"]}
-            for item in items if item["kind"] == "relation"
-        ]
-        verification_state = (
-            receipt["verification"]["state"]
-            if receipt["verification"]["status"] == STATUS_PRESENT else None
+        evaluation, failed_checks, not_evaluated, verification_state = (
+            evaluate_visible_evidence(case, receipt)
         )
-        if verification_state is None:
-            not_evaluated.append("verification_state")
-        clarification_required = (
-            receipt["readiness"]["clarificationRequired"]
-            if receipt["readiness"]["status"] == STATUS_PRESENT else None
-        )
-        evaluation = benchmark.evaluate_answer_evidence(
-            case,
-            answer_text=text,
-            chunk_reference_count=sum(item["kind"] == "chunk" for item in items),
-            prepared_segment_reference_count=sum(
-                item["kind"] == "prepared_segment" for item in items
-            ),
-            technical_fact_reference_count=sum(
-                item["kind"] == "technical_fact" for item in items
-            ),
-            entity_references=entity_references,
-            relation_references=relation_references,
-            verification_state=verification_state,
-            verification_warnings=[],
-            clarification_required=clarification_required,
-        )
-        failed_checks = list(evaluation["failedChecks"])
         if verification_state is None and not evaluation["verificationPass"]:
             if "verification" not in gaps:
                 gaps.append("verification")
             failed_checks.remove("verification_state")
-        if receipt["preserveSpans"]["status"] == STATUS_PRESENT:
-            missing_spans = [
-                span for span in receipt["preserveSpans"]["items"] if span not in text
-            ]
-            if missing_spans:
-                failed_checks.append("preserve_spans")
+        missing_spans = missing_preserve_spans(receipt)
+        if missing_spans:
+            failed_checks.append("preserve_spans")
     else:
-        evaluation = {
-            "answerPass": False,
-            "answerCompleteness": {"status": "unavailable"},
-            "failedChecks": ["visible_absent"],
-            "graphUsagePass": False,
-            "structuredEvidencePass": False,
-            "verificationPass": False,
-        }
+        evaluation = absent_visible_evaluation()
         failed_checks = ["visible_absent"]
 
     failed_checks.extend(link_opening["failedChecks"])
 
     answer_pass = bool(evaluation["answerPass"]) and not missing_spans
-    status = (
-        "incomplete" if gaps
-        else "failed" if failed_checks or not answer_pass
-        else "passed"
-    )
+    status = surface_status(gaps, failed_checks, answer_pass)
     return {
         "surface": receipt["surface"],
         "role": receipt["role"],
@@ -1156,30 +1244,37 @@ def evaluate_surface(case: benchmark.BenchmarkCase, receipt: dict) -> dict:
     }
 
 
-def compare_case(
+def present_receipts(
+    case_id: str,
+    indexed_receipts: Mapping[tuple[str, str], tuple[Path, str, dict]],
+) -> dict:
+    present = {}
+    for surface in SURFACES:
+        value = indexed_receipts.get((case_id, surface))
+        if value is not None:
+            present[surface] = value
+    return present
+
+
+def unexpected_surface_rejections(present: dict, expected_surfaces: dict) -> list[dict]:
+    unexpected = sorted(set(present) - set(expected_surfaces))
+    if not unexpected:
+        return []
+    return [{
+        "surface": unexpected[0],
+        "reason": "receipt surface is absent from the trusted manifest",
+    }]
+
+
+def validate_case_surfaces(
     case: benchmark.BenchmarkCase,
     manifest: dict,
     manifest_case: dict,
-    indexed_receipts: Mapping[tuple[str, str], tuple[Path, str, dict]],
-) -> dict:
-    case_id = case.case_id
-    expected_surfaces = manifest_case["surfaces"]
-    present = {
-        surface: value
-        for surface, value in (
-            (surface, indexed_receipts.get((case_id, surface)))
-            for surface in SURFACES
-        )
-        if value is not None
-    }
-    unexpected = sorted(set(present) - set(expected_surfaces))
-    rejections = []
+    expected_surfaces: dict,
+    present: dict,
+    rejections: list[dict],
+) -> dict[str, dict]:
     surfaces: dict[str, dict] = {}
-    if unexpected:
-        rejections.append({
-            "surface": unexpected[0],
-            "reason": "receipt surface is absent from the trusted manifest",
-        })
     for surface in SURFACES:
         if surface not in expected_surfaces:
             continue
@@ -1192,7 +1287,6 @@ def compare_case(
                 receipt_payload,
                 manifest=manifest,
                 manifest_case=manifest_case,
-                case=case,
                 surface=surface,
                 expected_surface=expected_surfaces[surface],
                 path_name=path.name,
@@ -1202,54 +1296,85 @@ def compare_case(
             rejections.append({"surface": surface, "reason": str(error)})
             continue
         surfaces[surface] = evaluate_surface(case, receipt)
+    return surfaces
 
+
+def surface_pairing(surfaces: dict, rejections: list[dict]) -> tuple[dict, list[str]]:
     pairing = {}
     missing_surfaces = []
+    rejected = {item["surface"] for item in rejections}
     for surface in SURFACES:
         if surface in surfaces:
             pairing[surface] = "present"
-        elif any(item["surface"] == surface for item in rejections):
+        elif surface in rejected:
             pairing[surface] = "rejected"
         else:
             pairing[surface] = "missing"
             missing_surfaces.append(surface)
+    return pairing, missing_surfaces
+
+
+def case_status(
+    rejections: list[dict],
+    missing_surfaces: list[str],
+    evidence_gaps: list[str],
+    surfaces: dict[str, dict],
+) -> str:
+    if rejections:
+        return "rejected"
+    if missing_surfaces or evidence_gaps:
+        return "incomplete"
+    if any(
+        result["failedChecks"] or not result["answerPass"]
+        for result in surfaces.values()
+    ):
+        return "failed"
+    return "passed"
+
+
+def paired_surface_agreement(surfaces: dict[str, dict]) -> dict:
+    if len(surfaces) != 2:
+        return {"status": "unpaired"}
+    ui = surfaces["ui"]
+    mcp = surfaces["external_mcp"]
+    return {
+        "status": "paired",
+        "sameVisibleTextSha256": (
+            ui["visibleTextSha256"] is not None
+            and ui["visibleTextSha256"] == mcp["visibleTextSha256"]
+        ),
+        "sameAnswerPass": ui["answerPass"] == mcp["answerPass"],
+        "sameFailedChecks": ui["failedChecks"] == mcp["failedChecks"],
+        "answerPass": {"ui": ui["answerPass"], "external_mcp": mcp["answerPass"]},
+        "failedChecks": {
+            "ui": ui["failedChecks"],
+            "external_mcp": mcp["failedChecks"],
+        },
+    }
+
+
+def compare_case(
+    case: benchmark.BenchmarkCase,
+    manifest: dict,
+    manifest_case: dict,
+    indexed_receipts: Mapping[tuple[str, str], tuple[Path, str, dict]],
+) -> dict:
+    case_id = case.case_id
+    expected_surfaces = manifest_case["surfaces"]
+    present = present_receipts(case_id, indexed_receipts)
+    rejections = unexpected_surface_rejections(present, expected_surfaces)
+    surfaces = validate_case_surfaces(
+        case, manifest, manifest_case, expected_surfaces, present, rejections
+    )
+
+    pairing, missing_surfaces = surface_pairing(surfaces, rejections)
 
     evidence_gaps = sorted({
         f"{surface}:{gap}"
         for surface, result in surfaces.items()
         for gap in result["evidenceGaps"]
     })
-    if rejections:
-        status = "rejected"
-    elif missing_surfaces or evidence_gaps:
-        status = "incomplete"
-    elif any(
-        result["failedChecks"] or not result["answerPass"]
-        for result in surfaces.values()
-    ):
-        status = "failed"
-    else:
-        status = "passed"
-
-    if len(surfaces) == 2:
-        ui = surfaces["ui"]
-        mcp = surfaces["external_mcp"]
-        agreement = {
-            "status": "paired",
-            "sameVisibleTextSha256": (
-                ui["visibleTextSha256"] is not None
-                and ui["visibleTextSha256"] == mcp["visibleTextSha256"]
-            ),
-            "sameAnswerPass": ui["answerPass"] == mcp["answerPass"],
-            "sameFailedChecks": ui["failedChecks"] == mcp["failedChecks"],
-            "answerPass": {"ui": ui["answerPass"], "external_mcp": mcp["answerPass"]},
-            "failedChecks": {
-                "ui": ui["failedChecks"],
-                "external_mcp": mcp["failedChecks"],
-            },
-        }
-    else:
-        agreement = {"status": "unpaired"}
+    status = case_status(rejections, missing_surfaces, evidence_gaps, surfaces)
 
     return {
         "caseId": case_id,
@@ -1262,7 +1387,7 @@ def compare_case(
         "rejections": rejections,
         "status": status,
         "comparisonPass": status == "passed",
-        "surfaceAgreement": agreement,
+        "surfaceAgreement": paired_surface_agreement(surfaces),
         "surfaces": surfaces,
     }
 
@@ -1385,12 +1510,7 @@ def compare_receipts(
     return build_comparison(cases, suite_payload, manifest_path, receipts_dir)["report"]
 
 
-def validate_performance_plan(payload: dict, suite_payload: dict) -> dict:
-    keys = {
-        "schemaVersion", "kind", "suiteId", "caseSetSha256", "baseline",
-        "candidate", "minimumPairs", "uiClock",
-    }
-    payload = object_fields(payload, keys, keys, "performance plan")
+def validate_plan_identity(payload: dict, suite_payload: dict) -> None:
     version = payload["schemaVersion"]
     if type(version) is not int or version != RECEIPT_SCHEMA_VERSION:
         raise ValueError("unsupported performance plan schema")
@@ -1402,24 +1522,43 @@ def validate_performance_plan(payload: dict, suite_payload: dict) -> dict:
     if not benchmark.valid_sha256(payload["caseSetSha256"]):
         raise ValueError("invalid performance plan.caseSetSha256")
 
+
+def validate_plan_arm(label: str, arm: Any) -> dict:
+    name = f"performance plan.{label}"
     arm_keys = {"manifestSha256", "requestProfileSha256"}
-    for label in ("baseline", "candidate"):
-        name = f"performance plan.{label}"
-        arm = object_fields(payload[label], arm_keys, arm_keys, name)
-        for key in sorted(arm_keys):
-            if not benchmark.valid_sha256(arm[key]):
-                raise ValueError(f"invalid {name}.{key}")
-    baseline, candidate = payload["baseline"], payload["candidate"]
+    arm = object_fields(arm, arm_keys, arm_keys, name)
+    for key in sorted(arm_keys):
+        if not benchmark.valid_sha256(arm[key]):
+            raise ValueError(f"invalid {name}.{key}")
+    return arm
+
+
+def validate_plan_arm_relationship(baseline: dict, candidate: dict) -> None:
     if baseline["manifestSha256"] == candidate["manifestSha256"]:
         raise ValueError("performance plan arms require distinct manifests")
     if baseline["requestProfileSha256"] != candidate["requestProfileSha256"]:
         raise ValueError("performance plan arms require one request profile")
 
+
+def validate_plan_minimum_pairs(value: Any) -> None:
     names = set(SURFACES)
-    minimum = object_fields(payload["minimumPairs"], names, names, "performance plan.minimumPairs")
-    for surface, value in minimum.items():
-        if type(value) is not int or not MINIMUM_PAIRS_FLOOR <= value <= MAX_CASES:
+    minimum = object_fields(value, names, names, "performance plan.minimumPairs")
+    for surface, pair_count in minimum.items():
+        if type(pair_count) is not int or not MINIMUM_PAIRS_FLOOR <= pair_count <= MAX_CASES:
             raise ValueError(f"invalid performance plan.minimumPairs.{surface}")
+
+
+def validate_performance_plan(payload: dict, suite_payload: dict) -> dict:
+    keys = {
+        "schemaVersion", "kind", "suiteId", "caseSetSha256", "baseline",
+        "candidate", "minimumPairs", "uiClock",
+    }
+    payload = object_fields(payload, keys, keys, "performance plan")
+    validate_plan_identity(payload, suite_payload)
+    baseline = validate_plan_arm("baseline", payload["baseline"])
+    candidate = validate_plan_arm("candidate", payload["candidate"])
+    validate_plan_arm_relationship(baseline, candidate)
+    validate_plan_minimum_pairs(payload["minimumPairs"])
     if payload["uiClock"] not in (UI_SSE_CLOCK, UI_READBACK_CLOCK):
         raise ValueError("invalid performance plan.uiClock")
     return payload
@@ -1433,11 +1572,7 @@ def manifest_slots(manifest: dict) -> dict[tuple[str, str], dict]:
     }
 
 
-def validate_cohort(
-    plan: dict, baseline: dict, candidate: dict
-) -> tuple[dict, dict]:
-    """One pass over arms: cohort identity, declared slots, unique identities."""
-    arms = {"baseline": baseline, "candidate": candidate}
+def validate_cohort_identity(plan: dict, arms: dict) -> None:
     for label, arm in arms.items():
         manifest = arm["manifest"]
         if arm["report"]["manifestSha256"] != plan[label]["manifestSha256"]:
@@ -1448,8 +1583,11 @@ def validate_cohort(
             raise ValueError(
                 f"performance plan caseSetSha256 does not match the {label} manifest"
             )
-    baseline_manifest = arms["baseline"]["manifest"]
-    candidate_manifest = arms["candidate"]["manifest"]
+
+
+def validate_cohort_distinctness(
+    baseline_manifest: dict, candidate_manifest: dict
+) -> None:
     if baseline_manifest["sourceRevision"] == candidate_manifest["sourceRevision"]:
         raise ValueError("performance cohort requires distinct source revisions")
     if (
@@ -1463,33 +1601,124 @@ def validate_cohort(
     for case in candidate_manifest["cases"]:
         if case["scope"] != baseline_scopes[case["caseId"]]:
             raise ValueError("performance cohort requires identical case scope")
-    slots = {label: manifest_slots(arm["manifest"]) for label, arm in arms.items()}
-    if set(slots["baseline"]) != set(slots["candidate"]):
-        raise ValueError("performance cohort requires identical declared slots")
 
+
+def cohort_slot_identities(slot: dict) -> list[tuple[str, str]]:
+    execution = slot["execution"]
+    identities = [
+        ("query", identity) for identity in sorted(execution_id_set(execution))
+    ]
+    identities.append(("runtime", execution["runtimeExecutionId"]))
+    return identities
+
+
+def validate_arm_rejection_surfaces(label: str, arm: dict, declared: dict) -> None:
+    for case in arm["report"]["cases"]:
+        for rejection in case["rejections"]:
+            if (case["caseId"], rejection["surface"]) not in declared:
+                raise ValueError(
+                    f"{label} receipt uses a surface absent from its manifest"
+                )
+
+
+def validate_cohort_owners(label: str, declared: dict, owners: dict) -> None:
+    for (case_id, surface), slot in sorted(declared.items()):
+        owner = f"{label}:{case_id}/{surface}"
+        for family, identity in cohort_slot_identities(slot):
+            if (family, identity) in owners:
+                raise ValueError(
+                    f"performance cohort reuses a {family} execution identity "
+                    f"across slots or arms ({owners[(family, identity)]} and {owner})"
+                )
+            owners[(family, identity)] = owner
+
+
+def validate_cohort_slots(arms: dict, slots: dict) -> None:
     owners: dict[tuple[str, str], str] = {}
     for label, arm in arms.items():
         declared = slots[label]
-        for case in arm["report"]["cases"]:
-            for rejection in case["rejections"]:
-                if (case["caseId"], rejection["surface"]) not in declared:
-                    raise ValueError(
-                        f"{label} receipt uses a surface absent from its manifest"
-                    )
-        for (case_id, surface), slot in sorted(declared.items()):
-            owner = f"{label}:{case_id}/{surface}"
-            execution = slot["execution"]
-            identities = [
-                ("query", identity) for identity in sorted(execution_id_set(execution))
-            ] + [("runtime", execution["runtimeExecutionId"])]
-            for family, identity in identities:
-                if (family, identity) in owners:
-                    raise ValueError(
-                        f"performance cohort reuses a {family} execution identity "
-                        f"across slots or arms ({owners[(family, identity)]} and {owner})"
-                    )
-                owners[(family, identity)] = owner
+        validate_arm_rejection_surfaces(label, arm, declared)
+        validate_cohort_owners(label, declared, owners)
+
+
+def validate_cohort(
+    plan: dict, baseline: dict, candidate: dict
+) -> tuple[dict, dict]:
+    """One pass over arms: cohort identity, declared slots, unique identities."""
+    arms = {"baseline": baseline, "candidate": candidate}
+    validate_cohort_identity(plan, arms)
+    baseline_manifest = arms["baseline"]["manifest"]
+    candidate_manifest = arms["candidate"]["manifest"]
+    validate_cohort_distinctness(baseline_manifest, candidate_manifest)
+    slots = {label: manifest_slots(arm["manifest"]) for label, arm in arms.items()}
+    if set(slots["baseline"]) != set(slots["candidate"]):
+        raise ValueError("performance cohort requires identical declared slots")
+    validate_cohort_slots(arms, slots)
     return slots["baseline"], slots["candidate"]
+
+
+def missing_arm_evidence(rejection: str | None) -> dict:
+    return {
+        "elapsedMs": None,
+        "surfaceStatus": None,
+        "receiptSha256": None,
+        "execution": None,
+        "evidenceGaps": [],
+        "dispositions": [f"rejected:{rejection}" if rejection is not None else "receipt_missing"],
+    }
+
+
+def manifest_timing_dispositions(
+    expected_slot: dict, required_source: str
+) -> list[str]:
+    dispositions = []
+    source = expected_slot["latencySource"]
+    if source is None:
+        dispositions.append("manifest_timing_not_declared")
+    elif source != required_source:
+        dispositions.append("manifest_timing_source_not_allowed")
+    if expected_slot["replay"] != {"status": STATUS_NONE, "executionIds": []}:
+        dispositions.append("manifest_replay_not_none")
+    return dispositions
+
+
+def observed_evidence_dispositions(result: dict) -> list[str]:
+    dispositions = [f"evidence_gap:{gap}" for gap in result["evidenceGaps"]]
+    if result["status"] != "passed":
+        dispositions.append(f"surface_not_passed:{result['status']}")
+    dispositions.extend(f"failed_check:{check}" for check in result["failedChecks"])
+    return dispositions
+
+
+def timing_dispositions(result: dict) -> tuple[float | None, list[str]]:
+    dispositions = []
+    elapsed = result["lineage"]["latency"]["answerLatencyMs"]
+    if elapsed is None:
+        dispositions.append("latency_not_observed")
+    elif elapsed <= 0:
+        dispositions.append("latency_not_positive")
+        elapsed = None
+    if result["ready"] is not True:
+        dispositions.append("readiness_not_ready")
+    return elapsed, dispositions
+
+
+def ui_recovery_dispositions(
+    expected_slot: dict, required_source: str, execution: dict, result: dict
+) -> list[str]:
+    dispositions = []
+    expected_recovery = expected_slot["recovery"]
+    if expected_recovery is None or expected_recovery["status"] == STATUS_ABSENT:
+        dispositions.append("manifest_recovery_not_declared")
+    recovery = result["lineage"]["recovery"]
+    if required_source == UI_SSE_CLOCK:
+        if recovery["status"] != STATUS_NONE:
+            dispositions.append("ui_clock_sse_recovery_not_none")
+    elif recovery["status"] != STATUS_PRESENT:
+        dispositions.append("ui_clock_readback_recovery_absent")
+    elif recovery["requests"] != [f"GET /v1/query/executions/{execution['primaryExecutionId']}"]:
+        dispositions.append("ui_clock_readback_target_mismatch")
+    return dispositions
 
 
 def pair_arm_evidence(
@@ -1502,50 +1731,17 @@ def pair_arm_evidence(
         None,
     )
     if result is None:
-        return {
-            "elapsedMs": None,
-            "surfaceStatus": None,
-            "receiptSha256": None,
-            "execution": None,
-            "evidenceGaps": [],
-            "dispositions": [f"rejected:{rejection}" if rejection is not None else "receipt_missing"],
-        }
+        return missing_arm_evidence(rejection)
 
     execution = result["execution"]
-    dispositions: list[str] = []
-    source = expected_slot["latencySource"]
-    if source is None:
-        dispositions.append("manifest_timing_not_declared")
-    elif source != required_source:
-        dispositions.append("manifest_timing_source_not_allowed")
-    if expected_slot["replay"] != {"status": STATUS_NONE, "executionIds": []}:
-        dispositions.append("manifest_replay_not_none")
-    dispositions.extend(f"evidence_gap:{gap}" for gap in result["evidenceGaps"])
-    if result["status"] != "passed":
-        dispositions.append(f"surface_not_passed:{result['status']}")
-    dispositions.extend(f"failed_check:{check}" for check in result["failedChecks"])
-
-    elapsed = result["lineage"]["latency"]["answerLatencyMs"]
-    if elapsed is None:
-        dispositions.append("latency_not_observed")
-    elif elapsed <= 0:
-        dispositions.append("latency_not_positive")
-        elapsed = None
-    if result["ready"] is not True:
-        dispositions.append("readiness_not_ready")
-
+    elapsed, timing = timing_dispositions(result)
+    dispositions = manifest_timing_dispositions(expected_slot, required_source)
+    dispositions.extend(observed_evidence_dispositions(result))
+    dispositions.extend(timing)
     if surface == "ui":
-        expected_recovery = expected_slot["recovery"]
-        if expected_recovery is None or expected_recovery["status"] == STATUS_ABSENT:
-            dispositions.append("manifest_recovery_not_declared")
-        recovery = result["lineage"]["recovery"]
-        if required_source == UI_SSE_CLOCK:
-            if recovery["status"] != STATUS_NONE:
-                dispositions.append("ui_clock_sse_recovery_not_none")
-        elif recovery["status"] != STATUS_PRESENT:
-            dispositions.append("ui_clock_readback_recovery_absent")
-        elif recovery["requests"] != [f"GET /v1/query/executions/{execution['primaryExecutionId']}"]:
-            dispositions.append("ui_clock_readback_target_mismatch")
+        dispositions.extend(
+            ui_recovery_dispositions(expected_slot, required_source, execution, result)
+        )
     elif execution["visibleExecutionId"] != execution["primaryExecutionId"]:
         dispositions.append("external_primary_does_not_own_visible_answer")
     return {
@@ -1563,17 +1759,9 @@ def pair_arm_evidence(
     }
 
 
-def build_performance_section(
-    *, plan: dict, plan_sha256: str, baseline: dict, candidate: dict
-) -> dict:
-    baseline_slots, candidate_slots = validate_cohort(plan, baseline, candidate)
-    reports = {"baseline": baseline["report"], "candidate": candidate["report"]}
-    arm_cases = {
-        label: {case["caseId"]: case for case in report["cases"]}
-        for label, report in reports.items()
-    }
-    slots = {"baseline": baseline_slots, "candidate": candidate_slots}
-    sources = {"ui": plan["uiClock"], "external_mcp": EXTERNAL_TIMING_SOURCE}
+def performance_pairs(
+    candidate_slots: dict, arm_cases: dict, slots: dict, sources: dict
+) -> list[dict]:
     pairs = []
     for case_id, surface in candidate_slots:
         arms = {
@@ -1597,46 +1785,81 @@ def build_performance_section(
         if reasons:
             pair["exclusionReasons"] = reasons
         pairs.append(pair)
+    return pairs
 
-    surfaces_summary = {}
-    for surface in SURFACES:
-        expected = [pair for pair in pairs if pair["surface"] == surface]
-        usable = [pair for pair in expected if pair["status"] == "usable"]
-        minimum = plan["minimumPairs"][surface]
-        summary = {
-            "expectedPairs": len(expected),
-            "usablePairs": len(usable),
-            "excludedPairs": len(expected) - len(usable),
-            "minimumPairs": minimum,
-            "baselineP90": None,
-            "candidateP90": None,
-            "gate": "incomplete",
-        }
-        if len(usable) == len(expected) and len(expected) >= minimum:
-            baseline_p90 = benchmark.nearest_rank_percentile(
-                [pair["baseline"]["elapsedMs"] for pair in usable], 90
-            )
-            candidate_p90 = benchmark.nearest_rank_percentile(
-                [pair["candidate"]["elapsedMs"] for pair in usable], 90
-            )
-            if not baseline_p90 or not candidate_p90:
-                summary["belowResolution"] = True
-            else:
-                summary["baselineP90"] = baseline_p90
-                summary["candidateP90"] = candidate_p90
-                within = (
-                    Decimal(str(candidate_p90)) <= Decimal(str(baseline_p90)) * P90_TARGET_RATIO
-                )
-                summary["gate"] = "passed" if within else "failed"
-        surfaces_summary[surface] = summary
+
+def performance_percentiles(usable: list[dict]) -> tuple[float, float]:
+    baseline_p90 = benchmark.nearest_rank_percentile(
+        [pair["baseline"]["elapsedMs"] for pair in usable], 90
+    )
+    candidate_p90 = benchmark.nearest_rank_percentile(
+        [pair["candidate"]["elapsedMs"] for pair in usable], 90
+    )
+    return baseline_p90, candidate_p90
+
+
+def performance_gate(baseline_p90: float, candidate_p90: float) -> str:
+    within = (
+        Decimal(str(candidate_p90)) <= Decimal(str(baseline_p90)) * P90_TARGET_RATIO
+    )
+    return "passed" if within else "failed"
+
+
+def surface_performance_summary(
+    pairs: list[dict], surface: str, minimum: int
+) -> dict:
+    expected = [pair for pair in pairs if pair["surface"] == surface]
+    usable = [pair for pair in expected if pair["status"] == "usable"]
+    summary = {
+        "expectedPairs": len(expected),
+        "usablePairs": len(usable),
+        "excludedPairs": len(expected) - len(usable),
+        "minimumPairs": minimum,
+        "baselineP90": None,
+        "candidateP90": None,
+        "gate": "incomplete",
+    }
+    if len(usable) == len(expected) and len(expected) >= minimum:
+        baseline_p90, candidate_p90 = performance_percentiles(usable)
+        if not baseline_p90 or not candidate_p90:
+            summary["belowResolution"] = True
+        else:
+            summary["baselineP90"] = baseline_p90
+            summary["candidateP90"] = candidate_p90
+            summary["gate"] = performance_gate(baseline_p90, candidate_p90)
+    return summary
+
+
+def performance_verdict(gates: list[str]) -> str:
+    if "incomplete" in gates:
+        return "incomplete"
+    if "failed" in gates:
+        return "regression"
+    return "passed"
+
+
+def build_performance_section(
+    *, plan: dict, plan_sha256: str, baseline: dict, candidate: dict
+) -> dict:
+    baseline_slots, candidate_slots = validate_cohort(plan, baseline, candidate)
+    reports = {"baseline": baseline["report"], "candidate": candidate["report"]}
+    arm_cases = {
+        label: {case["caseId"]: case for case in report["cases"]}
+        for label, report in reports.items()
+    }
+    slots = {"baseline": baseline_slots, "candidate": candidate_slots}
+    sources = {"ui": plan["uiClock"], "external_mcp": EXTERNAL_TIMING_SOURCE}
+    pairs = performance_pairs(candidate_slots, arm_cases, slots, sources)
+
+    surfaces_summary = {
+        surface: surface_performance_summary(
+            pairs, surface, plan["minimumPairs"][surface]
+        )
+        for surface in SURFACES
+    }
 
     gates = [summary["gate"] for summary in surfaces_summary.values()]
-    if "incomplete" in gates:
-        verdict = "incomplete"
-    elif "failed" in gates:
-        verdict = "regression"
-    else:
-        verdict = "passed"
+    verdict = performance_verdict(gates)
     return {
         "schemaVersion": RECEIPT_SCHEMA_VERSION,
         "kind": PERFORMANCE_KIND,

@@ -552,6 +552,7 @@ pub(super) async fn materialize_snapshot_resource(
                 title: extraction_title(&extraction_plan.source_map)
                     .or_else(|| fallback_title_from_url(&resource.final_url)),
                 storage_key: storage_key.to_string(),
+                admitted_html: super::support::admitted_html_unit(extraction_plan),
             },
         )
         .await

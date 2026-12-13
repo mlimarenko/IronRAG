@@ -1,13 +1,11 @@
 use super::test_prelude::*;
 
-use super::agent_grounding::{
-    admitted_manifest_chunks, composed_verification_evidence, is_system_statement_passthrough,
-};
+use super::agent_grounding::{admitted_manifest_chunks, composed_verification_evidence};
 use crate::services::query::assistant_grounding::{
     AdmittedAgentSource, AgentEvidenceManifest, AssistantGroundingEvidence,
 };
 use crate::services::query::execution::{
-    AnswerKind, AnswerVerificationRequest, AuthoritativeAnswerEvidence, RuntimeAnswerVerification,
+    AnswerVerificationRequest, AuthoritativeAnswerEvidence, RuntimeAnswerVerification,
     RuntimeChunkScoreKind, RuntimeMatchedChunk, enrich_query_assembly_diagnostics,
     enrich_query_candidate_summary, verify_answer_against_authoritative_evidence,
 };
@@ -49,22 +47,6 @@ fn admitted_manifest_chunks_preserve_every_source_identity() {
 }
 
 #[test]
-fn system_statement_passthrough_requires_a_child_system_statement_kind() {
-    assert!(is_system_statement_passthrough(
-        AgentAnswerProvenance::GroundedAnswerPassthrough,
-        Some(AnswerKind::MissingExplicitDocument),
-    ));
-    assert!(!is_system_statement_passthrough(
-        AgentAnswerProvenance::GroundedAnswerPassthrough,
-        None,
-    ));
-    assert!(!is_system_statement_passthrough(
-        AgentAnswerProvenance::Composed,
-        Some(AnswerKind::MissingExplicitDocument),
-    ));
-}
-
-#[test]
 fn ui_agent_no_tool_answer_has_no_verifiable_tool_evidence() {
     let grounding = AssistantGroundingEvidence::default();
 
@@ -102,145 +84,9 @@ fn ui_agent_child_execution_is_verifiable_tool_evidence() {
 }
 
 #[test]
-fn ui_agent_tool_evidence_always_requires_parent_verification() {
-    assert!(agent_answer_requires_parent_tool_evidence_verification(true));
-    assert!(!agent_answer_requires_parent_tool_evidence_verification(false));
-}
-
-#[test]
-fn grounded_answer_passthrough_skips_only_parent_model_revision() {
-    assert!(!agent_answer_allows_parent_model_revision(
-        AgentAnswerProvenance::GroundedAnswerPassthrough,
-    ));
-    assert!(agent_answer_allows_parent_model_revision(AgentAnswerProvenance::Composed,));
-    assert!(agent_answer_requires_parent_tool_evidence_verification(true));
-}
-
-#[test]
-fn grounded_answer_outcome_preserves_nonfactual_child_outcomes() {
-    let clarification = QueryClarification {
-        required: true,
-        question: Some("Which neutral variant?".to_string()),
-        answer_candidates: Vec::new(),
-    };
-    for outcome in [
-        AgentGroundedAnswerOutcome {
-            source_execution_id: None,
-            disposition: QueryAnswerDisposition::FactualReady,
-            clarification: QueryClarification::default(),
-        },
-        AgentGroundedAnswerOutcome {
-            source_execution_id: None,
-            disposition: QueryAnswerDisposition::SafeFallback,
-            clarification: QueryClarification::default(),
-        },
-        AgentGroundedAnswerOutcome {
-            source_execution_id: None,
-            disposition: QueryAnswerDisposition::Clarification,
-            clarification: clarification.clone(),
-        },
-    ] {
-        let selected = finalized_agent_answer_outcome(
-            AgentAnswerProvenance::GroundedAnswerPassthrough,
-            Some(&outcome),
-            QueryAnswerDisposition::FactualReady,
-        )
-        .expect("valid child outcome");
-
-        assert_eq!(selected, (outcome.disposition, outcome.clarification));
-    }
-}
-
-#[test]
-fn exact_passthrough_selects_only_the_actual_winning_child() {
-    let earlier = Uuid::from_u128(11);
-    let selected = Uuid::from_u128(22);
-    let mut outcome = AgentGroundedAnswerOutcome {
-        source_execution_id: Some(selected),
-        disposition: QueryAnswerDisposition::FactualReady,
-        clarification: QueryClarification::default(),
-    };
-    assert_eq!(
-        super::agent_grounding::selected_agent_child_execution_ids(
-            AgentAnswerProvenance::GroundedAnswerPassthrough,
-            Some(&outcome),
-            &[earlier, selected]
-        )
-        .expect("selected observed child"),
-        vec![selected]
-    );
-    assert_eq!(
-        super::agent_grounding::selected_agent_child_execution_ids(
-            AgentAnswerProvenance::Composed,
-            None,
-            &[earlier, selected]
-        )
-        .expect("composed evidence"),
-        vec![earlier, selected]
-    );
-    outcome.source_execution_id = Some(Uuid::from_u128(99));
-    assert!(
-        super::agent_grounding::selected_agent_child_execution_ids(
-            AgentAnswerProvenance::GroundedAnswerPassthrough,
-            Some(&outcome),
-            &[earlier, selected]
-        )
-        .is_err()
-    );
-}
-
-#[test]
-fn parent_verification_downgrades_factual_grounded_answer_passthrough() {
-    let selected = finalized_agent_answer_outcome(
-        AgentAnswerProvenance::GroundedAnswerPassthrough,
-        Some(&AgentGroundedAnswerOutcome {
-            source_execution_id: None,
-            disposition: QueryAnswerDisposition::FactualReady,
-            clarification: QueryClarification::default(),
-        }),
-        QueryAnswerDisposition::NonTerminal,
-    )
-    .expect("valid child outcome");
-
-    assert_eq!(selected, (QueryAnswerDisposition::NonTerminal, QueryClarification::default()));
-}
-
-#[test]
-fn composed_answer_is_parent_finalized_and_outcome_mismatches_fail_closed() {
-    assert_eq!(
-        finalized_agent_answer_outcome(
-            AgentAnswerProvenance::Composed,
-            None,
-            QueryAnswerDisposition::SafeFallback,
-        )
-        .expect("composed answer"),
-        (QueryAnswerDisposition::SafeFallback, QueryClarification::default()),
-    );
-    assert!(
-        finalized_agent_answer_outcome(
-            AgentAnswerProvenance::GroundedAnswerPassthrough,
-            None,
-            QueryAnswerDisposition::FactualReady,
-        )
-        .is_err()
-    );
-    assert!(
-        finalized_agent_answer_outcome(
-            AgentAnswerProvenance::Composed,
-            Some(&AgentGroundedAnswerOutcome {
-                source_execution_id: None,
-                disposition: QueryAnswerDisposition::FactualReady,
-                clarification: QueryClarification::default(),
-            }),
-            QueryAnswerDisposition::FactualReady,
-        )
-        .is_err()
-    );
-}
-
-#[test]
 fn ui_agent_verification_corpus_is_verifiable_tool_evidence() {
     let grounding = AssistantGroundingEvidence {
+        word_counts: Vec::new(),
         verification_corpus: vec!["The supported claim.".to_string()],
         document_references: Vec::new(),
     };
@@ -251,6 +97,7 @@ fn ui_agent_verification_corpus_is_verifiable_tool_evidence() {
 #[test]
 fn ui_agent_tool_result_envelope_is_not_verifier_grade_evidence() {
     let grounding = AssistantGroundingEvidence {
+        word_counts: Vec::new(),
         verification_corpus: vec![
             "[MCP tool result: read_document]\ncontent:\nThe supported claim.".to_string(),
         ],
@@ -267,6 +114,7 @@ fn ui_agent_tool_result_envelope_is_not_verifier_grade_evidence() {
 #[test]
 fn ui_agent_can_verify_from_manifest_without_a_direct_tool_excerpt() {
     let grounding = AssistantGroundingEvidence {
+        word_counts: Vec::new(),
         verification_corpus: Vec::new(),
         document_references: Vec::new(),
     };

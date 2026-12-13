@@ -1,6 +1,12 @@
 import { createContext, useContext } from 'react'
 import type { DemoScenario, Locale, Role, Theme } from '@/shared/types'
 
+export const themeLabelKeys = {
+  system: 'common.themeSystem',
+  light: 'common.themeLight',
+  dark: 'common.themeDark',
+} as const satisfies Record<Theme, string>
+
 // Local, device-scoped UI preferences (theme, panel collapse state, developer
 // mode). Session-derived values (role, locale, active workspace/library) are
 // bridged from AppContext so the real signed-in identity — never a demo

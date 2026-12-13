@@ -150,6 +150,7 @@ struct QueryConversationRowRecord {
     created_by_principal_id: Option<Uuid>,
     title: Option<String>,
     conversation_state_text: String,
+    request_surface: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -162,6 +163,7 @@ pub struct QueryConversationRow {
     pub created_by_principal_id: Option<Uuid>,
     pub title: Option<String>,
     pub conversation_state: QueryConversationState,
+    pub request_surface: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -306,6 +308,7 @@ fn map_query_conversation_row(
         created_by_principal_id: row.created_by_principal_id,
         title: row.title,
         conversation_state: parse_query_conversation_state(&row.conversation_state_text)?,
+        request_surface: row.request_surface,
         created_at: row.created_at,
         updated_at: row.updated_at,
     })

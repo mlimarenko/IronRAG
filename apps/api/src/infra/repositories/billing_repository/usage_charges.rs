@@ -102,7 +102,7 @@ pub async fn list_charges_by_execution_page(
             ",
         billing_charge_projection!("bc."),
         "
-         from billing_charge bc
+         from billing_confirmed_charge bc
          join billing_usage bu on bu.id = bc.usage_id
          join billing_provider_call bpc on bpc.id = bu.provider_call_id
          where bpc.owning_execution_kind = $1::billing_owning_execution_kind
@@ -132,7 +132,7 @@ pub async fn count_charges_by_execution<'e>(
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
         "select count(*)::bigint
-         from billing_charge bc
+         from billing_confirmed_charge bc
          join billing_usage bu on bu.id = bc.usage_id
          join billing_provider_call bpc on bpc.id = bu.provider_call_id
          where bpc.owning_execution_kind = $1::billing_owning_execution_kind

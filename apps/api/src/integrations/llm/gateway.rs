@@ -100,7 +100,7 @@ impl UnifiedGateway {
         Arc::clone(&self.provider_budget)
     }
 
-    /// Same as [`Self::open_chat_endpoint`] for the embeddings endpoint, which
+    /// Same as [`Self::open_provider_endpoint`] for the embeddings endpoint, which
     /// providers may not offer at all.
     pub(super) async fn open_embeddings_endpoint(
         &self,
@@ -112,31 +112,20 @@ impl UnifiedGateway {
             .embeddings_path
             .as_deref()
             .ok_or_else(|| anyhow!("provider {provider_kind} does not support embeddings"))?;
-        let endpoint_url =
-            provider_endpoint_url(provider_kind, &resolved.base_url, embeddings_path)?;
-        let target =
-            self.transport.prepare(&endpoint_url, resolved.allow_private_network).await.map_err(
-                |error| {
-                    ProviderCallError::target_preparation(
-                        &format!("provider target policy failed: provider={provider_kind}"),
-                        &error,
-                    )
-                },
-            )?;
-        Ok((endpoint_url, target))
+        self.open_provider_endpoint(provider_kind, resolved, embeddings_path).await
     }
 
-    /// Resolves the chat endpoint and applies the outbound network policy
+    /// Resolves the endpoint and applies the outbound network policy
     /// without taking an attempt permit. Each HTTP attempt takes its lane
     /// permit immediately before dispatch so retry backoff never occupies the
     /// other lane's capacity.
-    pub(super) async fn open_chat_endpoint(
+    pub(super) async fn open_provider_endpoint(
         &self,
         provider_kind: &str,
         resolved: &ResolvedProviderRuntime,
+        path: &str,
     ) -> Result<(Url, PreparedProviderTarget)> {
-        let endpoint_url =
-            provider_endpoint_url(provider_kind, &resolved.base_url, &resolved.runtime.chat_path)?;
+        let endpoint_url = provider_endpoint_url(provider_kind, &resolved.base_url, path)?;
         let target =
             self.transport.prepare(&endpoint_url, resolved.allow_private_network).await.map_err(
                 |error| {

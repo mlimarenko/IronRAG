@@ -48,4 +48,5 @@ use super::{
 
 mod context_references;
 mod conversation;
+mod document_windows;
 mod prepared_segments;

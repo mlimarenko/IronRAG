@@ -9,6 +9,25 @@ const number = z.number()
 const optionalNumber = number.nullish()
 const path = z.array(text)
 const timestamp = text.refine((value) => Number.isFinite(Date.parse(value)))
+const sourceAccess = z.object({ kind: text, href: text }).nullish()
+
+const documentWindow = z
+  .object({
+    executionId: z.uuid(),
+    documentId: z.uuid(),
+    revisionId: z.uuid(),
+    documentTitle: text,
+    sliceStartOffset: z.int().nonnegative(),
+    sliceEndOffset: z.int().positive(),
+    excerpt: text,
+    rank: z.int().positive(),
+    sourceAccess,
+  })
+  .refine(
+    ({ excerpt, sliceStartOffset, sliceEndOffset }) =>
+      sliceEndOffset > sliceStartOffset &&
+      Array.from(excerpt).length === sliceEndOffset - sliceStartOffset,
+  )
 
 const turn = z
   .object({
@@ -114,9 +133,10 @@ const executionDetail = z.object({
       score: number,
       documentId: optionalText,
       documentTitle: optionalText,
-      sourceAccess: z.object({ kind: text, href: text }).nullish(),
+      sourceAccess,
     }),
   ),
+  documentWindowReferences: z.array(documentWindow),
   technicalFactReferences: z.array(
     z.object({ factKind: text, displayValue: text, canonicalValue: text, score: number }),
   ),

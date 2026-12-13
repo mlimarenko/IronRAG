@@ -1,6 +1,9 @@
 use super::*;
 
 #[tracing::instrument(level = "info", name = "http.list_workspaces", skip_all, fields(item_count))]
+/// List workspaces.
+///
+/// Returns the workspaces visible to the caller.
 #[utoipa::path(
     get,
     path = "/v1/catalog/workspaces",
@@ -33,6 +36,9 @@ pub async fn list_workspaces(
     skip_all,
     fields(workspace_id = %workspace_id)
 )]
+/// Get a workspace.
+///
+/// Returns the workspace ID, slug, display name and lifecycle state.
 #[utoipa::path(
     get,
     path = "/v1/catalog/workspaces/{workspaceId}",
@@ -56,9 +62,9 @@ pub async fn get_workspace(
     Ok(Json(map_workspace(workspace)))
 }
 
-/// Partial update of a workspace's `slug`/`displayName`/`lifecycleState`.
-/// Never existed in any prior version of this API — restricted to system
-/// admins, same authorization boundary as create/delete.
+/// Update a workspace.
+///
+/// A system administrator can partially update its `slug`, `displayName` and `lifecycleState`.
 #[utoipa::path(
     patch,
     path = "/v1/catalog/workspaces/{workspaceId}",
@@ -152,6 +158,9 @@ pub async fn update_workspace(
     Ok(Json(map_workspace(workspace)))
 }
 
+/// Create a workspace.
+///
+/// The caller must be a system administrator.
 #[utoipa::path(
     post,
     path = "/v1/catalog/workspaces",
@@ -229,6 +238,10 @@ pub async fn create_workspace(
     Ok(Json(map_workspace(workspace)))
 }
 
+/// Delete a workspace.
+///
+/// Requires a system administrator. Check the operation returned with
+/// `202` to find out when deletion finishes.
 #[utoipa::path(
     delete,
     path = "/v1/catalog/workspaces/{workspaceId}",

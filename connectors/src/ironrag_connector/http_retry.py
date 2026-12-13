@@ -76,14 +76,31 @@ class RequestThrottle:
         # read as "a request was made at time zero" — that made the very first
         # request of a process wait out an interval it never used.
         self._last_request_at: float | None = None
+        self._cooldown_until: float | None = None
+
+    def penalize(self, delay_seconds: float) -> None:
+        """Push back the shared cooldown deadline for all concurrent callers.
+
+        Called when any worker receives HTTP 429 so sibling workers pause
+        instead of hammering the rate-limited endpoint during ``Retry-After``.
+        """
+        if delay_seconds <= 0:
+            return
+        deadline = self._monotonic() + delay_seconds
+        if self._cooldown_until is None or deadline > self._cooldown_until:
+            self._cooldown_until = deadline
 
     async def __aenter__(self) -> RequestThrottle:
         await self._lock.acquire()
         try:
+            now = self._monotonic()
+            wait = 0.0
             if self._min_interval > 0 and self._last_request_at is not None:
-                wait = self._min_interval - (self._monotonic() - self._last_request_at)
-                if wait > 0:
-                    await self._sleep(wait)  # type: ignore[misc]
+                wait = max(wait, self._min_interval - (now - self._last_request_at))
+            if self._cooldown_until is not None:
+                wait = max(wait, self._cooldown_until - now)
+            if wait > 0:
+                await self._sleep(wait)  # type: ignore[misc]
             self._last_request_at = self._monotonic()
         finally:
             self._lock.release()

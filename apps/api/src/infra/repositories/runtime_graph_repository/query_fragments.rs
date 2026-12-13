@@ -264,9 +264,18 @@ pub(super) fn admitted_runtime_graph_rebuild_edges_query(columns: &str) -> Strin
 }
 
 pub(super) fn admitted_runtime_graph_counts_query() -> String {
-    let node_visibility = current_graph_target!("node", "node");
-    let edge_visibility = current_graph_target!("edge", "edge");
-    runtime_graph_counts_query("", node_visibility, edge_visibility, "")
+    let sources = concat!(
+        bulk_current_graph_target_bodies!("node", "_n"),
+        ", ",
+        bulk_current_graph_target_bodies!("edge", "_e"),
+        ", ",
+    );
+    runtime_graph_counts_query(
+        sources,
+        "node.id in (select target_id from admitted_n)",
+        "edge.id in (select target_id from admitted_e)",
+        "",
+    )
 }
 
 pub(super) fn admitted_runtime_graph_exists_query() -> String {
@@ -302,7 +311,7 @@ pub(super) fn runtime_graph_nodes_by_ids_or_document_type_select_query(columns: 
 /// Substitutes only the exact leased candidate for its public source.
 /// Other documents retain the public all-evidence membership fence.
 pub(super) fn authorized_runtime_graph_counts_query() -> String {
-    let sources = r"candidate as (
+    let sources = r"candidate as materialized (
         select r.id from content_revision r
         join content_document d on d.id=r.document_id
           and d.workspace_id=r.workspace_id and d.library_id=r.library_id
@@ -328,23 +337,34 @@ pub(super) fn authorized_runtime_graph_counts_query() -> String {
                     select 1 from content_current_revision c
                     where c.document_id=d.id and c.revision_id=r.id
                       and c.workspace_id=r.workspace_id and c.library_id=r.library_id)))
-      ), supported_targets as (
+      ), lineage as materialized (
+        select distinct e.document_id, e.revision_id, e.library_id
+        from runtime_graph_evidence e
+        where e.library_id=$1 and e.document_id is not null
+          and e.revision_id is not null and e.document_id<>$3
+      ), checked as materialized (
+        select l.*, exists (
+            select 1 from content_current_revision c
+            where c.library_id=l.library_id and c.document_id=l.document_id
+              and c.revision_id=l.revision_id offset 0
+        ) as current
+        from lineage l
+      ), supported_targets as materialized (
         select evidence.target_id, evidence.target_kind
         from runtime_graph_evidence evidence
+        left join checked c on c.library_id=evidence.library_id
+          and c.document_id=evidence.document_id and c.revision_id=evidence.revision_id
         where evidence.library_id=$1
-        group by evidence.target_id,evidence.target_kind
+        group by evidence.target_id, evidence.target_kind
         having bool_and(coalesce(
             (evidence.document_id=$3 and evidence.revision_id=$4
              and evidence.activated_by_attempt_id=$5 and exists(select 1 from candidate))
-            or (evidence.document_id<>$3 and exists (
-                select 1 from content_current_revision c
-                where c.document_id=evidence.document_id and c.revision_id=evidence.revision_id
-                  and c.library_id=evidence.library_id)), false))
+            or (evidence.document_id<>$3 and c.current), false))
       ), ";
     runtime_graph_counts_query(
         sources,
-        "exists(select 1 from supported_targets t where t.target_id=node.id and t.target_kind='node')",
-        "exists(select 1 from supported_targets t where t.target_id=edge.id and t.target_kind='edge')",
+        "node.id in (select target_id from supported_targets where target_kind='node')",
+        "edge.id in (select target_id from supported_targets where target_kind='edge')",
         "where exists(select 1 from candidate)",
     )
 }

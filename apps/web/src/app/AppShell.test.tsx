@@ -3,18 +3,28 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import type { ReactNode } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AppShell } from './AppShell'
+import type * as PreferencesModule from './preferences-context'
 import { BUILD_VERSION_TAG } from '@/shared/lib/build-version'
 import { clearAccountTelemetryConsent } from '@/shared/lib/telemetry/consent'
+import type { User } from '@/shared/types'
 
 const layoutStyles = readFileSync(resolve(process.cwd(), 'src/styles/layout.css'), 'utf8')
 
+const sessionUser = vi.hoisted<User>(() => ({
+  id: 'principal-1',
+  login: 'admin',
+  displayName: 'Admin',
+  role: 'admin',
+}))
+
 const mocks = vi.hoisted(() => ({
   app: {
-    user: { id: 'principal-1', login: 'admin', displayName: 'Admin', role: 'admin' },
+    user: sessionUser,
     workspaces: [{ id: 'ws-1', slug: 'default', name: 'Default workspace' }],
     libraries: [{ id: 'library-1', name: 'Library' }],
     activeWorkspace: { id: 'ws-1', slug: 'default', name: 'Default workspace' },
@@ -39,33 +49,26 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/shared/contexts/app-context', () => ({ useApp: () => mocks.app }))
-vi.mock('./preferences-context', () => ({ usePreferences: () => mocks.prefs }))
+vi.mock('./preferences-context', async (importOriginal) => ({
+  ...(await importOriginal<typeof PreferencesModule>()),
+  usePreferences: () => mocks.prefs,
+}))
 vi.mock('@/shared/api/version', () => ({
   versionApi: { getLatestVersion: mocks.getLatestVersion },
 }))
 
-function renderShell() {
+function renderShell(children: ReactNode = <div>page body</div>) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/dashboard']}>
-        <AppShell>
-          <div>page body</div>
-        </AppShell>
+        <AppShell>{children}</AppShell>
       </MemoryRouter>
     </QueryClientProvider>,
   )
 }
 
-function overlay(): HTMLElement | null {
-  return document.querySelector('.mobile-overlay')
-}
-
-function drawerIsOpen(): boolean {
-  return document.querySelector('.mobile-drawer')?.classList.contains('is-open') ?? false
-}
-
-describe('AppShell mobile drawer backdrop', () => {
+describe('AppShell mobile navigation', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.getLatestVersion.mockResolvedValue({ version: '0.0.0', releasedAt: null })
@@ -77,25 +80,24 @@ describe('AppShell mobile drawer backdrop', () => {
 
     const trigger = screen.getByRole('button', { name: 'Menu' })
     await user.click(trigger)
-    expect(drawerIsOpen()).toBe(true)
-    expect(screen.getByRole('dialog')).toContainElement(document.activeElement as HTMLElement)
+    const drawer = screen.getByRole('dialog', { name: 'Menu' })
+    expect(drawer).toContainElement(document.activeElement as HTMLElement)
 
     await user.keyboard('{Escape}')
-    expect(drawerIsOpen()).toBe(false)
-    expect(overlay()).toBeNull()
-    expect(trigger).toHaveFocus()
+    expect(drawer).not.toBeInTheDocument()
+    await waitFor(() => expect(trigger).toHaveFocus())
   })
 
-  it('keeps the backdrop a named button and dismisses on pointer activation', async () => {
+  it('dismisses the drawer with its named close action', async () => {
     const user = userEvent.setup()
     renderShell()
 
-    await user.click(screen.getByRole('button', { name: 'Menu' }))
-
-    expect(overlay()).toHaveAttribute('aria-label', 'Close')
-    expect(overlay()?.tagName).toBe('BUTTON')
-    await user.click(overlay() as HTMLElement)
-    expect(drawerIsOpen()).toBe(false)
+    const trigger = screen.getByRole('button', { name: 'Menu' })
+    await user.click(trigger)
+    const drawer = screen.getByRole('dialog', { name: 'Menu' })
+    await user.click(within(drawer).getByRole('button', { name: 'Close' }))
+    expect(drawer).not.toBeInTheDocument()
+    await waitFor(() => expect(trigger).toHaveFocus())
   })
 })
 
@@ -176,7 +178,7 @@ describe('AppShell compact hierarchy', () => {
   })
 
   it('filters admin routes for a non-admin', () => {
-    mocks.app.user.role = 'reader'
+    mocks.app.user.role = 'viewer'
     renderShell()
     expect(
       screen.getAllByRole('link').some((link) => link.getAttribute('href')?.startsWith('/admin')),
@@ -196,27 +198,65 @@ describe('AppShell compact hierarchy', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
-  it('keeps theme, language, user details and logout in the compact header', async () => {
+  it('keeps preferences and the full identity in one account menu', async () => {
     const user = userEvent.setup()
     renderShell()
-    await user.click(screen.getByRole('button', { name: 'Theme' }))
+
+    const actions = screen.getByRole('group', { name: 'App actions' })
+    expect(within(actions).getAllByRole('button')).toHaveLength(2)
+    expect(within(actions).queryByText('Admin')).not.toBeInTheDocument()
+    const account = within(actions).getByRole('button', { name: 'User menu' })
+    await user.click(account)
+    const menu = screen.getByRole('menu')
+    expect(within(menu).getByText('Admin')).toBeVisible()
+    expect(within(menu).getByText('Role: Admin')).toBeVisible()
+    expect(within(menu).getByRole('menuitemradio', { name: 'Light' })).toBeChecked()
+    expect(within(menu).getByRole('menuitemradio', { name: 'English' })).toBeChecked()
+    await user.click(within(menu).getByRole('menuitemradio', { name: 'Dark' }))
     expect(mocks.prefs.setTheme).toHaveBeenCalledWith('dark')
-    await user.click(screen.getByRole('button', { name: 'Language' }))
+    await waitFor(() => expect(account).toHaveFocus())
+
+    await user.click(account)
+    await user.click(screen.getByRole('menuitemradio', { name: 'Русский' }))
     expect(mocks.prefs.setLocale).toHaveBeenCalledWith('ru')
-    await user.click(screen.getByRole('button', { name: 'User menu' }))
-    expect(screen.getByRole('menu')).toHaveTextContent('Adminadmin')
+    await user.click(account)
     await user.click(screen.getByRole('menuitem', { name: 'Sign out' }))
     expect(mocks.app.logout).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not present a missing shell role as a confirmed viewer role', async () => {
+    mocks.app.user.role = null
+    renderShell()
+    await userEvent.click(screen.getByRole('button', { name: 'User menu' }))
+    const menu = within(screen.getByRole('menu'))
+    expect(menu.getByText('Admin')).toBeVisible()
+    expect(menu.queryByText(/^Role:/)).not.toBeInTheDocument()
+    expect(menu.queryByRole('menuitem', { name: 'Users' })).not.toBeInTheDocument()
   })
 
   it('opens the command palette by keyboard and the scope switcher by header control', async () => {
     const user = userEvent.setup()
     renderShell()
+    const search = screen.getByRole('button', { name: /Search or jump to/ })
+    expect(search).toHaveAttribute('aria-keyshortcuts', 'Control+K Meta+K')
+    search.focus()
     await user.keyboard('{Control>}k{/Control}')
     expect(screen.getByRole('dialog', { name: 'Search' })).toBeInTheDocument()
+    expect(search).toHaveAttribute('aria-expanded', 'true')
     await user.keyboard('{Escape}')
+    await waitFor(() => expect(search).toHaveFocus())
     await user.click(screen.getByRole('button', { name: /Default workspace.*Library/ }))
     expect(screen.getByRole('dialog', { name: 'Switch workspace & library' })).toBeInTheDocument()
+  })
+
+  it('does not open global search while the user is editing', async () => {
+    const user = userEvent.setup()
+    renderShell(<textarea aria-label="Draft" />)
+    const draft = screen.getByRole('textbox', { name: 'Draft' })
+    await user.click(draft)
+    await user.keyboard('{Control>}k{/Control}')
+    expect(draft).toHaveFocus()
+    expect(screen.queryByRole('dialog', { name: 'Search' })).not.toBeInTheDocument()
   })
 
   it('preserves session and release notices', async () => {
@@ -232,17 +272,17 @@ describe('AppShell compact hierarchy', () => {
     const update = await screen.findByRole('link', { name: /Update available/ })
     expect(update).toHaveAttribute('href', 'https://example.com/release')
     expect(update).toHaveTextContent('Update available: v9.0.0')
-    const version = screen.getByRole('link', { name: BUILD_VERSION_TAG })
-    expect(version).toHaveAttribute('href', 'https://github.com/mlimarenko/IronRAG/releases')
-    expect(version).toHaveAttribute('target', '_blank')
-    expect(version).toHaveAttribute('rel', 'noreferrer')
+    const version = screen.getByText(BUILD_VERSION_TAG)
     expect(update).toHaveAttribute('target', '_blank')
     expect(update).toHaveAttribute('rel', 'noreferrer')
     expect(version.parentElement).toBe(update.parentElement)
     expect(version.parentElement).toHaveAttribute('aria-live', 'polite')
     expect(version.nextElementSibling).toBe(update)
     expect(screen.getByRole('link', { name: 'API docs' })).toHaveAttribute('href', '/swagger.html')
-    expect(screen.queryByRole('link', { name: 'GitHub' })).not.toBeInTheDocument()
+    const github = screen.getByRole('link', { name: 'GitHub' })
+    expect(github).toHaveAttribute('href', 'https://github.com/mlimarenko/IronRAG')
+    expect(github).toHaveAttribute('target', '_blank')
+    expect(github).toHaveAttribute('rel', 'noreferrer')
   })
 
   it('links an update without a release URL to the releases page', async () => {
@@ -273,7 +313,7 @@ describe('AppShell compact hierarchy', () => {
   it('keeps the current version visible when the release request fails', async () => {
     mocks.getLatestVersion.mockRejectedValue(new Error('unavailable'))
     renderShell()
-    expect(screen.getByRole('link', { name: BUILD_VERSION_TAG })).toBeInTheDocument()
+    expect(screen.getByText(BUILD_VERSION_TAG)).toBeInTheDocument()
     await waitFor(() => expect(mocks.getLatestVersion).toHaveBeenCalled())
     expect(screen.queryByRole('link', { name: /Update available/ })).not.toBeInTheDocument()
   })

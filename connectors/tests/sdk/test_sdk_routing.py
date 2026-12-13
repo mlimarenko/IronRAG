@@ -316,6 +316,26 @@ policies:
 
 
 @pytest.mark.asyncio
+async def test_routing_reloader_updates_guest_fact_demand_in_place(tmp_path: Path) -> None:
+    yaml_path, _router, policies, reloader = _reloader(tmp_path, kinds=("page",))
+    assert policies.routing_match_keys == frozenset()
+
+    yaml_path.write_text(
+        f"""
+default: {{ library: {REF_DEFAULT} }}
+rules:
+  - match: {{ shelf: engineering }}
+    target: {{ library: {REF_ENG} }}
+""".strip(),
+        encoding="utf-8",
+    )
+    _bump_mtime(yaml_path)
+
+    assert await reloader.reload_if_changed() is True
+    assert policies.routing_match_keys == frozenset({"shelf"})
+
+
+@pytest.mark.asyncio
 async def test_routing_reloader_keeps_previous_snapshot_when_resolution_fails(
     tmp_path: Path,
 ) -> None:

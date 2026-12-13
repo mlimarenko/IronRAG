@@ -1,7 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { ReactNode } from 'react'
-import { waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 const { rootRender, i18nLoaded, appLoaded, installInterceptor } = vi.hoisted(() => ({
   rootRender: vi.fn<(node: ReactNode) => void>(),
@@ -24,6 +23,32 @@ vi.mock('@/shared/i18n', async () => {
   return { default: { t: (key: string) => key } }
 })
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((settle) => {
+    resolve = settle
+  })
+  return { promise, resolve }
+}
+
+// The entrypoint owns top-level startup, so consume its import before the next
+// test even when this one fails. Cleanup still waits for that import (and lets
+// its rejection surface) after releasing a held branding response.
+function startEntrypoint(release: () => void = () => {}) {
+  const startup = import('./main')
+  onTestFinished(async () => {
+    release()
+    try {
+      await startup
+    } finally {
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
+      vi.restoreAllMocks()
+    }
+  })
+  return startup
+}
+
 beforeEach(() => {
   vi.resetModules()
   vi.clearAllMocks()
@@ -32,32 +57,24 @@ beforeEach(() => {
   document.body.innerHTML = '<div id="root"></div>'
 })
 
-afterEach(() => {
-  vi.unstubAllGlobals()
-  vi.unstubAllEnvs()
-  vi.restoreAllMocks()
-})
-
 describe('entrypoint branding startup order', () => {
   it('initializes deployment branding before evaluating i18n and App or rendering', async () => {
-    let completeFetch!: (response: Response) => void
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        () =>
-          new Promise<Response>((resolve) => {
-            completeFetch = resolve
-          }),
-      ),
-    )
-    const startup = import('./main')
-    await waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+    const response = deferred<Response>()
+    const called = deferred<void>()
+    const fetchMock = vi.fn(() => {
+      called.resolve()
+      return response.promise
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const startup = startEntrypoint(() => response.resolve(Response.json({})))
+    await Promise.race([called.promise, startup])
+    expect(fetchMock).toHaveBeenCalledOnce()
     expect(rootRender).not.toHaveBeenCalled()
     expect(i18nLoaded).not.toHaveBeenCalled()
     expect(appLoaded).not.toHaveBeenCalled()
     expect(installInterceptor).toHaveBeenCalledOnce()
 
-    completeFetch(Response.json({ displayName: 'Deployment Knowledge' }))
+    response.resolve(Response.json({ displayName: 'Deployment Knowledge' }))
     await startup
     expect(i18nLoaded).toHaveBeenCalledWith('Deployment Knowledge')
     expect(rootRender).toHaveBeenCalledOnce()
@@ -75,7 +92,8 @@ describe('entrypoint branding startup order', () => {
         ),
     )
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
-    await import('./main')
+    const startup = startEntrypoint()
+    await startup
     expect(appLoaded).not.toHaveBeenCalled()
     expect(rootRender).toHaveBeenCalledOnce()
     const markup = renderToStaticMarkup(rootRender.mock.calls[0]?.[0])

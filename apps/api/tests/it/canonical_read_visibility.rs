@@ -131,6 +131,93 @@ async fn document_detail_never_attaches_retained_a_summary_to_newly_published_c(
 
 #[tokio::test]
 #[ignore = "requires isolated postgres and redis services"]
+async fn unpublished_inspector_and_download_share_one_visible_revision() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = Box::pin(async {
+        let pg = &fixture.state.persistence.postgres;
+        let first = admission_repository::admit_content_with_failpoint(
+            pg,
+            &request(&fixture, "first-source", b"first source").await?,
+            None,
+        )
+        .await?
+        .into_bundle();
+        let document_id = first.document.id;
+        let first_id = first.revision.context("first stored revision")?.id;
+        record_extraction_failure(pg, first.mutation.id).await?;
+
+        let replacement = summary_replacement(&fixture, document_id).await?;
+        let newest = admission_repository::admit_content_with_failpoint(pg, &replacement, None)
+            .await?
+            .into_bundle();
+        let newest_id = newest.revision.context("newest stored revision")?.id;
+        record_extraction_failure(pg, newest.mutation.id).await?;
+        let auth = auth(&fixture).await?;
+        let detail = Box::pin(content::get_document(
+            auth.clone(),
+            State(fixture.state.clone()),
+            Path(document_id),
+        ))
+        .await?
+        .0;
+        assert_eq!(detail.active_revision.context("inspected revision")?.id, newest_id);
+        assert_eq!(detail.file_name.as_deref(), Some("current-c.txt"));
+        assert_eq!(
+            detail.pipeline.latest_mutation.context("failed mutation")?.failure_code.as_deref(),
+            Some("upload_extraction_failed")
+        );
+        let revisions =
+            content::list_revisions(auth.clone(), State(fixture.state.clone()), Path(document_id))
+                .await?
+                .0;
+        assert_eq!(
+            revisions.into_iter().map(|revision| revision.id).collect::<Vec<_>>(),
+            [newest_id]
+        );
+
+        let download = |revision_id| {
+            Box::pin(download_document_source(
+                auth.clone(),
+                State(fixture.state.clone()),
+                Path(document_id),
+                Query(SourceDownloadQuery { revision_id, representation: None }),
+            ))
+        };
+        for revision_id in [None, Some(newest_id)] {
+            let response = download(revision_id).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_DISPOSITION],
+                "attachment; filename=\"current-c.txt\""
+            );
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024).await?,
+                Bytes::from_static(b"public C bytes")
+            );
+        }
+        let hidden =
+            download(Some(first_id)).await.expect_err("an unlisted revision is not visible");
+        assert_eq!(hidden.into_response().status(), StatusCode::NOT_FOUND);
+        Ok(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+async fn record_extraction_failure(pg: &sqlx::PgPool, mutation_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "update content_mutation set mutation_state = 'failed', completed_at = now(),
+             failure_code = 'upload_extraction_failed' where id = $1",
+    )
+    .bind(mutation_id)
+    .execute(pg)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres and redis services"]
 async fn changing_publication_owner_discards_the_previous_revision_summary() -> Result<()> {
     let fixture = ContentLifecycleFixture::create().await?;
     let result = Box::pin(async {
@@ -651,9 +738,8 @@ impl LoopbackS3Source {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .context("failed to bind loopback S3 source stub")?;
-        let address = listener
-            .local_addr()
-            .context("failed to read loopback S3 source stub address")?;
+        let address =
+            listener.local_addr().context("failed to read loopback S3 source stub address")?;
         let expected_path = format!("/{bucket}/{storage_key}");
         let payload = Bytes::copy_from_slice(bytes);
         let accesses = Arc::new(AtomicUsize::new(0));
@@ -727,8 +813,10 @@ async fn s3_pinned_source_streams_same_origin() -> Result<()> {
         storage_settings.content_storage_s3_endpoint = Some(stub.endpoint.clone());
         storage_settings.content_storage_s3_bucket = Some(stub.bucket.clone());
         storage_settings.content_storage_s3_region = Some("us-east-1".to_owned());
-        storage_settings.content_storage_s3_access_key_id = Some(Uuid::now_v7().simple().to_string());
-        storage_settings.content_storage_s3_secret_access_key = Some(Uuid::now_v7().simple().to_string());
+        storage_settings.content_storage_s3_access_key_id =
+            Some(Uuid::now_v7().simple().to_string());
+        storage_settings.content_storage_s3_secret_access_key =
+            Some(Uuid::now_v7().simple().to_string());
         storage_settings.content_storage_s3_session_token = None;
         storage_settings.content_storage_s3_force_path_style = true;
         let mut state = fixture.state.clone();
@@ -740,10 +828,7 @@ async fn s3_pinned_source_streams_same_origin() -> Result<()> {
             auth.clone(),
             State(state.clone()),
             Path(document_id),
-            Query(SourceDownloadQuery {
-                revision_id: Some(revision_id),
-                representation: None,
-            }),
+            Query(SourceDownloadQuery { revision_id: Some(revision_id), representation: None }),
         ))
         .await
         .context("authorized exact revision must stream its original bytes")?;
@@ -767,11 +852,7 @@ async fn s3_pinned_source_streams_same_origin() -> Result<()> {
             "attachment must keep the source file name: {disposition}"
         );
         let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
-        assert_eq!(
-            body.as_ref(),
-            bytes,
-            "streamed bytes must equal the pinned revision source"
-        );
+        assert_eq!(body.as_ref(), bytes, "streamed bytes must equal the pinned revision source");
         assert_eq!(stub.accesses(), before + 1, "the handler must fetch the pinned object once");
 
         let before_stale = stub.accesses();
@@ -779,17 +860,11 @@ async fn s3_pinned_source_streams_same_origin() -> Result<()> {
             auth.clone(),
             State(state.clone()),
             Path(document_id),
-            Query(SourceDownloadQuery {
-                revision_id: Some(Uuid::now_v7()),
-                representation: None,
-            }),
+            Query(SourceDownloadQuery { revision_id: Some(Uuid::now_v7()), representation: None }),
         ))
         .await;
         assert_eq!(
-            stale
-                .expect_err("a stale exact revision must be refused")
-                .into_response()
-                .status(),
+            stale.expect_err("a stale exact revision must be refused").into_response().status(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
@@ -808,10 +883,7 @@ async fn s3_pinned_source_streams_same_origin() -> Result<()> {
             denied,
             State(state),
             Path(document_id),
-            Query(SourceDownloadQuery {
-                revision_id: Some(revision_id),
-                representation: None,
-            }),
+            Query(SourceDownloadQuery { revision_id: Some(revision_id), representation: None }),
         ))
         .await;
         let denied_status = denied_response
@@ -835,6 +907,7 @@ async fn mcp_read(
     fixture: &ContentLifecycleFixture,
     auth: &AuthContext,
     document_id: Uuid,
+    window: Option<(Uuid, usize, usize)>,
 ) -> Result<serde_json::Value> {
     let initialize = Request::post("/v1/mcp/diagnostics").header("content-type", "application/json")
         .body(Body::from(serde_json::json!({"jsonrpc":"2.0","id":"init","method":"initialize",
@@ -849,13 +922,20 @@ async fn mcp_read(
         let payload: serde_json::Value = serde_json::from_slice(&bytes)?;
         anyhow::bail!("native MCP initialization returned no session: {:?}", payload.get("error"));
     };
+    let arguments = match window {
+        Some((revision_id, start, length)) => serde_json::json!({
+            "documentId": document_id, "expectedRevisionId": revision_id,
+            "mode": "excerpt", "startOffset": start, "length": length
+        }),
+        None => serde_json::json!({"documentId": document_id, "mode": "full"}),
+    };
     let call = Request::post("/v1/mcp/diagnostics")
         .header("content-type", "application/json")
         .header(MCP_PROTOCOL_HEADER, MCP_PROTOCOL_VERSION)
         .header(MCP_SESSION_HEADER, session)
         .body(Body::from(
             serde_json::json!({"jsonrpc":"2.0","id":"read","method":"tools/call",
-            "params":{"name":"read_document","arguments":{"documentId":document_id,"mode":"full"}}})
+             "params":{"name":"read_document","arguments":arguments}})
             .to_string(),
         ))?;
     let response =
@@ -874,29 +954,123 @@ async fn native_document_read_preserves_canonical_offsets_for_semantic_preparati
         .try_init();
     let fixture = ContentLifecycleFixture::create().await?;
     let result = Box::pin(async {
-        let canonical = "\nAllowed.\n";
+        use ironrag_contracts::assistant::semantic_verification::{
+            SemanticEvidenceScope, SemanticSourceLocator,
+        };
+
+        let canonical = "\nβ🙂Разрешено.\n";
         let a = admission_repository::admit_content_with_failpoint(
             &fixture.state.persistence.postgres,
-            &request(&fixture, "canonical-offsets", canonical.as_bytes()).await?, None,
-        ).await?.into_bundle();
+            &request(&fixture, "canonical-offsets", canonical.as_bytes()).await?,
+            None,
+        )
+        .await?
+        .into_bundle();
         let revision_id = publish(&fixture, &a, canonical).await?;
-        let (execution_id, _, _) = cached_execution(&fixture, revision_id).await?;
-        let response = mcp_read(&fixture, &auth(&fixture).await?, a.document.id).await?;
-        let native = response.pointer("/result/structuredContent").context("native read payload")?.clone();
+        let (execution_id, _, bundle_id) = cached_execution(&fixture, revision_id).await?;
+        let auth = auth(&fixture).await?;
+        let response = mcp_read(&fixture, &auth, a.document.id, None).await?;
+        let native =
+            response.pointer("/result/structuredContent").context("native read payload")?.clone();
         assert_eq!(native["content"], canonical);
         assert_eq!(native["sliceStartOffset"], 0);
         assert_eq!(native["sliceEndOffset"], canonical.chars().count());
         assert_eq!(native["totalContentLength"], canonical.chars().count());
-        let sources = fixture.state.application_services.query.semantic_sources_from_native_read_for_test(
-            &fixture.state, execution_id, native,
-        ).await?;
-        let complete = sources.iter().find(|source| source.scope ==
-            ironrag_contracts::assistant::semantic_verification::SemanticEvidenceScope::CompleteDocument)
+        let report = fixture
+            .state
+            .application_services
+            .query
+            .semantic_report_from_native_read_for_test(&fixture.state, execution_id, native)
+            .await?;
+        let complete = report
+            .sources
+            .iter()
+            .find(|source| source.scope == SemanticEvidenceScope::CompleteDocument)
             .context("actual full canonical scope")?;
         assert_eq!(complete.text, canonical);
         assert_eq!(complete.document_revision_id, revision_id);
+
+        let response = mcp_read(&fixture, &auth, a.document.id, Some((revision_id, 2, 4))).await?;
+        let native = response
+            .pointer("/result/structuredContent")
+            .context("native excerpt payload")?
+            .clone();
+        assert_eq!(native["content"], "🙂Раз");
+        let report = fixture
+            .state
+            .application_services
+            .query
+            .semantic_report_from_native_read_for_test(&fixture.state, execution_id, native)
+            .await?;
+        let semantic_source_id = report
+            .sources
+            .iter()
+            .find(|source| {
+                source.locator == (SemanticSourceLocator::DocumentSlice { start: 3, end: 13 })
+            })
+            .context("semantic window has UTF-8 byte coordinates")?
+            .source_id
+            .clone();
+        let window = serde_json::json!({
+            "documentId": a.document.id,
+            "revisionId": revision_id,
+            "documentTitle": "Canonical offsets",
+            "sliceStartOffset": 2,
+            "sliceEndOffset": 6,
+            "excerpt": "🙂Раз",
+            "rank": 1,
+            "sourceAccess": {"kind": "stored_document", "href": "/outdated-source"}
+        });
+        let mut wrong_text = window.clone();
+        wrong_text["sliceStartOffset"] = serde_json::json!(1);
+        wrong_text["sliceEndOffset"] = serde_json::json!(2);
+        wrong_text["excerpt"] = serde_json::json!("я");
+        let pg = &fixture.state.persistence.postgres;
+        sqlx::query(
+            "update knowledge_context_bundle set assembly_diagnostics=$1, candidate_summary=$2
+             where bundle_id=$3",
+        )
+        .bind(serde_json::json!({
+            "assistantGrounding": {"documentReferences": [window.clone(), wrong_text, window]}
+        }))
+        .bind(
+            serde_json::json!({"answerDisposition":"non_terminal", "semanticVerification":report}),
+        )
+        .bind(bundle_id)
+        .execute(pg)
+        .await?;
+        let detail = fixture
+            .state
+            .application_services
+            .query
+            .get_execution(&fixture.state, execution_id)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+
+        let [reference] = detail.document_window_references.as_slice() else {
+            anyhow::bail!("expected exactly one proven character window");
+        };
+        assert_eq!(reference.document_id, a.document.id);
+        assert_eq!(reference.revision_id, revision_id);
+        assert_eq!((reference.slice_start_offset, reference.slice_end_offset), (2, 6));
+        assert_eq!(reference.excerpt, "🙂Раз");
+        assert_eq!(reference.semantic_source_id.as_deref(), Some(semantic_source_id.as_str()));
+        assert!(reference.source_access.is_none(), "must not replay the outdated source path");
+        let block_ids: Vec<Uuid> = sqlx::query_scalar(
+            "select block_id from knowledge_structured_block where revision_id=$1",
+        )
+        .bind(revision_id)
+        .fetch_all(pg)
+        .await?;
+        assert!(
+            detail
+                .prepared_segment_references
+                .iter()
+                .all(|block| block_ids.contains(&block.segment_id))
+        );
         Ok(())
-    }).await;
+    })
+    .await;
     fixture.cleanup().await?;
     result
 }
@@ -929,7 +1103,7 @@ async fn canonical_read_family_denies_old_a_with_preaccepted_b_and_permits_bound
             axum::body::to_bytes(initial.into_body(), 128 * 1024).await?.as_ref(),
             b"restricted A bytes"
         );
-        let initial_mcp = mcp_read(&fixture, &auth, document_id).await?;
+        let initial_mcp = mcp_read(&fixture, &auth, document_id, None).await?;
         assert_ne!(initial_mcp["result"]["isError"], true, "{initial_mcp}");
         assert_eq!(initial_mcp["result"]["structuredContent"]["content"], "restricted A bytes");
 
@@ -1047,7 +1221,7 @@ async fn canonical_read_family_denies_old_a_with_preaccepted_b_and_permits_bound
             .await
             .is_err()
         );
-        let hidden = mcp_read(&fixture, &auth, document_id).await?;
+        let hidden = mcp_read(&fixture, &auth, document_id, None).await?;
         assert_eq!(hidden["result"]["isError"], true, "{hidden}");
         assert!(!hidden.to_string().contains("restricted A bytes"));
         assert!(
@@ -1107,7 +1281,7 @@ async fn canonical_read_family_denies_old_a_with_preaccepted_b_and_permits_bound
             .await
             .is_err()
         );
-        let public = mcp_read(&fixture, &auth, document_id).await?;
+        let public = mcp_read(&fixture, &auth, document_id, None).await?;
         assert_ne!(public["result"]["isError"], true, "{public}");
         assert_eq!(public["result"]["structuredContent"]["content"], "public C bytes");
         assert_eq!(
@@ -1161,11 +1335,16 @@ async fn canonical_read_family_denies_old_a_with_preaccepted_b_and_permits_bound
         .bind(document_id)
         .execute(pg)
         .await?;
+        let download = Box::pin(download_document_source(
+            auth.clone(),
+            State(fixture.state.clone()),
+            Path(document_id),
+            Query(SourceDownloadQuery { revision_id: Some(c_id), representation: None }),
+        ))
+        .await?;
         assert_eq!(
-            content_fingerprint_repository::get_current_source_file_name(pg, document_id, c_id)
-                .await?
-                .as_deref(),
-            Some("safe-c.txt")
+            download.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"safe-c.txt\""
         );
         assert!(
             content_metadata_search_repository::search_document_metadata_rows(

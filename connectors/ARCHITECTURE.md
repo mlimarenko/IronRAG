@@ -1,163 +1,115 @@
 # Connector architecture
 
-How the framework works, how each source maps its vendor's model onto IronRAG,
-and the invariants that must hold. One document because there is one
-distribution: a rule that lived in one connector's notes and not another's is
-how the four drifted apart.
-
----
-
 ## Framework
 
-### Where the framework sits
-
-```
-┌──────────────────┐  vendor REST / webhook  ┌─────────────────────────────┐
-│  vendor source   │ ────────────────────────│  your-connector             │
-│  (wiki / CMS /   │                         │   ┌──────────────────────┐  │
-│   filesystem)    │                         │   │   YourSourceAdapter  │  │
-└──────────────────┘                         │   └──────────────────────┘  │
-                                             │              │              │
-                                             │   ironrag_connector         │
-                                             │   ┌──────────────────────┐  │
-                                             │   │ routing / state /    │  │
-                                             │   │ policy / sync /      │  │
-                                             │   │ orchestrator / http  │  │
-                                             │   └──────────┬───────────┘  │
-                                             └──────────────┼──────────────┘
-                                                            │
-                                                            │ POST /v1/content/libraries/{libraryId}/documents
-                                                            │ POST /v1/content/documents/{documentId}/revisions
-                                                            │ DELETE /v1/content/documents/{documentId}
-                                                            ▼
-                                                ┌────────────────────────┐
-                                                │        IronRAG         │
-                                                └────────────────────────┘
-```
-
-The adapter is the only piece of code that knows the vendor API.
-Everything else is framework.
+The adapter reads the source. The framework routes each item, applies the
+sync policy, sends requests to IronRAG and records progress in SQLite.
 
 ### Lifecycle of one item
 
-```
-iter_items ──► SourceItemRef (id, kind, external_key, token, facts, enforcement)
-                       │
-                       ▼
-                  Router.resolve
-                       │
-          ┌────────────┼──────────────────┐
-          │            │                  │
-       matched    no rule/default   routing/catalog error
-          │            │                  │
-          ▼            ▼                  ▼
-  StateStore.get   POLICY: unrouted   preserve target+cursor
-                   REQUIRED: exact         │
-                   target absence          ▼
-                                    OrchestrationOutcome(unrouted)
-            │
-   ┌────────┴────────┐
-   │                 │
-change_token       change_token
-unchanged          advanced (or no row)
-   │                 │
-   ▼                 ▼
-ironrag.find    adapter.fetch(ref) ─► SourceFetchResult
-   │                                     │
-existing?                  ┌─────────────┼──────────────┐
-   │                       │             │              │
-   ▼                  Materialized    Deferred        Delete
-noop_unchanged        (POLICY|REQUIRED) preserve     (POLICY|REQUIRED)
-                           │          target+cursor      │
-                           ▼                             ▼
-                  Orchestrator.push_item             delete/retain
-                           │
-                  ┌────────┼────────┐
-                  │        │        │
-            not present  present  on 409 duplicate
-                  │        │        │
-                  ▼        ▼        ▼
-             on_new=... on_changed=... on_duplicate_content=...
-                  │        │        │
-                  ▼        ▼        ▼
-             created  replaced  skipped_duplicate_content
-                           │
-                           ▼
-                  StateStore.upsert
-```
+Before enumeration the connector requires
+`contentVisibilityContract: "visibility-intent/2"`. `Router.resolve` selects
+the target library for each `SourceItemRef`. Catalog errors preserve content
+and cursors. A rejected routing reload leaves the last valid rules in effect.
 
-A valid routing snapshot with no matching rule and no default raises the typed
-`UnroutedError`. A `POLICY` ref remains `unrouted` without mutation. A
-`REQUIRED` ref instead establishes target absence by finding and deleting every
-exact-key copy, even under `on_missing=ignore`; the adapter is not fetched.
-Other `RoutingError` failures, such as an unresolved catalog target, are
-uncertainty rather than an intentional routing decision, so they retain content
-and cursor state. A rejected hot reload also keeps the last valid routing
-snapshot active.
+| Decision | `POLICY` | `REQUIRED` |
+|---|---|---|
+| No matching rule or default (`UnroutedError`) | Return `unrouted`. | Remove all exact-key copies without fetching the item. |
+| Unchanged source token | May skip `fetch` after checking the route, dependent census and readable revision. | Fetch the complete item again, including visibility. |
+| `SourceFetchMaterialized` | Apply `on_new` or `on_changed`. | Honor `on_new` for a missing target. Replace unsafe or outdated copies even under `on_changed=skip`. |
+| `SourceFetchDelete` | Apply `on_missing`. | Remove all exact-key copies even under `on_missing=ignore`. |
+| `SourceFetchDeferred` | Keep content and cursor. | Keep content and cursor. |
 
-`SourceFetchMaterialized` carries complete bytes and metadata plus `POLICY` or
-`REQUIRED` enforcement. `POLICY` follows `on_changed`. `REQUIRED` accepts a
-visibility intent for every existing exact-key copy before submitting the current
-replacement, regardless of `on_changed=skip`. Historical copies are retired by
-public denial, not physical deletion; foreign pending winners may finish but
-remain invisible. No payload is submitted to retired routes. `on_new` remains
-authoritative for genuinely absent targets.
+#### Confirming a `REQUIRED` creation
 
-`SourceFetchDelete(POLICY)` follows `on_missing`; `SourceFetchDelete(REQUIRED)`
-establishes physical absence even under `ignore`. Its typed exclusion is counted
-independently in the sync report. This separate deletion contract is unchanged.
-`SourceFetchDeferred` performs no visibility write and advances no applied token.
+SQLite records the create receipt before the connector waits for publication.
+After a timeout the connector checks the same operation. Once it reports
+`READY`, the connector verifies the readable revision, visibility intent and
+every copy. It commits the receipt, cursor and verified set of retired copies
+together. A matching terminal failure discards the receipt.
 
-Synchronization requires `contentVisibilityContract: "visibility-intent/2"`
-before source enumeration. Missing or mismatched capability fails without
-negotiating an older protocol. REQUIRED refs are completely refetched even when
-the opaque source token equals the applied token. Before recording success, the
-connector proves the payload operation is READY and its revision and intent match
-the current public head. Mutation-item identity remains admission lineage,
-not current-head authority. The connector
-then revalidates every historical denial and discovers the exact-copy closure.
-An old successful receipt alone is not proof of the current public head.
+The receipt must belong to the current observation. Older journals could
+lose the receipt or record the assigned document ID in a separate episode.
+Matching tokens and bytes cannot rule out an intervening change. In those
+cases the connector runs the full `REQUIRED` check, which can create a
+revision on the first sweep after an upgrade.
 
-SQLite persists the source identity (adapter/kind/item/external key), desired
-target, complete replacement descriptor, nullable materialization token and
-observation episode before writes. A→B→A observations produce distinct episodes;
-retransmission reuses the current one. Unknown HTTP receipt replay keeps the
-exact visibility key and original floor. Accepted receipts are not job receipts
-or continued-currentness claims. Terminal payload retries change only their
-payload key, retaining the intent/floor; supersession alone never creates a new
-intent. Server fingerprints remain opaque evidence, not client-computed digests.
+On the next sweep, `noop_unchanged` requires the same source identity and
+non-null token, route, payload, enrichment plan and set of copies. The connector
+checks the current revision and visibility intent against the receipt again.
+Every copy on a former route must still be unreadable under the recorded
+intent. If one reappears, the connector checks and retires all old copies
+independently. If all checks pass without a change, it sends neither a new
+visibility intent nor a replacement.
 
-Denial reconciliation visits every discovered copy independently. A superseded
-or unknown first copy does not prevent denial of later copies. Any unresolved
-copy withholds payload submission and applied-token success; replay does not
-mint a new intent for the superseded copy without another source observation.
-The local applied-token transaction compares the observation and the exact
-persisted attempt phases, keys and receipts for current and retired copies,
-plus explicit expected copy membership, including REQUIRED creation with no
-historical attempts. This SQLite CAS is not a distributed
-transaction with backend head changes: server acceptance order remains the
-authority, and the connector does not establish upstream chronological freshness.
+#### Replacements and retries
 
-Ordinary POLICY replacement uses the same durable materialization observation
-and per-copy attempt owner, with an optional intent request/receipt. It does not
-submit a visibility denial. Before HTTP submission, SQLite stores the complete
-client payload identity (target, operation, checksum, byte size, filename, MIME,
-title, hint, language/URI, intent and append base when present) and an opaque
-payload key. This is not a clone of the backend request fingerprint. Changed
-complete identity creates a new episode/key; an unknown send or process reopen
-replays the exact identity/key. Only a proven terminal payload failure rolls the
-key within the same episode. A caller's `idempotency_key` is a logical namespace
-included in the identity, not the raw transport key: each durable episode
-qualifies it with its own opaque key. Typed idempotency conflicts surface as
-errors, never an indefinite busy deferral. Visibility requests, receipts and keys
-are persisted in SQLite.
+Before a `REQUIRED` replacement, the connector requests a visibility intent
+for each exact-key copy, even if another copy failed. It sends the payload
+only to the current route and only after all intents are confirmed. Old copies
+keep their history but cannot serve reads. An earlier operation that finishes
+later cannot publish over a newer intent. If the target disappears, the next
+sweep discovers the copies again before creating a document.
 
-For REQUIRED, an accepted intent retains the namespace of its first bound payload
-identity. Refetching the same descriptor and token with another caller namespace
-replays that binding; it neither rewrites the identity nor captures a new floor.
-Before handling any polled terminal disposition, including exception-carried FAILED
-statuses, operation identity must match the accepted payload receipt. A foreign
-terminal acknowledgement cannot discard that receipt or roll its transport key.
+SQLite stores the adapter, kind, item ID, external key, target, source token
+and replacement descriptor. A→B→A produces three observation episodes.
+If the response was lost, retry the same request with its original key,
+intent and base revision. A different intent takes precedence until the
+source observation changes. A confirmed terminal failure allows a fresh
+payload key.
+
+If the server restores the original pending intent before the first upload,
+the connector rereads the source. It checks every configured and recorded
+location before and after verifying the original operation. Only the same
+unreadable target with no other copy can resume. Cached items cannot resume it.
+
+The connector keeps both keys and the revision floor. It saves the admission
+condition `pending_intent_operation_id` with the multipart request before
+sending it. The API checks the owner, pending head and absence of another copy
+in the admission transaction. After a lost response, an exact replay can
+return the accepted receipt, but cannot replace an already readable revision.
+
+With a `REQUIRED` replacement receipt, the connector polls
+`GET /v1/ops/operations/{operationId}` instead of uploading the file again.
+It matches the operation, workspace, library, mutation and
+`revisionAdmission.requestFingerprint` against the saved receipt. `READY`
+alone is not enough: the revision must still own the readable head and the
+old copies must still be unreadable.
+
+Changing the enrichment plan keeps the intent but requires a new payload key.
+For an accepted replacement, the connector first verifies `READY` and ownership
+of the public head. New requests omit `enrichment_scope` for both the default
+plan and `full`.
+
+If the first submission returns `503 database_contention` or
+`409 conflicting_mutation`, IronRAG did not accept it. The connector keeps
+the last `READY` receipt separately. After rechecking it, the next sweep can
+retry the new plan with its original key or keep the published plan without
+another upload. If the first response was lost, a rejected retry cannot rule
+out earlier acceptance. Repeat the original request until its outcome is known.
+
+The cursor transaction records which receipt was applied. The first commit
+of a replacement counts as `replaced`, even after a timeout or restart.
+`noop_unchanged` requires a previously committed receipt, not just the same
+source token and library.
+
+Older journals may lack the plan. With a receipt, the connector recovers it
+from the matching operation. `revisionAdmission.enrichmentScope: null` means
+the field was omitted, which differs from an explicit `full` under the same
+key. Without either a plan or a receipt, the connector reports an error and
+leaves the cursor unchanged. Specifying a plan now cannot prove what was sent.
+
+`POLICY` replacements use the same journal without requesting a new intent.
+The payload identity includes the target, operation, checksum, byte size,
+file name, MIME type and applicable metadata, intent and base revision.
+The caller's `idempotency_key` identifies a namespace, not the transport key.
+An accepted intent keeps its first binding even if the caller changes that
+namespace. The server supplies the request fingerprint. An idempotency
+conflict is an error, not a busy document.
+
+The cursor transaction checks the observation, attempt phases, keys, receipts
+and expected copy set. It cannot lock a remote head. IronRAG determines which
+operation owns the readable revision.
 
 The reaper runs only after a complete census: for every primary `kind` the
 adapter declares, the framework walks every IronRAG list page under the
@@ -245,30 +197,24 @@ unreapable. Withdrawing a library the target no longer has
 proved them together, so a narrowed membership is never mistaken for a
 parent's own verdict.
 
-Within one connector process, full sweeps are single-flight. Manual
-`/sync/run`, startup, and periodic triggers all share the same
-`SyncManager.run_once()` guard, so they cannot concurrently mutate the same
-cursor database or push duplicate operations to the same target. A concurrent
-manual trigger receives HTTP 409; periodic and startup triggers log a skipped
-event. If a manual request is cancelled by the caller, the framework cancels
-any in-flight item tasks and emits `sync.cancelled` before releasing the guard.
-Each source ref is also bounded by `SYNC_ITEM_TIMEOUT_SECONDS`, including
-adapter fetch, primary push, and dependents. A timed-out item is cancelled,
-counted in `item_timeouts`, and the sweep continues; `sync.item.start` and
-`sync.item_timeout` identify the affected source ref. A failed operation the
-server proves is a content rejection
-(`failureDisposition=content_unsupported`) is counted in `skipped_unsupported`
-(`sync.item_content_unsupported`), as is an HTTP 400 admission rejection that
-carries the same explicit extension; every other failure -- `retry_exhausted`,
-`operational_terminal`, a null or unknown disposition (an older or newer
-server), and every other HTTP problem (401/403/404/409/429/5xx, even when the
-extension is also present) -- stays in `errors`, and `failureCode` is audit
-evidence, never the decision. Once a ref
-has timed out, later sweeps bound it by the shorter
-`SYNC_ITEM_RETRY_TIMEOUT_SECONDS`, so a stuck ref cannot burn the full budget
-on every sweep. The full budget returns on the first attempt and on every
-`FULL_BUDGET_ESCALATION_ATTEMPTS`-th consecutive attempt, so a legitimately
-slow ref can still ingest; any non-timeout completion clears the count.
+One process runs one sweep at a time. During a sweep, `POST /sync/run`
+returns HTTP 409 and the scheduler skips its turn. Cancelling a
+sweep stops its item tasks before the next sweep can start.
+
+In `GET /sync/status`, `active.in_flight` includes tasks waiting for a slot
+under `SYNC_CONCURRENCY`. `items_completed` counts attempts, including
+failures. Even when it equals `items_seen`, enumeration may have stopped early.
+`slo_met` is true only if both censuses are complete, no work was deferred,
+no errors, item timeouts or listing failures occurred, and the sweep took at
+most `SYNC_TARGET_DURATION_SECONDS` (default: 7200). Otherwise, check the
+counters in `sync.slo_breached`.
+
+The item timeout starts when a slot opens. `SYNC_ITEM_TIMEOUT_SECONDS` covers
+fetch, push and dependents. On timeout, the connector cancels the task,
+increments `item_timeouts`, logs `sync.item_timeout` and continues the sweep.
+Retries use the shorter `SYNC_ITEM_RETRY_TIMEOUT_SECONDS`. The first attempt
+and the next attempt after each group of `FULL_BUDGET_ESCALATION_ATTEMPTS`
+consecutive timeouts get the full budget. Any other result resets the count.
 
 Push, listed-document reap and exact-absence confirmation for the same
 `(kind, item_id)` also share one process-local identity lock. Reaping compares
@@ -304,11 +250,10 @@ reconciliation on a later sweep. Sync reports count structurally deferred
 revision outcomes in `deferred`; they do not classify generic request timeouts
 that way.
 
-The orphan reaper also has its own bounded IronRAG list budget.
-`REAPER_LIST_TIMEOUT_SECONDS` wraps each prefix-list request made after source
-enumeration. If the backend listing endpoint is slow, the reaper skips that
-library/prefix for the sweep and releases the single-flight sync lock instead
-of holding `/sync/run` until the generic HTTP timeout expires.
+After enumeration, the reaper has `REAPER_LIST_TIMEOUT_SECONDS` to list each
+library and prefix. A timeout or request failure increments `reap_list_failures`
+and skips that list without deleting its documents. A confirmed missing
+library is not a listing failure.
 
 The comparison also includes the routed library, but a cursor is not a
 document-ownership record. `cursor` stores the successfully applied source
@@ -351,26 +296,22 @@ without imports from the framework's class hierarchy. This keeps the
 framework dependency surface flat (you only import the data shapes you
 return) and makes adapters trivially mockable in tests.
 
-### Why SQLite for state
+### SQLite state
 
-The diff stage compares each `change_token` against the value stored at the
-last successful push. JSON works until two writers touch the file at once
-(manual `/sync/run` overlapping a periodic sweep, two workers in docker
-compose, …). SQLite gives atomic committed transitions in one daemon-free file.
-The store runs in WAL mode with `synchronous=NORMAL`; it does not claim an fsync
-for every write. `cursor` is keyed by `(kind, item_id)` and stores
-`change_token`, canonical `external_key`, `current_library_id` and
-`last_pushed_at`. `document_location` is keyed by
-`(kind, item_id, ironrag_library_id)` and stores the canonical external key,
-IronRAG document id and observation time. This permits one source item to have
-known copies in several libraries during a route move without overloading the
-source cursor. `parent_census` is keyed by the parent `(kind, item_id)` and
-stores the `change_token` and `dependents_token` at which its dependent set was
-last proven. `dependent_membership` is keyed by
-`(parent_kind, parent_item_id, kind, item_id, ironrag_library_id)`: one row per
-claim a parent holds on a dependent copy in a library. Both survive restarts,
-so a proven parent is not refetched after a restart and a stale dependent copy
-is reaped without one.
+The connector uses WAL with `synchronous=NORMAL`. Each transaction commits
+atomically, but SQLite does not sync every commit to disk.
+
+- `cursor` records the last applied token and route for each `(kind, item_id)`.
+  A matching token alone cannot prove that a required copy is readable.
+- `document_location` records the external key, document ID and observation
+  time for each copy in each library. When IronRAG accepts a request to hide
+  an old copy, `move_pending` gives the interrupted move priority even if the
+  source token changes. This flag never authorizes reuse of an earlier request
+  or receipt. Committing the move, superseding the request, or removing or
+  replacing the copy clears the flag.
+- `parent_census` stores the `change_token` and `dependents_token` of the last
+  verified set. `dependent_membership` records which parents still reference
+  each dependent copy in each library.
 
 ### Why per-kind policy
 
@@ -386,9 +327,6 @@ listed by the dependent phase without a claim. A copy another parent still
 claims is not missing and is never deleted by that policy; `ignore` retains
 the unclaimed copy and its membership stays released.
 
-Making policy a per-`kind` map keeps the framework's identity model
-honest: every push decision is `(kind, item_id) → policy`.
-
 ### Failure modes
 
 | Symptom | Framework behaviour |
@@ -401,7 +339,7 @@ honest: every push decision is `(kind, item_id) → policy`.
 | An enumerated parent has no parent census at the end of a complete sweep | `dependent_census_complete=false`, `sync.dependent_census_incomplete`; primary kinds are reaped, dependent kinds are not. The orchestrator refetches the parent on the next sweep to prove it. |
 | `fetch` returns `SourceFetchDelete(POLICY)` | The kind's `on_missing` policy decides whether to delete or retain the target. |
 | `fetch` returns `SourceFetchDelete(REQUIRED)` | Every known or exactly discovered target copy must be absent even when `on_missing=ignore`; locations and the materialized cursor are removed only as each absence is established, and a cacheable decision is recorded only after all deletions succeed. A visibility-forced REQUIRED decision also increments `SyncReport.skipped_limited_visibility`, independently of `reaped`/`skipped_empty`: the same decision also lands in one of those counters, but only this one says the visibility gate is what excluded the entity, and a still-limited entity keeps producing the decision on every sweep without another deletion. |
-| A `SourceFetchMaterialized(REQUIRED)` current-route apply fails or is deferred | Retain the target and independently accepted denial, leave the source token unapplied, and replay the durable request. A receipt-free transport failure remains unknown acceptance, never fabricated protection. Do not delete a foreign payload winner. |
+| A `SourceFetchMaterialized(REQUIRED)` write fails or is deferred | Keep the target and accepted visibility intents. Do not advance the cursor. [Check the receipt or retry the original request](#replacements-and-retries). |
 | Valid routing config has no matching rule or default | `UnroutedError` is intentional. `POLICY` preserves content as `unrouted`; `REQUIRED` establishes exact-key absence even under `on_missing=ignore`. |
 | Route/catalog resolution fails | Existing content and cursor state are preserved; the error is not treated as an intentional no-route decision. |
 | IronRAG 5xx | Raised as `IronRagError`; orchestrator surfaces in `sync.errors` and continues with the next item. |
@@ -410,8 +348,8 @@ honest: every push decision is `(kind, item_id) → policy`.
 | A dependent the server proves unsupported | Terminally accounted in its parent's census: claimed and kept (never reaped because of the terminal outcome), recorded as an enumerated member but not materialized, and the census settles normally so `dependent_census_complete` can become true. Any other dependent failure (including `retry_exhausted`) records no census and withholds the dependent phase. |
 | One of several copy deletions fails | Successfully deleted locations stay removed, failed locations and any still-relevant cursor remain retryable; no authoritative-absence cache is written. |
 | IronRAG 409 duplicate content | `on_duplicate_content=skip` records the cursor but no conflicting document ID or location; `fail` raises. The skipped source remains eligible for a later exact lookup/create attempt. |
-| Vendor returns retry-able status (429 / 5xx) | The adapter's transport layer is responsible for retry-with-backoff. The framework does not retry on the vendor side; see `bookstack/src/bookstack_connector/bookstack.py:97` for a reference implementation. |
-| Two processes start with the same `STATE_DB_PATH` | The pidfile lock fails the second one loud. SQLite would otherwise handle the concurrency, but two parallel sweeps would burn vendor quota. |
+| Source returns HTTP 429 or 5xx | The adapter controls retries and backoff. |
+| Two processes share `STATE_DB_PATH` and its pidfile | The second process cannot acquire the lock and exits. |
 
 ### Webhook handlers
 
@@ -426,19 +364,11 @@ This keeps webhooks and periodic sync coherent: a `page_update` webhook
 runs through identical routing + policy + state machinery as the same
 page surfacing on the next sweep.
 
-### What the framework deliberately does NOT do
+### Adapter responsibilities
 
-- It does not assume any vendor's authentication, retry, or pagination
-  shape. That lives in the adapter's transport layer.
-- It does not own a vendor-specific data model. Books, shelves,
-  databases, spaces, notebooks — all of those are facts the adapter
-  emits via `routing_facts` and the routing config can match on.
-- It does not retry IronRAG mutation admission in process. A later sweep uses
-  a payload-derived key for the same revision; every delete attempt uses a
-  fresh UUID and relies on exact-key reconciliation to determine what remains.
-- It does not hold an in-process queue. The sync loop is the queue:
-  each periodic pass is a fresh reconciliation sweep.
-
+Each adapter handles source authentication, retries and pagination. It exposes
+vendor-specific fields such as books or spaces through `routing_facts`.
+The next sweep reconciles unfinished IronRAG writes using the SQLite journal.
 
 ---
 
@@ -491,10 +421,8 @@ Document creation carries no idempotency key. IronRAG can answer with a typed
 duplicate-content 409 naming an existing exact-key or byte-identical document.
 Under `on_duplicate_content=skip`, the connector records the source cursor but
 does not adopt that document ID or write a location; `fail` raises instead.
-Revisions carry a payload-derived content-hash key, so the same revision request
-can be submitted again safely. Each delete admission, including a required
-cleanup, receives a fresh UUID-based key. Delete retries converge through
-exact-key rediscovery and absence confirmation, not a reused content hash.
+Revisions reuse the request key stored in SQLite. Each delete attempt gets a
+fresh UUID. The connector looks up the exact key again to confirm absence.
 
 ### Failure modes and behaviour
 
@@ -548,13 +476,13 @@ exact-key rediscovery and absence confirmation, not a reused content hash.
 ### Operational notes
 
 * Sized for low write throughput (typical wiki traffic: dozens of edits per
-  hour). One uvicorn worker handles thousands of webhooks per hour easily; a
-  reverse-proxy ahead of the connector is mandatory for TLS but optional for
-  load distribution.
+  hour). One uvicorn worker is enough for that rate; a reverse-proxy ahead of
+  the connector is mandatory for TLS but optional for load distribution.
 * Logs are structured JSON via structlog; key fields per event include
   `page_id`, `event_kind`, `external_key`, `action`, and
   `ironrag_document_id`.
-* Health: `GET /health` returns `{"status": "ok"}`.
+* Health: `GET /health` returns `status`, the source name in `connector`, and
+  the build stamp in `version`.
 * Routing targets are canonical `<workspace-slug>/<library-slug>` catalog
   references. The framework resolves them at startup and on a successful
   `routing.yaml` hot reload, so internal ID changes do not leak into operator
@@ -670,16 +598,16 @@ deliberately: only real content changes reach IronRAG.
 
 ### Why git CLI instead of pygit2 / GitPython
 
-* No native library means a smaller image (`git` is ~50 MB,
-  `pygit2`'s libgit2 build chain is ~150 MB on top of that).
+* No native library means a smaller image: `git` is one Alpine package, while
+  `pygit2` brings the libgit2 build chain on top of it.
 * git's own SSH / credential-helper / submodule handling is the
   authoritative implementation; libgit2 lags on edge cases.
 * Each command is a clean subprocess — no in-process state to
   pollute, no thread-safety questions for the async sweep.
 
 The trade-off is one fork+exec per `ls-tree` and per `cat-file`.
-For reasonable repo sizes (≲ 50k files) this is negligible; for
-multi-million-file monorepos it would warrant batching.
+For ordinary repositories this is negligible; very large monorepos
+would warrant batching.
 
 ### Failure modes
 
@@ -724,11 +652,9 @@ multi-million-file monorepos it would warrant batching.
 
 ## YouTrack
 
-This connector emits two independent primary kinds: `article` (Knowledge Base
-wiki pages) and `issue` (tasks). Neither is the other's parent: an issue is
-never enumerated through an article fetch or vice versa, so both are
-enumerated directly by `iter_items` and both are reaped independently by
-ConnectorTemplate. `KINDS`/`primary_kinds` on `YouTrackAdapter` list both.
+The connector enumerates knowledge base articles (`article`) before tasks
+(`issue`). Each kind has its own set of source IDs. The connector checks for
+missing IDs only after both enumerations finish successfully.
 
 Comments, attachments and links are part of their canonical parent document.
 They are not separate primary documents and never get a second external key.
@@ -764,66 +690,47 @@ by the next sweep under the new token.
 
 ### Stable snapshots
 
-```text
-YouTrack /api/articles        YouTrack /api/issues
-                              (sort by: created asc, {issue id} asc)
-        │  two complete,                 │  two complete passes;
-        │  identical paginated           │  only the ID set must match,
-        │  passes, exact token           │  not each issue's token
-        │  match required                │  (fetch revalidates each issue)
-        ▼                                ▼
-        └──────────────┬─────────────────┘
-                        ▼
-          stable parent census
-                    │
-                    ▼
- comments + attachments + links, fully paginated
-        │  consecutive normalized reads must match per parent
-        ▼
- SourceItemRef(kind, id, routing facts, composite change token)
-                    │
-                    ▼
- ConnectorTemplate cursor + router + orchestrator
-        │  create / noop / revise / delete, independently per kind
-                    ▼
-        IronRAG /v1 content + ops endpoints
-```
+The adapter checks the YouTrack account before listing articles and again
+after yielding the issues. If the account changes or the sweep stops early,
+already yielded items may have been processed. The incomplete list cannot
+justify deleting unseen documents.
 
-The adapter validates the permanent-token identity before every sweep, then
-once more after both snapshots are collected. A changed identity aborts the
-sweep before anything is yielded.
+The client uses `$top` and `$skip` until it receives an empty page. Duplicate
+IDs or a page that makes no progress abort the sweep. Each of the
+`YOUTRACK_SNAPSHOT_VALIDATION_PASSES` passes (default: two) must return the
+same article IDs and listing tokens, or the same set of immutable `Issue.id`
+values for issues. `/api/issues` uses `sort by: created asc, {issue id} asc`
+so ordinary edits do not move issues between pages. A project move can still
+change the readable issue ID.
 
-Every collection uses explicit `$top`/`$skip` pagination. A duplicate ID or a
-non-progressing page fails the sweep; a short page is not treated as complete
-until the following request returns empty. `/api/issues` uses
-`sort by: created asc, {issue id} asc`: `created` prevents ordinary edits from
-reshuffling later offset pages, while `{issue id}` provides a deterministic
-tie-breaker.
+During enumeration, two consecutive normalized reads of comments, attachments,
+links and link targets must match. If none match within the pass limit, the
+adapter skips only that article or issue. After verifying the account, it
+reports the skipped IDs in `sync.census_incomplete` as
+`article:<id>` or `issue:<id>`. The sweep keeps unseen copies and reports
+`census_complete=false` and `slo_met=false`. A single-item read still raises
+`YouTrackRelatedSnapshotError`.
 
-This ordering is not a transactional snapshot. A cross-project move changes
-YouTrack's readable issue ID, so it can still move an issue within an active
-offset walk. The client aborts on a duplicate instead of accepting that page,
-and the adapter accepts a census only after two complete passes return the same
-set of immutable database `Issue.id` values. Each issue is then revalidated
-before materialization. These checks make a detected move race retry the sweep;
-they do not claim that offset pagination became atomic.
+If enumeration stops early, check `error_type` in `sync.enumeration_error`:
 
-Nor can the final source read and the later IronRAG revision/delete be one
-cross-system transaction. An ACL can tighten after the last validation read
-but before the target mutation completes. Consecutive reads and `REQUIRED`
-cleanup bound detection and remove persistent stale content; they are not a
-query-time authorization mechanism and do not claim a zero-duration disclosure
-window. The production audience invariant below is therefore required across
-every ACL transition allowed for the routed corpus, not merely at one audit
-instant.
+| Error | What to check |
+|---|---|
+| `YouTrackArticleSnapshotError` | An article appeared, disappeared or changed between passes. |
+| `YouTrackIssueSnapshotError` | The set of issue IDs changed between passes. |
+| `YouTrackPaginationError` | A page repeated IDs or made no progress. |
+| `YouTrackHttpError` | YouTrack returned an HTTP error. |
+| `YouTrackTransportError` | The client exhausted its retries without a response. |
 
-Articles require two complete parent passes with identical listing tokens.
-Issues change too often for that rule, so their two passes require the same ID
-set while each issue is revalidated before materialization. Once the parent
-census is stable, every eligible parent's comments, attachments, links and
-link targets are normalized twice consecutively. If the reads differ, the
-adapter retries up to `YOUTRACK_SNAPSHOT_VALIDATION_PASSES`; without a matching
-pair it fails that parent instead of combining two source states.
+After validating the issue list, the adapter checks new issues first. It then
+resumes interrupted moves where the old copy is hidden but the new one has
+not been confirmed. All other issues follow. Within each group, the oldest
+check comes first, using the latest `document_location.observed_at` across
+libraries. Ties keep the listing order. A restart changes the order, not
+which issues are checked. An observation alone does not prove publication.
+
+The adapter rechecks each item before writing. Access can still change
+between a YouTrack read and an IronRAG write. Cleanup cannot replace
+authorization at query time.
 
 Enumeration constructs article ancestry from the fully paginated article
 census. During `fetch()`, the adapter follows the current parent chain with the
@@ -955,7 +862,7 @@ out of the indexed parent even when the connector account can read it.
 ### Visibility and target audience
 
 The YouTrack API exposes neither tombstones nor an activity cursor for either
-kind. After a complete stable snapshot, ConnectorTemplate compares each kind's
+kind. After a complete stable snapshot, the framework compares each kind's
 IDs with its own active documents (`youtrack:article:` / `youtrack:issue:`)
 and reconciles what is missing, independently per kind. `YouTrackAdapter`
 returns `missing_enforcement=REQUIRED` for both kinds, so a parent absent from a
@@ -1022,12 +929,11 @@ unreadable after enumeration does too. An item that leaves a project or tag
 filter is deferred during that fetch and then deleted as a required
 complete-census absence on the next stable sweep.
 
-Both kinds also set `materialization_enforcement=REQUIRED` on their refs and
-materialized results. If the current-route revision fails or is deferred, the
-orchestrator deletes that stale exact-key document without advancing the
-cursor. A cleanup failure is a hard error; after successful cleanup, the next
-stable sweep treats the route as absent and, with `on_new=create`, creates a new
-safe document with a new IronRAG document ID.
+Both kinds use `materialization_enforcement=REQUIRED`. A failed or deferred
+replacement does not advance the cursor or delete the document. An accepted
+visibility intent keeps the previous revision hidden. On the next sweep the
+connector rereads the source and checks the intent and all copies before
+retrying.
 
 ### Request cost and signals
 

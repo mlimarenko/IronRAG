@@ -58,6 +58,27 @@ describe('Controlled drawer keyboard focus', () => {
     await waitFor(() => expect(opener).toHaveFocus())
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
+
+  it('returns to the latest opener when two drawers close in the same turn', async () => {
+    render(
+      <>
+        <Button>First</Button>
+        <Button>Second</Button>
+      </>,
+    )
+    const openers = screen.getAllByRole('button')
+    for (const opener of openers) {
+      opener.focus()
+      const drawer = render(
+        <Drawer open title="Details" onOpenChange={vi.fn()}>
+          <Button>Action</Button>
+        </Drawer>,
+      )
+      expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true)
+      drawer.unmount()
+    }
+    await waitFor(() => expect(openers[1]).toHaveFocus())
+  })
 })
 
 function ExampleTabs() {
@@ -74,6 +95,7 @@ function ExampleTabs() {
       ]}
     >
       <p>{value} content</p>
+      <button type="button">Action</button>
     </Tabs>
   )
 }
@@ -84,8 +106,7 @@ describe('Shared tabs', () => {
     const first = screen.getByRole('tab', { name: 'First' })
     const second = screen.getByRole('tab', { name: 'Second' })
     expect(first).toHaveAttribute('aria-selected', 'true')
-    expect(first).toHaveAttribute('tabindex', '0')
-    expect(second).toHaveAttribute('tabindex', '-1')
+    expect(second).toHaveAttribute('aria-selected', 'false')
     for (const tab of [first, second]) {
       expect(document.getElementById(tab.getAttribute('aria-controls') ?? '')).not.toBeNull()
     }
@@ -101,16 +122,27 @@ describe('Shared tabs', () => {
     await user.tab()
     expect(first).toHaveFocus()
     await user.keyboard('{ArrowRight}')
-    expect(second).toHaveFocus()
+    await waitFor(() => expect(second).toHaveFocus())
     expect(screen.getByRole('tabpanel', { name: 'Second' })).toHaveTextContent('second content')
     await user.keyboard('{ArrowRight}')
-    expect(first).toHaveFocus()
+    await waitFor(() => expect(first).toHaveFocus())
     await user.keyboard('{End}')
-    expect(second).toHaveFocus()
+    await waitFor(() => expect(second).toHaveFocus())
     await user.keyboard('{Home}')
-    expect(first).toHaveFocus()
+    await waitFor(() => expect(first).toHaveFocus())
     await user.keyboard('{ArrowLeft}')
-    expect(second).toHaveFocus()
+    await waitFor(() => expect(second).toHaveFocus())
+  })
+
+  it('skips the tab panel itself in the tab order', async () => {
+    const user = userEvent.setup()
+    render(<ExampleTabs />)
+    await user.tab()
+    expect(screen.getByRole('tab', { name: 'First' })).toHaveFocus()
+    await user.keyboard('{ArrowRight}')
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Second' })).toHaveFocus())
+    await user.tab()
+    expect(screen.getByRole('button', { name: 'Action' })).toHaveFocus()
   })
 })
 
@@ -195,7 +227,7 @@ describe('Shared presentation primitives', () => {
     render(
       <Panel className="example-panel">
         <PageHeader eyebrow="Library" title="Documents" description="Upload and manage files" />
-        <Button variant="primary" type="submit" disabled>
+        <Button variant="default" type="submit" disabled>
           Save
         </Button>
       </Panel>,
@@ -280,6 +312,15 @@ describe('Badge label clipping contract', () => {
 })
 
 describe('CopyButton clipboard feedback', () => {
+  it('names an icon-only copy action with a custom hint instead of a title', async () => {
+    const user = userEvent.setup()
+    render(<CopyButton value="answer" label="Copy answer" iconOnly />)
+    const trigger = screen.getByRole('button', { name: 'Copy answer' })
+    expect(trigger).not.toHaveAttribute('title')
+    await user.tab()
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Copy answer')
+  })
+
   function deferredWrite() {
     let resolve!: () => void
     let reject!: (reason: unknown) => void

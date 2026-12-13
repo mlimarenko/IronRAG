@@ -1,5 +1,4 @@
-import type { Attributes, Counter, Meter, SpanStatusCode, Tracer } from '@opentelemetry/api'
-import type { Logger } from '@opentelemetry/api-logs'
+import type { Attributes, Counter, Logger, Meter, SpanStatusCode, Tracer } from '@opentelemetry/api'
 
 import { createProductSignalsSpanProcessor } from './telemetry/apiSignals'
 import {
@@ -151,7 +150,8 @@ async function startObservability(epoch: number): Promise<void> {
 
   const [
     api,
-    traceWeb,
+    sdkTrace,
+    core,
     exporter,
     resources,
     semanticConventions,
@@ -163,10 +163,10 @@ async function startObservability(epoch: number): Promise<void> {
     metricsExporter,
     sdkLogs,
     logsExporter,
-    apiLogs,
   ] = await Promise.all([
     import('@opentelemetry/api'),
-    import('@opentelemetry/sdk-trace-web'),
+    import('@opentelemetry/sdk-trace'),
+    import('@opentelemetry/core'),
     import('@opentelemetry/exporter-trace-otlp-http'),
     import('@opentelemetry/resources'),
     import('@opentelemetry/semantic-conventions'),
@@ -178,7 +178,6 @@ async function startObservability(epoch: number): Promise<void> {
     import('@opentelemetry/exporter-metrics-otlp-http'),
     import('@opentelemetry/sdk-logs'),
     import('@opentelemetry/exporter-logs-otlp-http'),
-    import('@opentelemetry/api-logs'),
   ])
 
   const resource = resources.resourceFromAttributes({
@@ -190,7 +189,7 @@ async function startObservability(epoch: number): Promise<void> {
   const clearGlobalProviders = () => {
     api.trace.disable()
     api.metrics.disable()
-    apiLogs.logs.disable()
+    api.logs.disable()
   }
   disableGlobalProviders = clearGlobalProviders
 
@@ -204,7 +203,7 @@ async function startObservability(epoch: number): Promise<void> {
       }),
     ],
   })
-  apiLogs.logs.setGlobalLoggerProvider(loggerProvider)
+  api.logs.setGlobalLoggerProvider(loggerProvider)
 
   const meterProvider = new sdkMetrics.MeterProvider({
     resource,
@@ -225,14 +224,14 @@ async function startObservability(epoch: number): Promise<void> {
     meter: meterProvider.getMeter(serviceName, serviceVersion),
   })
 
-  const provider = new traceWeb.WebTracerProvider({
+  const provider = new sdkTrace.TracerProvider({
     resource,
     spanProcessors: [
-      new traceWeb.BatchSpanProcessor(
-        consentGatedExporter(
+      new sdkTrace.BatchSpanProcessor({
+        exporter: consentGatedExporter(
           new exporter.OTLPTraceExporter({ url: otlpSignalUrl(endpoint, 'traces') }),
         ),
-      ),
+      }),
       productSignals,
     ],
   })
@@ -257,11 +256,19 @@ async function startObservability(epoch: number): Promise<void> {
     ])
     return
   }
-  if (contextManager) {
-    provider.register({ contextManager })
-  } else {
-    provider.register()
-  }
+  // @opentelemetry/sdk-trace 3.x exposes the base TracerProvider only. The
+  // sdk-trace-web WebTracerProvider.register() defaults are applied here:
+  // W3C trace context and baggage propagation, plus the zone or stack context
+  // manager. Keeping them explicit preserves the previous web tracing setup.
+  api.trace.setGlobalTracerProvider(provider)
+  api.propagation.setGlobalPropagator(
+    new core.CompositePropagator({
+      propagators: [new core.W3CTraceContextPropagator(), new core.W3CBaggagePropagator()],
+    }),
+  )
+  const activeContextManager = contextManager ?? new sdkTrace.StackContextManager()
+  activeContextManager.enable()
+  api.context.setGlobalContextManager(activeContextManager)
 
   instrumentation.registerInstrumentations({
     instrumentations: [
@@ -276,8 +283,8 @@ async function startObservability(epoch: number): Promise<void> {
 
   tracer = api.trace.getTracer(serviceName, serviceVersion)
   spanStatusError = api.SpanStatusCode.ERROR
-  errorSeverity = apiLogs.SeverityNumber.ERROR
-  logger = apiLogs.logs.getLogger(serviceName, serviceVersion)
+  errorSeverity = api.SeverityNumber.ERROR
+  logger = api.logs.getLogger(serviceName, serviceVersion)
 
   const meter: Meter = meterProvider.getMeter(serviceName, serviceVersion)
   jsErrorCounter = meter.createCounter('ironrag.web.js_errors', {
@@ -296,7 +303,7 @@ async function startObservability(epoch: number): Promise<void> {
 
   setProductEventSink((name, attributes) => {
     logger?.emit({
-      severityNumber: apiLogs.SeverityNumber.INFO,
+      severityNumber: api.SeverityNumber.INFO,
       severityText: 'INFO',
       body: name,
       attributes,
@@ -322,7 +329,7 @@ async function startObservability(epoch: number): Promise<void> {
     attributes['error.stack'] = redactText(details.stack, 2048)
     attributes['error.message'] = redactText(details.message, 512)
     logger?.emit({
-      severityNumber: apiLogs.SeverityNumber.ERROR,
+      severityNumber: api.SeverityNumber.ERROR,
       severityText: 'ERROR',
       body: details.message,
       attributes,

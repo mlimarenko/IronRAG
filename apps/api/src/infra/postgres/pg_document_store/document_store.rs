@@ -280,14 +280,6 @@ impl DocumentStore for PgDocumentStore {
         Ok(IngestAttemptMutationOutcome::Applied(persisted_revision))
     }
 
-    async fn update_revision_document_hint(
-        &self,
-        revision_id: Uuid,
-        document_hint: Option<&str>,
-    ) -> anyhow::Result<Option<KnowledgeRevisionRow>> {
-        self.update_revision_document_hint_impl(revision_id, document_hint).await
-    }
-
     async fn get_revision(
         &self,
         revision_id: Uuid,

@@ -26,8 +26,9 @@ use anyhow::Context as _;
 
 use self::logging::{
     log_canonical_head_filter, log_compare_context_probe, log_compile_provider_fallback,
-    log_library_context_skipped, log_plan_done, log_prepare_stages, log_rerank_done,
-    log_retrieve_done, log_structured_source_context, log_technical_focus_probe, log_topical_prune,
+    log_library_context_skipped, log_library_context_timeout, log_plan_done, log_prepare_stages,
+    log_rerank_done, log_retrieve_done, log_structured_source_context, log_technical_focus_probe,
+    log_topical_prune,
 };
 
 mod logging;
@@ -194,8 +195,7 @@ pub(super) async fn prepare_answer_query_inner(
         Box::pin(compile_and_plan(&request)).await?;
     log_plan_done(request.library_id, plan_elapsed_ms, &planning_stage);
     let retrieve_started = std::time::Instant::now();
-    let retrieval_stage =
-        run_structured_retrieval(&request, planning_stage, &retrieval_question, &query_ir).await?;
+    let retrieval_stage = run_structured_retrieval(&request, planning_stage, &query_ir).await?;
     log_retrieve_done(request.library_id, retrieve_started.elapsed().as_millis());
     let rerank_started = std::time::Instant::now();
     let rerank_stage =
@@ -318,7 +318,6 @@ async fn compile_and_plan(request: &PrepareAnswerQueryRequest<'_>) -> anyhow::Re
 async fn run_structured_retrieval(
     request: &PrepareAnswerQueryRequest<'_>,
     planning_stage: StructuredQueryPlanningStage,
-    retrieval_question: &str,
     query_ir: &QueryIR,
 ) -> anyhow::Result<StructuredQueryRetrievalStage> {
     let state = request.state;
@@ -328,12 +327,11 @@ async fn run_structured_retrieval(
         planning_stage,
         |planning_stage| {
             let query_ir = query_ir_for_retrieval.clone();
-            let question = retrieval_question.to_string();
             async move {
                 Box::pin(super::super::retrieve_structured_query(
                     state,
                     library_id,
-                    &question,
+                    &request.question,
                     planning_stage,
                     Some(&query_ir),
                     request.include_debug,
@@ -606,11 +604,32 @@ async fn assemble_prepared_answer_context(
     let library_id = request.library_id;
     // Stage 2: library summary is answer evidence; graph community
     // summaries are intentionally excluded from the final answer prompt
-    // because they are broad topology hints, not cited evidence.
-    let library_context = match load_query_execution_library_context(state, library_id).await {
-        Ok(context) => Some(context),
-        Err(error) => {
+    // because they are broad topology hints, not cited evidence. The summary
+    // is optional enrichment: a slow dashboard aggregate must not hold the
+    // answer behind an ingest burst. The retrieved evidence remains the
+    // answer source when this bounded read is skipped.
+    // Library-meta questions use the summary as their answer source, so give
+    // that read a normal budget. Content questions only need it as optional
+    // context and must not wait behind a slow dashboard aggregate.
+    let library_context_timeout_ms =
+        if query_ir.scope == crate::domains::query_ir::QueryScope::LibraryMeta {
+            5_000
+        } else {
+            500
+        };
+    let library_context = match tokio::time::timeout(
+        std::time::Duration::from_millis(library_context_timeout_ms),
+        load_query_execution_library_context(state, library_id),
+    )
+    .await
+    {
+        Ok(Ok(context)) => Some(context),
+        Ok(Err(error)) => {
             log_library_context_skipped(library_id, &error);
+            None
+        }
+        Err(_) => {
+            log_library_context_timeout(library_id, library_context_timeout_ms);
             None
         }
     };

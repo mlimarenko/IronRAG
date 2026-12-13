@@ -18,7 +18,8 @@ use ironrag_backend::services::content::service::{
 };
 use ironrag_backend::{
     infra::repositories::{
-        content_document_head_repository, content_document_repository, iam_repository,
+        content_document_head_repository, content_document_repository, content_mutation_repository,
+        iam_repository,
     },
     interfaces::http::router_support::ApiError,
 };
@@ -60,6 +61,43 @@ async fn seed_upload_without_head(
         .bind(revision_id).bind(document_id).bind(fixture.workspace_id).bind(fixture.library_id).bind(&checksum)
         .bind(identity.map(sqlx::types::Json)).execute(pool).await?;
     Ok((document_id, revision_id, checksum))
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn reprocess_uri_only_needs_connector_resync_without_new_revision() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let (document_id, revision_id, _) =
+            seed_upload_without_head(&fixture, "uri-only-reprocess", false).await?;
+        sqlx::query(
+            "update content_revision set content_source_kind='web_page', source_uri='https://example.invalid/source' where id=$1",
+        )
+        .bind(revision_id)
+        .execute(pool)
+        .await?;
+        let error = ironrag_backend::interfaces::http::content::batch::reprocess_single_document(
+            &fixture.state,
+            None,
+            Uuid::now_v7(),
+            None,
+            document_id,
+        )
+        .await
+        .expect_err("URI-only documents require connector resync");
+        assert!(matches!(error, ApiError::ServiceUnavailable { kind: "source_unavailable", .. }));
+        let count: i64 =
+            sqlx::query_scalar("select count(*) from content_revision where document_id=$1")
+                .bind(document_id)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
 }
 
 #[tokio::test]
@@ -196,6 +234,307 @@ async fn missing_descriptor_replacement_materializes_atomically_at_all_failpoint
 
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
+async fn optimistic_graph_evidence_allows_replay_and_new_replacement() -> Result<()> {
+    use ironrag_backend::infra::repositories::runtime_graph_repository::{
+        GraphEvidenceChunkContext, GraphEvidenceTarget, RuntimeGraphRebuildCoordination,
+        RuntimeGraphRebuildGuardAcquireOutcome, acquire_runtime_library_graph_rebuild_guard,
+        bulk_create_runtime_graph_evidence_for_chunk_with_executor,
+    };
+
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let writer = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*pool.connect_options()).clone())
+            .await?;
+        sqlx::query("set lock_timeout = '500ms'").execute(&writer).await?;
+        let replace = |document_id, key| {
+            let mut request = content_request(&fixture, key);
+            request.target = ContentAdmissionTarget::Existing { document_id };
+            request.operation_kind = "replace".to_owned();
+            request
+        };
+        let (first, _, _) = seed_upload_without_head(&fixture, "first", true).await?;
+        let (second, base, _) = seed_upload_without_head(&fixture, "second", true).await?;
+        let request = replace(first, "accepted");
+        let original = admit_content_with_failpoint(pool, &request, None).await?.into_bundle();
+        let revision = original.revision.context("accepted revision")?.id;
+
+        let RuntimeGraphRebuildGuardAcquireOutcome::Acquired(mut graph) =
+            acquire_runtime_library_graph_rebuild_guard(
+                pool,
+                fixture.library_id,
+                RuntimeGraphRebuildCoordination::Optimistic,
+            )
+            .await?
+        else {
+            anyhow::bail!("optimistic rebuild unavailable");
+        };
+        for (document_id, revision_id) in [(first, revision), (second, base)] {
+            bulk_create_runtime_graph_evidence_for_chunk_with_executor(
+                graph.connection(),
+                GraphEvidenceChunkContext {
+                    library_id: fixture.library_id,
+                    document_id: Some(document_id),
+                    revision_id: Some(revision_id),
+                    activated_by_attempt_id: None,
+                    chunk_id: None,
+                    source_file_name: None,
+                    evidence_text: "uncommitted evidence",
+                    confidence_score: None,
+                    targets: &[GraphEvidenceTarget {
+                        target_kind: "node",
+                        target_id: Uuid::now_v7(),
+                        evidence_context_key: "mention",
+                    }],
+                },
+            )
+            .await?;
+        }
+
+        let replay = admit_content_with_failpoint(&writer, &request, None).await?;
+        assert!(matches!(replay, AdmissionOutcome::Replayed(_)));
+        let replay = replay.into_bundle();
+        assert_eq!(replay.mutation.id, original.mutation.id);
+        assert_eq!(replay.revision.context("replayed revision")?.id, revision);
+        let fresh = replace(second, "fresh");
+        let created = admit_content_with_failpoint(&writer, &fresh, None).await?.into_bundle();
+        assert_eq!(created.revision.context("new revision")?.parent_revision_id, Some(base));
+        graph.rollback().await?;
+
+        // A concurrent lifecycle writer, unlike a graph reference, must still block admission.
+        let mut other = pool.begin().await?;
+        sqlx::query("select id from content_document where id = $1 for no key update")
+            .bind(first)
+            .execute(&mut *other)
+            .await?;
+        let blocked = admit_content_with_failpoint(&writer, &request, None).await;
+        other.rollback().await?;
+        assert!(matches!(blocked, Err(AdmissionError::Database(sqlx::Error::Database(error)))
+            if error.code().as_deref() == Some("55P03")));
+        writer.close().await;
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+async fn accepted_web_run(
+    response: axum::response::Response,
+) -> Result<ironrag_contracts::documents::WebIngestRunReceipt> {
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+async fn check_blocked_request(
+    fixture: &ContentLifecycleFixture,
+    request: axum::extract::Request,
+) -> Result<(axum::Router, sqlx::PgPool)> {
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let before = admission_row_counts(fixture).await?;
+    let mut state = fixture.state.clone();
+    let api = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*state.persistence.postgres.connect_options()).clone())
+        .await?;
+    state.persistence.postgres = api.clone();
+    let router = ironrag_backend::interfaces::http::content::router().with_state(state);
+    sqlx::query("set lock_timeout = 0").execute(&api).await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&api).await?;
+    let response = tokio::time::timeout(Duration::from_secs(6), router.clone().oneshot(request))
+        .await
+        .context("admission did not release the only API connection")??;
+    anyhow::ensure!(
+        response.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "blocked admission returned {}",
+        response.status()
+    );
+    let problem: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 64 * 1024).await?)?;
+    anyhow::ensure!(problem["code"] == "database_contention");
+    let slot: (i32, String) =
+        sqlx::query_as("select pg_backend_pid(), current_setting('lock_timeout')")
+            .fetch_one(&api)
+            .await?;
+    anyhow::ensure!(slot == (pid, "0".to_owned()));
+    anyhow::ensure!(admission_row_counts(fixture).await? == before);
+    Ok((router, api))
+}
+
+async fn check_advisory_lock(
+    fixture: &ContentLifecycleFixture,
+    blocker: sqlx::Transaction<'_, sqlx::Postgres>,
+    request: axum::extract::Request,
+) -> Result<()> {
+    let (_, api) = check_blocked_request(fixture, request).await?;
+    blocker.rollback().await?;
+    api.close().await;
+    Ok(())
+}
+
+fn single_page_payload(library_id: Uuid, key: &str) -> serde_json::Value {
+    let filter = serde_json::json!({"allowPatterns": [], "blockPatterns": []});
+    serde_json::json!({
+        "libraryId": library_id, "seedUrl": "https://example.com/guide",
+        "mode": "single_page", "crawlFilter": filter, "materializationFilter": filter,
+        "idempotencyKey": key,
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn archived_library_checks_permissions_before_rejecting_document_and_web_writes() -> Result<()>
+{
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use ironrag_backend::infra::repositories::catalog_repository;
+    use tower::ServiceExt;
+
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let library = fixture.library_id;
+        catalog_repository::archive_library(pool, library).await?.context("missing library")?;
+        let router =
+            ironrag_backend::interfaces::http::content::router().with_state(fixture.state.clone());
+        let before = admission_row_counts(&fixture).await?;
+        let document_path = format!("/content/libraries/{library}/documents");
+        let document = serde_json::json!({"externalKey": "archived", "idempotencyKey": "document"});
+        let page = single_page_payload(library, "page");
+        for (permission, expected) in
+            [("library_read", StatusCode::UNAUTHORIZED), ("library_write", StatusCode::CONFLICT)]
+        {
+            let token = crate::iam_token_support::mint_api_token(
+                pool,
+                Some(fixture.workspace_id),
+                "workspace",
+                permission,
+                &[permission],
+            )
+            .await?;
+            for (path, body) in [(document_path.as_str(), &document), ("/content/web-runs", &page)]
+            {
+                let request = Request::post(path)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {}", token.plaintext))
+                    .body(Body::from(body.to_string()))?;
+                let response = router.clone().oneshot(request).await?;
+                anyhow::ensure!(response.status() == expected, "{path}: {}", response.status());
+                if expected == StatusCode::CONFLICT {
+                    let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+                    let problem: serde_json::Value = serde_json::from_slice(&body)?;
+                    anyhow::ensure!(problem["code"] == "conflict");
+                }
+                anyhow::ensure!(admission_row_counts(&fixture).await? == before);
+            }
+        }
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn fenced_admission_releases_the_api_connection_before_the_rebuild_finishes() -> Result<()> {
+    use axum::{body::Body, http::Request};
+    use ironrag_backend::infra::repositories::{
+        catalog_repository,
+        runtime_graph_repository::{
+            RuntimeGraphRebuildCoordination, RuntimeGraphRebuildGuardAcquireOutcome,
+            acquire_runtime_library_graph_rebuild_guard,
+        },
+    };
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let other = catalog_repository::create_library(
+            pool,
+            fixture.workspace_id,
+            "available",
+            "Available",
+            None,
+            None,
+        )
+        .await?;
+        let token = crate::iam_token_support::mint_api_token(
+            pool,
+            Some(fixture.workspace_id),
+            "workspace",
+            "fenced-run",
+            &["library_write"],
+        )
+        .await?;
+        let web_request = || {
+            let body = single_page_payload(fixture.library_id, "fenced-run");
+            Request::post("/content/web-runs")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", token.plaintext))
+                .body(Body::from(body.to_string()))
+                .expect("run request")
+        };
+        let before = admission_row_counts(&fixture).await?;
+        let RuntimeGraphRebuildGuardAcquireOutcome::Acquired(guard) =
+            acquire_runtime_library_graph_rebuild_guard(
+                pool,
+                fixture.library_id,
+                RuntimeGraphRebuildCoordination::FenceWriters {
+                    deadline: chrono::Utc::now() + chrono::Duration::minutes(1),
+                },
+            )
+            .await?
+        else {
+            anyhow::bail!("writer fence unavailable");
+        };
+        let (router, api) = check_blocked_request(&fixture, web_request()).await?;
+
+        sqlx::query("set lock_timeout = '100ms'").execute(&api).await?;
+        let mut request = content_request(&fixture, "fenced-document");
+        let blocked = tokio::time::timeout(
+            Duration::from_secs(1),
+            admit_content_with_failpoint(&api, &request, None),
+        )
+        .await
+        .context("admission widened a stricter lock timeout")?;
+        assert!(matches!(blocked, Err(AdmissionError::Database(sqlx::Error::Database(error)))
+            if error.code().as_deref() == Some("55P03")));
+        assert_eq!(admission_row_counts(&fixture).await?, before);
+        request.library_id = other.id;
+        admit_content_with_failpoint(&api, &request, None).await?;
+        guard.rollback().await?;
+        let submit = || router.clone().oneshot(web_request());
+        let accepted = accepted_web_run(submit().await?).await?;
+        assert_eq!(accepted.library_id, fixture.library_id);
+        let after = admission_row_counts(&fixture).await?;
+        assert_eq!(accepted_web_run(submit().await?).await?, accepted);
+        assert_eq!(admission_row_counts(&fixture).await?, after);
+        let cancel = Request::post(format!("/content/web-runs/{}/cancel", accepted.run_id))
+            .header("authorization", format!("Bearer {}", token.plaintext))
+            .body(Body::empty())?;
+        let canceled = accepted_web_run(router.oneshot(cancel).await?).await?;
+        assert_eq!(canceled.run_id, accepted.run_id);
+        assert!(canceled.cancel_requested_at.is_some());
+        api.close().await;
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
 async fn orphan_create_http_completes_without_replacing_history() -> Result<()> {
     use axum::{
         body::Body,
@@ -246,6 +585,20 @@ async fn orphan_create_http_completes_without_replacing_history() -> Result<()> 
         let request_for = |body:String| Request::post(&path).header("content-type","multipart/form-data; boundary=boundary")
             .header("authorization",format!("Bearer {}",token.plaintext)).body(Body::from(body)).expect("request");
         let before_rejection=admission_row_counts(&fixture).await?;
+        // A pending reference must still prevent adoption, even before it is visible.
+        for (document, revision) in [(Some(document_id), None), (None, Some(revision_id))] {
+            let mut pending = pool.begin().await?;
+            sqlx::query("insert into runtime_graph_evidence
+                (library_id, evidence_identity_key, target_kind, target_id, document_id, revision_id, evidence_text)
+                values ($1, 'pending', 'node', uuidv7(), $2, $3, 'pending')")
+                .bind(fixture.library_id).bind(document).bind(revision).execute(&mut *pending).await?;
+            let refused = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                router.clone().oneshot(request_for(body.to_owned())),
+            ).await;
+            pending.rollback().await?;
+            assert_eq!(refused??.status(), StatusCode::CONFLICT);
+        }
         for changed in [body.replace("neutral source","different source"),body.replace("neutral source","neutral sourcE"),body.replace("text/plain","text/markdown")] {
             let response=router.clone().oneshot(request_for(changed)).await?;
             assert_eq!(response.status(),StatusCode::CONFLICT);
@@ -578,6 +931,14 @@ async fn visibility_contract_bound_payload_requires_current_exact_intent() -> Re
         payload.operation_kind = "replace".to_owned();
         payload.source_identity = None;
         payload.target = ContentAdmissionTarget::Existing { document_id: initial.document.id };
+        let bytes = b"Repeat the published document without changing its source.";
+        let revision = payload.revision.as_mut().context("replacement")?;
+        revision.replacement.checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)));
+        revision.replacement.byte_size = bytes.len() as i64;
+        revision.storage_key = Some(fixture.state.content_storage.persist_revision_source(
+            fixture.workspace_id, fixture.library_id, &revision.replacement.file_name,
+            &revision.replacement.checksum, bytes,
+        ).await?);
         let intent = ironrag_backend::infra::repositories::admission_repository::VisibilityAdmissionRequest {
             workspace_id: fixture.workspace_id, library_id: fixture.library_id,
             document_id: initial.document.id, requested_by_principal_id: None,
@@ -636,7 +997,67 @@ async fn visibility_contract_bound_payload_requires_current_exact_intent() -> Re
         sqlx::query("update content_document set source_file_name='changed-document-label.txt' where id=$1")
             .bind(initial.document.id).execute(postgres).await?;
         assert_eq!(ironrag_backend::infra::repositories::content_revision_repository::get_revision_replacement_identity(
-            postgres, created.revision.as_ref().context("revision")?.id).await?, Some(snapshot));
+            postgres, created.revision.as_ref().context("revision")?.id).await?, Some(snapshot.clone()));
+
+        let published = created.revision.as_ref().context("published replacement")?;
+        sqlx::query("update content_mutation set mutation_state='applied', completed_at=now() where id=$1")
+            .bind(created.mutation.id).execute(postgres).await?;
+        sqlx::query("update content_mutation_item set item_state='applied' where mutation_id=$1")
+            .bind(created.mutation.id).execute(postgres).await?;
+        sqlx::query("update ingest_job set queue_state='completed', completed_at=now() where mutation_id=$1")
+            .bind(created.mutation.id).execute(postgres).await?;
+        sqlx::query("update knowledge_revision set revision_state='ready', text_state='text_readable',
+                text_readable_at=now(), vector_state='failed' where revision_id=$1")
+            .bind(published.id).execute(postgres).await?;
+        content_lifecycle_support::seed_readable_revision_head(
+            postgres, initial.document.id, published.id, &snapshot.file_name,
+        ).await?;
+        let principal = iam_repository::create_principal(
+            postgres, "api_token", "Protected document retry", None,
+        ).await?;
+        let storage_key = published.storage_key.as_deref().context("published storage key")?;
+        let before_retry = admission_row_counts(&fixture).await?;
+        let mut changed_bytes = bytes.to_vec();
+        changed_bytes[0] = b'r';
+        fixture.state.content_storage.write_revision_source_raw(storage_key, &changed_bytes).await?;
+        let refusal = ironrag_backend::interfaces::http::content::batch::reprocess_single_document(
+            &fixture.state, None, principal.id, None, initial.document.id,
+        ).await.expect_err("reprocessing requires the approved bytes, not just matching metadata");
+        assert!(matches!(refusal, ApiError::ServiceUnavailable { kind: "source_unavailable", .. }));
+        assert_eq!(admission_row_counts(&fixture).await?, before_retry);
+        content_lifecycle_support::assert_current_revision(postgres, initial.document.id, published.id).await?;
+        fixture.state.content_storage.write_revision_source_raw(storage_key, bytes).await?;
+        let retry = ironrag_backend::interfaces::http::content::batch::reprocess_single_document(
+            &fixture.state, None, principal.id, None, initial.document.id,
+        ).await?;
+        assert_eq!(retry.visibility_intent_id, Some(accepted.receipt.visibility_intent_id));
+        assert!(retry.job_id.is_some(), "the approved source must be queued again");
+        let retried_id = retry.result_revision_id.context("retry revision")?;
+        assert_ne!(retried_id, published.id);
+        assert_eq!(ironrag_backend::infra::repositories::content_revision_repository::get_revision_replacement_identity(
+            postgres, retried_id).await?, Some(snapshot));
+        assert_eq!(fixture.state.application_services.content.get_current_revision(
+            &fixture.state, initial.document.id).await?.context("old revision must remain readable")?.id,
+            published.id);
+        let busy = ironrag_backend::interfaces::http::content::batch::reprocess_single_document(
+            &fixture.state, None, principal.id, None, initial.document.id,
+        ).await.expect_err("retry must not cancel an in-flight replacement");
+        assert!(matches!(busy, ApiError::ConflictingMutation(_)));
+        let queue_state: String = sqlx::query_scalar("select queue_state::text from ingest_job where id=$1")
+            .bind(retry.job_id).fetch_one(postgres).await?;
+        assert_eq!(queue_state, "queued");
+        fixture.state.content_storage.write_revision_source_raw(storage_key, &changed_bytes).await?;
+        let job_id = retry.job_id.context("retry job")?;
+        let operation_id = retry.async_operation_id.context("retry operation")?;
+        let _result = fixture.state.application_services.ingest
+            .execute_job(&fixture.state, job_id, "protected-retry-source-proof").await;
+        let operation = fixture.state.application_services.ops
+            .get_async_operation(&fixture.state, operation_id).await?;
+        assert_eq!(operation.status.as_str(), "failed");
+        assert_eq!(operation.failure_code.as_deref(), Some("stored_source_unavailable"));
+        content_lifecycle_support::assert_current_revision(postgres, initial.document.id, published.id).await?;
+        fixture.state.content_storage.write_revision_source_raw(storage_key, bytes).await?;
+
         let mut newer = intent.clone();
         newer.intent.idempotency_key = "newer-binding-denial".to_owned();
         let next = ironrag_backend::infra::repositories::admission_repository::admit_visibility_intent_with_failpoint(postgres, &newer, None).await?.into_bundle();
@@ -651,14 +1072,54 @@ async fn visibility_contract_bound_payload_requires_current_exact_intent() -> Re
         assert_eq!(original_receipt.visibility_intent_id, bound.visibility_intent_id);
         assert_eq!(original_receipt.result_revision_id, bound.result_revision_id);
         assert_eq!(original_receipt.result_checksum, bound.result_checksum);
+        let refused = ironrag_backend::interfaces::http::content::batch::reprocess_single_document(
+            &fixture.state, None, principal.id, None, initial.document.id,
+        ).await.expect_err("an ordinary retry cannot adopt the new suppression");
+        assert!(matches!(refused, ApiError::VisibilityIntentRequired(_)));
         payload.idempotency_key = Some("stale-binding-new-key".to_owned());
         let stale = admit_content_with_failpoint(postgres, &payload, None).await;
         assert!(matches!(stale, Err(AdmissionError::VisibilityIntentSuperseded { .. })));
+        payload.revision.as_mut().context("replacement")?.visibility_intent_id =
+            Some(next.receipt.visibility_intent_id);
+        let newer_work = admit_content_with_failpoint(postgres, &payload, None).await?.into_bundle();
+        let before = admission_row_counts(&fixture).await?;
+        let refusal = ironrag_backend::interfaces::http::content::batch::reprocess_single_document(
+            &fixture.state, None, principal.id, Some("ordinary-retry".to_owned()), initial.document.id,
+        ).await.expect_err("an ordinary retry cannot cancel a protected replacement");
+        assert!(matches!(refusal, ApiError::VisibilityIntentRequired(_)));
+        assert_eq!(admission_row_counts(&fixture).await?, before);
+        let new_queue_state: String = sqlx::query_scalar("select queue_state::text from ingest_job where mutation_id=$1")
+            .bind(newer_work.mutation.id).fetch_one(postgres).await?;
+        assert_eq!(new_queue_state, "queued");
         Ok(())
     })
     .await;
     fixture.cleanup().await?;
     result
+}
+
+async fn publish_base(
+    fixture: &ContentLifecycleFixture,
+    request: &ContentAdmissionRequest,
+) -> Result<(Uuid, Uuid)> {
+    let pg = &fixture.state.persistence.postgres;
+    let base = admit_content_with_failpoint(pg, request, None).await?.into_bundle();
+    let revision = base.revision.context("base revision")?;
+    let name = &request.revision.as_ref().context("base descriptor")?.replacement.file_name;
+    sqlx::query("update content_mutation set mutation_state='applied' where id=$1")
+        .bind(base.mutation.id)
+        .execute(pg)
+        .await?;
+    sqlx::query("update content_mutation_item set item_state='applied' where mutation_id=$1")
+        .bind(base.mutation.id)
+        .execute(pg)
+        .await?;
+    sqlx::query("update knowledge_revision set text_state='text_readable', text_readable_at=now() where revision_id=$1")
+        .bind(revision.id).execute(pg).await?;
+    content_lifecycle_support::seed_readable_revision_head(pg, base.document.id, revision.id, name)
+        .await?;
+    content_lifecycle_support::assert_current_revision(pg, base.document.id, revision.id).await?;
+    Ok((base.document.id, revision.id))
 }
 
 #[tokio::test]
@@ -671,8 +1132,11 @@ async fn visibility_contract_append_explicit_base_replay_and_boundaries() -> Res
     use ironrag_backend::services::content::service::AppendInlineMutationCommand;
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
-    let fixture = ContentLifecycleFixture::create().await?;
+    let mut fixture = ContentLifecycleFixture::create().await?;
     let result = Box::pin(async {
+        crate::ingest_ai_fixture::configure_ingest_ai(
+            &mut fixture.state, fixture.workspace_id, fixture.library_id, "Append",
+        ).await?;
         let pg = &fixture.state.persistence.postgres;
         let mut base_request = content_request(&fixture, "append-base");
         let descriptor = &mut base_request.revision.as_mut().context("base descriptor")?.replacement;
@@ -681,53 +1145,44 @@ async fn visibility_contract_append_explicit_base_replay_and_boundaries() -> Res
         let key = fixture.state.content_storage.persist_revision_source(fixture.workspace_id, fixture.library_id,
             &descriptor.file_name, &descriptor.checksum, b"base").await?;
         base_request.revision.as_mut().context("base")?.storage_key = Some(key);
-        let base = admit_content_with_failpoint(pg, &base_request, None).await?.into_bundle();
-        let document_id = base.document.id;
-        let base_id = base.revision.as_ref().context("base revision")?.id;
-        let item_id = base.item.as_ref().context("base item")?.id;
-        sqlx::query("update content_mutation set mutation_state='applied' where id=$1").bind(base.mutation.id).execute(pg).await?;
-        sqlx::query("update content_mutation_item set item_state='applied' where id=$1").bind(item_id).execute(pg).await?;
-        sqlx::query("update knowledge_revision set text_state='text_readable',text_readable_at=now() where revision_id=$1").bind(base_id).execute(pg).await?;
-        sqlx::query("update content_document_head set active_revision_id=$2,readable_revision_id=$2 where document_id=$1")
-            .bind(document_id).bind(base_id).execute(pg).await?;
-        let mut append_request = base_request.clone();
-        append_request.target = ContentAdmissionTarget::Existing { document_id };
-        append_request.operation_kind = "append".to_owned();
-        append_request.idempotency_key = Some("append-replay".to_owned());
-        let revision = append_request.revision.as_mut().context("append descriptor")?;
-        revision.content_source_kind = "append".to_owned();
-        revision.base_revision_id = Some(base_id);
-        revision.replacement.checksum = format!("sha256:{}", hex::encode(Sha256::digest(b"base\n\ntail")));
-        revision.replacement.byte_size = 10;
-        revision.storage_key = Some(fixture.state.content_storage.persist_revision_source(fixture.workspace_id, fixture.library_id,
-            &revision.replacement.file_name, &revision.replacement.checksum,b"base\n\ntail").await?);
-        let appended = admit_content_with_failpoint(pg, &append_request, None).await?.into_bundle();
-        let appended_id = appended.revision.as_ref().context("appended revision")?.id;
-        let appended_item = appended.item.as_ref().context("appended item")?.id;
-        sqlx::query("update content_mutation set mutation_state='applied' where id=$1").bind(appended.mutation.id).execute(pg).await?;
-        sqlx::query("update content_mutation_item set item_state='applied' where id=$1").bind(appended_item).execute(pg).await?;
-        sqlx::query("update knowledge_revision set text_state='text_readable',text_readable_at=now() where revision_id=$1").bind(appended_id).execute(pg).await?;
-        sqlx::query("update content_document_head set active_revision_id=$2,readable_revision_id=$2 where document_id=$1")
-            .bind(document_id).bind(appended_id).execute(pg).await?;
-        // Mutable labels are not append source metadata.
-        sqlx::query("update content_document set source_file_name='mutable-label.txt' where id=$1").bind(document_id).execute(pg).await?;
+        let (document_id, base_id) = publish_base(&fixture, &base_request).await?;
+        let service = &fixture.state.application_services.content;
+        service.update_active_revision_document_hint(
+            &fixture.state, document_id, None, Some("Edited before append".to_owned()),
+        ).await?;
         let command = AppendInlineMutationCommand {
             workspace_id: fixture.workspace_id, library_id: fixture.library_id, document_id,
             base_revision_id: base_id, idempotency_key: Some("append-replay".to_owned()),
             requested_by_principal_id: None, request_surface: "rest".to_owned(),
             source_identity: base_request.source_identity.clone(), appended_text: "tail".to_owned(),
         };
+        let appended = service.append_inline_mutation(&fixture.state, command.clone()).await?;
+        assert!(!appended.replayed);
+        assert_eq!(appended.mutation.mutation_state, "applied");
+        let appended_id = appended.items[0].result_revision_id.context("appended revision")?;
+        let original = ironrag_backend::infra::repositories::content_revision_repository::get_revision_by_id(pg,appended_id)
+            .await?.context("original append")?;
+        assert_eq!(original.document_hint.as_deref(), Some("Edited before append"));
+        assert_eq!(original.checksum, format!("sha256:{}", hex::encode(Sha256::digest(b"base\n\ntail"))));
+        assert_eq!(original.byte_size, 10);
+        let replacement = ironrag_backend::infra::repositories::content_revision_repository::get_revision_replacement_identity(pg, appended_id)
+            .await?.context("append identity")?;
+        assert_eq!(replacement.document_hint, original.document_hint);
+        content_lifecycle_support::assert_current_revision(pg, document_id, appended_id).await?;
+        // Mutable labels are not append source metadata.
+        sqlx::query("update content_document set source_file_name='mutable-label.txt' where id=$1").bind(document_id).execute(pg).await?;
+        sqlx::query("update content_revision set document_hint=null where id=$1").bind(base_id).execute(pg).await?;
         let before = admission_row_counts(&fixture).await?;
-        let service = &fixture.state.application_services.content;
         let replay = service.append_inline_mutation(&fixture.state,command.clone()).await?;
         assert!(replay.replayed);
         assert_eq!(replay.items[0].result_revision_id,Some(appended_id));
         let stored = ironrag_backend::infra::repositories::content_revision_repository::get_revision_by_id(pg,appended_id).await?.context("stored append")?;
-        assert_eq!(stored.storage_key,appended.revision.as_ref().context("original append")?.storage_key);
+        assert_eq!(stored.storage_key,original.storage_key);
+        assert_eq!(stored.document_hint,original.document_hint);
         assert_eq!(stored.parent_revision_id,Some(base_id));
         let attempts: i64 = sqlx::query_scalar("select count(*) from ingest_attempt a join ingest_job j on j.id=a.job_id where j.mutation_id=$1")
             .bind(appended.mutation.id).fetch_one(pg).await?;
-        assert_eq!(attempts,0,"exact terminal replay must not rematerialize");
+        assert_eq!(attempts,1,"only the initial append may materialize");
         assert_eq!(admission_row_counts(&fixture).await?, before);
         let head = content_document_head_repository::get_document_head(pg,document_id).await?.context("head")?;
         assert_eq!(head.readable_revision_id,Some(appended_id));
@@ -771,7 +1226,7 @@ async fn visibility_contract_append_explicit_base_replay_and_boundaries() -> Res
         let intent = ironrag_backend::infra::repositories::admission_repository::VisibilityAdmissionRequest {
             workspace_id: fixture.workspace_id, library_id: fixture.library_id,document_id,requested_by_principal_id:None,request_surface:"rest".to_owned(),
             intent: ironrag_contracts::documents::CreateVisibilityIntentRequest { idempotency_key:"append-deny".to_owned(),source_identity:"source".to_owned(),materialization_token:None,
-                replacement:append_request.revision.as_ref().context("replacement")?.replacement.clone() },
+                replacement },
         };
         ironrag_backend::infra::repositories::admission_repository::admit_visibility_intent_with_failpoint(pg,&intent,None).await?;
         let mut protected = command; protected.base_revision_id = appended_id; protected.idempotency_key = Some("protected-append".to_owned());
@@ -1007,6 +1462,12 @@ async fn visibility_contract_http_delete_binds_header_key_to_exact_target() -> R
                 .body(Body::empty())
                 .expect("delete request")
         };
+        let blocker = content_mutation_repository::acquire_content_document_lock(
+            &fixture.state.persistence.postgres,
+            ids[0],
+        )
+        .await?;
+        check_advisory_lock(&fixture, blocker, request(ids[0], "http-delete-exact-key")).await?;
         let response = router.clone().oneshot(request(ids[0], "http-delete-exact-key")).await?;
         assert_eq!(response.status(), StatusCode::OK);
         let receipt: serde_json::Value =
@@ -1176,6 +1637,133 @@ async fn admission_row_counts(fixture: &ContentLifecycleFixture) -> Result<Vec<i
 
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
+async fn editor_replacement_requires_a_name_and_checks_the_readable_base() -> Result<()> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = Box::pin(async {
+        let pg = &fixture.state.persistence.postgres;
+        let (document, current) = publish_base(&fixture, &content_request(&fixture, "editor")).await?;
+        let token = crate::iam_token_support::mint_api_token(
+            pg, Some(fixture.workspace_id), "workspace", "editor", &["documents:read", "documents:write"],
+        ).await?;
+        let router = ironrag_backend::interfaces::http::content::router()
+            .with_state(fixture.state.clone());
+        let path = format!("/content/documents/{document}");
+        let patch = |body: &str| {
+            Request::patch(&path)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", token.plaintext))
+                .body(Body::from(body.to_owned()))
+        };
+        let get = Request::get(&path)
+            .header("authorization", format!("Bearer {}", token.plaintext))
+            .body(Body::empty())?;
+        let mut blocker = pg.begin().await?;
+        sqlx::query("select id from catalog_library where id=$1 for no key update")
+            .bind(fixture.library_id).execute(&mut *blocker).await?;
+        let (_, api) = check_blocked_request(&fixture, patch(r#"{"documentHint":"Blocked"}"#)?).await?;
+        blocker.rollback().await?;
+        api.close().await;
+        let mut detail = serde_json::Value::Null;
+        for request in [patch(r#"{"documentHint":"  Reference  "}"#)?, get] {
+            let response = router.clone().oneshot(request).await?;
+            anyhow::ensure!(response.status() == StatusCode::OK, "document: {}", response.status());
+            detail = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+            let revision = &detail["activeRevision"];
+            anyhow::ensure!(revision["id"] == serde_json::json!(current), "wrong revision");
+            anyhow::ensure!(revision["language_code"] == "en", "lost language");
+            anyhow::ensure!(revision["document_hint"] == "Reference", "lost updated hint");
+            anyhow::ensure!(detail["fileName"] == "atomic.txt", "lost source name");
+        }
+        let revision = &detail["activeRevision"];
+        let request = |body: &serde_json::Value| {
+            Request::post(format!("/content/documents/{document}/revisions"))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", token.plaintext))
+                .body(Body::from(body.to_string()))
+        };
+        let text = "\u{feff}Строка  \r\n";
+        let mut payload = serde_json::json!({
+            "mode":"replace", "markdown":text, "baseRevisionId":current,
+            "mimeType":revision["mime_type"], "title":revision["title"],
+            "languageCode":revision["language_code"], "sourceUri":revision["source_uri"],
+            "documentHint":revision["document_hint"]
+        });
+        let before = admission_row_counts(&fixture).await?;
+        let unnamed = router.clone().oneshot(request(&payload)?).await?;
+        anyhow::ensure!(unnamed.status() == StatusCode::BAD_REQUEST, "unnamed: {}", unnamed.status());
+        payload["fileName"] = detail["fileName"].clone();
+        payload["baseRevisionId"] = serde_json::json!(Uuid::now_v7());
+        let stale = router.clone().oneshot(request(&payload)?).await?;
+        anyhow::ensure!(stale.status() == StatusCode::CONFLICT, "stale base: {}", stale.status());
+        let problem: serde_json::Value = serde_json::from_slice(&to_bytes(stale.into_body(), 65536).await?)?;
+        anyhow::ensure!(problem["code"] == "visibility_binding_conflict", "unexpected error code");
+        anyhow::ensure!(admission_row_counts(&fixture).await? == before, "rejected edit wrote data");
+        content_lifecycle_support::assert_current_revision(pg, document, current).await?;
+
+        payload["baseRevisionId"] = serde_json::json!(current);
+        let clear = serde_json::json!({"documentHint":null,"base":{"revisionId":current,"documentHint":"Reference"}}).to_string();
+        let cleared = router.clone().oneshot(patch(&clear)?).await?;
+        anyhow::ensure!(cleared.status() == StatusCode::OK, "clear: {}", cleared.status());
+        let repeated = router.clone().oneshot(patch(&clear)?).await?;
+        anyhow::ensure!(repeated.status() == StatusCode::CONFLICT, "stale patch: {}", repeated.status());
+        let stale = router.clone().oneshot(request(&payload)?).await?;
+        anyhow::ensure!(stale.status() == StatusCode::CONFLICT, "stale hint: {}", stale.status());
+        let problem: serde_json::Value = serde_json::from_slice(&to_bytes(stale.into_body(), 65536).await?)?;
+        anyhow::ensure!(problem["code"] == "visibility_binding_conflict", "unexpected hint conflict");
+        anyhow::ensure!(admission_row_counts(&fixture).await? == before, "stale hint wrote data");
+        payload["documentHint"] = serde_json::Value::Null;
+        let set = serde_json::json!({"documentHint":"Revised","base":{"revisionId":current,"documentHint":null}});
+        let mut wrong = set.clone();
+        wrong["base"]["revisionId"] = serde_json::json!(Uuid::now_v7());
+        let rejected = router.clone().oneshot(patch(&wrong.to_string())?).await?;
+        anyhow::ensure!(rejected.status() == StatusCode::CONFLICT, "different revision: {}", rejected.status());
+        let refreshed = router.clone().oneshot(patch(&set.to_string())?).await?;
+        anyhow::ensure!(refreshed.status() == StatusCode::OK, "set: {}", refreshed.status());
+        let stale = router.clone().oneshot(request(&payload)?).await?;
+        anyhow::ensure!(stale.status() == StatusCode::CONFLICT, "stale empty hint: {}", stale.status());
+        let missing_hint = serde_json::json!({"documentHint":null,"base":{"revisionId":current}}).to_string();
+        for body in ["{}", &missing_hint] {
+            let invalid = router.clone().oneshot(patch(body)?).await?;
+            anyhow::ensure!(invalid.status() == StatusCode::UNPROCESSABLE_ENTITY, "incomplete patch: {}", invalid.status());
+        }
+        payload["documentHint"] = serde_json::json!("Revised");
+        let accepted = router.clone().oneshot(request(&payload)?).await?;
+        anyhow::ensure!(accepted.status() == StatusCode::ACCEPTED, "current base: {}", accepted.status());
+        let busy = router.oneshot(patch(r#"{"documentHint":"Too late"}"#)?).await?;
+        anyhow::ensure!(busy.status() == StatusCode::CONFLICT, "pending edit: {}", busy.status());
+        let problem: serde_json::Value = serde_json::from_slice(&to_bytes(busy.into_body(), 65536).await?)?;
+        anyhow::ensure!(problem["code"] == "conflicting_mutation", "pending edit must block hint changes");
+        let hints: (String, String) = sqlx::query_as(
+            "select r.document_hint, k.document_hint from content_revision r
+             join knowledge_revision k on k.revision_id=r.id where r.id=$1"
+        ).bind(current).fetch_one(pg).await?;
+        anyhow::ensure!(hints == ("Revised".to_owned(), "Revised".to_owned()), "lost saved hint");
+        let result: serde_json::Value = serde_json::from_slice(&to_bytes(accepted.into_body(), 65536).await?)?;
+        let item = &result["items"][0];
+        anyhow::ensure!(item["base_revision_id"] == payload["baseRevisionId"], "incorrect base");
+        let id: Uuid = serde_json::from_value(item["result_revision_id"].clone())?;
+        let identity = ironrag_backend::infra::repositories::content_revision_repository::get_revision_replacement_identity(pg, id)
+            .await?.context("editor metadata")?;
+        let stored = serde_json::to_value(identity)?;
+        for key in ["fileName", "mimeType", "title", "languageCode", "sourceUri", "documentHint"] {
+            anyhow::ensure!(stored[key] == payload[key], "changed metadata: {key}");
+        }
+        let key: String = sqlx::query_scalar("select storage_key from content_revision where id=$1")
+            .bind(id).fetch_one(pg).await?;
+        anyhow::ensure!(fixture.state.content_storage.read_revision_source(&key).await? == text.as_bytes(), "changed source bytes");
+        Ok(())
+    }).await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
 async fn visibility_contract_http_replacement_owns_complete_bytes_and_metadata() -> Result<()> {
     use axum::{
         body::Body,
@@ -1190,7 +1778,9 @@ async fn visibility_contract_http_replacement_owns_complete_bytes_and_metadata()
                 created_by_principal_id: None, parent_external_key: None }).await?;
         let token = crate::iam_token_support::mint_api_token(&fixture.state.persistence.postgres,
             Some(fixture.workspace_id), "workspace", "bound-http-replacement", &["documents:write"]).await?;
-        let router = ironrag_backend::interfaces::http::content::router().with_state(fixture.state.clone());
+        let router = ironrag_backend::interfaces::http::content::router()
+            .merge(ironrag_backend::interfaces::http::ops::router())
+            .with_state(fixture.state.clone());
         let path = format!("/content/documents/{}/revisions", document.id);
         let bytes = b"safe replacement";
         let descriptor = ironrag_contracts::documents::ReplacementIdentity {
@@ -1212,6 +1802,10 @@ async fn visibility_contract_http_replacement_owns_complete_bytes_and_metadata()
         let request = |body: serde_json::Value| Request::post(&path).header("content-type", "application/json")
             .header("authorization", format!("Bearer {}", token.plaintext)).body(Body::from(body.to_string())).expect("request");
         let before = admission_row_counts(&fixture).await?;
+        let blocker = content_mutation_repository::acquire_content_library_storage_lock(
+            &fixture.state.persistence.postgres, fixture.library_id,
+        ).await?;
+        check_advisory_lock(&fixture, blocker, request(payload.clone())).await?;
         for removed in ["visibilityPolicy", "visibility_policy"] {
             let mut invalid = payload.clone(); invalid[removed] = serde_json::json!("suppressed_until_ready");
             assert_eq!(router.clone().oneshot(request(invalid)).await?.status(), StatusCode::BAD_REQUEST);
@@ -1230,6 +1824,16 @@ async fn visibility_contract_http_replacement_owns_complete_bytes_and_metadata()
         let created = router.clone().oneshot(request(payload.clone())).await?;
         assert_eq!(created.status(), StatusCode::ACCEPTED);
         let admission: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(created.into_body(), 64*1024).await?)?;
+        let operation_id: Uuid = serde_json::from_value(admission["asyncOperationId"].clone())?;
+        let operation = router.clone().oneshot(Request::get(format!("/ops/operations/{operation_id}"))
+            .header("authorization", format!("Bearer {}", token.plaintext)).body(Body::empty())?).await?;
+        assert_eq!(operation.status(), StatusCode::OK);
+        let operation: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(operation.into_body(), 64*1024).await?)?;
+        assert_eq!(operation["subjectKind"], serde_json::json!("content_mutation"));
+        assert_eq!(operation["subjectId"], admission["mutation"]["id"]);
+        assert_eq!(operation["revisionAdmission"]["requestFingerprint"], admission["requestFingerprint"]);
+        assert_eq!(operation["revisionAdmission"]["enrichmentScope"], serde_json::Value::Null);
         let revision_id: Uuid = serde_json::from_value(admission["items"][0]["result_revision_id"].clone())?;
         let stored = ironrag_backend::infra::repositories::content_revision_repository::get_revision_replacement_identity(
             &fixture.state.persistence.postgres, revision_id).await?.context("snapshot")?;
@@ -1267,6 +1871,133 @@ async fn visibility_contract_http_replacement_owns_complete_bytes_and_metadata()
     result
 }
 
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn pending_intent_only_admits_the_original_owners_first_replacement() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = check_pending_intent_replacement(&fixture).await;
+    fixture.cleanup().await?;
+    result
+}
+
+async fn check_pending_intent_replacement(fixture: &ContentLifecycleFixture) -> Result<()> {
+    use axum::{body::to_bytes, http::StatusCode};
+    use ironrag_backend::infra::repositories::catalog_repository;
+
+    let pool = &fixture.state.persistence.postgres;
+    let workspace_id = fixture.workspace_id;
+    let pending =
+        content_lifecycle_support::PendingReplacement::create(fixture, "guarded-copy".into())
+            .await?;
+    let document = &pending.document;
+    let owner = &pending.owner.plaintext;
+    let guard = Some(pending.receipt.async_operation_id);
+    let other = crate::iam_token_support::mint_api_token(
+        pool,
+        Some(workspace_id),
+        "workspace",
+        "second-writer",
+        &["documents:write"],
+    )
+    .await?;
+    let before = admission_row_counts(fixture).await?;
+    assert_eq!(pending.submit(owner, "", guard).await?.status(), StatusCode::BAD_REQUEST);
+    for denied in [
+        pending.submit(&other.plaintext, "first", guard).await?,
+        pending.submit(owner, "first", Some(Uuid::now_v7())).await?,
+    ] {
+        assert_eq!(denied.status(), StatusCode::CONFLICT);
+    }
+    assert_eq!(admission_row_counts(fixture).await?, before);
+    let library =
+        catalog_repository::create_library(pool, workspace_id, "copy", "Copy", None, None).await?;
+    let mut writer = pool.begin().await?;
+    let copy = content_document_repository::create_document_in_transaction(
+        &mut writer,
+        &content_document_repository::NewContentDocument {
+            workspace_id,
+            library_id: library.id,
+            external_key: &document.external_key,
+            document_state: "active",
+            created_by_principal_id: None,
+            parent_document_id: None,
+            parent_external_key: None,
+            document_role: "primary",
+        },
+    )
+    .await?;
+    // The pending request must observe the copy committed while it waited.
+    let release = async {
+        let pid = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *writer).await?;
+        crate::postgres_activity::wait_for_blocked_query(pool, pid, "pg_advisory_xact_lock(")
+            .await?;
+        writer.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (response, released) = tokio::join!(pending.send(), release);
+    released?;
+    assert_eq!(response?.status(), StatusCode::CONFLICT);
+    let before = admission_row_counts(fixture).await?;
+    assert_eq!(pending.send().await?.status(), StatusCode::CONFLICT);
+    assert_eq!(admission_row_counts(fixture).await?, before);
+    content_document_repository::update_document_state(
+        pool,
+        copy.id,
+        "deleted",
+        Some(chrono::Utc::now()),
+    )
+    .await?
+    .context("second copy")?;
+
+    let created = pending.send().await?;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    let result: serde_json::Value =
+        serde_json::from_slice(&to_bytes(created.into_body(), 65536).await?)?;
+    let revision: Uuid = serde_json::from_value(result["resultRevisionId"].clone())?;
+    let mutation: Uuid = serde_json::from_value(result["mutation"]["id"].clone())?;
+    sqlx::query(
+        "update content_mutation set mutation_state='applied',completed_at=now() where id=$1",
+    )
+    .bind(mutation)
+    .execute(pool)
+    .await?;
+    sqlx::query("update content_mutation_item set item_state='applied' where mutation_id=$1")
+        .bind(mutation)
+        .execute(pool)
+        .await?;
+    sqlx::query("update knowledge_revision set text_state='text_readable', text_readable_at=now() where revision_id=$1")
+        .bind(revision).execute(pool).await?;
+    content_lifecycle_support::seed_readable_revision_head(
+        pool,
+        document.id,
+        revision,
+        "source.txt",
+    )
+    .await?;
+    let published = admission_row_counts(fixture).await?;
+    let replay = pending.send().await?;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    let repeated: serde_json::Value =
+        serde_json::from_slice(&to_bytes(replay.into_body(), 65536).await?)?;
+    assert!(result["asyncOperationId"].is_string());
+    assert_eq!(repeated["asyncOperationId"], result["asyncOperationId"]);
+    assert_eq!(repeated["resultRevisionId"], result["resultRevisionId"]);
+    for (key, condition, code) in [
+        ("first", None, "idempotency_conflict"),
+        ("first", Some(Uuid::now_v7()), "idempotency_conflict"),
+        ("second", guard, "visibility_binding_conflict"),
+    ] {
+        let denied = pending.submit(owner, key, condition).await?;
+        assert_eq!(denied.status(), StatusCode::CONFLICT);
+        let problem: serde_json::Value =
+            serde_json::from_slice(&to_bytes(denied.into_body(), 65536).await?)?;
+        assert_eq!(problem["code"], code);
+    }
+    assert_eq!(admission_row_counts(fixture).await?, published);
+    content_lifecycle_support::assert_current_revision(pool, document.id, revision).await?;
+    Ok(())
+}
+
 async fn web_capture_materialization_request(
     fixture: &ContentLifecycleFixture,
     key: &str,
@@ -1296,6 +2027,7 @@ async fn web_capture_materialization_request(
         storage_key: format!("fixture/materialized/{key}"),
         requested_by_principal_id: None,
         priority: 100,
+        admitted_html: None,
     })
 }
 
@@ -2306,6 +3038,9 @@ async fn web_admission_rolls_back_before_any_post_commit_work_can_observe_it() -
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
 async fn web_capture_materialization_commits_exact_item_job_and_pending_head_once() -> Result<()> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
     let fixture = ContentLifecycleFixture::create().await?;
     let request = web_capture_materialization_request(&fixture, "materialization-commit").await?;
 
@@ -2343,13 +3078,21 @@ async fn web_capture_materialization_commits_exact_item_job_and_pending_head_onc
     .await?
     .context("child head")?;
     assert_eq!(head.latest_mutation_id, Some(first.mutation.id));
-    assert_eq!(first.async_operation.parent_async_operation_id,
-        Some(sqlx::query_scalar::<_,Uuid>("select id from ops_async_operation where subject_kind='content_web_ingest_run' and subject_id=(select id from content_web_ingest_run where mutation_id=$1)")
-            .bind(request.mutation_id).fetch_one(&fixture.state.persistence.postgres).await?));
+    let pool = &fixture.state.persistence.postgres;
+    let parent: Uuid = sqlx::query_scalar(
+        "select id from ops_async_operation where subject_kind='content_web_ingest_run'
+          and subject_id=(select id from content_web_ingest_run where mutation_id=$1)",
+    )
+    .bind(request.mutation_id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(first.async_operation.parent_async_operation_id, Some(parent));
 
+    let mut retried = request.clone();
+    retried.replacement.title = Some("Title computed differently by a newer extractor".into());
     let replay = admit_web_capture_materialization_with_failpoint(
         &fixture.state.persistence.postgres,
-        &request,
+        &retried,
         None,
     )
     .await?;
@@ -2357,7 +3100,46 @@ async fn web_capture_materialization_commits_exact_item_job_and_pending_head_onc
     let replayed = captured_content_bundle(replay.into_bundle())?;
     assert_eq!(replayed.item.as_ref().context("replayed item")?.id, item.id);
     assert_eq!(replayed.job.as_ref().context("replayed job")?.id, job.id);
+    assert_eq!(replayed.revision.as_ref().context("replayed revision")?.title, revision.title);
+    retried.replacement.checksum =
+        format!("sha256:{}", hex::encode(sha2::Sha256::digest(b"different page bytes")));
+    assert!(matches!(
+        admit_web_capture_materialization_with_failpoint(
+            &fixture.state.persistence.postgres,
+            &retried,
+            None,
+        )
+        .await,
+        Err(AdmissionError::IdempotencyConflict { .. })
+    ));
     assert_eq!(materialization_owned_row_counts(&fixture, &request).await?, (1, 1));
+
+    sqlx::query("update ops_async_operation set status='ready', completed_at=now() where id=$1")
+        .bind(first.async_operation.id)
+        .execute(pool)
+        .await?;
+    let token = crate::iam_token_support::mint_api_token(
+        pool,
+        Some(fixture.workspace_id),
+        "workspace",
+        "open-crawl",
+        &["documents:write"],
+    )
+    .await?;
+    let response = ironrag_backend::interfaces::http::ops::router()
+        .with_state(fixture.state.clone())
+        .oneshot(
+            Request::get(format!("/ops/operations/{parent}"))
+                .header("authorization", format!("Bearer {}", token.plaintext))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let operation: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 64 * 1024).await?)?;
+    assert_eq!(operation["progress"]["completed"], 1);
+    assert_eq!(operation["status"], "accepted");
+    assert!(operation["completedAt"].is_null());
 
     fixture.cleanup().await
 }
@@ -2377,11 +3159,50 @@ async fn web_capture_materialization_rolls_back_every_owned_write_without_failin
         AdmissionFailpoint::BeforeCommit,
     ] {
         let fixture = ContentLifecycleFixture::create().await?;
-        let request = web_capture_materialization_request(
+        let mut request = web_capture_materialization_request(
             &fixture,
             &format!("materialization-rollback-{failpoint:?}"),
         )
         .await?;
+        if failpoint == AdmissionFailpoint::BeforeCommit {
+            use ironrag_backend::{
+                infra::repositories::ingest_repository::ContentRevisionIngestUnitCompletedArtifact,
+                integrations::extraction_protocol::{CONTRACT, PRODUCER, PROFILE},
+                services::ingest::service::INGEST_STAGE_EXTRACT_CONTENT,
+            };
+            request.replacement.mime_type = "text/html".into();
+            request.replacement.file_name = "materialized.html".into();
+            request.admitted_html = Some(ContentRevisionIngestUnitCompletedArtifact {
+                stage_name: INGEST_STAGE_EXTRACT_CONTENT.into(),
+                unit_ordinal: 1,
+                unit_kind: "html_main_content".into(),
+                range_start: 1,
+                range_end: 1,
+                content_text: Some("Parsed web snapshot".into()),
+                structure_hints_json: None,
+                source_metadata_json: None,
+                source_map_json: Some(serde_json::json!({
+                    "native_extraction": {
+                        "contract": CONTRACT,
+                        "producer": PRODUCER,
+                        "profile": PROFILE,
+                        "source_format": "html",
+                        "source_sha256": request.replacement.checksum.strip_prefix("sha256:").context("fixture digest")?,
+                    }
+                })),
+                warnings_json: serde_json::json!([]),
+                usage_json: serde_json::json!({}),
+                provider_kind: None,
+                model_name: None,
+                content_checksum: Some(format!(
+                    "sha256:{}",
+                    hex::encode(sha2::Sha256::digest(b"Parsed web snapshot"))
+                )),
+                details_json: serde_json::json!({}),
+                elapsed_ms: None,
+                started_at: None,
+            });
+        }
         let before = admission_row_counts(&fixture).await?;
 
         let error = admit_web_capture_materialization_with_failpoint(
@@ -2394,6 +3215,13 @@ async fn web_capture_materialization_rolls_back_every_owned_write_without_failin
         assert!(matches!(error, AdmissionError::InjectedFailure(point) if point == failpoint));
         assert_eq!(materialization_owned_row_counts(&fixture, &request).await?, (0, 0));
         assert_eq!(admission_row_counts(&fixture).await?, before);
+        if request.admitted_html.is_some() {
+            let units: i64 =
+                sqlx::query_scalar("select count(*) from content_revision_ingest_unit")
+                    .fetch_one(&fixture.state.persistence.postgres)
+                    .await?;
+            assert_eq!(units, 0, "the admitted extraction must roll back with the job");
+        }
         let shell: bool = sqlx::query_scalar("select exists (select 1 from content_document where library_id=$1 and external_key=$2)")
             .bind(fixture.library_id).bind(&request.final_url).fetch_one(&fixture.state.persistence.postgres).await?;
         assert!(!shell, "failed atomic materialization must not leave a document shell");
@@ -2814,7 +3642,7 @@ async fn terminal_failed_suppression_is_not_repromoted_by_maintenance() -> Resul
         .execute(&fixture.state.persistence.postgres)
         .await?;
 
-        let report = ironrag_backend::services::maintenance::repair::promote_null_heads(
+        let report = ironrag_backend::services::maintenance::repair::check_null_heads(
             &fixture.state,
             Some(fixture.library_id),
         )
@@ -2824,7 +3652,7 @@ async fn terminal_failed_suppression_is_not_repromoted_by_maintenance() -> Resul
             "a suppressed document must never be repromoted after a terminal failure",
         );
 
-        let auto = ironrag_backend::services::maintenance::repair::promote_null_heads_auto(
+        let auto = ironrag_backend::services::maintenance::repair::check_null_heads_auto(
             &fixture.state,
             Some(fixture.library_id),
         )
@@ -2848,7 +3676,7 @@ async fn terminal_failed_suppression_is_not_repromoted_by_maintenance() -> Resul
         let retry = admit_content_with_failpoint(&fixture.state.persistence.postgres, &retry, None)
             .await?
             .into_bundle();
-        let report = ironrag_backend::services::maintenance::repair::promote_null_heads(
+        let report = ironrag_backend::services::maintenance::repair::check_null_heads(
             &fixture.state,
             Some(fixture.library_id),
         )
@@ -2863,11 +3691,11 @@ async fn terminal_failed_suppression_is_not_repromoted_by_maintenance() -> Resul
         let metadata_error = admit_content_with_failpoint(&fixture.state.persistence.postgres, &metadata, None)
             .await.expect_err("metadata-only admission cannot discharge the current intent");
         assert!(matches!(metadata_error, AdmissionError::VisibilityIntentRequired { .. }));
-        let report = ironrag_backend::services::maintenance::repair::promote_null_heads(
+        let report = ironrag_backend::services::maintenance::repair::check_null_heads(
             &fixture.state, Some(fixture.library_id),
         ).await?;
         assert_eq!(report.promoted, 0, "an applied metadata-only item cannot release suppression");
-        let auto = ironrag_backend::services::maintenance::repair::promote_null_heads_auto(
+        let auto = ironrag_backend::services::maintenance::repair::check_null_heads_auto(
             &fixture.state, Some(fixture.library_id),
         ).await?;
         assert_eq!(auto.candidates_considered, 0, "later admissions cannot erase durable suppression");
@@ -2920,7 +3748,7 @@ async fn manual_repair_rechecks_suppression_after_candidate_read() -> Result<()>
     let result = async {
         let (document_id, mutation_id, base_revision_id) = admit_existing_replacement(&fixture, false).await?;
         let pool = &fixture.state.persistence.postgres;
-        // A malformed but initially repairable head, with real historical chunks.
+        // Historical chunks make this head a candidate, not a publication.
         sqlx::query("update content_mutation set mutation_state = 'failed' where id = $1")
             .bind(mutation_id).execute(pool).await?;
         fixture.state.application_services.content.promote_document_head(&fixture.state, PromoteHeadCommand {
@@ -2934,13 +3762,25 @@ async fn manual_repair_rechecks_suppression_after_candidate_read() -> Result<()>
              ) values ($1, $2, 0, 0, 16, 4, 'repair race base', 'sha256:repair-race')",
         )
         .bind(Uuid::now_v7()).bind(base_revision_id).execute(pool).await?;
+        let report = ironrag_backend::services::maintenance::repair::check_null_heads(
+            &fixture.state, Some(fixture.library_id),
+        ).await?;
+        assert_eq!((report.candidates_considered, report.promoted, report.failed), (1, 0, 0));
+        let auto = ironrag_backend::services::maintenance::repair::check_null_heads_auto(
+            &fixture.state, Some(fixture.library_id),
+        ).await?;
+        assert_eq!((auto.candidates_considered, auto.promoted, auto.failed), (1, 0, 0));
+        let readable: Option<Uuid> = sqlx::query_scalar(
+            "select readable_revision_id from content_document_head where document_id = $1",
+        ).bind(document_id).fetch_one(pool).await?;
+        assert_eq!(readable, None);
         let (selected_tx, selected_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let repair = tokio::spawn({
             let state = fixture.state.clone();
             let library_id = fixture.library_id;
             async move {
-                ironrag_backend::services::maintenance::repair::promote_null_heads_after_candidates_for_test(
+                ironrag_backend::services::maintenance::repair::check_null_heads_after_candidates_for_test(
                     &state, Some(library_id), async move {
                         let _ = selected_tx.send(());
                         let _ = release_rx.await;
@@ -2957,6 +3797,7 @@ async fn manual_repair_rechecks_suppression_after_candidate_read() -> Result<()>
         let replacement = admit_content_with_failpoint(pool, &replacement, None).await?.into_bundle();
         release_tx.send(()).expect("repair must still be paused");
         let report = tokio::time::timeout(std::time::Duration::from_secs(30), repair).await???;
+        assert_eq!(report.candidates_considered, 0, "the selected head is no longer eligible");
         assert_eq!(report.promoted, 0, "stale repair candidate cannot undo concurrent suppression");
         let pointers: RepairRacePointers = sqlx::query_as(
             "select h.active_revision_id, h.readable_revision_id, h.latest_mutation_id,
@@ -2984,13 +3825,19 @@ async fn manual_repair_rechecks_suppression_after_candidate_read() -> Result<()>
 #[tokio::test]
 #[ignore = "native DB-backed integration case; CI owns execution"]
 async fn multipart_create_persists_the_requested_enrichment_plan() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = check_multipart_enrichment_plan(&fixture).await;
+    fixture.cleanup().await?;
+    result
+}
+
+async fn check_multipart_enrichment_plan(fixture: &ContentLifecycleFixture) -> Result<()> {
     use axum::{
         body::Body,
         http::{Request, StatusCode},
     };
     use tower::ServiceExt;
 
-    let fixture = ContentLifecycleFixture::create().await?;
     let pool = &fixture.state.persistence.postgres;
     let token = crate::iam_token_support::mint_api_token(
         pool,
@@ -3021,10 +3868,12 @@ async fn multipart_create_persists_the_requested_enrichment_plan() -> Result<()>
         )
     };
 
-    let bounded = router
-        .clone()
-        .oneshot(request(multipart("plan-bounded", Some("text_and_embedding"))))
-        .await?;
+    let bounded_request = || request(multipart("plan-bounded", Some("text_and_embedding")));
+    let blocker =
+        content_mutation_repository::acquire_content_library_storage_lock(pool, fixture.library_id)
+            .await?;
+    check_advisory_lock(fixture, blocker, bounded_request()).await?;
+    let bounded = router.clone().oneshot(bounded_request()).await?;
     let bounded_status = bounded.status();
     let body: serde_json::Value =
         serde_json::from_slice(&axum::body::to_bytes(bounded.into_body(), 256 * 1024).await?)?;

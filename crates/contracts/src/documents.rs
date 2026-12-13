@@ -16,26 +16,26 @@ use crate::graph::GraphSurface;
 /// the handshake instead of at first reconciliation.
 pub const CONTENT_VISIBILITY_CONTRACT: &str = "visibility-intent/2";
 
-/// Complete semantic descriptor of replacement bytes and request metadata.
-/// Storage paths and inherited document metadata are deliberately excluded.
+/// File and metadata the replacement must match. Omitted metadata becomes
+/// `null`; it is not copied from the previous revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReplacementIdentity {
     /// Lowercase SHA-256 prefixed with `sha256:`.
     pub checksum: String,
-    /// Exact nonnegative length of replacement bytes.
+    /// File size in bytes.
     pub byte_size: i64,
-    /// Replacement media type, normalized independently of prior content.
+    /// Media type, trimmed and converted to lowercase.
     pub mime_type: String,
-    /// Request filename, not a generated storage path.
+    /// Filename supplied with the replacement.
     pub file_name: String,
-    /// Complete replacement title; null does not inherit an older title.
+    /// Document title.
     pub title: Option<String>,
-    /// Complete replacement language declaration.
+    /// Document language.
     pub language_code: Option<String>,
-    /// Complete replacement source URI.
+    /// Original source URI.
     pub source_uri: Option<String>,
-    /// Complete replacement extraction hint.
+    /// Extraction hint, up to 1,024 characters after trimming.
     pub document_hint: Option<String>,
 }
 
@@ -251,19 +251,20 @@ impl RevisionAdmissionIdentity {
     }
 }
 
-/// Denial is admitted separately from replacement work, including when payload is busy.
+/// Hide the current revision before sending its replacement. This request
+/// does not upload content or start an ingest job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateVisibilityIntentRequest {
-    /// Required durable key reused only for retransmission of this observation.
+    /// Reuse this key only to retry the same request.
     pub idempotency_key: String,
-    /// Required opaque source identity, preserved without rewriting.
+    /// Nonblank source identifier, stored as supplied.
     pub source_identity: String,
-    /// Required even when null. The backend compares opaque tokens only for equality.
+    /// Required even when `null`. Tokens are compared for equality, not ordered.
     #[serde(deserialize_with = "deserialize_explicit_optional")]
     #[schema(required = true)]
     pub materialization_token: Option<String>,
-    /// Complete SAFE replacement descriptor expected by this obligation.
+    /// File and metadata expected on the next replacement.
     pub replacement: ReplacementIdentity,
 }
 
@@ -292,29 +293,30 @@ where
     Option::<T>::deserialize(deserializer)
 }
 
-/// Visibility acceptance receipt, not a revision/job receipt or a currentness promise.
+/// Confirms the intent was accepted. An exact retry returns the original
+/// receipt even if another intent has since replaced it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct VisibilityIntentReceipt {
-    /// Visibility item identifier; equal to `mutation_item_id`.
+    /// Send this ID with the replacement. It equals `mutationItemId`.
     pub visibility_intent_id: Uuid,
-    /// Independent accepted visibility mutation, not the payload owner.
+    /// ID of the visibility change, not the subsequent upload.
     pub mutation_id: Uuid,
-    /// Applied null-result visibility item.
+    /// ID of the mutation item that hid the document.
     pub mutation_item_id: Uuid,
-    /// Ready visibility operation; no ingest job is implied.
+    /// ID of the completed visibility operation. It does not track the upload.
     pub async_operation_id: Uuid,
-    /// Document bound by this obligation.
+    /// Document to replace.
     pub document_id: Uuid,
-    /// Retained revision high-water value captured at acceptance.
+    /// The replacement must have a higher revision number.
     pub revision_floor: i32,
-    /// Original opaque source identity.
+    /// Source identifier supplied in the request.
     pub source_identity: String,
-    /// Original opaque materialization token; equality only.
+    /// Token supplied in the request, or `null`.
     pub materialization_token: Option<String>,
-    /// Original normalized expected replacement.
+    /// File and metadata after normalization.
     pub replacement: ReplacementIdentity,
-    /// Backend digest of the immutable semantic request.
+    /// Digest of the normalized request.
     pub request_fingerprint: String,
 }
 
@@ -557,55 +559,30 @@ impl DocumentReadiness {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
-/// Operational lifecycle of a document ingestion attempt.
+/// Document status. `ready` means the text is readable, not necessarily
+/// that vectors or a graph are available. `pending_materialization` means
+/// a visibility intent hides the old text until its replacement is published.
 pub enum DocumentStatus {
     /// Accepted and waiting for a worker.
     Queued,
     /// A worker is actively ingesting the document.
     Processing,
-    /// The current ingestion attempt completed successfully.
+    /// Published text is readable.
     Ready,
     /// The current ingestion attempt ended in failure.
     Failed,
-    /// Ingest was cancelled by operator or superseded by a newer
-    /// mutation. Distinct from `Failed` — the operator started it
-    /// and then withdrew, the document was not rejected by the
-    /// pipeline. Rendered with neutral styling in the UI; mixing
-    /// cancels into failures was masking real pipeline failures on
-    /// the dashboard.
+    /// An operator canceled the job or a newer mutation superseded it.
     Canceled,
-    /// The document was admitted with no content — no ingest job was
-    /// ever created, no revision is readable, no mutation is
-    /// actively running, and no publication commitment is pending.
-    /// Distinct from `Queued` — nothing is waiting for a worker and
-    /// nothing will move without a new mutation (e.g. a follow-up
-    /// revision upload) supplying content.
+    /// No readable content, active mutation or pending visibility intent.
     Empty,
-    /// The newest ingest job is held: an operator paused it, no worker
-    /// will pick it up, and no attempt is running. Distinct from
-    /// `Queued` — queued work waits for a worker on its own, paused
-    /// work waits for an explicit resume. A readable revision wins
-    /// over this bucket, so it only describes documents without
-    /// published content right now.
+    /// The job needs an explicit resume and no revision is readable.
     Paused,
-    /// A publication commitment was accepted — the document head holds
-    /// a visibility intent — and no current readable revision exists
-    /// yet. This is the canonical `suppressed` fact of
-    /// `ContentDocumentReadSnapshot`, not a second read model: the
-    /// connector owns the intent's phase in its own journal, and the
-    /// catalog must not present an absent ingest job as running work.
-    /// Distinct from `Empty`, which names a document with no pending
-    /// commitment at all. Never readable: no source access, no search
-    /// hits, no graph coverage.
+    /// The source is hidden even if no replacement job has been queued.
     PendingMaterialization,
 }
 
 impl DocumentStatus {
-    /// Every canonical operational bucket in one order, so filter schemas,
-    /// descriptors and tests read the vocabulary from its owner instead of
-    /// keeping a parallel string table. A new variant must be added here and
-    /// to `as_str`; `LibraryDocumentMetrics::status_counts` is exhaustive and
-    /// fails to compile until it covers the variant too.
+    /// Stable order for filters and status counts.
     pub const ALL: [Self; 8] = [
         Self::Ready,
         Self::Processing,
@@ -676,92 +653,51 @@ pub struct DocumentSummary {
     pub source_format: Option<String>,
 }
 
-/// Per-library document metrics — one authoritative shape for all surfaces.
+/// Each document has one status. `total` is the sum of `ready`, `processing`,
+/// `queued`, `paused`, `failed`, `canceled`, `pendingMaterialization` and `empty`.
+/// Count work in flight as `processing + queued`.
 ///
-/// Every surface (`/ops/libraries/{id}/dashboard`,
-/// `/content/libraries/{id}/documents?includeTotal=true`,
-/// `/knowledge/libraries/{id}/summary`) MUST read from this shape.
-///
-/// Invariants enforced by the shared aggregator:
-///
-///   * Every document has exactly one operational bucket. The total equals
-///     `ready + processing + queued + paused + failed + canceled + pending_materialization + empty`.
-///   * `graph_ready + graph_sparse <= ready`. Both graph numbers describe the
-///     current revision's channel state: `graph_ready` is a readable-and-ready
-///     document with a complete graph (`graph_state = 'ready'`) whose active
-///     projection carries a node with evidence from that exact revision, and
-///     `graph_sparse` is a graph-capable document without such full coverage —
-///     a `graph_degraded` graph (with or without a node) or a complete graph the
-///     projection does not cover. The two never overlap. A ready document whose
-///     current revision has no graph capability yet — vectors still pending or
-///     failed, graph not extracted — is neither number; it is not a gap and must
-///     never be produced by complementary arithmetic. The document-list `graph
-///     gap` selector is the broader `ready - graph_ready` deficit, which does
-///     include those still-enriching documents.
-///   * `ready <= readable <= total`. `readable` is a separate fact — readable
-///     text exists in the current revision — and is not an operational status,
-///     a graph-coverage number, or the configured `ingestionReadiness.ready`
-///     binding/config flag. Optional enrichment may still be pending or
-///     degraded behind it.
-///
-/// `in_flight` is intentionally NOT a field on this struct — it is a
-/// derived value `processing + queued`. Adding it would invite the
-/// same kind of double-counting drift we just finished removing.
+/// Readability and graph coverage are separate: `ready <= readable <= total`
+/// and `graphReady + graphSparse <= ready`. The graph gap (`ready - graphReady`)
+/// also includes documents still waiting for vectors or graph extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryDocumentMetrics {
     /// Sum of all mutually exclusive lifecycle buckets.
     pub total: i64,
-    /// Documents whose current readable revision is published and whose
-    /// latest work carries no blocking failure: the ingestable population.
+    /// Documents with published text and no blocking failure in their latest work.
     pub ready: i64,
     /// Documents with an active worker attempt.
     pub processing: i64,
     /// Documents waiting for a worker attempt.
     pub queued: i64,
-    /// Documents whose newest work is held by an operator pause — not
-    /// waiting for a worker and not running. Distinct from `queued`.
+    /// Documents paused by an operator. These do not count as queued.
     pub paused: i64,
     /// Documents whose current attempt failed.
     pub failed: i64,
     /// Documents whose current attempt was canceled or superseded.
     pub canceled: i64,
-    /// Documents with an accepted publication commitment (visibility
-    /// intent) and no current readable revision yet. Connector phase is
-    /// owned by the connector journal, so this bucket never claims a
-    /// running ingest.
+    /// Documents with an accepted visibility intent but no readable revision yet.
+    /// The replacement may not have reached the ingest queue.
     pub pending_materialization: i64,
-    /// Documents with no content, no work pending and no pending
-    /// publication commitment — admitted with no revision, no readable
-    /// revision, and no active mutation.
+    /// Documents with no readable revision, active mutation or pending intent.
     pub empty: i64,
-    /// Ready documents with full graph readiness (`vector_state = 'ready'` and
-    /// `graph_state = 'ready'`) whose active projection carries a document node
-    /// with evidence from the exact current readable revision. A
-    /// `graph_degraded` revision never counts here, even with a node.
+    /// Ready documents with complete vectors and graph data, and a published
+    /// node backed by evidence from the current readable revision.
     pub graph_ready: i64,
-    /// Ready documents whose graph capability is partial or whose complete
-    /// graph the projection does not cover — disjoint from `graph_ready`. A
-    /// `graph_degraded` revision is sparse even with a projection node; never
-    /// `ready - graph_ready`, which additionally names documents still waiting
-    /// for capability.
+    /// Ready documents with degraded graph data, even if a node exists,
+    /// or with a complete graph missing from the current projection.
     pub graph_sparse: i64,
-    /// Documents with a current readable revision, whatever their
-    /// operational bucket. Presence of readable content is observed
-    /// independently of status, graph coverage and binding readiness, so a
-    /// failed or held re-ingest never hides material a reader can still use.
+    /// Documents with readable text, including those whose reprocessing
+    /// has paused or failed while a prior revision remains available.
     pub readable: i64,
     /// Time at which the aggregate was recomputed.
     pub recomputed_at: DateTime<Utc>,
 }
 
 impl LibraryDocumentMetrics {
-    /// Canonical per-status counts keyed by `DocumentStatus::as_str`, with
-    /// every bucket present — zeros included — so a descriptor or summary
-    /// never has to invent a key or drop an unexpressible document. The
-    /// values sum to `total` by the struct invariant; `readable`,
-    /// `graph_ready` and `graph_sparse` are deliberately absent because they
-    /// describe content and coverage, not an operational bucket.
+    /// Includes zero counts. Readability and graph coverage overlap statuses
+    /// and must not contribute to the total.
     #[must_use]
     pub fn status_counts(&self) -> BTreeMap<String, i64> {
         let mut counts = BTreeMap::new();

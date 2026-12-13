@@ -16,7 +16,10 @@ use std::time::Duration;
 use sqlx::PgPool;
 use tracing::warn;
 
-use crate::observability::metrics::{AgeBucket, record_nonterminal_records};
+use crate::observability::metrics::{
+    AgeBucket, INGEST_JOB_KINDS, normalize_job_kind, record_ingest_queue_state,
+    record_nonterminal_records,
+};
 
 /// Minimum cadence between two samples. The scheduler samples only when a tick
 /// is at least this old, so a fast tick interval cannot inflate the gauge.
@@ -198,6 +201,87 @@ fn expand_samples(samples: &[NonterminalSample]) -> Vec<NonterminalSample> {
     expanded
 }
 
+/// One aggregated ingest queue group: job kind, queue state, count, and age
+/// in seconds of the oldest job in that group.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct IngestQueueSample {
+    pub job_kind: &'static str,
+    pub queue_state: &'static str,
+    pub pending: u64,
+    pub oldest_age_seconds: f64,
+}
+
+const INGEST_QUEUE_STATES: [&str; 3] = ["queued", "leased", "paused"];
+
+const INGEST_QUEUE_SQL: &str = "\
+select job_kind::text, \
+       queue_state::text, \
+       count(*)::bigint as pending_count, \
+       coalesce(greatest(extract(epoch from now() - min(coalesce(queue_leased_at, queued_at))), 0.0), 0.0)::double precision as oldest_age_seconds \
+  from ingest_job \
+ where queue_state in ('queued','leased','paused') \
+ group by 1, 2";
+
+fn ingest_queue_state(value: &str) -> Option<&'static str> {
+    match value {
+        "queued" => Some("queued"),
+        "leased" => Some("leased"),
+        "paused" => Some("paused"),
+        _ => None,
+    }
+}
+
+pub(super) async fn collect_ingest_queue_samples(
+    pool: &PgPool,
+) -> Result<Vec<IngestQueueSample>, sqlx::Error> {
+    let rows: Vec<(String, String, i64, f64)> =
+        sqlx::query_as(INGEST_QUEUE_SQL).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(job_kind, queue_state, pending, oldest_age_seconds)| {
+            let job_kind = normalize_job_kind(&job_kind);
+            let queue_state = ingest_queue_state(&queue_state)?;
+            let pending = u64::try_from(pending).ok()?;
+            let oldest_age_seconds = if oldest_age_seconds.is_finite() && oldest_age_seconds >= 0.0
+            {
+                oldest_age_seconds
+            } else {
+                0.0
+            };
+            Some(IngestQueueSample { job_kind, queue_state, pending, oldest_age_seconds })
+        })
+        .collect())
+}
+
+fn expand_ingest_queue_samples(samples: &[IngestQueueSample]) -> Vec<IngestQueueSample> {
+    let mut expanded = Vec::with_capacity(INGEST_JOB_KINDS.len() * INGEST_QUEUE_STATES.len());
+    for job_kind in INGEST_JOB_KINDS {
+        for queue_state in INGEST_QUEUE_STATES {
+            let found = samples
+                .iter()
+                .find(|sample| sample.job_kind == job_kind && sample.queue_state == queue_state);
+            expanded.push(IngestQueueSample {
+                job_kind,
+                queue_state,
+                pending: found.map_or(0, |sample| sample.pending),
+                oldest_age_seconds: found.map_or(0.0, |sample| sample.oldest_age_seconds),
+            });
+        }
+    }
+    expanded
+}
+
+fn publish_ingest_queue(samples: &[IngestQueueSample]) {
+    for sample in expand_ingest_queue_samples(samples) {
+        record_ingest_queue_state(
+            sample.job_kind,
+            sample.queue_state,
+            sample.pending,
+            sample.oldest_age_seconds,
+        );
+    }
+}
+
 fn publish(samples: &[NonterminalSample]) {
     for sample in expand_samples(samples) {
         record_nonterminal_records(sample.table, &sample.state, sample.age_bucket, sample.count);
@@ -214,6 +298,12 @@ pub(super) async fn sample_and_publish(
         Ok(samples) => publish(&samples),
         Err(error) => {
             warn!(?error, "non-terminal record sampler failed; continuing");
+        }
+    }
+    match collect_ingest_queue_samples(&state.persistence.postgres).await {
+        Ok(samples) => publish_ingest_queue(&samples),
+        Err(error) => {
+            warn!(?error, "ingest queue age sampler failed; continuing");
         }
     }
 }
@@ -356,5 +446,31 @@ mod tests {
             })
             .collect();
         assert_eq!(sql_union, rust_union, "the tracked state union must match the SQL union");
+    }
+
+    #[test]
+    fn ingest_queue_expansion_zeros_drained_groups() {
+        let present = vec![IngestQueueSample {
+            job_kind: "content_mutation",
+            queue_state: "queued",
+            pending: 12,
+            oldest_age_seconds: 420.5,
+        }];
+        let expanded = expand_ingest_queue_samples(&present);
+        assert_eq!(expanded.len(), INGEST_JOB_KINDS.len() * INGEST_QUEUE_STATES.len());
+        let cm_queued = expanded
+            .iter()
+            .find(|s| s.job_kind == "content_mutation" && s.queue_state == "queued")
+            .unwrap();
+        assert_eq!(cm_queued.pending, 12);
+        assert!((cm_queued.oldest_age_seconds - 420.5).abs() < f64::EPSILON);
+
+        let drained = expand_ingest_queue_samples(&[]);
+        let cm_drained = drained
+            .iter()
+            .find(|s| s.job_kind == "content_mutation" && s.queue_state == "queued")
+            .unwrap();
+        assert_eq!(cm_drained.pending, 0);
+        assert_eq!(cm_drained.oldest_age_seconds, 0.0);
     }
 }

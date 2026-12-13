@@ -219,8 +219,8 @@ fn acquire_next_due_orders_the_bound_population_first() {
 }
 
 /// IRG-219: the shared gate is the lease's whole predicate. `next_due_at` is
-/// the gate's time-based re-arm and its cooldown is the class interval on the
-/// changed-library arm; the acquire statement must not re-AND `next_due_at`, or
+/// the gate's time-based re-arm and the regular changed-library arm keeps its
+/// class interval; the acquire statement must not re-AND `next_due_at`, or
 /// a deadline the gate reports as due would never lease.
 #[test]
 fn gate_is_the_single_schedule_and_honours_next_due_at() {
@@ -228,7 +228,7 @@ fn gate_is_the_single_schedule_and_honours_next_due_at() {
     assert!(gate.contains("next_due_at <= now()"), "the gate owns the time arm: {gate}");
     assert!(
         gate.contains("last_completed_at <= now() - make_interval(secs => $3::double precision)"),
-        "the changed-library arm must be throttled by the class interval: {gate}",
+        "the regular changed-library arm must be throttled by the class interval: {gate}",
     );
     assert!(
         gate.contains("cursor_json = '{}'::jsonb"),
@@ -320,24 +320,6 @@ fn count_active_by_cursor_sql_excludes_dead_letter_rows_and_splits_the_populatio
     assert!(sql.contains("class = $1"), "{sql}");
     assert!(sql.contains("cursor_json <> '{}'::jsonb"), "in-flight population missing: {sql}");
     assert!(sql.contains("cursor_json = '{}'::jsonb"), "fresh population missing: {sql}");
-}
-
-/// The state summary must cover only the live states. `completed` and `failed`
-/// are write-dead Postgres enum variants with no Rust writer.
-#[test]
-fn count_by_state_sql_covers_only_live_states() {
-    let sql = crate::services::maintenance::lease::COUNT_BY_STATE_SQL;
-    assert!(sql.contains("'pending'"), "{sql}");
-    assert!(sql.contains("'leased'"), "{sql}");
-    assert!(sql.contains("'dead_letter'"), "{sql}");
-    assert!(!sql.contains("'completed'"), "{sql}");
-    assert!(!sql.contains("'failed'"), "{sql}");
-
-    let counts =
-        crate::services::maintenance::lease::StateCounts { pending: 1, leased: 2, dead_letter: 3 };
-    assert_eq!(counts.pending, 1);
-    assert_eq!(counts.leased, 2);
-    assert_eq!(counts.dead_letter, 3);
 }
 
 /// Dropping the guard must abort the heartbeat task. A `JoinHandle` dropped on

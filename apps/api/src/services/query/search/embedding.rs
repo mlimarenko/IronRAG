@@ -334,14 +334,30 @@ pub(super) async fn dispatch_revision_chunk_embedding_batch(
     }
 }
 
-pub(super) fn revision_chunk_embedding_batches(chunk_count: usize) -> Vec<ChunkEmbeddingBatch> {
-    (0..chunk_count)
-        .step_by(CHUNK_EMBEDDING_BATCH_SIZE)
-        .map(|start| {
-            let end = start.saturating_add(CHUNK_EMBEDDING_BATCH_SIZE).min(chunk_count);
-            (start..end).collect()
-        })
-        .collect()
+pub(super) fn revision_chunk_embedding_batches<I>(byte_lengths: I) -> Vec<ChunkEmbeddingBatch>
+where
+    I: IntoIterator<Item = usize>,
+{
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+
+    for (index, byte_len) in byte_lengths.into_iter().enumerate() {
+        let exceeds_count = current.len() >= CHUNK_EMBEDDING_BATCH_SIZE;
+        let exceeds_bytes = !current.is_empty()
+            && current_bytes.saturating_add(byte_len) > CHUNK_EMBEDDING_BATCH_MAX_BYTES;
+        if exceeds_count || exceeds_bytes {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(index);
+        current_bytes = current_bytes.saturating_add(byte_len);
+    }
+
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 async fn learn_revision_embedding_dimensions(
@@ -702,7 +718,9 @@ impl SearchService {
         let provider_kind_owned = binding.provider_kind.clone();
         let model_name_owned = binding.model_name.clone();
 
-        let mut batches = revision_chunk_embedding_batches(chunks_to_embed.len());
+        let mut batches = revision_chunk_embedding_batches(
+            chunks_to_embed.iter().map(|chunk| chunk.normalized_text.len()),
+        );
         let chunks_ref = &chunks_to_embed;
         let observed_dimensions = match dimension_state {
             EmbeddingDimensionState::Known(dimensions) => Some(dimensions),

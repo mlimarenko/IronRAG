@@ -63,7 +63,6 @@ export function RevisionsSection({
     return (
       <SectionState
         text={message}
-        title={message}
         action={
           <Button size="sm" onClick={() => void controller.revisions.refetch()}>
             {t('documents.retry')}
@@ -115,7 +114,6 @@ export function SegmentsSection({
     return (
       <SectionState
         text={message}
-        title={message}
         action={
           <Button size="sm" onClick={() => void controller.segments.refetch()}>
             {t('documents.retry')}
@@ -164,7 +162,6 @@ export function FactsSection({
     return (
       <SectionState
         text={message}
-        title={message}
         action={
           <Button size="sm" onClick={() => void controller.facts.refetch()}>
             {t('documents.retry')}
@@ -251,15 +248,13 @@ function SectionState({
   action,
   loading = false,
   text,
-  title,
 }: Readonly<{
   action?: ReactNode
   loading?: boolean
   text: string
-  title?: string
 }>) {
   return (
-    <div className="inspector-section-state" title={title}>
+    <div className="inspector-section-state">
       {loading && <LoaderCircle className="spin" size={16} />}
       <span>{text}</span>
       {action}

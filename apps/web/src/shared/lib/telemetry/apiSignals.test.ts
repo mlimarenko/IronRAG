@@ -43,7 +43,7 @@ describe('product API signals span processor', () => {
     const { processor, events, failures } = harness()
 
     processor.onEnd(
-      span({ 'http.request.method': 'POST', 'url.full': '/v1/iam/session' }, [0, 0], 1),
+      span({ 'http.request.method': 'POST', 'url.full': '/v1/iam/sessions' }, [0, 0], 1),
     )
 
     expect(failures).toEqual([])
@@ -53,8 +53,8 @@ describe('product API signals span processor', () => {
   it('ignores client spans without a method or outside the product API', () => {
     const { processor, events, failures } = harness()
 
-    processor.onEnd(span({ 'url.full': '/v1/iam/session' }))
-    processor.onEnd(span({ 'http.request.method': 42, 'url.full': '/v1/iam/session' }))
+    processor.onEnd(span({ 'url.full': '/v1/iam/sessions' }))
+    processor.onEnd(span({ 'http.request.method': 42, 'url.full': '/v1/iam/sessions' }))
     processor.onEnd(span({ 'http.request.method': 'GET', 'url.full': '/health' }))
     processor.onEnd(span({ 'http.request.method': 'GET' }))
 
@@ -87,7 +87,7 @@ describe('product API signals span processor', () => {
     processor.onEnd(
       span({
         'http.request.method': 'POST',
-        'url.full': 'http://localhost:19000/v1/iam/session?next=/documents',
+        'url.full': 'http://localhost:19000/v1/iam/sessions?next=/documents',
         'http.response.status_code': 401,
       }),
     )
@@ -96,7 +96,7 @@ describe('product API signals span processor', () => {
       {
         value: 1,
         attributes: expect.objectContaining({
-          'http.route': '/v1/iam/session',
+          'http.route': '/v1/iam/sessions',
           'http.response.status_code': 401,
           'error.type': 'http_4xx',
         }),
@@ -107,7 +107,7 @@ describe('product API signals span processor', () => {
         name: 'login_failed',
         attributes: expect.objectContaining({
           feature: 'api',
-          'http.route': '/v1/iam/session',
+          'http.route': '/v1/iam/sessions',
           'http.response.status_code': 401,
           'error.type': 'http_error',
         }),
@@ -140,7 +140,7 @@ describe('product API signals span processor', () => {
   })
 
   it.each([
-    ['/v1/iam/session', 'POST', 'login_succeeded'],
+    ['/v1/iam/sessions', 'POST', 'login_succeeded'],
     [
       '/v1/query/libraries/0192f6a4-6d1f-7b03-9a02-3f6b6f1a2b17/sessions',
       'POST',
@@ -157,7 +157,7 @@ describe('product API signals span processor', () => {
       'POST',
       'library_created',
     ],
-    ['/v1/ingest/libraries/0192f6a4-6d1f-7b03-9a02-3f6b6f1a2b17/jobs', 'POST', 'ingest_started'],
+    ['/v1/content/web-runs', 'POST', 'ingest_started'],
   ])('emits the success event for %s', (url, method, eventName) => {
     const { processor, events, failures } = harness()
 
@@ -174,13 +174,26 @@ describe('product API signals span processor', () => {
     ])
   })
 
+  it.each(['/v1/iam/session', '/v1/ingest/libraries/library-1/jobs'])(
+    'does not emit a product event for the obsolete route %s',
+    (url) => {
+      const { processor, events } = harness()
+
+      processor.onEnd(
+        span({ 'http.request.method': 'POST', 'url.full': url, 'http.response.status_code': 200 }),
+      )
+
+      expect(events).toEqual([])
+    },
+  )
+
   it('does not emit a product event for a successful route outside the contract', () => {
     const { processor, events, failures } = harness()
 
     processor.onEnd(
       span({
         'http.request.method': 'GET',
-        'url.full': '/v1/iam/session',
+        'url.full': '/v1/iam/sessions',
         'http.response.status_code': 200,
       }),
     )
@@ -195,7 +208,7 @@ describe('product API signals span processor', () => {
     processor.onEnd(
       span({
         'http.request.method': 'POST',
-        'url.full': '/v1/iam/session',
+        'url.full': '/v1/iam/sessions',
         'http.response.status_code': '200',
       }),
     )
@@ -204,7 +217,7 @@ describe('product API signals span processor', () => {
     processor.onEnd(
       span({
         'http.request.method': 'POST',
-        'url.full': '/v1/iam/session',
+        'url.full': '/v1/iam/sessions',
         'http.response.status_code': 'not-a-status',
       }),
     )
@@ -222,7 +235,7 @@ describe('product API signals span processor', () => {
       span(
         {
           'http.request.method': 'POST',
-          'url.full': '/v1/iam/session',
+          'url.full': '/v1/iam/sessions',
           'http.response.status_code': 302,
         },
         [1, 500_000_000],
@@ -238,20 +251,27 @@ describe('product API signals span processor', () => {
     processor.onEnd(
       span({
         'http.request.method': 'POST',
-        'url.full': '/v1/ingest/libraries/0192f6a4-6d1f-7b03-9a02-3f6b6f1a2b17/jobs',
+        'url.full': '/v1/content/web-runs',
         'http.response.status_code': 400,
       }),
     )
     expect(failures[0]?.attributes['error.type']).toBe('http_4xx')
+    expect(events[0]).toMatchObject({
+      name: 'ingest_start_failed',
+      attributes: { 'http.route': '/v1/content/web-runs', 'error.type': 'http_error' },
+    })
 
     processor.onEnd(
       span({
         'http.request.method': 'POST',
-        'url.full': '/v1/ingest/libraries/0192f6a4-6d1f-7b03-9a02-3f6b6f1a2b17/jobs',
+        'url.full': '/v1/content/web-runs',
         'http.response.status_code': 399,
       }),
     )
-    expect(events.at(-1)?.name).toBe('ingest_started')
+    expect(events.at(-1)).toMatchObject({
+      name: 'ingest_started',
+      attributes: { 'http.route': '/v1/content/web-runs', 'error.type': 'none' },
+    })
   })
 
   it('falls back to the raw URL when it cannot be parsed', () => {
@@ -270,7 +290,7 @@ describe('product API signals span processor', () => {
     processor.onEnd(
       span({
         'http.request.method': 'POST',
-        'url.full': '/v1/iam/session',
+        'url.full': '/v1/iam/sessions',
         'http.response.status_code': 200,
       }),
     )

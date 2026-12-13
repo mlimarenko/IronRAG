@@ -20,7 +20,9 @@ pub const PREDECESSOR_BASELINE_SHA384: &str =
 
 const PREDECESSOR_CONSTRAINT: &str = "CHECK (((recognition_policy ? 'rasterImageEngine'::text) AND ((recognition_policy ->> 'rasterImageEngine'::text) = ANY (ARRAY['docling'::text, 'vision'::text])) AND ((recognition_policy - 'rasterImageEngine'::text) = '{}'::jsonb)))";
 
-pub(crate) const BASELINE_HISTORY_CERTIFICATE: &str =
+pub(crate) const BASELINE_HISTORY_CERTIFICATE: &str = "select count(*) filter (where version=1 and success)=1 and coalesce(bool_and(version>=1 and success),false) from _sqlx_migrations";
+
+const PREDECESSOR_HISTORY_CERTIFICATE: &str =
     "select count(*)=1 and coalesce(bool_and(version=1 and success),false) from _sqlx_migrations";
 
 pub(crate) const POLICY_STORAGE_CERTIFICATE: &str = "select exists (
@@ -121,7 +123,7 @@ impl BaselineDeltaSetup for RecognitionPreservation {
         connection: &'a mut PgConnection,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let history_valid: bool = sqlx::query_scalar(BASELINE_HISTORY_CERTIFICATE)
+            let history_valid: bool = sqlx::query_scalar(PREDECESSOR_HISTORY_CERTIFICATE)
                 .fetch_one(&mut *connection)
                 .await?;
             anyhow::ensure!(

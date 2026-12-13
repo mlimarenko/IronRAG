@@ -1,14 +1,37 @@
+import type { UseQueryResult } from '@tanstack/react-query'
 import type { TFunction } from 'i18next'
 
 import { getApiProblem } from '@/shared/api'
-import type { AIScopeKind } from '@/shared/types'
+import type { AIProvider, AIScopeKind } from '@/shared/types'
 import type { AiScopeContext } from '../model/aiConfig'
 
-export function errorText(error: unknown, fallback: string, t: TFunction) {
+export function editorRecord<T extends { id: string }>(
+  id: string | null,
+  query: Pick<UseQueryResult<T>, 'data' | 'isPending' | 'isFetching' | 'isError'>,
+) {
+  const loading = Boolean(id) && (query.isPending || query.isFetching)
+  const record = !loading && !query.isError && query.data?.id === id ? query.data : undefined
+  return { loading, record, unavailable: Boolean(id) && !loading && !record }
+}
+
+export function errorText(
+  error: unknown,
+  fallback: string,
+  t: TFunction,
+  operation: 'save' | 'delete' = 'save',
+) {
   const problem = getApiProblem(error)
-  if (problem?.status === 409) return t('admin.aiPanel.messages.resourceInUse')
-  if (error instanceof Error && error.message) return error.message
+  if (problem?.status === 409) {
+    return operation === 'delete'
+      ? t('admin.aiPanel.messages.resourceInUse')
+      : t('admin.aiPanel.messages.saveConflict')
+  }
+  if (error instanceof SyntaxError) return t('admin.aiPanel.messages.invalidJson')
   return fallback
+}
+
+export function providerBaseUrlIsEditable(provider: AIProvider) {
+  return provider.credentialPolicy.baseUrlMode !== 'fixed' && provider.baseUrlPolicy.allowOverride
 }
 
 export function scopeBody(scope: AIScopeKind, context: AiScopeContext) {
@@ -22,6 +45,6 @@ export function scopeBody(scope: AIScopeKind, context: AiScopeContext) {
 export function parseJsonObject(value: string): Record<string, unknown> | undefined {
   if (!value.trim()) return undefined
   const parsed = JSON.parse(value) as unknown
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('json')
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new SyntaxError('json')
   return parsed as Record<string, unknown>
 }

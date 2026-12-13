@@ -90,19 +90,16 @@ const input: ControllerInput = {
   items: [],
   loadFirstPage: vi.fn(async () => undefined),
   pageSize: 25,
-  setTableState: vi.fn(),
   sortBy: 'file_name',
   sortOrder: 'asc',
-  sortValue: 'file_name:asc',
-  listFilter: { status: ['ready'] },
-  columnFilters: { status: null },
+  indexing: 'graph_gap',
+  columnFilters: { status: ['ready'], fileType: null },
   search: 'invoice',
   searchStatus: ['failed'],
   normalizedSearch: 'invoice',
   searchRanges: null,
   snapshotAt: null,
   t: ((key: string) => key) as never,
-  updateSearchParamState: vi.fn(),
 }
 
 function renderController(overrides: Partial<ControllerInput> = {}) {
@@ -155,8 +152,8 @@ describe('useDocumentsListController selection scope', () => {
         search: 'invoice',
         searchStatus: ['failed'],
         normalizedSearch: 'invoice',
-        columnFilters: { status: null },
-        status: ['ready'],
+        columnFilters: { status: ['ready'], fileType: null },
+        indexing: 'graph_gap',
       })
       // The second page reuses the snapshot captured by the first one, so both
       // pages describe the same read.
@@ -171,8 +168,8 @@ describe('useDocumentsListController selection scope', () => {
         searchStatus: ['failed'],
         normalizedSearch: 'invoice',
         snapshotAt: '2026-11-18T00:00:00Z',
-        columnFilters: { status: null },
-        status: ['ready'],
+        columnFilters: { status: ['ready'], fileType: null },
+        indexing: 'graph_gap',
       })
       expect(selected(result)).toEqual(['doc-a', 'doc-b', 'doc-c'])
       expect(result.current.expandingSelection).toBe(false)

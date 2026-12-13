@@ -99,8 +99,15 @@ pub struct VectorPlaneDeleteOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkVectorProfileInventory {
+    pub expected_chunk_count: u64,
     pub dimensions: Vec<u64>,
     pub active_vector_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkVectorInventoryScope {
+    Published,
+    Rebuild,
 }
 
 /// Declares whether a lexical chunk query is the user's own text or a

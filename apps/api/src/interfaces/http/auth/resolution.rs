@@ -89,14 +89,7 @@ pub async fn resolve_optional_auth_context_from_headers(
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?
         .ok_or(ApiError::Unauthorized)?;
     let now = Utc::now();
-    let lifetime = state.ui_session_cookie.lifetime.evaluate(
-        SessionLifetimeSnapshot {
-            expires_at: session_row.expires_at,
-            last_seen_at: session_row.last_seen_at,
-            revoked_at: session_row.revoked_at,
-        },
-        now,
-    );
+    let lifetime = session_lifetime(state, &session_row, now);
     if !lifetime.is_active() {
         if matches!(
             lifetime,
@@ -142,6 +135,74 @@ pub async fn resolve_optional_auth_context_from_headers(
     )
     .await?;
     Ok(Some(context))
+}
+
+fn session_lifetime(
+    state: &AppState,
+    session: &iam_repository::IamSessionRow,
+    now: chrono::DateTime<Utc>,
+) -> SessionLifetimeState {
+    state.ui_session_cookie.lifetime.evaluate(
+        SessionLifetimeSnapshot {
+            expires_at: session.expires_at,
+            last_seen_at: session.last_seen_at,
+            revoked_at: session.revoked_at,
+        },
+        now,
+    )
+}
+
+/// Reload the authority of an already authenticated request before committing a scoped observation.
+/// IDs from an unverified caller are not credentials.
+pub(crate) async fn reload_request_authority(
+    state: &AppState,
+    auth: &AuthContext,
+) -> Result<AuthContext, ApiError> {
+    let pool = &state.persistence.postgres;
+    let lookup = |error| ApiError::internal_with_log(error, "request authority lookup failed");
+    iam_repository::get_principal_by_id(pool, auth.principal_id)
+        .await
+        .map_err(lookup)?
+        .filter(|principal| principal.status == "active")
+        .ok_or(ApiError::Unauthorized)?;
+    let now = Utc::now();
+    let workspace_id = match auth.token_kind {
+        AuthTokenKind::Session => {
+            let session = iam_repository::get_session_by_id(pool, auth.token_id)
+                .await
+                .map_err(lookup)?
+                .ok_or(ApiError::Unauthorized)?;
+            if session.principal_id != auth.principal_id
+                || !session_lifetime(state, &session, now).is_active()
+            {
+                return Err(ApiError::Unauthorized);
+            }
+            None
+        }
+        AuthTokenKind::Principal(_) => {
+            let token = iam_repository::get_api_token_by_principal_id(pool, auth.principal_id)
+                .await
+                .map_err(lookup)?
+                .ok_or(ApiError::Unauthorized)?;
+            if token.status != "active"
+                || token.revoked_at.is_some()
+                || token.expires_at.is_some_and(|expires_at| expires_at <= now)
+                || token.workspace_id != auth.workspace_id
+            {
+                return Err(ApiError::Unauthorized);
+            }
+            token.workspace_id
+        }
+    };
+    build_auth_context_for_principal(
+        state,
+        auth.principal_id,
+        auth.token_id,
+        auth.token_kind.clone(),
+        workspace_id,
+        auth.parent_principal_id,
+    )
+    .await
 }
 
 fn auth_activity_refresh_due(

@@ -554,42 +554,42 @@ fn listing_token_count(entry: &Value, field: &str) -> Option<i32> {
     entry.get(field).and_then(Value::as_i64).and_then(|value| i32::try_from(value).ok())
 }
 
-/// Per-token rates as OpenAI-compatible routers publish them: a bare number
-/// with no unit attached. The unit comes from the provider profile, because the
-/// listing never states it — a rouble-priced router fills the same field a
-/// dollar-priced one does, and reading one as the other overstates spend a
-/// hundredfold. Without a declared unit there is no price.
-///
-/// Both directions must parse or the record carries no price at all: half a
-/// price would be recorded as a discount.
+/// Routers quote per token. Their profile supplies the currency, not the listing.
 fn listing_pricing(pricing: Option<&Value>, listed_currency: Option<&str>) -> Option<ModelPricing> {
     let pricing = pricing?;
     let currency_code = listed_currency?.trim();
-    if currency_code.is_empty() {
-        return None;
-    }
     let input_price_per_1m = listing_price_per_1m(pricing, "prompt")?;
     let output_price_per_1m = listing_price_per_1m(pricing, "completion")?;
-    Some(ModelPricing {
+    let rates = ModelPricing {
         currency_code: currency_code.to_owned(),
         input_price_per_1m,
-        cached_input_price_per_1m: listing_price_per_1m(pricing, "input_cache_read")
-            .unwrap_or(input_price_per_1m),
-        cache_write_input_price_per_1m: listing_price_per_1m(pricing, "input_cache_write")
-            .unwrap_or(input_price_per_1m),
+        cached_input_price_per_1m: listing_price_per_1m(pricing, "input_cache_read"),
+        cache_write_input_price_per_1m: listing_price_per_1m(pricing, "input_cache_write"),
         output_price_per_1m,
         long_context: None,
-    })
+    };
+    rates.validate().ok()?;
+    Some(rates)
 }
 
 fn listing_price_per_1m(pricing: &Value, field: &str) -> Option<Decimal> {
-    let raw = pricing.get(field)?;
-    let per_token = match raw {
-        Value::String(value) => Decimal::from_str_exact(value.trim()).ok()?,
-        Value::Number(value) => Decimal::from_str_exact(&value.to_string()).ok()?,
+    let number;
+    let raw = match pricing.get(field)? {
+        Value::String(value) => value.trim(),
+        Value::Number(value) => {
+            number = value.to_string();
+            &number
+        }
         _ => return None,
     };
-    (!per_token.is_sign_negative()).then(|| per_token * Decimal::from(1_000_000))
+    let per_token = if raw.contains(['e', 'E']) {
+        Decimal::from_scientific(raw)
+    } else {
+        Decimal::from_str_exact(raw)
+    }
+    .ok()?;
+    let rate = per_token.checked_mul(Decimal::from(1_000_000))?;
+    ModelPricing::accepts_rate(rate).then_some(rate)
 }
 
 fn provider_validation_transport() -> Result<&'static Arc<ProviderHttpTransport>, ApiError> {

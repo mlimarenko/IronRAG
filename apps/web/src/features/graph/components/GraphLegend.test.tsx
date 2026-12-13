@@ -49,13 +49,10 @@ describe('GraphLegend', () => {
     const user = userEvent.setup()
     render(<LegendHarness />)
 
-    await user.click(screen.getByRole('button', { name: /Engineer/ }))
+    await user.click(typeButton(/^Engineer/))
 
-    expect(screen.getByRole('button', { name: /Engineer/ })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    )
-    expect(screen.getByRole('button', { name: /Manager/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(typeButton(/^Engineer/)).toHaveAttribute('aria-pressed', 'false')
+    expect(typeButton(/^Manager/)).toHaveAttribute('aria-pressed', 'true')
     expect(typeButton(/^Person/)).toHaveAttribute('aria-pressed', 'true')
   })
 
@@ -82,14 +79,31 @@ describe('GraphLegend', () => {
     render(<LegendHarness />)
 
     await user.keyboard('{Meta>}')
-    await user.click(screen.getByRole('button', { name: /Manager/ }))
+    await user.click(typeButton(/^Manager/))
     await user.keyboard('{/Meta}')
 
-    expect(screen.getByRole('button', { name: /Manager/ })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: /Engineer/ })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    )
+    expect(typeButton(/^Manager/)).toHaveAttribute('aria-pressed', 'true')
+    expect(typeButton(/^Engineer/)).toHaveAttribute('aria-pressed', 'false')
     expect(typeButton(/^Organization/)).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('switches between a subtype, its whole type and all types without modifiers', async () => {
+    const user = userEvent.setup()
+    render(<LegendHarness />)
+    const whole = typeButton(/^Only: Person$/)
+    const manager = typeButton(/^Only: Person, Manager$/)
+    await user.click(manager)
+    expect(manager).toHaveAttribute('aria-pressed', 'true')
+    expect(whole).toHaveAttribute('aria-pressed', 'false')
+    expect(typeButton(/^Engineer/)).toHaveAttribute('aria-pressed', 'false')
+    await user.click(whole)
+    expect(whole).toHaveAttribute('aria-pressed', 'true')
+    expect(typeButton(/^Engineer/)).toHaveAttribute('aria-pressed', 'true')
+    expect(typeButton(/^Organization/)).toHaveAttribute('aria-pressed', 'false')
+    await user.keyboard('{Enter}')
+    expect(whole).toHaveFocus()
+    expect(whole).toHaveAttribute('aria-pressed', 'false')
+    expect(typeButton(/^Organization/)).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByRole('button', { name: 'Reset' })).not.toBeInTheDocument()
   })
 })

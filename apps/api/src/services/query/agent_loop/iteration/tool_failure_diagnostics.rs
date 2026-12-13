@@ -31,28 +31,10 @@ impl fmt::Display for ModelToolValidationFailure {
     }
 }
 
-pub(in super::super) fn tool_iteration_stop_reason(
-    origin: AgentToolCallOrigin,
-    initial_grounded_answer_iteration: bool,
-    tool_calls: &[ChatToolCall],
-    outcomes: &[ToolExecutionOutcome],
-    focused_follow_up_scheduled: bool,
-) -> Option<AgentStopReason> {
-    (origin == AgentToolCallOrigin::RuntimeEnforced
-        && runtime_initial_grounded_answer_failed(
-            initial_grounded_answer_iteration,
-            tool_calls,
-            outcomes,
-            focused_follow_up_scheduled,
-        ))
-    .then_some(AgentStopReason::ToolError)
-}
-
 pub(in super::super) fn observe_model_tool_validation_outcomes(
     context: &McpAgentLoopContext<'_>,
     state: &mut McpAgentLoopState,
     iteration: usize,
-    origin: AgentToolCallOrigin,
     tool_calls: &[ChatToolCall],
     outcomes: &[ToolExecutionOutcome],
 ) {
@@ -71,7 +53,6 @@ pub(in super::super) fn observe_model_tool_validation_outcomes(
             request_id = context.input.request_id,
             library_id = %context.input.library_id,
             iteration,
-            tool_call_origin = origin.as_str(),
             tool_name = %failure.tool_name,
             tool_error_kind = %failure.error_kind,
             argument_shape = %failure.argument_shape,
@@ -79,12 +60,7 @@ pub(in super::super) fn observe_model_tool_validation_outcomes(
             schema_mismatch = %failure.schema_mismatch,
             "query.agent_loop.invalid_tool_arguments"
         );
-        if origin == AgentToolCallOrigin::Model {
-            last_model_failure = Some(failure);
-        }
-    }
-    if origin != AgentToolCallOrigin::Model {
-        return;
+        last_model_failure = Some(failure);
     }
     if last_model_failure.is_some() {
         state.last_model_tool_validation_failure = last_model_failure;
@@ -395,39 +371,4 @@ fn diagnostic_code_is_safe(value: &str) -> bool {
         && value.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.')
         })
-}
-
-pub(in super::super) fn log_runtime_initial_grounded_answer_failure(
-    context: &McpAgentLoopContext<'_>,
-    iteration: usize,
-    tool_calls: &[ChatToolCall],
-    outcomes: &[ToolExecutionOutcome],
-) {
-    let failed_outcome_index = outcomes
-        .iter()
-        .position(|outcome| outcome.is_error)
-        .or_else(|| (!outcomes.is_empty()).then_some(0));
-    let failed_outcome = failed_outcome_index.and_then(|index| outcomes.get(index));
-    let failed_tool_name = failed_outcome_index
-        .and_then(|index| tool_calls.get(index))
-        .or_else(|| tool_calls.first())
-        .map(|call| call.name.as_str());
-    let detail = redacted_tool_failure_detail(failed_outcome);
-    tracing::warn!(
-        request_id = context.input.request_id,
-        library_id = %context.input.library_id,
-        iteration,
-        tool_call_count = tool_calls.len(),
-        outcome_count = outcomes.len(),
-        failed_outcome_index,
-        tool_name = failed_tool_name,
-        outcome_is_error = failed_outcome.is_some_and(|outcome| outcome.is_error),
-        grounded_answer_completed =
-            failed_outcome.is_some_and(|outcome| outcome.grounded_answer_completed),
-        tool_error_kind = detail.error_kind,
-        tool_failure_code = detail.failure_code,
-        tool_error_retryable = detail.retryable,
-        tool_repair_hint = detail.repair_hint,
-        "query.agent_loop.runtime_initial_grounded_answer_failed"
-    );
 }

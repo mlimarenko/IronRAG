@@ -631,7 +631,7 @@ async fn seed_evidence_prune_case(
             identity_key: &format!("edge:evidence-prune-incident:{suffix}"),
             summary: Some("Cross-projection edge removed only by node cascade"),
             weight: Some(1.0),
-            support_count: 1,
+            support_count: 2,
             metadata_json: serde_json::json!({}),
             projection_version: EVIDENCE_PRUNE_PROJECTION_VERSION + 1,
         },
@@ -784,15 +784,28 @@ async fn execute_evidence_prune_path(
         EvidencePrunePath::TransactionalTargetedSupportPrune => {
             let mut transaction =
                 pool.begin().await.context("failed to begin targeted-support-prune transaction")?;
-            repositories::recalculate_runtime_graph_support_counts_by_ids_with_executor(
-                &mut transaction,
-                library_id,
-                EVIDENCE_PRUNE_PROJECTION_VERSION,
-                &[case.victim_node_id],
-                &[],
-            )
-            .await
-            .context("failed to recalculate targeted support")?;
+            let updated =
+                repositories::recalculate_runtime_graph_support_counts_by_ids_with_executor(
+                    &mut transaction,
+                    library_id,
+                    EVIDENCE_PRUNE_PROJECTION_VERSION,
+                    &[case.victim_node_id, case.survivor_node_id],
+                    &[case.incident_edge_id],
+                )
+                .await
+                .context("failed to recalculate targeted support")?;
+            assert_eq!(updated, (1, 0), "only the unsupported node changes in this projection");
+            let updated =
+                repositories::recalculate_runtime_graph_support_counts_by_ids_with_executor(
+                    &mut transaction,
+                    library_id,
+                    EVIDENCE_PRUNE_PROJECTION_VERSION + 1,
+                    &[],
+                    &[case.incident_edge_id],
+                )
+                .await
+                .context("failed to recalculate the incident edge's support")?;
+            assert_eq!(updated, (0, 1));
             let outcome =
                 repositories::prune_runtime_graph_projection_rows_without_support_with_connection(
                     &mut transaction,

@@ -1,17 +1,33 @@
 import { useCallback, useEffect, useMemo, useState, type SetStateAction } from 'react'
 
-import { getApiProblem } from '@/shared/api'
+import { getApiProblem, type DocumentIndexingFilter } from '@/shared/api'
 
 import {
   LIST_POLL_GRACE_MS,
   LIST_POLL_INTERVAL_MS,
   SEARCH_DEBOUNCE_MS,
-  type DocumentsStatusBucket,
   type PageSizeOption,
   type SortValue,
 } from './documentsPageState'
 
-type CursorSetter = (action: SetStateAction<(string | null)[]>) => void
+/**
+ * The list endpoint clamps `limit` to this value. A direct page jump spends at
+ * most one request of this size, so the furthest page it proves is one request
+ * away from a cursor the chain already holds; farther numbers stay hidden
+ * until the window advances. `apps/api/src/interfaces/http/content/documents.rs`
+ * owns the server value.
+ */
+export const DOCUMENT_CURSOR_PAGE_LIMIT = 1000
+
+/** Cursor for each 1-based page; `undefined` until the chain proves that page. */
+export type PageCursorList = Array<string | null | undefined>
+
+export interface CursorPages {
+  cursors: PageCursorList
+  currentPage: number
+}
+
+const FIRST_PAGE: CursorPages = { cursors: [null], currentPage: 1 }
 
 export function isInvalidCursorError(error: unknown, activeCursor: string | null): boolean {
   if (!activeCursor) return false
@@ -31,14 +47,92 @@ export function useDebouncedSearch(searchQuery: string) {
   return debouncedSearch
 }
 
-export function useCursorStack({
+/**
+ * Page numbers whose cursor this chain can produce. Page 1 starts at `null`;
+ * every other page must name a real `nextCursor` from the server. An anchor
+ * proves any later page within one maximum-limit read, because the backend
+ * validates a cursor against the sort and snapshot, not against the `limit`
+ * that produced it. Nothing is synthesized: a page without a known or provable
+ * cursor is absent from the list, and the arrows remain the honest path.
+ */
+export function directPageTargets({
+  currentPage,
+  pageCount,
+  pageCursors,
+  pageSize,
+}: {
+  currentPage: number
+  pageCount: number | null
+  pageCursors: PageCursorList
+  pageSize: number
+}): number[] {
+  if (pageCount == null || pageCount <= 1) return []
+  const reach = Math.max(1, Math.floor(DOCUMENT_CURSOR_PAGE_LIMIT / pageSize))
+  const targets = new Set<number>()
+  for (let index = 0; index < pageCursors.length; index += 1) {
+    if (pageCursors[index] === undefined) continue
+    const anchor = index + 1
+    targets.add(anchor)
+    for (let page = anchor + 1; page <= Math.min(pageCount, anchor + reach); page += 1) {
+      targets.add(page)
+    }
+  }
+  targets.add(currentPage)
+  return [...targets].filter((page) => page <= pageCount).sort((left, right) => left - right)
+}
+
+export function buildPaginationState({
+  canGoNext,
+  canGoPrevious,
+  currentPage,
+  filteredTotal,
+  itemCount,
+  navigating,
+  pageSize,
+  pageTargets,
+}: {
+  canGoNext: boolean
+  canGoPrevious: boolean
+  currentPage: number
+  filteredTotal: number | null
+  itemCount: number
+  navigating: boolean
+  pageSize: PageSizeOption
+  pageTargets: number[]
+}) {
+  const visibleRangeStart = itemCount === 0 ? 0 : (currentPage - 1) * pageSize + 1
+  const visibleRangeEnd = itemCount === 0 ? 0 : visibleRangeStart + itemCount - 1
+  return {
+    canGoNext,
+    canGoPrevious,
+    currentPageNumber: currentPage,
+    navigating,
+    pageSize,
+    pageTargets,
+    show: itemCount > 0 || currentPage > 1 || canGoNext || (filteredTotal ?? 0) > 0,
+    totalPages:
+      filteredTotal != null && filteredTotal > 0
+        ? Math.max(1, Math.ceil(filteredTotal / pageSize))
+        : null,
+    visibleRangeEnd,
+    visibleRangeStart,
+  }
+}
+
+/**
+ * The cursor chain of one list scope. Unlike a stack, a proven page can sit
+ * beyond an unproven one after a direct jump, so each page keeps its own slot.
+ * A scope change discards the whole chain.
+ */
+export function useCursorPages({
   activeLibraryId,
   debouncedSearch,
   filtersKey,
   pageSize,
   snapshotAt,
   sortValue,
-  statusBucket,
+  indexing,
+  locale,
 }: {
   activeLibraryId: string | null
   debouncedSearch: string
@@ -46,7 +140,8 @@ export function useCursorStack({
   pageSize: PageSizeOption
   snapshotAt: string | null
   sortValue: SortValue
-  statusBucket: DocumentsStatusBucket
+  indexing: DocumentIndexingFilter | undefined
+  locale: string
 }) {
   const cursorScopeKey = useMemo(
     () =>
@@ -55,28 +150,50 @@ export function useCursorStack({
         debouncedSearch,
         filtersKey,
         sortValue,
-        statusBucket,
+        indexing,
+        locale,
         pageSize,
         snapshotAt,
       ]),
-    [activeLibraryId, debouncedSearch, filtersKey, pageSize, snapshotAt, sortValue, statusBucket],
+    [
+      activeLibraryId,
+      debouncedSearch,
+      filtersKey,
+      indexing,
+      locale,
+      pageSize,
+      snapshotAt,
+      sortValue,
+    ],
   )
-  const [cursorStackState, setCursorStackState] = useState<{
-    scopeKey: string
-    stack: (string | null)[]
-  }>({ scopeKey: '', stack: [null] })
-  const cursorStack = cursorStackState.scopeKey === cursorScopeKey ? cursorStackState.stack : [null]
-  const setCursorStack = useCallback(
-    (action: SetStateAction<(string | null)[]>) => {
-      setCursorStackState((prev) => {
-        const currentStack = prev.scopeKey === cursorScopeKey ? prev.stack : [null]
-        const stack = typeof action === 'function' ? action(currentStack) : action
-        return { scopeKey: cursorScopeKey, stack }
+  const [state, setState] = useState<{ scopeKey: string } & CursorPages>({
+    scopeKey: '',
+    ...FIRST_PAGE,
+  })
+  const active: CursorPages =
+    state.scopeKey === cursorScopeKey
+      ? { cursors: state.cursors, currentPage: state.currentPage }
+      : FIRST_PAGE
+  const setCursorPages = useCallback(
+    (action: SetStateAction<CursorPages>) => {
+      setState((prev) => {
+        const current: CursorPages =
+          prev.scopeKey === cursorScopeKey
+            ? { cursors: prev.cursors, currentPage: prev.currentPage }
+            : FIRST_PAGE
+        const next = typeof action === 'function' ? action(current) : action
+        if (next === current) return prev
+        return { scopeKey: cursorScopeKey, ...next }
       })
     },
     [cursorScopeKey],
   )
-  return { cursorStack, setCursorStack }
+  return {
+    cursorScopeKey,
+    currentPage: active.currentPage,
+    pageCursors: active.cursors,
+    setCursorPages,
+  }
 }
 
 export function useListPollGrace() {
@@ -96,60 +213,5 @@ export function useListPollGrace() {
   return {
     activateListPollGrace,
     shouldPoll: listPollGraceUntil > listPollClockMs,
-  }
-}
-
-export function buildPaginationState({
-  cursorStack,
-  filteredTotal,
-  isLoading,
-  itemCount,
-  nextCursor,
-  pageSize,
-  setCursorStack,
-}: {
-  cursorStack: (string | null)[]
-  filteredTotal: number | null
-  isLoading: boolean
-  itemCount: number
-  nextCursor: string | null
-  pageSize: PageSizeOption
-  setCursorStack: CursorSetter
-}) {
-  const currentPageNumber = cursorStack.length
-  const visibleRangeStart = itemCount === 0 ? 0 : (currentPageNumber - 1) * pageSize + 1
-  const visibleRangeEnd = itemCount === 0 ? 0 : (currentPageNumber - 1) * pageSize + itemCount
-  return {
-    canGoNext: nextCursor != null && !isLoading,
-    canGoPrevious: cursorStack.length > 1 && !isLoading,
-    currentPageNumber,
-    goToNextPage: () => {
-      if (!nextCursor || isLoading) return
-      setCursorStack((prev) => [...prev, nextCursor])
-    },
-    goToPreviousPage: () => {
-      if (cursorStack.length <= 1 || isLoading) return
-      setCursorStack((prev) => prev.slice(0, -1))
-    },
-    goToPage: (target: number) => {
-      if (isLoading) return
-      if (target < 1) return
-      if (target === currentPageNumber) return
-      if (target <= cursorStack.length) {
-        setCursorStack((prev) => prev.slice(0, target))
-        return
-      }
-      if (target === cursorStack.length + 1 && nextCursor) {
-        setCursorStack((prev) => [...prev, nextCursor])
-      }
-    },
-    pageSize,
-    show: itemCount > 0 || cursorStack.length > 1 || nextCursor != null || (filteredTotal ?? 0) > 0,
-    totalPages:
-      filteredTotal != null && filteredTotal > 0
-        ? Math.max(1, Math.ceil(filteredTotal / pageSize))
-        : null,
-    visibleRangeEnd,
-    visibleRangeStart,
   }
 }

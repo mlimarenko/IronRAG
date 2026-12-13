@@ -4,16 +4,36 @@ use uuid::Uuid;
 
 use crate::{
     app::state::AppState,
+    domains::{
+        agent_runtime::{RuntimeExecutionOwnerKind, RuntimeSurfaceKind},
+        ops::OpsAsyncOperation,
+        query::QueryConversationDetail,
+    },
     infra::repositories::{
         ai_repository::{self, AiAccountRow, AiBindingRow},
         catalog_repository::{self, CatalogLibraryRow, CatalogWorkspaceRow},
         content_document_repository,
-        ops_repository::{self, OpsAsyncOperationRow},
         query_repository::{self, QueryConversationRow},
         runtime_repository,
     },
     interfaces::http::{auth::AuthContext, router_support::ApiError},
 };
+
+/// The benchmark witness is internal operator evidence. It requires the
+/// already-authenticated browser session of a system administrator; it adds no
+/// scope and no grant path.
+pub fn authorize_benchmark_witness(auth: &AuthContext) -> Result<(), ApiError> {
+    if auth.token_kind.is_session()
+        && auth.is_system_admin
+        && auth.system_role == Some(crate::infra::repositories::iam_repository::SystemRole::Admin)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(
+            "benchmark witness requires a system-admin browser session".to_string(),
+        ))
+    }
+}
 
 pub const PERMISSION_WORKSPACE_ADMIN: &str = "workspace_admin";
 pub const PERMISSION_WORKSPACE_READ: &str = "workspace_read";
@@ -475,6 +495,7 @@ pub async fn load_query_session_and_authorize(
     let session = query_repository::get_conversation_by_id(&state.persistence.postgres, session_id)
         .await
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?
+        .filter(|session| session.request_surface == RuntimeSurfaceKind::Ui.as_str())
         .ok_or_else(|| ApiError::resource_not_found("query_session", session_id))?;
     authorize_query_session_permission(
         auth,
@@ -503,6 +524,58 @@ pub async fn load_query_execution_and_authorize(
         accepted_permissions,
     )?;
     Ok(execution)
+}
+
+/// Run after loading the response: a turn can bind a count while the reader is
+/// fetching its detail or debug capture.
+pub(crate) async fn ensure_query_count_scope_visible(
+    auth: &AuthContext,
+    state: &AppState,
+    execution_id: Uuid,
+) -> Result<(), ApiError> {
+    if crate::services::mcp::access::execution_count_scope_is_visible(auth, state, execution_id)
+        .await?
+    {
+        return Ok(());
+    }
+    Err(ApiError::resource_not_found("query_execution", execution_id))
+}
+
+/// A live turn can outlast the grant it started with, even for an incomplete count.
+pub(crate) async fn ensure_live_query_count_scope_visible(
+    auth: &AuthContext,
+    state: &AppState,
+    execution_id: Uuid,
+    workspace_id: Uuid,
+    library_id: Uuid,
+) -> Result<(), ApiError> {
+    let restricted =
+        crate::services::mcp::access::non_replayable_count_execution_ids(state, &[execution_id])
+            .await?;
+    if restricted.is_empty() {
+        return Ok(());
+    }
+    let fresh = crate::interfaces::http::auth::reload_request_authority(state, auth).await?;
+    authorize_library_permission(&fresh, workspace_id, library_id, POLICY_QUERY_RUN)?;
+    ensure_query_count_scope_visible(&fresh, state, execution_id).await
+}
+
+pub async fn filter_query_conversation_detail_for_count_scope(
+    auth: &AuthContext,
+    state: &AppState,
+    mut detail: QueryConversationDetail,
+) -> Result<QueryConversationDetail, ApiError> {
+    let ids = detail
+        .executions
+        .iter()
+        .map(|execution| execution.id)
+        .chain(detail.turns.iter().filter_map(|turn| turn.execution_id))
+        .collect::<Vec<_>>();
+    let hidden =
+        crate::services::mcp::access::hidden_count_execution_ids(auth, state, &ids).await?;
+    detail.turns.retain(|turn| turn.execution_id.is_none_or(|id| !hidden.contains(&id)));
+    detail.executions.retain(|execution| !hidden.contains(&execution.id));
+    Ok(detail)
 }
 
 pub async fn load_runtime_execution_and_authorize(
@@ -539,17 +612,31 @@ pub async fn load_runtime_execution_and_authorize(
     Ok(execution)
 }
 
+pub(crate) async fn ensure_runtime_count_scope_visible(
+    auth: &AuthContext,
+    state: &AppState,
+    execution: &runtime_repository::RuntimeExecutionRow,
+) -> Result<(), ApiError> {
+    if execution.owner_kind == RuntimeExecutionOwnerKind::QueryExecution
+        && !crate::services::mcp::access::execution_count_scope_is_visible(
+            auth,
+            state,
+            execution.owner_id,
+        )
+        .await?
+    {
+        return Err(ApiError::resource_not_found("runtime_execution", execution.id));
+    }
+    Ok(())
+}
+
 pub async fn load_async_operation_and_authorize(
     auth: &AuthContext,
     state: &AppState,
     operation_id: Uuid,
     accepted_permissions: &[&str],
-) -> Result<OpsAsyncOperationRow, ApiError> {
-    let operation =
-        ops_repository::get_async_operation_by_id(&state.persistence.postgres, operation_id)
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-            .ok_or_else(|| ApiError::resource_not_found("async_operation", operation_id))?;
+) -> Result<OpsAsyncOperation, ApiError> {
+    let operation = state.application_services.ops.get_async_operation(state, operation_id).await?;
     match operation.library_id {
         Some(library_id) => {
             authorize_library_permission(

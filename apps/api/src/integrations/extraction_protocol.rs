@@ -1,17 +1,27 @@
 //! Shared wire contract for the extraction child and its application caller.
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub const CONTRACT: &str = "ironrag-extraction/3";
+pub const CONTRACT: &str = "ironrag-extraction/4";
 pub const PRODUCER: &str = "ironrag-extract";
-pub const ENGINE: &str = "xberg/1.3.11+git.b27b2d848048df778bf32be96fa2cfcccbf3d6ce";
 pub const PROFILE: &str = "native-formats/vision-inputs/1";
+
+#[must_use]
+pub fn engine_identity() -> &'static str {
+    use xberg::{extractors::html::HtmlExtractor, plugins::Plugin as _};
+    static IDENTITY: LazyLock<String> =
+        LazyLock::new(|| format!("xberg/{}", HtmlExtractor.version()));
+    &IDENTITY
+}
 // Process safety ceilings, not the application's per-request admission policy.
 pub const MAX_INPUT: usize = 512 * 1024 * 1024;
 pub const MAX_OUTPUT: usize = 128 * 1024 * 1024;
-pub const MAX_PIXELS: u64 = 25_000_000;
+// 64 MP covers large architecture diagrams and embedded-page screenshots while
+// bounding one decoded RGBA raster to roughly 256 MiB.
+pub const MAX_PIXELS: u64 = 64_000_000;
 pub const MAX_UNITS: u32 = 100_000;
 pub const MAX_TEXT: usize = 64 * 1024 * 1024;
 
@@ -141,7 +151,7 @@ impl Response {
         Self {
             contract: CONTRACT.into(),
             producer: PRODUCER.into(),
-            engine: ENGINE.into(),
+            engine: engine_identity().into(),
             profile: PROFILE.into(),
             status: status.into(),
             total_milliseconds: duration.as_millis(),
@@ -165,6 +175,21 @@ pub struct Extraction {
     pub units: Vec<Unit>,
     pub visual_inputs: Vec<VisualInput>,
     pub warnings: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<HtmlExtractionMetadata>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HtmlExtractionMetadata {
+    pub title: Option<String>,
+    pub charset: String,
+    pub content_root_tag: String,
+    pub outbound_links: Vec<String>,
+    pub outbound_resources: Vec<String>,
+    pub description: Option<String>,
+    pub open_graph: std::collections::BTreeMap<String, String>,
+    pub structured_data: Vec<xberg::types::StructuredData>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

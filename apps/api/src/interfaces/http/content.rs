@@ -44,14 +44,18 @@ use self::{
 use crate::{
     app::state::AppState,
     domains::content::{ContentDocumentHead, ContentRevision},
-    infra::repositories::content_document_list_repository::{self, DocumentListSortColumn},
+    infra::repositories::{
+        content_document_head_repository::{self, ContentDocumentReadSnapshot},
+        content_document_list_repository::{self, DocumentListSortColumn},
+    },
     interfaces::http::{
         auth::AuthContext,
         authorization::{
-            POLICY_DOCUMENTS_READ, POLICY_DOCUMENTS_WRITE, POLICY_LIBRARY_READ,
-            POLICY_LIBRARY_WRITE, load_content_document_and_authorize, load_library_and_authorize,
+            AuthorizedContentDocument, POLICY_DOCUMENTS_READ, POLICY_DOCUMENTS_WRITE,
+            POLICY_LIBRARY_READ, POLICY_LIBRARY_WRITE, load_content_document_and_authorize,
+            load_library_and_authorize,
         },
-        router_support::ApiError,
+        router_support::{ApiError, ApiErrorBody},
     },
     services::content::service::{
         AdmitDocumentCommand, AdmitMutationCommand, AppendInlineMutationCommand,
@@ -61,6 +65,41 @@ use crate::{
 };
 
 pub use self::{documents::*, revisions::*};
+
+fn snapshot_is_inspectable(
+    snapshot: &ContentDocumentReadSnapshot,
+    document: &AuthorizedContentDocument,
+) -> bool {
+    snapshot.is_inspectable()
+        && snapshot.head.document_id == document.id
+        && snapshot.workspace_id == document.workspace_id
+        && snapshot.library_id == document.library_id
+}
+
+async fn load_inspection_snapshot(
+    state: &AppState,
+    document: &AuthorizedContentDocument,
+) -> Result<Option<ContentDocumentReadSnapshot>, ApiError> {
+    Ok(content_document_head_repository::get_document_read_snapshot(
+        &state.persistence.postgres,
+        document.id,
+    )
+    .await
+    .map_err(|error| ApiError::internal_with_log(error, "document snapshot lookup failed"))?
+    .filter(|snapshot| snapshot_is_inspectable(snapshot, document)))
+}
+
+async fn inspection_snapshot_is_current(
+    state: &AppState,
+    snapshot: &ContentDocumentReadSnapshot,
+) -> Result<bool, ApiError> {
+    content_document_head_repository::document_read_snapshot_is_current(
+        &state.persistence.postgres,
+        snapshot,
+    )
+    .await
+    .map_err(|error| ApiError::internal_with_log(error, "document snapshot lookup failed"))
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()

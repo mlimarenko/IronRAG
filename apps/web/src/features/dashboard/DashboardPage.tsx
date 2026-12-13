@@ -1,30 +1,26 @@
 import { useQuery } from '@tanstack/react-query'
-import { Bot, FileText, RefreshCw } from 'lucide-react'
+import { Bot, Lock, RefreshCw } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 
-import { ChooseLibraryButton } from '@/app/ChooseLibraryButton'
+import { DocumentsLink, LibraryRequired } from '@/app/LibraryState'
 import { queries } from '@/shared/api'
+import { isDeniedQueryError } from '@/shared/api/runtime'
 import { useApp } from '@/shared/contexts/app-context'
 import { screenPhase } from '@/shared/lib/screenPhase'
-import type { DemoScenario } from '@/shared/types'
-import { Button, PageHeader, ScreenState } from '@/shared/ui'
+import { Button, NoticeState, PageHeader, ScreenState } from '@/shared/ui'
 
 import { DashboardContent } from './components/DashboardContent'
+import { DashboardRefreshWarning } from './components/DashboardRefreshWarning'
 import { dashboardAdapter } from './model/dashboardAdapter'
-import { useSettledPolling } from './model/useSettledPolling'
+import { dashboardPollInterval } from './model/dashboardPolling'
 
-/// The gap between settle polls, and the app's only path back from a dashboard
-/// query that stalled. Exported so a test can prove the screen loads without
-/// waiting for it.
-export const DASHBOARD_POLL_INTERVAL_MS = 2_500
 function DashboardLoadingState({ label }: Readonly<{ label: string }>) {
   return (
     <output className="dashboard-skeleton" aria-label={label}>
-      <div className="metric-grid dashboard-metrics" aria-hidden="true">
+      <div className="dashboard-metrics" aria-hidden="true">
         {[0, 1, 2].map((item) => (
-          <div className="metric-card dashboard-skeleton__metric" key={item}>
-            <span className="skeleton-line short" />
+          <div className="dashboard-skeleton__metric" key={item}>
             <span className="skeleton-line" />
             <span className="skeleton-line short" />
           </div>
@@ -49,7 +45,6 @@ function DashboardLoadingState({ label }: Readonly<{ label: string }>) {
 
 export default function DashboardPage() {
   const { t } = useTranslation()
-  const navigate = useNavigate()
   const { activeLibrary, locale } = useApp()
   const libraryId = activeLibrary?.id ?? ''
   const query = useQuery({
@@ -58,83 +53,72 @@ export default function DashboardPage() {
     }),
     enabled: activeLibrary !== null,
     select: dashboardAdapter,
+    refetchInterval: ({ state }) =>
+      isDeniedQueryError(state.error) ? false : dashboardPollInterval(state.fetchFailureCount),
+    refetchIntervalInBackground: false,
+    refetchOnReconnect: ({ state }) => !isDeniedQueryError(state.error),
+    refetchOnWindowFocus: true,
   })
+  if (!activeLibrary) return <LibraryRequired title={t('nav.dashboard')} />
+
   const data = query.data
-  const refetch = query.refetch
-  useSettledPolling(() => refetch(), DASHBOARD_POLL_INTERVAL_MS, activeLibrary !== null)
+  const denied = isDeniedQueryError(query.error)
   // A poll that fails after the screen is already populated is a background
   // event, not a screen failure: the next poll usually succeeds, and replacing
   // rendered data with an error page loses everything the operator was reading.
   // The error screen is reserved for having nothing to show at all.
-  const scenario: DemoScenario = activeLibrary
-    ? screenPhase({
-        loading: query.isLoading,
-        failed: query.isError && !data,
-        empty: data?.metrics.total === 0,
-      })
-    : 'empty'
-  const emptyText = activeLibrary ? t('dashboard.noDocs') : t('dashboard.noLibrary')
+  const scenario = screenPhase({
+    loading: query.isLoading,
+    failed: query.isError && !data,
+    empty: data?.metrics.total === 0,
+  })
 
   const refresh = () => {
-    if (activeLibrary) void query.refetch()
+    void query.refetch()
   }
 
   return (
     <div>
       <PageHeader
         eyebrow={t('dashboard.eyebrow')}
-        // The eyebrow already names the screen, and the sidebar entry now uses
-        // that same wording. Falling back to the navigation label here would
-        // print the section name twice in the same header and still not say
-        // what is missing.
-        title={activeLibrary?.name ?? t('dashboard.noLibrary')}
+        title={activeLibrary.name}
         actions={
           <>
-            <Button onClick={refresh} disabled={!activeLibrary || query.isFetching}>
-              <RefreshCw size={15} />
-              {t('common.refresh')}
-            </Button>
-            <Button
-              variant="primary"
-              onClick={() => {
-                void navigate('/assistant')
-              }}
-            >
-              <Bot size={16} />
-              {t('dashboard.ask')}
-            </Button>
+            {!denied && (
+              <Button onClick={refresh} disabled={query.isFetching}>
+                <RefreshCw size={15} />
+                {t('common.refresh')}
+              </Button>
+            )}
+            {scenario !== 'empty' && (
+              <Button variant="default" asChild>
+                <Link to="/assistant">
+                  <Bot size={16} aria-hidden="true" />
+                  {t('dashboard.ask')}
+                </Link>
+              </Button>
+            )}
           </>
         }
       />
-      {query.isError && data && (
-        <output className="dashboard-refresh-warning">{t('dashboard.refreshFailed')}</output>
+      {!denied && query.isError && data && (
+        <DashboardRefreshWarning label={t('dashboard.refreshFailed')} />
       )}
-      {scenario === 'loading' ? (
+      {denied ? (
+        <NoticeState
+          title={t('dashboard.noAccess')}
+          description={t('dashboard.noAccessDetail')}
+          icon={<Lock size={26} aria-hidden="true" />}
+        />
+      ) : scenario === 'loading' ? (
         <DashboardLoadingState label={t('common.loading')} />
       ) : (
         <ScreenState
           scenario={scenario}
           onRetry={refresh}
-          emptyText={emptyText}
-          emptyHint={activeLibrary ? t('dashboard.emptyHint') : t('dashboard.noLibraryHint')}
-          action={
-            activeLibrary ? (
-              <Button
-                variant="primary"
-                onClick={() => {
-                  void navigate('/documents')
-                }}
-              >
-                <FileText size={15} />
-                {t('dashboard.emptyAction')}
-              </Button>
-            ) : (
-              // Without a library the hint used to name the top-bar picker and
-              // stop there, leaving the reader to hunt for it. The control that
-              // resolves the state belongs in the state.
-              <ChooseLibraryButton />
-            )
-          }
+          emptyText={t('documents.noDocs')}
+          emptyHint={t('dashboard.emptyHint')}
+          action={<DocumentsLink />}
         >
           {data && <DashboardContent data={data} locale={locale} />}
         </ScreenState>

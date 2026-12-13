@@ -6,15 +6,22 @@ import i18n from '@/shared/i18n'
 import type { AIAccount, AIModelOption, AIProvider } from '@/shared/types'
 import { ProvidersSection } from './ProvidersSection'
 
+const detail = vi.hoisted(() => ({
+  data: undefined as AIProvider | undefined,
+  isError: false,
+  refetch: vi.fn(),
+}))
+const update = vi.hoisted(() => vi.fn())
+
 vi.mock('./api', () => {
   const mutation = { isPending: false, mutateAsync: vi.fn() }
   return {
     useAiAdminMutations: () => ({
       providerCreate: mutation,
-      providerUpdate: mutation,
+      providerUpdate: { ...mutation, mutateAsync: update },
       providerDelete: mutation,
     }),
-    useProviderDetail: () => ({ data: undefined, isPending: false }),
+    useProviderDetail: () => detail,
   }
 })
 
@@ -85,7 +92,7 @@ function renderUsage(modelCount: number, accountCount: number) {
   )
 }
 
-describe('ProvidersSection provider usage pluralisation', () => {
+describe('ProvidersSection', () => {
   beforeEach(async () => {
     await act(async () => {
       await i18n.changeLanguage('en')
@@ -113,6 +120,42 @@ describe('ProvidersSection provider usage pluralisation', () => {
     await user.click(screen.getByRole('button', { name: provider.displayName }))
     expect(row.querySelector('.ai-provider-profile')).toBeVisible()
     expect(screen.getByRole('button', { name: `Delete: ${provider.displayName}` })).toBeVisible()
+  })
+
+  it('refuses cached settings after a read failure and saves the profile returned by retry', async () => {
+    const user = userEvent.setup()
+    const section = () => <ProvidersSection providers={[provider]} models={[]} accounts={[]} />
+    detail.data = provider
+    detail.isError = true
+    const { rerender } = render(section())
+    await user.click(screen.getByRole('button', { name: `Edit: ${provider.displayName}` }))
+    const save = screen.getByRole('button', { name: 'Save' })
+    expect(save).toBeDisabled()
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Could not load the current provider settings',
+    )
+    expect(screen.queryByRole('textbox', { name: 'Display name' })).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(detail.refetch).toHaveBeenCalledOnce()
+    expect(update).not.toHaveBeenCalled()
+    detail.data = {
+      ...provider,
+      displayName: 'Current name',
+      modelDiscovery: { mode: 'shared', paths: [] },
+    }
+    detail.isError = false
+    rerender(section())
+    expect(screen.getByRole('textbox', { name: 'Display name' })).toHaveValue('Current name')
+    await user.click(save)
+    expect(update).toHaveBeenCalledWith({
+      id: provider.id,
+      body: expect.objectContaining({
+        displayName: 'Current name',
+        capabilityFlagsJson: expect.objectContaining({
+          modelDiscovery: detail.data.modelDiscovery,
+        }),
+      }),
+    })
   })
 
   it.each([

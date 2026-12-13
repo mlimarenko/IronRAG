@@ -1,5 +1,9 @@
 use super::*;
 
+/// Get a user's access grants.
+///
+/// Save the `ETag` returned with the workspace and library grants to
+/// detect changes on the next update.
 #[utoipa::path(
     get,
     path = "/v1/iam/users/{userId}/access",
@@ -7,7 +11,7 @@ use super::*;
     operation_id = "getIamUserAccess",
     params(("userId" = uuid::Uuid, Path, description = "User principal id whose access is read")),
     responses(
-        (status = 200, description = "The user's workspace and library access grants. Carries an `ETag` header (a hash of the current grant set) for optimistic concurrency on the paired PUT.", body = UserAccessResponse),
+        (status = 200, description = "Workspace and library grants with the current `ETag` header", body = UserAccessResponse),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not a system administrator"),
         (status = 404, description = "User not found"),
@@ -68,6 +72,10 @@ async fn verify_user_access_revision(
     )))
 }
 
+/// Replace a user's access grants.
+///
+/// Submit the complete set of workspace and library grants. Send the
+/// previous `ETag` in `If-Match` to reject a stale update with `409`.
 #[utoipa::path(
     put,
     path = "/v1/iam/users/{userId}/access",
@@ -76,7 +84,7 @@ async fn verify_user_access_revision(
     params(("userId" = uuid::Uuid, Path, description = "User principal id whose access is set")),
     request_body = crate::interfaces::http::iam::types::SetUserAccessRequest,
     responses(
-        (status = 200, description = "The user's access after reconciliation. Carries a fresh `ETag` header.", body = UserAccessResponse),
+        (status = 200, description = "Updated grants with the new `ETag` header", body = UserAccessResponse),
         (status = 400, description = "Invalid permission kind for a resource"),
         (status = 401, description = "Caller is not authenticated"),
         (status = 403, description = "Caller is not a system administrator"),

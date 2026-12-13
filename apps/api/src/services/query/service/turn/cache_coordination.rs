@@ -307,6 +307,7 @@ impl QueryService {
         let CacheCoordinationRequest { state, cache_context, conversation, request_turn } = request;
         let result = result_cache::try_acquire_fill_guard(
             &state.persistence.redis,
+            Some(&state.persistence.process_witness),
             &cache_context.cache_key,
             Uuid::now_v7(),
         )
@@ -573,6 +574,7 @@ impl QueryService {
             runtime_stage_summaries: detail.runtime_stage_summaries,
             chunk_references: detail.chunk_references,
             prepared_segment_references: detail.prepared_segment_references,
+            document_window_references: detail.document_window_references,
             technical_fact_references: detail.technical_fact_references,
             graph_node_references: detail.graph_node_references,
             graph_edge_references: detail.graph_edge_references,

@@ -93,38 +93,55 @@ describe('documentsApi', () => {
     expect(requests.map((request) => request.redirect)).toEqual(['error', 'follow'])
   })
 
-  it('patches document hints through the generated metadata operation', async () => {
-    const patchMock = vi.spyOn(Content, 'patchContentDocumentMetadata').mockResolvedValue({
-      data: { activeRevision: { document_hint: null } },
+  function mockHintResponse(hint: string | null | undefined, revisionId = 'rev-1') {
+    return vi.spyOn(Content, 'patchContentDocumentMetadata').mockResolvedValue({
+      data: {
+        document: { id: 'doc-1' },
+        head: { readable_revision_id: 'rev-1' },
+        activeRevision: { document_id: 'doc-1', id: revisionId, document_hint: hint },
+      },
     } as Awaited<ReturnType<typeof Content.patchContentDocumentMetadata>>)
+  }
+  const hintBase = { revisionId: 'rev-1', documentHint: 'Previous hint' }
 
-    const result = await documentsApi.updateDocumentHint('doc-1', null)
+  it('patches document hints through the generated metadata operation', async () => {
+    const patchMock = mockHintResponse(null)
 
-    expect(result).toBeNull()
+    const result = await documentsApi.updateDocumentHint('doc-1', null, hintBase)
+
+    expect(result.activeRevision?.document_hint).toBeNull()
     expect(patchMock).toHaveBeenCalledWith({
       path: { documentId: 'doc-1' },
-      body: { documentHint: null },
+      body: { documentHint: null, base: hintBase },
     })
   })
 
   it('rejects a metadata response without the required saved hint field', async () => {
-    vi.spyOn(Content, 'patchContentDocumentMetadata').mockResolvedValue({
-      data: { activeRevision: {} },
-    } as Awaited<ReturnType<typeof Content.patchContentDocumentMetadata>>)
+    mockHintResponse(undefined)
 
-    await expect(documentsApi.updateDocumentHint('doc-1', ' Client hint ')).rejects.toThrow(
-      'document hint missing from saved response',
-    )
+    await expect(
+      documentsApi.updateDocumentHint('doc-1', ' Client hint ', hintBase),
+    ).rejects.toThrow('document hint missing from saved response')
   })
 
-  it('returns the saved hint from the patch response', async () => {
-    vi.spyOn(Content, 'patchContentDocumentMetadata').mockResolvedValue({
-      data: { activeRevision: { document_hint: 'Server hint' } },
-    } as Awaited<ReturnType<typeof Content.patchContentDocumentMetadata>>)
+  it.each([
+    ['other', 'rev-1'],
+    ['rev-1', 'other'],
+  ])('checks the saved revision %s against the head and base %s', async (saved, revisionId) => {
+    mockHintResponse('Server hint', saved)
+    await expect(
+      documentsApi.updateDocumentHint('doc-1', 'Client hint', { ...hintBase, revisionId }),
+    ).rejects.toThrow('document hint response does not match the readable revision')
+  })
 
-    await expect(documentsApi.updateDocumentHint('doc-1', ' Client hint ')).resolves.toBe(
-      'Server hint',
-    )
+  it('returns the updated detail with the hint normalized by the server', async () => {
+    mockHintResponse('Server hint')
+    await expect(
+      documentsApi.updateDocumentHint('doc-1', ' Client hint ', hintBase),
+    ).resolves.toMatchObject({
+      document: { id: 'doc-1' },
+      activeRevision: { id: 'rev-1', document_hint: 'Server hint' },
+    })
   })
 
   it('uploads a file through the primary library document creation route', async () => {
@@ -168,7 +185,19 @@ describe('documentsApi', () => {
       },
     )
 
-    await documentsApi.edit('019e37a5-6295-7022-b0ec-cdc0bcd03715', 'Updated content')
+    await documentsApi.edit(
+      {
+        id: '019e37a5-6295-7022-b0ec-cdc0bcd03716',
+        document_id: '019e37a5-6295-7022-b0ec-cdc0bcd03715',
+        mime_type: 'text/plain',
+        title: 'Guide',
+        language_code: 'en',
+        source_uri: 'upload://guide.txt',
+        document_hint: 'Reference',
+      },
+      'guide.txt',
+      'Updated content',
+    )
 
     expect(requests).toHaveLength(1)
     const request = requests[0]
@@ -178,9 +207,22 @@ describe('documentsApi', () => {
     expect(sentRequest.url).toBe(
       'http://localhost/v1/content/documents/019e37a5-6295-7022-b0ec-cdc0bcd03715/revisions',
     )
-    await expect(sentRequest.text()).resolves.toBe(
-      JSON.stringify({ mode: 'replace', markdown: 'Updated content' }),
-    )
+    await expect(sentRequest.json()).resolves.toEqual({
+      mode: 'replace',
+      baseRevisionId: '019e37a5-6295-7022-b0ec-cdc0bcd03716',
+      fileName: 'guide.txt',
+      markdown: 'Updated content',
+      mimeType: 'text/plain',
+      title: 'Guide',
+      languageCode: 'en',
+      sourceUri: 'upload://guide.txt',
+      documentHint: 'Reference',
+    })
+  })
+
+  it('does not silently replace invalid source bytes when opening the editor', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new Uint8Array([0xff])))
+    await expect(documentsApi.getSourceText('/source/document-1')).rejects.toThrow()
   })
 
   it('replaces a file through the current revision endpoint', async () => {
@@ -211,6 +253,9 @@ describe('documentsApi', () => {
     },
     { operation: 'replace' as const, status: 422, code: 'unsupported_upload_type' },
     { operation: 'replace' as const, status: 403, code: 'forbidden' },
+    { operation: 'replace' as const, status: 409, code: 'idempotency_conflict' },
+    { operation: 'upload' as const, status: 503, code: 'database_contention' },
+    { operation: 'replace' as const, status: 503, code: 'database_contention' },
   ])(
     '$operation retains the typed problem ($status $code)',
     async ({ operation, status, code, existingDocumentId }) => {

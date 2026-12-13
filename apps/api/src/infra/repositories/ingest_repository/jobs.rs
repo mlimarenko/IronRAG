@@ -10,9 +10,7 @@ use sqlx::{Acquire, Executor, FromRow, PgPool, Postgres};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
-/// Settles a bounded batch of historical failed content jobs that predate
-/// atomic preparation finalization. Also used for the exact revision inside
-/// the live failure publication transaction, after its job goes terminal.
+/// Bound background cleanup of unfinished preparations after failure or cancellation.
 pub const TERMINAL_PREPARATION_RECONCILE_BATCH: u32 = 256;
 
 pub async fn reconcile_terminal_failed_preparations(postgres: &PgPool) -> Result<u64, sqlx::Error> {
@@ -46,7 +44,7 @@ pub async fn reconcile_terminal_failed_preparations_in_transaction(
                    select 1 from ingest_job job
                    where job.knowledge_revision_id = structured.revision_id
                      and job.job_kind = 'content_mutation'
-                     and job.queue_state = 'failed'
+                     and job.queue_state in ('failed', 'canceled')
                )
                and not exists (
                    select 1 from ingest_job job

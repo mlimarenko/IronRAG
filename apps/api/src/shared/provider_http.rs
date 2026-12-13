@@ -1150,6 +1150,12 @@ pub async fn send_provider_http_request(
     // one transaction before the first byte leaves, and the permit owns that row
     // for the rest of the transport.
     let mut permit = admission.admit(context, &evidence).await?;
+    if let Err(refusal) =
+        crate::services::query::provider_billing::authorize_portal_count_dispatch().await
+    {
+        permit.fail_send();
+        return Err(refusal.into());
+    }
 
     let server_address = request.url().host_str().unwrap_or("unknown").to_owned();
     let method_label = request.method().as_str().to_owned();

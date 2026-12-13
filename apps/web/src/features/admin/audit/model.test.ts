@@ -5,11 +5,17 @@ import type { ReactElement } from 'react'
 
 import type { AuditEventPageResponse, AuditEventResponse } from '@/shared/api/generated'
 import type { AuditGridColumnId } from '@/shared/api'
-import { gridFacetKey } from '@/shared/data-grid'
+import {
+  gridFacetKey,
+  parseGridFilters,
+  parseGridSort,
+  serializeGridFilters,
+} from '@/shared/data-grid'
 import i18n from '@/shared/i18n'
 
 import {
   auditColumnFilters,
+  auditFacetDecoders,
   auditFacetLabel,
   auditFacetOptions,
   auditGridColumns,
@@ -19,9 +25,6 @@ import {
   deriveAuditSearch,
   localizeAuditAction,
   mapAuditPage,
-  parseAuditFilters,
-  parseAuditSort,
-  serializeAuditFilters,
   shouldShowAuditMessage,
   type AuditEvent,
 } from './model'
@@ -104,15 +107,10 @@ describe('mapAuditPage', () => {
 })
 
 describe('audit grid URL and filters', () => {
-  it('round-trips typed filters and drops unknown columns and malformed keys', () => {
+  it('keeps audit timestamps and the null actor distinct from invalid actor keys', () => {
     const filters = { result: ['string:failed'], created_at: ['string:2026-08-09 10:00:00+00'] }
-    const encoded = serializeAuditFilters(filters)
-    expect(encoded).not.toBeNull()
-    expect(parseAuditFilters(encoded)).toEqual(filters)
-    expect(parseAuditFilters('not json')).toEqual({})
-    expect(parseAuditFilters(JSON.stringify({ nope: ['string:x'], result: ['garbage'] }))).toEqual(
-      {},
-    )
+    const encoded = serializeGridFilters({ ...filters, actor: ['boolean:true', 'null'] })
+    expect(parseGridFilters(encoded, auditFacetDecoders)).toEqual({ ...filters, actor: ['null'] })
   })
 
   it('maps a grid selection to typed filters, keeping the null actor a flag', () => {
@@ -133,14 +131,14 @@ describe('audit grid URL and filters', () => {
   })
 
   it('parses only known audit columns and directions', () => {
-    expect(parseAuditSort('actor:asc')).toEqual({ columnId: 'actor', direction: 'asc' })
-    expect(parseAuditSort('created_at:desc')).toEqual({
+    expect(parseGridSort('actor:asc', auditFacetDecoders)).toEqual({
+      columnId: 'actor',
+      direction: 'asc',
+    })
+    expect(parseGridSort('created_at:desc', auditFacetDecoders)).toEqual({
       columnId: 'created_at',
       direction: 'desc',
     })
-    expect(parseAuditSort('missing:asc')).toBeNull()
-    expect(parseAuditSort('actor:sideways')).toBeNull()
-    expect(parseAuditSort(null)).toBeNull()
   })
 
   it('uses the server label for a selected actor and never the raw id', () => {
@@ -368,7 +366,7 @@ describe('audit facet options', () => {
     )
 
     expect(options).toEqual([
-      { count: 2, key: gridFacetKey('failed'), label: 'Failed', title: 'failed', value: 'failed' },
+      { count: 2, key: gridFacetKey('failed'), label: 'Failed', value: 'failed' },
       { count: 1, key: gridFacetKey(null), label: '∅', value: null },
     ])
   })
@@ -403,15 +401,6 @@ describe('audit facet options', () => {
 })
 
 describe('audit filter decoding edge cases', () => {
-  it('drops a non-object filters document and an empty column selection', () => {
-    expect(parseAuditFilters(null)).toEqual({})
-    expect(parseAuditFilters('')).toEqual({})
-    for (const raw of ['[]', '42', 'null', '"text"', '{"result":[]}', '{"actor":"not-a-list"}']) {
-      expect(parseAuditFilters(raw)).toEqual({})
-    }
-    expect(serializeAuditFilters({ result: [], actor: [] })).toBeNull()
-  })
-
   it('maps every typed column, a boolean actor key and an undecodable selection', () => {
     expect(
       auditColumnFilters({

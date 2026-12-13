@@ -120,7 +120,7 @@ export function GraphInspector({
 
       <h2 className="graph-inspector__title">{selected.label}</h2>
       <div className="graph-inspector__actions">
-        <Button size="sm" variant="primary" onClick={askAboutSelected}>
+        <Button size="sm" variant="default" onClick={askAboutSelected}>
           <MessageCircle size={14} />
           {t('graph.askAboutThis')}
         </Button>
@@ -182,7 +182,7 @@ export function GraphInspector({
             {totalNeighbors > 0 && (
               <Button
                 size="sm"
-                variant="secondary"
+                variant="outline"
                 aria-pressed={neighborhoodFocused}
                 onClick={() => onFocusNeighborhood(selected.id)}
               >

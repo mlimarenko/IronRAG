@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Dispatch, SetStateAction } from 'react'
 import type { TFunction } from 'i18next'
 import { toast } from 'sonner'
 
 import {
   ASYNC_OPERATION_TERMINAL_STATES,
   documentsApi,
+  getApiProblem,
   type DocumentColumnFilters,
+  type DocumentIndexingFilter,
   type DocumentListSortKey,
   type DocumentListSortOrder,
   type DocumentListStatusFilter,
@@ -15,14 +16,10 @@ import type { DocumentItem, Library } from '@/shared/types'
 import type { DocumentSearchRanges } from '@/shared/api/generated'
 
 import {
+  reprocessFailureReason,
   selectAllMatchingAvailable,
-  splitSortValue,
   type BulkRerunState,
-  type DocumentsListFilter,
-  type DocumentsTableState,
   type PageSizeOption,
-  type SortValue,
-  type UpdateSearchParamState,
 } from './documentsPageState'
 import { useBulkRerunProgressQuery } from './useBulkRerunProgressQuery'
 
@@ -40,11 +37,9 @@ type DocumentsListControllerInput = {
   items: DocumentItem[]
   loadFirstPage: () => Promise<void>
   pageSize: PageSizeOption
-  setTableState: Dispatch<SetStateAction<DocumentsTableState>>
   sortBy: DocumentListSortKey
   sortOrder: DocumentListSortOrder
-  sortValue: SortValue
-  listFilter: DocumentsListFilter
+  indexing: DocumentIndexingFilter | undefined
   /** Everything the list is filtering by, repeated for "select all matching". */
   columnFilters: DocumentColumnFilters | undefined
   search: string
@@ -53,7 +48,59 @@ type DocumentsListControllerInput = {
   searchRanges: DocumentSearchRanges | null
   snapshotAt: string | null
   t: TFunction
-  updateSearchParamState: UpdateSearchParamState
+}
+
+type BulkOperationOutcomeDetail = {
+  status: string
+  failureCode?: string | null
+  progress: {
+    completed: number
+    failed: number
+  }
+}
+
+function notifyBulkOperationOutcome(
+  detail: BulkOperationOutcomeDetail,
+  bulkRerun: BulkRerunState,
+  t: TFunction,
+): void {
+  const isDelete = bulkRerun.kind === 'delete'
+  const reason = isDelete ? undefined : reprocessFailureReason(detail.failureCode, t)
+  const details = reason ? { description: reason } : undefined
+  if (!isDelete && detail.progress.completed + detail.progress.failed < bulkRerun.total) {
+    toast.error(t('documents.bulkReprocessFailed'), {
+      description: t('documents.bulkReprocessUnconfirmed'),
+    })
+    return
+  }
+  if (detail.status === 'ready') {
+    toast.success(
+      isDelete
+        ? t('documents.bulkDeleteSuccess', { count: detail.progress.completed })
+        : t('documents.bulkReprocessSuccess', { count: detail.progress.completed }),
+    )
+    return
+  }
+  if (detail.progress.completed > 0) {
+    toast.warning(
+      isDelete
+        ? t('documents.bulkDeletePartial', {
+            ok: detail.progress.completed,
+            failed: detail.progress.failed,
+          })
+        : t('documents.bulkReprocessPartial', {
+            ok: detail.progress.completed,
+            failed: detail.progress.failed,
+          }),
+      details,
+    )
+    return
+  }
+  const count = detail.progress.failed || bulkRerun.total
+  const message = isDelete
+    ? t('documents.bulkDeleteAllFailed', { count })
+    : t('documents.bulkReprocessAllFailed', { count })
+  toast.error(message, details)
 }
 
 type DocumentListRequest = Parameters<typeof documentsApi.list>[0]
@@ -75,8 +122,7 @@ function buildSelectionRequest(input: {
   searchRanges: DocumentSearchRanges | null
   snapshotAt: string | null
   columnFilters: DocumentColumnFilters | undefined
-  status: DocumentListStatusFilter[] | undefined
-  indexing: DocumentsListFilter['indexing']
+  indexing: DocumentIndexingFilter | undefined
 }): DocumentListRequest {
   const request: DocumentListRequest = {
     libraryId: input.libraryId,
@@ -92,7 +138,6 @@ function buildSelectionRequest(input: {
   if (input.searchRanges) request.searchRanges = input.searchRanges
   if (input.snapshotAt) request.snapshotAt = input.snapshotAt
   if (input.columnFilters) request.columnFilters = input.columnFilters
-  if (input.status) request.status = input.status
   if (input.indexing) request.indexing = input.indexing
   return request
 }
@@ -106,11 +151,9 @@ export function useDocumentsListController({
   items,
   loadFirstPage,
   pageSize,
-  setTableState,
   sortBy,
   sortOrder,
-  sortValue,
-  listFilter,
+  indexing,
   columnFilters,
   search,
   searchStatus,
@@ -118,7 +161,6 @@ export function useDocumentsListController({
   searchRanges,
   snapshotAt,
   t,
-  updateSearchParamState,
 }: DocumentsListControllerInput) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [expandingSelection, setExpandingSelection] = useState(false)
@@ -160,38 +202,16 @@ export function useDocumentsListController({
       return next
     })
   }, [])
-  const onSortChange = useCallback(
-    (value: SortValue) =>
-      updateSearchParamState({
-        sort: value === 'uploaded_at:desc' ? null : value,
-        documentId: null,
-      }),
-    [updateSearchParamState],
-  )
-  const toggleSortDirection = useCallback(
-    (target: DocumentListSortKey) => {
-      if (sortBy !== target) {
-        onSortChange(`${target}:${sortOrder}`)
-        return
-      }
-      onSortChange(`${target}:${sortOrder === 'asc' ? 'desc' : 'asc'}`)
-    },
-    [onSortChange, sortBy, sortOrder],
-  )
-  const toggleDetailColumns = useCallback(() => {
-    setTableState((prev) => ({ ...prev, showDetailColumns: !prev.showDetailColumns }))
-  }, [setTableState])
 
   /**
    * Walks every page the current filter, search and sort produce, not only the
    * loaded page: the same cursor call the list makes, carrying the same column
-   * filters, typed search and status scope.
+   * filters, typed search and indexing scope.
    */
   const selectAllMatching = useCallback(async () => {
     if (expandingSelection) return
     setExpandingSelection(true)
     try {
-      const split = splitSortValue(sortValue)
       const collected = new Set(selectedIds)
       let cursor: string | null | undefined
       let selectionSnapshot = snapshotAt
@@ -200,8 +220,8 @@ export function useDocumentsListController({
           buildSelectionRequest({
             libraryId: activeLibrary.id,
             limit: pageSize,
-            sortBy: split.sortBy,
-            sortOrder: split.sortOrder,
+            sortBy,
+            sortOrder,
             cursor,
             search,
             searchStatus,
@@ -209,8 +229,7 @@ export function useDocumentsListController({
             searchRanges,
             snapshotAt: selectionSnapshot,
             columnFilters,
-            status: listFilter.status,
-            indexing: listFilter.indexing,
+            indexing,
           }),
         )
         for (const row of page.items) collected.add(row.id)
@@ -229,8 +248,7 @@ export function useDocumentsListController({
     columnFilters,
     errorMessage,
     expandingSelection,
-    listFilter.indexing,
-    listFilter.status,
+    indexing,
     normalizedSearch,
     pageSize,
     search,
@@ -238,7 +256,8 @@ export function useDocumentsListController({
     searchRanges,
     snapshotAt,
     selectedIds,
-    sortValue,
+    sortBy,
+    sortOrder,
     t,
   ])
 
@@ -286,8 +305,10 @@ export function useDocumentsListController({
     try {
       const accepted = await documentsApi.batchReprocess(ids)
       startBulkRerun('reprocess', accepted.batchOperationId, accepted.total)
-    } catch {
-      toast.error(t('documents.bulkReprocessFailed'))
+    } catch (error) {
+      toast.error(
+        reprocessFailureReason(getApiProblem(error)?.code, t) ?? t('documents.bulkReprocessFailed'),
+      )
     }
   }, [selectedIds, startBulkRerun, t])
   const reprocessDocument = useCallback(
@@ -297,10 +318,12 @@ export function useDocumentsListController({
         activateListPollGrace()
         await loadFirstPage()
       } catch (err) {
-        toast.error(errorMessage(err, t('documents.reprocessFailed')))
+        toast.error(
+          reprocessFailureReason(getApiProblem(err)?.code, t) ?? t('documents.reprocessFailed'),
+        )
       }
     },
-    [activateListPollGrace, errorMessage, loadFirstPage, t],
+    [activateListPollGrace, loadFirstPage, t],
   )
 
   useEffect(() => {
@@ -308,39 +331,23 @@ export function useDocumentsListController({
     if (!detail || !bulkRerun) return
     if (!ASYNC_OPERATION_TERMINAL_STATES.has(detail.status) || terminalToastFiredRef.current) return
     terminalToastFiredRef.current = true
-    const isDelete = bulkRerun.kind === 'delete'
-    if (detail.status === 'ready') {
-      toast.success(
-        isDelete
-          ? t('documents.bulkDeleteSuccess', { count: detail.progress.completed })
-          : t('documents.bulkReprocessSuccess', { count: detail.progress.completed }),
-      )
-    } else if (detail.progress.completed > 0) {
-      toast.warning(
-        isDelete
-          ? t('documents.bulkDeletePartial', {
-              ok: detail.progress.completed,
-              failed: detail.progress.failed,
-            })
-          : t('documents.bulkReprocessPartial', {
-              ok: detail.progress.completed,
-              failed: detail.progress.failed,
-            }),
-      )
-    } else {
-      toast.error(
-        isDelete
-          ? t('documents.bulkDeleteAllFailed', { count: detail.progress.failed })
-          : t('documents.bulkReprocessAllFailed', { count: detail.progress.failed }),
-      )
-    }
+    notifyBulkOperationOutcome(detail, bulkRerun, t)
     void loadFirstPage()
+    if (bulkRerun.kind === 'reprocess' && detail.status !== 'ready') return
     const timeoutId = window.setTimeout(() => setBulkRerun(null), 4000)
     return () => window.clearTimeout(timeoutId)
   }, [bulkQuery.operationQuery.data, bulkRerun, loadFirstPage, t])
 
   return {
-    bulkProgress: bulkQuery.progress,
+    bulkProgress: bulkQuery.progress
+      ? {
+          ...bulkQuery.progress,
+          failureReason:
+            bulkQuery.progress.kind === 'reprocess'
+              ? reprocessFailureReason(bulkQuery.operationQuery.data?.failureCode, t)
+              : undefined,
+        }
+      : null,
     clearSelection,
     expandingSelection,
     handleBulkCancel,
@@ -359,8 +366,6 @@ export function useDocumentsListController({
       selectedCount: selectedIds.size,
     }),
     toggleAllVisible,
-    toggleDetailColumns,
     toggleSelection,
-    toggleSortDirection,
   }
 }

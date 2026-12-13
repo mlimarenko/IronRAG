@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import AdminLayout from './AdminLayout'
 
-const mocks = vi.hoisted<{ role: 'admin' | 'member' }>(() => ({ role: 'member' }))
+const mocks = vi.hoisted<{ role: 'admin' | 'viewer' | 'operator' }>(() => ({ role: 'viewer' }))
 
 vi.mock('@/app/preferences-context', () => ({
   usePreferences: () => ({ role: mocks.role }),
@@ -38,27 +38,29 @@ function renderAt(path: string) {
 }
 
 describe('AdminLayout access boundary', () => {
-  it('explains the closed section instead of silently bouncing the reader away', () => {
-    mocks.role = 'member'
+  it.each(['viewer', 'operator'] as const)(
+    'explains the closed section to a %s instead of redirecting',
+    (role) => {
+      mocks.role = role
 
-    renderAt('/admin/users')
+      renderAt('/admin/users')
 
-    // A bare redirect made a shared link or a stale bookmark look broken: the
-    // reader landed back on the dashboard with nothing said about why.
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('admin.noAccessTitle')
-    expect(screen.getByText('admin.noAccessDetail')).toBeInTheDocument()
-    expect(screen.getByText('admin.noAccessHint')).toBeInTheDocument()
-    expect(screen.queryByText('dashboard screen')).not.toBeInTheDocument()
-  })
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('admin.title')
+      expect(screen.getByText('admin.noAccessTitle')).toBeInTheDocument()
+      expect(screen.getByText('admin.noAccessHint')).toBeInTheDocument()
+      expect(screen.queryByText('dashboard screen')).not.toBeInTheDocument()
+    },
+  )
 
   it('offers a way out named after the screen it leads to', () => {
-    mocks.role = 'member'
+    mocks.role = 'viewer'
 
     renderAt('/admin/system')
 
-    // The button carries the sidebar label for its destination, so the exit is
-    // recognisable as the same place the navigation calls it.
-    expect(screen.getByRole('button', { name: 'nav.dashboard' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'nav.dashboard' })).toHaveAttribute(
+      'href',
+      '/dashboard',
+    )
   })
 
   it('still routes an administrator to the requested screen', () => {

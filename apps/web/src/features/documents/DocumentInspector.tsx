@@ -9,20 +9,30 @@ import {
   Upload,
   X,
 } from 'lucide-react'
-import { useCallback, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { documentStatusLabel } from '@/shared/lib/enumLabels'
 
-import type { DocumentLifecycleDetail } from '@/shared/api'
+import type { DocumentHintBase, DocumentLifecycleDetail } from '@/shared/api'
 import { formatBytes, formatDate, formatDocumentSize } from '@/shared/format'
-import { Badge, Button, CopyButton, IconButton, Modal, Progress, Segmented } from '@/shared/ui'
-import type { DocumentItem, Locale } from '@/shared/types'
-import { buildDocumentFailureNotice, humanizeDocumentStage } from '@/shared/lib/document-processing'
+import {
+  ActionGroup,
+  Badge,
+  Button,
+  CopyButton,
+  Drawer,
+  IconButton,
+  Modal,
+  Progress,
+  Tabs,
+} from '@/shared/ui'
+import type { Locale } from '@/shared/types'
+import { humanizeDocumentStage } from '@/shared/lib/document-processing'
 
 import { DocumentEditor } from './DocumentEditor'
-import { isEditorEditableSourceFormat } from './components/editor/editorSurfaceMode'
-import { useDocumentEditor } from './components/editor/useDocumentEditor'
+import { DocumentHintField } from './components/documents-page/DocumentHintField'
+import { useDocumentEditor, type InspectedDocument } from './components/editor/useDocumentEditor'
 import {
   FactsSection,
   PipelineSection,
@@ -30,36 +40,116 @@ import {
   SegmentsSection,
 } from './components/documents-page/DocumentInspectorSections'
 import { useDocumentInspectorController } from './components/documents-page/useDocumentInspectorController'
-import { canReprocessDocument, getDocumentSourceFormat } from './model/documentAdapter'
+import { canReprocessDocument, documentProcessingNotice } from './model/documentAdapter'
 import { DOCUMENT_FILE_INPUT_ACCEPT } from './model/uploadAccept'
 
 type Section = 'pipeline' | 'revisions' | 'segments' | 'facts'
+
 type Props = {
   activateListPollGrace: () => void
   canDelete: boolean
   canEdit: boolean
-  document: DocumentItem | null
+  detailPending?: boolean
+  document: InspectedDocument | null
   errorMessage: (error: unknown, fallback: string) => string
   fetchSelectedDetail: (documentId: string) => Promise<void>
   lifecycle: DocumentLifecycleDetail | null
   loadFirstPage: () => Promise<void>
   locale: Locale
   onClose: () => void
-  onDocumentHintUpdated: (documentId: string, hint: string | null) => void
-  onSelectDocument: (document: DocumentItem) => void
 }
 
 export function DocumentInspector(props: Readonly<Props>) {
   if (!props.document) return null
-  return <DocumentInspectorContent key={props.document.id} {...props} document={props.document} />
+  return <DocumentInspectorSession {...props} document={props.document} />
 }
 
-function DocumentInspectorContent(props: Props & { document: DocumentItem }) {
+function DocumentInspectorSession(props: Props & { document: InspectedDocument }) {
+  const closeButton = useRef<HTMLButtonElement>(null)
+  const opener = useRef<HTMLElement | null>(null)
+  // Changing rows resets the draft, but only closing the inspector restores focus.
+  useLayoutEffect(() => {
+    const active = document.activeElement
+    if (active instanceof HTMLElement && active !== document.body) opener.current = active
+    closeButton.current?.focus()
+  }, [props.document.id])
+  useEffect(
+    () => () => {
+      const target = opener.current
+      if (target?.isConnected && document.activeElement === document.body) target.focus()
+    },
+    [],
+  )
+  return (
+    <DocumentInspectorContent
+      key={props.document.id}
+      {...props}
+      closeButton={closeButton}
+      document={props.document}
+    />
+  )
+}
+
+function InspectorPanel({
+  children,
+  closeButton,
+  onClose,
+}: Readonly<{
+  children: ReactNode
+  closeButton: RefObject<HTMLButtonElement | null>
+  onClose: () => void
+}>) {
+  const { t } = useTranslation()
+  const [media] = useState(() => window.matchMedia('(width < 1280px)'))
+  const [narrow, setNarrow] = useState(media.matches)
+  useEffect(() => {
+    const resize = () => setNarrow(media.matches)
+    media.addEventListener('change', resize)
+    return () => media.removeEventListener('change', resize)
+  }, [media])
+  const title = t('documents.inspector')
+  if (narrow) {
+    return (
+      <Drawer open title={title} onOpenChange={(open) => !open && onClose()}>
+        {children}
+      </Drawer>
+    )
+  }
+  return (
+    <aside
+      className="document-inspector"
+      role="dialog"
+      aria-modal="false"
+      aria-label={title}
+      onKeyDown={(event) => {
+        if (event.defaultPrevented || event.key !== 'Escape') return
+        if (!event.currentTarget.contains(event.target as Node)) return
+        event.stopPropagation()
+        onClose()
+      }}
+    >
+      <div className="dialog-heading">
+        <strong>{title}</strong>
+        <IconButton ref={closeButton} hint={false} label={t('common.close')} onClick={onClose}>
+          <X size={18} />
+        </IconButton>
+      </div>
+      {children}
+    </aside>
+  )
+}
+
+function DocumentInspectorContent(
+  props: Props & { closeButton: RefObject<HTMLButtonElement | null>; document: InspectedDocument },
+) {
   const { t } = useTranslation()
   const navigate = useNavigate()
+  const { closeButton } = props
   const [section, setSection] = useState<Section>('pipeline')
-  const [hintEditing, setHintEditing] = useState(false)
-  const [hint, setHint] = useState(props.document.documentHint ?? '')
+  const [hintEdit, setHintEdit] = useState<{ base: DocumentHintBase; draft: string } | null>(null)
+  const [hintError, setHintError] = useState<string | null>(null)
+  const [savingHint, setSavingHint] = useState(false)
+  const restoreHintFocus = useRef(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [replaceOpen, setReplaceOpen] = useState(false)
   const [replaceFile, setReplaceFile] = useState<File | null>(null)
@@ -71,55 +161,42 @@ function DocumentInspectorContent(props: Props & { document: DocumentItem }) {
     fetchSelectedDetail: props.fetchSelectedDetail,
     loadFirstPage: props.loadFirstPage,
     onClose: props.onClose,
-    onDocumentHintUpdated: props.onDocumentHintUpdated,
     section,
     t,
   })
-  const editorAvailability = useCallback(
-    (document: DocumentItem | null) => {
-      if (document?.status !== 'ready')
-        return {
-          enabled: false,
-          readOnly: false,
-          reason:
-            document?.status === 'failed'
-              ? t('documents.editUnavailableFailed')
-              : t('documents.editUnavailableProcessing'),
-        }
-      return {
-        enabled: true,
-        readOnly: !isEditorEditableSourceFormat(getDocumentSourceFormat(document)),
-        reason: null,
-      }
-    },
-    [t],
-  )
-  const editor = useDocumentEditor({
-    editorAvailability,
-    errorMessage: props.errorMessage,
-    onDocumentSaved: async (documentId) => {
-      await props.loadFirstPage()
-      await props.fetchSelectedDetail(documentId)
-    },
-    onDocumentSelected: props.onSelectDocument,
-    selectedDocumentId: props.document?.id ?? null,
-    t,
-  })
   const document = props.document
-  const failure =
-    document.status === 'failed'
-      ? (document.failureNotice ??
-        buildDocumentFailureNotice(
-          {
-            failureCode: document.failureCode,
-            failureMessage: document.failureMessage,
-            stage: document.stage,
-          },
-          t,
-        ))
-      : null
-  const editorState = editorAvailability(document)
-  const graphReady = ['readable', 'graph_sparse', 'graph_ready'].includes(document.readiness)
+  const editableHint = props.canEdit ? document.hintBase : null
+  function closeHint() {
+    restoreHintFocus.current = true
+    setHintEdit(null)
+    setHintError(null)
+  }
+  function focusEditHint(button: HTMLButtonElement | null) {
+    if (!button || !restoreHintFocus.current) return
+    restoreHintFocus.current = false
+    const { activeElement, body } = button.ownerDocument
+    if (activeElement === body) button.focus()
+  }
+  async function saveHint() {
+    if (!hintEdit || savingHint || !editableHint) return
+    setSavingHint(true)
+    setHintError(null)
+    const error = await inspector.saveHint(hintEdit.draft, hintEdit.base)
+    setSavingHint(false)
+    if (error === null) closeHint()
+    else setHintError(error)
+  }
+  const editor = useDocumentEditor({
+    document,
+    canEdit: props.canEdit,
+    fetchSelectedDetail: props.fetchSelectedDetail,
+    onDocumentSaved: inspector.refreshAfterReplacement,
+  })
+  const { session } = editor
+  const failure = document.failureNotice ?? documentProcessingNotice(document, t)
+  const graphReady =
+    !failure && ['readable', 'graph_sparse', 'graph_ready'].includes(document.readiness)
+  const replaceAvailable = props.canEdit && document.documentState === 'active'
   // `ready` is reprocessed to rebuild a missing index, not to retry a failed
   // attempt, so the control is named for what it does and is not gated by the
   // server's failed-attempt `canRetry` flag.
@@ -131,28 +208,14 @@ function DocumentInspectorContent(props: Props & { document: DocumentItem }) {
 
   return (
     <>
-      <button
-        type="button"
-        className="document-inspector-backdrop"
-        aria-label={t('common.close')}
-        onClick={props.onClose}
-      />
-      <aside
-        className="document-inspector"
-        role="dialog"
-        aria-modal="false"
-        aria-label={t('documents.inspector')}
-      >
-        <div className="dialog-heading">
-          <strong>{t('documents.inspector')}</strong>
-          <IconButton label={t('common.close')} onClick={props.onClose}>
-            <X size={18} />
-          </IconButton>
-        </div>
+      <InspectorPanel closeButton={closeButton} onClose={props.onClose}>
         <div className="inspector">
           <div className="inspector-title">
             <div>
-              <h2>{document.fileName ?? t('common.notAvailable')}</h2>
+              <h2>
+                {document.fileName ??
+                  (props.detailPending ? t('common.loading') : t('common.notAvailable'))}
+              </h2>
             </div>
             <Badge tone={document.status}>{documentStatusLabel(document.status, t)}</Badge>
           </div>
@@ -165,51 +228,49 @@ function DocumentInspectorContent(props: Props & { document: DocumentItem }) {
               <Progress value={document.progressPercent ?? 0} label={progressLabel} />
             </div>
           )}
-          {failure && (
-            <div className="failure-card">
-              <strong>{failure.title}</strong>
-              <p>{failure.summary}</p>
-              <dl>
-                <div>
-                  <dt>{t('documents.impact')}</dt>
-                  <dd>{failure.impact}</dd>
-                </div>
-                <div>
-                  <dt>{t('documents.failureActionLabel')}</dt>
-                  <dd>{failure.action}</dd>
-                </div>
-              </dl>
-              {failure.diagnosticCode && (
-                <CopyButton value={failure.diagnosticCode} label={failure.diagnosticCode} />
-              )}
-            </div>
-          )}
           <div className="inspector-actions">
-            {props.canEdit && (
+            {replaceAvailable && (
               <Button
                 size="sm"
-                disabled={!editorState.enabled}
-                title={editorState.reason ?? undefined}
-                onClick={() => void editor.openEditor(document)}
+                variant={document.status === 'failed' ? 'default' : 'outline'}
+                onClick={() => setReplaceOpen(true)}
+              >
+                <Upload size={14} />
+                {t('documents.replaceFile')}
+              </Button>
+            )}
+            {props.canEdit && reprocessAvailable && (
+              <Button size="sm" onClick={() => void inspector.retry()}>
+                <RefreshCw size={14} />
+                {reprocessLabel}
+              </Button>
+            )}
+            {replaceAvailable && (
+              <Button
+                size="sm"
+                disabled={!editor.enabled || props.detailPending || savingHint}
+                onClick={() => void editor.openEditor()}
               >
                 <FilePenLine size={14} />
-                {editorState.readOnly ? t('documents.viewDocument') : t('common.edit')}
+                {document.editorSource ? t('common.edit') : t('documents.viewDocument')}
               </Button>
             )}
             <Button size="sm" onClick={() => void inspector.download()}>
               <Download size={14} />
               {t('documents.downloadDocument')}
             </Button>
-            {(graphReady || props.canEdit || props.canDelete) && (
+            {(graphReady || props.canDelete) && (
               <details className="inspector-more">
-                <summary
-                  className="button button--secondary button--sm"
-                  aria-label={t('documents.moreActions')}
-                  title={t('documents.moreActions')}
+                <IconButton
+                  asChild
+                  size="icon-sm"
+                  variant="outline"
+                  label={t('documents.moreActions')}
                 >
-                  <MoreHorizontal size={16} />
-                  <span className="sr-only">{t('documents.moreActions')}</span>
-                </summary>
+                  <summary>
+                    <MoreHorizontal aria-hidden="true" />
+                  </summary>
+                </IconButton>
                 <div>
                   {graphReady && (
                     <Button
@@ -221,26 +282,8 @@ function DocumentInspectorContent(props: Props & { document: DocumentItem }) {
                       {t('documents.viewInGraph')}
                     </Button>
                   )}
-                  {props.canEdit && (
-                    <>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={!reprocessAvailable}
-                        title={reprocessAvailable ? undefined : t('documents.retryUnavailable')}
-                        onClick={() => void inspector.retry()}
-                      >
-                        <RefreshCw size={14} />
-                        {reprocessLabel}
-                      </Button>
-                      <Button size="sm" variant="ghost" onClick={() => setReplaceOpen(true)}>
-                        <Upload size={14} />
-                        {t('documents.replaceFile')}
-                      </Button>
-                    </>
-                  )}
                   {props.canDelete && (
-                    <Button size="sm" variant="danger" onClick={() => setDeleteOpen(true)}>
+                    <Button size="sm" variant="destructive" onClick={() => setDeleteOpen(true)}>
                       <Trash2 size={14} />
                       {t('documents.delete')}
                     </Button>
@@ -249,86 +292,117 @@ function DocumentInspectorContent(props: Props & { document: DocumentItem }) {
               </details>
             )}
           </div>
-          <div className="inspector-facts">
-            <div>
-              <span>{t('documents.type')}</span>
-              <strong>{document.fileType ?? '—'}</strong>
-            </div>
-            <div>
-              <span>{t('documents.size')}</span>
-              <strong>{formatDocumentSize(document.fileSize)}</strong>
-            </div>
-            <div>
-              <span>{t('documents.uploaded')}</span>
-              <strong>
-                {formatDate(document.uploadedAt, props.locale, { dateStyle: 'medium' })}
-              </strong>
-            </div>
-          </div>
-          <details className="inspector-technical">
-            <summary>{t('documents.technicalData')}</summary>
-            <div>
-              <span>{t('documents.externalKey')}</span>
-              <div className="copy-row">
-                <code>{document.externalKey ?? '—'}</code>
-                {document.externalKey && <CopyButton value={document.externalKey} />}
-              </div>
-              <span>{t('documents.documentId')}</span>
-              <div className="copy-row">
-                <code>{document.id}</code>
-                <CopyButton value={document.id} />
-              </div>
-            </div>
-          </details>
-          <div className="inspector-hint">
-            <div className="inspector-hint__label">
-              <span>{t('documents.documentHint')}</span>
-              {props.canEdit && !hintEditing && (
-                <IconButton
-                  label={t('documents.documentHintEditAria')}
-                  onClick={() => setHintEditing(true)}
-                >
-                  <Pencil size={13} />
-                </IconButton>
+          {props.canEdit && (document.status === 'processing' || document.status === 'queued') && (
+            <small>{t('documents.editUnavailableProcessing')}</small>
+          )}
+          {failure && (
+            <div
+              className="failure-card"
+              data-tone={document.status === 'ready' ? 'warning' : 'failed'}
+            >
+              <strong>{failure.title}</strong>
+              <p>{failure.summary}</p>
+              <dl>
+                <div>
+                  <dt>{t('documents.impact')}</dt>
+                  <dd>{failure.impact}</dd>
+                </div>
+                <div>
+                  <dt>{t('documents.failureActionLabel')}</dt>
+                  <dd>
+                    {props.canEdit && reprocessAvailable && document.status === 'ready'
+                      ? t('documents.graphRefreshReprocess', { action: reprocessLabel })
+                      : failure.action}
+                  </dd>
+                </div>
+              </dl>
+              {failure.diagnosticCode && (
+                <CopyButton value={failure.diagnosticCode} label={failure.diagnosticCode} />
               )}
             </div>
-            {hintEditing ? (
-              <div className="hint-editor">
-                <textarea
-                  className="input"
-                  value={hint}
-                  onChange={(event) => setHint(event.target.value)}
-                  maxLength={1024}
-                  autoFocus
-                  placeholder={t('documents.documentHintEditPlaceholder')}
-                />
-                <small>{t('documents.documentHintHelp')}</small>
-                <Button
-                  size="sm"
-                  onClick={() =>
-                    void inspector.saveHint(hint).then((saved) => saved && setHintEditing(false))
-                  }
-                >
-                  {t('common.save')}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    setHint(document.documentHint ?? '')
-                    setHintEditing(false)
-                  }}
-                >
-                  {t('common.cancel')}
-                </Button>
+          )}
+          <dl className="inspector-facts">
+            <div>
+              <dt>{t('documents.type')}</dt>
+              <dd>{document.fileType ?? '—'}</dd>
+            </div>
+            <div>
+              <dt>{t('documents.size')}</dt>
+              <dd>{formatDocumentSize(document.fileSize)}</dd>
+            </div>
+            <div>
+              <dt>{t('documents.uploaded')}</dt>
+              <dd>{formatDate(document.uploadedAt, props.locale, { dateStyle: 'medium' })}</dd>
+            </div>
+          </dl>
+          <details className="inspector-technical">
+            <summary>{t('documents.technicalData')}</summary>
+            <dl>
+              <div>
+                <dt>{t('documents.externalKey')}</dt>
+                <dd className="copy-row">
+                  <code>{document.externalKey ?? '—'}</code>
+                  {document.externalKey && <CopyButton value={document.externalKey} />}
+                </dd>
               </div>
+              <div>
+                <dt>{t('documents.documentId')}</dt>
+                <dd className="copy-row">
+                  <code>{document.id}</code>
+                  <CopyButton value={document.id} />
+                </dd>
+              </div>
+            </dl>
+          </details>
+          <div className="inspector-hint">
+            {hintEdit ? (
+              <>
+                <DocumentHintField
+                  value={hintEdit.draft}
+                  onChange={(draft) => setHintEdit({ ...hintEdit, draft })}
+                  error={hintError}
+                  disabled={savingHint}
+                  autoFocus
+                />
+                <ActionGroup align="end">
+                  <Button size="sm" disabled={savingHint} onClick={closeHint}>
+                    {t('common.cancel')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="default"
+                    disabled={savingHint || !editableHint}
+                    onClick={() => void saveHint()}
+                  >
+                    {t('common.save')}
+                  </Button>
+                </ActionGroup>
+              </>
             ) : (
-              <p>{document.documentHint || '—'}</p>
+              <>
+                <div className="inspector-hint__label">
+                  <span>{t('documents.documentHint')}</span>
+                  {editableHint && (
+                    <IconButton
+                      ref={focusEditHint}
+                      label={t('documents.documentHintEditAria')}
+                      onClick={() => {
+                        setHintError(null)
+                        setHintEdit({ base: editableHint, draft: editableHint.documentHint ?? '' })
+                      }}
+                    >
+                      <Pencil size={13} />
+                    </IconButton>
+                  )}
+                </div>
+                {document.documentHint && <p>{document.documentHint}</p>}
+              </>
             )}
           </div>
-          <Segmented
+          <Tabs
+            id="document-inspector-sections"
             value={section}
-            onChange={(value) => setSection(value as Section)}
+            onChange={(value) => setSection(value)}
             label={t('common.details')}
             items={[
               { value: 'pipeline', label: t('documents.pipeline') },
@@ -336,17 +410,18 @@ function DocumentInspectorContent(props: Props & { document: DocumentItem }) {
               { value: 'segments', label: t('documents.segments') },
               { value: 'facts', label: t('documents.facts') },
             ]}
-          />
-          {section === 'pipeline' && (
-            <PipelineSection lifecycle={props.lifecycle} locale={props.locale} />
-          )}
-          {section === 'revisions' && (
-            <RevisionsSection controller={inspector} locale={props.locale} />
-          )}
-          {section === 'segments' && <SegmentsSection controller={inspector} />}
-          {section === 'facts' && <FactsSection controller={inspector} />}
+          >
+            {section === 'pipeline' && (
+              <PipelineSection lifecycle={props.lifecycle} locale={props.locale} />
+            )}
+            {section === 'revisions' && (
+              <RevisionsSection controller={inspector} locale={props.locale} />
+            )}
+            {section === 'segments' && <SegmentsSection controller={inspector} />}
+            {section === 'facts' && <FactsSection controller={inspector} />}
+          </Tabs>
         </div>
-      </aside>
+      </InspectorPanel>
       <Modal
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
@@ -357,7 +432,7 @@ function DocumentInspectorContent(props: Props & { document: DocumentItem }) {
         footer={
           <>
             <Button onClick={() => setDeleteOpen(false)}>{t('common.cancel')}</Button>
-            <Button variant="danger" onClick={() => void inspector.remove()}>
+            <Button variant="destructive" onClick={() => void inspector.remove()}>
               {t('documents.delete')}
             </Button>
           </>
@@ -381,7 +456,7 @@ function DocumentInspectorContent(props: Props & { document: DocumentItem }) {
           <>
             <Button onClick={() => setReplaceOpen(false)}>{t('common.cancel')}</Button>
             <Button
-              variant="primary"
+              variant="default"
               disabled={!replaceFile}
               onClick={() => {
                 if (replaceFile)
@@ -412,17 +487,16 @@ function DocumentInspectorContent(props: Props & { document: DocumentItem }) {
           onChange={(event) => setReplaceFile(event.target.files?.[0] ?? null)}
         />
       </Modal>
-      {editor.editorDocument && (
+      {session && (
         <DocumentEditor
-          document={editor.editorDocument}
-          error={editor.editorError}
-          loading={editor.editorLoading}
-          markdown={editor.editorMarkdown}
-          onOpenChange={editor.handleEditorOpenChange}
+          document={session.document}
+          error={session.error}
+          markdown={session.original}
+          onClose={editor.closeEditor}
+          onRetry={editor.openEditor}
           onSave={editor.saveEditor}
-          open={editor.editorOpen}
-          readOnly={editor.editorReadOnly}
-          saving={editor.editorSaving}
+          readOnly={!session.document.editorSource || !editor.enabled}
+          saving={session.saving}
         />
       )}
     </>

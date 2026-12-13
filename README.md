@@ -1,179 +1,93 @@
 <p align="center">
-  <img src="./docs/assets/ironrag-logo.svg" alt="IronRAG logo" width="180">
+  <img src="./docs/assets/ironrag-logo.svg" alt="IronRAG" width="144">
 </p>
 
-<h1 align="center">IronRAG</h1>
-<p align="center">Self-hosted document search and grounded answers for teams and AI agents.</p>
-
-<p align="center">
-  <a href="https://github.com/mlimarenko/IronRAG/stargazers"><img src="https://img.shields.io/github/stars/mlimarenko/IronRAG?style=flat-square" alt="Stars"></a>
-  <a href="https://github.com/mlimarenko/IronRAG/releases"><img src="https://img.shields.io/github/v/release/mlimarenko/IronRAG?style=flat-square" alt="Release"></a>
-  <a href="https://hub.docker.com/r/pipingspace/ironrag-backend"><img src="https://img.shields.io/docker/pulls/pipingspace/ironrag-backend?style=flat-square" alt="Docker Pulls"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/github/license/mlimarenko/IronRAG?style=flat-square" alt="License"></a>
-</p>
+# IronRAG
 
 <p align="center">
-  <img src="./docs/assets/readme-pipeline-illustration.png" alt="IronRAG pipeline from messy data to structured knowledge" width="980">
+  <a href="https://github.com/mlimarenko/IronRAG/stargazers"><img src="https://img.shields.io/github/stars/mlimarenko/IronRAG?style=flat-square&amp;logo=github&amp;color=e3a008" alt="GitHub stars"></a>
+  <a href="https://github.com/mlimarenko/IronRAG/releases"><img src="https://img.shields.io/github/v/release/mlimarenko/IronRAG?style=flat-square&amp;logo=github&amp;color=16855b" alt="Latest release"></a>
+  <a href="https://hub.docker.com/r/pipingspace/ironrag-backend"><img src="https://img.shields.io/docker/pulls/pipingspace/ironrag-backend?style=flat-square&amp;logo=docker&amp;logoColor=white&amp;color=2496ed" alt="Docker pulls for pipingspace/ironrag-backend"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-7654c4?style=flat-square" alt="License: MIT"></a>
 </p>
+
+<p align="center">
+  <a href="./Cargo.toml"><img src="https://img.shields.io/badge/backend-Rust-b84f2b?style=flat-square&amp;logo=rust" alt="Rust backend"></a>
+  <a href="./docs/en/VECTOR-LIFECYCLE-OBSERVABILITY.md"><img src="https://img.shields.io/badge/PostgreSQL-pgvector-3178c6?style=flat-square&amp;logo=postgresql" alt="PostgreSQL and pgvector"></a>
+  <a href="./docs/en/MCP.md"><img src="https://img.shields.io/badge/API-MCP-7050ac?style=flat-square&amp;logo=modelcontextprotocol" alt="MCP API"></a>
+  <a href="./docs/en/INSTALL.md"><img src="https://img.shields.io/badge/deploy-Kubernetes-2496ed?style=flat-square&amp;logo=kubernetes&amp;logoColor=white" alt="Kubernetes deployment"></a>
+</p>
+
+IronRAG searches your documents and answers questions with citations. Use the
+web app, REST API or an MCP client. The `grounded_answer` tool returns an answer
+with its sources. You can also search for passages and read the originals.
+
+[English documentation](./docs/en/README.md) · [Документация на русском](./docs/ru/README.md) · [Releases](https://github.com/mlimarenko/IronRAG/releases)
 
 ## Quick start
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/IronRAG/master/install.sh | bash
+For a small installation on one host, start with Docker Compose, **4 vCPU and
+6 GiB RAM**. On a 6 GiB host the installer suggests `micro` for trials. Choose
+`small` for the standard Compose memory limits. See [capacity planning](./docs/en/CAPACITY-PLANNING.md)
+for measured peaks and upgrade headroom.
+
+For a **new** installation, download the installer and review the plan:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/IronRAG/master/install.sh -o install.sh
+bash install.sh --profile small --plan-only --non-interactive
+bash install.sh --profile small
 ```
 
-Or from source:
+By default the installer uses the latest public release in `./ironrag`.
+For an existing deployment, check the [upgrade instructions](./docs/en/INSTALL.md)
+before running it. Keep the original `.env`, encryption key and data volumes.
 
-```bash
-git clone https://github.com/mlimarenko/IronRAG.git
-cd IronRAG
-# First start only: the API and workers refuse to start without a credential
-# master key, and .env.example ships it empty. Add
-# IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64 to the same file.
-if [ ! -f .env ]; then
-  sed "s|^IRONRAG_CREDENTIAL_MASTER_KEY=.*|IRONRAG_CREDENTIAL_MASTER_KEY=$(openssl rand -base64 32)|" \
-    .env.example > .env
-fi
-docker compose up -d
-```
+1. Run `docker compose -f ironrag/docker-compose.yml ps -a`. Check that `startup`
+   exited with code 0 and the application services are healthy.
+2. Open [http://127.0.0.1:19000](http://127.0.0.1:19000). Sign in or create the
+   first administrator if you skipped that step in the installer.
+3. [Assign models to tasks](./docs/en/AI-BINDINGS.md).
+   Check where the models run before uploading private data. Scans and images
+   require a Vision model bound to `extract_text`.
+4. Upload a document to a library. Check its [processing status](./docs/en/PIPELINE.md),
+   then ask a question and follow the citations.
 
-The `install.sh` wizard writes such a key for a fresh `.env` on its own. Never
-overwrite an existing `.env`, and never regenerate its key while the deployment's
-PostgreSQL volume persists: the stored credentials would stay undecryptable. To
-change the port, resource profile, provider keys or bootstrap admin on an
-existing install, re-run `install.sh`, which keeps the stored secrets.
+![Uploading a document, exploring the graph and asking a question](./docs/assets/readme-flow.gif)
 
-Open [http://127.0.0.1:19000](http://127.0.0.1:19000), create an admin account, upload a document, and ask a question.
+## Deployment and integration
 
-Wizard details, non-interactive CI installs, provider keys, and telemetry:
-[docs/en/INSTALL.md](./docs/en/INSTALL.md) · [docs/ru/INSTALL.md](./docs/ru/INSTALL.md)
+PostgreSQL with pgvector stores documents, vectors and the graph. Original
+files live on a volume or in S3-compatible storage. The API handles queries,
+workers process imports and Redis caches results.
 
-Optional error reporting: deployments must set
-`IRONRAG_ERROR_REPORTING_DSN_FILE` to the path of a file holding one **HTTPS**
-GlitchTip/Sentry DSN; without both, the sink stays off and starts no resolver or
-worker. It is API-only, reports only explicitly marked internal server faults
-(never bare `500`s, readiness, client, `502`, `503` or `504` failures), and
-exports only a stable fault code plus a valid active trace id, bounded to one
-event per 5 seconds.
-
-## Stack and capabilities
-
-- **Self-hosted runtime** — Docker Compose (PostgreSQL + pgvector, Redis, backend, worker, frontend) or Helm on Kubernetes; data stays on your servers
-- **Typed knowledge graph** — entities, typed relations, and chunk-level citations; hybrid retrieval across vector, lexical, graph, and technical-fact lanes
-- **Native MCP server** — 32 tools for documents, graph, web and connector ingest, IAM, and grounded `grounded_answer`; works with Claude Desktop / Code, Cursor, Codex, VS Code (Continue / Cline / Roo), Zed, OpenClaw, Hermes, and custom HTTP MCP clients
-- **Provider-agnostic AI** — OpenAI, DeepSeek, Qwen / DashScope, GPTunnel, OpenRouter, RouterAI, MiniMax, Ollama, LiteLLM / OpenAI-compatible gateways; eight binding purposes (`extract_text`, `extract_graph`, `graph_entity_type`, `embed_chunk`, `query_compile`, `query_rerank`, `query_answer`, `agent`) with per-currency cost rollups in the UI
-- **Code-aware document ingest** — 15-language tree-sitter AST; typed JSON / YAML / TOML records and named XLSX tables; native Xberg parsing for document text and structure, with LLM Vision for scanned pages and images
-- **Multi-tenant IAM** — principals, scoped tokens (system / workspace / library), permission groups, audit log
-- **Durable ops** — restart-safe document jobs with page-range checkpoints; durable assistant turns that recover after stream drops; streaming `tar.zst` backup / restore
-- **Pluggable connectors** — BookStack, Confluence, YouTrack, git repositories, or your own; poll and webhook intake. See [connectors/](./connectors/README.md)
-
-<p align="center">
-  <img src="./docs/assets/readme-flow.gif" alt="IronRAG demo in light and dark themes: document upload, graph layouts, and assistant" width="1280">
-</p>
-
-## Configure AI
-
-Put provider keys in `IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64` and keep
-`IRONRAG_CREDENTIAL_MASTER_KEY` set (generated by `install.sh` on fresh installs).
-Then bind models under **Admin → AI → Bindings**.
-
-- Provider catalog and binding purposes → [AI-BINDINGS.md](./docs/en/AI-BINDINGS.md)
-- Credential encryption and key rotation → [CREDENTIAL-ENCRYPTION.md](./docs/en/CREDENTIAL-ENCRYPTION.md)
-
-## Pipeline
-
-<p align="center">
-  <img src="./docs/assets/readme-architecture.png" alt="IronRAG pipeline: ingest and enrich sources, persist knowledge in PostgreSQL with pgvector, and retrieve evidence for grounded answers. Source storage and Redis workers have separate roles; AI models resolve through per-purpose bindings." width="1280">
-</p>
-
-1. **Ingest** — files, web, API / MCP → recognition → structured chunks → PostgreSQL
-2. **Build memory** — embeddings, technical facts, entities and typed relations
-3. **Query** — hybrid retrieval (vector, lexical, graph, facts) → grounded answer with citations
-4. **Route providers** — each LLM stage uses its binding; switch models without rewriting the pipeline
-
-Deep dive: [docs/en/PIPELINE.md](./docs/en/PIPELINE.md) · [docs/en/README.md](./docs/en/README.md)
-
-## Documentation
-
-| Topic | English | Russian |
+| Task | English | Русский |
 | --- | --- | --- |
-| Install & bootstrap | [INSTALL.md](./docs/en/INSTALL.md) | [INSTALL.md](./docs/ru/INSTALL.md) |
-| Architecture | [README.md](./docs/en/README.md) | [README.md](./docs/ru/README.md) |
-| Pipeline | [PIPELINE.md](./docs/en/PIPELINE.md) | [PIPELINE.md](./docs/ru/PIPELINE.md) |
-| MCP | [MCP.md](./docs/en/MCP.md) | [MCP.md](./docs/ru/MCP.md) |
-| AI bindings | [AI-BINDINGS.md](./docs/en/AI-BINDINGS.md) | [AI-BINDINGS.md](./docs/ru/AI-BINDINGS.md) |
-| Credential encryption | [CREDENTIAL-ENCRYPTION.md](./docs/en/CREDENTIAL-ENCRYPTION.md) | [CREDENTIAL-ENCRYPTION.md](./docs/ru/CREDENTIAL-ENCRYPTION.md) |
-| Capacity & Compose / Helm | [CAPACITY-PLANNING.md](./docs/en/CAPACITY-PLANNING.md) | [CAPACITY-PLANNING.md](./docs/ru/CAPACITY-PLANNING.md) |
-| IAM | [IAM.md](./docs/en/IAM.md) | [IAM.md](./docs/ru/IAM.md) |
-| CLI | [CLI.md](./docs/en/CLI.md) | [CLI.md](./docs/ru/CLI.md) |
-| Changelog | [CHANGELOG.md](./CHANGELOG.md) | — |
+| Compose or Kubernetes | [Installation](./docs/en/INSTALL.md) | [Установка](./docs/ru/INSTALL.md) |
+| Size a deployment | [Resources](./docs/en/CAPACITY-PLANNING.md) | [Ресурсы](./docs/ru/CAPACITY-PLANNING.md) |
+| Import and restore data | [Documents](./docs/en/PIPELINE.md) | [Документы](./docs/ru/PIPELINE.md) |
+| Connect an AI client | [MCP](./docs/en/MCP.md) | [MCP](./docs/ru/MCP.md) |
+| Configure models | [Bindings](./docs/en/AI-BINDINGS.md) | [Привязки](./docs/ru/AI-BINDINGS.md) |
+| Manage access | [Permissions](./docs/en/IAM.md) | [Права доступа](./docs/ru/IAM.md) |
 
-More topics (frontend, webhooks, benchmarks, Ollama) live under [`docs/en/`](./docs/en/README.md) and [`docs/ru/`](./docs/ru/README.md).
+Use [connectors](./connectors/README.md) to synchronize BookStack, Confluence,
+YouTrack or Git repositories. The [pipeline diagram](./docs/assets/readme-architecture.png)
+shows how content reaches search and answers.
 
-## Working on IronRAG
+## Development
 
-**Vector dimension is a property of a library, not a constant of the product.**
-It comes from the active `EmbedChunk`/`EmbedQuestion` binding. Do not add a
-product-wide `const VECTOR_DIM`. PostgreSQL shards
-(`knowledge_chunk_vector_d{dim}`, `knowledge_entity_vector_d{dim}`) are created
-and configured through `infra/postgres/pg_vector_config.rs` in both the search
-store and snapshot restore, including constraints on existing shards. Changing
-dimension requires re-embedding into a new shard. Test vector storage with at
-least two dimensions.
-
-**No hardcoded user-facing strings in `apps/web/`.** Every visible text is
-`t('namespace.key')`, with the key present in both locales
-(`shared/i18n/ru.json`, `en.json`). Interpolating values is fine; the template
-lives in the locale file. `make frontend-i18n-audit` (part of `frontend-check`)
-walks the TypeScript AST and understands dynamic keys and plural forms.
-
-The audit rejects `defaultValue` on static keys: translations belong in the
-locale files. Dynamic keys may use an API-produced runtime token as a fallback.
-
-**A change to the answer pipeline is verified through both channels.** The
-built-in assistant is an MCP-client-shaped agent over the same tool surface an
-external MCP client gets, and `grounded_answer` stays the one high-level
-grounded-answer tool — the contract is `apps/api/tests/MCP_PARITY.md`. After a
-change in retrieve, answer or the MCP tools, run the regression through the UI
-*and* through an external MCP client. One channel healthy and the other
-degraded is not a release; a tool reachable only from the UI is a defect.
-
-### Development checks
-
-- **Your own database on your own port.** The default in
-  `apps/api/src/app/config/loading.rs` is
-  `postgres://postgres:postgres@127.0.0.1:5432/ironrag`, and
-  `TempPostgresDatabase` starts with `drop database if exists`. Point
-  `IRONRAG_DATABASE_URL` at a PostgreSQL you own — settings are read with the
-  `IRONRAG_` prefix, and a bare `DATABASE_URL` is ignored.
-- **Integration tests are one crate**, `apps/api/tests/it`, not a set of
-  binaries. The required suites are `BACKEND_INTEGRATION_SUITES` in the
-  `Makefile`, and a full run needs `--all-targets` — without it the binaries
-  under `tests/` are skipped along with their compliance gates.
-- **The criterion is the `N passed` line, not the exit code.** A suite with no
-  matching test prints `test result: ok. 0 passed` and exits zero. Some tests
-  sit behind `#[cfg(feature = "test-support")]`, so a run without
-  `--features test-support` produces an empty green binary.
-- **A wedged ingest queue looks like ordinary load.** A poisoned job (a terminal
-  `ops_async_operation` behind a claimable `ingest_job`) holds `leased` rows,
-  and those count against `ingestion_max_parallel_jobs_per_library`. The tell is
-  the same `job_id` in "claimed ingest job" dozens of times in a row and no
-  other. Check with:
-
-  ```sql
-  select j.queue_state, o.status, count(*)
-  from ingest_job j
-  left join ops_async_operation o on o.id = j.async_operation_id
-  where j.queue_state in ('queued', 'leased')
-  group by 1, 2;
-  ```
-
-  The poisoned ones are those whose `o.status` is terminal.
-- **Local checks use the [Makefile](./Makefile) targets.**
-- **User-visible changes get a `CHANGELOG.md` entry under `## Unreleased`.**
-- **A snapshot import answers `202`.** The terminal status lives in
-  `GET /v1/ops/operations/{id}`; `curl --fail` is green on an operation that
-  failed afterwards.
+- Use the [Makefile](./Makefile) targets. Point `IRONRAG_DATABASE_URL` at a
+  dedicated test instance: integration tests drop and recreate databases.
+  `DATABASE_URL` alone does not select the test instance. Check that the
+  requested tests ran, not just that the command exited successfully.
+- Vector dimensions depend on the library's embedding models. Use
+  [the PostgreSQL vector configuration](./apps/api/src/infra/postgres/pg_vector_config.rs)
+  for search and restore. Test more than one dimension.
+- Keep the assistant and external clients on the [same MCP contract](./apps/api/tests/MCP_PARITY.md).
+  Check both clients after changing retrieval or answers.
+- Add interface strings in both `apps/web/src/shared/i18n/ru.json` and `en.json`.
+  Run `make frontend-i18n-audit`. Record user-visible changes in the
+  [changelog](./CHANGELOG.md).
 
 ## License
 

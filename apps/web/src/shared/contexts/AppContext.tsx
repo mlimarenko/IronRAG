@@ -114,8 +114,7 @@ function mapSessionToState(session: SessionResolveResponse, locale: Locale) {
       login: viewer?.login ?? session.me.user?.login ?? session.me.principal.displayLabel,
       displayName:
         viewer?.displayName ?? session.me.user?.displayName ?? session.me.principal.displayLabel,
-      accessLabel: viewer?.accessLabel ?? session.me.principal.displayLabel,
-      role: viewer?.role ?? 'viewer',
+      role: viewer?.role ?? null,
     }
   }
 
@@ -231,6 +230,7 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   const pendingSignOut = useRef<Promise<void> | null>(null)
   const selectionIntent = useRef<object>({})
   const committedScope = useRef<object>({})
+  const latestRefresh = useRef<object>({})
   // Returning to the same workspace is a new selection, not a continuation
   // of an earlier request for that workspace.
   const workspaceVisit = useRef<{ id: string | null }>({ id: null })
@@ -301,13 +301,10 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
         !selection && samePrincipal && (nextWorkspace?.id ?? null) === workspaceVisit.current.id
       showWorkspace(nextWorkspace)
       setActiveLibrary(nextLibrary)
-      setPendingLibrary((pending) =>
-        preserveIntent && pending?.ownsIntent
-          ? pending
-          : unresolvedId
-            ? { id: unresolvedId }
-            : null,
-      )
+      setPendingLibrary((pending) => {
+        if (preserveIntent && pending?.ownsIntent) return pending
+        return unresolvedId ? { id: unresolvedId } : null
+      })
 
       // Keep the remembered id while it is still being resolved: the resolved
       // library if there is one, otherwise the id that has not resolved yet.
@@ -335,17 +332,21 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
     }
   }, [])
 
-  const beginSessionRead = useCallback(() => {
-    const { identityIsCurrent, visitIsCurrent } = captureShell()
-    // A speculative selection must not cancel hydration of the choice on screen.
-    const committed = committedScope.current
-    const ownsSelection = () => visitIsCurrent() && committed === committedScope.current
-    return {
-      identityIsCurrent,
-      ownsSelection,
-      isCurrent: () => identityIsCurrent() && ownsSelection(),
-    }
-  }, [captureShell])
+  const beginSessionRead = useCallback(
+    (ownsRequest: () => boolean = () => true) => {
+      const { identityIsCurrent, visitIsCurrent } = captureShell()
+      // A speculative selection must not cancel hydration of the choice on screen.
+      const committed = committedScope.current
+      const ownsSelection = () =>
+        visitIsCurrent() && committed === committedScope.current && ownsRequest()
+      return {
+        identityIsCurrent,
+        ownsSelection,
+        isCurrent: () => identityIsCurrent() && ownsSelection(),
+      }
+    },
+    [captureShell],
+  )
 
   /**
    * Only the newest explicit scope choice may land, including choices in the
@@ -385,7 +386,9 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   )
 
   const refreshSession = useCallback(async () => {
-    const read = beginSessionRead()
+    // Supersede earlier refreshes, not a pending explicit library selection.
+    const refresh = (latestRefresh.current = {})
+    const read = beginSessionRead(() => refresh === latestRefresh.current)
     let session: SessionResolveResponse | null
     try {
       session = await resolveSessionForStoredScope(read.isCurrent)

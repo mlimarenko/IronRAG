@@ -1,5 +1,5 @@
-import { render, screen, within } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { act, render, screen, within } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import i18n from '@/shared/i18n'
 
@@ -52,6 +52,7 @@ function renderVerification(
     ...(disposition ? { answerDisposition: disposition } : {}),
     chunkReferences: [],
     preparedSegmentReferences: [],
+    documentWindowReferences: [],
     technicalFactReferences: [],
     entityReferences: [],
     relationReferences: [],
@@ -100,6 +101,7 @@ function answerWithReport(): AssistantMessage {
     clarification: { required: false, question: null, answerCandidates: [] },
     entityReferences: [],
     preparedSegmentReferences: [],
+    documentWindowReferences: [],
     relationReferences: [],
     runtimeStageSummaries: [],
     runtimeSummary: {},
@@ -295,4 +297,174 @@ it('announces one progress status without putting tool details in the transcript
   )
   expect(screen.getByRole('status')).toHaveTextContent(i18n.t('assistant.saving'))
   expect(screen.queryByText('synthetic_internal_tool')).toBeNull()
+})
+
+function shownSeconds(): number {
+  const status = screen.getByRole('status')
+  const elapsed = status.parentElement?.querySelector('span[aria-hidden="true"]')
+  const match = /(\d+) s/.exec(elapsed?.textContent ?? '')
+  if (!match) throw new Error(`no elapsed seconds in ${elapsed?.textContent ?? ''}`)
+  return Number(match[1])
+}
+
+function renderBubbleWith(message: AssistantMessage) {
+  return render(
+    <MessageBubble message={message} sourceCount={0} onClarify={vi.fn()} onSources={vi.fn()} />,
+  )
+}
+
+function AnswerFeed({ messages }: Readonly<{ messages: AssistantMessage[] }>) {
+  return (
+    <>
+      {messages.map((message) => (
+        <MessageBubble
+          key={message.id}
+          message={message}
+          sourceCount={0}
+          onClarify={vi.fn()}
+          onSources={vi.fn()}
+        />
+      ))}
+    </>
+  )
+}
+
+type StopwatchMessageOptions = {
+  elapsedMs?: number
+  observedAtMs?: number
+  activityEvents?: NonNullable<AssistantMessage['activityEvents']>
+}
+
+function stopwatchMessage(options: StopwatchMessageOptions = {}): AssistantMessage {
+  return {
+    ...assistantMessage(''),
+    pending: true,
+    ...(options.elapsedMs !== undefined ? { elapsedMs: options.elapsedMs } : {}),
+    ...(options.observedAtMs !== undefined
+      ? { stopwatchStartMs: options.observedAtMs - (options.elapsedMs ?? 0) }
+      : {}),
+    ...(options.activityEvents?.length ? { activityEvents: options.activityEvents } : {}),
+  }
+}
+
+describe('MessageBubble answer stopwatch', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('never goes backwards when a working report lands between one-second ticks', () => {
+    vi.useFakeTimers({ now: 0 })
+    const toolFinished = (elapsedMs: number) => ({
+      type: 'tool_call_finished' as const,
+      tool_name: 'search',
+      elapsed_ms: elapsedMs,
+    })
+
+    const { rerender } = renderBubbleWith(stopwatchMessage({ elapsedMs: 40_000 }))
+    const shown = [shownSeconds()]
+
+    act(() => {
+      vi.advanceTimersByTime(1_000)
+    })
+    shown.push(shownSeconds())
+    rerender(
+      <MessageBubble
+        message={stopwatchMessage({
+          elapsedMs: 40_000,
+          activityEvents: [toolFinished(1_000)],
+        })}
+        sourceCount={0}
+        onClarify={vi.fn()}
+        onSources={vi.fn()}
+      />,
+    )
+    shown.push(shownSeconds())
+
+    // A later working report is ahead of the local projection. Re-anchoring it
+    // onto the last one-second tick would add that whole window again on the
+    // next tick.
+    act(() => {
+      vi.advanceTimersByTime(500)
+    })
+    rerender(
+      <MessageBubble
+        message={stopwatchMessage({
+          elapsedMs: 43_000,
+          observedAtMs: 1_500,
+          activityEvents: [toolFinished(1_000), { type: 'working', elapsed_ms: 43_000 }],
+        })}
+        sourceCount={0}
+        onClarify={vi.fn()}
+        onSources={vi.fn()}
+      />,
+    )
+    shown.push(shownSeconds())
+    act(() => {
+      vi.advanceTimersByTime(500)
+    })
+    shown.push(shownSeconds())
+
+    for (let index = 1; index < shown.length; index += 1) {
+      expect(shown[index]).toBeGreaterThanOrEqual(shown[index - 1]!)
+    }
+    expect(shown).toEqual([40, 41, 41, 43, 43])
+  })
+
+  it('anchors a late first report to its arrival and advances on the next tick', () => {
+    vi.useFakeTimers({ now: 0 })
+    const { rerender } = renderBubbleWith(stopwatchMessage())
+    expect(shownSeconds()).toBe(0)
+
+    act(() => {
+      vi.advanceTimersByTime(500)
+    })
+    rerender(
+      <MessageBubble
+        message={stopwatchMessage({ elapsedMs: 40_000, observedAtMs: 500 })}
+        sourceCount={0}
+        onClarify={vi.fn()}
+        onSources={vi.fn()}
+      />,
+    )
+    expect(shownSeconds()).toBe(40)
+
+    act(() => {
+      vi.advanceTimersByTime(1_000)
+    })
+    expect(shownSeconds()).toBe(41)
+  })
+
+  it('starts the next answer at zero and shows the finished server duration', () => {
+    vi.useFakeTimers({ now: 0 })
+    const finishedAnswer: AssistantMessage = {
+      ...assistantMessage('Finished answer'),
+      id: 'answer-a',
+    }
+    const nextPending: AssistantMessage = {
+      ...assistantMessage(''),
+      id: 'answer-b',
+      pending: true,
+    }
+
+    const { rerender } = render(
+      <AnswerFeed
+        messages={[{ ...finishedAnswer, content: '', pending: true, elapsedMs: 45_000 }]}
+      />,
+    )
+    expect(shownSeconds()).toBe(45)
+    act(() => {
+      vi.advanceTimersByTime(2_000)
+    })
+    expect(shownSeconds()).toBe(47)
+
+    rerender(<AnswerFeed messages={[{ ...finishedAnswer, durationMs: 52_000 }, nextPending]} />)
+
+    expect(screen.getAllByRole('status')).toHaveLength(1)
+    expect(shownSeconds()).toBe(0)
+    expect(screen.getByText('Reply: 52 s')).toBeInTheDocument()
+    act(() => {
+      vi.advanceTimersByTime(1_000)
+    })
+    expect(shownSeconds()).toBe(1)
+  })
 })

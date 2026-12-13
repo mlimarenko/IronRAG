@@ -9,10 +9,37 @@ use super::*;
 /// are not byte-identity, so hashing the raw source instead strands the
 /// revision in `preparing` behind the finalization fence.
 pub(crate) fn preparation_fence_text(extraction_plan: &FileExtractionPlan) -> String {
-    extraction_plan
-        .normalized_text
-        .clone()
-        .unwrap_or_else(|| extraction_plan.source_text.clone().unwrap_or_default())
+    sanitize_extraction_text(
+        extraction_plan
+            .normalized_text
+            .as_deref()
+            .or(extraction_plan.source_text.as_deref())
+            .unwrap_or_default(),
+    )
+}
+
+/// PostgreSQL text cannot contain NUL. Extracted PDFs and office documents do
+/// carry it; remove it before hashing, chunking or persisting so the same
+/// checksum owns the stored text and its chunks.
+pub(crate) fn sanitize_extraction_text(text: &str) -> String {
+    text.replace('\0', "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{preparation_fence_text, sanitize_extraction_text};
+    use crate::shared::extraction::file_extract::build_inline_text_extraction_plan;
+
+    #[test]
+    fn extraction_text_never_contains_nul() {
+        assert_eq!(sanitize_extraction_text("a\0b\0"), "ab");
+        assert_eq!(sanitize_extraction_text("plain"), "plain");
+        let plan = build_inline_text_extraction_plan("a\0b\nc\0d");
+        assert_eq!(preparation_fence_text(&plan), "abcd");
+        assert_eq!(plan.source_text.as_deref(), Some("ab\ncd"));
+        assert_eq!(plan.normalized_text.as_deref(), Some("abcd"));
+        assert!(plan.structure_hints.lines.iter().all(|line| !line.text.contains('\0')));
+    }
 }
 
 impl ContentService {
@@ -46,7 +73,8 @@ impl ContentService {
         // would corrupt its API contract. Deterministic rebuild plus the final
         // checksum/count fence below is fail-closed for legacy, partial, and
         // same-shaped artifacts without changing the applied stage migration.
-        let source_text = extraction_plan.source_text.clone().unwrap_or_default();
+        let source_text =
+            sanitize_extraction_text(extraction_plan.source_text.as_deref().unwrap_or_default());
         let normalized_text = preparation_fence_text(extraction_plan);
         let source_text_checksum = sha256_hex_text(&normalized_text);
 

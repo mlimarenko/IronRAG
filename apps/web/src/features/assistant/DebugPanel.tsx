@@ -1,14 +1,13 @@
 import { useQuery } from '@tanstack/react-query'
-import { Braces, Clock3, FileJson, LoaderCircle } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { FileJson } from 'lucide-react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { queries } from '@/shared/api'
 import type { LlmContextDebugResponse } from '@/shared/api/query'
-import { humanizeToken } from '@/shared/lib/enumLabels'
-import { errorMessage } from '@/shared/lib/errorMessage'
-import { CopyButton, ScreenState, Segmented } from '@/shared/ui'
+import { CopyButton, ErrorState, LoadingState, ScreenState, Segmented } from '@/shared/ui'
 import type { EvidenceBundle } from '@/shared/types'
+import { ExecutionTimeline } from './ExecutionTimeline'
 
 type DebugPanelProps = Readonly<{
   context: LlmContextDebugResponse | null
@@ -17,12 +16,6 @@ type DebugPanelProps = Readonly<{
   evidence: EvidenceBundle | null
   executionId: string | null
 }>
-
-function formatDuration(durationMs: number | null | undefined): string {
-  if (durationMs == null) return '—'
-  if (durationMs < 1000) return `${Math.round(durationMs)} ms`
-  return `${(durationMs / 1000).toFixed(1)} s`
-}
 
 // The debug snapshot stores the messages actually sent to the provider. A
 // system message is captured evidence; the current library template is not.
@@ -54,28 +47,10 @@ export function DebugPanel({
     ...queries.getQueryExecutionOptions({ path: { executionId: executionId ?? '' } }),
     enabled: Boolean(executionId),
   })
-  const stages = useMemo(
-    () =>
-      executionQuery.data?.runtimeStageSummaries.map((stage) => ({
-        stage: t(`assistant.runtimeStageLabels.${stage.stageKind}`, {
-          defaultValue: stage.stageLabel || humanizeToken(stage.stageKind),
-        }),
-        time: formatDuration(stage.durationMs),
-      })) ??
-      evidence?.runtimeSummary?.stages.map((stage) => ({
-        stage: t(`assistant.runtimeStageLabels.${stage.stage}`, {
-          defaultValue: humanizeToken(stage.stage),
-        }),
-        time: formatDuration(stage.durationMs),
-      })) ??
-      [],
-    [evidence?.runtimeSummary?.stages, executionQuery.data?.runtimeStageSummaries, t],
-  )
+  const stages = executionQuery.data?.runtimeStageSummaries ?? evidence?.runtimeStageSummaries ?? []
   const systemPrompts = capturedSystemPrompts(context)
   const loading = executionQuery.isLoading || (tab !== 'timeline' && contextLoading)
-  const visibleError = executionQuery.error
-    ? errorMessage(executionQuery.error, t('assistant.llmContextUnavailable'))
-    : null
+  const visibleError = executionQuery.isError
   const noExecutionSelected = !executionId && tab !== 'context'
   const contextMissing = tab === 'context' && !contextLoading && !contextError && !context
 
@@ -102,40 +77,26 @@ export function DebugPanel({
         ]}
       />
 
-      {loading && (
-        <div className="state-card" aria-live="polite">
-          <LoaderCircle className="spin" size={18} />
-          <div>{t('assistant.debugInspectorLoading')}</div>
-        </div>
-      )}
+      {loading && <LoadingState label={t('assistant.debugInspectorLoading')} />}
       {!loading && visibleError && (
-        <div className="state-card state-card--error" role="alert">
-          <div>{visibleError}</div>
-        </div>
+        <ErrorState
+          title={t('assistant.debugInspectorFailed')}
+          onRetry={() => void executionQuery.refetch()}
+          retrying={executionQuery.isFetching}
+        />
       )}
       {!loading && !visibleError && !noExecutionSelected && tab === 'timeline' && (
         <ScreenState
           scenario={stages.length === 0 ? 'empty' : 'ready'}
           emptyText={t('assistant.mcpNoStageTelemetry')}
         >
-          <div className="debug-timeline">
-            {stages.map((stage, index) => {
-              const Icon = index % 2 === 0 ? Clock3 : Braces
-              return (
-                <div key={`${stage.stage}-${index}`}>
-                  <Icon size={14} />
-                  <span>{stage.stage}</span>
-                  <strong>{stage.time}</strong>
-                </div>
-              )
-            })}
-          </div>
+          <ExecutionTimeline stages={stages} />
         </ScreenState>
       )}
       {!loading && !visibleError && tab === 'context' && (
         <div className="debug-context">
-          {systemPrompts.map((prompt, index) => (
-            <section key={`captured-system-${index}`}>
+          {systemPrompts.map((prompt) => (
+            <section key={prompt}>
               <span>{t('assistant.systemPrompt')}</span>
               <pre>{prompt}</pre>
             </section>

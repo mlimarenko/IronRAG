@@ -1,30 +1,35 @@
 import { Plus } from 'lucide-react'
-import {
-  useEffect,
-  useId,
-  useState,
-  type Dispatch,
-  type FormEvent,
-  type SetStateAction,
-} from 'react'
+import { Field, Select, TextField } from '@/components/ui'
+import { useEffect, useId, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { providerModeLabel } from '@/shared/lib/enumLabels'
 import type { AIAccount, AIProvider, AIScopeKind } from '@/shared/types'
-import { Badge, Button, Modal, Panel, SettingsList, SettingsListItem } from '@/shared/ui'
+import {
+  Badge,
+  Button,
+  ConfirmAction,
+  Modal,
+  Panel,
+  SettingsList,
+  SettingsListItem,
+} from '@/shared/ui'
 import type { AiScopeContext } from '../model/aiConfig'
 import { accountStateLabel } from '../model/aiConfig'
-import { screenPhase } from '@/shared/lib/screenPhase'
+import { DataBoundary } from './common'
 import { useAccountDetail, useAiAdminMutations } from './api'
-import { errorText, scopeBody } from './utils'
+import { editorRecord, errorText, providerBaseUrlIsEditable, scopeBody } from './utils'
 import { aiScopeLabel } from './labels'
 
-type AccountForm = {
+export type AccountInput = {
   providerId: string
   label: string
   apiKey: string
   baseUrl: string
+}
+
+type AccountForm = AccountInput & {
   credentialState: 'active' | 'invalid' | 'revoked'
   expectedUpdatedAt: string
 }
@@ -47,14 +52,6 @@ function accountForm(account: AIAccount): AccountForm {
     credentialState: account.state === 'unchecked' ? 'active' : account.state,
     expectedUpdatedAt: account.updatedAt,
   }
-}
-
-function providerBaseUrlIsEditable(provider: AIProvider | undefined) {
-  return Boolean(
-    provider &&
-    provider.credentialPolicy.baseUrlMode !== 'fixed' &&
-    provider.baseUrlPolicy.allowOverride,
-  )
 }
 
 function isAccountLocalToScope(
@@ -82,80 +79,108 @@ function accountStateTone(state: AIAccount['state']): string {
   return 'neutral'
 }
 
+export function AccountFields({
+  providers,
+  form,
+  editing = false,
+  onChange,
+}: Readonly<{
+  providers: AIProvider[]
+  form: AccountInput
+  editing?: boolean
+  onChange: (patch: Partial<AccountInput>) => void
+}>) {
+  const { t } = useTranslation()
+  const selected = providers.find((provider) => provider.id === form.providerId)
+  return (
+    <>
+      <Field className="field--wide" label={t('admin.provider')} required>
+        {(control) => (
+          <Select
+            {...control}
+            disabled={editing}
+            value={form.providerId}
+            placeholder={t('admin.selectProvider')}
+            onValueChange={(providerId) => {
+              const provider = providers.find((entry) => entry.id === providerId)
+              onChange({ providerId, apiKey: '', baseUrl: provider?.defaultBaseUrl ?? '' })
+            }}
+            options={providers
+              .filter(
+                (provider) =>
+                  provider.lifecycleState === 'active' ||
+                  (editing && provider.id === form.providerId),
+              )
+              .map((provider) => ({ value: provider.id, label: provider.displayName }))}
+          />
+        )}
+      </Field>
+      <TextField
+        fieldClassName="field--wide"
+        label={t('admin.label')}
+        required
+        value={form.label}
+        onChange={(event) => onChange({ label: event.target.value })}
+      />
+      {selected && (
+        <CredentialFields form={form} provider={selected} editing={editing} onChange={onChange} />
+      )}
+    </>
+  )
+}
+
 function CredentialFields({
   form,
   provider,
   editing,
-  setForm,
+  onChange,
 }: Readonly<{
-  form: AccountForm
-  provider: AIProvider | undefined
+  form: AccountInput
+  provider: AIProvider
   editing: boolean
-  setForm: Dispatch<SetStateAction<Partial<AccountForm>>>
+  onChange: (patch: Partial<AccountInput>) => void
 }>) {
   const { t } = useTranslation()
-  if (!provider) return null
   const policy = provider.credentialPolicy
   const editableBaseUrl = providerBaseUrlIsEditable(provider)
   const baseUrlProtocol = provider.baseUrlPolicy.requireHttps ? 'HTTPS' : 'HTTP'
   const showBaseUrl = policy.baseUrlMode !== 'fixed' || Boolean(provider.defaultBaseUrl)
   return (
     <>
-      <label className="field">
-        <span>
-          {policy.apiKeyRequired ? t('admin.apiKey') : t('admin.aiPanel.fields.tokenOptional')}
-        </span>
-        <input
-          className="input"
-          type="password"
-          required={!editing && policy.apiKeyRequired}
-          value={form.apiKey}
-          placeholder={
-            editing
-              ? t('admin.aiPanel.placeholders.keepSecret')
-              : t('admin.aiPanel.placeholders.providerToken')
-          }
-          onChange={(event) =>
-            setForm((draft) => ({
-              expectedUpdatedAt: draft.expectedUpdatedAt ?? form.expectedUpdatedAt,
-              ...draft,
-              apiKey: event.target.value,
-            }))
-          }
-        />
-        <small>{providerModeLabel(policy.validationMode, t)}</small>
-      </label>
+      <TextField
+        label={policy.apiKeyRequired ? t('admin.apiKey') : t('admin.aiPanel.fields.tokenOptional')}
+        description={providerModeLabel(policy.validationMode, t)}
+        type="password"
+        autoComplete="off"
+        required={!editing && policy.apiKeyRequired}
+        value={form.apiKey}
+        placeholder={
+          editing
+            ? t('admin.aiPanel.placeholders.keepSecret')
+            : t('admin.aiPanel.placeholders.providerToken')
+        }
+        onChange={(event) => onChange({ apiKey: event.target.value })}
+      />
       {showBaseUrl && (
-        <label className="field">
-          <span>
-            {policy.baseUrlRequired
+        <TextField
+          label={
+            policy.baseUrlRequired
               ? t('admin.aiPanel.fields.baseUrl')
-              : t('admin.aiPanel.fields.baseUrlOptional')}
-          </span>
-          <input
-            className="input"
-            type="url"
-            required={policy.baseUrlRequired && editableBaseUrl}
-            disabled={!editableBaseUrl}
-            value={editableBaseUrl ? form.baseUrl : (provider.defaultBaseUrl ?? '')}
-            onChange={(event) =>
-              setForm((draft) => ({
-                expectedUpdatedAt: draft.expectedUpdatedAt ?? form.expectedUpdatedAt,
-                ...draft,
-                baseUrl: event.target.value,
-              }))
-            }
-          />
-          <small>
-            {editableBaseUrl &&
-              provider.baseUrlPolicy.allowPrivateNetwork &&
-              t('admin.aiPanel.baseUrl.private', { protocol: baseUrlProtocol })}
-            {editableBaseUrl &&
-              !provider.baseUrlPolicy.allowPrivateNetwork &&
-              t('admin.aiPanel.baseUrl.public', { protocol: baseUrlProtocol })}
-            {!editableBaseUrl && t('admin.aiPanel.fields.fixedBaseUrlHint')}
-          </small>
-        </label>
+              : t('admin.aiPanel.fields.baseUrlOptional')
+          }
+          description={
+            !editableBaseUrl
+              ? t('admin.aiPanel.fields.fixedBaseUrlHint')
+              : provider.baseUrlPolicy.allowPrivateNetwork
+                ? t('admin.aiPanel.baseUrl.private', { protocol: baseUrlProtocol })
+                : t('admin.aiPanel.baseUrl.public', { protocol: baseUrlProtocol })
+          }
+          type="url"
+          required={policy.baseUrlRequired && editableBaseUrl}
+          disabled={!editableBaseUrl}
+          value={editableBaseUrl ? form.baseUrl : (provider.defaultBaseUrl ?? '')}
+          onChange={(event) => onChange({ baseUrl: event.target.value })}
+        />
       )}
       {Object.keys(provider.uiHints).length > 0 && (
         <details className="field field--wide aicfg-technical-details">
@@ -190,27 +215,23 @@ export function AccountsSection({
   const [formDraft, setFormDraft] = useState<Partial<AccountForm>>({})
   const [error, setError] = useState('')
   const detail = useAccountDetail(editingId, providers)
-  const authoritativeAccount =
-    editingId &&
-    !detail.isPending &&
-    !detail.isFetching &&
-    !detail.isError &&
-    detail.data?.id === editingId
-      ? detail.data
-      : undefined
+  const { record: authoritativeAccount, loading, unavailable } = editorRecord(editingId, detail)
   const form: AccountForm = {
     ...(authoritativeAccount ? accountForm(authoritativeAccount) : EMPTY_FORM),
     ...formDraft,
   }
   const selectedProvider = providers.find((provider) => provider.id === form.providerId)
-  const editDetailReady = !editingId || Boolean(authoritativeAccount)
-  // A failed detail request also leaves `editDetailReady` false, so the error
-  // has to be subtracted from the loading condition — otherwise the form would
-  // sit on a spinner that can never resolve.
-  const editorPhase = screenPhase({
-    loading: Boolean(editingId) && !editDetailReady && !detail.isError,
-    failed: Boolean(editingId) && detail.isError,
-  })
+  const scopeChanged =
+    authoritativeAccount &&
+    !isAccountLocalToScope(authoritativeAccount, selectedScope, scopeContext)
+  const missingRevision = Boolean(editingId) && !form.expectedUpdatedAt
+  const blocked =
+    loading ||
+    unavailable ||
+    scopeChanged ||
+    missingRevision ||
+    mutations.accountCreate.isPending ||
+    mutations.accountUpdate.isPending
 
   useEffect(() => {
     if (requestCreate <= 0) return
@@ -228,42 +249,24 @@ export function AccountsSection({
     setFormDraft({})
     setOpen(true)
   }
-  const selectProvider = (providerId: string) => {
-    const provider = providers.find((entry) => entry.id === providerId)
+  const changeForm = (patch: Partial<AccountForm>) => {
     setFormDraft((draft) => ({
-      expectedUpdatedAt: draft.expectedUpdatedAt ?? form.expectedUpdatedAt,
       ...draft,
-      providerId,
-      baseUrl: provider?.defaultBaseUrl ?? '',
+      expectedUpdatedAt: draft.expectedUpdatedAt ?? form.expectedUpdatedAt,
+      ...patch,
     }))
   }
   const save = async (event: FormEvent) => {
     event.preventDefault()
+    if (blocked) return
     setError('')
-    if (editingId && (!editDetailReady || !form.expectedUpdatedAt)) {
-      setError(t('common.error'))
-      return
-    }
-    if (
-      editingId &&
-      (!authoritativeAccount ||
-        !isAccountLocalToScope(authoritativeAccount, selectedScope, scopeContext))
-    ) {
-      setError(t('admin.aiPanel.messages.accountMutationScopeChanged'))
-      return
-    }
     const provider = selectedProvider
-    if (!provider) return
+    if (!provider || (!editingId && provider.lifecycleState !== 'active')) return
     const baseUrl = providerBaseUrlIsEditable(provider)
       ? form.baseUrl.trim() || undefined
       : undefined
     try {
       if (editingId) {
-        const accountVersion = form.expectedUpdatedAt
-        if (!accountVersion) {
-          setError(t('common.error'))
-          return
-        }
         await mutations.accountUpdate.mutateAsync({
           id: editingId,
           body: {
@@ -271,7 +274,7 @@ export function AccountsSection({
             credentialState: form.credentialState,
             apiKey: form.apiKey.trim() || undefined,
             baseUrl,
-            expectedUpdatedAt: accountVersion,
+            expectedUpdatedAt: form.expectedUpdatedAt,
           },
         })
       } else {
@@ -294,16 +297,12 @@ export function AccountsSection({
       toast.error(t('admin.aiPanel.messages.accountMutationScopeChanged'))
       return
     }
-    if (
-      !window.confirm(
-        t('admin.aiPanel.dialogs.deleteAccountDescription', { account: account.label }),
-      )
-    )
-      return
     try {
       await mutations.accountDelete.mutateAsync(account.id)
     } catch (deleteError) {
-      toast.error(errorText(deleteError, t('admin.aiPanel.messages.accountDeleteFailed'), t))
+      toast.error(
+        errorText(deleteError, t('admin.aiPanel.messages.accountDeleteFailed'), t, 'delete'),
+      )
     }
   }
 
@@ -314,7 +313,7 @@ export function AccountsSection({
           <h2>{t('admin.aiPanel.accountsTitle')}</h2>
           <p>{t('admin.aiPanel.accountsDescription')}</p>
         </div>
-        <Button variant="primary" onClick={() => setOpen(true)}>
+        <Button variant="default" onClick={() => setOpen(true)}>
           <Plus size={14} />
           {t('admin.addAccount')}
         </Button>
@@ -368,14 +367,15 @@ export function AccountsSection({
                 </div>
               </dl>
               {local && (
-                <Button
-                  size="sm"
-                  variant="danger"
-                  aria-label={`${t('admin.delete')}: ${account.label}`}
-                  onClick={() => void remove(account)}
-                >
-                  {t('admin.delete')}
-                </Button>
+                <ConfirmAction
+                  action={t('common.delete')}
+                  label={`${t('common.delete')}: ${account.label}`}
+                  description={t('admin.aiPanel.dialogs.deleteAccountDescription', {
+                    account: account.label,
+                  })}
+                  disabled={mutations.accountDelete.isPending}
+                  onConfirm={() => void remove(account)}
+                />
               )}
             </SettingsListItem>
           )
@@ -396,14 +396,13 @@ export function AccountsSection({
               {t('admin.cancel')}
             </Button>
             <Button
-              variant="primary"
+              variant="default"
               type="submit"
               form={formId}
               disabled={
                 !selectedProvider ||
-                !editDetailReady ||
-                mutations.accountCreate.isPending ||
-                mutations.accountUpdate.isPending
+                (!editingId && selectedProvider.lifecycleState !== 'active') ||
+                blocked
               }
             >
               {t('admin.save')}
@@ -412,82 +411,45 @@ export function AccountsSection({
         }
       >
         <form id={formId} className="ai-form" onSubmit={(event) => void save(event)}>
-          {editorPhase === 'error' && (
-            <div className="ai-inline-error" role="alert">
-              {t('common.error')}
-            </div>
-          )}
-          {editorPhase === 'loading' && <div className="ai-empty">{t('admin.loading')}</div>}
-          {editorPhase === 'ready' && (
+          <DataBoundary
+            loading={loading}
+            error={unavailable || scopeChanged || missingRevision}
+            errorTitle={
+              scopeChanged
+                ? t('admin.aiPanel.messages.accountMutationScopeChanged')
+                : t('admin.aiPanel.messages.accountLoadFailed')
+            }
+            onRetry={() => void detail.refetch()}
+          >
             <div className="field-grid">
-              <label className="field field--wide">
-                <span>{t('admin.provider')}</span>
-                <select
-                  className="input"
-                  required
-                  disabled={Boolean(editingId)}
-                  value={form.providerId}
-                  onChange={(event) => selectProvider(event.target.value)}
-                >
-                  <option value="">{t('admin.selectProvider')}</option>
-                  {providers
-                    .filter(
-                      (provider) =>
-                        provider.lifecycleState === 'active' || provider.id === form.providerId,
-                    )
-                    .map((provider) => (
-                      <option key={provider.id} value={provider.id}>
-                        {provider.displayName}
-                      </option>
-                    ))}
-                </select>
-              </label>
-              <label className="field field--wide">
-                <span>{t('admin.label')}</span>
-                <input
-                  className="input"
-                  required
-                  value={form.label}
-                  onChange={(event) =>
-                    setFormDraft((draft) => ({
-                      expectedUpdatedAt: draft.expectedUpdatedAt ?? form.expectedUpdatedAt,
-                      ...draft,
-                      label: event.target.value,
-                    }))
-                  }
-                />
-              </label>
-              <CredentialFields
+              <AccountFields
                 form={form}
-                provider={selectedProvider}
+                providers={providers}
                 editing={Boolean(editingId)}
-                setForm={setFormDraft}
+                onChange={changeForm}
               />
               {editingId && (
-                <label className="field field--wide">
-                  <span>{t('admin.status')}</span>
-                  <select
-                    className="input"
-                    value={form.credentialState}
-                    onChange={(event) =>
-                      setFormDraft((draft) => ({
-                        expectedUpdatedAt: draft.expectedUpdatedAt ?? form.expectedUpdatedAt,
-                        ...draft,
-                        credentialState: event.target.value as AccountForm['credentialState'],
-                      }))
-                    }
-                  >
-                    {(['active', 'invalid', 'revoked'] as const).map((state) => (
-                      <option key={state} value={state}>
-                        {accountStateLabel(state, t)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <Field className="field--wide" label={t('admin.status')}>
+                  {(control) => (
+                    <Select
+                      {...control}
+                      value={form.credentialState}
+                      onValueChange={(credentialState) => changeForm({ credentialState })}
+                      options={(['active', 'invalid', 'revoked'] as const).map((state) => ({
+                        value: state,
+                        label: accountStateLabel(state, t),
+                      }))}
+                    />
+                  )}
+                </Field>
               )}
             </div>
-          )}
-          {error && <p className="ai-inline-error">{error}</p>}
+            {error && (
+              <p className="ai-inline-error" role="alert">
+                {error}
+              </p>
+            )}
+          </DataBoundary>
         </form>
       </Modal>
     </Panel>

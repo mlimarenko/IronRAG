@@ -22,6 +22,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use ironrag_backend::{
+    domains::content::EnrichmentScope,
     infra::{knowledge_rows::KnowledgeChunkVectorRow, repositories::catalog_repository},
     interfaces::http::router,
     services::{
@@ -639,20 +640,11 @@ async fn run_maintenance(
         .env("IRONRAG_CONTENT_STORAGE_PROVIDER", "filesystem")
         .env("IRONRAG_CONTENT_STORAGE_TOPOLOGY", "single_node")
         .env("IRONRAG_CONTENT_STORAGE_ROOT", content_storage_root.path())
-        .env("IRONRAG_LOG_FILTER", "error")
+        .env("IRONRAG_LOG_FILTER", "info")
         .output()
         .await
         .context("failed to spawn ironrag-maintenance")?;
     Ok(output)
-}
-
-/// Slices the JSON report out of the child's stdout. Tracing writes its own
-/// lines there, so the report is the span between the first `{` and the last
-/// `}` rather than the whole stream.
-fn extract_json_report(stdout: &str) -> Result<serde_json::Value> {
-    let start = stdout.find('{').context("CLI stdout carried no JSON object")?;
-    let end = stdout.rfind('}').context("CLI stdout carried no closing JSON brace")?;
-    serde_json::from_str(&stdout[start..=end]).context("CLI stdout JSON did not parse")
 }
 
 #[tokio::test]
@@ -676,7 +668,7 @@ async fn orphaned_vector_rows_cli_json_reports_and_reconciles() -> Result<()> {
             String::from_utf8_lossy(&dry_run.stderr)
         );
         let dry_run_stdout = String::from_utf8_lossy(&dry_run.stdout);
-        let dry_run_json = extract_json_report(&dry_run_stdout)?;
+        let dry_run_json: Value = serde_json::from_slice(&dry_run.stdout)?;
         assert_eq!(dry_run_json["dry_run"], json!(true), "JSON must report dry_run=true");
         assert!(
             dry_run_json["lanes"].as_u64().unwrap_or(0) >= 1,
@@ -715,8 +707,7 @@ async fn orphaned_vector_rows_cli_json_reports_and_reconciles() -> Result<()> {
             "reconcile CLI failed: {}",
             String::from_utf8_lossy(&real.stderr)
         );
-        let real_stdout = String::from_utf8_lossy(&real.stdout);
-        let real_json = extract_json_report(&real_stdout)?;
+        let real_json: Value = serde_json::from_slice(&real.stdout)?;
         assert_eq!(real_json["dry_run"], json!(false), "JSON must report dry_run=false");
         assert!(
             real_json["lanes"].as_u64().unwrap_or(0) >= 1,
@@ -1055,7 +1046,7 @@ async fn snapshot_transfer_keeps_the_current_only_vector_invariant() -> Result<(
 
         // Advance the readable head: the seeded vector belongs to revision 1,
         // retrieval now selects revision 2.
-        let second = admit_snapshot_replacement(&fixture, source_id, document_id, None).await?;
+        let second = admit_snapshot_replacement(&fixture, source_id, document_id, None, None).await?;
         let second_item = second.items.first().context("advancing item missing")?;
         let second_revision_id = second_item.result_revision_id.context("advancing revision missing")?;
         sqlx::query("update content_mutation_item set item_state='applied' where id=$1").bind(second_item.id).execute(&state.persistence.postgres).await?;
@@ -1872,6 +1863,7 @@ async fn seed_suppressed_document(
                 workspace_id: fixture.workspace_id,
                 library_id,
                 document_id,
+                base_revision_id: None,
                 idempotency_key: Some(format!("suppressed-replace-{}", Uuid::now_v7().simple())),
                 requested_by_principal_id: None,
                 request_surface: "rest".to_string(),
@@ -1884,6 +1876,7 @@ async fn seed_suppressed_document(
                 mime_type: Some("text/plain".to_string()),
                 file_bytes: bytes,
                 visibility_intent_id: Some(accepted_intent.visibility_intent_id),
+                pending_intent_operation_id: None,
                 enrichment_scope: None,
             },
         )
@@ -2066,7 +2059,7 @@ async fn suppressed_failed_document_survives_export_restore_and_maintenance() ->
 
         // The real maintenance pass must refuse to revive the restricted base
         // revision even though a chunk-bearing candidate now exists.
-        let report = ironrag_backend::services::maintenance::repair::promote_null_heads(
+        let report = ironrag_backend::services::maintenance::repair::check_null_heads(
             &fixture.state,
             Some(target_id),
         )
@@ -2170,11 +2163,11 @@ async fn archive_without_request_identity_is_refused_atomically() -> Result<()> 
     result
 }
 
-async fn restore_content_into_fresh_library(
+async fn prepare_content_restore(
     fixture: &ContentLifecycleFixture,
     source_id: Uuid,
     target_slug: &str,
-) -> Result<Uuid> {
+) -> Result<(Uuid, Vec<u8>)> {
     let archive =
         export_archive(fixture, source_id, vec![IncludeKind::LibraryData, IncludeKind::Blobs])
             .await?;
@@ -2185,7 +2178,15 @@ async fn restore_content_into_fresh_library(
         .delete_library(&fixture.state, source_id)
         .await
         .map_err(|error| anyhow::anyhow!("delete source fixture failed: {error:?}"))?;
-    let target_id = create_library(fixture, target_slug).await?;
+    Ok((create_library(fixture, target_slug).await?, archive))
+}
+
+async fn restore_content_into_fresh_library(
+    fixture: &ContentLifecycleFixture,
+    source_id: Uuid,
+    target_slug: &str,
+) -> Result<Uuid> {
+    let (target_id, archive) = prepare_content_restore(fixture, source_id, target_slug).await?;
     restore_library_archive(
         &fixture.state,
         target_id,
@@ -2196,11 +2197,80 @@ async fn restore_content_into_fresh_library(
     Ok(target_id)
 }
 
+#[tokio::test]
+#[ignore = "requires local postgres and redis"]
+async fn snapshot_waits_for_single_copy_checks_and_blocks_later_replacements() -> Result<()> {
+    use crate::{
+        content_lifecycle_support::PendingReplacement, postgres_activity::wait_for_blocked_query,
+    };
+
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = Box::pin(async {
+        let source = create_library(&fixture, "pending-copy").await?;
+        let (document, _, _) = seed_readable_content_document(&fixture, source).await?;
+        let pool = &fixture.state.persistence.postgres;
+        let key = sqlx::query_scalar("select external_key from content_document where id=$1")
+            .bind(document)
+            .fetch_one(pool)
+            .await?;
+        let (target, archive) =
+            prepare_content_restore(&fixture, source, "pending-copy-restored").await?;
+        let pending = PendingReplacement::create(&fixture, key).await?;
+
+        // Hold one reader. Queue publication, then a real POST behind that writer.
+        let mut admission = pool.begin().await?;
+        let reader = sqlx::query_scalar(
+            "select pg_backend_pid(), pg_advisory_xact_lock_shared(hashtextextended($1, 0))",
+        )
+        .bind(format!("content.snapshot-publication:{}", fixture.workspace_id))
+        .fetch_one(&mut *admission)
+        .await?;
+        let check = async {
+            let publisher = wait_for_blocked_query(pool, reader, "pg_advisory_xact_lock(").await?;
+            let release = async {
+                wait_for_blocked_query(pool, publisher, "pg_advisory_xact_lock_shared(").await?;
+                admission.commit().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (response, released) = tokio::join!(pending.send(), release);
+            released?;
+            let response = response?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let problem: Value =
+                serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await?)?;
+            assert_eq!(problem["code"], "visibility_binding_conflict");
+            Ok::<_, anyhow::Error>(())
+        };
+        let (restored, checked) = tokio::join!(
+            restore_library_archive(
+                &fixture.state,
+                target,
+                std::io::Cursor::new(archive),
+                OverwriteMode::Reject
+            ),
+            check
+        );
+        checked?;
+        restored?;
+        let library: Uuid =
+            sqlx::query_scalar("select library_id from content_document where id=$1")
+                .bind(document)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(library, target);
+        Ok(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
 async fn admit_snapshot_replacement(
     fixture: &ContentLifecycleFixture,
     library_id: Uuid,
     document_id: Uuid,
     visibility_intent_id: Option<Uuid>,
+    enrichment_scope: Option<EnrichmentScope>,
 ) -> Result<ironrag_backend::services::content::service::ContentMutationAdmission> {
     fixture
         .state
@@ -2212,6 +2282,7 @@ async fn admit_snapshot_replacement(
                 workspace_id: fixture.workspace_id,
                 library_id,
                 document_id,
+                base_revision_id: None,
                 idempotency_key: Some(format!("snapshot-payload-{}", Uuid::now_v7())),
                 requested_by_principal_id: None,
                 request_surface: "rest".to_owned(),
@@ -2224,7 +2295,8 @@ async fn admit_snapshot_replacement(
                 mime_type: Some("text/plain".to_owned()),
                 file_bytes: b"complete replacement bytes".to_vec(),
                 visibility_intent_id,
-                enrichment_scope: None,
+                pending_intent_operation_id: None,
+                enrichment_scope,
             },
         )
         .await
@@ -2511,7 +2583,7 @@ async fn certified_upgrade_history_roundtrip(
         let historical_admission: Option<Value> = sqlx::query_scalar("select admission_identity from content_revision where id=$1")
             .bind(revision).fetch_one(pool).await?;
         let (expected_active, expected_readable) = if publish_replacement {
-            let c = admit_snapshot_replacement(&fixture, source.id, document, None).await?;
+            let c = admit_snapshot_replacement(&fixture, source.id, document, None, None).await?;
             let c_item = c.items.first().context("modern C missing")?;
             let c_revision = c_item.result_revision_id.context("modern C revision missing")?;
             sqlx::query("update content_mutation_item set item_state='applied' where id=$1").bind(c_item.id).execute(pool).await?;
@@ -2569,7 +2641,7 @@ async fn archive3_unresolved_intent_retains_foreign_b_and_denies_old_a_after_res
     let result = Box::pin(async {
         let source_id = create_library(&fixture, "archive3-foreign-source").await?;
         let (document_id, old_a, _) = seed_readable_content_document(&fixture, source_id).await?;
-        let b = admit_snapshot_replacement(&fixture, source_id, document_id, None).await?;
+        let b = admit_snapshot_replacement(&fixture, source_id, document_id, None, None).await?;
         let b_item = b.items.first().context("B item missing")?;
         let b_revision = b_item.result_revision_id.context("B revision missing")?;
         let intent = admit_snapshot_intent(&fixture, source_id, document_id).await?;
@@ -2592,7 +2664,7 @@ async fn archive3_unresolved_intent_retains_foreign_b_and_denies_old_a_after_res
         let current_count: i64 = sqlx::query_scalar("select count(*) from content_current_revision where document_id=$1")
             .bind(document_id).fetch_one(&fixture.state.persistence.postgres).await?;
         assert_eq!(current_count, 0);
-        let repair = ironrag_backend::services::maintenance::repair::promote_null_heads(&fixture.state, Some(target_id)).await?;
+        let repair = ironrag_backend::services::maintenance::repair::check_null_heads(&fixture.state, Some(target_id)).await?;
         assert_eq!(repair.promoted, 0);
         Ok(())
     }).await;
@@ -2603,20 +2675,35 @@ async fn archive3_unresolved_intent_retains_foreign_b_and_denies_old_a_after_res
 #[tokio::test]
 #[ignore = "requires local postgres and redis"]
 async fn archive3_published_bound_c_preserves_intent_item_identity_and_metadata() -> Result<()> {
+    roundtrip_bound_revision(None, "ready").await
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis"]
+async fn snapshot_preserves_bound_text_without_graph_enrichment() -> Result<()> {
+    roundtrip_bound_revision(Some(EnrichmentScope::TextAndEmbedding), "accepted").await
+}
+
+async fn roundtrip_bound_revision(
+    scope: Option<EnrichmentScope>,
+    expected_graph: &str,
+) -> Result<()> {
     let fixture = ContentLifecycleFixture::create().await?;
     let result = Box::pin(async {
         let source_id = create_library(&fixture, "archive3-bound-source").await?;
         let (document_id, _, _) = seed_readable_content_document(&fixture, source_id).await?;
         let intent = admit_snapshot_intent(&fixture, source_id, document_id).await?;
-        let c = admit_snapshot_replacement(&fixture, source_id, document_id, Some(intent.visibility_intent_id)).await?;
+        let c = admit_snapshot_replacement(&fixture, source_id, document_id, Some(intent.visibility_intent_id), scope).await?;
         let item = c.items.first().context("C item missing")?;
         let revision_id = item.result_revision_id.context("C revision missing")?;
         let pool = &fixture.state.persistence.postgres;
         let mut tx = pool.begin().await?;
         sqlx::query("update content_mutation_item set item_state='applied' where id=$1").bind(item.id).execute(&mut *tx).await?;
         sqlx::query("update content_mutation set mutation_state='applied', completed_at=now() where id=$1").bind(c.mutation.id).execute(&mut *tx).await?;
-        sqlx::query("update knowledge_revision set text_state='text_readable', text_readable_at=now(), vector_state='ready', vector_ready_at=now(), graph_state='ready' where revision_id=$1")
-            .bind(revision_id).execute(&mut *tx).await?;
+        sqlx::query("update knowledge_revision set text_state='text_readable', text_readable_at=now(),
+                     vector_state='ready', vector_ready_at=now(),
+                     graph_state=case when $2 then 'ready' else graph_state end where revision_id=$1")
+            .bind(revision_id).bind(scope.unwrap_or_default() == EnrichmentScope::Full).execute(&mut *tx).await?;
         sqlx::query("update content_document_head set active_revision_id=$2, readable_revision_id=$2 where document_id=$1")
             .bind(document_id).bind(revision_id).execute(&mut *tx).await?;
         sqlx::query("update content_document set source_file_name='complete.txt' where id=$1").bind(document_id).execute(&mut *tx).await?;
@@ -2627,11 +2714,14 @@ async fn archive3_published_bound_c_preserves_intent_item_identity_and_metadata(
         assert_eq!(current, revision_id, "canonical C must be public before export");
         let expected_identity: (serde_json::Value, String) = sqlx::query_as("select request_identity, request_fingerprint from content_mutation where id=$1").bind(c.mutation.id).fetch_one(pool).await?;
         let target_id = restore_content_into_fresh_library(&fixture, source_id, "archive3-bound-target").await?;
-        let restored: (Uuid, Uuid) = sqlx::query_as("select revision_id, visibility_intent_id from content_current_revision where document_id=$1 and library_id=$2")
+        let restored: (Uuid, Uuid, String, String) = sqlx::query_as(
+            "select revision_id, visibility_intent_id, vector_state, graph_state
+             from content_current_revision where document_id=$1 and library_id=$2")
             .bind(document_id).bind(target_id).fetch_one(pool).await?;
-        assert_eq!(restored, (revision_id, intent.visibility_intent_id));
+        assert_eq!(restored, (revision_id, intent.visibility_intent_id, "ready".into(), expected_graph.into()));
         let restored_identity: (serde_json::Value, String) = sqlx::query_as("select request_identity, request_fingerprint from content_mutation where id=$1").bind(c.mutation.id).fetch_one(pool).await?;
         assert_eq!(restored_identity, expected_identity);
+        assert_eq!(restored_identity.0["enrichmentScope"], json!(scope));
         let metadata: (Option<String>, Option<String>) = sqlx::query_as("select title, language_code from content_revision where id=$1")
             .bind(revision_id).fetch_one(pool).await?;
         assert_eq!(metadata, (Some("Complete".to_owned()), None));

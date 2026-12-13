@@ -1,7 +1,11 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
+};
 
 use anyhow::Context;
 use chrono::Utc;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -92,9 +96,65 @@ impl GraphRebuildOutcome {
     }
 }
 
-/// Graph application service. Library merge serialization is owned
-/// by a `PostgreSQL` transaction-scoped advisory lock so it works across worker
-/// replicas and cannot grow a process-local lock registry without bound.
+/// Process-local admission for a library's graph reconcile lifecycle.
+///
+/// The owned permit is attached to the authority publication guard before the
+/// reconcile transaction is used and stays alive until lifecycle publication
+/// commits or rolls back, so same-process contenders wait here instead of
+/// opening their own pooled transactions and polling the authoritative
+/// `PostgreSQL` advisory lock.
+type GraphReconcileAdmission = OwnedMutexGuard<()>;
+
+/// Shared registry of weak references. A lookup prunes entries for libraries
+/// with no guard or waiter.
+type GraphReconcileAdmissionRegistry = StdMutex<HashMap<Uuid, Weak<AsyncMutex<()>>>>;
+
+fn graph_reconcile_admissions() -> &'static GraphReconcileAdmissionRegistry {
+    static ADMISSIONS: OnceLock<GraphReconcileAdmissionRegistry> = OnceLock::new();
+    ADMISSIONS.get_or_init(GraphReconcileAdmissionRegistry::default)
+}
+
+fn reconcile_admission_lock(library_id: Uuid) -> Arc<AsyncMutex<()>> {
+    let mut locks =
+        graph_reconcile_admissions().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&library_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(AsyncMutex::new(()));
+    locks.insert(library_id, Arc::downgrade(&lock));
+    lock
+}
+
+/// Waits for same-process admission to a library's graph reconcile before any
+/// heartbeat-pool transaction is opened.
+///
+/// The wait is bounded by the caller's stage deadline and races the caller's
+/// cancellation token, matching the authoritative `PostgreSQL` guard retry.
+async fn acquire_graph_reconcile_admission(
+    library_id: Uuid,
+    cancellation_token: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<GraphReconcileAdmission, GraphServiceError> {
+    let lock = reconcile_admission_lock(library_id);
+    tokio::select! {
+        biased;
+        () = cancellation_token.cancelled() => Err(GraphServiceError::Cancelled),
+        acquired = tokio::time::timeout_at(deadline, lock.lock_owned()) => match acquired {
+            Ok(admission) => Ok(admission),
+            Err(_) => Err(GraphServiceError::WriteContention {
+                message: format!(
+                    "timed out waiting for same-process graph reconcile admission for library {library_id}"
+                ),
+            }),
+        },
+    }
+}
+
+/// Graph application service. Library merge serialization is owned by a
+/// `PostgreSQL` transaction-scoped advisory lock so it works across worker
+/// replicas. Same-process graph reconcile admission uses the bounded,
+/// `Weak`-keyed process registry above.
 #[derive(Clone, Default)]
 pub struct GraphService;
 
@@ -102,16 +162,16 @@ pub struct GraphService;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphRebuildRecovery {
     /// Rebuild solely from stored, current source material.
-    DerivedOnly,
-    /// Operator-admitted derived-only rebuild that defers library lifecycle writers.
-    DerivedOnlyWithWriterFence { deadline: chrono::DateTime<chrono::Utc> },
+    DerivedOnly(repositories::runtime_graph_repository::RuntimeGraphRebuildCoordination),
     /// Admit bounded re-extraction when coverage prevents publication.
     AdmitReextraction,
 }
 
 /// Graph reconcile result coupled to the still-held ingest authority guard.
 /// Callers must consume `publication_guard` in the matching lifecycle
-/// publication, including when `outcome` is a degraded graph error.
+/// publication, including when `outcome` is a degraded graph error. The guard
+/// owns the same-process admission permit until that publication commits or
+/// rolls back.
 pub struct AuthorizedRevisionGraphReconcile {
     pub outcome: Result<RevisionGraphReconcileOutcome, GraphServiceError>,
     pub publication_guard:
@@ -477,6 +537,13 @@ impl GraphService {
             state.settings.runtime_graph_extract_stage_timeout_seconds.max(1),
         );
         let deadline = tokio::time::Instant::now() + timeout;
+        // Same-process contenders for one library serialize here, before any
+        // heartbeat-pool transaction exists. The owned permit is attached to
+        // the authority guard so it stays alive until lifecycle publication
+        // commits or rolls back.
+        let admission =
+            acquire_graph_reconcile_admission(authority.library_id, cancellation_token, deadline)
+                .await?;
         let publication_guard = loop {
             crate::services::ingest::cancellation::ensure_not_cancelled(cancellation_token)?;
             match repositories::runtime_graph_repository::acquire_ingest_revision_graph_reconcile_guard(
@@ -488,7 +555,7 @@ impl GraphService {
             .context("failed to acquire ingest-authorized graph reconcile guard")?
             {
                 repositories::runtime_graph_repository::IngestRevisionGraphGuardAcquireOutcome::Acquired(guard) => {
-                    break guard;
+                    break guard.with_reconcile_admission(admission);
                 }
                 repositories::runtime_graph_repository::IngestRevisionGraphGuardAcquireOutcome::AuthorityLost => {
                     return Ok(IngestAttemptMutationOutcome::AuthorityLost);

@@ -1,18 +1,5 @@
-//! IRG-360: `POST /v1/ops/ingest-queue/jobs/{jobId}/execute` answers with the
-//! executed job's own record.
-//!
-//! The handler used to run the job and then compose its response from the
-//! global active-queue snapshot, which requires `POLICY_USAGE_READ`. A connector
-//! principal holding `library_write` but not `ops_read` was therefore refused
-//! *after* the work had succeeded and published. The tests below use exactly
-//! that principal and prove the three parts of the contract:
-//!
-//! 1. the exact endpoint is authorized for it — a queued job without an
-//!    admitted mutation origin yields the documented conflict, never 401/403;
-//! 2. a successful run returns this job's DTO, carrying the executed state and
-//!    no other job from the queue;
-//! 3. `GET /v1/ingest/queue` stays closed to it, so the global snapshot policy
-//!    is unchanged.
+//! `execute` returns only the named job. Actions that return the active
+//! queue require permission to read that response before changing any job.
 
 use anyhow::{Context, Result};
 use axum::{
@@ -30,7 +17,7 @@ use ironrag_backend::{
     infra::repositories::iam_repository,
     interfaces::http::{
         auth::hash_token,
-        authorization::{PERMISSION_DOCUMENT_READ, PERMISSION_LIBRARY_WRITE},
+        authorization::{PERMISSION_DOCUMENT_READ, PERMISSION_LIBRARY_WRITE, PERMISSION_OPS_READ},
         router,
     },
     services::{
@@ -43,6 +30,7 @@ use ironrag_backend::{
 use crate::{
     content_lifecycle_support::{self, ContentLifecycleFixture},
     http_response_support::response_json,
+    iam_token_support::mint_api_token,
     ingest_ai_fixture,
 };
 
@@ -241,6 +229,79 @@ async fn admit_unattributed_job(fixture: &ContentLifecycleFixture, job_kind: &st
         .await
         .context("failed to admit the queued job under test")?;
     Ok(job.id)
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis services"]
+async fn queue_actions_check_response_access_before_mutating_the_job() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let state = &fixture.state;
+        let db = &state.persistence.postgres;
+        let (writer, _) = mint_library_writer(&fixture, "queue-writer").await?;
+        let reader = mint_api_token(
+            db,
+            Some(fixture.workspace_id),
+            "workspace",
+            "queue-reader",
+            &[PERMISSION_OPS_READ],
+        )
+        .await?;
+        let operator = mint_api_token(
+            db,
+            Some(fixture.workspace_id),
+            "workspace",
+            "queue-operator",
+            &[PERMISSION_LIBRARY_WRITE, PERMISSION_OPS_READ],
+        )
+        .await?;
+        admit_unattributed_job(&fixture, "graph_refresh").await?;
+        let id = admit_unattributed_job(&fixture, "content_mutation").await?;
+        let stored = || {
+            sqlx::query_as::<_, (String, i64, chrono::DateTime<chrono::Utc>)>(
+                "select queue_state::text, queue_rank, available_at from ingest_job where id = $1",
+            )
+            .bind(id)
+            .fetch_one(db)
+        };
+        for (action, expected) in [
+            ("move", "queued"),
+            ("pause", "paused"),
+            ("retry", "queued"),
+            ("pause", "paused"),
+            ("resume", "queued"),
+            ("pause", "paused"),
+            ("cancel", "canceled"),
+        ] {
+            let path = format!("/v1/ops/ingest-queue/jobs/{id}/{action}");
+            let payload = if action == "move" { json!({"direction": "top"}) } else { json!({}) };
+            let before = stored().await?;
+            for token in [&writer, &reader.plaintext] {
+                let (status, _) = rest_post(state, token, &path, payload.clone()).await?;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{action}");
+                assert_eq!(stored().await?, before, "{action} changed a job despite refusal");
+            }
+            let (status, queue) = rest_post(state, &operator.plaintext, &path, payload).await?;
+            assert_eq!(status, StatusCode::OK, "{action}: {queue}");
+            let (job_state, rank, _) = stored().await?;
+            assert_eq!(job_state, expected, "{action}");
+            let items = queue["items"].as_array().context("missing refreshed queue")?;
+            let item = items.iter().find(|row| row["jobId"] == json!(id));
+            if action == "cancel" {
+                assert!(item.is_none());
+            } else {
+                assert_eq!(item.context("job missing from queue")?["queueState"], expected);
+            }
+            if action == "move" {
+                assert!(rank < before.1);
+                assert_eq!(items[0]["jobId"], json!(id));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
 }
 
 #[tokio::test]

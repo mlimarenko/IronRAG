@@ -1,420 +1,191 @@
 # Capacity planning
 
-IronRAG sizing is driven by **chunks**, graph density, embedding dimension, and
-ingest / vector-rebuild concurrency. Source document count alone is a weak
-predictor: many small libraries are cheaper to query than one very large
-library, and steady query serving needs much less RAM than native rendering, graph
-extraction, or vector index rebuilds.
+For a small Compose deployment with one worker and filesystem storage, start
+with **6 GiB RAM and 4 vCPU**. On a 6 GiB host the installer suggests `micro`.
+Select `small` explicitly for the standard Compose memory limits:
 
-The default Docker Compose stack budgets **5408 MiB** in steady-state memory
-limits on an **8 GiB** baseline host. The memory guard ceiling is **7208 MiB**
-(8 GiB less 12% host headroom). All profiles use the configured `extract_text`
-Vision binding for image text; none installs local OCR models. Native parsing,
-rendering and image encoding still consume bounded RAM. These are sizing defaults,
-not a universal capacity or quality guarantee. Raise per-role caps for larger
-workloads via env (no separate overlay file):
-
-```bash
-IRONRAG_DB_MEMORY_LIMIT=6144M \
-  IRONRAG_BACKEND_MEMORY_LIMIT=4096M \
-  IRONRAG_WORKER_MEMORY_LIMIT=5120M \
-  docker compose up -d
+```sh
+bash install.sh --profile small --non-interactive --plan-only
 ```
 
-## Host profiles
+This prints a proposal without writing files or starting containers. Before
+an upgrade, allow for the migrator running alongside the old application.
+Their combined `small` limits **exceed 6 GiB**.
 
-| Profile | Host | Corpus shape | Notes |
-| --- | --- | --- | --- |
-| Micro | Below 8 GiB RAM | Small trials; avoid large vector rebuilds | Worker 768 MiB; steady caps 3200 MiB. Must still fit host headroom. |
-| Small | 8 to below 16 GiB RAM | Evaluation workloads | Worker 1536 MiB; steady caps 5952 MiB. |
-| Medium | 16 to below 32 GiB RAM | Standard workloads; verify target corpus | Worker 3072 MiB; steady caps 7488 MiB. |
-| Large | At least 32 GiB RAM | Large graphs or vector rebuilds; verify target corpus | Worker 5120 MiB; steady caps 21504 MiB. |
+## Installer profiles
 
-These are installer recommendations, not corpus-size guarantees. The installer
-reserves max(512 MiB, 12% of RAM) for the host and preserves existing caps unless
-`--recompute-resources` is requested. Configure a Vision-capable `extract_text`
-binding for images and scanned pages regardless of profile.
+All memory figures below are in MiB. The sums are container limits, not
+predicted simultaneous usage.
 
-## Runtime graph prewarm
+| Profile | Automatic choice by host RAM | Database | Worker | Steady state | Cold start | Upgrade with old app running |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `micro` | Below 8 GiB | 1024 | 1280 | 3360 | 2208 | 4384 |
+| `small` | 8 ≤ RAM < 16 GiB | 2048 | 1536 | 4640 | 4256 | 6688 |
+| `medium` | 16 ≤ RAM < 32 GiB | 4096 | 1536 | 6688 | 8352 | 10784 |
+| `large` | 32 GiB or more | 8192 | 1536 | 10784 | 16544 | 18976 |
 
-Runtime graph projection prewarm is disabled by default:
+- Steady state includes PostgreSQL, Redis, the API, one worker and nginx.
+  Cold start includes PostgreSQL, Redis and the one-shot `startup` migrator,
+  which has the same limit as the database.
+- The installer warns about upgrade overlap but does not stop the old app
+  first. If the combined limits leave too little room, add RAM or schedule
+  downtime. Drain work and stop `backend`, `worker` and `frontend` before upgrading.
+- Reserve 512 MiB or 12% of RAM for the host, whichever is larger. Add the
+  limits of any extra replicas, bundled S4 and other services on the host.
+- Use `micro` for trials. Its database hit the cap during an index build.
+  An existing `.env` with any pinned plan setting keeps the entire plan.
+  `--recompute-resources` replaces it, including manual adjustments. Check
+  the settings before [upgrading](./INSTALL.md).
 
-```text
-IRONRAG_RUNTIME_GRAPH_PROJECTION_PREWARM_ENABLED=false
-IRONRAG_RUNTIME_GRAPH_PROJECTION_PREWARM_MAX_LIBRARIES=0
+## Container defaults and measured peaks
+
+The first two numeric columns show measured memory in MiB. The other columns
+give **vCPU / MiB** per container. Kubernetes uses requests for placement and
+as the denominator for utilization-based autoscaling.
+
+| Component | Startup | Run peak | Compose limit | Helm request | Helm limit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL | 177 | 1143 | 2 / 2048 | 0.5 / 512 | 2 / 4096 |
+| Migrator `startup` | 31 | 31 | 2 / 2048 | 0.5 / 512 | 2 / 4096 |
+| API `backend` | 20 | 221 | 2 / 768 | 0.25 / 256 | 2 / 768 |
+| Ingest `worker` | 19 | 319 | 2 / 1536 | 0.5 / 256 | 2 / 1536 |
+| Redis | 17 | 109 | 0.5 / 160 | 0.2 / 128 | 1 / 768 |
+| nginx `frontend` | 31 | 77 | 0.5 / 128 | 0.1 / 64 | 0.5 / 128 |
+| S4 `s4core`, separate run | 29 | 124 | 1 / 512 | 0.25 / 128 | 1 / 512 |
+
+S4 is optional in [Compose](../../docker-compose.yml). The [Helm chart](../../charts/ironrag/values.yaml)
+enables S4 and runs two API pods, two web pods and one worker by default.
+Size nodes for your overrides, rollout replicas and auxiliary containers.
+
+### Measurements
+
+The isolated Compose run used IronRAG `0.6.6-rc.31955`, PostgreSQL 19.0,
+pgvector 0.8.7 and cgroup v2 with swap disabled. `memory.peak` includes the
+file cache. Measure your own workload before treating these peaks as limits.
+
+| Workload | Result |
+| --- | --- |
+| Cold start with an empty database | 18.1 s. No OOM kills or restarts during the main run. |
+| 20 files in four libraries, up to four concurrent ingest attempts | Text became readable for all PDF, DOCX, PPTX, XLSX and HTML files. |
+| Four clients, 64 name searches and 64 document list requests | p95 was 178 ms for search and 127 ms for lists. PostgreSQL hit its CPU quota in all 21 observed periods. |
+| A 24-page scan and a 26-page PDF with embedded rasters (42.7 MiB) | Xberg returned all pages. Both jobs stopped at recognition without `extract_text`. |
+| HNSW build over 12,000 vectors with 1536 dimensions | PostgreSQL hit 1024 MiB on `micro` without an OOM kill. With a 2048 MiB limit, it peaked at 1143 MiB. |
+| 2400 expiring Redis writes | Redis evicted 674 keys at `maxmemory=96mb`. |
+| Repeat with S4 instead of a filesystem volume | The downloaded source matched the original SHA-256. The worker peaked at 360 MiB. |
+
+Xberg extracts native text and structure and renders pages without running a
+local OCR model. These measurements exclude Vision inference, model-backed
+answers and large graph rebuilds.
+
+## What to scale first
+
+Compare the same workload before and after each change. Record latency, age of
+the oldest queued job and container counters. For example, on cgroup v2:
+
+```sh
+docker compose exec -T worker cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak \
+  /sys/fs/cgroup/memory.events /sys/fs/cgroup/cpu.stat
 ```
 
-Leave it disabled on constrained or multi-library hosts. Lazy per-library graph
-loading keeps steady query service available without allocating every active
-library graph at API startup. Enable prewarm only when the host has enough free
-RAM for the largest active graph projections and first-turn graph latency is a
-known operational bottleneck. When enabling it, use
-`IRONRAG_RUNTIME_GRAPH_PROJECTION_PREWARM_MAX_LIBRARIES` to cap startup memory
-exposure before raising API memory limits.
+`memory.current` shows current usage. Compare increases in `max`, `oom_kill`
+and `nr_throttled` over the test interval, not totals since startup.
 
-## Disk planning
+| Symptom | First check or change |
+| --- | --- |
+| PostgreSQL hits its memory limit during indexing or graph reads | Raise `IRONRAG_DB_MEMORY_LIMIT`. In Helm, adjust `dependencies.postgres.resources`; `startup.resources` is separate. |
+| Queries slow down | Raise `IRONRAG_DB_CPUS` for database CPU throttling. Check storage and caches for read stalls. More API cores will not shorten provider calls. |
+| `PoolTimedOut` with free RAM | Reduce simultaneous uploads or [resize the pool](#connections-and-concurrency) before changing server `max_connections`. |
+| The import queue grows | Raise `IRONRAG_WORKER_CPUS` for CPU throttling. For `xberg_insufficient_memory`, increase `IRONRAG_WORKER_MEMORY_LIMIT` or reduce concurrency. Test large PDFs separately. |
+| The API runs short of resources | Raise `IRONRAG_BACKEND_CPUS` for CPU throttling or `IRONRAG_BACKEND_MEMORY_LIMIT` for upload and query memory spikes. Ingest workers do not serve API requests. |
+| Redis evictions and cache misses increase | Raise `IRONRAG_REDIS_MAXMEMORY` and `IRONRAG_CACHE_MEMORY_LIMIT` together. Leave room for client buffers and the allocator. The defaults are 96/160 MiB in Compose and 512/768 MiB in Helm. |
+| Source transfers slow down | Check nginx temporary disk space, network and storage throughput. Bundled S4 uses `IRONRAG_S4CORE_MEMORY_LIMIT` and `IRONRAG_S4CORE_CPUS`. |
 
-```text
-database disk ~= chunks * (10–20 KB content+graph)
-              + vector rows * embedding_dim * component_size * index_factor
-              + original file storage
-              + 20–30% headroom
+## Connections and concurrency
+
+Divide the deployment budget `IRONRAG_DATABASE_MAX_CONNECTIONS` by the sum of
+`IRONRAG_API_REPLICAS` and `IRONRAG_WORKER_REPLICAS`, rounding down. Each
+process needs at least four connections, including control connections.
+Leave room on the server for four separate `startup` connections and other clients.
+
+- Unmodified Compose uses a budget of 20. The installer sets 20, 25, 30 and 32
+  for `micro`, `small`, `medium` and `large` respectively. In a separate test,
+  some requests from eight upload clients timed out at 20. At 40 with the same CPU and memory
+  limits, all 20 files published text.
+- Helm adds one API replica for rollouts. When autoscaling is on, use each
+  scaled role's maximum replica count. For 10 API and 10 worker pods the
+  minimum `app.databaseMaxConnections` is `4 × (10 + 1 + 10) = 84`.
+- Set `IRONRAG_WORKER_REPLICAS` in Compose or `worker.replicaCount` in Helm.
+  Budget for each worker. Concurrency also depends on worker memory and database
+  capacity.
+
+The current admission limits are higher than the concurrency measured above.
+Do not size for 20 simultaneous imports using peaks from four attempts.
+Start with lower limits on a small host and measure with your largest files.
+
+| Import limit | Default |
+| --- | ---: |
+| `IRONRAG_INGESTION_MAX_PARALLEL_JOBS_GLOBAL` | 20 |
+| `IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_WORKSPACE` | 15 |
+| `IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_LIBRARY` | 10 |
+
+Provider limits apply per endpoint **per process**. Standard Compose reserves
+4 of 16 concurrent slots for queries and allows 8 requests/s with a burst of 16.
+Check the combined rate across replicas against your provider quota. For
+`query_admission_rejected` (HTTP 503), check the API queue: Compose defaults to
+32 concurrent turns, 80 waiting and a 15 s admission timeout.
+
+## PostgreSQL memory and storage
+
+Bundled Compose defaults to `max_connections=100`, `shared_buffers=128MB`,
+`work_mem=4MB` and 256 MiB of `/dev/shm`. Raising the container limit does not
+change those settings. Command-line values take precedence over `ALTER SYSTEM`.
+Check the running database:
+
+```sql
+SELECT name, setting, unit, source FROM pg_settings
+WHERE name IN ('shared_buffers', 'work_mem', 'max_connections', 'maintenance_work_mem');
+
+SELECT round(100.0 * sum(heap_blks_hit)
+             / nullif(sum(heap_blks_hit + heap_blks_read), 0), 1) AS hit_pct
+FROM pg_statio_user_tables;
 ```
 
-`component_size` is `4` bytes for `vector(dim)` at `dim <= 2000`, and `2`
-bytes for `halfvec(dim)` at `dim > 2000`. As a rule of thumb, 1536-dim vectors
-and 3072-dim half-vectors both store about 6 KB of raw vector payload per row.
-HNSW and SQL indexes add overhead, so use `index_factor = 2–3` for planning.
+- A `shared_buffers` miss can still hit the OS cache. Compare the hit rate
+  with `pg_stat_io` and disk latency. Enable `track_io_timing` for read times.
+  Leave room for the OS and database processes when tuning `IRONRAG_POSTGRES_SHARED_BUFFERS`.
+- `IRONRAG_POSTGRES_WORK_MEM` applies per sort or hash operation. Account for
+  concurrent operations and `maintenance_work_mem` during index builds.
+  For `could not resize shared memory segment`, check `IRONRAG_POSTGRES_SHM_SIZE`.
+  Used shared memory counts against the container limit.
+- PostgreSQL 19 uses `io_min_workers` and `io_max_workers` for `io_method=worker`,
+  not `io_workers`. After `REINDEX INDEX CONCURRENTLY` on an expression index,
+  run `ANALYZE` on its table and compare estimated and actual row counts.
 
-| Embedding size | Raw vector payload per 100k rows | Raw vector payload per 1M rows |
+For vector storage, multiply rows by dimensions and by 4 bytes for `vector`
+up to 2000 dimensions or 2 bytes for `halfvec` above 2000. One million
+`vector(1536)` or `halfvec(3072)` rows use 6.144 GB for components alone.
+Budget separately for indexes, text, graphs, WAL, sources, backups and rebuilds.
+
+Graph rebuilds read batches but retain node and edge indexes for validation
+and publication. Graph preparation needs temporary space for both raw and
+compressed files. API graph prewarming is off by default. If first queries are
+slow, measure memory on the largest libraries before enabling
+`IRONRAG_RUNTIME_GRAPH_PROJECTION_PREWARM_ENABLED`. Limit the number of libraries
+with `IRONRAG_RUNTIME_GRAPH_PROJECTION_PREWARM_MAX_LIBRARIES`.
+
+### Filtered HNSW query bounds
+
+`IRONRAG_PG_HNSW_BUILD_BUDGET_BYTES` (3,000,000,000 bytes) guides neighbor
+selection during index construction. It does not cap PostgreSQL memory.
+Queries filtered by library and model have separate settings:
+
+| Setting | Default | Range |
 | --- | ---: | ---: |
-| 384-dim `vector` | ~150 MB | ~1.5 GB |
-| 1536-dim `vector` | ~600 MB | ~6 GB |
-| 3072-dim `halfvec` | ~600 MB | ~6 GB |
+| `IRONRAG_PG_HNSW_EF_SEARCH` | 400 | 1–1000 |
+| `IRONRAG_PG_HNSW_MAX_SCAN_TUPLES` | 50000 | 1–1000000 |
+| `IRONRAG_PG_HNSW_SCAN_MEM_MULTIPLIER` | 2 | 1–64 |
+| `IRONRAG_PG_HNSW_EXACT_FALLBACK_MAX_ROWS` | 10000 | 0–100000 |
 
-For example, a corpus with one million chunks and 3072-dim embeddings needs
-about 6 GB of raw chunk-vector payload before vector indexes, graph rows,
-source files, WAL, and backup space. A multi-library corpus with several
-million total chunks can still fit the standard RAM profile if the largest
-active library is moderate and rebuilds are scheduled carefully; disk grows
-with the total corpus.
-
-## Vector rebuild spikes
-
-Vector index rebuilds can cause large database memory spikes. If you switch an embedding
-binding to a different dimension or rebuild a high-dimensional shard, run it in
-a maintenance window and raise the memory caps for million-row shards.
-
-## Graph rebuild memory and OOM diagnosis
-
-A library graph rebuild reads extraction records through a transaction-local
-PostgreSQL cursor in batches of up to 64 records. It does not
-collect the library's complete raw and normalized extraction JSON in memory.
-Validation and pruning use compact identities rather than a second copy of all
-node and edge payloads. The rebuild still retains document coverage and graph
-identity indexes; its memory use is not constant and depends on the batch
-payloads and graph, alongside concurrent worker jobs.
-
-Bounded reading does not cap the number of records processed or permit partial
-publication. Coverage checks and graph publication remain transactional: a
-failure leaves the previous published graph unchanged. Publication admits durable
-background topology preparation rather than rendering the download itself.
-
-Topology preparation still retains compact rows and ID indexes proportional to
-the complete graph. Rendering and compression use disk spools, so temporary disk
-must accommodate both the decoded NDJSON and its compressed copy. Result downloads
-use bounded buffers and have no 128 MiB decoded-output cap. The API and worker
-must share the private content store; filesystem storage requires the same root.
-Each browser tab retains the complete topology and its display model. A drawing
-cap does not reduce the downloaded graph or make browser memory constant.
-
-Free host RAM does not override a container's hard memory limit. When investigating
-an OOM, correlate kernel `CONSTRAINT_MEMCG` or host-wide OOM evidence with the
-container's limit, `OOMKilled` status, restart history, RSS and working set. A
-node-level OOM-kill counter also counts cgroup-triggered kills; it does not by
-itself prove that the host exhausted its RAM. Scrape intervals can miss a short
-allocation spike, so a low preceding sample does not contradict the kernel's
-victim RSS. Distinguish retained baseline growth from a transient peak before
-calling it a leak or increasing limits.
-
-## Filtered HNSW query bounds
-
-Vector relations are shared by dimension; library, embedding profile, and
-vector kind are logical filters inside the relation. pgvector therefore runs
-filtered HNSW searches with strict iterative scanning and explicit bounds:
-
-```text
-IRONRAG_PG_HNSW_BUILD_BUDGET_BYTES=3000000000
-IRONRAG_PG_HNSW_EF_SEARCH=400
-IRONRAG_PG_HNSW_MAX_SCAN_TUPLES=50000
-IRONRAG_PG_HNSW_SCAN_MEM_MULTIPLIER=2
-IRONRAG_PG_HNSW_EXACT_FALLBACK_MAX_ROWS=10000
-```
-
-The runtime clamps these values to `1..10000`, `1..1000000`, `1..64`, and
-`0..100000` respectively. If an approximate scan returns fewer rows than the
-requested limit even though the logical-lane manifest contains enough rows,
-IronRAG emits a structured warning. Lanes no larger than the exact-fallback
-threshold receive one exact retry; `0` disables that retry. Larger lanes remain
-bounded and report the underfill instead of risking an unbounded sequential
-distance sort.
-
-Raise scan tuples or the memory multiplier only after comparing answer quality,
-query p95, and PostgreSQL memory. The scan-memory multiplier scales pgvector's
-use of `work_mem`, so increasing it across many concurrent searches can consume
-substantial database memory.
-
-## Scaling ingest workers
-
-Ingest — extraction, chunking, embedding, and graph build — runs in a separate
-**worker** service. The default stack runs **one** worker, which keeps the
-baseline light enough for small corpora and weak hosts. To spread ingest work
-more independently (large back-catalog imports, many libraries loading at once),
-run more workers from a single variable:
-
-```bash
-IRONRAG_WORKER_REPLICAS=4 docker compose up -d
-```
-
-On Kubernetes set `worker.replicaCount` in
-[`charts/ironrag/values.yaml`](../../charts/ironrag/values.yaml). The Helm chart
-also reserves one API rollout surge slot in the DB budget so API rolling updates
-can stay available without opening surprise Postgres backends.
-
-If you scale API replicas outside Helm, set `IRONRAG_API_REPLICAS` to the number
-of API processes that can be alive at once. For rolling updates, include the
-surge process in that count. Compose defaults to one API and one worker; Helm
-derives the API count from `api.replicaCount + 1` and the worker count from
-`worker.replicaCount`.
-
-Scale-out is safe at any time: workers claim queued jobs with
-`SELECT … FOR UPDATE SKIP LOCKED` under per-library, per-workspace and global
-concurrency caps, so two workers never pick up the same job and no library is
-over-subscribed. The default caps are deliberately conservative:
-
-```text
-IRONRAG_INGESTION_MAX_PARALLEL_JOBS_GLOBAL=4
-IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_WORKSPACE=2
-IRONRAG_INGESTION_MAX_PARALLEL_JOBS_PER_LIBRARY=1
-```
-
-The provider gateway applies a second, endpoint-scoped backpressure layer:
-
-```text
-IRONRAG_PROVIDER_CONCURRENCY_MAX_OUTBOUND=16
-IRONRAG_PROVIDER_CONCURRENCY_QUERY_RESERVED=4
-IRONRAG_PROVIDER_CONCURRENCY_ACQUIRE_TIMEOUT_MS=30000
-IRONRAG_PROVIDER_RATE_LIMIT_REQUESTS_PER_SECOND=8
-IRONRAG_PROVIDER_RATE_LIMIT_BURST=16
-IRONRAG_PROVIDER_RETRY_MAX_ATTEMPTS=3
-IRONRAG_PROVIDER_RETRY_INITIAL_BACKOFF_MS=200
-IRONRAG_PROVIDER_RETRY_MAX_BACKOFF_MS=5000
-```
-
-Ingest can use only the shared 12 permits, so it cannot starve interactive
-queries. Each endpoint also has an independent token bucket. Retry delays use
-bounded exponential backoff with jitter and respect valid `Retry-After`
-headers up to the configured maximum. Permit and token waits are bounded and
-fail closed. `0`/`0` disables a budget; a concurrency reserve equal to the
-maximum is rejected at startup because it would deadlock ingest.
-
-The budget is **per process**, not global. Every API replica, every worker,
-and every `ironrag-maintenance` or `ironrag-cli` invocation keeps its own
-in-memory registry. The rate a provider actually sees is therefore
-`running processes × IRONRAG_PROVIDER_RATE_LIMIT_REQUESTS_PER_SECOND`; size
-that product against the provider's quota, not the single-process number.
-
-Setting `IRONRAG_PROVIDER_CONCURRENCY_MAX_OUTBOUND=0` does not opt an
-endpoint out of the registry, because the rate limiter is on by default and
-needs an entry of its own. Such endpoints count against
-`IRONRAG_PROVIDER_CONCURRENCY_REGISTRY_MAX_ENTRIES`, which fails closed when
-it is full. Set both the concurrency maximum and the requests-per-second to
-`0` for an endpoint that must stay entirely unmetered.
-
-Each worker also applies a memory-derived local claim cap from its cgroup soft
-limit before it asks Postgres for more ingest jobs. This keeps
-memory-heavy extraction or graph-merge jobs from stacking in one process on a
-swapless host. Raising `IRONRAG_WORKER_REPLICAS` or the ingest caps is useful
-only when the host, worker memory limit, database connection budget, and
-provider concurrency budget are raised together.
-
-Each worker keeps its own `IRONRAG_WORKER_MEMORY_LIMIT` budget, so size the
-host for `replicas × worker memory` on top of the database and backend.
-Native extraction retains its page batching, 300-second timeout and process
-admission bounds. Image recognition runs through remote Vision. Helm defaults
-to one worker with request 768 MiB and limit 3 GiB; Compose defaults to 3072 MiB.
-Check scheduler reservations and observed peak RSS with representative documents
-before increasing concurrency. A reduced reservation is not an idle-RSS saving.
-`IRONRAG_DATABASE_MAX_CONNECTIONS` is a deployment-wide app connection budget;
-the runtime divides it across the expected API and worker processes and caps
-each worker's local claim loop to the DB slots it can service. Adding workers
-only increases DB-backed ingest parallelism when that deployment-wide DB budget
-has enough headroom for the larger process count. With the default budget, extra
-workers mostly spread work and memory isolation across processes; query serving
-scales with the backend, not the worker count.
-
-The 16-connection per-process cap is gone: `IRONRAG_DATABASE_MAX_CONNECTIONS`
-is divided across API+worker replicas and that quotient is the process budget.
-Outermost retrieval turns also pass a bounded admission semaphore
-(`IRONRAG_QUERY_TURN_MAX_CONCURRENT` default 32, queue 80, 15s wait). A burst
-that exceeds the queue is rejected with retryable HTTP 503
-`query_admission_rejected` instead of waiting until the 180s turn budget or
-exhausting the SQLx pool. Matching-terms retrieval uses `pg_trgm` expression
-indexes on `lower(normalized_text)`, `lower(content_text)`, and
-`lower(coalesce(window_text, ''))`. The candidate join is a `UNION` of
-per-column `LIKE` arms driven from bound `'%term%'` patterns; do not fold
-those arms into one `OR` and then join requested revisions first — that plan
-ignores `gin_trgm` and seq-filters every chunk in the revision set. Do not
-reintroduce a `simple` tsquery prefilter, which misses substring matches
-inside URL/`key=value` lexemes.
-
-Bundled Postgres defaults stay conservative for a 1 GiB container:
-`max_connections=100`, `shared_buffers=128MB`, `work_mem=4MB`. Raise the
-container memory limit before raising `shared_buffers` or `work_mem`.
-
-### Sizing Postgres memory to your hardware
-
-Scale the three compose variables together from the database container's
-memory limit (`IRONRAG_DB_MEMORY_LIMIT`):
-
-| DB container limit | `IRONRAG_POSTGRES_SHARED_BUFFERS` | `IRONRAG_POSTGRES_WORK_MEM` | `IRONRAG_POSTGRES_SHM_SIZE` |
-| --- | --- | --- | --- |
-| 1 GiB (default) | 128MB | 4MB | 256mb |
-| 4 GiB | 1GB | 8MB | 1g |
-| 6 GiB | 3GB | 12MB | 2g |
-| 12 GiB | 6GB | 16MB | 2g |
-| 24 GiB+ | 8–12GB | 32MB | 4g |
-
-The rules behind the table:
-
-- **`shared_buffers` ≈ 40–50 % of the container limit.** The rest of the
-  cgroup holds each backend's private memory and the kernel page cache for
-  reads that miss the buffer pool. Page cache is charged to the container's
-  cgroup too; reclaimability does not guarantee enough headroom for concurrent
-  private allocations.
-- **`work_mem` is charged per sort/hash node per backend**, so it multiplies
-  by concurrency in a way `shared_buffers` does not. At
-  `max_connections=300`, 32 MB puts the worst case far past a 6 GiB
-  container; prefer growing `shared_buffers` first.
-- **`shm_size` sizes `/dev/shm`**, which holds dynamic shared memory for
-  parallel queries — its demand follows `work_mem` × parallel workers, not
-  `shared_buffers`. 2 GiB is ample for the defaults; raise it if parallel
-  aggregates start failing with `could not resize shared memory segment`.
-- Whatever you raise, verify the effective values from inside the server —
-  these settings arrive on the postmaster command line, so `ALTER SYSTEM`
-  cannot change them and `pg_settings.source` says `command line`:
-
-  ```sql
-  select name, setting, source from pg_settings
-  where name in ('shared_buffers', 'work_mem', 'max_connections');
-  ```
-
-The goal of all of it is the cache hit ratio (query above): on a stage node
-whose corpus dwarfed its memory, moving `shared_buffers` from 1 GB to 3 GB and
-tuning the async-I/O settings below carried a 100-concurrent-turn benchmark
-from 34 to 52 completions inside the same admission limits. Prefer a larger
-`shared_buffers` over a larger `work_mem` once concurrency is high. At `max_connections=300`, a 32 MB `work_mem` puts
-the worst case far past a 6 GiB container.
-
-### Concurrent query serving is bound by disk reads, not CPU
-
-Once the corpus no longer fits in `shared_buffers`, retrieval latency under
-concurrency is dominated by physical reads, and the symptom is misleading: the
-**application** looks idle. On a stage node serving 100 concurrent turns the
-backend used 0.18 of 8 cores while Postgres accumulated ~2300 s of statement
-time — it was blocked on the disk, not computing. CPU utilisation cannot
-distinguish "waiting on the network" from "waiting on a read"; compare
-accumulated statement time against provider call time before concluding a
-workload is provider-bound.
-
-Check the cache hit ratio before tuning anything else:
-
-```sql
-select round(100.0 * sum(heap_blks_hit)
-             / nullif(sum(heap_blks_hit + heap_blks_read), 0), 1) as hit_pct
-from pg_statio_user_tables;
-```
-
-Below ~95 % means the working set does not fit and every query pays disk
-latency. Raising `shared_buffers` narrows the gap but cannot close it when the
-database is tens of times larger than the container.
-
-### PostgreSQL 19 asynchronous I/O
-
-Asynchronous reads help IronRAG's trigram and full-text bitmap heap scans.
-With `io_method=worker`, PostgreSQL 19 grows the I/O worker pool on demand
-between `io_min_workers=2` and `io_max_workers=8` by default. The old
-`io_workers` setting was removed; do not copy it when migrating from 18.
-
-| Setting | Default | Suggested for a disk-bound node | Why |
-| --- | --- | --- | --- |
-| `io_min_workers` / `io_max_workers` | 2 / 8 | Keep the defaults until measurements show a bottleneck | The pool already grows as concurrent reads require more workers. |
-| `effective_io_concurrency` | 16 | 256 (SSD/NVMe) | Read-ahead depth for bitmap heap scans. |
-| `maintenance_io_concurrency` | 16 | 64 | Same, for vacuum and index builds. |
-| `random_page_cost` | 4.0 | 1.1 (SSD/NVMe) | The 4.0 default encodes seek time on **rotating** disks and pushes the planner away from index scans. Confirm the device first: `lsblk -d -o NAME,ROTA` (`ROTA=0` is solid state). |
-| `track_io_timing` | off | on | Without it `pg_stat_io` and `EXPLAIN (BUFFERS)` cannot attribute read time. |
-
-`io_method=io_uring` differs from `worker`, but **Docker's default
-seccomp profile blocks the io_uring syscalls**: Postgres refuses to start with
-`could not setup io_uring queue: Operation not permitted`. Using it requires a
-custom seccomp profile on the container, which is a deliberate security
-decision. The `worker` pool needs no such exemption.
-
-Recovering from a failed `io_method` is awkward, because the server will not
-start to accept an `ALTER SYSTEM` that undoes it. Edit
-`postgresql.auto.conf` in the data volume directly while the container is down.
-
-### Expression indexes lose their statistics on REINDEX
-
-An index built on an expression carries its own statistics, and the planner has
-nothing else to estimate that expression's selectivity with. `REINDEX INDEX
-CONCURRENTLY` builds a *new* index and swaps it in, so those statistics are
-gone until the next `ANALYZE` — autovacuum may not come for hours, and the
-window is silent.
-
-Measured on a stage node, one `LIKE ANY(...)` over a concatenated-text trigram
-index with no expression statistics: the planner estimated **140 rows** where
-the scan returned **47 724**, a 341x underestimate that propagates into every
-join above it. A plain `ANALYZE` on the table brought the estimate to 10 676 —
-still low, but within a factor the planner can work with.
-
-```sql
--- expression indexes whose statistics are missing
-select t.relname as table, c.relname as index
-from pg_class c
-join pg_index i on i.indexrelid = c.oid
-join pg_class t on t.oid = i.indrelid
-where i.indexprs is not null
-  and not exists (select 1 from pg_stats s where s.tablename = c.relname);
-```
-
-Always follow a `REINDEX` of an expression index with `ANALYZE` on its table.
-
-Note that `reltuples` on a GIN index is not a reliable health signal: values
-far above the table's row count are normal for indexes over large concatenated
-expressions, and reindexing may raise the number rather than lower it. Judge
-these indexes by the planner's row estimates, not by `reltuples`.
-
-## Compose deployment variants
-
-All variants live in the single `docker-compose.yml`, selected by env and one
-profile (see the file header for the full list):
-
-```bash
-# With S3-compatible storage (bundled s4core), via the `s4` profile
-COMPOSE_PROFILES=s4 \
-  IRONRAG_CONTENT_STORAGE_PROVIDER=s3 \
-  IRONRAG_DEPENDENCY_OBJECT_STORAGE_MODE=bundled \
-  IRONRAG_CONTENT_STORAGE_TOPOLOGY=shared_cluster \
-  docker compose up -d
-
-# Local source build. IRONRAG_VERSION is the build identity
-# baked into the image and reported by /v1/version; the build fails without it
-# instead of shipping a placeholder. `make docker-local-build` derives it from
-# git automatically.
-IRONRAG_VERSION=$(git describe --always --abbrev=40 --dirty --match '') \
-  IRONRAG_BACKEND_IMAGE=ironrag-backend:local \
-  IRONRAG_FRONTEND_IMAGE=ironrag-frontend:local \
-  docker compose build backend frontend
-IRONRAG_BACKEND_IMAGE=ironrag-backend:local \
-  IRONRAG_FRONTEND_IMAGE=ironrag-frontend:local \
-  docker compose up -d
-```
-
-### Helm (Kubernetes)
-
-```bash
-helm upgrade --install ironrag charts/ironrag \
-  --namespace ironrag --create-namespace \
-  --set-string app.providerSecrets.provider_alpha="${PROVIDER_API_KEY}" \
-  --wait --timeout 20m
-```
-
-By default the chart deploys the API, worker, and web images with the
-`v<appVersion>` image tag derived from `Chart.appVersion`. Override
-`api.image.tag`, `worker.image.tag`, and `web.image.tag` only when pinning a
-different published image. Bundled PostgreSQL and Redis use the same image
-versions as [Docker Compose](../../docker-compose.yml).
-
-See also: [AI bindings](./AI-BINDINGS.md) (embedding dimension changes),
-[Install](./INSTALL.md), [Helm chart](../../charts/ironrag/values.yaml).
+An approximate search that returns too few results can retry with an exact
+search on small sets. The last setting caps eligibility by manifest row count;
+`0` disables the retry. Compare recall, latency and memory together.

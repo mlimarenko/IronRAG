@@ -5,13 +5,16 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict, Unpack
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
-from sdk_dependent_fixtures import RevisionRequest, revision_request_identity
+from sdk_dependent_fixtures import RevisionRequest, revision_operation, revision_request_identity
+from test_sdk_orchestrator import FakeIronRag
 
 from ironrag_connector.ironrag import (
     DocumentResource,
+    IronRagAdmissionContentionError,
     IronRagConflictError,
     IronRagNotFoundError,
     OperationHandle,
@@ -33,7 +36,11 @@ from ironrag_connector.routing import (
 )
 from ironrag_connector.sources.youtrack.adapter import YouTrackAdapter
 from ironrag_connector.sources.youtrack.config import YouTrackSettings
-from ironrag_connector.sources.youtrack.youtrack import YouTrackError, YouTrackNotFoundError
+from ironrag_connector.sources.youtrack.youtrack import (
+    YouTrackError,
+    YouTrackNotFoundError,
+    YouTrackPaginationError,
+)
 from ironrag_connector.state import StateStore
 from ironrag_connector.sync import SyncManager
 
@@ -154,6 +161,7 @@ class MutableYouTrack:
             if declared != len(self.issue_comments.get(issue_id, [])):
                 raise AssertionError("synthetic issue commentsCount must match issue_comments")
         self.fetch_count = 0
+        self.issue_fetches: list[str] = []
 
     def set_issue_comments(self, issue_id: str, comments: list[dict[str, Any]]) -> None:
         if issue_id not in self.issues:
@@ -188,6 +196,7 @@ class MutableYouTrack:
 
     async def get_issue(self, issue_id: str) -> dict[str, Any]:
         self.fetch_count += 1
+        self.issue_fetches.append(issue_id)
         if issue_id not in self.issues:
             raise YouTrackNotFoundError(issue_id)
         return deepcopy(self.issues[issue_id])
@@ -219,8 +228,24 @@ class FailingEnumerationYouTrack(MutableYouTrack):
     async def list_articles(self) -> AsyncIterator[dict[str, Any]]:
         for index, article_id in enumerate(sorted(self.articles)):
             if index == 1:
-                raise YouTrackError("synthetic second-page failure")
+                raise YouTrackPaginationError("private second-page details")
             yield deepcopy(self.articles[article_id])
+
+
+class InterruptingYouTrack(MutableYouTrack):
+    """Stop the issue walk at one item's related expansion, like a crash."""
+
+    def __init__(self, *args: Any, stop_at: str, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._stop_at = stop_at
+        self._stopped = False
+
+    async def list_issue_comments(self, issue_id: str) -> AsyncIterator[dict[str, Any]]:
+        if issue_id == self._stop_at and not self._stopped:
+            self._stopped = True
+            raise YouTrackError("synthetic sweep interruption")
+        async for comment in super().list_issue_comments(issue_id):
+            yield comment
 
 
 class _CreateDocumentRequest(TypedDict):
@@ -267,6 +292,7 @@ class MemoryIronRag:
         self.documents: dict[str, dict[str, Any]] = {}
         self.deleted_ids: list[str] = []
         self.revision_counts: dict[str, int] = {}
+        self.revision_requests = 0
         self._operations: dict[UUID, OperationStatus] = {}
         self.intents: dict[str, VisibilityIntentReceipt] = {}
         self.intent_bodies: dict[str, tuple[UUID, VisibilityIntentRequest]] = {}
@@ -400,6 +426,7 @@ class MemoryIronRag:
         document_id: UUID | str,
         **request: Unpack[RevisionRequest],
     ) -> OperationHandle:
+        self.revision_requests += 1
         target = str(document_id)
         body = revision_request_identity(document_id, request)
         idempotency_key = request["idempotency_key"]
@@ -429,10 +456,14 @@ class MemoryIronRag:
                         "document_id": UUID(target),
                         "result_revision_id": uuid4(),
                         "mutation_item_id": uuid4(),
+                        "mutation_id": uuid4(),
                         "result_checksum": "sha256:"
                         + hashlib.sha256(file_bytes or b"").hexdigest(),
                         "request_fingerprint": "opaque-payload-fingerprint",
                     }
+                )
+                self._operations[handle.operation_id] = revision_operation(
+                    self._operations[handle.operation_id], handle, request
                 )
                 document.update(
                     title=request.get("title"),
@@ -520,7 +551,7 @@ async def test_memory_visibility_replay_checks_complete_body(changed: str) -> No
 def _manager(
     tmp_path: Path,
     vendor: MutableYouTrack,
-    ironrag: MemoryIronRag,
+    ironrag: MemoryIronRag | FakeIronRag,
     *,
     on_missing: DeleteAction = DeleteAction.DELETE,
 ) -> SyncManager:
@@ -576,13 +607,15 @@ async def test_create_noop_restart_update_clear_and_delete_lifecycle(tmp_path: P
     initial_fetches = vendor.fetch_count
 
     unchanged = await manager.run_once(reason="unchanged")
-    assert (unchanged.noop_unchanged, unchanged.created, unchanged.replaced) == (0, 0, 2)
+    assert (unchanged.noop_unchanged, unchanged.created, unchanged.replaced) == (2, 0, 0)
     assert vendor.fetch_count > initial_fetches
 
+    before_restart = vendor.fetch_count
     restarted = _manager(tmp_path, vendor, ironrag)
     after_restart = await restarted.run_once(reason="restart")
     assert after_restart.noop_unchanged == 2
-    assert vendor.fetch_count > initial_fetches
+    assert vendor.fetch_count > before_restart
+    assert set(ironrag.revision_counts.values()) == {1}
 
     vendor.articles["226-0"].update(summary="First renamed", content="Updated body", updated=2000)
     updated = await restarted.run_once(reason="update")
@@ -618,14 +651,107 @@ async def test_partial_enumeration_never_reaps_unseen_documents(tmp_path: Path) 
     assert (await healthy.run_once(reason="seed")).created == 2
 
     failing = _manager(tmp_path, FailingEnumerationYouTrack([first, second]), ironrag)
-    report = await failing.run_once(reason="partial")
+    with patch("ironrag_connector.sync.log") as logger:
+        report = await failing.run_once(reason="partial")
 
+    logger.error.assert_called_once()
+    event = logger.error.call_args
+    assert event.args == ("sync.enumeration_error",)
+    assert event.kwargs["error_type"] == "YouTrackPaginationError"
+    assert "private second-page details" not in str(event)
+    assert report.census_complete is False
     assert report.errors == 1
     assert report.reaped == 0
     assert set(ironrag.documents) == {
         "youtrack:article:226-0",
         "youtrack:article:226-1",
     }
+
+
+@pytest.mark.asyncio
+async def test_interrupted_issue_walk_resumes_with_unprocessed_issues_first(
+    tmp_path: Path,
+) -> None:
+    issues = [
+        _issue("3-0", "DOCS-1", "First", "Body", 1000),
+        _issue("3-1", "DOCS-2", "Second", "Body", 1000),
+        _issue("3-2", "DOCS-3", "Third", "Body", 1000),
+        _issue("3-3", "DOCS-4", "Fourth", "Body", 1000),
+    ]
+    ironrag = MemoryIronRag()
+    seeded = await _manager(tmp_path, MutableYouTrack([], issues=issues), ironrag).run_once(
+        reason="seed"
+    )
+    assert (seeded.created, seeded.errors) == (4, 0)
+    before = ironrag.revision_counts.copy()
+    seeded_documents = set(ironrag.documents)
+
+    interrupted = await _manager(
+        tmp_path,
+        InterruptingYouTrack([], issues=issues, stop_at="3-2"),
+        ironrag,
+    ).run_once(reason="interrupted")
+
+    assert interrupted.census_complete is False
+    assert (interrupted.items_seen, interrupted.noop_unchanged) == (2, 2)
+    assert (interrupted.reaped, ironrag.deleted_ids) == (0, [])
+    assert set(ironrag.documents) == seeded_documents
+
+    restarted = MutableYouTrack([], issues=issues)
+    resumed = await _manager(tmp_path, restarted, ironrag).run_once(reason="resume")
+
+    assert restarted.issue_fetches == ["3-2", "3-3", "3-0", "3-1"]
+    assert resumed.census_complete is True
+    assert (resumed.items_seen, resumed.created, resumed.errors) == (4, 0, 0)
+    assert (resumed.replaced, resumed.noop_unchanged, resumed.reaped) == (0, 4, 0)
+    assert ironrag.revision_counts == before
+    assert set(ironrag.documents) == seeded_documents
+    assert ironrag.deleted_ids == []
+
+
+@pytest.mark.asyncio
+async def test_issue_move_interrupted_after_retiring_the_old_copy(tmp_path: Path) -> None:
+    issues = [_issue(f"3-{n}", f"DOCS-{n + 1}", f"Issue {n}", "Body", 1000) for n in range(3)]
+    ironrag = FakeIronRag()
+    initial = _manager(tmp_path, MutableYouTrack([], issues=issues[:1]), ironrag)
+    assert (await initial.run_once(reason="seed")).created == 1
+
+    key = "youtrack:issue:3-1"
+    old = await ironrag.create_document(uuid4(), external_key=key, file_bytes=b"old")
+    state = StateStore(tmp_path / "state.sqlite")
+    state.record_document_location(
+        kind="issue",
+        item_id="3-1",
+        external_key=key,
+        ironrag_library_id=str(old.library_id),
+        ironrag_document_id=str(old.id),
+    )
+    state.close()
+    blocked = IronRagAdmissionContentionError(
+        ProblemDetails(
+            type="urn:ironrag:error:database_contention",
+            title="Unavailable",
+            status=503,
+            code="database_contention",
+            detail="Admission timed out",
+        )
+    )
+    with patch.object(ironrag, "create_document", side_effect=blocked):
+        manager = _manager(tmp_path, MutableYouTrack([], issues=issues[:2]), ironrag)
+        assert (await manager.run_once(reason="move")).errors == 1
+    retired = ironrag.documents[old.library_id, key]
+    assert retired.readable_revision_id is None
+    assert retired.visibility_intent_id is not None
+    assert await ironrag.find_document(LIBRARY_ID, key) is None
+
+    vendor = MutableYouTrack([], issues=issues)
+    resumed = await _manager(tmp_path, vendor, ironrag).run_once(reason="resume")
+    assert vendor.issue_fetches == ["3-2", "3-1", "3-0"]
+    assert (resumed.created, resumed.noop_unchanged, resumed.errors) == (2, 1, 0)
+    assert resumed.census_complete
+    assert ironrag.documents[LIBRARY_ID, key].readable_revision_id is not None
+    assert ironrag.documents[old.library_id, key] == retired
+    assert not ironrag.deletes
 
 
 @pytest.mark.asyncio
@@ -654,6 +780,7 @@ async def test_issue_comment_create_edit_delete_and_restart_lifecycle(tmp_path: 
     stable = await manager.run_once(reason="comment-create-stable")
     assert (stable.noop_unchanged, stable.replaced, stable.errors) == (1, 0, 0)
     assert ironrag.revision_counts[external_key] == 2
+    assert ironrag.revision_requests == 1
 
     vendor.set_issue_comments(
         "3-0", [_comment("7-1", "VISIBLE-COMMENT-BETA", created=1100, updated=1200)]
@@ -680,6 +807,7 @@ async def test_issue_comment_create_edit_delete_and_restart_lifecycle(tmp_path: 
     assert (after_restart.noop_unchanged, after_restart.replaced, after_restart.errors) == (1, 0, 0)
     assert ironrag.documents[external_key]["id"] == document_id
     assert ironrag.revision_counts[external_key] == 4
+    assert ironrag.revision_requests == 3
 
 
 @pytest.mark.asyncio

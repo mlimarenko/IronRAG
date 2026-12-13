@@ -1,6 +1,11 @@
 use super::*;
 
-use crate::domains::billing::CostCoverageStatus;
+use crate::{
+    domains::billing::{
+        KNOWLEDGE_SEARCH_EMBEDDING_CALL_KIND, MCP_SOURCE_IMAGE_DESCRIPTION_CALL_KIND,
+    },
+    infra::repositories::billing_repository::PROVIDER_CALL_BILLING_SQL,
+};
 
 /// Provider-call accounting for one document, attempt, or pipeline stage.
 ///
@@ -15,10 +20,9 @@ pub(super) struct PipelineCallCounts {
     /// Calls whose call state is `completed`. A completed call may still report
     /// no usage or no price; those are counted as unpriced below.
     pub(super) provider_call_count: i64,
-    /// Completed calls that recorded at least one charge.
+    /// Completed calls with all required usage and applicable charges.
     pub(super) priced_provider_call_count: i64,
-    /// Calls whose liability no charge proves: completed calls without a price
-    /// plus every call that never completed.
+    /// Partially priced, unpriced and unresolved calls, counted once each.
     pub(super) unpriced_provider_call_count: i64,
     /// Reservations terminated as `failed` or `canceled`. The state proves no
     /// settled usage, not that nothing was dispatched or billed: a failure can
@@ -41,45 +45,12 @@ impl PipelineCallCounts {
         }
     }
 
-    /// No provider call was recorded for this scope at all.
-    pub(super) const fn is_empty(&self) -> bool {
-        self.provider_call_count == 0 && self.unpriced_provider_call_count == 0
-    }
-
     fn merge(&mut self, other: Self) {
         self.provider_call_count += other.provider_call_count;
         self.priced_provider_call_count += other.priced_provider_call_count;
         self.unpriced_provider_call_count += other.unpriced_provider_call_count;
         self.failed_provider_call_count += other.failed_provider_call_count;
         self.unsettled_provider_call_count += other.unsettled_provider_call_count;
-    }
-
-    /// Cost measured by the provider-call ledger, or `None` when nothing in
-    /// scope carries a price.
-    ///
-    /// A scope with no recorded provider call is not zero either: the ledger
-    /// never observed that there was nothing to pay for, so an absent
-    /// measurement stays absent. `Some(Decimal::ZERO)` is only returned for
-    /// calls the price catalog actually priced at zero.
-    pub(super) fn measured_cost(&self, charged: Decimal) -> Option<Decimal> {
-        if self.priced_provider_call_count > 0 { Some(charged) } else { None }
-    }
-
-    /// Pricing completeness of the scope, or `None` when the ledger recorded no
-    /// provider call for it. Claiming `complete` there would assert a measured
-    /// zero this ledger never observed.
-    ///
-    /// The two counts are disjoint observations, so the denominator is their
-    /// sum: a priced call plus an unresolved reservation is `partial`, not
-    /// `unknown`. Passing the completed count as the denominator mixed the two.
-    pub(super) fn coverage(&self) -> Option<CostCoverageStatus> {
-        if self.is_empty() {
-            return None;
-        }
-        Some(CostCoverageStatus::from_call_counts(
-            self.priced_provider_call_count + self.unpriced_provider_call_count,
-            self.unpriced_provider_call_count,
-        ))
     }
 
     /// Status of a stage the ledger materializes because no stage event row
@@ -143,9 +114,9 @@ pub(super) struct PipelineBillingRow {
     pub(super) attempt_id: Option<Uuid>,
     pub(super) call_kind: String,
     pub(super) stage_cost: Decimal,
-    /// Currency of this group's charges; absent when every call in the group
-    /// is unpriced. Never defaulted to a currency the ledger did not read.
+    /// Currency of the recorded charges, including partial ones.
     pub(super) currency_code: Option<String>,
+    pub(super) mixed_currency: bool,
     pub(super) provider_kind: Option<String>,
     pub(super) model_name: Option<String>,
     pub(super) stage_started_at: Option<DateTime<Utc>>,
@@ -164,55 +135,61 @@ pub(super) async fn load_pipeline_billing(
     // One row per provider call: the charge aggregate is a lateral so a call
     // with several usage rows cannot fan the cost or the call count out. The
     // call state is carried through so settled calls stay distinguishable from
-    // reservations that never completed.
-    let rows = sqlx::query_as::<_, PipelineBillingRow>(
-        "WITH attributed_provider_call AS (
+    // reservations that never completed. The document's execution keys are
+    // resolved first: filtering the joined rows by document instead made the
+    // planner scan every billing and extraction table for each document read.
+    let rows = sqlx::query_as::<_, PipelineBillingRow>(sqlx::AssertSqlSafe(format!(
+        "WITH document_execution AS (
+             SELECT 'ingest_attempt'::billing_owning_execution_kind AS owning_execution_kind,
+                    ingest_attempt.id AS owning_execution_id
+               FROM ingest_attempt
+               JOIN ingest_job ON ingest_job.id = ingest_attempt.job_id
+              WHERE ingest_job.knowledge_document_id = $3
+             UNION
+             SELECT 'graph_extraction_attempt'::billing_owning_execution_kind,
+                    graph_extraction.id
+               FROM runtime_graph_extraction graph_extraction
+              WHERE graph_extraction.document_id = $3
+             UNION
+             SELECT execution_cost.owning_execution_kind,
+                    execution_cost.owning_execution_id
+               FROM billing_execution_cost execution_cost
+              WHERE execution_cost.knowledge_document_id = $3
+         ),
+         attributed_provider_call AS (
              SELECT
                 COALESCE(ingest_attempt.id, graph_attempt.id) AS attempt_id,
-                bpc.id,
                 bpc.call_kind,
                 bpc.call_state::text AS call_state,
                 apc.provider_kind,
                 amc.model_name,
                 bpc.started_at,
                 bpc.completed_at,
-                charges.charged_currency AS currency_code,
-                COALESCE(charges.charged_total, 0) AS charged_total,
-                COALESCE(charges.charge_count, 0) AS charge_count
+                charges.currency_code,
+                charges.max_currency_code,
+                charges.charged_total,
+                charges.fully_priced
              FROM billing_provider_call bpc
-                 LEFT JOIN billing_execution_cost execution_cost
-                    ON execution_cost.owning_execution_kind = bpc.owning_execution_kind
-                   AND execution_cost.owning_execution_id = bpc.owning_execution_id
-                   AND execution_cost.knowledge_document_id = $1
+                 JOIN document_execution
+                    ON document_execution.owning_execution_kind = bpc.owning_execution_kind
+                   AND document_execution.owning_execution_id = bpc.owning_execution_id
                  LEFT JOIN ingest_attempt
                     ON bpc.owning_execution_kind = 'ingest_attempt'
                    AND ingest_attempt.id = bpc.owning_execution_id
-                 LEFT JOIN ingest_job
-                    ON ingest_job.id = ingest_attempt.job_id
                  LEFT JOIN runtime_graph_extraction graph_extraction
                     ON bpc.owning_execution_kind = 'graph_extraction_attempt'
                    AND graph_extraction.id = bpc.owning_execution_id
                  LEFT JOIN ingest_attempt graph_attempt
                     ON graph_attempt.id::text =
-                       graph_extraction.raw_output_json #>> '{lifecycle,activated_by_attempt_id}'
+                       graph_extraction.raw_output_json #>> '{{lifecycle,activated_by_attempt_id}}'
                  JOIN ai_provider_catalog apc ON apc.id = bpc.provider_catalog_id
                  JOIN ai_model_catalog amc ON amc.id = bpc.model_catalog_id
-                 LEFT JOIN LATERAL (
-                     SELECT
-                        min(charge.currency_code) AS charged_currency,
-                        sum(charge.total_price) AS charged_total,
-                        count(*)::bigint AS charge_count
-                     FROM billing_usage usage
-                     JOIN billing_charge charge ON charge.usage_id = usage.id
-                     WHERE usage.provider_call_id = bpc.id
-                 ) charges ON true
-             WHERE ingest_job.knowledge_document_id = $1
-                OR graph_extraction.document_id = $1
-                OR execution_cost.knowledge_document_id = $1
+                 {PROVIDER_CALL_BILLING_SQL}
          )
          SELECT attributed_provider_call.attempt_id,
                 attributed_provider_call.call_kind,
                 attributed_provider_call.currency_code,
+                bool_or(currency_code IS DISTINCT FROM max_currency_code) AS mixed_currency,
                 COALESCE(SUM(attributed_provider_call.charged_total), 0) AS stage_cost,
                 NULLIF(string_agg(DISTINCT attributed_provider_call.provider_kind, ', ' ORDER BY attributed_provider_call.provider_kind), '') AS provider_kind,
                 NULLIF(string_agg(DISTINCT attributed_provider_call.model_name, ', ' ORDER BY attributed_provider_call.model_name), '') AS model_name,
@@ -222,10 +199,7 @@ pub(super) async fn load_pipeline_billing(
                 COUNT(*) FILTER (
                     WHERE attributed_provider_call.call_state = 'completed'
                 )::bigint AS provider_call_count,
-                COUNT(*) FILTER (
-                    WHERE attributed_provider_call.call_state = 'completed'
-                      AND attributed_provider_call.charge_count > 0
-                )::bigint AS priced_provider_call_count,
+                COUNT(*) FILTER (WHERE fully_priced) AS priced_provider_call_count,
                 COUNT(*) FILTER (
                     WHERE attributed_provider_call.call_state IN ('failed', 'canceled')
                 )::bigint AS failed_provider_call_count,
@@ -236,8 +210,10 @@ pub(super) async fn load_pipeline_billing(
          GROUP BY
              attributed_provider_call.attempt_id,
              attributed_provider_call.call_kind,
-             attributed_provider_call.currency_code",
-    )
+             attributed_provider_call.currency_code"
+    )))
+    .bind(MCP_SOURCE_IMAGE_DESCRIPTION_CALL_KIND)
+    .bind(KNOWLEDGE_SEARCH_EMBEDDING_CALL_KIND)
     .bind(document_id)
     .fetch_all(&state.persistence.postgres)
     .await
@@ -249,24 +225,13 @@ pub(super) async fn load_pipeline_billing(
 pub(super) fn aggregate_pipeline_billing(
     rows: &[PipelineBillingRow],
 ) -> Result<PipelineBilling, ApiError> {
-    // A currency is only reported from a group that actually charged
-    // something. A document whose calls are all unpriced keeps a `None`
-    // currency instead of inventing one.
-    let mut currency: Option<String> = None;
-    for row in rows.iter().filter(|row| row.priced_provider_call_count > 0) {
-        let Some(row_currency) = row.currency_code.as_deref() else {
-            continue;
-        };
-        match currency.as_deref() {
-            None => currency = Some(row_currency.to_string()),
-            Some(existing) if existing == row_currency => {}
-            Some(_) => {
-                return Err(ApiError::Conflict(
-                    "document lifecycle has billing charges in multiple currencies; request per-currency charges"
-                        .to_string(),
-                ));
-            }
-        }
+    let currency = rows.iter().find_map(|row| row.currency_code.clone());
+    if rows.iter().any(|row| {
+        row.mixed_currency || (row.currency_code.is_some() && row.currency_code != currency)
+    }) {
+        return Err(ApiError::Conflict(
+            "document lifecycle has billing charges in multiple currencies; request per-currency charges".to_string(),
+        ));
     }
 
     let mut total = Decimal::ZERO;
@@ -300,7 +265,7 @@ pub(super) fn aggregate_pipeline_billing(
             });
         attempt_total.cost += row.stage_cost;
         attempt_total.call_counts.merge(row_counts);
-        if row_counts.priced_provider_call_count > 0 {
+        if row.currency_code.is_some() {
             attempt_total.currency = row.currency_code.clone();
         }
 
@@ -348,7 +313,7 @@ fn merge_stage_row(
 ) {
     entry.cost += row.stage_cost;
     entry.call_counts.merge(row_counts);
-    if row_counts.priced_provider_call_count > 0 {
+    if row.currency_code.is_some() {
         entry.currency = row.currency_code.clone();
     }
     merge_distinct_csv(&mut entry.provider_kind, row.provider_kind.as_deref());
@@ -399,7 +364,7 @@ fn merge_stage_billing_group(
             .or_insert_with(|| empty_stage_billing(&billing.stage_name));
         entry.cost += billing.cost;
         entry.call_counts.merge(billing.call_counts);
-        if billing.call_counts.priced_provider_call_count > 0 {
+        if billing.currency.is_some() {
             entry.currency = billing.currency.clone();
         }
         merge_distinct_csv(&mut entry.provider_kind, billing.provider_kind.as_deref());
@@ -432,8 +397,8 @@ pub(super) fn merge_billing_into_stage_events(
     let fallback_started_at = attempt.started_at.unwrap_or(attempt.queue_started_at);
 
     for billing in stage_billing {
-        let measured_cost = billing.call_counts.measured_cost(billing.cost);
-        let coverage = billing.call_counts.coverage();
+        let (measured_cost, currency_code, coverage) =
+            lifecycle_cost_fields(billing.call_counts, billing.cost, billing.currency.as_deref());
 
         if let Some(stage) = attempt.stage_events.iter_mut().find(|s| s.stage == billing.stage_name)
         {
@@ -442,7 +407,7 @@ pub(super) fn merge_billing_into_stage_events(
             // with a coalesced zero.
             if measured_cost.is_some() {
                 stage.estimated_cost = measured_cost;
-                stage.currency_code = billing.currency.clone();
+                stage.currency_code = currency_code;
             }
             if stage.model_name.as_deref().unwrap_or("").is_empty() {
                 stage.model_name = billing.model_name.clone();
@@ -479,7 +444,7 @@ pub(super) fn merge_billing_into_stage_events(
             completion_tokens: None,
             total_tokens: None,
             estimated_cost: measured_cost,
-            currency_code: billing.currency.clone(),
+            currency_code,
             reused_chunks: None,
             reused_entities: None,
             reused_relations: None,

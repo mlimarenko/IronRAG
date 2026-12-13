@@ -238,18 +238,24 @@ export function resolveBindingForPurpose({
   workspaceBindings: AIBinding[]
 }): BindingResolution {
   const localBinding = bindingsForScope.find((entry) => entry.purpose === purpose) ?? null
-  if (localBinding) {
+  if (localBinding?.state === 'active') {
     return { localBinding, effectiveBinding: localBinding, sourceKind: selectedScope }
   }
   if (selectedScope === 'library') {
-    const workspaceBinding = workspaceBindings.find((entry) => entry.purpose === purpose) ?? null
+    const workspaceBinding =
+      workspaceBindings.find((entry) => entry.purpose === purpose && entry.state === 'active') ??
+      null
     if (workspaceBinding) {
-      return { localBinding: null, effectiveBinding: workspaceBinding, sourceKind: 'workspace' }
+      return { localBinding, effectiveBinding: workspaceBinding, sourceKind: 'workspace' }
     }
   }
-  const instanceBinding = instanceBindings.find((entry) => entry.purpose === purpose) ?? null
+  const instanceBinding =
+    selectedScope === 'instance'
+      ? null
+      : (instanceBindings.find((entry) => entry.purpose === purpose && entry.state === 'active') ??
+        null)
   return {
-    localBinding: null,
+    localBinding,
     effectiveBinding: instanceBinding,
     sourceKind: instanceBinding ? 'instance' : null,
   }

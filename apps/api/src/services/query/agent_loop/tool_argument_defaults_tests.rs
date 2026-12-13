@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn read_windows_are_bounded_without_modifying_a_pinned_continuation() {
+    let active = "workspace/library";
+    let mut first = serde_json::json!({"length": AGENT_READ_WINDOW_CHARS + 1});
+    apply_agent_tool_argument_defaults(READ_DOCUMENT_TOOL_NAME, &mut first, "Q", 5, active, &[]);
+    assert_eq!(first["length"], AGENT_READ_WINDOW_CHARS);
+    let pin = Uuid::from_u128(4);
+    let mut next = serde_json::json!({"continuationToken": "opaque", "expectedRevisionId": pin});
+    let original = next.clone();
+    apply_agent_tool_argument_defaults(READ_DOCUMENT_TOOL_NAME, &mut next, "Q", 5, active, &[]);
+    assert_eq!(next, original);
+}
+
+#[test]
 fn ui_agent_raises_contextual_grounded_answer_tool_top_k_floor() {
     let mut arguments = serde_json::json!({
         "library": "workspace-a/library-b",

@@ -7,7 +7,7 @@ use crate::{
     domains::ops::{ASYNC_OP_STATUS_READY, MUTATION_KIND_DELETE},
     infra::repositories::{
         admission_repository::{
-            self, AdmissionError, ContentAdmissionRequest, ContentAdmissionTarget,
+            self, AdmissionError, AdmissionSource, ContentAdmissionRequest, ContentAdmissionTarget,
         },
         content_mutation_repository::{self, NewContentMutationItem},
         content_revision_repository, ingest_repository,
@@ -24,9 +24,10 @@ mod records;
 mod tests;
 
 use admission::{
-    delete_mutation_item_is_reusable, delete_mutation_request_identity, map_atomic_admission_error,
+    delete_mutation_item_is_reusable, delete_mutation_request_identity,
     validate_delete_mutation_item_collection,
 };
+pub(super) use admission::{map_admission_database_error, map_atomic_admission_error};
 
 /// Default priority for content-mutation ingest jobs.
 const DEFAULT_JOB_PRIORITY: i32 = 100;
@@ -100,25 +101,13 @@ impl ContentService {
             priority: DEFAULT_JOB_PRIORITY,
             enrichment_scope: command.enrichment_scope,
         };
-        let outcome = match staged_bytes {
-            Some(bytes) => {
-                admission_repository::admit_staged_upload_with_failpoint(
-                    &state.persistence.postgres,
-                    &request,
-                    bytes,
-                    None,
-                )
-                .await
-            }
-            None => {
-                admission_repository::admit_content_with_failpoint(
-                    &state.persistence.postgres,
-                    &request,
-                    None,
-                )
-                .await
-            }
-        }
+        let outcome = admission_repository::admit_content_request(
+            &state.persistence.postgres,
+            &request,
+            staged_bytes.map_or(AdmissionSource::Direct, AdmissionSource::StagedUpload),
+            None,
+        )
+        .await
         .map_err(map_atomic_admission_error)?;
         let replayed = matches!(outcome, admission_repository::AdmissionOutcome::Replayed(_));
         let bundle = outcome.into_bundle();
@@ -143,7 +132,7 @@ impl ContentService {
                 command.document_id,
             )
             .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+            .map_err(map_admission_database_error)?;
             let result = self.admit_delete_mutation(state, &command).await;
             let release_result = content_mutation_repository::release_content_document_lock(
                 document_lock,
@@ -159,6 +148,15 @@ impl ContentService {
             };
         }
 
+        self.admit_revision_mutation(state, command, AdmissionSource::Direct).await
+    }
+
+    pub(crate) async fn admit_revision_mutation(
+        &self,
+        state: &AppState,
+        command: AdmitMutationCommand,
+        source: AdmissionSource<'_>,
+    ) -> Result<ContentMutationAdmission, ApiError> {
         let revision = command.revision.ok_or_else(|| {
             ApiError::BadRequest(
                 "revision metadata is required for non-delete document mutations".to_string(),
@@ -178,9 +176,10 @@ impl ContentService {
             priority: DEFAULT_JOB_PRIORITY,
             enrichment_scope: command.enrichment_scope,
         };
-        let outcome = admission_repository::admit_content_with_failpoint(
+        let outcome = admission_repository::admit_content_request(
             &state.persistence.postgres,
             &request,
+            source,
             None,
         )
         .await

@@ -154,6 +154,7 @@ async fn view_document_image_inner(
         POLICY_MCP_MEMORY_READ,
     )
     .await?;
+    context.check_document_scope(document.id, document.workspace_id, document.library_id)?;
 
     // Enforce the same typed Agent-purpose eligibility used by tool listing.
     if !agent_binding_supports_vision(context.state, document.library_id).await? {

@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{sync::broadcast, time};
 use uuid::Uuid;
 
@@ -19,7 +18,7 @@ use ironrag_backend::{
     shared::web::ingest::WebIngestUrlFilter,
 };
 
-use crate::ingest_ai_fixture;
+use crate::{ingest_ai_fixture, temp_postgres_database::TempPostgresDatabase};
 
 #[allow(
     dead_code,
@@ -31,56 +30,6 @@ pub(crate) fn assert_outside_boundary_page_excluded(pages: &[WebDiscoveredPage])
             && page.candidate_state == "excluded"
             && page.classification_reason.as_deref() == Some("outside_boundary_policy")
     }));
-}
-
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base_database_url: &str, prefix: &str) -> Result<Self> {
-        let admin_url = replace_database_name(base_database_url, "postgres")?;
-        let database_name = format!("{prefix}_{}", Uuid::now_v7().simple());
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .with_context(|| format!("failed to connect admin postgres for {prefix}"))?;
-
-        terminate_database_connections(&admin_pool, &database_name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop stale database {database_name}"))?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("create database \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to create database {database_name}"))?;
-        admin_pool.close().await;
-
-        Ok(Self {
-            name: database_name.clone(),
-            admin_url,
-            database_url: replace_database_name(base_database_url, &database_name)?,
-        })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .context("failed to reconnect admin postgres for cleanup")?;
-        terminate_database_connections(&admin_pool, &self.name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop database {}", self.name))?;
-        admin_pool.close().await;
-        Ok(())
-    }
 }
 
 /// One filtered recursive crawl submission: the crawl bounds plus the
@@ -96,7 +45,7 @@ pub(crate) struct FilteredRecursiveCrawlRequest<'a> {
 
 pub(crate) struct WebIngestFixture {
     pub(crate) state: AppState,
-    temp_database: TempDatabase,
+    temp_database: TempPostgresDatabase,
     // Held for the fixture's lifetime: dropping it removes every captured
     // page snapshot.
     _content_storage_root: tempfile::TempDir,
@@ -107,7 +56,8 @@ pub(crate) struct WebIngestFixture {
 impl WebIngestFixture {
     pub(crate) async fn create(prefix: &str) -> Result<Self> {
         let mut settings = Settings::from_env().context("failed to load settings for fixture")?;
-        let temp_database = TempDatabase::create(&settings.database_url, prefix).await?;
+        let temp_database =
+            TempPostgresDatabase::create(&settings.database_url, "web_ingest").await?;
         settings.database_url = temp_database.database_url.clone();
         // Crawling persists a snapshot of every fetched page. The default root
         // is `/var/lib/ironrag/content-storage`, which no test can write, so
@@ -121,15 +71,7 @@ impl WebIngestFixture {
         settings.content_storage_key_prefix.clear();
         settings.content_storage_root = content_storage_root.path().to_string_lossy().into_owned();
 
-        let postgres = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&settings.database_url)
-            .await
-            .context("failed to connect postgres for fixture")?;
-        sqlx::raw_sql(include_str!("../../../migrations/0001_init.sql"))
-            .execute(&postgres)
-            .await
-            .context("failed to apply 0001_init.sql")?;
+        let postgres = temp_database.migrated_pool().await?;
 
         let redis = redis::Client::open(settings.redis_url.clone())
             .context("failed to build redis client")?;
@@ -364,33 +306,4 @@ impl WebIngestFixture {
         self.state.persistence.postgres.close().await;
         self.temp_database.drop().await
     }
-}
-
-fn replace_database_name(database_url: &str, new_database: &str) -> Result<String> {
-    let (without_query, query_suffix) = database_url
-        .split_once('?')
-        .map_or((database_url, None), |(prefix, suffix)| (prefix, Some(suffix)));
-    let slash_index = without_query
-        .rfind('/')
-        .with_context(|| format!("database url is missing database name: {database_url}"))?;
-    let mut rebuilt = format!("{}{new_database}", &without_query[..=slash_index]);
-    if let Some(query) = query_suffix {
-        rebuilt.push('?');
-        rebuilt.push_str(query);
-    }
-    Ok(rebuilt)
-}
-
-async fn terminate_database_connections(postgres: &PgPool, database_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid)
-         from pg_stat_activity
-         where datname = $1
-           and pid <> pg_backend_pid()",
-    )
-    .bind(database_name)
-    .execute(postgres)
-    .await
-    .with_context(|| format!("failed to terminate connections for {database_name}"))?;
-    Ok(())
 }

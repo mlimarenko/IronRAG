@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -50,6 +50,7 @@ const row: AdminLibraryRow = {
   slug: 'manuals',
   displayName: 'Manuals',
   lifecycleState: 'archived',
+  documentCount: 12,
   queuedJobCount: 3,
   includeDocumentHintInMcpAnswers: true,
   workspace: { displayName: 'Alpha', id: 'workspace-1', slug: 'alpha' },
@@ -57,7 +58,7 @@ const row: AdminLibraryRow = {
   costSummary: {
     costCoverage: 'complete',
     currencyCode: 'USD',
-    documentCount: 12,
+    documentCount: 20,
     providerCallCount: 34,
     totalCost: '1.23',
     unpricedProviderCallCount: 0,
@@ -71,6 +72,7 @@ const emptyRow: AdminLibraryRow = {
   slug: 'empty',
   displayName: 'Empty',
   lifecycleState: 'active',
+  documentCount: 0,
   queuedJobCount: 0,
   readiness: { ready: true, missingBindingPurposes: [] },
   costSummary: null,
@@ -231,7 +233,7 @@ describe('libraries grid column filters', () => {
   })
 
   it.each<[LibraryGridColumnId, string | number | boolean | null, string]>([
-    ['documents', null, 'Not available'],
+    ['documents', 0, '0'],
     ['calls', null, 'Not available'],
     ['library', null, '∅'],
     ['readiness', true, 'Ready'],
@@ -243,10 +245,10 @@ describe('libraries grid column filters', () => {
     expect(libraryFacetLabel(columnId, value, t, 'en')).toBe(expected)
   })
 
-  it('maps scalar facet rows into typed options with their exact title', () => {
+  it('keeps scalar facet values distinct from the null bucket', () => {
     expect(
       libraryFacetOptions(
-        'documents',
+        'calls',
         [
           { value: 12, count: 1 },
           { value: null, count: 2 },
@@ -255,7 +257,7 @@ describe('libraries grid column filters', () => {
         'en',
       ),
     ).toEqual([
-      { key: gridFacetKey(12), value: 12, label: '12', title: '12', count: 1 },
+      { key: gridFacetKey(12), value: 12, label: '12', count: 1 },
       { key: gridFacetKey(null), value: null, label: 'Not available', count: 2 },
     ])
   })
@@ -284,11 +286,9 @@ describe('library actions column', () => {
     return libraryActionsColumn({
       t,
       onOpen: vi.fn(async () => undefined),
-      onConfigureAi: vi.fn(),
       onBackup: vi.fn(),
       onRestore: vi.fn(),
-      onDelete: vi.fn(async () => undefined),
-      onDetails: vi.fn(),
+      onDelete: vi.fn(),
       deleting: overrides.deleting ?? false,
       ...overrides,
     })
@@ -296,47 +296,60 @@ describe('library actions column', () => {
 
   it('is the trailing service column and wires every row action', async () => {
     const onOpen = vi.fn(async () => undefined)
-    const onConfigureAi = vi.fn()
     const onBackup = vi.fn()
     const onRestore = vi.fn()
-    const onDelete = vi.fn(async () => undefined)
-    const onDetails = vi.fn()
+    const onDelete = vi.fn()
     const column = libraryActionsColumn({
       t,
       onOpen,
-      onConfigureAi,
       onBackup,
       onRestore,
       onDelete,
-      onDetails,
       deleting: false,
     })
     expect(column.id).toBe('actions')
     expect(column.label).toBe('Actions')
     expect(column.align).toBe('end')
 
-    const { container } = renderCell(<>{column.cell(row)}</>)
+    renderCell(<>{column.cell(row)}</>)
     const user = userEvent.setup()
-    await user.click(screen.getByRole('button', { name: 'Open' }))
-    await user.click(screen.getByRole('button', { name: 'Configure AI' }))
-    await user.click(screen.getByRole('button', { name: 'Backup' }))
+    await user.click(screen.getByRole('button', { name: 'Go to Documents' }))
+    expect(screen.getByRole('link', { name: 'Configure bindings' })).toHaveAttribute(
+      'href',
+      '/admin/ai?scope=library&lib=library-1',
+    )
+    await user.click(screen.getByRole('button', { name: 'Back up' }))
     await user.click(screen.getByRole('button', { name: 'Restore' }))
     await user.click(screen.getByRole('button', { name: 'Delete' }))
-    const buttons = within(container).getAllByRole('button')
-    expect(buttons).toHaveLength(6)
-    await user.click(buttons[5]!)
+    expect(screen.queryByRole('button', { name: 'Details' })).toBeNull()
 
     expect(onOpen).toHaveBeenCalledWith(row)
-    expect(onConfigureAi).toHaveBeenCalledWith(row)
     expect(onBackup).toHaveBeenCalledWith(row)
     expect(onRestore).toHaveBeenCalledWith(row)
     expect(onDelete).toHaveBeenCalledWith(row)
-    expect(onDetails).toHaveBeenCalledWith(row)
   })
 
   it('disables deletion while the library is being removed', () => {
     renderCell(<>{actions({ deleting: true }).cell(row)}</>)
     expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled()
+  })
+
+  it('explains icon actions with one custom hint instead of a native title', async () => {
+    const user = userEvent.setup()
+    const { container } = renderCell(<>{actions().cell(row)}</>)
+    const buttons = within(container).getAllByRole('button')
+    expect(buttons.map((button) => button.getAttribute('title'))).toEqual(buttons.map(() => null))
+
+    await user.tab()
+    await user.tab()
+    const configure = screen.getByRole('link', { name: 'Configure bindings' })
+    expect(configure).not.toHaveAttribute('title')
+    expect(configure).toHaveFocus()
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Configure bindings')
+
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('tooltip')).not.toBeInTheDocument())
+    expect(configure).toHaveFocus()
   })
 })
 
@@ -383,18 +396,18 @@ describe('library grid columns', () => {
     expect(workspace.displayText?.(row)).toBe('Alpha')
   })
 
-  it('formats document and call counts, and states their absence', () => {
+  it('shows current document counts even when the call count is unavailable', () => {
     const documents = columnById('documents')
     expect(documents.value(row)).toBe(12)
     expect(documents.displayText?.(row)).toBe('12')
     const counted = renderCell(<>{documents.cell?.(row)}</>)
     expect(within(counted.container).getByText('12')).toBeVisible()
     counted.unmount()
-    expect(documents.value(emptyRow)).toBeNull()
-    expect(documents.displayText?.(emptyRow)).toBe('Not available')
-    const unknownDocuments = renderCell(<>{documents.cell?.(emptyRow)}</>)
-    expect(within(unknownDocuments.container).getByText('Not available')).toBeVisible()
-    unknownDocuments.unmount()
+    expect(documents.value(emptyRow)).toBe(0)
+    expect(documents.displayText?.(emptyRow)).toBe('0')
+    const empty = renderCell(<>{documents.cell?.(emptyRow)}</>)
+    expect(within(empty.container).getByText('0')).toBeVisible()
+    empty.unmount()
 
     const calls = columnById('calls')
     expect(calls.value(row)).toBe(34)

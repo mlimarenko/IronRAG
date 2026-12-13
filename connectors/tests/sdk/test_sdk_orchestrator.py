@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Unpack
+from unittest.mock import Mock
 from uuid import UUID
 
 import httpx
@@ -19,10 +20,12 @@ from sdk_dependent_fixtures import (
     dependent_ref,
     echo_page,
     first_ref,
+    revision_operation,
     revision_request_identity,
     seed_document,
 )
 from test_sdk_ironrag_client import _client as wire_client
+from test_sdk_ironrag_client import _problem
 
 from ironrag_connector.config import BaseConnectorSettings
 from ironrag_connector.ironrag import (
@@ -35,6 +38,7 @@ from ironrag_connector.ironrag import (
     IronRagMutationTimeoutError,
     IronRagNotFoundError,
     IronRagOperationFailedError,
+    IronRagProblemError,
     IronRagVisibilityConflictError,
     OperationHandle,
     OperationProgress,
@@ -114,7 +118,13 @@ DOC_IMAGE_PRE = _doc_id(3)
 
 def _document(doc_id: UUID, library_id: UUID, external_key: str) -> DocumentResource:
     return DocumentResource(
-        id=doc_id, library_id=library_id, external_key=external_key, status="ready"
+        id=doc_id,
+        library_id=library_id,
+        external_key=external_key,
+        status="ready",
+        # A materialized copy that the connector can treat as unchanged serves a
+        # readable revision. Tests that need a pending/failed head override this.
+        readable_revision_id=doc_id,
     )
 
 
@@ -230,6 +240,16 @@ class FakeIronRag:
         self._visibility_bodies[request.idempotency_key] = body
         for key, doc in self.documents.items():
             if str(doc.id) == str(document_id):
+                self._operations[receipt.async_operation_id] = _ready_operation(
+                    receipt.async_operation_id
+                ).model_copy(
+                    update={
+                        "library_id": doc.library_id,
+                        "operation_kind": "content_mutation",
+                        "subject_kind": "content_mutation",
+                        "subject_id": receipt.mutation_id,
+                    }
+                )
                 self.documents[key] = doc.model_copy(
                     update={
                         "visibility_intent_id": item_id,
@@ -344,7 +364,8 @@ class FakeIronRag:
             )
         if doc_id_str in self.revision_conflicts:
             raise _conflict_error()
-        if not any(str(doc.id) == doc_id_str for doc in self.documents.values()):
+        target = next((doc for doc in self.documents.values() if str(doc.id) == doc_id_str), None)
+        if target is None:
             raise _not_found_error()
         size = (
             len(file_bytes)
@@ -358,13 +379,14 @@ class FakeIronRag:
                 "size": size,
                 "idempotency_key": idempotency_key,
                 "visibility_intent_id": visibility_intent_id,
+                "pending_intent_operation_id": request.get("pending_intent_operation_id"),
+                "enrichment_scope": request.get("enrichment_scope"),
             }
         )
         replay_key = (doc_id_str, idempotency_key)
         if replay_key in self._payload_handles:
             return self._payload_handles[replay_key]
         op_id = self._new_op_id()
-        self._operations[op_id] = _ready_operation(op_id)
         import hashlib
 
         handle = OperationHandle(
@@ -377,6 +399,11 @@ class FakeIronRag:
             result_revision_id=self._new_op_id(),
             result_checksum="sha256:" + hashlib.sha256(file_bytes or b"").hexdigest(),
             request_fingerprint="opaque-server-payload-fingerprint",
+        )
+        self._operations[op_id] = revision_operation(
+            _ready_operation(op_id).model_copy(update={"library_id": target.library_id}),
+            handle,
+            request,
         )
         self._payload_handles[replay_key] = handle
         self._payload_bodies[idempotency_key] = body
@@ -398,6 +425,9 @@ class FakeIronRag:
         self._operations[op_id] = _ready_operation(op_id)
         return OperationHandle(operation_id=op_id)
 
+    async def get_operation(self, operation_id: UUID | str) -> OperationStatus:
+        return self._operations[UUID(str(operation_id))]
+
     async def wait_for_operation(
         self,
         operation_id: UUID | str,
@@ -405,7 +435,7 @@ class FakeIronRag:
         poll_interval: float | None = None,
         budget: float | None = None,
     ) -> OperationStatus:
-        status = self._operations[UUID(str(operation_id))]
+        status = await self.get_operation(operation_id)
         if (
             status.status is OperationStatusValue.READY
             and status.id not in self._published_operations
@@ -861,6 +891,118 @@ async def test_required_create_pending_admission_completes_on_retry(tmp_path: Pa
     assert len(ironrag.revisions) == 0
     assert not _pending_attempts(reopened, document_id)
     assert reopened.get(ref.kind, ref.item_id) is not None
+    confirmed = await _orchestrator(adapter, ironrag, reopened).push_ref(
+        ref, enrichment_scope="full"
+    )
+    assert confirmed.action == "noop_unchanged"
+    assert confirmed.admission == settled.admission
+    assert not ironrag.visibility_requests and not ironrag.revisions
+    reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", ["same_episode", "retry", "aba", "interrupted_aba"])
+async def test_upgrade_preserves_create_episode_boundary(tmp_path: Path, history: str) -> None:
+    class SlowCreate(FakeIronRag):
+        slow = True
+
+        async def wait_for_operation(self, operation_id: UUID) -> OperationStatus:
+            if self.slow:
+                raise IronRagMutationTimeoutError("still publishing")
+            return await super().wait_for_operation(operation_id)
+
+    server = SlowCreate()
+    ref = _required_page_ref("A")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"bounded", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    state = _state(tmp_path)
+    server.documents[(LIB2, ref.external_key)] = _document(DOC_OLD, LIB2, ref.external_key)
+    state.record_document_location(
+        kind=ref.kind,
+        item_id=ref.item_id,
+        external_key=ref.external_key,
+        ironrag_library_id=str(LIB2),
+        ironrag_document_id=str(DOC_OLD),
+    )
+    first = await _orchestrator(adapter, server, state).push_ref(ref)
+    assert first.deferred and first.admission is not None
+    (pending,) = _pending_attempts(state, first.ironrag_document_id)
+    # The old journal overwrote the current observation before recording its
+    # intents. A retry of A is indistinguishable from an interrupted A→B→A.
+    tokens = {"same_episode": [], "retry": ["A"]}.get(history, ["B", "A"])
+    for token in tokens:
+        retry = state.observe_materialization(
+            adapter=adapter.name,
+            kind=ref.kind,
+            item_id=ref.item_id,
+            external_key=ref.external_key,
+            library_id=str(LIB),
+            target_document_id=pending.document_id,
+            materialization_token=token,
+            replacement=pending.payload_identity.replacement,
+        )
+        assert retry.episode_id != pending.episode_id
+        if token == "B" and history == "interrupted_aba":
+            state.close()
+            state = _state(tmp_path)
+            continue
+        old = state.prepare_materialization_attempt(
+            retry, document_id=str(DOC_OLD), library_id=str(LIB2)
+        )
+        old = state.transition_materialization_attempt(old, phase="intent_submitting")
+        receipt = await server.create_visibility_intent(DOC_OLD, request=old.request)
+        state.transition_materialization_attempt(old, phase="intent_accepted", receipt=receipt)
+    state.close()
+    with sqlite3.connect(tmp_path / "s.sqlite") as db:
+        db.execute("ALTER TABLE visibility_attempt DROP COLUMN prior_revision_json")
+        db.execute("ALTER TABLE visibility_attempt DROP COLUMN retired_at_commit")
+
+    if history == "same_episode":
+        reopened = _state(tmp_path)
+        second = await _orchestrator(adapter, server, reopened).push_ref(ref)
+        assert second.deferred and second.admission == first.admission
+        assert _pending_attempts(reopened, pending.document_id) == [pending]
+        reopened.close()
+    server.slow = False
+    reopened = _state(tmp_path)
+    settled = await _orchestrator(adapter, server, reopened).push_ref(ref)
+    if history == "same_episode":
+        assert settled.action == "created" and settled.admission == first.admission
+        assert not server.revisions
+        assert not _pending_attempts(reopened, pending.document_id)
+    else:
+        assert settled.action == "replaced"
+        assert settled.admission != first.admission
+        assert len(server.revisions) == 1
+        assert pending in _pending_attempts(reopened, pending.document_id)
+    assert reopened.get(ref.kind, ref.item_id).change_token == ref.change_token
+    reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_cannot_reconstruct_a_discarded_create_receipt(tmp_path: Path) -> None:
+    ref = _required_page_ref("same")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    server, state = FakeIronRag(), _state(tmp_path)
+    created = await _orchestrator(adapter, server, state).push_ref(ref)
+    state.close()
+    # The released journal cleared the receipt on terminal success.
+    with sqlite3.connect(tmp_path / "s.sqlite") as db:
+        db.executescript("""
+            ALTER TABLE visibility_attempt DROP COLUMN prior_revision_json;
+            ALTER TABLE visibility_attempt DROP COLUMN retired_at_commit;
+            UPDATE visibility_attempt SET payload_receipt_json = NULL;
+            UPDATE visibility_observation
+               SET target_document_id = NULL, payload_identity_json = NULL;
+        """)
+    reopened = _state(tmp_path)
+    result = await _orchestrator(adapter, server, reopened).push_ref(ref)
+    assert result.action == "replaced" and result.admission != created.admission
+    assert len(server.visibility_requests) == len(server.revisions) == 1
+    assert not server.deletes
     reopened.close()
 
 
@@ -979,8 +1121,8 @@ async def test_retry_commit_refuses_changed_source_observation(tmp_path: Path) -
             return _ready_operation(operation_id)
 
     class CasBreakingOrchestrator(Orchestrator):
-        async def _required_copy_closure(self, item, route, document_id, historical):
-            closed = await super()._required_copy_closure(item, route, document_id, historical)
+        async def _required_copy_closure(self, item, route, handle, historical):
+            closed = await super()._required_copy_closure(item, route, handle, historical)
             if closed and self._cas_break:
                 self._cas_break = False
                 self._state.observe_materialization(
@@ -989,7 +1131,7 @@ async def test_retry_commit_refuses_changed_source_observation(tmp_path: Path) -
                     item_id=item.ref.item_id,
                     external_key=item.ref.external_key,
                     library_id=str(route.library_id),
-                    target_document_id=document_id,
+                    target_document_id=str(handle.document_id),
                     materialization_token="changed-observation",
                     replacement=ReplacementIdentity(
                         checksum=item.payload_checksum,
@@ -1045,8 +1187,10 @@ async def test_required_create_failed_error_with_foreign_or_nonfailed_status_doe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("removed_before_confirmation", [False, True])
 async def test_required_create_route_move_completes_with_retired_historical_copy(
     tmp_path: Path,
+    removed_before_confirmation: bool,
 ) -> None:
     from ironrag_connector.ironrag import IronRagMutationTimeoutError
 
@@ -1056,7 +1200,7 @@ async def test_required_create_route_move_completes_with_retired_historical_copy
         async def wait_for_operation(self, operation_id: UUID) -> object:
             if not self.armed:
                 raise IronRagMutationTimeoutError("publication is not terminal")
-            return _ready_operation(operation_id)
+            return await super().wait_for_operation(operation_id)
 
     lib_alt = UUID("00000000-0000-0000-0000-0000000000a2")
     ref = _required_page_ref("route-move-copy")
@@ -1083,11 +1227,15 @@ async def test_required_create_route_move_completes_with_retired_historical_copy
     document_id = outcome.ironrag_document_id
     assert state.get(ref.kind, ref.item_id) is None, "no READY acceptance on admission"
     assert _pending_attempts(state, document_id)
-    assert str(historical_id) == str(ironrag.documents[(lib_alt, ref.external_key)].id)
+    historical = ironrag.documents[(lib_alt, ref.external_key)]
+    assert historical_id == historical.id
+    if removed_before_confirmation:
+        del ironrag.documents[(lib_alt, ref.external_key)]
     state.close()
 
     ironrag.armed = True
     reopened = _state(tmp_path)
+    assert reopened.observation_order(ref.kind)[ref.item_id][0] == 1
     settled = await _orchestrator(adapter, ironrag, reopened).push_ref(ref)
     assert settled.action == "created"
     assert settled.admission is not None
@@ -1099,11 +1247,64 @@ async def test_required_create_route_move_completes_with_retired_historical_copy
     row = reopened.get(ref.kind, ref.item_id)
     assert row is not None
     assert row.change_token == ref.change_token
-    historical = ironrag.documents[(lib_alt, ref.external_key)]
-    assert str(historical.id) == str(historical_id)
     assert historical.readable_revision_id is None
     assert historical.visibility_intent_id is not None
+    assert reopened.materialization_attempts_for_document(str(historical_id))
     reopened.close()
+    reopened = _state(tmp_path)
+    assert reopened.observation_order(ref.kind)[ref.item_id][0] == 2
+    confirmed = await _orchestrator(adapter, ironrag, reopened).push_ref(ref)
+    assert confirmed.action == "noop_unchanged"
+    assert len(ironrag.visibility_requests) == 1
+    assert not ironrag.revisions
+    # Even the original retired ID must be rechecked if it was absent at commit.
+    ironrag.documents[(lib_alt, ref.external_key)] = (
+        historical
+        if removed_before_confirmation
+        else historical.model_copy(update={"readable_revision_id": _doc_id(904)})
+    )
+    repaired = await _orchestrator(
+        adapter, ironrag, reopened, router=_router_with_configured_secondary(LIB, lib_alt)
+    ).push_ref(ref)
+    assert repaired.action == "replaced"
+    assert ironrag.documents[(lib_alt, ref.external_key)].readable_revision_id is None
+    reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_create_retires_all_republished_copies(tmp_path: Path) -> None:
+    ref = _required_page_ref("same")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    server = FakeIronRag()
+    state = _state(tmp_path)
+    for lib, doc in ((LIB2, DOC_OLD), (LIB3, DOC_PRE)):
+        server.documents[(lib, ref.external_key)] = _document(doc, lib, ref.external_key)
+        state.record_document_location(
+            kind=ref.kind,
+            item_id=ref.item_id,
+            external_key=ref.external_key,
+            ironrag_library_id=str(lib),
+            ironrag_document_id=str(doc),
+        )
+    assert (await _orchestrator(adapter, server, state).push_ref(ref)).action == "created"
+    for lib in (LIB2, LIB3):
+        key = (lib, ref.external_key)
+        server.documents[key] = server.documents[key].model_copy(
+            update={
+                "visibility_intent_id": server._new_op_id(),
+                "readable_revision_id": server._new_op_id(),
+            }
+        )
+    result = await _orchestrator(adapter, server, state).push_ref(ref)
+    assert result.action == "replaced"
+    assert all(
+        server.documents[(lib, ref.external_key)].readable_revision_id is None
+        for lib in (LIB2, LIB3)
+    )
+    assert not server.deletes
+    state.close()
 
 
 @pytest.mark.asyncio
@@ -1119,6 +1320,108 @@ async def test_create_new_item_forwards_bounded_scope(tmp_path: Path) -> None:
     assert ironrag.creates[-1]["enrichment_scope"] == "text_and_embedding"
     assert settled.action == "created"
     assert not _pending_attempts(state, settled.ironrag_document_id)
+    unchanged = await orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")
+    assert unchanged.action == "noop_unchanged"
+    assert not ironrag.visibility_requests and not ironrag.revisions
+    assert (await orchestrator.push_ref(ref, enrichment_scope="full")).action == "replaced"
+    assert len(ironrag.revisions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["revision", "intent", "token", "payload", "cursor", "copy"])
+async def test_required_create_never_relies_on_the_receipt_alone(
+    tmp_path: Path, change: str
+) -> None:
+    ironrag = FakeIronRag()
+    ref, adapter, state, created = await _deferred_required_create(tmp_path, ironrag)
+    assert created.action == "created"
+    key = (LIB, ref.external_key)
+    if change == "revision":
+        ironrag.documents[key] = ironrag.documents[key].model_copy(
+            update={"readable_revision_id": _doc_id(904)}
+        )
+    elif change == "intent":
+        ironrag.documents[key] = ironrag.documents[key].model_copy(
+            update={"visibility_intent_id": _doc_id(905)}
+        )
+    elif change == "cursor":
+        state.delete_cursor(ref.kind, ref.item_id)
+    elif change == "copy":
+        ironrag.documents[(LIB2, ref.external_key)] = _document(
+            _doc_id(906), LIB2, ref.external_key
+        )
+    else:
+        if change == "token":
+            ref = _required_page_ref("different-token")
+        adapter = FixedFetchResultAdapter(
+            _materialized_page(
+                ref,
+                b"changed" if change == "payload" else b"bounded",
+                enforcement=SourceMaterializationEnforcement.REQUIRED,
+            )
+        )
+    result = await _orchestrator(
+        adapter, ironrag, state, router=_router_with_configured_secondary(LIB, LIB2)
+    ).push_ref(ref)
+    assert result.action == "replaced"
+    assert len(ironrag.revisions) == 1
+    if change == "copy":
+        assert ironrag.documents[(LIB2, ref.external_key)].readable_revision_id is None
+    state.close()
+
+
+@pytest.mark.asyncio
+async def test_created_revision_loses_ownership_during_recheck(tmp_path: Path) -> None:
+    class ChangedHead(FakeIronRag):
+        switch = False
+
+        async def get_document(self, document_id: UUID | str) -> DocumentResource | None:
+            doc = await super().get_document(document_id)
+            if self.switch and doc is not None:
+                self.documents[(doc.library_id, doc.external_key)] = doc.model_copy(
+                    update={"readable_revision_id": _doc_id(904)}
+                )
+            return doc
+
+    ironrag = ChangedHead()
+    ref, adapter, state, created = await _deferred_required_create(tmp_path, ironrag)
+    assert created.action == "created"
+    before = state.get(ref.kind, ref.item_id)
+    ironrag.switch = True
+    result = await _orchestrator(adapter, ironrag, state).push_ref(ref)
+    assert result.deferred and result.action != "noop_unchanged"
+    assert state.get(ref.kind, ref.item_id) == before
+    assert not ironrag.visibility_requests and not ironrag.revisions
+    state.close()
+
+
+@pytest.mark.asyncio
+async def test_required_revision_404_rediscovers_before_creating(tmp_path: Path) -> None:
+    class DisappearingTarget(FakeIronRag):
+        async def create_revision(self, document_id: UUID | str, **kwargs: Any) -> OperationHandle:
+            del self.documents[(LIB, ref.external_key)]
+            raise _not_found_error()
+
+    ref = _required_page_ref("first")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"bounded", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    ironrag = DisappearingTarget()
+    ironrag.documents[(LIB, ref.external_key)] = _document(DOC_PRE, LIB, ref.external_key)
+    state = _state(tmp_path)
+    orchestrator = _orchestrator(adapter, ironrag, state)
+    deferred = await orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")
+    assert deferred.deferred and not ironrag.creates
+    assert state.get(ref.kind, ref.item_id) is None
+    assert (
+        await orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")
+    ).action == "created"
+    assert ironrag.creates[0]["enrichment_scope"] == "text_and_embedding"
+    assert (
+        await orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")
+    ).action == "noop_unchanged"
+    assert len(ironrag.creates) == 1
+    state.close()
 
 
 @pytest.mark.asyncio
@@ -1213,6 +1516,120 @@ async def test_unchanged_short_circuits_to_noop(tmp_path: Path) -> None:
     assert out.action == "noop_unchanged"
     assert ironrag.creates == []
     assert ironrag.revisions == []
+
+
+def _seed_head(
+    state: StateStore,
+    ironrag: FakeIronRag,
+    ref: SourceItemRef,
+    *,
+    change_token: str,
+    readable: bool,
+    visibility_intent_id: UUID | None = None,
+    document_id: UUID = DOC_PRE,
+) -> None:
+    """Seed one existing head and its cursor/location without a source fetch."""
+    state.upsert(
+        kind=ref.kind,
+        item_id=ref.item_id,
+        change_token=change_token,
+        external_key=ref.external_key,
+        ironrag_document_id=str(document_id),
+        ironrag_library_id=str(LIB),
+    )
+    ironrag.documents[(LIB, ref.external_key)] = _document(
+        document_id, LIB, ref.external_key
+    ).model_copy(
+        update={
+            "readable_revision_id": document_id if readable else None,
+            "visibility_intent_id": visibility_intent_id,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_readable_unchanged_head_stays_noop(tmp_path: Path) -> None:
+    """A readable head at an unchanged token is confirmed, never rewritten."""
+    ref = _page_ref("t1")
+    state = _state(tmp_path)
+    ironrag = FakeIronRag()
+    _seed_head(state, ironrag, ref, change_token="t1", readable=True)
+    adapter = EchoAdapter({"1": EchoPage(item_id="1", title="One", body="hello", updated_at="t1")})
+    orchestrator = _orchestrator(adapter, ironrag, state)
+
+    out = await orchestrator.push_ref(ref)
+
+    assert out.action == "noop_unchanged"
+    assert ironrag.creates == []
+    assert ironrag.revisions == []
+
+
+@pytest.mark.asyncio
+async def test_unreadable_unchanged_head_is_resynchronized(tmp_path: Path) -> None:
+    """An unchanged source token cannot suppress materializing an unreadable head."""
+    ref = _page_ref("t1")
+    state = _state(tmp_path)
+    ironrag = FakeIronRag()
+    _seed_head(state, ironrag, ref, change_token="t1", readable=False)
+    adapter = EchoAdapter({"1": EchoPage(item_id="1", title="One", body="hello", updated_at="t1")})
+    orchestrator = _orchestrator(adapter, ironrag, state)
+
+    out = await orchestrator.push_ref(ref)
+
+    assert out.action == "replaced"
+    assert [revision["document_id"] for revision in ironrag.revisions] == [str(DOC_PRE)]
+    assert ironrag.creates == []
+    assert state.get(ref.kind, ref.item_id).change_token == "t1"
+    assert ironrag.documents[(LIB, ref.external_key)].readable_revision_id is not None
+
+
+@pytest.mark.asyncio
+async def test_intent_bound_unreadable_head_keeps_its_binding(tmp_path: Path) -> None:
+    """The resynchronizing replace binds the pending head intent instead of bypassing admission."""
+    ref = _page_ref("t1")
+    intent_id = _doc_id(4242)
+    state = _state(tmp_path)
+    ironrag = FakeIronRag()
+    _seed_head(
+        state,
+        ironrag,
+        ref,
+        change_token="t1",
+        readable=False,
+        visibility_intent_id=intent_id,
+    )
+    adapter = EchoAdapter({"1": EchoPage(item_id="1", title="One", body="hello", updated_at="t1")})
+    orchestrator = _orchestrator(adapter, ironrag, state)
+
+    out = await orchestrator.push_ref(ref)
+
+    assert out.action == "replaced"
+    assert ironrag.creates == []
+    assert len(ironrag.revisions) == 1
+    assert ironrag.revisions[0]["visibility_intent_id"] == intent_id
+    assert ironrag.documents[(LIB, ref.external_key)].readable_revision_id is not None
+
+
+@pytest.mark.asyncio
+async def test_unreadable_head_resync_never_creates_a_duplicate_document(
+    tmp_path: Path,
+) -> None:
+    """Resynchronization replaces the existing document identity, not a second one."""
+    ref = _page_ref("t1")
+    state = _state(tmp_path)
+    ironrag = FakeIronRag()
+    _seed_head(state, ironrag, ref, change_token="t1", readable=False)
+    adapter = EchoAdapter({"1": EchoPage(item_id="1", title="One", body="hello", updated_at="t1")})
+    orchestrator = _orchestrator(adapter, ironrag, state)
+
+    await orchestrator.push_ref(ref)
+
+    assert ironrag.creates == []
+    assert list(ironrag.documents) == [(LIB, ref.external_key)]
+    assert ironrag.documents[(LIB, ref.external_key)].id == DOC_PRE
+    location = state.get_location(ref.kind, ref.item_id, str(LIB))
+    assert location is not None
+    assert location.ironrag_document_id == str(DOC_PRE)
 
 
 @pytest.mark.asyncio
@@ -1984,8 +2401,9 @@ async def test_revision_idempotency_key_is_durable_complete_body_scoped(tmp_path
 @pytest.mark.asyncio
 async def test_noop_persists_discovered_document_location(tmp_path: Path) -> None:
     """A seed cursor that knows change_token but has no location must be
-    upgraded with the discovered copy on the first sweep, so later sweeps
-    short-circuit with zero find calls."""
+    upgraded with the discovered copy on the first sweep. Later sweeps read the
+    head to confirm it is still readable and then short-circuit without a
+    source fetch or a rewrite."""
     adapter = EchoAdapter({"1": EchoPage(item_id="1", title="One", body="hello", updated_at="t1")})
     state = _state(tmp_path)
     ironrag = FakeIronRag()
@@ -2016,10 +2434,13 @@ async def test_noop_persists_discovered_document_location(tmp_path: Path) -> Non
     assert location is not None
     assert location.ironrag_document_id == str(DOC_PRE)
 
-    # Second sweep: the registry now knows the copy, so no further find calls.
+    # Second sweep: the registry supplies the copy; one head read confirms it is
+    # still readable, and no source fetch or rewrite follows.
     out2 = await orchestrator.push_ref(ref)
     assert out2.action == "noop_unchanged"
-    assert ironrag.find_calls == 1, "location registry must short-circuit the second sweep"
+    assert ironrag.find_calls == 2, "a readable head confirms the noop without a rewrite"
+    assert ironrag.revisions == []
+    assert ironrag.creates == []
 
 
 @pytest.mark.asyncio
@@ -3734,6 +4155,56 @@ async def test_required_materialization_identity_race_defers(tmp_path: Path, rac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["missing", "route_return"])
+async def test_interrupted_move_loses_priority_when_denial_is_disproved(
+    tmp_path: Path, race: str
+) -> None:
+    class ChangedCopy(FakeIronRag):
+        interrupted = False
+
+        async def find_document(
+            self, library_id: UUID, external_key: str
+        ) -> DocumentResource | None:
+            head = await super().find_document(library_id, external_key)
+            if library_id != LIB or head is None or head.visibility_intent_id is None:
+                return head
+            if race == "missing":
+                return None
+            if not self.interrupted:
+                self.interrupted = True
+                raise IronRagError("interrupted after denial")
+            if len(self.visibility_requests) == 1:
+                return head
+            return head.model_copy(
+                update={
+                    "visibility_intent_id": _doc_id(9998),
+                    "readable_revision_id": _doc_id(9999),
+                }
+            )
+
+    ref = _required_page_ref("v2")
+    state, ironrag = _state(tmp_path), ChangedCopy()
+    _seed_existing_page(state, ironrag, ref, change_token="v1")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"safe", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    moving = _orchestrator(adapter, ironrag, state, router=_router_to(LIB2))
+    if race == "missing":
+        assert (await moving.push_ref(ref)).deferred
+    else:
+        with pytest.raises(IronRagError, match="interrupted after denial"):
+            await moving.push_ref(ref)
+        assert state.observation_order(ref.kind)[ref.item_id][0] == 1
+        assert (await _orchestrator(adapter, ironrag, state).push_ref(ref)).deferred
+    state.close()
+    state = _state(tmp_path)
+    assert state.observation_order(ref.kind)[ref.item_id][0] == 2
+    assert state.get(ref.kind, ref.item_id).change_token == "v1"
+    assert not ironrag.creates and not ironrag.revisions and not ironrag.deletes
+    state.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["missing", "reclaimed", "newer", "readable"])
 async def test_required_materialization_historical_closure_race_fails_closed(
     tmp_path: Path,
@@ -3779,6 +4250,7 @@ async def test_required_materialization_historical_closure_race_fails_closed(
     else:
         assert (await orchestrator.push_ref(ref)).deferred
     assert state.get(ref.kind, ref.item_id).change_token == "v1"
+    assert state.observation_order(ref.kind)[ref.item_id][0] == 2
 
 
 @pytest.mark.asyncio
@@ -4114,14 +4586,8 @@ class AcceptedThenTimeoutIronRag(FakeIronRag):
     async def create_revision(self, document_id: UUID | str, **kwargs: Any) -> OperationHandle:
         handle = await super().create_revision(document_id, **kwargs)
         self.revision_operation_id = handle.operation_id
-        self._operations[handle.operation_id] = OperationStatus(
-            id=handle.operation_id,
-            workspace_id=WS,
-            library_id=LIB,
-            operation_kind="revise_document",
-            status=OperationStatusValue.ACCEPTED,
-            created_at=datetime.now(tz=UTC),
-            progress=OperationProgress(),
+        self._operations[handle.operation_id] = self._operations[handle.operation_id].model_copy(
+            update={"status": OperationStatusValue.ACCEPTED}
         )
         return handle
 
@@ -4161,14 +4627,8 @@ class FailFirstTerminalIronRag(FakeIronRag):
         if self.fail_next_terminal:
             self.fail_next_terminal = False
             raise IronRagOperationFailedError(
-                OperationStatus(
-                    id=UUID(str(operation_id)),
-                    workspace_id=WS,
-                    library_id=LIB,
-                    operation_kind="revise_document",
-                    status=OperationStatusValue.FAILED,
-                    created_at=datetime.now(tz=UTC),
-                    progress=OperationProgress(),
+                self._operations[UUID(str(operation_id))].model_copy(
+                    update={"status": OperationStatusValue.FAILED}
                 )
             )
         return await super().wait_for_operation(
@@ -4249,6 +4709,17 @@ async def test_required_poll_timeout_retains_accepted_target(tmp_path: Path) -> 
     assert (LIB, ref.external_key) in ironrag.documents, (
         "the accepted target document must be retained until the new revision is terminal"
     )
+    state.close()
+    reopened = _state(tmp_path)
+    resumed = await _orchestrator(adapter, ironrag, reopened).push_ref(ref)
+    assert resumed.deferred and resumed.admission == out.admission
+    switched = await _orchestrator(adapter, ironrag, reopened).push_ref(
+        ref, enrichment_scope="text_and_embedding"
+    )
+    assert switched.deferred and switched.admission == out.admission
+    assert len(ironrag.revisions) == len(ironrag.visibility_requests) == 1
+    assert reopened.get(ref.kind, ref.item_id).change_token == "v1"
+    reopened.close()
 
 
 @pytest.mark.asyncio
@@ -4546,6 +5017,458 @@ async def test_visibility_contract_required_busy_has_accepted_denial(tmp_path: P
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial", "requested"),
+    [("text_and_embedding", None), (None, "text_and_embedding"), ("full", None), (None, "full")],
+)
+async def test_required_revision_plan_after_restart(
+    tmp_path: Path, initial: str | None, requested: str | None
+) -> None:
+    ref = _required_page_ref("stable")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    state = _state(tmp_path)
+    server = FakeIronRag()
+    _seed_existing_page(state, server, ref, change_token="old")
+    await _orchestrator(adapter, server, state).push_ref(ref, enrichment_scope=initial)
+    state.close()
+
+    reopened = _state(tmp_path)
+    orchestrator = _orchestrator(adapter, server, reopened)
+    result = await orchestrator.push_ref(ref, enrichment_scope=requested)
+    repeated = await orchestrator.push_ref(ref, enrichment_scope=requested)
+    changed = (initial or "full") != (requested or "full")
+    assert result.action == ("replaced" if changed else "noop_unchanged")
+    assert repeated.action == "noop_unchanged"
+    assert "replaced" not in repeated.detail
+    assert repeated.admission == result.admission
+    assert len(server.revisions) == (2 if changed else 1)
+    first, second = server.revisions[0], server.revisions[-1]
+    assert (first["idempotency_key"] != second["idempotency_key"]) == changed
+    assert (second["enrichment_scope"] or "full") == (requested or "full")
+    assert first["visibility_intent_id"] == second["visibility_intent_id"]
+    assert len(server.visibility_requests) == 1
+    reopened.close()
+
+
+def _revision_error_client(
+    status: int = 503, code: str = "database_contention", body_status: int = 503
+) -> IronRagClient:
+    def reject(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST" and request.url.path.endswith("/revisions")
+        return httpx.Response(status, json=_problem(code, status=body_status))
+
+    return wire_client(httpx.MockTransport(reject))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code", "body_status", "rejected"),
+    [
+        (503, "database_contention", 503, True),
+        (409, "conflicting_mutation", 409, True),
+        (503, "unavailable", 503, False),
+        (500, "database_contention", 503, False),
+        (503, "database_contention", 500, False),
+    ],
+)
+async def test_required_revision_plan_after_first_admission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    code: str,
+    body_status: int,
+    rejected: bool,
+) -> None:
+    ref = _required_page_ref("stable")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    server, state = FakeIronRag(), _state(tmp_path)
+    _seed_existing_page(state, server, ref, change_token="old")
+    client = _revision_error_client(status, code, body_status)
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "create_revision", client.create_revision)
+        first = _orchestrator(adapter, server, state).push_ref(
+            ref, enrichment_scope="text_and_embedding"
+        )
+        if status == 409:
+            assert (await first).deferred
+        else:
+            with pytest.raises(IronRagProblemError):
+                await first
+    await client.aclose()
+    (before,) = state.materialization_attempts_for_document(str(DOC_PRE))
+    assert before.receipt is not None and before.payload_receipt is None
+    assert server.documents[(LIB, ref.external_key)].readable_revision_id is None
+    assert state.get(ref.kind, ref.item_id).change_token == "old"
+    state.close()
+
+    reopened = _state(tmp_path)
+    orchestrator = _orchestrator(adapter, server, reopened)
+    if rejected:
+        result = await orchestrator.push_ref(ref)
+        assert result.action == "replaced"
+        assert server.documents[(LIB, ref.external_key)].readable_revision_id == (
+            result.admission.result_revision_id
+        )
+        assert (await orchestrator.push_ref(ref)).action == "noop_unchanged"
+        (sent,) = server.revisions
+        assert sent["enrichment_scope"] is None
+        assert sent["idempotency_key"] != before.payload_key
+        assert sent["visibility_intent_id"] == before.receipt.visibility_intent_id
+    else:
+        with pytest.raises(IronRagError, match="enrichment plan"):
+            await orchestrator.push_ref(ref)
+        assert reopened.materialization_attempts_for_document(str(DOC_PRE)) == [before]
+        assert not server.revisions
+    assert len(server.visibility_requests) == 1
+    reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("published", "status", "defect"),
+    [
+        (None, 503, None),
+        ("text_and_embedding", 409, None),
+        (None, 503, "uncommitted"),
+        (None, 503, "operation"),
+        (None, 409, "head"),
+    ],
+)
+async def test_rejected_plan_switch_rechecks_the_published_revision_after_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    published: str | None,
+    status: int,
+    defect: str | None,
+) -> None:
+    ref = _required_page_ref("stable")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    server, state = FakeIronRag(), _state(tmp_path)
+    _seed_existing_page(state, server, ref, change_token="old")
+    orchestrator = _orchestrator(adapter, server, state)
+    if defect == "uncommitted":
+        with monkeypatch.context() as patch:
+            patch.setattr(state, "upsert", Mock(side_effect=RuntimeError("cursor not committed")))
+            with pytest.raises(RuntimeError, match="cursor not committed"):
+                await orchestrator.push_ref(ref, enrichment_scope=published)
+    else:
+        await orchestrator.push_ref(ref, enrichment_scope=published)
+    (applied,) = state.materialization_attempts_for_document(str(DOC_PRE))
+    cursor = state.get(ref.kind, ref.item_id)
+    other = None if published else "text_and_embedding"
+    code = "conflicting_mutation" if status == 409 else "database_contention"
+    client = _revision_error_client(status, code, status)
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "create_revision", client.create_revision)
+        switched = orchestrator.push_ref(ref, enrichment_scope=other)
+        if status == 409:
+            assert (await switched).deferred
+        else:
+            with pytest.raises(IronRagProblemError):
+                await switched
+    await client.aclose()
+    (rejected,) = state.materialization_attempts_for_document(str(DOC_PRE))
+    assert rejected.payload_key != applied.payload_key
+    assert state.get(ref.kind, ref.item_id) == cursor
+    state.close()
+
+    reopened = _state(tmp_path)
+    retry = _orchestrator(adapter, server, reopened).push_ref(ref, enrichment_scope=published)
+    if defect == "operation":
+        op = applied.payload_receipt.operation_id
+        server._operations[op] = server._operations[op].model_copy(update={"library_id": LIB2})
+        with pytest.raises(IronRagError, match="enrichment plan"):
+            await retry
+    elif defect == "head":
+        key = (LIB, ref.external_key)
+        server.documents[key] = server.documents[key].model_copy(
+            update={"readable_revision_id": server._new_op_id()}
+        )
+        assert (await retry).deferred
+    else:
+        result = await retry
+        assert result.action == ("replaced" if defect == "uncommitted" else "noop_unchanged")
+        assert result.admission == applied.payload_receipt
+        (restored,) = reopened.materialization_attempts_for_document(str(DOC_PRE))
+        assert restored.payload_key == applied.payload_key and restored.payload_applied
+        assert reopened.get(ref.kind, ref.item_id).change_token == ref.change_token
+    if defect in {"operation", "head"}:
+        assert reopened.get(ref.kind, ref.item_id) == cursor
+        assert reopened.materialization_attempts_for_document(str(DOC_PRE)) == [rejected]
+    assert len(server.revisions) == len(server.visibility_requests) == 1
+    reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["contention", "lost_response", "poll_timeout"])
+async def test_required_revision_counts_first_commit_of_a_changed_plan(
+    tmp_path: Path, failure: str
+) -> None:
+    class InterruptedPlan(FakeIronRag):
+        interrupt = False
+
+        async def create_revision(self, *args: Any, **kwargs: Any) -> OperationHandle:
+            if self.interrupt and failure == "contention":
+                client = _revision_error_client()
+                try:
+                    return await client.create_revision(*args, **kwargs)
+                finally:
+                    await client.aclose()
+            handle = await super().create_revision(*args, **kwargs)
+            if self.interrupt and failure == "lost_response":
+                raise IronRagError("lost revision receipt")
+            return handle
+
+        async def wait_for_operation(self, operation_id: UUID) -> OperationStatus:
+            if self.interrupt and failure == "poll_timeout" and len(self.revisions) == 2:
+                raise IronRagMutationTimeoutError("new plan pending")
+            return await super().wait_for_operation(operation_id)
+
+    ref = _required_page_ref("stable")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    server, state = InterruptedPlan(), _state(tmp_path)
+    _seed_existing_page(state, server, ref, change_token="old")
+    orchestrator = _orchestrator(adapter, server, state)
+    original = await orchestrator.push_ref(ref)
+    cursor = state.get(ref.kind, ref.item_id)
+    server.interrupt = True
+    changed = orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")
+    if failure == "poll_timeout":
+        assert (await changed).deferred
+    else:
+        with pytest.raises(IronRagError):
+            await changed
+    (pending,) = state.materialization_attempts_for_document(str(DOC_PRE))
+    assert state.get(ref.kind, ref.item_id) == cursor
+    state.close()
+
+    server.interrupt = False
+    reopened = _state(tmp_path)
+    orchestrator = _orchestrator(adapter, server, reopened)
+    if failure == "lost_response":
+        with pytest.raises(IronRagError, match="acceptance is unknown"):
+            await orchestrator.push_ref(ref)
+        assert reopened.materialization_attempts_for_document(str(DOC_PRE)) == [pending]
+        assert reopened.get(ref.kind, ref.item_id) == cursor
+    result = await orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")
+    assert result.action == "replaced"
+    assert result.admission.operation_id != original.admission.operation_id
+    assert server.revisions[-1]["idempotency_key"] == pending.payload_key
+    repeated = await orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")
+    assert repeated.action == "noop_unchanged" and repeated.admission == result.admission
+    assert len(server._payload_handles) == 2
+    assert len(server.visibility_requests) == 1
+    restored = await orchestrator.push_ref(ref)
+    assert restored.action == "replaced"
+    assert restored.admission not in (original.admission, result.admission)
+    assert len(server._payload_handles) == 3
+    reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defect", ["plan", "fingerprint", "workspace", "head"])
+async def test_confirmed_revision_rechecks_operation_and_head_without_post(
+    tmp_path: Path, defect: str
+) -> None:
+    ref = _required_page_ref("stable")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    server, state = FakeIronRag(), _state(tmp_path)
+    _seed_existing_page(state, server, ref, change_token="old")
+    accepted = await _orchestrator(adapter, server, state).push_ref(ref)
+    operation_id = accepted.admission.operation_id
+    status = server._operations[operation_id]
+    state.close()
+    if defect == "head":
+        key = (LIB, ref.external_key)
+        server.documents[key] = server.documents[key].model_copy(
+            update={"readable_revision_id": server._new_op_id()}
+        )
+    elif defect == "workspace":
+        server._operations[operation_id] = status.model_copy(
+            update={"workspace_id": server._new_op_id()}
+        )
+    else:
+        body = status.model_dump(by_alias=True)
+        if defect == "plan":
+            body["revisionAdmission"]["enrichmentScope"] = "full"
+        else:
+            body["revisionAdmission"]["requestFingerprint"] = "different"
+        server._operations[operation_id] = OperationStatus.model_validate(body)
+
+    reopened = _state(tmp_path)
+    before = reopened.materialization_attempts_for_document(str(DOC_PRE))
+    cursor = reopened.get(ref.kind, ref.item_id)
+    orchestrator = _orchestrator(adapter, server, reopened)
+    if defect == "head":
+        assert (await orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")).deferred
+    else:
+        with pytest.raises(IronRagError, match="enrichment plan"):
+            await orchestrator.push_ref(ref)
+    assert reopened.materialization_attempts_for_document(str(DOC_PRE)) == before
+    assert reopened.get(ref.kind, ref.item_id) == cursor
+    assert len(server.revisions) == len(server.visibility_requests) == 1
+    reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("original", "requested", "evidence"),
+    [
+        ("text_and_embedding", None, "lost"),
+        ("text_and_embedding", "text_and_embedding", "lost"),
+        (None, None, "missing"),
+        (None, None, "foreign_mutation"),
+        (None, None, "foreign_operation"),
+        (None, None, "foreign_fingerprint"),
+        (None, None, "foreign_library"),
+        (None, None, "verified"),
+        ("full", None, "verified"),
+        ("text_and_embedding", "text_and_embedding", "verified"),
+        ("text_and_embedding", None, "verified"),
+        (None, "text_and_embedding", "verified"),
+    ],
+)
+async def test_upgrade_revision_without_recorded_plan(
+    tmp_path: Path, original: str | None, requested: str | None, evidence: str
+) -> None:
+    class PriorServer(FakeIronRag):
+        lookups = 0
+
+        async def wait_for_operation(self, operation_id: UUID) -> OperationStatus:
+            status = await super().wait_for_operation(operation_id)
+            if operation_id != handle.operation_id:
+                return status
+            self.lookups += 1
+            body = status.model_dump(by_alias=True)
+            if evidence == "missing":
+                del body["revisionAdmission"]
+            elif evidence == "foreign_mutation":
+                body["subjectId"] = self._new_op_id()
+            elif evidence == "foreign_operation":
+                body["id"] = self._new_op_id()
+            elif evidence == "foreign_fingerprint":
+                body["revisionAdmission"]["requestFingerprint"] = "different"
+            elif evidence == "foreign_library":
+                body["libraryId"] = LIB2
+            return OperationStatus.model_validate(body)
+
+        async def create_revision(self, document_id: UUID | str, **kwargs: Any) -> OperationHandle:
+            if not self.revisions:
+                # The old connector forwarded an explicit full unchanged.
+                kwargs["enrichment_scope"] = original
+                await super().create_revision(document_id, **kwargs)
+                raise IronRagError("response lost before upgrade")
+            return await super().create_revision(document_id, **kwargs)
+
+    ref = _required_page_ref("stable")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    state = _state(tmp_path)
+    server = PriorServer()
+    _seed_existing_page(state, server, ref, change_token="old")
+    with pytest.raises(IronRagError, match="response lost"):
+        await _orchestrator(adapter, server, state).push_ref(ref, enrichment_scope=original)
+    (handle,) = server._payload_handles.values()
+    state.close()
+    with sqlite3.connect(tmp_path / "s.sqlite") as db:
+        db.execute(
+            """UPDATE visibility_attempt
+               SET payload_identity_json =
+                       json_set(payload_identity_json, '$.enrichment_scope', null),
+                   payload_receipt_json = ? WHERE document_id = ?""",
+            (None if evidence == "lost" else handle.model_dump_json(), str(DOC_PRE)),
+        )
+
+    reopened = _state(tmp_path)
+    orchestrator = _orchestrator(adapter, server, reopened)
+    changed = (original or "full") != (requested or "full")
+    if evidence != "verified":
+        before = reopened.materialization_attempts_for_document(str(DOC_PRE))
+        error = "mismatched operation" if evidence == "foreign_operation" else "enrichment plan"
+        with pytest.raises(IronRagError, match=error):
+            await orchestrator.push_ref(ref, enrichment_scope=requested)
+        assert reopened.materialization_attempts_for_document(str(DOC_PRE)) == before
+        assert reopened.get(ref.kind, ref.item_id).change_token == "old"
+        assert len(server.revisions) == 1
+    else:
+        assert (await orchestrator.push_ref(ref, enrichment_scope=requested)).action == "replaced"
+        reopened.close()
+        reopened = _state(tmp_path)
+        retry = await _orchestrator(adapter, server, reopened).push_ref(
+            ref, enrichment_scope=requested
+        )
+        assert retry.action == "noop_unchanged"
+        assert len(server.revisions) == (2 if changed else 1)
+        first, last = server.revisions[0], server.revisions[-1]
+        assert (first["idempotency_key"] != last["idempotency_key"]) == changed
+        assert last["enrichment_scope"] == (requested if changed else original)
+        assert first["visibility_intent_id"] == last["visibility_intent_id"]
+        attempt = reopened.materialization_attempts_for_document(str(DOC_PRE))[0]
+        assert attempt.payload_identity.enrichment_scope == (last["enrichment_scope"] or "omitted")
+    assert len(server.visibility_requests) == 1
+    expected_lookups = 0 if evidence == "lost" else 1
+    if evidence == "verified" and not changed:
+        expected_lookups += 1
+    assert server.lookups == expected_lookups
+    reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_lost_revision_response_cannot_change_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class LostResponse(FakeIronRag):
+        async def create_revision(self, *args: Any, **kwargs: Any) -> OperationHandle:
+            handle = await super().create_revision(*args, **kwargs)
+            if len(self.revisions) == 1:
+                raise IronRagError("lost response")
+            return handle
+
+    ref = _required_page_ref("stable")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    state = _state(tmp_path)
+    server = LostResponse()
+    _seed_existing_page(state, server, ref, change_token="old")
+    with pytest.raises(IronRagError, match="lost response"):
+        await _orchestrator(adapter, server, state).push_ref(
+            ref, enrichment_scope="text_and_embedding"
+        )
+    state.close()
+    reopened = _state(tmp_path)
+    orchestrator = _orchestrator(adapter, server, reopened)
+    before = reopened.materialization_attempts_for_document(str(DOC_PRE))
+    client = _revision_error_client()
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "create_revision", client.create_revision)
+        with pytest.raises(IronRagProblemError):
+            await orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")
+    await client.aclose()
+    assert reopened.materialization_attempts_for_document(str(DOC_PRE)) == before
+    with pytest.raises(IronRagError, match="enrichment plan"):
+        await orchestrator.push_ref(ref)
+    assert len(server.revisions) == 1
+    assert reopened.get(ref.kind, ref.item_id).change_token == "old"
+    resumed = await orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")
+    assert resumed.action == "replaced"
+    assert server.revisions[0] == server.revisions[1]
+    assert len(server._payload_handles) == len(server.visibility_requests) == 1
+    reopened.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("lost_phase", ["intent", "payload"])
 async def test_visibility_contract_lost_receipt_reopens_exact_episode(
     tmp_path: Path, lost_phase: str, native_content_receipts: dict[str, bytes]
@@ -4603,7 +5526,7 @@ async def test_visibility_contract_lost_receipt_reopens_exact_episode(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resume", ["unchanged", "changed", "foreign"])
+@pytest.mark.parametrize("resume", ["unchanged", "changed", "foreign", "restored"])
 async def test_visibility_contract_restart_from_accepted_intent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: str
 ) -> None:
@@ -4640,6 +5563,49 @@ async def test_visibility_contract_restart_from_accepted_intent(
         ironrag.documents[(LIB, ref.external_key)] = head.model_copy(
             update={"visibility_intent_id": _doc_id(9999)}
         )
+    elif resume == "restored":
+        key = (LIB, ref.external_key)
+        pending = ironrag.documents[key].model_copy(update={"workspace_id": WS})
+        ironrag.documents[key] = _document(DOC_PRE, LIB, ref.external_key)
+        assert (await _orchestrator(adapter, ironrag, reopened).push_ref(ref)).deferred
+        quarantined = reopened.materialization_attempts_for_document(str(DOC_PRE))[0]
+        assert quarantined.phase == "intent_superseded"
+        reopened.close()
+        reopened = _state(tmp_path)
+        for head in (
+            ironrag.documents[key],
+            pending.model_copy(update={"workspace_id": _doc_id(9997)}),
+            pending.model_copy(update={"visibility_intent_id": _doc_id(9999)}),
+            pending.model_copy(update={"readable_revision_id": _doc_id(9998)}),
+        ):
+            ironrag.documents[key] = head
+            assert (await _orchestrator(adapter, ironrag, reopened).push_ref(ref)).deferred
+        ironrag.documents[key] = pending
+        operation_id = before.receipt.async_operation_id
+        status = ironrag._operations[operation_id]
+        for invalid in (
+            status.model_copy(update={"status": OperationStatusValue.FAILED}),
+            status.model_copy(update={"subject_id": _doc_id(9996)}),
+        ):
+            ironrag._operations[operation_id] = invalid
+            assert (await _orchestrator(adapter, ironrag, reopened).push_ref(ref)).deferred
+
+        async def change_during_confirmation(operation: UUID) -> OperationStatus:
+            assert operation == operation_id
+            ironrag.documents[key] = pending.model_copy(update={"visibility_intent_id": None})
+            return status
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ironrag, "get_operation", change_during_confirmation)
+            assert (await _orchestrator(adapter, ironrag, reopened).push_ref(ref)).deferred
+            ironrag.documents[key] = pending
+            patch.setattr(ironrag, "get_operation", interrupted)
+            with pytest.raises(IronRagError, match="interrupted"):
+                await _orchestrator(adapter, ironrag, reopened).push_ref(ref)
+        assert reopened.materialization_attempts_for_document(str(DOC_PRE)) == [quarantined]
+        assert not ironrag.revisions
+        assert reopened.get(ref.kind, ref.item_id).change_token == "v1"
+        ironrag._operations[operation_id] = status
     result = await _orchestrator(adapter, ironrag, reopened).push_ref(ref)
     attempts = reopened.materialization_attempts_for_document(str(DOC_PRE))
     if resume == "foreign":
@@ -4661,7 +5627,129 @@ async def test_visibility_contract_restart_from_accepted_intent(
         assert attempts[0].receipt == before.receipt
         assert attempts[0].payload_key == before.payload_key
         assert len(ironrag._payload_handles) == 1
-        assert len(ironrag.visibility_intents) == 1
+        assert len(ironrag.visibility_requests) == 1
+        assert len(ironrag.revisions) == 1
+        assert ironrag.revisions[0]["visibility_intent_id"] == before.receipt.visibility_intent_id
+        assert ironrag.revisions[0]["idempotency_key"] == before.payload_key
+        assert ironrag.revisions[0]["pending_intent_operation_id"] == (
+            before.receipt.async_operation_id if resume == "restored" else None
+        )
+    reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["copy", "removed", "restart", "unknown", "normalized", "cached"])
+async def test_restored_intent_requires_fresh_single_copy_until_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    ref = _required_page_ref("v2")
+    key = (LIB, ref.external_key)
+    state = _state(tmp_path)
+    ironrag = FakeIronRag()
+    _seed_existing_page(state, ironrag, ref, change_token="v1")
+    fetched = _materialized_page(
+        ref, b"safe", enforcement=SourceMaterializationEnforcement.REQUIRED
+    )
+    if race == "normalized":
+        fetched = replace(fetched, item=replace(fetched.item, title=" Name "))
+    adapter = FixedFetchResultAdapter(fetched)
+    router = _router_with_configured_secondary(LIB, LIB2)
+    create = ironrag.create_visibility_intent
+
+    async def lose_binding(*args: Any, **kwargs: Any) -> VisibilityIntentReceipt:
+        receipt = await create(*args, **kwargs)
+        if race == "normalized":
+            normalized = receipt.replacement.model_copy(update={"title": "Name"})
+            receipt = receipt.model_copy(update={"replacement": normalized})
+        ironrag.documents[key] = _document(DOC_PRE, LIB, ref.external_key)
+        return receipt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ironrag, "create_visibility_intent", lose_binding)
+        assert (await _orchestrator(adapter, ironrag, state, router=router).push_ref(ref)).deferred
+    before = state.materialization_attempts_for_document(str(DOC_PRE))[0]
+    assert before.phase == "intent_superseded"
+    receipt = before.receipt
+    assert receipt is not None
+    operation = receipt.async_operation_id
+    pending = ironrag.documents[key].model_copy(
+        update={
+            "workspace_id": WS,
+            "readable_revision_id": None,
+            "visibility_intent_id": receipt.visibility_intent_id,
+        }
+    )
+    ironrag.documents[key] = pending
+    orchestrator = _orchestrator(adapter, ironrag, state, router=router)
+
+    async def add_copy(operation_id: UUID) -> OperationStatus:
+        if operation_id == operation:
+            ironrag.documents[(LIB2, ref.external_key)] = _document(DOC_OLD, LIB2, ref.external_key)
+        return ironrag._operations[operation_id]
+
+    async def stop(*args: Any, **kwargs: Any) -> None:
+        raise IronRagError("stopped before send")
+
+    submit = ironrag.create_revision
+
+    async def lose_response(*args: Any, **kwargs: Any) -> None:
+        handle = await submit(*args, **kwargs)
+        await ironrag.wait_for_operation(handle.operation_id)
+        raise IronRagError("lost response")
+
+    with monkeypatch.context() as patch:
+        if race == "copy":
+            patch.setattr(ironrag, "get_operation", add_copy)
+            assert (await orchestrator.push_ref(ref)).deferred
+            assert ironrag.documents.pop((LIB2, ref.external_key)).readable_revision_id == DOC_OLD
+        elif race == "removed":
+            ironrag.documents[(LIB2, ref.external_key)] = _document(DOC_OLD, LIB2, ref.external_key)
+            assert (await orchestrator.push_ref(ref)).deferred
+            assert not ironrag.revisions
+            other = state.materialization_attempts_for_document(str(DOC_OLD))[0]
+            assert other.episode_id == before.episode_id
+            assert ironrag.documents.pop((LIB2, ref.external_key)).readable_revision_id is None
+        elif race == "cached":
+            result = await orchestrator.push_item(fetched.item, router.resolve(ref), PushPolicy())
+            assert result.deferred
+        elif race == "restart":
+            patch.setattr(orchestrator, "_submit_revision", stop)
+            with pytest.raises(IronRagError, match="stopped"):
+                await orchestrator.push_ref(ref)
+        elif race == "unknown":
+            patch.setattr(ironrag, "create_revision", lose_response)
+            with pytest.raises(IronRagError, match="lost response"):
+                await orchestrator.push_ref(ref)
+    state.close()
+    reopened = _state(tmp_path)
+    resumed = _orchestrator(adapter, ironrag, reopened, router=router)
+    if race == "restart":
+        saved = reopened.materialization_attempts_for_document(str(DOC_PRE))[0]
+        assert saved.phase == "intent_accepted" and saved.payload_identity is not None
+        assert saved.payload_identity.pending_intent_operation_id == operation
+        ironrag.documents[key] = pending.model_copy(update={"readable_revision_id": DOC_OLD})
+        assert (await resumed.push_ref(ref)).deferred
+        assert not ironrag.revisions
+        ironrag.documents[key] = pending
+    assert reopened.get(ref.kind, ref.item_id).change_token == "v1"
+    assert (await resumed.push_ref(ref)).action == "replaced"
+    assert len(ironrag._payload_handles) == 1
+    assert len(ironrag.visibility_requests) == (2 if race == "removed" else 1)
+    if race == "removed":
+        assert reopened.materialization_attempts_for_document(str(DOC_OLD)) == [other]
+        assert {
+            loc.ironrag_document_id for loc in reopened.locations_for(ref.kind, ref.item_id)
+        } == {str(DOC_PRE)}
+    assert len(ironrag.revisions) == (2 if race == "unknown" else 1)
+    assert all(r["idempotency_key"] == before.payload_key for r in ironrag.revisions)
+    assert all(r["pending_intent_operation_id"] == operation for r in ironrag.revisions)
+    committed = reopened.materialization_attempts_for_document(str(DOC_PRE))[0]
+    assert committed.episode_id == before.episode_id
+    assert committed.payload_applied and committed.receipt == receipt
+    assert committed.payload_identity is not None
+    assert committed.payload_identity.replacement == receipt.replacement
+    assert (await resumed.push_ref(ref, enrichment_scope="text_and_embedding")).action == "replaced"
+    assert ironrag.revisions[-1]["pending_intent_operation_id"] is None
     reopened.close()
 
 
@@ -4951,16 +6039,17 @@ async def test_visibility_contract_changed_complete_metadata_starts_new_episode(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
 async def test_visibility_contract_historical_membership_change_withholds_applied_token(
-    tmp_path: Path,
+    tmp_path: Path, restart: bool
 ) -> None:
     class IntroduceCopy(FakeIronRag):
-        introduced = False
+        introduce = not restart
 
         async def wait_for_operation(self, *args: Any, **kwargs: Any) -> OperationStatus:
             status = await super().wait_for_operation(*args, **kwargs)
-            if not self.introduced:
-                self.introduced = True
+            if self.introduce:
+                self.introduce = False
                 self.documents[(LIB3, "echo:page:1")] = _document(
                     _doc_id(9998), LIB3, "echo:page:1"
                 )
@@ -4973,16 +6062,26 @@ async def test_visibility_contract_historical_membership_change_withholds_applie
     adapter = FixedFetchResultAdapter(
         _materialized_page(ref, b"safe", enforcement=SourceMaterializationEnforcement.REQUIRED)
     )
-    orchestrator = _orchestrator(
-        adapter, ironrag, state, router=_router_with_configured_secondary(LIB, LIB3)
-    )
+    router = _router_with_configured_secondary(LIB, LIB3)
+    if restart:
+        first = await _orchestrator(adapter, ironrag, state, router=router).push_ref(ref)
+        assert first.action == "replaced"
+        state.close()
+        state = _state(tmp_path)
+        ironrag.introduce = True
+    orchestrator = _orchestrator(adapter, ironrag, state, router=router)
+    cursor = state.get(ref.kind, ref.item_id)
+    assert cursor.change_token == ("v2" if restart else "v1")
     assert (await orchestrator.push_ref(ref)).deferred
-    assert state.get(ref.kind, ref.item_id).change_token == "v1"
+    assert state.get(ref.kind, ref.item_id) == cursor
     assert state.get_location(ref.kind, ref.item_id, str(LIB3)) is not None
-    assert (await orchestrator.push_ref(ref)).action == "replaced"
+    settled = await orchestrator.push_ref(ref)
+    assert settled.action == ("noop_unchanged" if restart else "replaced")
+    assert len(ironrag.revisions) == 1
     assert ironrag.documents[(LIB3, ref.external_key)].visibility_intent_id is not None
     assert ironrag.documents[(LIB3, ref.external_key)].readable_revision_id is None
     assert ironrag.deletes == []
+    state.close()
 
 
 @pytest.mark.asyncio
@@ -5071,6 +6170,10 @@ async def test_required_creation_empty_history_fences_concurrent_membership(tmp_
     with pytest.raises(ValueError, match="membership changed"):
         await pending
     assert state.get(ref.kind, ref.item_id) is None
+    created = ironrag.documents[(LIB, ref.external_key)]
+    assert _pending_attempts(state, str(created.id)), (
+        "failed cursor commit must keep the receipt pending"
+    )
     assert state.get_location(ref.kind, ref.item_id, str(LIB2)) is not None
     assert ironrag.deletes == []
     assert ironrag.visibility_requests == []
@@ -5119,7 +6222,8 @@ async def test_required_changed_caller_namespace_replays_bound_attempt(
     assert after.receipt == before.receipt
     assert after.payload_key == before.payload_key
     assert after.payload_identity == before.payload_identity
-    assert ironrag.revisions[0]["idempotency_key"] == ironrag.revisions[1]["idempotency_key"]
+    assert len(ironrag.revisions) == (2 if unknown_send else 1)
+    assert {row["idempotency_key"] for row in ironrag.revisions} == {before.payload_key}
     assert len(ironrag.visibility_intents) == 1
     assert ironrag.deletes == []
 
@@ -6569,8 +7673,10 @@ async def test_push_ref_rejects_an_unknown_enrichment_scope_before_any_side_effe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
 async def test_policy_materialization_rejects_an_explicit_enrichment_scope(
     tmp_path: Path,
+    existing: bool,
 ) -> None:
     """Only the REQUIRED multipart admission can honour an explicit plan."""
     adapter = EchoAdapter({"1": EchoPage(item_id="1", title="One", body="hello", updated_at="t1")})
@@ -6579,11 +7685,14 @@ async def test_policy_materialization_rejects_an_explicit_enrichment_scope(
     orchestrator = _orchestrator(adapter, ironrag, state)
 
     ref = _page_ref("t1")
+    if existing:
+        _seed_existing_page(state, ironrag, ref, change_token="t1")
+    before = state.get("page", "1")
     with pytest.raises(ValueError, match="POLICY source path"):
         await orchestrator.push_ref(ref, enrichment_scope="text_and_embedding")
 
-    assert ironrag.creates == []
-    assert state.get("page", "1") is None
+    assert not ironrag.creates and not ironrag.revisions
+    assert state.get("page", "1") == before
 
 
 @pytest.mark.asyncio

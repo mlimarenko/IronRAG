@@ -1,12 +1,12 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import DashboardPage from './DashboardPage'
+import { dashboardPollInterval } from './model/dashboardPolling'
 
-const dashboardStyles = readFileSync(resolve(process.cwd(), 'src/styles/dashboard.css'), 'utf8')
+const readinessButton = () => screen.getByRole('button', { name: /dashboard\.answerReadiness/ })
+const graphButton = () => screen.getByRole('button', { name: /dashboard\.graphReadiness/ })
 
 const mocks = vi.hoisted(() => ({
   app: {
@@ -75,6 +75,7 @@ const mocks = vi.hoisted(() => ({
     isLoading: false,
     isError: false,
     isFetching: false,
+    errorUpdatedAt: 0,
     refetch: vi.fn(),
   },
 }))
@@ -84,7 +85,10 @@ vi.mock('@tanstack/react-query', () => ({
 }))
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    t: (key: string, values?: { value: string; total: string }) =>
+      key === 'dashboard.ratio' ? `${values?.value} of ${values?.total}` : key,
+  }),
 }))
 
 vi.mock('@/shared/contexts/app-context', () => ({
@@ -135,7 +139,10 @@ describe('DashboardPage knowledge coverage', () => {
 
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Example library')
     expect(screen.getByRole('button', { name: 'common.refresh' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'dashboard.ask' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'dashboard.ask' })).toHaveAttribute(
+      'href',
+      '/assistant',
+    )
     expect(screen.queryByText('dashboard.subtitle')).not.toBeInTheDocument()
   })
 
@@ -155,25 +162,17 @@ describe('DashboardPage knowledge coverage', () => {
       </MemoryRouter>,
     )
 
-    const ring = document.querySelector('.coverage-orbit')
-    expect(ring).toHaveAttribute('aria-valuenow', '63')
-    expect(ring).toHaveAccessibleName('dashboard.documentReadinessCoverage')
-    expect(ring).toHaveTextContent('63%')
-    expect(screen.getByText('dashboard.factMapComplete')).toBeInTheDocument()
+    expect(readinessButton()).toHaveTextContent('43 of 68')
+    expect(graphButton()).toHaveTextContent('43 of 43')
     expect(screen.queryByText('dashboard.factMapBuilding')).not.toBeInTheDocument()
+    fireEvent.click(readinessButton())
     expect(screen.getByRole('link', { name: 'dashboard.inFlightDocuments' })).toHaveAttribute(
       'href',
       '/documents?status=inflight',
     )
-    for (const key of ['dashboard.readyForSearch', 'dashboard.factMapCompleteDocuments']) {
-      expect(screen.getByRole('progressbar', { name: key })).toHaveAttribute('aria-valuenow', '63')
-    }
-    expect(
-      screen.getByRole('progressbar', { name: 'dashboard.notReadyDocuments' }),
-    ).toHaveAttribute('aria-valuenow', '37')
-    expect(
-      screen.getByRole('progressbar', { name: 'dashboard.factMapLimitedDocuments' }),
-    ).toHaveAttribute('aria-valuenow', '0')
+    expect(screen.getByRole('link', { name: /dashboard\.readyForSearch/ })).toHaveTextContent(
+      '63.2%',
+    )
   })
 
   it('keeps graphless ready documents fully ready for answers', () => {
@@ -184,10 +183,8 @@ describe('DashboardPage knowledge coverage', () => {
         <DashboardPage />
       </MemoryRouter>,
     )
-    expect(
-      screen.getByRole('progressbar', { name: 'dashboard.documentReadinessCoverage' }),
-    ).toHaveAttribute('aria-valuenow', '100')
-    expect(screen.getByText('dashboard.factMapIncomplete')).toBeInTheDocument()
+    expect(readinessButton()).toHaveTextContent('4 of 4')
+    expect(graphButton()).toHaveTextContent('0 of 4')
   })
 
   it('accounts for every not-ready lifecycle bucket without calling queued work active', () => {
@@ -207,14 +204,22 @@ describe('DashboardPage knowledge coverage', () => {
 
     const notReadyMetric = screen.getByRole('link', { name: /dashboard\.notReadyForSearch/ })
     expect(notReadyMetric).toHaveTextContent('10')
-    // Only the buckets that hold something: a fixed four-part line spent its
-    // width on zeros and wrapped to a second row to report them.
-    expect(notReadyMetric).toHaveTextContent('dashboard.notReadyProcessing')
-    expect(notReadyMetric).toHaveTextContent('dashboard.notReadyQueued')
-    expect(notReadyMetric).toHaveTextContent('dashboard.notReadyFailed')
-    expect(notReadyMetric).toHaveTextContent('dashboard.notReadyCanceled')
-    expect(notReadyMetric).toHaveTextContent('dashboard.notReadyPaused')
-    expect(notReadyMetric).toHaveTextContent('dashboard.notReadyPendingMaterialization')
+    fireEvent.click(readinessButton())
+    const destinations = within(screen.getByRole('dialog'))
+      .getAllByRole('link')
+      .map((a) => a.getAttribute('href'))
+    expect(destinations).toEqual(
+      [
+        'ready',
+        'processing',
+        'queued',
+        'paused',
+        'pending_materialization',
+        'failed',
+        'canceled',
+        'inflight',
+      ].map((status) => `/documents?status=${status}`),
+    )
   })
 
   it('shows readable publications independently and counts graphless ready documents', () => {
@@ -231,15 +236,16 @@ describe('DashboardPage knowledge coverage', () => {
       </MemoryRouter>,
     )
     expect(screen.getByRole('link', { name: /dashboard\.materials/ })).toHaveTextContent(
-      '5 dashboard.availableNow',
+      'dashboard.readableDocuments',
     )
+    fireEvent.click(graphButton())
     const graphGap = screen.getByRole('link', { name: /dashboard\.factMapLimitedDocuments/ })
     expect(graphGap).toHaveTextContent('3')
     expect(graphGap).toHaveAttribute('href', '/documents?status=graphgap')
   })
 
   it('names only the not-ready buckets that hold something', () => {
-    mocks.queryResult.data.metrics.total = 11
+    mocks.queryResult.data.metrics.total = 6
     mocks.queryResult.data.metrics.processing = 2
     mocks.queryResult.data.metrics.queued = 0
     mocks.queryResult.data.metrics.failed = 0
@@ -252,14 +258,11 @@ describe('DashboardPage knowledge coverage', () => {
     )
 
     const notReadyMetric = screen.getByRole('link', { name: /dashboard\.notReadyForSearch/ })
-    expect(notReadyMetric).toHaveTextContent('dashboard.notReadyProcessing')
-    expect(notReadyMetric).not.toHaveTextContent('dashboard.notReadyQueued')
-    expect(notReadyMetric).not.toHaveTextContent('dashboard.notReadyFailed')
-    expect(notReadyMetric).not.toHaveTextContent('dashboard.notReadyCanceled')
-    // A comma-joined list of statuses is not a filter the documents screen
-    // parses: it silently fell back to the unfiltered list, so this card
-    // counted seven materials and opened a page showing all hundred.
     expect(notReadyMetric).toHaveAttribute('href', '/documents?status=notready')
+    fireEvent.click(readinessButton())
+    const links = within(screen.getByRole('dialog')).getAllByRole('link')
+    expect(links).toHaveLength(2)
+    expect(links[1]).toHaveAttribute('href', '/documents?status=processing')
   })
 
   it('describes search and the optional fact map without projection terminology', () => {
@@ -274,16 +277,15 @@ describe('DashboardPage knowledge coverage', () => {
 
     expect(panel).not.toBeNull()
     const coverage = within(panel as HTMLElement)
-    expect(coverage.getByText('dashboard.memoryReadinessExplanation')).toBeInTheDocument()
-    expect(coverage.getAllByText('dashboard.readyForSearch')).toHaveLength(2)
-    expect(coverage.getByText('dashboard.factMapCompleteDocuments')).toBeInTheDocument()
-    expect(coverage.getByText('dashboard.factMapLimitedDocuments')).toBeInTheDocument()
-    expect(coverage.queryByText('dashboard.inActiveProjection')).not.toBeInTheDocument()
-    expect(coverage.queryByText('dashboard.outsideActiveProjection')).not.toBeInTheDocument()
-    expect(coverage.queryByText('dashboard.relationshipsBuilding')).not.toBeInTheDocument()
+    expect(coverage.getAllByText('dashboard.answerReadiness')).toHaveLength(1)
+    expect(coverage.getByText('dashboard.graphReadiness')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
 
     expect(coverage.getByText('dashboard.technicalDetails')).toBeInTheDocument()
     expect(coverage.getByText('dashboard.factMapStatus')).toBeInTheDocument()
+    // A typed-fact count equal to the graph-ready count repeats the coverage
+    // row; the technical section stays quiet until the numbers differ.
+    expect(coverage.queryByText('dashboard.factDocsSimple')).not.toBeInTheDocument()
   })
 
   it('sends the missing-relations row to the documents that can be reprocessed, not to the map', () => {
@@ -293,8 +295,7 @@ describe('DashboardPage knowledge coverage', () => {
       </MemoryRouter>,
     )
 
-    // Both document counts open their exact subsets rather than a graph
-    // canvas or the superset of all ready documents.
+    fireEvent.click(graphButton())
     expect(screen.getByText('dashboard.factMapCompleteDocuments').closest('a')).toHaveAttribute(
       'href',
       '/documents?status=graphready',
@@ -305,7 +306,7 @@ describe('DashboardPage knowledge coverage', () => {
     )
   })
 
-  it('never falls back to the sidebar label for its own heading', () => {
+  it('names the page and the missing selection once, without an inert refresh', () => {
     mocks.app.activeLibrary = null as unknown as { id: string; name: string }
     try {
       render(
@@ -314,12 +315,10 @@ describe('DashboardPage knowledge coverage', () => {
         </MemoryRouter>,
       )
 
-      // The eyebrow already carries the section name and the sidebar entry now
-      // uses the same words, so reusing `nav.dashboard` here printed the same
-      // string twice in one header and never said what was missing.
-      const header = screen.getByRole('heading', { level: 1 })
-      expect(header).toHaveTextContent('dashboard.noLibrary')
-      expect(header).not.toHaveTextContent('nav.dashboard')
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('nav.dashboard')
+      expect(screen.queryByText('dashboard.eyebrow')).not.toBeInTheDocument()
+      expect(screen.getByText('shell.noLibrarySelected')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'common.refresh' })).not.toBeInTheDocument()
     } finally {
       mocks.app.activeLibrary = { id: 'library-1', name: 'Example library' }
     }
@@ -377,7 +376,7 @@ describe('DashboardPage knowledge coverage', () => {
 
     // One notice has one destination, and it is the screen that resolves it —
     // not an anchor to a list of one item sitting right below the tile.
-    expect(screen.getByText('dashboard.attentionOpenOne').closest('a')).toHaveAttribute(
+    expect(screen.getByText('dashboard.attention').closest('a')).toHaveAttribute(
       'href',
       '/admin/queue',
     )
@@ -412,7 +411,8 @@ describe('DashboardPage knowledge coverage', () => {
     // The panel is already in the viewport, so the browser scrolls nowhere and
     // the click reads as dead unless something visibly moves.
     expect(list).toHaveAttribute('tabindex', '-1')
-    expect(dashboardStyles).toContain('.attention-list:focus-visible')
+    fireEvent.click(screen.getByRole('link', { name: 'dashboard.attentionCount' }))
+    expect(list).toHaveFocus()
   })
 
   it('drops the readiness badge from finished documents in the recent list', () => {
@@ -502,7 +502,7 @@ describe('DashboardPage knowledge coverage', () => {
     const attentionMetric = screen.getByRole('link', { name: 'dashboard.attentionCount' })
     expect(attentionMetric).toHaveTextContent('3')
     expect(attentionMetric).toHaveAttribute('href', '#dashboard-attention')
-    expect(screen.getByRole('heading', { name: 'dashboard.attention' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'dashboard.noticesTitle' })).toBeInTheDocument()
     expect(screen.queryByText('dashboard.backgroundWork')).not.toBeInTheDocument()
   })
 
@@ -516,9 +516,11 @@ describe('DashboardPage knowledge coverage', () => {
       </MemoryRouter>,
     )
 
-    expect(screen.getByText('dashboard.factMapIncomplete')).toBeInTheDocument()
-    expect(screen.queryByText('dashboard.factMapComplete')).not.toBeInTheDocument()
-    expect(screen.queryByText('dashboard.enhancementsBuilding')).not.toBeInTheDocument()
+    expect(graphButton()).toHaveTextContent('2 of 4')
+    expect(screen.queryByText('dashboard.factMapBuilding')).not.toBeInTheDocument()
+    // A ready graph is already stated by the coverage row; a separate
+    // "Graph state: Ready" line only repeats it.
+    expect(screen.queryByText('dashboard.factMapStatus')).not.toBeInTheDocument()
 
     mocks.queryResult.data.metrics.graphSparse = 0
     mocks.queryResult.data.metrics.graphReady = 4
@@ -528,7 +530,7 @@ describe('DashboardPage knowledge coverage', () => {
       </MemoryRouter>,
     )
 
-    expect(screen.getByText('dashboard.factMapComplete')).toBeInTheDocument()
+    expect(graphButton()).toHaveTextContent('4 of 4')
   })
 
   it('does not call an empty fact map complete when no documents are ready', () => {
@@ -545,7 +547,9 @@ describe('DashboardPage knowledge coverage', () => {
     )
 
     expect(screen.getByText('dashboard.factMapNotAvailable')).toBeInTheDocument()
-    expect(screen.queryByText('dashboard.factMapComplete')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /dashboard\.graphReadiness/ }),
+    ).not.toBeInTheDocument()
   })
 
   it('shows an empty library without presenting a completion percentage', () => {
@@ -561,7 +565,12 @@ describe('DashboardPage knowledge coverage', () => {
       </MemoryRouter>,
     )
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
-    expect(screen.getByText('dashboard.noDocs')).toBeInTheDocument()
+    expect(screen.getByText('documents.noDocs')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'nav.goToDocuments' })).toHaveAttribute(
+      'href',
+      '/documents',
+    )
+    expect(screen.queryByRole('link', { name: 'dashboard.ask' })).not.toBeInTheDocument()
   })
 
   it('does not offer drilldowns into empty document buckets', () => {
@@ -572,9 +581,9 @@ describe('DashboardPage knowledge coverage', () => {
         <DashboardPage />
       </MemoryRouter>,
     )
-    for (const key of ['dashboard.notReadyDocuments', 'dashboard.factMapLimitedDocuments']) {
-      expect(screen.getByText(key).closest('a')).toBeNull()
-    }
+    fireEvent.click(graphButton())
+    expect(within(screen.getByRole('dialog')).getAllByRole('link')).toHaveLength(1)
+    expect(screen.queryByText('dashboard.factMapLimitedDocuments')).not.toBeInTheDocument()
     expect(screen.getByText('dashboard.factDocsSimple').closest('a')).toBeNull()
   })
 
@@ -608,15 +617,18 @@ describe('DashboardPage knowledge coverage', () => {
     )
 
     expect(screen.getByRole('link', { name: /dashboard\.materials/ })).toHaveTextContent('14,638')
+    fireEvent.click(readinessButton())
+    expect(screen.getByRole('link', { name: /dashboard\.readyForSearch/ })).toHaveTextContent(
+      '>99.9%',
+    )
+    fireEvent.click(readinessButton())
+    fireEvent.click(graphButton())
     expect(screen.getByText('dashboard.factMapCompleteDocuments').closest('a')).toHaveTextContent(
       '1,342',
     )
     expect(screen.getByText('dashboard.factMapLimitedDocuments').closest('a')).toHaveTextContent(
       '13,290',
     )
-    expect(
-      screen.getByRole('progressbar', { name: 'dashboard.documentReadinessCoverage' }),
-    ).toHaveAttribute('aria-valuenow', '99')
     expect(screen.getByRole('link', { name: 'dashboard.attentionCount' })).toHaveTextContent('4')
     expect(screen.getByRole('link', { name: /dashboard\.notReadyForSearch/ })).toHaveTextContent(
       '6',
@@ -715,10 +727,11 @@ describe('DashboardPage knowledge coverage', () => {
   })
 
   it.each([0, 10, 100])(
-    'renders document readiness %s with matching visual and progress semantics',
+    'renders document readiness %s with exact segment widths and an accessible count',
     (ready) => {
       mocks.queryResult.data.metrics.ready = ready
       mocks.queryResult.data.metrics.total = 100
+      mocks.queryResult.data.metrics.queued = 100 - ready
       mocks.queryResult.data.metrics.graphReady = 0
       mocks.queryResult.data.metrics.graphSparse = ready
 
@@ -728,21 +741,13 @@ describe('DashboardPage knowledge coverage', () => {
         </MemoryRouter>,
       )
 
-      const donut = screen.getByRole('progressbar', {
-        name: 'dashboard.documentReadinessCoverage',
-      })
-      expect(donut).toHaveAttribute('aria-valuemin', '0')
-      expect(donut).toHaveAttribute('aria-valuemax', '100')
-      expect(donut).toHaveAttribute('aria-valuenow', String(ready))
-      expect(donut).toHaveStyle(`--coverage-percent: ${ready}%`)
-      expect(donut).toHaveTextContent(`${ready}%`)
+      const distribution = readinessButton()
+      expect(distribution).toHaveAccessibleName(`dashboard.answerReadiness ${ready} of 100`)
+      const segment = distribution.querySelector('[data-status="ready"]')
+      if (ready === 0) expect(segment).toBeNull()
+      else expect(segment).toHaveStyle({ width: `${ready}%` })
     },
   )
-
-  it('uses the reported percentage as the completed conic-gradient sector', () => {
-    expect(dashboardStyles).toContain('var(--ready) 0 var(--coverage-percent)')
-    expect(dashboardStyles).toContain('var(--surface-3) var(--coverage-percent) 100%')
-  })
 
   it('does not infer relationship construction from queued document ingestion', () => {
     mocks.queryResult.data.graph.status = 'partial'
@@ -756,7 +761,7 @@ describe('DashboardPage knowledge coverage', () => {
       </MemoryRouter>,
     )
 
-    expect(screen.getByText('dashboard.factMapIncomplete')).toBeInTheDocument()
+    expect(graphButton()).toHaveTextContent('2 of 4')
     expect(screen.queryByText('dashboard.factMapBuilding')).not.toBeInTheDocument()
 
     mocks.queryResult.data.metrics.queued = 3
@@ -767,15 +772,22 @@ describe('DashboardPage knowledge coverage', () => {
     )
 
     expect(screen.queryByText('dashboard.factMapBuilding')).not.toBeInTheDocument()
-    expect(screen.getByText('dashboard.factMapIncomplete')).toBeInTheDocument()
+    expect(graphButton()).toHaveTextContent('2 of 4')
   })
 })
 
 describe('DashboardPage refresh behaviour', () => {
   afterEach(() => {
-    vi.useRealTimers()
     mocks.queryResult.isError = false
+    mocks.queryResult.errorUpdatedAt = 0
     mocks.queryResult.refetch = vi.fn()
+  })
+
+  it('polls slowly when idle and backs off after failed polls', () => {
+    expect(dashboardPollInterval(0)).toBe(15_000)
+    expect(dashboardPollInterval(1)).toBe(30_000)
+    expect(dashboardPollInterval(2)).toBe(60_000)
+    expect(dashboardPollInterval(9)).toBe(60_000)
   })
 
   it('refetches on manual refresh and disables it while a request is in flight', () => {
@@ -802,89 +814,49 @@ describe('DashboardPage refresh behaviour', () => {
     }
   })
 
-  it('waits for the previous poll to answer before asking again', async () => {
+  it('keeps the loaded screen when a background poll fails and warns only after sustained failure', () => {
     vi.useFakeTimers()
-    let settle: (() => void) | undefined
-    const refetch = vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          settle = resolve
-        }),
-    )
-    mocks.queryResult.refetch = refetch
-
-    render(
-      <MemoryRouter>
-        <DashboardPage />
-      </MemoryRouter>,
-    )
-
-    await vi.advanceTimersByTimeAsync(2_500)
-    expect(refetch).toHaveBeenCalledTimes(1)
-
-    // The response is slower than the interval. A fixed interval would have
-    // opened a second request on top of the first one by now.
-    await vi.advanceTimersByTimeAsync(5_000)
-    expect(refetch).toHaveBeenCalledTimes(1)
-
-    settle?.()
-    await vi.advanceTimersByTimeAsync(2_499)
-    expect(refetch).toHaveBeenCalledTimes(1)
-
-    await vi.advanceTimersByTimeAsync(1)
-    expect(refetch).toHaveBeenCalledTimes(2)
-  })
-
-  it('skips its turn while the tab is hidden and resumes when it comes back', async () => {
-    vi.useFakeTimers()
-    const refetch = vi.fn(() => Promise.resolve())
-    mocks.queryResult.refetch = refetch
-    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
-
     try {
-      render(
+      mocks.queryResult.isError = true
+      const { rerender } = render(
         <MemoryRouter>
           <DashboardPage />
         </MemoryRouter>,
       )
 
-      await vi.advanceTimersByTimeAsync(10_000)
-      expect(refetch).not.toHaveBeenCalled()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.queryByRole('status')).not.toBeInTheDocument()
+      expect(screen.getByText('dashboard.notReadyForSearch')).toBeInTheDocument()
 
-      visibility.mockReturnValue('visible')
-      await vi.advanceTimersByTimeAsync(2_500)
-      expect(refetch).toHaveBeenCalledTimes(1)
-    } finally {
-      visibility.mockRestore()
-    }
-  })
+      act(() => {
+        vi.advanceTimersByTime(30_000)
+      })
+      expect(screen.getByRole('status')).toHaveTextContent('dashboard.refreshFailed')
 
-  it('keeps the loaded screen when a background poll fails and only errors with nothing to show', () => {
-    mocks.queryResult.isError = true
-
-    const { unmount } = render(
-      <MemoryRouter>
-        <DashboardPage />
-      </MemoryRouter>,
-    )
-
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.getByRole('status')).toHaveTextContent('dashboard.refreshFailed')
-    expect(screen.getByText('dashboard.notReadyForSearch')).toBeInTheDocument()
-    unmount()
-
-    const loaded = mocks.queryResult.data
-    mocks.queryResult.data = undefined as unknown as typeof loaded
-    try {
-      render(
+      mocks.queryResult.isError = false
+      rerender(
         <MemoryRouter>
           <DashboardPage />
         </MemoryRouter>,
       )
+      expect(screen.queryByRole('status')).not.toBeInTheDocument()
 
-      expect(screen.getByRole('alert')).toBeInTheDocument()
+      const loaded = mocks.queryResult.data
+      mocks.queryResult.data = undefined as unknown as typeof loaded
+      mocks.queryResult.isError = true
+      try {
+        rerender(
+          <MemoryRouter>
+            <DashboardPage />
+          </MemoryRouter>,
+        )
+
+        expect(screen.getByRole('alert')).toBeInTheDocument()
+      } finally {
+        mocks.queryResult.data = loaded
+      }
     } finally {
-      mocks.queryResult.data = loaded
+      vi.useRealTimers()
     }
   })
 })

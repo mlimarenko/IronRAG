@@ -38,6 +38,7 @@ pub struct ParsedReplaceMultipart {
     pub language_code: Option<String>,
     pub source_uri: Option<String>,
     pub visibility_intent_id: Option<Uuid>,
+    pub pending_intent_operation_id: Option<Uuid>,
     pub enrichment_scope: Option<EnrichmentScope>,
     pub file_name: String,
     pub mime_type: Option<String>,
@@ -62,6 +63,7 @@ struct RawMultipartFields {
     language_code: Option<String>,
     source_uri: Option<String>,
     visibility_intent_id: Option<String>,
+    pending_intent_operation_id: Option<String>,
     document_hint: Option<String>,
     enrichment_scope: Option<String>,
     file: Option<ParsedMultipartFile>,
@@ -104,6 +106,10 @@ async fn read_multipart_fields(
             "visibility_intent_id" => {
                 fields.visibility_intent_id =
                     Some(read_text_field(field, "visibility_intent_id").await?)
+            }
+            "pending_intent_operation_id" => {
+                fields.pending_intent_operation_id =
+                    Some(read_text_field(field, "pending_intent_operation_id").await?)
             }
             "document_hint" => {
                 fields.document_hint = Some(read_text_field(field, "document_hint").await?);
@@ -148,19 +154,27 @@ pub(super) async fn parse_replace_multipart(
     let file = fields.file.ok_or_else(|| {
         ApiError::from_upload_admission(UploadAdmissionError::missing_upload_file("missing file"))
     })?;
+    let idempotency_key = fields.idempotency_key.and_then(normalize_optional_text);
+    let visibility_intent_id =
+        parse_optional_uuid(fields.visibility_intent_id, "visibility_intent_id")?;
+    let pending_intent_operation_id =
+        parse_optional_uuid(fields.pending_intent_operation_id, "pending_intent_operation_id")?;
+    if pending_intent_operation_id.is_some()
+        && (visibility_intent_id.is_none() || idempotency_key.is_none())
+    {
+        return Err(ApiError::BadRequest(
+            "pending_intent_operation_id requires visibility_intent_id and idempotency_key"
+                .to_owned(),
+        ));
+    }
     Ok(ParsedReplaceMultipart {
-        idempotency_key: fields.idempotency_key.and_then(normalize_optional_text),
+        idempotency_key,
         document_hint: normalize_optional_document_hint(fields.document_hint)?,
         title: fields.title.and_then(normalize_optional_text),
         language_code: fields.language_code.and_then(normalize_optional_text),
         source_uri: fields.source_uri.and_then(normalize_optional_text),
-        visibility_intent_id: fields
-            .visibility_intent_id
-            .map(|raw| {
-                Uuid::parse_str(raw.trim())
-                    .map_err(|_| ApiError::BadRequest("invalid visibility_intent_id".to_owned()))
-            })
-            .transpose()?,
+        visibility_intent_id,
+        pending_intent_operation_id,
         enrichment_scope: parse_enrichment_scope(fields.enrichment_scope)?,
         file_name: file.file_name,
         mime_type: file.mime_type,
@@ -190,6 +204,7 @@ fn is_allowed_replace_field(field_name: &str) -> bool {
             | "language_code"
             | "source_uri"
             | "visibility_intent_id"
+            | "pending_intent_operation_id"
             | "enrichment_scope"
             | "file"
     )
@@ -201,6 +216,13 @@ fn parse_enrichment_scope(raw: Option<String>) -> Result<Option<EnrichmentScope>
         "full" => Ok(EnrichmentScope::Full),
         "text_and_embedding" => Ok(EnrichmentScope::TextAndEmbedding),
         _ => Err(ApiError::BadRequest("invalid enrichment_scope".to_owned())),
+    })
+    .transpose()
+}
+
+fn parse_optional_uuid(raw: Option<String>, field: &str) -> Result<Option<Uuid>, ApiError> {
+    raw.map(|value| {
+        Uuid::parse_str(value.trim()).map_err(|_| ApiError::BadRequest(format!("invalid {field}")))
     })
     .transpose()
 }
@@ -384,6 +406,7 @@ mod tests {
         assert!(!is_allowed_upload_field("unknown"));
         assert!(!is_allowed_upload_field("visibility_policy"));
         assert!(!is_allowed_upload_field("visibilityPolicy"));
+        assert!(!is_allowed_upload_field("pending_intent_operation_id"));
     }
 
     #[test]
@@ -393,6 +416,7 @@ mod tests {
         assert!(!is_allowed_replace_field("visibility_policy"));
         assert!(!is_allowed_replace_field("visibilityPolicy"));
         assert!(is_allowed_replace_field("visibility_intent_id"));
+        assert!(is_allowed_replace_field("pending_intent_operation_id"));
         assert!(is_allowed_replace_field("language_code"));
         assert!(is_allowed_replace_field("source_uri"));
         assert!(is_allowed_replace_field("file"));

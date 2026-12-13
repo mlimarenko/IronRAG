@@ -187,6 +187,7 @@ fn projection() -> ironrag_backend::integrations::extraction_protocol::Extractio
         units: Vec::new(),
         visual_inputs: Vec::new(),
         warnings: Vec::new(),
+        html: None,
     }
 }
 

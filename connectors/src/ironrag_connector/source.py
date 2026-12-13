@@ -32,7 +32,7 @@ and fetch time.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -268,6 +268,16 @@ def dependents_token_from(entries: Iterable[str]) -> str:
 def dependent_kinds(adapter: SourceAdapter) -> tuple[str, ...]:
     """Kinds reached only through a parent's fetch, in declaration order."""
     return tuple(kind for kind in adapter.kinds if kind not in adapter.primary_kinds)
+
+
+type ObservationOrder = Callable[[str], Mapping[str, tuple[int, str]]]
+
+
+@runtime_checkable
+class ObservationOrderedSource(Protocol):
+    """Order a validated snapshot by priority and last observation time."""
+
+    observation_order: ObservationOrder | None
 
 
 @runtime_checkable

@@ -2674,6 +2674,170 @@ async fn seed_grid_readable_revision(pool: &PgPool, revision_id: Uuid) -> anyhow
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires local postgres service"]
+async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
+    let settings = Settings::from_env()?;
+    let (pool, temp_database) = connect_postgres(&settings).await?;
+    let fixture = ContentRepositoryFixture::create(&pool).await?;
+    let result = async {
+        let a =
+            seed_grid_document(&pool, &fixture, "word-a", "a.txt", Some("text/plain"), 1).await?;
+        let b =
+            seed_grid_document(&pool, &fixture, "word-b", "b.txt", Some("text/plain"), 1).await?;
+        for (id, text) in [(a, "Zevrin zevrin ZEVRIN Zevrins"), (b, "Zevrin Zevrin Zevrin Zevrin")]
+        {
+            sqlx::query(
+                "update knowledge_revision set normalized_text = $2 where document_id = $1",
+            )
+            .bind(id)
+            .bind(text)
+            .execute(&pool)
+            .await?;
+        }
+        let word = content_document_list_repository::ExactWord::parse("Zevrin")
+            .map_err(anyhow::Error::msg)?;
+        macro_rules! count {
+            ($ids:expr) => {
+                content_document_list_repository::count_exact_word(
+                    &pool,
+                    fixture.workspace_id,
+                    fixture.library_id,
+                    $ids,
+                    &word,
+                )
+                .await?
+            };
+        }
+        let all = count!(None);
+        assert_eq!(all.total, Some(7));
+        assert_eq!(all.evidence.len(), 2);
+        assert!(all.evidence.iter().all(|row| row.title_unique_in_scope));
+        let a_before = count!(Some(&[a]));
+        assert_eq!(a_before.total, Some(3));
+        assert!(a_before.evidence.iter().all(|row| row.title_unique_in_scope));
+        let duplicate_title =
+            seed_grid_document(&pool, &fixture, "word-c", "a.txt", Some("text/plain"), 1).await?;
+        sqlx::query("update knowledge_revision set normalized_text = $2 where document_id = $1")
+            .bind(duplicate_title)
+            .bind("No match here")
+            .execute(&pool)
+            .await?;
+        let duplicated_title = count!(Some(&[a, duplicate_title]));
+        assert_eq!(duplicated_title.total, Some(3));
+        assert_eq!(duplicated_title.evidence.len(), 1);
+        assert_eq!(duplicated_title.evidence[0].document_title.as_deref(), Some("a.txt"));
+        assert!(
+            !duplicated_title.evidence[0].title_unique_in_scope,
+            "a zero-count document sharing the title did not make it ambiguous"
+        );
+        let predecessor = a_before.evidence[0].revision_id;
+        assert_eq!(all.evidence.iter().find(|row| row.document_id == a).unwrap().count, 3);
+        assert_eq!(all.evidence.iter().find(|row| row.document_id == b).unwrap().count, 4);
+        assert_eq!(count!(Some(&[])).total, Some(0));
+        let absent = content_document_list_repository::ExactWord::parse("absent")
+            .map_err(anyhow::Error::msg)?;
+        let zero_before = content_document_list_repository::count_exact_word(
+            &pool, fixture.workspace_id, fixture.library_id, None, &absent,
+        ).await?;
+        assert_eq!(zero_before.total, Some(0));
+        sqlx::query("update knowledge_revision set normalized_text = normalized_text || ' changed' where document_id = $1")
+            .bind(b).execute(&pool).await?;
+        let zero_after = content_document_list_repository::count_exact_word(
+            &pool, fixture.workspace_id, fixture.library_id, None, &absent,
+        ).await?;
+        assert_eq!(zero_after.total, Some(0));
+        assert_ne!(zero_before.snapshot_digest, zero_after.snapshot_digest);
+        assert_eq!(a_before.snapshot_digest, count!(Some(&[a])).snapshot_digest);
+        let replacement_text = "Zevrin zevrin zevrin";
+        let replacement = create_imported_fixture_revision(
+            &pool,
+            &NewContentRevision {
+                admission_identity: None,
+                document_id: a,
+                workspace_id: fixture.workspace_id,
+                library_id: fixture.library_id,
+                revision_number: 2,
+                parent_revision_id: Some(predecessor),
+                content_source_kind: "upload",
+                checksum: &format!("sha256:{}", hex::encode(Sha256::digest(replacement_text))),
+                mime_type: "text/plain",
+                byte_size: i64::try_from(replacement_text.len())?,
+                title: Some("new.txt"),
+                language_code: None,
+                source_uri: None,
+                document_hint: None,
+                storage_key: Some("new.txt"),
+                created_by_principal_id: Some(fixture.principal_id),
+            },
+            "new.txt",
+        )
+        .await?;
+        seed_grid_readable_revision(&pool, replacement.id).await?;
+        sqlx::query("update knowledge_revision set normalized_text = $2 where revision_id = $1")
+            .bind(replacement.id)
+            .bind(replacement_text)
+            .execute(&pool)
+            .await?;
+        content_document_head_repository::upsert_document_head(
+            &pool,
+            &NewContentDocumentHead {
+                document_id: a,
+                active_revision_id: Some(replacement.id),
+                readable_revision_id: Some(replacement.id),
+                publishing_mutation_item_id: None,
+                latest_mutation_id: None,
+                latest_successful_attempt_id: None,
+            },
+        )
+        .await?;
+        let after = count!(Some(&[a]));
+        assert_eq!(after.total, a_before.total);
+        assert_ne!(after.snapshot_digest, a_before.snapshot_digest);
+        assert_eq!(after.evidence[0].revision_id, replacement.id);
+        sqlx::query("update knowledge_revision set normalized_text = $2 where revision_id = $1")
+            .bind(replacement.id)
+            .bind(format!("{replacement_text} Zevrin"))
+            .execute(&pool)
+            .await?;
+        let changed_text = count!(Some(&[a]));
+        assert_eq!(changed_text.evidence[0].revision_id, replacement.id);
+        assert_eq!(changed_text.total, Some(4));
+        assert!(changed_text.source_truth_version > after.source_truth_version);
+        assert_ne!(changed_text.snapshot_digest, after.snapshot_digest);
+        assert!(
+            count!(None).evidence.iter().all(|row| row.revision_id != predecessor),
+            "retained predecessor was counted as current"
+        );
+        content_document_repository::update_document_state(&pool, b, "deleted", Some(Utc::now()))
+            .await?
+            .context("count fixture document was not retired")?;
+        assert_eq!(count!(None).total, Some(4));
+        assert_eq!(count!(Some(&[b])).total, Some(0));
+        let pending =
+            seed_grid_document(&pool, &fixture, "pending", "pending.txt", None, 0).await?;
+        let incomplete = count!(None);
+        assert_eq!(incomplete.total, None);
+        assert!(incomplete.snapshot_digest.is_none());
+        assert_eq!(incomplete.incomplete_documents, 1);
+        assert_eq!(count!(Some(&[pending])).total, None);
+        sqlx::query(
+            "update content_document_head set readable_revision_id = null where document_id = $1",
+        )
+        .bind(a)
+        .execute(&pool)
+        .await?;
+        let stale = count!(Some(&[a]));
+        assert_eq!(stale.total, None);
+        assert!(stale.evidence.is_empty());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    pool.close().await;
+    temp_database.drop().await?;
+    result
+}
+
 /// Arguments for a document-list page walk. `Default` is the common
 /// external-key ascending, first-page, unfiltered read.
 struct GridPageArgs<'a> {

@@ -13,7 +13,6 @@ const initialScope: DocumentFacetScope = {
   searchStatus: [],
   normalizedSearch: null,
   searchRanges: null,
-  status: undefined,
   indexing: undefined,
   ids: undefined,
   snapshotAt: '2026-10-01T12:00:00Z',

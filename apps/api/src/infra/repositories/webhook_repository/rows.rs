@@ -53,6 +53,7 @@ pub struct WebhookSubscriptionViewRow {
     pub target_url: String,
     pub event_types: Vec<String>,
     pub active: bool,
+    pub delete_requested_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -68,6 +69,7 @@ impl std::fmt::Debug for WebhookSubscriptionViewRow {
             .field("target_url", &"<redacted>")
             .field("event_types", &self.event_types)
             .field("active", &self.active)
+            .field("delete_requested_at", &self.delete_requested_at)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()

@@ -206,3 +206,24 @@ async def test_cancelling_a_caller_waiting_for_its_slot_releases_the_lock() -> N
     # The cancelled wait released the lock, so the next caller still gets a slot.
     await asyncio.wait_for(waiter(), timeout=5.0)
     assert sleeps == 2
+
+
+@pytest.mark.asyncio
+async def test_request_throttle_penalize_delays_subsequent_callers() -> None:
+    clock = FakeClock()
+    throttle = RequestThrottle(0.0, monotonic=clock.monotonic, sleep=clock.sleep)
+
+    async with throttle:
+        pass
+    assert clock.now == 0.0
+
+    # One worker receives HTTP 429 with Retry-After: 5s and penalizes the shared gate.
+    throttle.penalize(5.0)
+    async with throttle:
+        pass
+    assert clock.now == 5.0
+
+    # Once the cooldown has elapsed, callers proceed without extra delay.
+    async with throttle:
+        pass
+    assert clock.now == 5.0

@@ -9,7 +9,10 @@ from ironrag_connector.sources.youtrack.config import YouTrackSettings
 from ironrag_connector.sources.youtrack.youtrack import (
     YouTrackClient,
     YouTrackError,
+    YouTrackHttpError,
     YouTrackNotFoundError,
+    YouTrackPaginationError,
+    YouTrackTransportError,
 )
 
 RELATED_COLLECTION_CASES = (
@@ -114,6 +117,9 @@ RELATED_COLLECTION_CASES = (
 )
 
 
+ARTICLE_VISIBILITY = "visibility($type,permittedUsers(id,login),permittedGroups(id,name,$type))"
+
+
 def _settings(**overrides: object) -> YouTrackSettings:
     data: dict[str, object] = {
         "youtrack_base_url": "https://tracker.example.com/youtrack",
@@ -177,7 +183,7 @@ async def test_list_articles_paginates_and_preserves_context_path() -> None:
     assert requests[0].url.params["$skip"] == "0"
     assert "content" not in requests[0].url.params["fields"]
     assert "attachments(" not in requests[0].url.params["fields"]
-    assert "visibility($type)" in requests[0].url.params["fields"]
+    assert ARTICLE_VISIBILITY in requests[0].url.params["fields"]
     assert "parentArticle(id,idReadable)" in requests[0].url.params["fields"]
     assert requests[0].headers["Authorization"] == "Bearer perm:synthetic-token"
 
@@ -212,7 +218,7 @@ async def test_get_article_requests_full_content() -> None:
 
     assert article["content"] == "Body"
     assert "content" in captured_fields.split(",")
-    assert "visibility($type)" in captured_fields
+    assert ARTICLE_VISIBILITY in captured_fields
     await api.aclose()
     await http.aclose()
 
@@ -245,7 +251,7 @@ async def test_get_article_ancestor_descriptor_uses_exact_projection_and_url() -
     assert requests[0].method == "GET"
     assert requests[0].url.raw_path.split(b"?", 1)[0] == b"/youtrack/api/articles/226%2F0"
     assert requests[0].url.params == httpx.QueryParams(
-        {"fields": "id,parentArticle(id),visibility($type)"}
+        {"fields": f"id,parentArticle(id),{ARTICLE_VISIBILITY}"}
     )
     await api.aclose()
     await http.aclose()
@@ -319,12 +325,24 @@ async def test_api_errors_do_not_expose_token() -> None:
     )
     api = YouTrackClient(_settings(youtrack_token="perm:must-not-leak"), client=http)
 
-    with pytest.raises(YouTrackError) as raised:
+    with pytest.raises(YouTrackHttpError) as raised:
         _ = [article async for article in api.list_articles()]
 
     assert "must-not-leak" not in str(raised.value)
     await api.aclose()
     await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_transport_failure_is_distinct_from_an_invalid_page() -> None:
+    def disconnect(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadError("private upstream details", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(disconnect)) as http:
+        api = YouTrackClient(_settings(youtrack_retry_max=0), client=http)
+        with pytest.raises(YouTrackTransportError) as raised:
+            _ = [issue async for issue in api.list_issues()]
+        assert "private upstream details" not in str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -355,7 +373,7 @@ async def test_duplicate_id_during_offset_pagination_fails_closed() -> None:
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     api = YouTrackClient(_settings(), client=http)
 
-    with pytest.raises(YouTrackError, match="duplicate article id"):
+    with pytest.raises(YouTrackPaginationError, match="duplicate article id"):
         _ = [article async for article in api.list_articles()]
 
     await api.aclose()
@@ -525,7 +543,7 @@ async def test_duplicate_id_during_issue_pagination_fails_closed() -> None:
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     api = YouTrackClient(_settings(), client=http)
 
-    with pytest.raises(YouTrackError, match="duplicate issue id"):
+    with pytest.raises(YouTrackPaginationError, match="duplicate issue id"):
         _ = [issue async for issue in api.list_issues()]
 
     await api.aclose()
@@ -649,7 +667,7 @@ async def test_related_collection_partial_duplicate_id_fails_closed() -> None:
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     api = YouTrackClient(_settings(), client=http)
 
-    with pytest.raises(YouTrackError, match="duplicate issue comment id"):
+    with pytest.raises(YouTrackPaginationError, match="duplicate issue comment id"):
         _ = [comment async for comment in api.list_issue_comments("3-0")]
 
     await api.aclose()
@@ -669,7 +687,9 @@ async def test_related_collection_all_duplicate_page_fails_as_no_progress() -> N
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     api = YouTrackClient(_settings(), client=http)
 
-    with pytest.raises(YouTrackError, match="article attachment pagination made no progress"):
+    with pytest.raises(
+        YouTrackPaginationError, match="article attachment pagination made no progress"
+    ):
         _ = [attachment async for attachment in api.list_article_attachments("226-0")]
 
     await api.aclose()

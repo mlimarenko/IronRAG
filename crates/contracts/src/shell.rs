@@ -97,10 +97,8 @@ pub struct ShellBootstrap {
     pub workspaces: Vec<WorkspaceSummary>,
     /// Workspace selected for the initial view.
     pub active_workspace_id: Option<Uuid>,
-    /// A bounded sample of the active workspace's libraries, with the pinned
-    /// active library first. This is deliberately NOT the complete set — use
-    /// `library_total_count` for the size and the catalog library search for
-    /// anything beyond what the shell renders immediately.
+    /// A subset of the workspace's libraries, active library first. Check
+    /// `libraryTotalCount` and search the catalog for libraries not listed here.
     pub libraries: Vec<LibrarySummary>,
     /// Total number of libraries visible within the active workspace.
     pub library_total_count: u64,

@@ -16,7 +16,7 @@ use ironrag_backend::{
     mcp_types::{
         McpCapabilitySnapshot, McpDocumentHit, McpMutationOperationKind, McpMutationReceipt,
         McpMutationReceiptStatus, McpReadDocumentResponse, McpReadMode, McpReadabilityState,
-        McpSearchDocumentsResponse,
+        McpSearchDocumentsResponse, McpSearchExcerptKind,
     },
 };
 
@@ -129,6 +129,7 @@ fn search_responses_preserve_hit_order_and_nullability_for_unavailable_hits() ->
                 latest_revision_id: Some(Uuid::now_v7()),
                 score: 4.0,
                 excerpt: Some("memory excerpt".to_string()),
+                excerpt_kind: Some(McpSearchExcerptKind::DocumentContent),
                 excerpt_start_offset: Some(12),
                 excerpt_end_offset: Some(26),
                 suggested_start_offset: None,
@@ -150,6 +151,7 @@ fn search_responses_preserve_hit_order_and_nullability_for_unavailable_hits() ->
                 latest_revision_id: None,
                 score: 1.0,
                 excerpt: None,
+                excerpt_kind: None,
                 excerpt_start_offset: None,
                 excerpt_end_offset: None,
                 suggested_start_offset: None,

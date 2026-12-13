@@ -64,10 +64,7 @@ pub struct ExportQuery {
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ImportQuery {
-    /// `reject` (default) or `replace`. Each newly minted library inside the
-    /// workspace is always restored in `replace` mode — this selects whether
-    /// the import as a whole rejects when any embedded library slug already
-    /// exists in the target workspace.
+    /// Recorded in the import report. Each archive goes into a new library.
     #[serde(rename = "onConflict")]
     on_conflict: Option<OverwriteMode>,
 }
@@ -204,9 +201,10 @@ fn spawn_workspace_snapshot_import_worker(
     );
 }
 
-/// Streams a whole-workspace snapshot as a plain `application/x-tar` archive
-/// that bundles every library in the workspace (each embedded library
-/// archive is already zstd-compressed).
+/// Export a workspace snapshot.
+///
+/// Only system administrators can download the tar archive. Each library
+/// has its own tar.zst entry. Source files can include hidden revisions.
 #[utoipa::path(
     get,
     path = "/v1/catalog/workspaces/{workspaceId}/snapshot",
@@ -218,8 +216,8 @@ fn spawn_workspace_snapshot_import_worker(
     ),
     responses(
         (status = 200, description = "Streaming plain tar bundling every library archive", content_type = "application/x-tar", body = String),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the workspace"),
+        (status = 401, description = "System administrator access is required"),
+        (status = 403, description = "Request policy forbids snapshot export"),
         (status = 404, description = "Workspace not found"),
     ),
 )]
@@ -293,13 +291,11 @@ pub async fn export_workspace_snapshot(
     Ok(response)
 }
 
-/// Restores a whole workspace from a plain-tar snapshot body (full-replace
-/// `PUT`), provisioning one fresh library per embedded archive. Admits the
-/// restore for async processing and returns `202 Accepted` with
-/// `Location: /v1/ops/operations/{operationId}` — the same async-admission
-/// pattern used by `content::create_revision` and the library snapshot
-/// import, rather than blocking the request on a potentially very large
-/// multi-library restore.
+/// Import a workspace snapshot.
+///
+/// Send an uncompressed tar archive as a system administrator. Import creates
+/// a library for each embedded archive. On failure, the server attempts to
+/// remove the libraries it created.
 #[tracing::instrument(
     level = "info",
     name = "http.import_workspace_snapshot",
@@ -313,16 +309,16 @@ pub async fn export_workspace_snapshot(
     operation_id = "importCatalogWorkspaceSnapshot",
     params(
         ("workspaceId" = uuid::Uuid, Path, description = "Workspace identifier"),
-        ("onConflict" = Option<OverwriteMode>, Query, description = "'reject' (default) or 'replace'"),
+        ("onConflict" = Option<OverwriteMode>, Query, description = "`reject` (default) or `replace`. Recorded in the report; neither replaces an existing library."),
     ),
     request_body(
         content_type = "application/x-tar",
         description = "Plain tar archive previously emitted by GET /v1/catalog/workspaces/{workspaceId}/snapshot",
     ),
     responses(
-        (status = 202, description = "Workspace snapshot import accepted; poll /v1/ops/operations/{operationId} until it is terminal. A failed bundle deletes the libraries it created, and its `failureCode` names the reason (`snapshot_target_populated`, `snapshot_source_already_present`, `snapshot_unsupported_schema_version`, `snapshot_archive_invalid`, or `snapshot_import_failed`)", body = WorkspaceSnapshotImportAcceptedResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the workspace"),
+        (status = 202, description = "Import accepted. Poll the operation in `Location` for `status`. Check `resultJson` on success or `failureCode` on failure.", body = WorkspaceSnapshotImportAcceptedResponse),
+        (status = 401, description = "System administrator access is required"),
+        (status = 403, description = "Request policy forbids snapshot import"),
         (status = 404, description = "Workspace not found"),
     ),
 )]
@@ -378,9 +374,7 @@ pub async fn import_workspace_snapshot(
     Ok(response)
 }
 
-/// Workspace snapshot routes. Wired as a `Router` because the import route
-/// disables the global body-size limit — the caller can stream a multi-GB
-/// archive as the request body, and tar is self-validating.
+/// The snapshot spool enforces its own ingress limit for large archives.
 pub(super) fn routes() -> Router<AppState> {
     Router::new().route(
         "/catalog/workspaces/{workspace_id}/snapshot",

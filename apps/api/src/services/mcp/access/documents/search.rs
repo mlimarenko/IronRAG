@@ -5,7 +5,8 @@ use super::grounding::saturating_rank;
 use super::resolution::SearchEmbeddingResolution;
 use super::*;
 use crate::infra::knowledge_plane::LexicalQueryOrigin;
-use crate::mcp_types::{McpSearchDegradation, McpSearchDegradationReason};
+use crate::mcp_types::{McpSearchDegradation, McpSearchDegradationReason, McpSearchExcerptKind};
+use crate::services::query::execution::is_source_profile_chunk_row;
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -132,10 +133,16 @@ async fn load_search_library_material(
         .map(|row| (row.chunk_id, row))
         .collect::<HashMap<_, _>>();
     let chunk_document_ids = unique_chunk_document_ids(&chunk_map);
-    let chunk_revision_ids = unique_chunk_revision_ids(&chunk_map);
+    let revision_ids = chunk_map
+        .values()
+        .map(|chunk| chunk.revision_id)
+        .chain(structured_block_hits.iter().map(|hit| hit.readable_revision_id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
     let (document_rows, revision_rows) = tokio::try_join!(
         state.document_store.list_documents_by_ids(&chunk_document_ids),
-        state.document_store.list_revisions_by_ids(&chunk_revision_ids),
+        state.document_store.list_revisions_by_ids(&revision_ids),
     )
     .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
     Ok(SearchLibraryMaterial {
@@ -154,6 +161,7 @@ fn accumulate_structured_block_search_hits(
     accumulators: &mut HashMap<Uuid, McpDocumentAccumulator>,
     prepared_evidence_scopes: &mut HashSet<SearchEvidenceScope>,
     hits: &[crate::infra::repositories::content_structured_block_search_repository::ContentStructuredBlockSearchRow],
+    revisions: &HashMap<Uuid, KnowledgeRevisionRow>,
     query: &str,
     read_window_chars: usize,
 ) {
@@ -182,7 +190,15 @@ fn accumulate_structured_block_search_hits(
             continue;
         };
         accumulator.observe_lane(SearchLane::StructuredBlock, document_rank);
-        accumulator.merge_structured_block_match(hit, query, read_window_chars);
+        let canonical = revisions
+            .get(&hit.readable_revision_id)
+            .filter(|revision| {
+                revision.document_id == hit.document_id
+                    && revision.workspace_id == hit.workspace_id
+                    && revision.library_id == hit.library_id
+            })
+            .and_then(|revision| revision.normalized_text.as_deref());
+        accumulator.merge_structured_block_match(hit, canonical, query, read_window_chars);
         prepared_evidence_scopes.insert(scope);
     }
 }
@@ -270,15 +286,6 @@ fn unique_chunk_document_ids(chunk_map: &HashMap<Uuid, KnowledgeChunkRow>) -> Ve
         .collect()
 }
 
-fn unique_chunk_revision_ids(chunk_map: &HashMap<Uuid, KnowledgeChunkRow>) -> Vec<Uuid> {
-    chunk_map
-        .values()
-        .map(|chunk| chunk.revision_id)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 fn accumulate_metadata_search_hits(
     accumulators: &mut HashMap<Uuid, McpDocumentAccumulator>,
     metadata_hits: &[crate::infra::repositories::content_metadata_search_repository::ContentDocumentMetadataSearchRow],
@@ -297,7 +304,7 @@ fn accumulate_metadata_search_hits(
             continue;
         };
         accumulator.observe_lane(SearchLane::Metadata, saturating_rank(index));
-        accumulator.populate_excerpt_from_text(&hit.matched_text, query);
+        accumulator.populate_metadata_excerpt(&hit.matched_text, query);
     }
 }
 
@@ -465,6 +472,9 @@ fn accumulate_chunk_search_hits<H: ChunkSearchHit>(
             continue;
         };
         accumulator.observe_lane(H::LANE, document_rank);
+        if is_source_profile_chunk_row(chunk) {
+            continue;
+        }
         accumulator.merge_chunk_span_anchor(
             chunk.span_start,
             hit.material().score,
@@ -476,7 +486,12 @@ fn accumulate_chunk_search_hits<H: ChunkSearchHit>(
             hit.material().score,
             Some(H::REFERENCE_SOURCE.to_string()),
         );
-        accumulator.populate_excerpt_from_text(hit.excerpt_text(chunk), excerpt.query);
+        accumulator.populate_document_excerpt(
+            revision.normalized_text.as_deref(),
+            hit.excerpt_text(chunk),
+            chunk.span_start,
+            excerpt.query,
+        );
         prepared_evidence_scopes.insert(scope);
     }
 }
@@ -635,9 +650,11 @@ fn operational_hit_has_no_content(hit: &McpDocumentHit, external_key: &str) -> b
 }
 
 fn operational_excerpt_matches_key(hit: &McpDocumentHit, external_key: &str) -> bool {
-    match (&hit.excerpt, hit.excerpt_start_offset, hit.excerpt_end_offset) {
-        (None, None, None) => true,
-        (Some(excerpt), Some(start), Some(end)) if start <= end => {
+    match (hit.excerpt_kind, &hit.excerpt, hit.excerpt_start_offset, hit.excerpt_end_offset) {
+        (None, None, None, None) => true,
+        (Some(McpSearchExcerptKind::Metadata), Some(excerpt), Some(start), Some(end))
+            if start <= end =>
+        {
             end <= external_key.chars().count()
                 && external_key.chars().skip(start).take(end - start).eq(excerpt.chars())
         }
@@ -723,6 +740,7 @@ async fn build_search_document_hit(
             Some("document has no readable revision yet".to_string())
         }
     };
+    let suggested_start_offset = accumulator.read_anchor();
     Ok(Some(McpDocumentHit {
         document_id: accumulator.document_id,
         library_id: accumulator.library_id,
@@ -731,9 +749,10 @@ async fn build_search_document_hit(
         latest_revision_id: accumulator.readable_revision_id,
         score: fused_score,
         excerpt: accumulator.excerpt,
+        excerpt_kind: accumulator.excerpt_kind,
         excerpt_start_offset: accumulator.excerpt_start_offset,
         excerpt_end_offset: accumulator.excerpt_end_offset,
-        suggested_start_offset: accumulator.suggested_start_offset,
+        suggested_start_offset,
         readability_state,
         readiness_kind: readiness_summary.readiness_kind.as_str().to_string(),
         graph_coverage_kind: readiness_summary.graph_coverage_kind.clone(),
@@ -811,6 +830,7 @@ pub(crate) async fn search_documents(
             &mut document_accumulators,
             &mut prepared_evidence_scopes,
             &structured_block_hits,
+            &revision_map,
             query,
             settings.default_read_window_chars,
         );
@@ -1018,7 +1038,9 @@ mod tests {
         },
         repositories::content_metadata_search_repository::ContentDocumentMetadataSearchRow,
     };
-    use crate::mcp_types::{McpChunkReference, McpDocumentHit, McpReadabilityState};
+    use crate::mcp_types::{
+        McpChunkReference, McpDocumentHit, McpReadabilityState, McpSearchExcerptKind,
+    };
     use chrono::Utc;
     use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
@@ -1032,6 +1054,7 @@ mod tests {
             latest_revision_id: None,
             score: 1.0,
             excerpt: Some("beacon".to_string()),
+            excerpt_kind: Some(McpSearchExcerptKind::Metadata),
             excerpt_start_offset: Some(0),
             excerpt_end_offset: Some(6),
             suggested_start_offset: None,

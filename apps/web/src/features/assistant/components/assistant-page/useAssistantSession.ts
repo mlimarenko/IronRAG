@@ -21,6 +21,7 @@ import type {
   AssistantSession,
 } from '@/shared/types'
 import {
+  advanceTurnElapsed,
   applyTurnResultToMessages,
   createPendingAssistantMessage,
   createUserMessage,
@@ -252,16 +253,29 @@ function withCreatedSession(
   ])
 }
 
+/**
+ * `elapsed_ms` has two meanings in the turn stream. On `working` and the
+ * terminal `model_response` it is the turn's processing time; on
+ * `tool_call_finished` it is the duration of that single tool call. Only the
+ * former may move the answer stopwatch, otherwise every finished tool rewinds
+ * the visible time to its own duration between progress reports.
+ */
+function turnElapsedMs(event: AssistantAgentActivityEvent): number | undefined {
+  if (event.type !== 'working' && event.type !== 'model_response') return undefined
+  const elapsedMs = event.elapsed_ms
+  return typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) && elapsedMs >= 0
+    ? elapsedMs
+    : undefined
+}
+
 function appendPendingActivity(
   message: AssistantMessage,
   event: AssistantAgentActivityEvent,
 ): AssistantMessage {
-  const elapsedMs = event.elapsed_ms
+  const reportedMs = turnElapsedMs(event)
   return {
     ...message,
-    ...(typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) && elapsedMs >= 0
-      ? { elapsedMs }
-      : {}),
+    ...(reportedMs !== undefined ? advanceTurnElapsed(message, reportedMs, performance.now()) : {}),
     activityEvents: [...(message.activityEvents ?? []), event].slice(-24),
   }
 }
@@ -297,6 +311,7 @@ function mergeHydratedMessagesWithLocalPendingTurn(
   sessionId: string,
   requestScope: string | null,
   pendingTurn: LocalPendingTurn | null,
+  currentMessages: AssistantMessage[],
 ): AssistantMessage[] {
   if (
     pendingTurn?.requestScope !== requestScope ||
@@ -307,6 +322,14 @@ function mergeHydratedMessagesWithLocalPendingTurn(
     return messages
   }
 
+  const localPending =
+    currentMessages.find((message) =>
+      matchesPendingAssistantMessage(
+        message,
+        pendingTurn.pendingMessage.id,
+        pendingTurn.executionId,
+      ),
+    ) ?? pendingTurn.pendingMessage
   const hasRequest =
     pendingTurn.requestTurnId !== null &&
     messages.some((message) => message.role === 'user' && message.id === pendingTurn.requestTurnId)
@@ -316,18 +339,42 @@ function mergeHydratedMessagesWithLocalPendingTurn(
       (message) => message.role === 'assistant' && message.executionId === pendingTurn.executionId,
     )
   if (hasResponse) {
-    if (pendingTurn.pendingMessage.pending) return messages
-    return messages.map((message) =>
-      matchesPendingAssistantMessage(
-        message,
-        pendingTurn.pendingMessage.id,
-        pendingTurn.executionId,
+    if (!pendingTurn.pendingMessage.pending) {
+      return messages.map((message) =>
+        matchesPendingAssistantMessage(
+          message,
+          pendingTurn.pendingMessage.id,
+          pendingTurn.executionId,
+        )
+          ? pendingTurn.pendingMessage
+          : message,
       )
-        ? pendingTurn.pendingMessage
-        : message,
-    )
+    }
+    // The first history refresh can return the accepted execution before the
+    // stream has finished. Keep the progress and events already shown instead
+    // of replacing them with the bare server placeholder.
+    const hydrationAtMs = performance.now()
+    let merged = false
+    const withProgress = messages.map((message) => {
+      if (
+        message.role !== 'assistant' ||
+        message.executionId !== pendingTurn.executionId ||
+        message.pending !== true
+      ) {
+        return message
+      }
+      merged = true
+      return {
+        ...message,
+        ...advanceTurnElapsed(localPending, message.elapsedMs ?? 0, hydrationAtMs),
+        ...(localPending.activityEvents?.length
+          ? { activityEvents: localPending.activityEvents }
+          : {}),
+      }
+    })
+    return merged ? withProgress : messages
   }
-  return [...messages, ...(hasRequest ? [] : [pendingTurn.userMessage]), pendingTurn.pendingMessage]
+  return [...messages, ...(hasRequest ? [] : [pendingTurn.userMessage]), localPending]
 }
 
 function finalizedAssistantMessageFromResult(
@@ -367,6 +414,10 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
   const [transcript, setTranscript] = useScopedState<Transcript>(libraryScopeKey, EMPTY_TRANSCRIPT)
   const transcriptMatches = transcript.sessionId === activeSession
   const messages = transcriptMatches ? transcript.messages : EMPTY_MESSAGES
+  const messagesRef = useRef<AssistantMessage[]>(EMPTY_MESSAGES)
+  useEffect(() => {
+    messagesRef.current = messages
+  }, [messages])
   const setMessagesFor = useCallback(
     (sessionId: string | null, action: SetStateAction<AssistantMessage[]>) =>
       setTranscript((current) => ({
@@ -380,7 +431,7 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
   )
   const [retryable, setRetryable] = useScopedState<RetryableTurn | null>(libraryScopeKey, null)
   const retryMessageId =
-    retryable && retryable.sessionId === activeSession && retryable.requestScope === libraryScopeKey
+    retryable?.sessionId === activeSession && retryable?.requestScope === libraryScopeKey
       ? (messages.find(
           (message) =>
             message.failureCode === 'request_failed' &&
@@ -508,7 +559,8 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     }),
     enabled: !!activeSession && !activeSessionIsOptimistic && !!libraryScopeKey,
     refetchInterval: sessionHasPendingAssistantTurn ? ACTIVE_SESSION_POLL_INTERVAL_MS : false,
-    refetchIntervalInBackground: true,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
   })
   const sessionLoadError =
     activeSession !== null &&
@@ -540,18 +592,28 @@ export function useAssistantSession({ workspaceId, libraryId, t }: UseAssistantS
     )
       return
     const sessionId = activeSession
+    const hydratedMessages = data.messages.map(mapAssistantMessage)
     const nextMessages = mergeHydratedMessagesWithLocalPendingTurn(
-      data.messages.map(mapAssistantMessage),
+      hydratedMessages,
       sessionId,
       libraryScopeKey,
       localPendingTurn,
+      messagesRef.current,
     )
     const hydrationKey = sessionMessagesHydrationKey(sessionId, nextMessages)
     if (hydratedSessionRef.current === hydrationKey) return
     hydratedSessionRef.current = hydrationKey
     queueMicrotask(() => {
       if (hydratedSessionRef.current === hydrationKey && activeSessionRef.current === sessionId) {
-        setMessagesFor(sessionId, nextMessages)
+        setMessagesFor(sessionId, (current) =>
+          mergeHydratedMessagesWithLocalPendingTurn(
+            hydratedMessages,
+            sessionId,
+            libraryScopeKey,
+            localPendingTurn,
+            current,
+          ),
+        )
       }
     })
   }, [

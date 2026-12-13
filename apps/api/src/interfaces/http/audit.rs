@@ -546,6 +546,10 @@ impl<'a, T: AuditReadFields> From<&'a T> for AuditReadQuery<'a> {
     }
 }
 
+/// Search audit events.
+///
+/// Keep the same sort order when following a cursor. Only system
+/// administrators can request the internal view.
 #[utoipa::path(
     get,
     path = "/v1/audit/events",
@@ -699,9 +703,10 @@ pub struct AuditEventFacetsQuery {
     pub internal: Option<bool>,
 }
 
-/// The values of one audit column over the whole filtered set, each column's
-/// own selection excluded. The caller's scope is resolved exactly as the list
-/// endpoint resolves it, so a facet never reveals a value the list would hide.
+/// List distinct values for an audit column.
+///
+/// The server applies the caller's access limits and all filters except
+/// the selection on the requested column.
 #[utoipa::path(
     get,
     path = "/v1/audit/events/facets",

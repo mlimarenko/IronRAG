@@ -7,7 +7,7 @@ use crate::{
     domains::content::{
         ContentDocument, ContentDocumentHead, ContentDocumentPipelineState, ContentDocumentSummary,
         ContentMutation, ContentMutationItem, ContentRevision, ContentRevisionReadiness,
-        ContentSourceAccess, DocumentReadinessSummary, WebPageProvenance,
+        ContentSourceAccess, DocumentHintBase, DocumentReadinessSummary, WebPageProvenance,
     },
     domains::knowledge::{PreparedSegmentDetail, TypedTechnicalFact},
     infra::repositories::content_document_list_repository::{
@@ -24,19 +24,6 @@ use crate::{
 };
 use ironrag_contracts::documents::{DocumentReadiness, DocumentStatus};
 
-// ============================================================================
-// Document-list surface.
-//
-// The list response is deliberately slim: one compact row per document with
-// *only* the fields the documents page actually renders (see the mapper in
-// apps/web/src/pages/documents/mappers.ts). Detail-only data such as
-// `readiness_summary`, `prepared_revision`, `pipeline.latest_job`,
-// `technical_fact_count`, `lifecycle`, and `web_page_provenance` is NOT
-// returned here — the inspector panel fetches them separately via
-// /content/documents/{id}. This keeps a reference ~5 k-document payload
-// under 3 MB instead of 26 MB.
-// ============================================================================
-
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[derive(utoipa::IntoParams)]
@@ -44,61 +31,43 @@ use ironrag_contracts::documents::{DocumentReadiness, DocumentStatus};
 pub struct ListDocumentsQuery {
     pub include_deleted: Option<bool>,
     pub cursor: Option<String>,
+    /// Documents per page. Defaults to 50, clamped to 1–1000.
     pub limit: Option<u32>,
     pub search: Option<String>,
     pub sort_by: Option<DocumentListSortKey>,
     pub sort_order: Option<DocumentListSortOrder>,
     pub include_total: Option<bool>,
-    /// Comma-separated list of status buckets to keep. Accepted values:
-    /// `canceled`, `failed`, `processing`, `queued`, `ready`. Empty or
-    /// absent = no filter. Matches the `derived_status` column
-    /// in the list CTE and the 5 status pills on the documents page.
+    /// Comma-separated `DocumentStatus` values, for example `paused,pending_materialization`.
+    /// An empty value includes all statuses. Unknown values return HTTP 400.
     pub status: Option<String>,
-    /// Comma-separated list of document ids to keep. Absent = no filter;
-    /// an explicit empty list is rejected. Resolves documents (e.g. a deep link
-    /// carrying `documentId`) through the same shared list derivation
-    /// that powers the table, instead of a divergent per-id detail mapper.
+    /// Comma-separated document UUIDs. Omit to include all IDs. An empty list returns HTTP 400.
     pub ids: Option<String>,
-    /// Restricts the page to documents an indexing invariant is broken for.
-    /// Orthogonal to `status`: a document whose chunk vectors are missing is
-    /// `ready` by every `derived_status` rule, so this cannot be a status
-    /// value. Absent = no filter.
+    /// Filter by graph coverage or missing vectors. Documents must also match `ids` and `status`.
     pub indexing: Option<DocumentIndexingFilter>,
-    /// Strictly typed per-column grid filters as a JSON object of
-    /// `DocumentColumnFilters`. Unknown keys, wrong types, malformed
-    /// timestamps/decimals and oversized payloads are a 400.
+    /// JSON object with up to 200 values per column and 64 KiB total.
+    /// Values within a column are alternatives. All filtered columns must match.
+    /// Use `[null]` to select missing values and `[]` to clear a filter.
     pub filters: Option<String>,
-    /// Finite comma-separated derived-status buckets a literal search matches,
-    /// OR'd alongside the text search over every canonical field.
+    /// Comma-separated statuses that match in addition to the search text.
     pub search_status: Option<String>,
-    /// Intl-normalized variant of `search`, OR'd over the same canonical
-    /// fields. The backend does not implement a language dictionary.
+    /// Alternative spelling of `search` to match against the same fields.
     pub normalized_search: Option<String>,
-    /// Snapshot instant captured once for the cursor chain. Optional on the
-    /// first page; on a cursor page it must equal the cursor's snapshot
-    /// exactly, so a facet count and the page it opens agree. A valid RFC3339
-    /// UTC instant; a mismatch is a 400.
+    /// RFC 3339 timestamp shared by the list and its facets. If supplied with a
+    /// cursor, it must match the cursor's timestamp or the server returns HTTP 400.
     pub snapshot_at: Option<DateTime<Utc>>,
-    /// Typed range hints as a JSON object of `DocumentSearchRanges`. OR
-    /// alternatives to the text/status search; a malformed, reversed,
-    /// negative, over-`i64` or oversized payload is a 400.
+    /// JSON ranges for `fileSize`, `pipelineTime` or `date`, up to 8 KiB.
+    /// Each `[min, max)` range is an alternative to the text and status search.
     pub search_ranges: Option<String>,
 }
 
-/// Indexing invariants the documents list can filter on. Each value resolves to
-/// an exact document set the dashboard already counts, so the notice and the
-/// list it opens cannot disagree.
+/// `graph_ready` selects ready documents covered by the graph. `graph_gap`
+/// selects the rest of the ready documents, including those still awaiting
+/// enrichment. `vector_gap` selects vector-ready revisions with chunks but no vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DocumentIndexingFilter {
-    /// Ready documents the active graph projection does not cover
-    /// (`graph_coverage_gap` / the `graphSparse` counter).
     GraphGap,
-    /// Ready documents the active graph projection covers (the `graphReady`
-    /// counter).
     GraphReady,
-    /// Active-head revisions marked vector-ready that hold chunks and no chunk
-    /// vectors (`vector_index_gap`).
     VectorGap,
 }
 
@@ -124,13 +93,8 @@ pub enum DocumentListSortOrder {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// One row of the library document collection.
-///
-/// `visibilityIntentId` and `readableRevisionId` are shared with the
-/// by-external-key lookup used for reconciliation. They stay on this type
-/// deliberately: a dedicated response type would be a larger public contract
-/// change, the identifiers are opaque, and only a caller already authorized for
-/// the library can reach this row.
+/// Document status and publication details. A non-null `visibilityIntentId`
+/// with a null `readableRevisionId` means the replacement is still hidden.
 pub struct ContentDocumentListItem {
     pub id: Uuid,
     #[schema(required = true)]
@@ -147,9 +111,7 @@ pub struct ContentDocumentListItem {
     pub file_size: Option<i64>,
     pub uploaded_at: DateTime<Utc>,
     pub document_state: String,
-    /// Persisted connector identity (`content_document.external_key`).
-    /// Connectors use the exact external-key lookup to decide whether to
-    /// upload or replace.
+    /// Exact key for looking up this document within its library.
     pub external_key: String,
     /// Status bucket derived server-side.
     pub status: DocumentStatus,
@@ -176,11 +138,9 @@ pub struct ContentDocumentListItem {
     pub document_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_access: Option<ContentSourceAccess>,
-    /// Summed cost across every billable execution attributed to this
-    /// document (ingest + graph extraction). Serialized as a decimal
-    /// string to avoid IEEE-754 rounding in the browser. `null` while the
-    /// owning rollup reconciles — the amount is unknown, not zero — with
-    /// `costCurrencyCode` also `null`.
+    /// Confirmed ingest and graph extraction charges as a decimal string.
+    /// While costs are recalculated, both `cost` and `costCurrencyCode` are
+    /// `null`. Do not treat a missing amount as zero.
     pub cost: Option<String>,
     pub cost_currency_code: Option<String>,
 }
@@ -193,29 +153,18 @@ pub struct DocumentListPageResponse {
     pub next_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_count: Option<i64>,
-    /// Per-bucket document counts, populated only when the caller sets
-    /// `includeTotal=true`. The counts are computed from the same
-    /// `derived_status` CASE expression the list CTE uses, so they stay
-    /// in sync with what the pills would show if you filtered on each
-    /// bucket individually. Used by the documents page filter strip to
-    /// render count badges on each pill.
+    /// Document counts by status. Request them with `includeTotal=true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_counts: Option<DocumentListStatusCounts>,
     /// Instant captured once for the whole cursor chain. Send it to the facets
     /// endpoint so facet counts agree with this page's pipeline durations.
     pub snapshot_at: DateTime<Utc>,
-    /// Whether this query result was withheld because it reads cost while the
-    /// library rollup reconciles — distinct from `cost_rollup_freshness`, which
-    /// describes the rollup itself. `true` means the cost-dependent query
-    /// (cost sort, cost filter, literal/normalized text search) could not be
-    /// answered exactly: `items` is empty, `nextCursor` and `totalCount` are
-    /// absent. A metadata read on a dirty rollup is `false` with real rows, a
-    /// real total and a truthful `reconciling` freshness.
+    /// `true` while costs needed for sorting, filtering or text search
+    /// are being recalculated. Retry later: `items` is empty and the
+    /// response omits `nextCursor` and `totalCount`.
     pub scope_pending: bool,
-    /// Freshness of the library billing rollup this page was read against.
-    /// `reconciling` means every row's cost is withheld (`cost: null`) and a
-    /// cost-dependent read would return no rows. Independent of pricing
-    /// coverage; a clean library stays `current`.
+    /// During `reconciling`, queries independent of cost still return
+    /// documents with `cost: null`. Freshness does not imply full pricing coverage.
     pub cost_rollup_freshness: CostRollupFreshness,
 }
 
@@ -259,10 +208,8 @@ pub struct CreateDocumentRequest {
     pub external_key: Option<String>,
     /// Explicit source filename, required when admitting replacement metadata.
     pub file_name: Option<String>,
-    /// Optional connector-declared structural parent identity
-    /// (`content_document.external_key` of the parent document). When the
-    /// parent already exists in the library it is resolved at admission;
-    /// otherwise the deferred resolver reconciles it later.
+    /// Parent document's external key in this library. If the parent does not
+    /// exist yet, the server resolves the link later.
     pub parent_external_key: Option<String>,
     pub idempotency_key: Option<String>,
     pub content_source_kind: Option<String>,
@@ -274,15 +221,12 @@ pub struct CreateDocumentRequest {
     pub source_uri: Option<String>,
     pub document_hint: Option<String>,
     pub storage_key: Option<String>,
-    /// Absent means full enrichment. `text_and_embedding` asks for the bounded
-    /// plan: base text publication and embeddings only, no summary or graph.
+    /// Omit for full enrichment. `text_and_embedding` skips the summary and graph.
     pub enrichment_scope: Option<crate::domains::content::EnrichmentScope>,
 }
 
-/// Multipart form for a file-backed document admission.
-///
-/// The names intentionally remain snake_case because multipart field names are
-/// protocol literals parsed directly by `parse_upload_multipart`.
+/// Upload a document with `multipart/form-data`. Include a filename on the
+/// `file` part and use snake_case field names.
 #[derive(Debug, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct CreateDocumentMultipartRequest {
@@ -293,15 +237,11 @@ pub struct CreateDocumentMultipartRequest {
     pub idempotency_key: Option<String>,
     pub title: Option<String>,
     pub document_hint: Option<String>,
-    /// Absent means full enrichment. `text_and_embedding` asks for the bounded
-    /// plan: base text publication and embeddings only, no summary or graph.
+    /// Omit for full enrichment. `text_and_embedding` skips the summary and graph.
     pub enrichment_scope: Option<crate::domains::content::EnrichmentScope>,
 }
 
-/// Discriminates the two JSON revision shapes on `POST .../revisions`. File
-/// replacement is a third, mutually exclusive shape carried over
-/// `multipart/form-data` instead — see `create_revision`'s content
-/// negotiation, mirroring `create_document`'s pattern.
+/// JSON revisions can append or replace text. Multipart requests always replace a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RevisionMode {
@@ -309,14 +249,14 @@ pub enum RevisionMode {
     Replace,
 }
 
-/// JSON body for `POST /v1/content/documents/{documentId}/revisions`.
-/// `mode = "append"` requires `appendedText`; `mode = "replace"` requires
-/// `markdown`. Replacing the underlying file bytes instead of markdown text
-/// uses `multipart/form-data` on the same endpoint, not this shape.
+/// `mode = "append"` requires `baseRevisionId` and `appendedText`.
+/// `mode = "replace"` requires `fileName` and `markdown`.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateRevisionRequest {
-    /// Required for append; the exact immutable source revision.
+    /// Required for append, optional for replace. If supplied, must match the
+    /// readable revision. When replacing unprotected text with a base,
+    /// send the current `documentHint` too. Change it via PATCH.
     pub base_revision_id: Option<Uuid>,
     pub mode: RevisionMode,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -331,14 +271,12 @@ pub struct CreateRevisionRequest {
     pub source_uri: Option<String>,
     pub document_hint: Option<String>,
     pub visibility_intent_id: Option<Uuid>,
-    /// Absent means full enrichment. `text_and_embedding` asks for the bounded
-    /// plan: base text publication and embeddings only, no summary or graph.
-    /// Only replacement accepts it: the inline append executor always runs full
-    /// enrichment, so `mode=append` refuses the field.
+    /// For `replace`, omit for full enrichment or use `text_and_embedding`
+    /// to skip the summary and graph. For `append`, omit this field.
     pub enrichment_scope: Option<crate::domains::content::EnrichmentScope>,
 }
 
-/// Multipart form for a file-backed document revision.
+/// Replace a file with `multipart/form-data`. Include a filename on the `file` part.
 #[derive(Debug, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct CreateRevisionMultipartRequest {
@@ -350,7 +288,13 @@ pub struct CreateRevisionMultipartRequest {
     pub language_code: Option<String>,
     pub source_uri: Option<String>,
     pub visibility_intent_id: Option<Uuid>,
-    /// Absent means full enrichment; `mode=append` refuses the field.
+    /// To resume a pending replacement, send the original visibility receipt's
+    /// `asyncOperationId` with `visibility_intent_id` and `idempotency_key`.
+    /// Only the original caller can submit a new replacement, while the intent
+    /// is current, the operation is `ready`, the document has no active or
+    /// readable revision and no other active copy exists in this workspace.
+    pub pending_intent_operation_id: Option<Uuid>,
+    /// Omit for full enrichment. `text_and_embedding` skips the summary and graph.
     pub enrichment_scope: Option<crate::domains::content::EnrichmentScope>,
 }
 
@@ -363,6 +307,11 @@ pub struct ReprocessDocumentRequest {
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PatchDocumentMetadataRequest {
+    /// The revision and hint read before editing. A mismatch returns 409.
+    pub base: Option<DocumentHintBase>,
+    /// Send null to clear the hint. Omitting the field is invalid.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
     pub document_hint: Option<String>,
 }
 
@@ -998,24 +947,23 @@ pub struct ListDocumentFacetsQuery {
     pub search: Option<String>,
     pub search_status: Option<String>,
     pub normalized_search: Option<String>,
-    /// The list page's status pill, forwarded verbatim so the facet keeps the
-    /// same pill scope while still self-excluding the grid's own `status`
-    /// column filter.
+    /// Comma-separated `DocumentStatus` values. This restriction still applies
+    /// when the status facet excludes its own column filter.
     pub status: Option<String>,
     pub ids: Option<String>,
     pub indexing: Option<DocumentIndexingFilter>,
-    /// Snapshot instant. Optional on the first page; on a cursor page it must
-    /// equal the cursor's snapshot exactly.
+    /// Reuse `snapshotAt` from the document list. If supplied with a cursor,
+    /// it must match the cursor's timestamp.
     pub snapshot_at: Option<DateTime<Utc>>,
-    /// Typed range hints (same canonical `DocumentSearchRanges` as the list).
+    /// Same JSON ranges as `searchRanges` on the document list.
     pub search_ranges: Option<String>,
-    /// Typed hint that matches this facet column's OWN value (OR with
-    /// `facetSearch`): Size/Duration/Uploaded/Finished ranges.
+    /// Size, duration or date ranges for this column, as alternatives to `facetSearch`.
     pub facet_search_ranges: Option<String>,
-    /// Exact derived-status buckets a Status-facet value hint matches.
+    /// Comma-separated statuses to match in the status facet.
     pub facet_search_status: Option<String>,
     pub facet_search: Option<String>,
     pub facet_cursor: Option<String>,
+    /// Values per page. Defaults to 50, clamped to 1–200.
     pub facet_limit: Option<u32>,
 }
 
@@ -1059,18 +1007,10 @@ pub struct DocumentFacetsResponse {
     /// `null` when the last page has been reached.
     pub next_cursor: Option<String>,
     pub snapshot_at: DateTime<Utc>,
-    /// Whether this facet result was withheld because it reads cost while the
-    /// library rollup reconciles. `true` means the cost-dependent facet could
-    /// not be answered exactly — the facet column is `cost`, or the scope
-    /// carries an effective cost filter or literal/normalized search — so
-    /// `values` is empty and `nextCursor` is absent. A non-cost facet on a
-    /// dirty rollup is `false` with real values and a truthful reconciling
-    /// freshness.
+    /// `true` if the column, filter or search needs costs that are being
+    /// recalculated. Retry later: `values` is empty and `nextCursor` is `null`.
     pub scope_pending: bool,
-    /// Freshness of the library billing rollup. `reconciling` means the facet
-    /// could not be resolved exactly if it reads cost: `values` is empty and
-    /// `nextCursor` is absent (not "no values"), so a cost-dependent facet is
-    /// never an arbitrary stale distribution. Independent of pricing coverage.
+    /// During `reconciling`, facets independent of cost still return values.
     pub cost_rollup_freshness: CostRollupFreshness,
 }
 

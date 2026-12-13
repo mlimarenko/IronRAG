@@ -1,5 +1,16 @@
 use super::*;
 
+use ironrag_contracts::assistant::semantic_verification::{
+    SemanticSourceEntry, SemanticSourceLocator,
+};
+
+use crate::domains::query::DocumentWindowReference;
+use crate::infra::repositories::{
+    content_revision_repository::{self, ContentTextWindowAddress, PublishedContentTextWindow},
+    query_repository,
+};
+use crate::services::content::source_access::{ContentSourceInputs, describe_content_source};
+
 use super::bundle_references::{
     augment_fact_rank_refs_from_chunk_support, derive_block_rank_refs, derive_fact_rank_refs,
     selected_fact_ids_for_detail,
@@ -118,6 +129,141 @@ pub(crate) async fn load_execution_prepared_reference_context(
     })
 }
 
+/// Reconstructs typed document windows from the persisted assistant grounding
+/// references. The canonical revision text is the authority: a reference
+/// without a real revision, or an excerpt that no longer matches its canonical
+/// character range, is dropped instead of being advertised as content.
+pub(crate) async fn load_document_window_references(
+    state: &AppState,
+    execution: &query_repository::QueryExecutionRow,
+    references: &[AssistantGroundingDocumentReference],
+    semantic_sources: &[SemanticSourceEntry],
+) -> Vec<DocumentWindowReference> {
+    let (addresses, selected): (Vec<_>, Vec<_>) = references
+        .iter()
+        .filter_map(|reference| Some((document_window_address(reference)?, reference)))
+        .unzip();
+    let need_byte_offsets = semantic_sources
+        .iter()
+        .any(|source| matches!(source.locator, SemanticSourceLocator::DocumentSlice { .. }));
+    let published = match content_revision_repository::list_published_text_windows(
+        &state.persistence.postgres,
+        execution.workspace_id,
+        execution.library_id,
+        &addresses,
+        need_byte_offsets,
+    )
+    .await
+    {
+        Ok(windows) => windows,
+        Err(error) => {
+            tracing::warn!(
+                execution_id = %execution.id,
+                %error,
+                "assistant document windows unavailable: publication lookup failed"
+            );
+            return Vec::new();
+        }
+    };
+    let mut seen = HashSet::new();
+    let windows: Vec<_> = published
+        .into_iter()
+        .filter_map(|row| {
+            let index = usize::try_from(row.ordinal).ok()?.checked_sub(1)?;
+            let address = *addresses.get(index)?;
+            let reference = *selected.get(index)?;
+            let window =
+                document_window_reference(execution.id, address, reference, row, semantic_sources)?;
+            seen.insert(address).then_some(window)
+        })
+        .collect();
+    if windows.len() < references.len() {
+        tracing::warn!(
+            execution_id = %execution.id,
+            requested = references.len(),
+            verified = windows.len(),
+            "assistant document windows omitted: unproven or duplicate addresses"
+        );
+    }
+    windows
+}
+
+pub(in crate::services::query::service) fn document_window_address(
+    reference: &AssistantGroundingDocumentReference,
+) -> Option<ContentTextWindowAddress> {
+    let start = i32::try_from(reference.slice_start_offset).ok()?;
+    let end = i32::try_from(reference.slice_end_offset).ok()?;
+    let count = usize::try_from(end.checked_sub(start)?).ok()?;
+    if reference.rank < 1
+        || reference.excerpt.trim().is_empty()
+        || reference.excerpt.chars().count() != count
+    {
+        return None;
+    }
+    Some(ContentTextWindowAddress {
+        document_id: reference.document_id,
+        revision_id: reference.revision_id?,
+        start,
+        end,
+    })
+}
+
+pub(in crate::services::query::service) fn document_window_reference(
+    execution_id: Uuid,
+    address: ContentTextWindowAddress,
+    reference: &AssistantGroundingDocumentReference,
+    published: PublishedContentTextWindow,
+    semantic_sources: &[SemanticSourceEntry],
+) -> Option<DocumentWindowReference> {
+    if published.excerpt != reference.excerpt {
+        return None;
+    }
+    let source = describe_content_source(
+        address.document_id,
+        Some(address.revision_id),
+        ContentSourceInputs {
+            content_source_kind: &published.content_source_kind,
+            source_uri: published.source_uri.as_deref(),
+            storage_key: published.storage_key.as_deref(),
+            title: published.title.as_deref(),
+            external_key: &reference.document_title,
+        },
+    );
+    Some(DocumentWindowReference {
+        execution_id,
+        document_id: address.document_id,
+        revision_id: address.revision_id,
+        document_title: reference.document_title.clone(),
+        slice_start_offset: reference.slice_start_offset,
+        slice_end_offset: reference.slice_end_offset,
+        semantic_source_id: exact_window_source_id(address, &published, semantic_sources),
+        excerpt: published.excerpt,
+        rank: reference.rank,
+        source_access: source
+            .access
+            .filter(|access| Some(access) == reference.source_access.as_ref()),
+    })
+}
+
+fn exact_window_source_id(
+    address: ContentTextWindowAddress,
+    published: &PublishedContentTextWindow,
+    semantic_sources: &[SemanticSourceEntry],
+) -> Option<String> {
+    let start = usize::try_from(published.start_byte?).ok()?;
+    let end = start.checked_add(published.excerpt.len())?;
+    let locator = SemanticSourceLocator::DocumentSlice { start, end };
+    semantic_sources
+        .iter()
+        .find(|source| {
+            source.document_id == address.document_id
+                && source.document_revision_id == address.revision_id
+                && source.locator == locator
+                && source.text == published.excerpt
+        })
+        .map(|source| source.source_id.clone())
+}
+
 fn assistant_document_references_from_diagnostics(
     assembly_diagnostics: &serde_json::Value,
 ) -> Vec<AssistantGroundingDocumentReference> {
@@ -188,9 +334,10 @@ async fn load_prepared_segment_revision_info(
         library_settings.insert(library_id, enabled);
     }
 
-    state
-        .document_store
-        .list_revisions_by_ids(&revision_ids)
+    // Source availability reads the canonical revision. The knowledge
+    // projection's `storage_ref` may still name an old workspace/library after
+    // a library move, which would advertise an original `/source` cannot serve.
+    content_revision_repository::list_revisions_by_ids(&state.persistence.postgres, &revision_ids)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -198,11 +345,11 @@ async fn load_prepared_segment_revision_info(
             let source_descriptor =
                 crate::services::content::source_access::describe_content_source(
                     revision.document_id,
-                    Some(revision.revision_id),
+                    Some(revision.id),
                     crate::services::content::source_access::ContentSourceInputs {
-                        content_source_kind: &revision.revision_kind,
+                        content_source_kind: &revision.content_source_kind,
                         source_uri: revision.source_uri.as_deref(),
-                        storage_key: revision.storage_ref.as_deref(),
+                        storage_key: revision.storage_key.as_deref(),
                         title: revision.title.as_deref(),
                         external_key: doc_titles
                             .get(&revision.document_id)
@@ -219,14 +366,14 @@ async fn load_prepared_segment_revision_info(
             let library_setting =
                 library_settings.get(&revision.library_id).copied().unwrap_or(true);
             let document_hint = resolve_document_hint(
-                &revision.revision_kind,
+                &revision.content_source_kind,
                 revision.source_uri.as_deref(),
                 revision.document_hint.as_deref(),
                 document_title.as_deref(),
                 library_setting,
             );
             (
-                revision.revision_id,
+                revision.id,
                 PreparedSegmentRevisionInfo {
                     document_title,
                     source_uri: revision.source_uri.clone(),

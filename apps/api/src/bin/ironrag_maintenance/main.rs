@@ -5,7 +5,7 @@
 //!   inspection.
 //! * `gc` — delete derived data no longer reachable from a current document
 //!   head (`superseded-vectors`, `stale-evidence`, `historical-projection-window`).
-//! * `repair` — operator-driven state recovery (null-head promotion,
+//! * `repair` — operator-driven checks and recovery (null-head checks,
 //!   knowledge-projection reconciliation, webhook-outbox remediation).
 //! * `retention` — TTL sweepers for INSERT-only history tables.
 //! * `migrate` — durable data migrations (credential-secret rewrap).
@@ -50,9 +50,7 @@ use ironrag_backend::{
         decision_catalog_schema,
         gc::{self as maintenance_gc, GcSupersededVectorsOptions, SupersededVectorGcReport},
         knowledge_projection_metadata,
-        lease::{
-            self as maintenance_lease, MaintenanceClass, MaintenanceJobRun, Scope, StateCounts,
-        },
+        lease::{self as maintenance_lease, MaintenanceClass, MaintenanceRunState, Scope},
         ops_failure_disposition_schema, orphan_knowledge_documents,
         provider_source_generation_fence_schema, rebuild as maintenance_rebuild,
         repair as maintenance_repair, retention as maintenance_retention, service_identity_schema,
@@ -267,11 +265,8 @@ enum RepairCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Promote `content_document_head` for documents whose head is
-    /// currently null on both readable and active pointers but who
-    /// have at least one chunk-bearing revision in the current document head
-    /// store. Uses the same `promote_document_head` path the ingest
-    /// pipeline uses on success. Idempotent.
+    /// Check documents with no active or readable revision. Historical
+    /// chunks are not published. Re-ingest the source to publish it.
     NullHeads {
         /// Restrict to one library. Default: every library.
         #[arg(long)]
@@ -280,15 +275,9 @@ enum RepairCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Same recovery pass as `null-heads`, but with the rate-limit
-    /// the auto-recovery scheduler enforces: every failure records
-    /// `recovery_attempts_count` / `last_recovery_error_code` /
-    /// `last_recovery_attempt_at` on `content_document_head`, three
-    /// consecutive same-error failures stamp `dead_letter_at`, and
-    /// any document touched in the last hour is skipped so a flaky
-    /// provider does not burn the whole budget in seconds. Operator
-    /// use: prefer this over `null-heads` when re-driving recovery
-    /// against the same library repeatedly.
+    /// Check null heads without publishing historical revisions. Skip
+    /// dead letters and attempts recorded in the last hour. Three consecutive
+    /// failures with the same error code set `dead_letter_at`.
     NullHeadsAuto {
         /// Restrict to one library. Default: every library.
         #[arg(long)]
@@ -299,8 +288,7 @@ enum RepairCommand {
     },
     /// Clear the `dead_letter_at` mark and recovery counters for one
     /// document. Use after diagnosing and fixing the underlying
-    /// failure that drove the doc into dead-letter; the next
-    /// auto-recovery pass picks it up again.
+    /// failure. The one-hour cooldown still applies.
     ClearRecoveryDeadLetter {
         #[arg(long)]
         document: Uuid,
@@ -374,10 +362,9 @@ enum RepairCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Settle fan-out parents (`ops_async_operation` rows with children) that a
-    /// release stranded in `accepted`/`processing` while every child already
-    /// reached a terminal state. Uses the same terminal-state aggregate as the
-    /// live batch worker; nothing is invented. Idempotent.
+    /// Settle stranded batches with no active children. An incomplete reprocess
+    /// batch fails with `children_unconfirmed` after its saved timeout, even
+    /// when the worker stopped before recording the first child.
     StrandedFanOutOperations {
         /// Report the cohort without writing.
         #[arg(long)]
@@ -614,23 +601,22 @@ enum RetentionCommand {
 
 #[derive(Subcommand)]
 enum LeaseCommand {
-    /// List the current lease row for every (class, scope) the scheduler
-    /// is tracking. Filters narrow the result set.
+    /// List pending, leased and dead_letter jobs, earliest due first.
     Show {
-        /// Restrict to one class.
-        #[arg(long, value_parser = parse_class)]
-        class: Option<MaintenanceClass>,
-        /// Restrict to one state, e.g. `dead_letter`, `leased`.
+        /// Restrict to one class name from `lease summary`.
         #[arg(long)]
+        class: Option<String>,
+        /// Restrict to one state.
+        #[arg(long, value_parser = MaintenanceRunState::LIVE.map(MaintenanceRunState::as_str))]
         state: Option<String>,
         /// Maximum rows to return.
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(i64).range(1..))]
         limit: i64,
         /// Emit JSON instead of a human-readable table.
         #[arg(long)]
         json: bool,
     },
-    /// Per-class summary: pending / leased / dead_letter counts.
+    /// Count pending, leased and dead_letter jobs for each nonempty class.
     Summary {
         /// Emit JSON instead of a human-readable table.
         #[arg(long)]
@@ -724,7 +710,8 @@ async fn run(cli: Cli) -> Result<()> {
     let state = AppState::new(settings).await.context("init application state")?;
     let deployment_id =
         ironrag_backend::observability::resolve_deployment_id(&state.persistence.postgres).await;
-    ironrag_backend::observability::init_tracing(deployment_id).context("init tracing")?;
+    ironrag_backend::observability::init_tracing(deployment_id, std::io::stderr())
+        .context("init tracing")?;
     let pool = &state.persistence.postgres;
 
     let result = match cli.command {

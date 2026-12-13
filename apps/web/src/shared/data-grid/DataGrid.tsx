@@ -1,14 +1,23 @@
-import { Check, Inbox, SearchX, type LucideIcon } from 'lucide-react'
-import { useEffect, useMemo, useRef, type ReactNode } from 'react'
+import {
+  DataTable,
+  SearchBox,
+  type DataTableColumn,
+  type DataTableLabels,
+  type TableColumnFilter,
+  type TableSort,
+} from '@/components/ui'
+import { AlertTriangle, Check, Inbox, LoaderCircle, SearchX, type LucideIcon } from 'lucide-react'
+import { useMemo, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { ErrorState, LoadingState } from '@/shared/ui'
-import { GridColumnMenu } from './GridColumnMenu'
+import { Tooltip } from '@/shared/Tooltip'
+import { formatNumber } from '@/shared/format'
+import { Button, NoticeState } from '@/shared/ui'
 import { GridPagination } from './GridPagination'
-import { GridToolbar } from './GridToolbar'
 import {
   gridColumnDisplayText,
-  gridPageCount,
+  gridFacetValue,
+  GRID_PAGE_SIZES,
   reduceGridState,
   resolveGridData,
   type GridAction,
@@ -20,24 +29,13 @@ import type {
   GridFacetOption,
   GridFacetPage,
   GridFacets,
+  GridNavigation,
   GridSelection,
   GridServerFacets,
-  GridServiceColumn,
-  GridState,
 } from './types'
 
-function cellContent<Row>(column: GridColumn<Row>, row: Row): ReactNode {
-  if (column.cell) return column.cell(row)
-  return gridColumnDisplayText(column, row)
-}
-
-interface FacetQuery {
-  options: GridFacetOption[]
-  page: ((columnId: string) => GridFacetPage | undefined) | undefined
-  onOpen: ((columnId: string) => void) | undefined
-  onSearch: ((columnId: string, query: string) => void) | undefined
-  onLoadMore: ((columnId: string) => void) | undefined
-}
+/** A visually neutral column for the single-select control. */
+const SELECT_COLUMN_ID = '__select'
 
 type GridEmptyKind = 'empty' | 'noMatch'
 
@@ -45,7 +43,7 @@ type GridPhase = 'error' | 'pending' | 'ready'
 
 /** What the controlled renderer resolves to: a remote page or the local pipeline. */
 type GridResolved<Row> =
-  | { kind: 'remote'; rows: Row[]; total: number | null; pageCount: number; facets: GridFacets }
+  | { kind: 'remote'; rows: Row[]; total: number | null; facets: GridFacets }
   | ({ kind: 'local' } & ResolvedGridData<Row>)
 
 const GRID_EMPTY_ICONS: Record<GridEmptyKind, LucideIcon> = { empty: Inbox, noMatch: SearchX }
@@ -56,275 +54,182 @@ function gridPhase(errorText: string | undefined, pending: boolean): GridPhase {
   return 'ready'
 }
 
-function facetQueryFor(serverFacets: GridServerFacets | undefined): FacetQuery {
-  if (!serverFacets) {
+function cellContent<Row>(column: GridColumn<Row>, row: Row): ReactNode {
+  if (column.cell) return column.cell(row)
+  return gridColumnDisplayText(column, row)
+}
+
+/** A facet option the local pipeline or the server produced, keyed canonically. */
+function filterOptions(
+  options: readonly GridFacetOption[],
+  selected: readonly string[],
+  facetLabel: (key: string) => string | undefined,
+): TableColumnFilter['options'] {
+  const present = new Set(options.map((option) => option.key))
+  const merged = [...options]
+  for (const key of selected) {
+    if (present.has(key)) continue
+    // A value selected before the current page stopped carrying it stays in
+    // the filter, so the operator can still see and clear the constraint.
+    const value = gridFacetValue(key)
+    merged.push({
+      key,
+      value,
+      label: facetLabel(key) ?? (value === null ? '' : String(value)),
+      count: -1,
+    })
+  }
+  return merged.map((option) => {
+    const label = option.value === null ? (facetLabel(option.key) ?? '') : option.label
+    const raw = option.value === null ? label : String(option.value)
     return {
-      options: [],
-      page: undefined,
-      onOpen: undefined,
-      onSearch: undefined,
-      onLoadMore: undefined,
+      value: option.key,
+      label,
+      ...(raw !== label ? { searchText: raw } : {}),
+      // A count below zero means the server did not tell us; never invent one.
+      ...(option.count >= 0 ? { count: option.count } : {}),
     }
-  }
-  return {
-    options: [],
-    page: serverFacets.page,
-    onOpen: serverFacets.onOpen,
-    onSearch: serverFacets.onSearch,
-    onLoadMore: serverFacets.onLoadMore,
-  }
+  })
 }
 
-function GridHeaderCell<Row>({
-  column,
-  facets,
-  state,
-  dispatch,
+function singleSelection<Row>(
+  selection: GridSelection<Row>,
+): Extract<GridSelection<Row>, { activeRowId: string | null }> | null {
+  return selection.mode === 'multiple' ? null : selection
+}
+
+function multipleSelection<Row>(
+  selection: GridSelection<Row> | undefined,
+): Extract<GridSelection<Row>, { mode: 'multiple' }> | null {
+  return selection?.mode === 'multiple' ? selection : null
+}
+
+export function GridRowOpen({
+  onOpen,
+  children,
+  label,
+  hint,
+  className = 'data-grid__row-open',
 }: Readonly<{
-  column: GridColumn<Row>
-  facets: FacetQuery
-  state: GridState
-  dispatch: (action: GridAction) => void
+  onOpen: () => void
+  children: ReactNode
+  label?: string
+  hint?: string
+  className?: string
 }>) {
-  const sorted = state.sort?.columnId === column.id ? state.sort.direction : null
-  const ariaSort = sorted ? ({ asc: 'ascending', desc: 'descending' } as const)[sorted] : undefined
-  const serverPage = facets.page?.(column.id)
-  const options = serverPage?.options ?? facets.options
-  return (
-    <th scope="col" aria-sort={ariaSort} data-column={column.id}>
-      <GridColumnMenu
-        column={column}
-        options={options}
-        state={state}
-        serverPage={serverPage}
-        onOpen={facets.onOpen}
-        onSearch={facets.onSearch}
-        onLoadMore={facets.onLoadMore}
-        onSetSort={(columnId, direction) => dispatch({ type: 'sort', columnId, direction })}
-        onClearSort={(columnId) => dispatch({ type: 'clearSort', columnId })}
-        onToggleFilterValue={(columnId, key) => dispatch({ type: 'toggleFilter', columnId, key })}
-        onClearColumnFilter={(columnId) => dispatch({ type: 'clearColumnFilter', columnId })}
-      />
-    </th>
+  const button = (
+    <button
+      type="button"
+      data-slot="row-opener"
+      className={className}
+      aria-haspopup="dialog"
+      aria-label={label}
+      onFocus={({ currentTarget }) => {
+        if (!currentTarget.matches(':active')) {
+          currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        }
+      }}
+      onClick={(event) => {
+        event.stopPropagation()
+        onOpen()
+      }}
+    >
+      {children}
+    </button>
   )
+  return hint ? <Tooltip content={hint}>{button}</Tooltip> : button
 }
 
-function GridSelectHead<Row>({
-  selection,
-  rows,
-  rowId,
-}: Readonly<{
-  selection: Extract<GridSelection<Row>, { mode: 'multiple' }>
-  rows: Row[]
-  rowId: (row: Row) => string
-}>) {
-  const ref = useRef<HTMLInputElement>(null)
-  const selectable = rows.filter((row) => selection.isSelectable?.(row) ?? true)
-  const selectedCount = selectable.filter((row) => selection.selectedIds.has(rowId(row))).length
-  const allSelected = selectable.length > 0 && selectedCount === selectable.length
-  const someSelected = selectedCount > 0 && !allSelected
-  useEffect(() => {
-    if (ref.current) ref.current.indeterminate = someSelected
-  }, [someSelected])
-  return (
-    <th scope="col" className="data-grid__select-head">
-      <input
-        ref={ref}
-        type="checkbox"
-        checked={allSelected}
-        disabled={selectable.length === 0}
-        aria-label={selection.headerLabel}
-        onChange={(event) => selection.onToggleAll(event.target.checked, rows)}
-      />
-    </th>
-  )
-}
-
-function GridSelectCell<Row>({
+function GridSingleSelectCell<Row>({
   row,
   rowId,
-  selection,
-}: Readonly<{ row: Row; rowId: string; selection: GridSelection<Row> }>) {
-  const selectable = selection.isSelectable?.(row) ?? true
-  if (selection.mode === 'multiple') {
-    return (
-      <td className="data-grid__select-cell">
-        <input
-          type="checkbox"
-          checked={selection.selectedIds.has(rowId)}
-          disabled={!selectable}
-          aria-label={selection.rowLabel(row)}
-          onClick={(event) => event.stopPropagation()}
-          onChange={() => {
-            if (selectable) selection.onToggle(row)
-          }}
-        />
-      </td>
-    )
-  }
-  const active = selection.activeRowId === rowId
-  return (
-    <td className="data-grid__select-cell">
-      <button
-        type="button"
-        className="data-grid__select"
-        aria-pressed={active}
-        aria-disabled={!selectable}
-        aria-label={selection.rowLabel(row)}
-        onClick={(event) => {
-          event.stopPropagation()
-          if (selectable) selection.onActivate(row)
-        }}
-      >
-        {active && <Check size={14} aria-hidden="true" />}
-      </button>
-    </td>
-  )
-}
-
-function rowIsSelected<Row>(selection: GridSelection<Row>, rowId: string): boolean {
-  return selection.mode === 'multiple'
-    ? selection.selectedIds.has(rowId)
-    : selection.activeRowId === rowId
-}
-
-function activateRow<Row>(selection: GridSelection<Row>, row: Row): void {
-  if (selection.mode === 'multiple') selection.onToggle(row)
-  else selection.onActivate(row)
-}
-
-function GridBodyRow<Row>({
-  row,
-  rowId,
-  columns,
-  serviceColumns,
   selection,
 }: Readonly<{
   row: Row
   rowId: string
-  columns: GridColumn<Row>[]
-  serviceColumns: GridServiceColumn<Row>[]
-  selection?: GridSelection<Row> | undefined
+  selection: Extract<GridSelection<Row>, { activeRowId: string | null }>
 }>) {
-  const selectable = selection ? (selection.isSelectable?.(row) ?? true) : false
-  const active = selection ? rowIsSelected(selection, rowId) : false
-  const rowClass = [
-    'data-grid__row',
-    active && 'is-selected',
-    selection && !selectable && 'is-blocked',
-  ]
-    .filter(Boolean)
-    .join(' ')
+  const selectable = selection.isSelectable?.(row) ?? true
+  const active = selection.activeRowId === rowId
   return (
-    <tr
-      className={rowClass}
-      data-row-id={rowId}
-      aria-selected={selection ? active : undefined}
-      onClick={
-        selection && selectable
-          ? () => {
-              activateRow(selection, row)
-            }
-          : undefined
-      }
+    <button
+      type="button"
+      className="data-grid__select"
+      aria-pressed={active}
+      aria-disabled={!selectable}
+      aria-label={selection.rowLabel(row)}
+      onClick={(event) => {
+        event.stopPropagation()
+        if (selectable) selection.onActivate(row)
+      }}
     >
-      {selection && <GridSelectCell row={row} rowId={rowId} selection={selection} />}
-      {columns.map((column) => (
-        <td key={column.id} className={column.align === 'end' ? 'is-end' : undefined}>
-          {cellContent(column, row)}
-        </td>
-      ))}
-      {serviceColumns.map((column) => (
-        <td key={column.id} className={column.align === 'end' ? 'is-end' : undefined}>
-          {column.cell(row)}
-        </td>
-      ))}
-    </tr>
+      {active && <Check size={14} aria-hidden="true" />}
+    </button>
   )
 }
 
 function GridEmptyNotice({ kind, text }: Readonly<{ kind: GridEmptyKind; text: string }>) {
   const Icon = GRID_EMPTY_ICONS[kind]
   return (
-    <div className="data-grid__state state-card state-card--stacked" role="status">
-      <Icon size={26} aria-hidden="true" />
-      <div>
-        <strong>{text}</strong>
-      </div>
-    </div>
+    <span className="data-grid__state-message">
+      <Icon size={22} aria-hidden="true" />
+      <strong>{text}</strong>
+    </span>
   )
 }
 
-/**
- * The footer of every table: remote cursor paging when the caller supplies it,
- * the local page count otherwise, and nothing for a remote page that carries
- * no pagination control. Split out so the renderer stays a flat read.
- */
-function GridFooter<Row>({
-  remote,
-  resolved,
-  page,
-  pageCount,
-  pageSize,
-  onDispatch,
-  pageSizeOptions,
-  pending,
-}: Readonly<{
-  remote: Extract<DataGridProps<Row>, { mode: 'remote' }> | undefined
-  resolved: GridResolved<Row>
-  page: number
-  pageCount: number
-  pageSize: number
-  onDispatch: (action: GridAction) => void
-  pageSizeOptions: readonly number[] | undefined
-  pending: boolean
-}>) {
-  const pageSizeProps = pageSizeOptions === undefined ? {} : { pageSizeOptions }
-  if (remote?.pagination) {
-    return (
-      <GridPagination
-        mode="remote"
-        pending={pending}
-        pageSize={pageSize}
-        onPageSize={(size) => onDispatch({ type: 'pageSize', pageSize: size })}
-        total={remote.total}
-        shown={remote.pagination.shown}
-        canPrevious={remote.pagination.canPrevious}
-        canNext={remote.pagination.canNext}
-        onPrevious={remote.pagination.onPrevious}
-        onNext={remote.pagination.onNext}
-        {...pageSizeProps}
-      />
-    )
-  }
-  if (resolved.kind === 'local') {
-    return (
-      <GridPagination
-        pending={pending}
-        page={page}
-        pageCount={pageCount}
-        pageSize={pageSize}
-        total={resolved.total}
-        onPage={(next) => onDispatch({ type: 'page', page: next })}
-        onPageSize={(size) => onDispatch({ type: 'pageSize', pageSize: size })}
-        {...pageSizeProps}
-      />
-    )
-  }
-  return null
+function GridLoadingNotice({ label }: Readonly<{ label: string }>) {
+  return (
+    <span className="data-grid__state-message">
+      <LoaderCircle className="spin" size={20} aria-hidden="true" />
+      <strong>{label}</strong>
+    </span>
+  )
 }
 
-/**
- * The one table renderer every migrated screen shares. Local mode receives the
- * full declared list and does all search/sort/filter/paging itself; remote mode
- * renders exactly the items, total and facets the server supplied and never
- * invents a row, a count or a facet value from the current page.
- *
- * The header — the one control that sorts and filters a column — is mounted in
- * every phase: loading, empty, error and ready. A reader who matched nothing
- * can still open a column menu and loosen the constraint; the body below the
- * header states that phase instead of the table disappearing.
- */
+function GridErrorNotice({
+  description,
+  retrying,
+  retry,
+}: Readonly<{ description: string; retrying: boolean; retry: (() => void) | undefined }>) {
+  const { t } = useTranslation()
+  return (
+    <span className="data-grid__state-message data-grid__state-message--error">
+      <AlertTriangle size={20} aria-hidden="true" />
+      <strong>{description || t('common.error')}</strong>
+      {retry && (
+        <Button size="sm" onClick={retry} disabled={retrying} aria-busy={retrying}>
+          {t('common.tryAgain')}
+        </Button>
+      )}
+    </span>
+  )
+}
+
+/** The one count under the toolbar: the rows in view, never a second total. */
+export function GridCount({
+  total,
+  shown,
+}: Readonly<{ total: number | null; shown: GridNavigation['shown'] }>) {
+  const { t, i18n } = useTranslation()
+  if (shown && (shown.from !== 1 || shown.to !== total)) {
+    const from = formatNumber(shown.from, i18n.language)
+    const range =
+      shown.from === shown.to
+        ? t('dataGrid.singleRow', { position: from })
+        : t('dataGrid.rowRange', { from, to: formatNumber(shown.to, i18n.language) })
+    return total === null
+      ? range
+      : t('dataGrid.paginationSummary', { range, total: formatNumber(total, i18n.language) })
+  }
+  return total === null
+    ? null
+    : t('dataGrid.resultsCount', {
+        count: total,
+        formattedCount: formatNumber(total, i18n.language),
+      })
+}
+
 export function DataGrid<Row>(props: DataGridProps<Row>) {
   const { t } = useTranslation()
   const {
@@ -333,17 +238,19 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
     columns,
     serviceColumns,
     selection,
+    onOpenRow,
     state,
     onStateChange,
     ariaLabel,
-    searchLabel,
     searchPlaceholder,
+    searchRef,
     emptyText,
+    emptyDescription,
     noMatchText,
     errorText,
     onRetry,
     pending = false,
-    pageSizeOptions,
+    pageSizeOptions = GRID_PAGE_SIZES,
     className,
     toolbarExtras,
   } = props
@@ -356,7 +263,6 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
             kind: 'remote' as const,
             rows: remote.rows,
             total: remote.total,
-            pageCount: remote.total === null ? 1 : gridPageCount(remote.total, state.pageSize),
             facets: remote.facets ?? {},
           }
         : { kind: 'local' as const, ...resolveGridData(rows, columns, state, rowId) },
@@ -367,114 +273,268 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
     onStateChange((current) => reduceGridState(current, action))
   }
 
-  const { rows: pageRows, pageCount } = resolved
-  const total = resolved.total
-  const page = remote ? state.page : Math.min(Math.max(1, state.page), pageCount)
-  const hasQuery = state.search.trim() !== '' || Object.keys(state.filters).length > 0
-  const trulyEmpty = total === 0 && !hasQuery
-  const service = serviceColumns ?? []
-  const facets: FacetQuery = facetQueryFor(remote?.serverFacets)
+  const { rows: pageRows, total } = resolved
+  const pagination =
+    resolved.kind === 'local'
+      ? {
+          shown: resolved.shown,
+          canPrevious: resolved.page > 1,
+          canNext: resolved.page < resolved.pageCount,
+          onPrevious: () => dispatch({ type: 'page', page: resolved.page - 1 }),
+          onNext: () => dispatch({ type: 'page', page: resolved.page + 1 }),
+          // A local collection knows every page, so the whole set can be named.
+          page: resolved.page,
+          ...(resolved.pageCount > 1
+            ? {
+                pageTargets: Array.from({ length: resolved.pageCount }, (_, index) => index + 1),
+                onPage: (next: number) => dispatch({ type: 'page', page: next }),
+              }
+            : {}),
+        }
+      : remote?.pagination
+  // The page in view, not the rows array, decides when the reader starts over.
+  // A cursor chain without proven page numbers still names the first row it shows.
+  const pageKey = pagination
+    ? `${pagination.page ?? pagination.shown?.from ?? ''}:${state.pageSize}`
+    : undefined
+  const filteredColumns = Object.values(state.filters).filter((values) => values.length > 0).length
+  const hasQuery = state.search.trim() !== '' || filteredColumns > 0
+  const canPage = pagination?.canPrevious || pagination?.canNext
+  const trulyEmpty = total === 0 && pageRows.length === 0 && !hasQuery && !canPage
+  const service = useMemo(() => serviceColumns ?? [], [serviceColumns])
   const facetsByColumn = resolved.facets
+  const serverFacets: GridServerFacets | undefined = remote?.serverFacets
 
   const phase = gridPhase(errorText, pending)
+  const tableRows = useMemo(() => (phase === 'ready' ? pageRows : []), [phase, pageRows])
+
+  const single = selection ? singleSelection(selection) : null
+  const multiple = multipleSelection(selection)
+  const rowActivation = onOpenRow
+    ? { onActivate: onOpenRow }
+    : selection && {
+        onActivate: selection.mode === 'multiple' ? selection.onToggle : selection.onActivate,
+        ...(selection.isSelectable ? { canActivate: selection.isSelectable } : {}),
+      }
+
+  const rowLabels = useMemo(() => {
+    if (!multiple) return new Map<string, string>()
+    return new Map(tableRows.map((row) => [rowId(row), multiple.rowLabel(row)]))
+  }, [multiple, rowId, tableRows])
+
+  const tableSort: TableSort | undefined = state.sort
+    ? {
+        column: state.sort.columnId,
+        direction: state.sort.direction === 'asc' ? 'ascending' : 'descending',
+      }
+    : undefined
+
+  const setSort = (next: TableSort | undefined) => {
+    if (!next) {
+      if (state.sort) dispatch({ type: 'clearSort', columnId: state.sort.columnId })
+      return
+    }
+    dispatch({
+      type: 'sort',
+      columnId: next.column,
+      direction: next.direction === 'ascending' ? 'asc' : 'desc',
+    })
+  }
+
+  const changeFilter =
+    (columnId: string): TableColumnFilter['onChange'] =>
+    (_, change) => {
+      dispatch(
+        change.type === 'clear'
+          ? { type: 'clearColumnFilter', columnId }
+          : { type: 'toggleFilter', columnId, key: change.value },
+      )
+    }
+
+  const filterFor = (column: GridColumn<Row>): TableColumnFilter => {
+    const selected = state.filters[column.id] ?? []
+    const serverPage: GridFacetPage | undefined = serverFacets?.page(column.id)
+    const localOptions = facetsByColumn[column.id] ?? []
+
+    if (serverFacets) {
+      const filter: TableColumnFilter = {
+        selected,
+        options: filterOptions(serverPage?.options ?? localOptions, selected, (key) => {
+          const value = gridFacetValue(key)
+          if (value === null) return t('dataGrid.nullValue')
+          return facetsByColumn[column.id]?.find((option) => option.key === key)?.label
+        }),
+        onChange: changeFilter(column.id),
+        searchable: true,
+        onSearch: (query) => serverFacets.onSearch(column.id, query),
+        onOpenChange: (open) => {
+          if (open) serverFacets.onOpen(column.id)
+        },
+      }
+      if (serverPage?.hasMore) {
+        filter.loadMore = {
+          label: t('dataGrid.loadMoreValues'),
+          onClick: () => serverFacets.onLoadMore(column.id),
+          pending: serverPage.pending,
+        }
+      }
+      if (!serverPage || serverPage.pending) {
+        filter.state = { kind: 'loading', message: t('dataGrid.valuesLoading') }
+      } else if (serverPage.error && serverPage.options.length === 0) {
+        filter.state = { kind: 'error', message: t('dataGrid.valuesFailed') }
+      }
+      return filter
+    }
+
+    return {
+      selected,
+      options: filterOptions(localOptions, selected, (key) => {
+        const value = gridFacetValue(key)
+        return value === null ? t('dataGrid.nullValue') : undefined
+      }),
+      onChange: changeFilter(column.id),
+      searchable: true,
+    }
+  }
+
+  const tableColumns: DataTableColumn<Row>[] = [
+    ...columns.map((column): DataTableColumn<Row> => ({
+      id: column.id,
+      header: column.label,
+      ...(column.align === undefined ? {} : { align: column.align }),
+      sortable: true,
+      cell: (row) => cellContent(column, row),
+      filter: filterFor(column),
+    })),
+    ...service.map((column): DataTableColumn<Row> => ({
+      id: column.id,
+      header: column.label,
+      ...(column.align === undefined ? {} : { align: column.align }),
+      cell: (row) => <span className="data-grid__service-cell">{column.cell(row)}</span>,
+    })),
+  ]
+  if (single) {
+    tableColumns.unshift({
+      id: SELECT_COLUMN_ID,
+      header: single.headerLabel,
+      align: 'start',
+      cell: (row) => <GridSingleSelectCell row={row} rowId={rowId(row)} selection={single} />,
+    })
+  }
+
+  const labels: DataTableLabels = {
+    sort: (column, next) =>
+      next === 'ascending'
+        ? `${column}: ${t('dataGrid.sortAscending')}`
+        : next === 'descending'
+          ? `${column}: ${t('dataGrid.sortDescending')}`
+          : `${column}: ${t('dataGrid.clearSort')}`,
+    filter: (column, count) =>
+      count > 0
+        ? `${t('dataGrid.filterValues', { column })} (${count})`
+        : t('dataGrid.filterValues', { column }),
+    clear: (column) => `${t('dataGrid.clearColumn')}: ${column}`,
+    search: t('dataGrid.filterSearch'),
+    noOptions: t('dataGrid.noValues'),
+    columns: t('dataGrid.columns'),
+    clearAll: t('dataGrid.clearFilters'),
+    selectPage: multiple?.headerLabel ?? ariaLabel,
+    selectRow: (key) => rowLabels.get(key) ?? key,
+  }
+
+  const changeSelection = (next: ReadonlySet<string>) => {
+    if (!multiple) return
+    const selectable = tableRows.filter((row) => multiple.isSelectable?.(row) ?? true)
+    if (selectable.length === 0) return
+    const keys = selectable.map((row) => rowId(row))
+    const allSelected = keys.length > 0 && keys.every((key) => next.has(key))
+    const noneSelected = keys.every((key) => !next.has(key))
+    if (allSelected || noneSelected) {
+      multiple.onToggleAll(allSelected, selectable)
+      return
+    }
+    for (const row of selectable) {
+      if (next.has(rowId(row)) !== multiple.selectedIds.has(rowId(row))) multiple.onToggle(row)
+    }
+  }
+
+  if (phase === 'ready' && trulyEmpty && toolbarExtras == null) {
+    return (
+      <div role="status">
+        <NoticeState
+          title={emptyText}
+          description={emptyDescription}
+          icon={<Inbox size={26} aria-hidden="true" />}
+        />
+      </div>
+    )
+  }
+
+  const tableState =
+    phase === 'error'
+      ? {
+          kind: 'error' as const,
+          content: (
+            <GridErrorNotice description={errorText ?? ''} retrying={pending} retry={onRetry} />
+          ),
+        }
+      : phase === 'pending'
+        ? { kind: 'loading' as const, content: <GridLoadingNotice label={t('common.loading')} /> }
+        : undefined
 
   return (
-    <div className={`data-grid ${className ?? ''}`}>
-      {errorText === undefined && (
-        <GridToolbar
-          columns={columns}
-          state={state}
-          facets={facetsByColumn}
-          total={total}
-          pending={pending}
-          onSearch={(value) => dispatch({ type: 'search', value })}
-          onRemoveFilter={(columnId, key) => dispatch({ type: 'toggleFilter', columnId, key })}
-          onClearFilters={() => dispatch({ type: 'clearFilters' })}
-          {...(searchLabel === undefined ? {} : { searchLabel })}
-          {...(searchPlaceholder === undefined ? {} : { searchPlaceholder })}
-          {...(toolbarExtras === undefined ? {} : { extras: toolbarExtras })}
-        />
-      )}
-      <div className="data-grid__surface">
-        <div className="data-grid__scroll" role="region" aria-label={ariaLabel} tabIndex={0}>
-          <table className="data-grid__table" aria-label={ariaLabel} aria-busy={pending}>
-            <thead>
-              <tr>
-                {selection &&
-                  (selection.mode === 'multiple' ? (
-                    <GridSelectHead selection={selection} rows={pageRows} rowId={rowId} />
-                  ) : (
-                    <th scope="col" className="data-grid__select-head">
-                      <span className="visually-hidden">{selection.headerLabel}</span>
-                    </th>
-                  ))}
-                {columns.map((column) => (
-                  <GridHeaderCell
-                    key={column.id}
-                    column={column}
-                    facets={
-                      remote?.serverFacets
-                        ? facets
-                        : { ...facets, options: facetsByColumn[column.id] ?? [] }
-                    }
-                    state={state}
-                    dispatch={dispatch}
-                  />
-                ))}
-                {service.map((column) => (
-                  <th
-                    key={column.id}
-                    scope="col"
-                    className="data-grid__service-head"
-                    data-column={column.id}
-                  >
-                    {column.header ?? <span className="visually-hidden">{column.label}</span>}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {phase !== 'error' &&
-                pageRows.map((row) => (
-                  <GridBodyRow
-                    key={rowId(row)}
-                    row={row}
-                    rowId={rowId(row)}
-                    columns={columns}
-                    serviceColumns={service}
-                    selection={selection}
-                  />
-                ))}
-            </tbody>
-          </table>
-        </div>
-        {phase === 'error' && (
-          <ErrorState
-            title={t('common.error')}
-            description={errorText}
-            onRetry={onRetry}
-            retrying={pending}
-            className="data-grid__state"
-          />
-        )}
-        {phase === 'pending' && pageRows.length === 0 && (
-          <LoadingState className="data-grid__state state-card--stacked" />
-        )}
-        {phase === 'ready' && pageRows.length === 0 && (
+    <div className={`data-grid ${className ?? ''}`} aria-busy={pending || undefined}>
+      <DataTable<Row>
+        label={ariaLabel}
+        labels={labels}
+        rows={tableRows}
+        rowKey={rowId}
+        columns={tableColumns}
+        {...(pageKey === undefined ? {} : { pageKey })}
+        {...(tableSort === undefined ? {} : { sort: tableSort })}
+        onSortChange={setSort}
+        {...(filteredColumns > 1 ? { onClearAll: () => dispatch({ type: 'clearFilters' }) } : {})}
+        {...(rowActivation ? { rowActivation } : {})}
+        {...(multiple === null
+          ? {}
+          : {
+              selection: {
+                selected: multiple.selectedIds,
+                onChange: changeSelection,
+                ...(multiple.isSelectable === undefined
+                  ? {}
+                  : { canSelect: (row: Row) => multiple.isSelectable?.(row) ?? true }),
+              },
+            })}
+        {...(tableState === undefined ? {} : { state: tableState })}
+        empty={
           <GridEmptyNotice
             kind={trulyEmpty ? 'empty' : 'noMatch'}
             text={trulyEmpty ? emptyText : noMatchText}
           />
-        )}
-      </div>
-      {(phase === 'ready' || (phase === 'pending' && pageRows.length > 0)) && (
-        <GridFooter
-          remote={remote}
-          resolved={resolved}
-          page={page}
-          pageCount={pageCount}
+        }
+        toolbar={
+          <>
+            <SearchBox
+              ref={searchRef}
+              value={state.search}
+              placeholder={searchPlaceholder}
+              onChange={(value) => dispatch({ type: 'search', value })}
+            />
+            {toolbarExtras}
+            <span className="data-grid__count" aria-live="polite">
+              {phase === 'ready' && <GridCount total={total} shown={pagination?.shown ?? null} />}
+            </span>
+          </>
+        }
+      />
+      {phase !== 'error' && pagination && (
+        <GridPagination
+          {...pagination}
+          label={ariaLabel}
+          total={total}
           pageSize={state.pageSize}
-          onDispatch={dispatch}
+          onPageSize={(pageSize) => dispatch({ type: 'pageSize', pageSize })}
           pageSizeOptions={pageSizeOptions}
           pending={phase === 'pending'}
         />

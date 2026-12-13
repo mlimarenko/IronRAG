@@ -410,7 +410,7 @@ impl QueryService {
             async_operation.id,
         );
 
-        let outcome = Box::pin(execute_agent_answer_stages(AgentAnswerStageInput {
+        let stages = Box::pin(execute_agent_answer_stages(AgentAnswerStageInput {
             state,
             auth,
             library: &library,
@@ -429,7 +429,13 @@ impl QueryService {
             activity_tx,
             top_k,
             runtime_session: &mut runtime_session,
-        }))
+        }));
+        let outcome = crate::services::query::provider_billing::with_portal_count_dispatch(
+            state,
+            auth,
+            provider_execution_context,
+            stages,
+        )
         .await;
 
         let terminal_execution = finalize_agent_runtime_execution(
@@ -473,6 +479,7 @@ impl QueryService {
             context_bundle_id: execution_context_bundle_id,
             chunk_references: detail.chunk_references,
             prepared_segment_references: detail.prepared_segment_references,
+            document_window_references: detail.document_window_references,
             technical_fact_references: detail.technical_fact_references,
             graph_node_references: detail.graph_node_references,
             graph_edge_references: detail.graph_edge_references,
@@ -528,7 +535,13 @@ impl QueryService {
             readable_content_identity,
             readable_content_coverage,
         } = telemetry::with_stage("accept", prepare_conversation_turn(state, &command)).await?;
-        let cache_context =
+        // A portal tool child must persist its own parent edge and inherit the
+        // parent's authorization. Shared result replay cannot represent that.
+        let cache_context = if command.surface_kind == RuntimeSurfaceKind::Ui
+            && parent_runtime_execution_id.is_some()
+        {
+            None
+        } else {
             build_grounded_answer_cache_context(&GroundedAnswerCacheContextRequest {
                 state,
                 library: &library,
@@ -539,7 +552,8 @@ impl QueryService {
                 top_k,
                 request_turn: &request_turn,
             })
-            .await?;
+            .await?
+        };
         let _cache_fill_guard = match telemetry::with_stage(
             "cache_wait",
             self.coordinate_grounded_answer_cache_fill(cache_context.as_ref().map(
@@ -697,6 +711,7 @@ impl QueryService {
             context_bundle_id: execution_context_bundle_id,
             chunk_references: detail.chunk_references,
             prepared_segment_references: detail.prepared_segment_references,
+            document_window_references: detail.document_window_references,
             technical_fact_references: detail.technical_fact_references,
             graph_node_references: detail.graph_node_references,
             graph_edge_references: detail.graph_edge_references,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::query_ir::QueryLanguage;
 
 /// Run one grounded-answer pipeline step as a single fixed-context LLM
 /// call, without exposing tools to the model.
@@ -303,8 +304,6 @@ pub(super) async fn run_fixed_context_turn(
 
     Ok(AgentTurnResult {
         answer,
-        answer_provenance: AgentAnswerProvenance::Composed,
-        grounded_answer_outcome: None,
         usage_json: response.usage_json,
         provider_calls,
         assistant_grounding: AssistantGroundingEvidence::default(),

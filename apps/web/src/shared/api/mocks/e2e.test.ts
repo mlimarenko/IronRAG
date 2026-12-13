@@ -7,6 +7,62 @@ import documentGridItems from './fixtures/document-grid'
 import { documentGridFacets, documentGridPage } from './document-grid'
 import { server } from './server'
 
+it.each([
+  '/v1/content/web-runs',
+  '/v1/content/web-runs/web-run-demo/pages',
+  '/v1/ai/accounts/account-demo/available-models',
+])('returns an empty list for %s without scenario overrides', async (path) => {
+  const response = await fetch(path)
+  expect(response.status).toBe(200)
+  await expect(response.json()).resolves.toEqual([])
+})
+
+it('acknowledges web ingest and cancellation without reporting completion', async () => {
+  const runs = '/v1/content/web-runs'
+  const libraryId = catalogLibrary().id
+  const filter = { allowPatterns: [], blockPatterns: [] }
+  const created = await fetch(runs, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      libraryId,
+      seedUrl: 'https://example.test/guide',
+      mode: 'single_page',
+      crawlFilter: filter,
+      materializationFilter: filter,
+    }),
+  })
+  expect(created.status).toBe(202)
+  const receipt = await created.json()
+  expect(receipt).toMatchObject({ libraryId, runState: 'accepted', runId: expect.any(String) })
+  const canceled = await fetch(`${runs}/${receipt.runId}/cancel`, { method: 'POST' })
+  expect(canceled.status).toBe(202)
+  await expect(canceled.json()).resolves.toMatchObject({ libraryId, runId: receipt.runId })
+})
+
+describe('browser session', () => {
+  it.each(['sessions', 'bootstrap'])('creates a session via %s and revokes it', async (path) => {
+    server.use(...createBrowserMockHandlers({ bootstrapRequired: path === 'bootstrap' }))
+    const current = '/v1/iam/session'
+    expect((await fetch(current)).status).toBe(401)
+    const created = await fetch(`/v1/iam/${path}`, { method: 'POST' })
+    expect(created.status).toBe(201)
+    const session = await created.json()
+    expect(session.sessionId).toBeTruthy()
+    expect(await (await fetch(current)).json()).toEqual(session)
+
+    const revoked = await fetch(current, { method: 'DELETE' })
+    expect(revoked.status).toBe(204)
+    expect(await revoked.text()).toBe('')
+    expect((await fetch(current)).status).toBe(401)
+    expect(await (await fetch('/v1/iam/context')).json()).toMatchObject({
+      mode: 'guest',
+      session: null,
+      bootstrapStatus: { setupRequired: false },
+    })
+  })
+})
+
 describe('remote library facet browser fixtures', () => {
   it.each(['queue', 'documents', 'calls', '__proto__', 'constructor', 'unknown'])(
     'preserves zero and unavailable values for %s',
@@ -21,6 +77,7 @@ describe('remote library facet browser fixtures', () => {
               items: [
                 {
                   ...library,
+                  documentCount: 0,
                   queuedJobCount: 0,
                   workspace: {
                     id: library.workspaceId,
@@ -41,7 +98,9 @@ describe('remote library facet browser fixtures', () => {
       expect(response.status).toBe(200)
       await expect(response.json()).resolves.toEqual({
         column,
-        values: [column === 'queue' ? { number: 0, count: 1 } : { count: 1 }],
+        values: [
+          column === 'queue' || column === 'documents' ? { number: 0, count: 1 } : { count: 1 },
+        ],
         nextCursor: null,
       })
     },

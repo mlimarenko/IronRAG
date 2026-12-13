@@ -1,4 +1,7 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { chooseOption } from '@/shared/test/chooseOption'
+import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AdminLibraryRow } from '@/features/admin/libraries/model/librariesAdapter'
@@ -16,16 +19,9 @@ const mocks = vi.hoisted(() => {
     'admin.libraries.health.statusUnknown': 'Неизвестно',
     'admin.libraries.health.title': 'Состояние коннекторов и загрузки',
     'admin.libraries.settings.archivedLifecycle': 'В архиве',
-    'admin.libraries.settings.chunkingTemplate': 'Шаблон чанкинга',
-    'admin.libraries.settings.chunkingTemplates.code': 'Код',
-    'admin.libraries.settings.chunkingTemplates.naive': 'Базовый',
-    'admin.libraries.settings.chunkingTemplates.paper': 'Научная статья',
-    'admin.libraries.settings.chunkingTemplates.qa': 'Вопросы и ответы',
-    'admin.libraries.settings.chunkingTemplates.structured': 'Структурированный',
-    'admin.libraries.settings.chunkingTemplates.tabular': 'Табличный',
     'admin.libraries.settings.lifecycle': 'Жизненный цикл',
     'admin.libraries.settings.visionRequired': 'Для OCR изображений нужен Vision',
-    'admin.libraries.settings.configureExtractText': 'Настроить привязку extract_text',
+    'nav.configureBindings': 'Настроить привязки',
     'admin.libraries.snapshot.connectorId': 'ID коннектора',
     'common.notAvailable': 'Нет данных',
   }
@@ -35,6 +31,8 @@ const mocks = vi.hoisted(() => {
       completedJobs: { data: { items: [] }, isError: false, isLoading: false },
       failedJobs: { data: { items: [] }, isError: false, isLoading: false },
       library: {
+        isFetchedAfterMount: true,
+        refetch: vi.fn(),
         data: {
           description: null,
           displayName: 'Библиотека',
@@ -58,6 +56,8 @@ const mocks = vi.hoisted(() => {
       },
       queue: { data: { summary: { total: 0 } }, isError: false, isLoading: false },
       retrieval: {
+        isFetchedAfterMount: true,
+        refetch: vi.fn(),
         data: { lexical: { textSearchConfig: 'russian' } },
         isError: false,
         isLoading: false,
@@ -84,6 +84,7 @@ vi.mock('@/features/admin/libraries/api/useLibrariesAdmin', () => ({
 }))
 
 const row: AdminLibraryRow = {
+  documentCount: 0,
   queuedJobCount: 0,
   costSummary: null,
   displayName: 'Библиотека',
@@ -95,28 +96,32 @@ const row: AdminLibraryRow = {
   workspace: { displayName: 'Пространство', id: 'workspace-1', slug: 'workspace' },
 }
 
-function renderInspector(onConfigureAi = vi.fn()) {
-  return render(
+function Inspector() {
+  return (
     <LibraryInspector
       row={row}
-      open
       saving={false}
-      deleting={false}
-      onOpenChange={vi.fn()}
+      deletingId={null}
+      onClose={vi.fn()}
       onOpenDocuments={vi.fn(async () => undefined)}
-      onConfigureAi={onConfigureAi}
       onBackup={vi.fn()}
       onRestore={vi.fn()}
       onDelete={vi.fn(async () => undefined)}
       onSave={vi.fn(async () => undefined)}
-    />,
+    />
   )
+}
+
+function renderInspector() {
+  return render(<Inspector />, { wrapper: MemoryRouter })
 }
 
 describe('LibraryInspector', () => {
   beforeEach(() => {
     mocks.inspectorQueries.state.data.state.degradedState = 'healthy'
     mocks.inspectorQueries.queue.data = { summary: { total: 0 } }
+    mocks.inspectorQueries.library.isFetchedAfterMount = true
+    mocks.inspectorQueries.retrieval.isError = false
     mocks.t.mockClear()
   })
 
@@ -132,24 +137,69 @@ describe('LibraryInspector', () => {
     expect(within(pending as HTMLElement).getByText('Нет данных')).toBeInTheDocument()
   })
 
-  it('shows localized labels for settings enums instead of raw wire values', () => {
+  it('does not edit cached settings before a fresh read or after a failure', async () => {
+    const user = userEvent.setup()
+    const { library, retrieval } = mocks.inspectorQueries
+    library.isFetchedAfterMount = false
+    const view = renderInspector()
+    expect(screen.getByRole('status')).toBeVisible()
+    expect(screen.queryByRole('combobox')).toBeNull()
+    expect(screen.getByRole('button', { name: 'common.save' })).toBeDisabled()
+    view.unmount()
+    library.isFetchedAfterMount = true
+    retrieval.isError = true
+    renderInspector()
+    expect(screen.getByRole('alert')).toHaveTextContent('admin.libraries.settings.loadFailed')
+    expect(screen.queryByRole('combobox')).toBeNull()
+    expect(screen.getByRole('button', { name: 'common.save' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'common.tryAgain' }))
+    expect(library.refetch).toHaveBeenCalledOnce()
+    expect(retrieval.refetch).toHaveBeenCalledOnce()
+  })
+
+  it('shows localized labels for settings enums instead of raw wire values', async () => {
+    const user = userEvent.setup()
     renderInspector()
 
     const lifecycle = screen.getByRole('combobox', { name: 'Жизненный цикл' })
-    const chunking = screen.getByRole('combobox', { name: /^Шаблон чанкинга/ })
 
-    expect(within(lifecycle).getByRole('option', { name: 'Активна' })).toBeInTheDocument()
-    expect(within(chunking).getByRole('option', { name: 'Базовый' })).toBeInTheDocument()
-    expect(within(chunking).queryByRole('option', { name: 'naive' })).not.toBeInTheDocument()
+    expect(lifecycle).toHaveTextContent('Активна')
+    await chooseOption(user, lifecycle, 'В архиве')
+    expect(lifecycle).toHaveTextContent('В архиве')
+    expect(screen.queryByRole('option', { name: 'naive' })).not.toBeInTheDocument()
     expect(screen.getByText('Для OCR изображений нужен Vision')).toBeInTheDocument()
     expect(screen.queryByRole('option', { name: 'Xberg' })).not.toBeInTheDocument()
   })
 
-  it('opens binding configuration from the fixed Vision requirement', () => {
-    const configure = vi.fn()
-    renderInspector(configure)
-    fireEvent.click(screen.getByRole('button', { name: 'Настроить привязку extract_text' }))
-    expect(configure).toHaveBeenCalledWith(row)
+  it('compares edited values, not the policy object from an earlier read', async () => {
+    const user = userEvent.setup()
+    const { library } = mocks.inspectorQueries
+    const view = renderInspector()
+    const name = screen.getByDisplayValue(library.data.displayName)
+    const save = screen.getByRole('button', { name: 'common.save' })
+    await user.type(name, ' A')
+    library.data = structuredClone(library.data)
+    view.rerender(<Inspector />)
+    expect(name).toHaveValue('Библиотека A')
+    expect(save).toBeEnabled()
+    await user.keyboard('{Backspace}{Backspace}')
+    expect(save).toBeDisabled()
+    const saved = library.data
+    library.data = { ...saved, displayName: 'После обновления' }
+    view.rerender(<Inspector />)
+    expect(name).toHaveValue('После обновления')
+    library.data = saved
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog', { name: 'common.unsaved' })).toBeNull()
+  })
+
+  it('links to this library once instead of repeating the same action under Vision', () => {
+    renderInspector()
+    expect(screen.getByRole('link', { name: 'Настроить привязки' })).toHaveAttribute(
+      'href',
+      '/admin/ai?scope=library&lib=library-1',
+    )
+    expect(screen.queryByRole('button', { name: /Настроить привязку/ })).toBeNull()
   })
 
   it('humanizes an unknown health state instead of hiding it behind a generic label', () => {

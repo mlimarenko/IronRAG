@@ -197,7 +197,9 @@ impl AiCatalogService {
             &command.allowed_binding_purposes,
         )?;
         let metadata_json = validate_model_metadata(command.metadata_json)?;
-        command.pricing.validate().map_err(ApiError::BadRequest)?;
+        if let Some(pricing) = &command.pricing {
+            pricing.validate().map_err(ApiError::BadRequest)?;
+        }
         let row = ai_repository::create_model_catalog(
             &state.persistence.postgres,
             ai_repository::NewModelCatalog {
@@ -207,7 +209,7 @@ impl AiCatalogService {
                 max_output_tokens: command.max_output_tokens,
                 lifecycle_state: &normalized.lifecycle_state,
                 metadata_json,
-                pricing: &model_pricing_binds(&command.pricing),
+                pricing: command.pricing.as_ref(),
                 allowed_binding_purposes: &normalized.allowed_binding_purposes,
             },
         )
@@ -235,7 +237,9 @@ impl AiCatalogService {
         )?;
         let metadata_json =
             validate_model_metadata(command.metadata_json.unwrap_or(existing.metadata_json))?;
-        command.pricing.validate().map_err(ApiError::BadRequest)?;
+        if let Some(pricing) = &command.pricing {
+            pricing.validate().map_err(ApiError::BadRequest)?;
+        }
         let row = ai_repository::update_model_catalog(
             &state.persistence.postgres,
             ai_repository::UpdateModelCatalog {
@@ -244,7 +248,7 @@ impl AiCatalogService {
                 max_output_tokens: command.max_output_tokens,
                 lifecycle_state: &normalized.lifecycle_state,
                 metadata_json,
-                pricing: &model_pricing_binds(&command.pricing),
+                pricing: command.pricing.as_ref(),
                 allowed_binding_purposes: &normalized.allowed_binding_purposes,
             },
         )
@@ -499,6 +503,12 @@ pub(super) fn parse_provider_profile(
             ))
         })?;
     super::bootstrap::validate_bootstrap_provider_metadata(provider_kind, capability_flags_json)?;
+    if let Some(writes) = profile.catalog_cache_write_multipliers
+        && (writes.long_context <= rust_decimal::Decimal::ZERO
+            || writes.ttl_12h <= rust_decimal::Decimal::ZERO)
+    {
+        return Err(ApiError::BadRequest("catalogCacheWriteMultipliers must be positive".into()));
+    }
     validate_request_policy(
         &profile.request_policy,
         &format!("provider {provider_kind} capabilityFlagsJson.requestPolicy"),
@@ -559,32 +569,6 @@ fn validate_decision_capability_invariant(
     Ok(())
 }
 
-fn model_pricing_binds(pricing: &ModelPricing) -> ai_repository::ModelPricingBinds {
-    ai_repository::ModelPricingBinds {
-        currency_code: pricing.currency_code.trim().to_string(),
-        input_price_per_1m: pricing.input_price_per_1m,
-        cached_input_price_per_1m: pricing.cached_input_price_per_1m,
-        cache_write_input_price_per_1m: pricing.cache_write_input_price_per_1m,
-        output_price_per_1m: pricing.output_price_per_1m,
-        long_context_threshold_tokens: pricing
-            .long_context
-            .as_ref()
-            .map(|tier| tier.threshold_tokens),
-        long_context_input_price_per_1m: pricing
-            .long_context
-            .as_ref()
-            .map(|tier| tier.input_price_per_1m),
-        long_context_cached_input_price_per_1m: pricing
-            .long_context
-            .as_ref()
-            .map(|tier| tier.cached_input_price_per_1m),
-        long_context_output_price_per_1m: pricing
-            .long_context
-            .as_ref()
-            .map(|tier| tier.output_price_per_1m),
-    }
-}
-
 pub(super) fn map_model_row(
     row: ai_repository::AiModelCatalogRow,
 ) -> Result<ModelCatalogEntry, ApiError> {
@@ -601,41 +585,15 @@ pub(super) fn map_model_row(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let long_context = match (
-        row.long_context_threshold_tokens,
-        row.long_context_input_price_per_1m,
-        row.long_context_cached_input_price_per_1m,
-        row.long_context_output_price_per_1m,
-    ) {
-        (Some(threshold_tokens), Some(input), Some(cached_input), Some(output)) => {
-            Some(crate::domains::ai::ModelLongContextPricing {
-                threshold_tokens,
-                input_price_per_1m: input,
-                cached_input_price_per_1m: cached_input,
-                output_price_per_1m: output,
-            })
-        }
-        (None, None, None, None) => None,
-        _ => {
-            return Err(ApiError::internal_with_log(
-                anyhow::anyhow!("model {} carries a partial long-context tier", row.id),
-                "internal",
-            ));
-        }
-    };
     Ok(ModelCatalogEntry {
         id: row.id,
         provider_catalog_id: row.provider_catalog_id,
         model_name: row.model_name,
         lifecycle_state: row.lifecycle_state,
-        pricing: ModelPricing {
-            currency_code: row.currency_code,
-            input_price_per_1m: row.input_price_per_1m,
-            cached_input_price_per_1m: row.cached_input_price_per_1m,
-            cache_write_input_price_per_1m: row.cache_write_input_price_per_1m,
-            output_price_per_1m: row.output_price_per_1m,
-            long_context,
-        },
+        pricing: row
+            .pricing
+            .into_pricing()
+            .map_err(|e| ApiError::internal_with_log(e, "internal"))?,
         metadata_json: validate_model_metadata(row.metadata_json)?,
         allowed_binding_purposes,
         context_window: row.context_window,

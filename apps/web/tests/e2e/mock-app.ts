@@ -1,6 +1,63 @@
-import { expect, type Page, type Request } from '@playwright/test'
+import { expect, type Locator, type Page, type Request } from '@playwright/test'
 
 import type { BrowserMockConfig } from '../../src/shared/api/mocks/e2e'
+
+export function contrast(a: string, b: string) {
+  const luminance = (color: string) => {
+    const channels = color.startsWith('#')
+      ? color
+          .slice(1)
+          .match(/[\da-f]{2}/gi)
+          ?.map((channel) => parseInt(channel, 16))
+      : color.match(/[\d.]+/g)?.map(Number)
+    if (!channels || channels.length !== 3) throw new Error(`Expected opaque RGB: ${color}`)
+    const linear = channels.map((channel) => {
+      const s = channel / 255
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+    })
+    return 0.2126 * linear[0]! + 0.7152 * linear[1]! + 0.0722 * linear[2]!
+  }
+  const values = [luminance(a), luminance(b)].sort((x, y) => y - x)
+  return (values[0]! + 0.05) / (values[1]! + 0.05)
+}
+
+export async function chooseOption(trigger: Locator, name: string) {
+  await trigger.click()
+  await trigger.page().getByRole('option', { name, exact: true }).click()
+  await expect(trigger).toHaveText(name)
+}
+
+export async function failDeletes(page: Page, path: string, attempts: number[]) {
+  await page.addInitScript(
+    ({ path, attempts }) => {
+      const fetch = window.fetch.bind(window)
+      let attempt = 0
+      window.fetch = (input, init) => {
+        const request = input instanceof Request ? input : new Request(input, init)
+        if (request.method === 'DELETE' && new URL(request.url).pathname === path) {
+          if (attempts.includes(++attempt))
+            return Promise.reject(new TypeError('Network unavailable'))
+        }
+        return fetch(input, init)
+      }
+    },
+    { path, attempts },
+  )
+}
+
+export async function expectSelectToFit(trigger: Locator) {
+  const value = trigger.locator('[data-slot="select-value"]')
+  await expect(value).toBeVisible()
+  const metrics = await value.evaluate((label) => {
+    const field = label.parentElement!
+    return {
+      labelOverflow: label.scrollWidth - label.clientWidth,
+      fieldOverflow: field.scrollWidth - field.clientWidth,
+      heightOverflow: label.scrollHeight - label.clientHeight,
+    }
+  })
+  expect(metrics).toEqual({ labelOverflow: 0, fieldOverflow: 0, heightOverflow: 0 })
+}
 
 type BrowserIssueLog = {
   assertClean: () => Promise<void>
@@ -56,10 +113,20 @@ export async function openMockedApp(page: Page, path: string, config: BrowserMoc
   }, config)
 
   const separator = path.includes('?') ? '&' : '?'
-  await page.goto(`${path}${separator}mocks=1`)
-  // Bootstrap uses the test deadline, not the shorter DOM assertion budget.
-  const ready = await page.waitForFunction(() => window.__IRONRAG_MSW_READY__ === true)
-  await ready.dispose()
+  const navigate = async () => {
+    await page.goto(`${path}${separator}mocks=1`)
+    // Bootstrap uses the test deadline, not the shorter DOM assertion budget.
+    const ready = await page.waitForFunction(() => window.__IRONRAG_MSW_READY__ === true)
+    await ready.dispose()
+  }
+  if (!config.authenticated) {
+    await navigate()
+    return
+  }
+  // An authenticated shell stays on its loading state until the session read
+  // answers, so wait for that route data; an anonymous or non-rendering page
+  // never makes the request.
+  await waitForRouteData(page, navigate, (url) => url.pathname === '/v1/iam/context')
 }
 
 export async function selectAssistantConversation(page: Page, title: string) {

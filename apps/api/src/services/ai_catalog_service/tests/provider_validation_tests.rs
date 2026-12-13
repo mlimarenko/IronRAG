@@ -1,4 +1,5 @@
 use super::*;
+use rust_decimal::Decimal;
 
 #[test]
 fn preserves_provider_alpha_compatible_base_url_path() {
@@ -327,7 +328,26 @@ fn a_listing_entry_keeps_only_what_the_provider_declared() {
     // Providers quote per token; the catalog stores per million.
     assert_eq!(pricing.input_price_per_1m.to_string(), "0.4000000");
     assert_eq!(pricing.output_price_per_1m.to_string(), "1.6000000");
+    assert_eq!(pricing.cached_input_price_per_1m, None);
+    assert_eq!(pricing.cache_write_input_price_per_1m, None);
     assert_eq!(pricing.currency_code, "USD");
+}
+
+#[test]
+fn router_scientific_rates_preserve_real_zero_and_reject_unrepresentable_cache_rates() {
+    let entry = serde_json::json!({
+        "id": "vendor/chat",
+        "pricing": {
+            "prompt": 4e-7, "completion": "1.6E-6",
+            "input_cache_read": "0", "input_cache_write": "1e-16"
+        }
+    });
+    let model = discovered_model_from_listing_entry(&entry, Some("USD")).expect("model");
+    let rates = model.pricing.expect("scientific notation");
+    assert_eq!(rates.input_price_per_1m, Decimal::new(4, 1));
+    assert_eq!(rates.output_price_per_1m, Decimal::new(16, 1));
+    assert_eq!(rates.cached_input_price_per_1m, Some(Decimal::ZERO));
+    assert_eq!(rates.cache_write_input_price_per_1m, None);
 }
 
 #[test]

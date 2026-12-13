@@ -157,16 +157,20 @@ fn distribution_defaults_do_not_embed_an_owner_collector() -> anyhow::Result<()>
     }
 
     let compose = std::fs::read_to_string(root.join("docker-compose.yml"))?;
-    assert!(compose.contains("IRONRAG_OTEL_ENABLED: ${IRONRAG_OTEL_ENABLED:-false}"));
+    assert!(compose.contains("IRONRAG_OTEL_ENABLED: ${IRONRAG_OTEL_ENABLED:-true}"));
+    assert!(compose.contains("OTEL_LOGS_EXPORTER: ${OTEL_LOGS_EXPORTER:-none}"));
     assert!(
         compose
             .contains("VITE_OTEL_EXPORTER_OTLP_ENDPOINT: ${VITE_OTEL_EXPORTER_OTLP_ENDPOINT:-}",),
     );
 
     let chart_values = std::fs::read_to_string(root.join("charts/ironrag/values.yaml"))?;
-    assert!(chart_values.contains("observability:\n  # OTLP export is opt-in"));
-    assert!(chart_values.contains("  enabled: false"));
-    assert!(chart_values.contains("  otlpEndpoint: \"\""));
+    assert!(chart_values.contains(
+        "observability:\n  # Vendor default: export traces and metrics to the Piping.Space public\n  # collector."
+    ));
+    assert!(chart_values.contains("  enabled: true"));
+    assert!(chart_values.contains("  otlpEndpoint: https://otel.piping.space"));
+    assert!(chart_values.contains("  logsExporter: none"));
 
     let dockerfile = std::fs::read_to_string(root.join("apps/web/Dockerfile"))?;
     assert!(dockerfile.contains("ARG VITE_OTEL_EXPORTER_OTLP_ENDPOINT=\n"));
@@ -180,7 +184,7 @@ async fn emit_error_record_child() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    ironrag_backend::observability::init_tracing(None)?;
+    ironrag_backend::observability::init_tracing(None, std::io::stdout())?;
     let error = std::io::Error::other("provider rejected token=hunter2");
     ironrag_backend::observability::error_tracking::report_error("ingest.attempt_failed", &error);
     ironrag_backend::observability::shutdown_tracing().await;
@@ -193,7 +197,7 @@ async fn init_tracing_child_disabled_by_flag() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    ironrag_backend::observability::init_tracing(None)?;
+    ironrag_backend::observability::init_tracing(None, std::io::stdout())?;
     ironrag_backend::observability::shutdown_tracing().await;
     Ok(())
 }
@@ -204,7 +208,10 @@ async fn init_tracing_child_without_opt_in() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    ironrag_backend::observability::init_tracing(Some("must-not-be-exported".to_string()))?;
+    ironrag_backend::observability::init_tracing(
+        Some("must-not-be-exported".to_string()),
+        std::io::stdout(),
+    )?;
     ironrag_backend::observability::shutdown_tracing().await;
     Ok(())
 }
@@ -215,7 +222,7 @@ async fn init_tracing_child_with_fake_endpoint() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    ironrag_backend::observability::init_tracing(None)?;
+    ironrag_backend::observability::init_tracing(None, std::io::stdout())?;
     ironrag_backend::observability::shutdown_tracing().await;
     Ok(())
 }

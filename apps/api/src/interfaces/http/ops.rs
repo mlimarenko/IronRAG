@@ -1,6 +1,7 @@
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, header},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -9,29 +10,25 @@ use uuid::Uuid;
 use crate::{
     app::state::AppState,
     domains::{
+        content::EnrichmentScope,
         ingest,
         knowledge::{KnowledgeLibraryGeneration, KnowledgeLibrarySummary},
         ops::{
             ASYNC_OP_STATUS_FAILED, ASYNC_OP_STATUS_READY, OpsAsyncOperation,
-            OpsAsyncOperationProgress, OpsAsyncOperationStatus, OpsLibraryState, OpsLibraryWarning,
+            OpsAsyncOperationProgress, OpsLibraryState, OpsLibraryWarning,
         },
     },
-    infra::repositories::{ingest_repository, ops_repository},
+    infra::repositories::{
+        admission_repository, content_mutation_repository, ingest_repository, ops_repository,
+    },
     interfaces::http::{
         auth::AuthContext,
         authorization::{
             POLICY_LIBRARY_WRITE, POLICY_OPERATION_READ, POLICY_USAGE_READ,
-            authorize_library_permission, load_async_operation_and_authorize,
-            load_library_and_authorize,
+            authorize_benchmark_witness, authorize_library_permission,
+            load_async_operation_and_authorize, load_library_and_authorize,
         },
-        // `list_ingest_queue` + its query/response types moved to the
-        // ingest domain (GET /v1/ingest/queue, was GET /v1/ops/ingest-queue)
-        // — see the module-level comment in ingestion.rs. Imported back here
-        // because the queue *mutation* handlers below (still `ops`-scoped
-        // pending a future domain pass) return the refreshed queue by
-        // calling straight back into it. `map_job_handle` + `IngestJobResponse`
-        // are the per-job DTO owners: the exact-job execute handler answers
-        // with that job's own record, not the queue snapshot.
+        benchmark_witness::{self, BenchmarkWitnessResponse},
         ingestion::{
             IngestJobResponse, IngestQueueQuery, IngestQueueResponse, list_ingest_queue,
             map_job_handle,
@@ -154,6 +151,7 @@ pub struct BulkIngestQueueActionResponse {
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/ops/benchmark-witness", get(get_benchmark_witness))
         .route("/ops/operations/{operation_id}", get(get_async_operation))
         .route("/ops/libraries/{library_id}", get(get_library_state))
         .route("/ops/libraries/{library_id}/dashboard", get(get_library_dashboard))
@@ -166,20 +164,117 @@ pub fn router() -> Router<AppState> {
         .route("/ops/ingest-queue/jobs/{job_id}/cancel", post(cancel_ingest_queue_job))
 }
 
-/// Shared async-operation polling payload. Exposes the raw parent row
-/// plus aggregated child-operation counts, so any batch endpoint (batch
-/// rerun, batch delete, future batch annotate, …) can be polled via the
-/// same response shape. `progress` is populated whenever at least one child
-/// operation references this row via `parent_async_operation_id`; for
-/// non-batch operations it reports zeros across the board.
+#[utoipa::path(
+    get,
+    path = "/v1/ops/benchmark-witness",
+    tag = "ops",
+    operation_id = "getBenchmarkWitness",
+    responses(
+        (status = 200, description = "Typed non-secret process witness", body = BenchmarkWitnessResponse),
+        (status = 401, description = "Caller is not authenticated"),
+        (status = 403, description = "Caller is not a system-admin browser session"),
+        (status = 503, description = "A valid process witness is absent or latched invalid"),
+    ),
+)]
+pub(crate) async fn get_benchmark_witness(
+    auth: AuthContext,
+    State(state): State<AppState>,
+) -> Result<(HeaderMap, Json<BenchmarkWitnessResponse>), ApiError> {
+    authorize_benchmark_witness(&auth)?;
+    let response = benchmark_witness::snapshot(&state)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((headers, Json(response)))
+}
+
+/// Operation status and progress of admitted children. With no children,
+/// all `progress` counts are zero.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AsyncOperationDetailResponse {
     #[serde(flatten)]
     operation: OpsAsyncOperation,
     progress: OpsAsyncOperationProgress,
+    /// Recorded admission of a `replace` content mutation. Absent when the
+    /// stored identity does not prove one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision_admission: Option<RevisionAdmissionResponse>,
 }
 
+/// The plan and fingerprint recorded on a `replace` content mutation.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionAdmissionResponse {
+    /// The stored non-empty fingerprint, after proving it is the digest of the
+    /// stored identity.
+    pub request_fingerprint: String,
+    /// `null` exactly when `enrichmentScope` is absent from the stored
+    /// identity; otherwise `full` or `text_and_embedding`.
+    #[schema(required = true)]
+    pub enrichment_scope: Option<EnrichmentScope>,
+}
+
+/// The mutation id this operation can prove a revision admission for, or
+/// `None` for every other operation kind (which must not pay an extra read).
+fn revision_admission_subject(operation: &OpsAsyncOperation) -> Option<Uuid> {
+    if operation.operation_kind != "content_mutation"
+        || operation.subject_kind.as_deref() != Some("content_mutation")
+    {
+        return None;
+    }
+    operation.subject_id
+}
+
+fn revision_admission_from_identity(
+    operation: &OpsAsyncOperation,
+    evidence: content_mutation_repository::ContentMutationAdmissionIdentityRow,
+) -> Option<RevisionAdmissionResponse> {
+    let library_id = operation.library_id?;
+    let verified = admission_repository::verified_revision_admission(
+        evidence.request_identity.as_ref(),
+        evidence.request_fingerprint.as_deref(),
+        operation.workspace_id,
+        library_id,
+    )?;
+    Some(RevisionAdmissionResponse {
+        request_fingerprint: verified.request_fingerprint,
+        enrichment_scope: verified.enrichment_scope,
+    })
+}
+
+async fn load_revision_admission(
+    state: &AppState,
+    operation: &OpsAsyncOperation,
+) -> Option<RevisionAdmissionResponse> {
+    let subject_id = revision_admission_subject(operation)?;
+    let library_id = operation.library_id?;
+    let evidence = match content_mutation_repository::get_admission_identity(
+        &state.persistence.postgres,
+        subject_id,
+        operation.workspace_id,
+        library_id,
+    )
+    .await
+    {
+        Ok(Some(evidence)) => evidence,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(
+                operation_id = %operation.id,
+                mutation_id = %subject_id,
+                error = %error,
+                "could not read the stored revision admission for the operation; omitting it"
+            );
+            return None;
+        }
+    };
+    revision_admission_from_identity(operation, evidence)
+}
+
+/// Get the status of an asynchronous operation.
+///
+/// For a batch, check the parent status. Child counts only cover work
+/// admitted so far and can change while the batch is running.
 #[utoipa::path(
     get,
     path = "/v1/ops/operations/{operationId}",
@@ -204,42 +299,20 @@ pub async fn get_async_operation(
     State(state): State<AppState>,
     Path(operation_id): Path<Uuid>,
 ) -> Result<Json<AsyncOperationDetailResponse>, ApiError> {
-    let _ = load_async_operation_and_authorize(&auth, &state, operation_id, POLICY_OPERATION_READ)
-        .await?;
-    let mut operation =
-        state.application_services.ops.get_async_operation(&state, operation_id).await?;
+    // Finished children do not prove that the parent has stopped admitting work.
+    let operation =
+        load_async_operation_and_authorize(&auth, &state, operation_id, POLICY_OPERATION_READ)
+            .await?;
     let progress =
         state.application_services.ops.get_async_operation_progress(&state, operation_id).await?;
-
-    // For parent batch ops (children present), the effective status is
-    // usually derived from child progress. Batch delete is the exception:
-    // after every child delete settles, the parent still runs one library
-    // graph projection refresh. Until that parent-owned finalization writes
-    // completed_at, reporting `ready` would be a false terminal state.
-    if progress.total > 0
-        && !matches!(operation.status.as_str(), "failed" | "canceled" | "superseded")
-    {
-        let pending = progress.total.saturating_sub(progress.completed + progress.failed);
-        let parent_finalizing = operation.operation_kind == "batch_delete_documents"
-            && operation.completed_at.is_none();
-        let derived = if pending > 0 || parent_finalizing {
-            OpsAsyncOperationStatus::Processing
-        } else if progress.failed > 0 {
-            OpsAsyncOperationStatus::Failed
-        } else {
-            OpsAsyncOperationStatus::Ready
-        };
-        if operation.status != derived {
-            operation.status = derived;
-        }
-        if pending == 0 && !parent_finalizing && operation.completed_at.is_none() {
-            operation.completed_at = Some(chrono::Utc::now());
-        }
-    }
-
-    Ok(Json(AsyncOperationDetailResponse { operation, progress }))
+    let revision_admission = load_revision_admission(&state, &operation).await;
+    Ok(Json(AsyncOperationDetailResponse { operation, progress, revision_admission }))
 }
 
+/// Inspect library readiness.
+///
+/// Returns the library state, knowledge generations and warnings that
+/// explain which parts of the library are available.
 #[utoipa::path(
     get,
     path = "/v1/ops/libraries/{libraryId}",
@@ -282,6 +355,41 @@ pub async fn get_library_state(
     }))
 }
 
+async fn authorize_job_write(
+    auth: &AuthContext,
+    state: &AppState,
+    job_id: Uuid,
+) -> Result<(), ApiError> {
+    let job = state.application_services.ingest.get_job(state, job_id).await?;
+    authorize_library_permission(auth, job.workspace_id, job.library_id, POLICY_LIBRARY_WRITE)
+}
+
+async fn authorize_queue_action(
+    auth: &AuthContext,
+    state: &AppState,
+    job_id: Uuid,
+) -> Result<(), ApiError> {
+    // The response includes the queue. Check access before the job changes.
+    auth.require_any_scope(POLICY_USAGE_READ)?;
+    authorize_job_write(auth, state, job_id).await
+}
+
+async fn refreshed_queue(
+    auth: AuthContext,
+    state: AppState,
+) -> Result<Json<IngestQueueResponse>, ApiError> {
+    list_ingest_queue(
+        auth,
+        State(state),
+        Query(IngestQueueQuery { workspace_id: None, library_id: None }),
+    )
+    .await
+}
+
+/// Reorder a queued or paused job.
+///
+/// Move the job one position `up` or `down`, or send it to the `top`
+/// or `bottom` of the queue.
 #[utoipa::path(
     post,
     path = "/v1/ops/ingest-queue/jobs/{jobId}/move",
@@ -292,8 +400,8 @@ pub async fn get_library_state(
     responses(
         (status = 200, description = "Updated active ingest queue", body = IngestQueueResponse),
         (status = 400, description = "Job is not queued/paused or direction is invalid"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller cannot mutate the job's library"),
+        (status = 401, description = "Authentication, queue read access or library write access is missing"),
+        (status = 403, description = "Request policy forbids queue changes"),
         (status = 404, description = "Job not found"),
     ),
 )]
@@ -304,8 +412,7 @@ pub async fn move_ingest_queue_job(
     Path(job_id): Path<Uuid>,
     Json(payload): Json<MoveIngestQueueJobRequest>,
 ) -> Result<Json<IngestQueueResponse>, ApiError> {
-    let job = state.application_services.ingest.get_job(&state, job_id).await?;
-    authorize_library_permission(&auth, job.workspace_id, job.library_id, POLICY_LIBRARY_WRITE)?;
+    authorize_queue_action(&auth, &state, job_id).await?;
     let moved = ingest_repository::move_queued_ingest_job(
         &state.persistence.postgres,
         job_id,
@@ -318,14 +425,13 @@ pub async fn move_ingest_queue_job(
             "Only queued or paused jobs can be reordered".to_string(),
         ));
     }
-    list_ingest_queue(
-        auth,
-        State(state),
-        Query(IngestQueueQuery { workspace_id: None, library_id: None }),
-    )
-    .await
+    refreshed_queue(auth, state).await
 }
 
+/// Run a specific queued job.
+///
+/// Returns only this job and its latest attempt. Requires library write
+/// access, not queue read access. A worker cannot claim a leased job again.
 #[utoipa::path(
     post,
     path = "/v1/ops/ingest-queue/jobs/{jobId}/execute",
@@ -335,8 +441,8 @@ pub async fn move_ingest_queue_job(
     responses(
         (status = 200, description = "Executed ingest job with its latest attempt and async operation", body = IngestJobResponse),
         (status = 400, description = "Job is not queued"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller cannot mutate the job's library"),
+        (status = 401, description = "Authentication or library write access is missing"),
+        (status = 403, description = "Request policy forbids job execution"),
         (status = 404, description = "Job not found"),
         (status = 409, description = "Job has no admitted mutation origin or is already leased"),
     ),
@@ -347,17 +453,17 @@ pub async fn execute_ingest_queue_job(
     State(state): State<AppState>,
     Path(job_id): Path<Uuid>,
 ) -> Result<Json<IngestJobResponse>, ApiError> {
-    let job = state.application_services.ingest.get_job(&state, job_id).await?;
-    authorize_library_permission(&auth, job.workspace_id, job.library_id, POLICY_LIBRARY_WRITE)?;
+    authorize_job_write(&auth, &state, job_id).await?;
     state.application_services.ingest.execute_job(&state, job_id, "ops-execute").await?;
-    // The answer is this job's own record after its run. Composing it from the
-    // global active queue would need `POLICY_USAGE_READ` — a different
-    // permission from the write that authorized this exact job — so the caller
-    // would be refused after the work had already succeeded.
+    // Execution returns only this job and does not require queue access.
     let handle = state.application_services.ingest.get_job_handle(&state, job_id).await?;
     Ok(Json(map_job_handle(&state, handle).await?))
 }
 
+/// Requeue an ingest job.
+///
+/// A queued or paused job can be retried. A leased job must have a stale
+/// lease before it can return to the queue.
 #[utoipa::path(
     post,
     path = "/v1/ops/ingest-queue/jobs/{jobId}/retry",
@@ -367,8 +473,8 @@ pub async fn execute_ingest_queue_job(
     responses(
         (status = 200, description = "Updated active ingest queue", body = IngestQueueResponse),
         (status = 400, description = "Job cannot be requeued from the ingest queue"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller cannot mutate the job's library"),
+        (status = 401, description = "Authentication, queue read access or library write access is missing"),
+        (status = 403, description = "Request policy forbids queue changes"),
         (status = 404, description = "Job not found"),
     ),
 )]
@@ -378,17 +484,15 @@ pub async fn retry_ingest_queue_job(
     State(state): State<AppState>,
     Path(job_id): Path<Uuid>,
 ) -> Result<Json<IngestQueueResponse>, ApiError> {
-    let job = state.application_services.ingest.get_job(&state, job_id).await?;
-    authorize_library_permission(&auth, job.workspace_id, job.library_id, POLICY_LIBRARY_WRITE)?;
+    authorize_queue_action(&auth, &state, job_id).await?;
     state.application_services.ingest.retry_job(&state, job_id, None).await?;
-    list_ingest_queue(
-        auth,
-        State(state),
-        Query(IngestQueueQuery { workspace_id: None, library_id: None }),
-    )
-    .await
+    refreshed_queue(auth, state).await
 }
 
+/// Apply one queue action to multiple jobs.
+///
+/// Inspect `results` for each job: a successful response can include
+/// skipped or failed actions alongside applied changes.
 #[utoipa::path(
     post,
     path = "/v1/ops/ingest-queue/bulk",
@@ -397,7 +501,7 @@ pub async fn retry_ingest_queue_job(
     request_body = BulkIngestQueueActionRequest,
     responses(
         (status = 200, description = "Bulk action result and refreshed active ingest queue", body = BulkIngestQueueActionResponse),
-        (status = 401, description = "Caller is not authenticated"),
+        (status = 401, description = "Authentication or queue read access is missing"),
     ),
 )]
 #[tracing::instrument(level = "info", name = "http.bulk_ingest_queue_action", skip_all, fields(action = ?payload.action, selected = payload.job_ids.len()))]
@@ -509,13 +613,7 @@ pub async fn bulk_ingest_queue_action(
                         crate::shared::cancellation::one_shot_pause_probe::pause().await;
                     }
                 }
-                let queue = list_ingest_queue(
-                    auth_for_task,
-                    State(state_for_task.clone()),
-                    Query(IngestQueueQuery { workspace_id: None, library_id: None }),
-                )
-                .await?
-                .0;
+                let queue = refreshed_queue(auth_for_task, state_for_task.clone()).await?.0;
                 Ok::<_, ApiError>(BulkIngestQueueActionResponse { queue, results })
             }
             .await;
@@ -652,18 +750,7 @@ async fn apply_bulk_queue_action(
             state.application_services.ingest.resume_job(state, job_id).await
         }
         IngestQueueBulkAction::Cancel => {
-            ingest_repository::cancel_ingest_job(&state.persistence.postgres, job_id)
-                .await
-                .map_err(|error| ApiError::internal_with_log(error, "internal"))
-                .and_then(|changed| {
-                    if changed == 0 {
-                        Err(ApiError::BadRequest(
-                            "Only queued, running, or paused jobs can be canceled".to_string(),
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                })
+            state.application_services.ingest.cancel_job(state, job_id).await
         }
     };
 
@@ -711,6 +798,10 @@ fn ineligible_reason_code(action: IngestQueueBulkAction, queue_state: &str) -> &
     }
 }
 
+/// Pause an ingest job.
+///
+/// Only queued or running jobs can be paused. The response includes the
+/// refreshed queue.
 #[utoipa::path(
     post,
     path = "/v1/ops/ingest-queue/jobs/{jobId}/pause",
@@ -720,8 +811,8 @@ fn ineligible_reason_code(action: IngestQueueBulkAction, queue_state: &str) -> &
     responses(
         (status = 200, description = "Updated active ingest queue", body = IngestQueueResponse),
         (status = 400, description = "Job is not queued or running"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller cannot mutate the job's library"),
+        (status = 401, description = "Authentication, queue read access or library write access is missing"),
+        (status = 403, description = "Request policy forbids queue changes"),
         (status = 404, description = "Job not found"),
     ),
 )]
@@ -731,17 +822,15 @@ pub async fn pause_ingest_queue_job(
     State(state): State<AppState>,
     Path(job_id): Path<Uuid>,
 ) -> Result<Json<IngestQueueResponse>, ApiError> {
-    let job = state.application_services.ingest.get_job(&state, job_id).await?;
-    authorize_library_permission(&auth, job.workspace_id, job.library_id, POLICY_LIBRARY_WRITE)?;
+    authorize_queue_action(&auth, &state, job_id).await?;
     state.application_services.ingest.pause_job(&state, job_id).await?;
-    list_ingest_queue(
-        auth,
-        State(state),
-        Query(IngestQueueQuery { workspace_id: None, library_id: None }),
-    )
-    .await
+    refreshed_queue(auth, state).await
 }
 
+/// Resume a paused ingest job.
+///
+/// Returns the job to the queue for a worker to pick up. It does not
+/// wait for processing to finish.
 #[utoipa::path(
     post,
     path = "/v1/ops/ingest-queue/jobs/{jobId}/resume",
@@ -751,8 +840,8 @@ pub async fn pause_ingest_queue_job(
     responses(
         (status = 200, description = "Updated active ingest queue", body = IngestQueueResponse),
         (status = 400, description = "Job is not paused"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller cannot mutate the job's library"),
+        (status = 401, description = "Authentication, queue read access or library write access is missing"),
+        (status = 403, description = "Request policy forbids queue changes"),
         (status = 404, description = "Job not found"),
     ),
 )]
@@ -762,17 +851,15 @@ pub async fn resume_ingest_queue_job(
     State(state): State<AppState>,
     Path(job_id): Path<Uuid>,
 ) -> Result<Json<IngestQueueResponse>, ApiError> {
-    let job = state.application_services.ingest.get_job(&state, job_id).await?;
-    authorize_library_permission(&auth, job.workspace_id, job.library_id, POLICY_LIBRARY_WRITE)?;
+    authorize_queue_action(&auth, &state, job_id).await?;
     state.application_services.ingest.resume_job(&state, job_id).await?;
-    list_ingest_queue(
-        auth,
-        State(state),
-        Query(IngestQueueQuery { workspace_id: None, library_id: None }),
-    )
-    .await
+    refreshed_queue(auth, state).await
 }
 
+/// Cancel an active ingest job.
+///
+/// The response contains the refreshed queue. Jobs that have already
+/// reached a terminal state cannot be canceled.
 #[utoipa::path(
     post,
     path = "/v1/ops/ingest-queue/jobs/{jobId}/cancel",
@@ -782,8 +869,8 @@ pub async fn resume_ingest_queue_job(
     responses(
         (status = 200, description = "Updated active ingest queue", body = IngestQueueResponse),
         (status = 400, description = "Job is already terminal"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller cannot mutate the job's library"),
+        (status = 401, description = "Authentication, queue read access or library write access is missing"),
+        (status = 403, description = "Request policy forbids queue changes"),
         (status = 404, description = "Job not found"),
     ),
 )]
@@ -793,24 +880,15 @@ pub async fn cancel_ingest_queue_job(
     State(state): State<AppState>,
     Path(job_id): Path<Uuid>,
 ) -> Result<Json<IngestQueueResponse>, ApiError> {
-    let job = state.application_services.ingest.get_job(&state, job_id).await?;
-    authorize_library_permission(&auth, job.workspace_id, job.library_id, POLICY_LIBRARY_WRITE)?;
-    let canceled = ingest_repository::cancel_ingest_job(&state.persistence.postgres, job_id)
-        .await
-        .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
-    if canceled == 0 {
-        return Err(ApiError::BadRequest(
-            "Only queued or running jobs can be canceled".to_string(),
-        ));
-    }
-    list_ingest_queue(
-        auth,
-        State(state),
-        Query(IngestQueueQuery { workspace_id: None, library_id: None }),
-    )
-    .await
+    authorize_queue_action(&auth, &state, job_id).await?;
+    state.application_services.ingest.cancel_job(&state, job_id).await?;
+    refreshed_queue(auth, state).await
 }
 
+/// Get the library dashboard.
+///
+/// Returns document status counts, graph coverage, recent documents,
+/// web import summaries and items that need attention.
 #[utoipa::path(
     get,
     path = "/v1/ops/libraries/{libraryId}/dashboard",

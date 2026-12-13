@@ -1,4 +1,4 @@
-FROM postgres@sha256:edb0c08dc33befd0262ab3b5cf1c4f3f8cfd8b09e88c05b45adee29d6761ddb6
+FROM postgres:18-trixie
 LABEL experiment="IRG-285" scope="local-synthetic-only"
 ADD --checksum=sha256:3aa15d28b87e336a3dd22fce1bb2e4d0e2958560b92adfdf5cb4d466288da95f https://github.com/paradedb/paradedb/releases/download/v0.26.2/postgresql-18-pg-search_0.26.2-1PARADEDB-trixie_amd64.deb /opt/irg-285-packages/pg-search.deb
 RUN apt-get update \

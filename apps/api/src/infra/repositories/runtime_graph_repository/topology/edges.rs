@@ -125,28 +125,29 @@ pub async fn count_admitted_runtime_graph_relations_by_library(
     projection_version: i64,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(concat!(
-        "select count(*)::bigint
+        "with ",
+        bulk_current_graph_target_bodies!("node", "_n"),
+        ", ",
+        bulk_current_graph_target_bodies!("edge", "_e"),
+        " select count(*)::bigint
          from runtime_graph_edge as edge
+         join admitted_e on admitted_e.target_id = edge.id
          inner join runtime_graph_node as source
             on source.library_id = edge.library_id
            and source.id = edge.from_node_id
            and source.projection_version = edge.projection_version
            and source.node_type <> 'document'
+           and source.id in (select target_id from admitted_n)
          inner join runtime_graph_node as target
             on target.library_id = edge.library_id
            and target.id = edge.to_node_id
            and target.projection_version = edge.projection_version
            and target.node_type <> 'document'
+           and target.id in (select target_id from admitted_n)
          where edge.library_id = $1
            and edge.projection_version = $2
            and btrim(edge.relation_type) <> ''
-           and edge.from_node_id <> edge.to_node_id
-           and ",
-        current_graph_target!("edge", "edge"),
-        " and ",
-        current_graph_target!("source", "node"),
-        " and ",
-        current_graph_target!("target", "node")
+           and edge.from_node_id <> edge.to_node_id"
     ))
     .bind(library_id)
     .bind(projection_version)

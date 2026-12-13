@@ -39,12 +39,8 @@ pub enum AssistantVerificationState {
     Failed,
 }
 
-/// Finalizer-owned disposition of the public answer body.
-///
-/// This is intentionally separate from [`AssistantVerificationState`]: a
-/// strict safe fallback is terminal but non-factual, while ordinary grounded
-/// prose may be factual-ready even when literal verification was not
-/// applicable.
+/// What the user received, independent of evidence verification.
+/// A `safe_fallback` ends the turn without a factual answer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AssistantAnswerDisposition {
@@ -61,7 +57,7 @@ pub enum AssistantAnswerDisposition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// Persisted, ordered message within an assistant conversation.
+/// A message and its position in the conversation.
 pub struct AssistantTurn {
     /// Stable turn identifier.
     pub id: Uuid,
@@ -83,7 +79,7 @@ pub struct AssistantTurn {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// Persisted execution that resolves one assistant request.
+/// One assistant request, its state and start time.
 pub struct AssistantExecution {
     /// Stable execution identifier.
     pub id: Uuid,
@@ -95,9 +91,9 @@ pub struct AssistantExecution {
     pub conversation_id: Uuid,
     /// Captured context bundle used for this execution.
     pub context_bundle_id: Uuid,
-    /// User turn that initiated the execution, when persisted.
+    /// ID of the user's message, if recorded.
     pub request_turn_id: Option<Uuid>,
-    /// Assistant turn produced by the execution, when persisted.
+    /// ID of the assistant's reply, if recorded.
     pub response_turn_id: Option<Uuid>,
     /// AI binding selected for the execution, when one was resolved.
     pub binding_id: Option<Uuid>,
@@ -123,9 +119,7 @@ pub struct AssistantChunkReference {
     pub execution_id: Uuid,
     /// Referenced chunk identifier.
     pub chunk_id: Uuid,
-    /// Immutable document revision the chunk was extracted from, hydrated from
-    /// the chunk row at read time. Absent for historical references and for
-    /// chunks whose document no longer exists.
+    /// Source revision ID. Can be `null` for older citations or deleted documents.
     #[serde(default)]
     pub revision_id: Option<Uuid>,
     /// Position assigned by evidence ranking.
@@ -187,6 +181,36 @@ pub struct AssistantPreparedSegmentReference {
     pub source_access: Option<AssistantContentSourceAccess>,
 }
 
+/// Exact excerpt sent to the model. Offsets in `[sliceStartOffset, sliceEndOffset)`
+/// count Unicode scalar values in the recorded revision, not UTF-8 bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantDocumentWindowReference {
+    /// Execution that selected the window.
+    pub execution_id: Uuid,
+    /// Canonical document the window belongs to.
+    pub document_id: Uuid,
+    /// Immutable document revision containing the window.
+    pub revision_id: Uuid,
+    /// Display title of the source document.
+    pub document_title: String,
+    /// Inclusive canonical character offset of the window.
+    pub slice_start_offset: usize,
+    /// Exclusive canonical character offset of the window.
+    #[schema(minimum = 1)]
+    pub slice_end_offset: usize,
+    /// Exact canonical excerpt emitted for this window.
+    pub excerpt: String,
+    /// `sourceId` in the semantic report when it covers this exact window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_source_id: Option<String>,
+    /// Position assigned by evidence ranking.
+    #[schema(minimum = 1)]
+    pub rank: i32,
+    /// Location for opening the cited source, when resolvable.
+    pub source_access: Option<AssistantContentSourceAccess>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 /// Ranked citation to a normalized technical fact.
@@ -197,10 +221,10 @@ pub struct AssistantTechnicalFactReference {
     pub fact_id: Uuid,
     /// Document revision from which the fact was extracted.
     pub revision_id: Uuid,
-    /// Typed category assigned during fact extraction.
+    /// Fact type identified during extraction.
     pub fact_kind: String,
     /// Normalized value used for comparison and matching.
-    #[serde(rename = "\u{63}anonicalValue")]
+    #[serde(rename = "canonicalValue")]
     pub normalized_value: String,
     /// Source-facing value suitable for presentation.
     pub display_value: String,
@@ -248,11 +272,8 @@ pub struct AssistantRelationReference {
     pub normalized_assertion: Option<String>,
 }
 
-/// Cardinality metadata for a user-facing projection of assistant evidence.
-///
-/// Query execution storage and operator debug endpoints retain the complete
-/// evidence set. Interactive UI surfaces may return a deterministic bounded
-/// projection and use this summary to report how much durable evidence exists.
+/// Compare `returnedCount` with `totalCount` to see how many references
+/// the response omits. The execution retains the full set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantReferenceSummary {
@@ -264,14 +285,8 @@ pub struct AssistantReferenceSummary {
     pub truncated: bool,
 }
 
-/// Structured provenance for a single answer candidate.
-///
-/// Every field is optional because the clarify branches surface candidates
-/// derived from different evidence shapes: a graph-entity probe carries an
-/// `entity_id`, a document-derived variant carries a `document_id`, and a
-/// label-only variant (e.g. a grouped-reference title) carries none.
-/// Callers treat a present id as a stable handle for a follow-up tool call
-/// and a missing id as "label only".
+/// Use the available IDs to look up a candidate's sources. A candidate
+/// identified only by its label has no IDs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantAnswerCandidateProvenance {
@@ -286,19 +301,14 @@ pub struct AssistantAnswerCandidateProvenance {
     pub chunk_id: Option<Uuid>,
 }
 
-/// One typed disambiguation choice the answer pipeline surfaced alongside a
-/// clarifying answer.
-///
-/// `kind` reuses the existing typed vocabulary where it applies — a graph
-/// `node_type` for entity probes, `"document"` for a document-derived variant
-/// — so agents can route a follow-up without parsing the prose answer body.
-/// `confidence` is `None` when the branch has no ranking signal to expose.
+/// One possible interpretation of an ambiguous question. `kind` identifies
+/// the graph node type or `document`. Unranked candidates omit `confidence`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantAnswerCandidate {
     /// User-facing label for the candidate.
     pub label: String,
-    /// Typed candidate category used for follow-up routing.
+    /// Determines how the assistant handles a follow-up.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Ranking confidence, when the producing branch exposes one.
@@ -307,12 +317,8 @@ pub struct AssistantAnswerCandidate {
     pub provenance: AssistantAnswerCandidateProvenance,
 }
 
-/// Typed clarification metadata attached to a grounded-answer turn.
-///
-/// The prose answer body stays authoritative for humans; this object is
-/// additive machine-readable metadata for agent callers. `required` is
-/// `true` only when the turn returned a clarifying answer; otherwise the
-/// candidate list is empty and `question` is `None`.
+/// When `required` is true, ask the user to clarify. Otherwise `question`
+/// is omitted and `answerCandidates` is empty.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantClarification {
@@ -348,8 +354,7 @@ pub struct AssistantRuntimeStageSummary {
     pub stage_kind: String,
     /// User-facing stage label.
     pub stage_label: String,
-    /// Total wall-clock spent in this pipeline stage across its attempts.
-    /// `None` for executions recorded before stage timing existed.
+    /// Elapsed milliseconds across all attempts. Omitted if not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
 }
@@ -408,7 +413,7 @@ pub struct AssistantRuntimeSummary {
     pub policy_summary: AssistantPolicySummary,
     /// Time at which the runtime accepted the execution.
     pub accepted_at: DateTime<Utc>,
-    /// Terminal completion time, or `None` while still active.
+    /// Completion time, or `null` while still active.
     pub completed_at: Option<DateTime<Utc>>,
 }
 
@@ -420,7 +425,9 @@ pub struct AssistantEvidenceBundle {
     pub chunk_references: Vec<AssistantChunkReference>,
     /// Prepared document segments used as structured answer evidence.
     pub prepared_segment_references: Vec<AssistantPreparedSegmentReference>,
-    /// Typed facts selected from the evidence plane for this answer.
+    /// Exact passages from the source documents.
+    pub document_window_references: Vec<AssistantDocumentWindowReference>,
+    /// Extracted facts cited by the answer.
     pub technical_fact_references: Vec<AssistantTechnicalFactReference>,
     /// Graph entities cited by the answer.
     pub entity_references: Vec<AssistantEntityReference>,
@@ -433,16 +440,14 @@ pub struct AssistantEvidenceBundle {
     pub verification_state: AssistantVerificationState,
     /// Structured verification limitations safe to present to the user.
     pub verification_warnings: Vec<AssistantVerificationWarning>,
-    /// Semantic findings for the checked candidate. The report separately
-    /// identifies the final visible body; historical executions may have none.
+    /// Identifies both the answer checked and the answer shown to the user.
+    /// Omitted if no report was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_verification: Option<semantic_verification::SemanticVerificationReport>,
     #[serde(default)]
-    /// Finalizer-owned outcome of the public answer body.
+    /// Outcome of the answer shown to the user.
     pub answer_disposition: AssistantAnswerDisposition,
-    /// Typed terminal clarification and its structured choices. This is
-    /// included on history evidence so a page reload preserves the same
-    /// machine-readable outcome as the live execution response.
+    /// Clarifying question and choices saved with this turn.
     pub clarification: AssistantClarification,
     /// Agent-runtime state associated with the answer.
     pub runtime_summary: AssistantRuntimeSummary,
@@ -452,7 +457,7 @@ pub struct AssistantEvidenceBundle {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// Hydrated message presented in assistant conversation history.
+/// A message from the conversation history.
 pub struct AssistantConversationMessage {
     /// Stable message identifier.
     pub id: Uuid,
@@ -504,7 +509,7 @@ pub struct RenameAssistantSessionRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// Complete persisted evidence and turn context for one execution.
+/// Request, reply, sources and verification results for one execution.
 pub struct AssistantExecutionDetail {
     /// Captured context bundle used for the execution.
     pub context_bundle_id: Uuid,
@@ -518,34 +523,32 @@ pub struct AssistantExecutionDetail {
     pub request_turn: Option<AssistantTurn>,
     /// Response turn produced by the execution, when available.
     pub response_turn: Option<AssistantTurn>,
-    /// Chunk citations persisted with this execution record.
+    /// Cited text chunks.
     pub chunk_references: Vec<AssistantChunkReference>,
-    /// Structured segment citations persisted with this execution record.
+    /// Cited document segments.
     pub prepared_segment_references: Vec<AssistantPreparedSegmentReference>,
-    /// Typed fact citations persisted with this execution record.
+    /// Exact passages from the source documents.
+    pub document_window_references: Vec<AssistantDocumentWindowReference>,
+    /// Cited facts.
     pub technical_fact_references: Vec<AssistantTechnicalFactReference>,
-    /// Entity citations retained for execution inspection and replay.
+    /// Cited graph entities.
     pub entity_references: Vec<AssistantEntityReference>,
-    /// Relation citations retained for execution inspection and replay.
+    /// Cited graph relations.
     pub relation_references: Vec<AssistantRelationReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// Persisted aggregate counts and truncation metadata for all citations.
+    /// Citation counts and whether any references were truncated.
     pub reference_summary: Option<AssistantReferenceSummary>,
     /// Verification outcome stored when this execution reached its terminal state.
     pub verification_state: AssistantVerificationState,
-    /// Structured verification limitations stored with the execution.
+    /// Warnings about limits on verification.
     pub verification_warnings: Vec<AssistantVerificationWarning>,
-    /// Persisted semantic findings, with checked and visible body identities.
+    /// Identifies both the answer checked and the answer shown to the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_verification: Option<semantic_verification::SemanticVerificationReport>,
-    /// Finalizer-owned typed outcome. Historical rows created before this
-    /// field existed deserialize conservatively as `non_terminal`.
+    /// Older turns without a recorded outcome return `non_terminal`.
     #[serde(default)]
     pub answer_disposition: AssistantAnswerDisposition,
-    /// Typed clarification metadata for this turn. Defaults to
-    /// `required: false` with no candidates for ordinary answers and for
-    /// historical rows created before typed clarification persistence; a
-    /// clarify turn populates `question` and `answer_candidates`.
+    /// If `required` is true, show `question` and the choices in `answerCandidates`.
     #[serde(default)]
     pub clarification: AssistantClarification,
 }
@@ -556,6 +559,6 @@ pub struct AssistantExecutionDetail {
 pub struct AssistantHydratedConversation {
     /// Conversation summary for navigation and status display.
     pub session: AssistantSessionListItem,
-    /// Hydrated messages in conversation order.
+    /// Messages in conversation order.
     pub messages: Vec<AssistantConversationMessage>,
 }

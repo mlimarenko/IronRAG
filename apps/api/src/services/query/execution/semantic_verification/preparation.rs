@@ -4,7 +4,7 @@ use ironrag_contracts::assistant::semantic_verification::{
     SEMANTIC_VERIFICATION_PROTOCOL_VERSION, SemanticAnswerUnit, SemanticByteSpan,
     SemanticEvidenceScope, SemanticFailureCode, SemanticNotRunReason, SemanticPreparationBound,
     SemanticPreparationLimit, SemanticSourceEntry, SemanticSourceLocator,
-    SemanticVerificationOutcome, SemanticVerificationReport,
+    SemanticVerificationOutcome, SemanticVerificationReport, SemanticWordCount,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -166,6 +166,15 @@ pub(crate) fn prepare(
     answer: &str,
     authorized_sources: Vec<AuthorizedSemanticSource>,
 ) -> Result<PreparedSemanticVerification, SemanticPreparationError> {
+    prepare_with_word_counts(question, answer, authorized_sources, Vec::new())
+}
+
+pub(super) fn prepare_with_word_counts(
+    question: &str,
+    answer: &str,
+    authorized_sources: Vec<AuthorizedSemanticSource>,
+    mut word_counts: Vec<SemanticWordCount>,
+) -> Result<PreparedSemanticVerification, SemanticPreparationError> {
     if answer.len() > MAX_ANSWER_UTF8_BYTES {
         return Err(SemanticPreparationError::AnswerTooLarge(preparation_limit(
             SemanticPreparationBound::AnswerUtf8Bytes,
@@ -181,22 +190,27 @@ pub(crate) fn prepare(
     if answer.trim().is_empty() {
         return Err(SemanticPreparationError::EmptyAnswer);
     }
-    if authorized_sources.is_empty() {
+    if authorized_sources.is_empty() && word_counts.is_empty() {
         return Err(SemanticPreparationError::NoEvidence);
     }
-    if authorized_sources.len() > MAX_SOURCE_ENTRIES {
+    let entries = authorized_sources.len() + word_counts.len();
+    if entries > MAX_SOURCE_ENTRIES {
         return Err(SemanticPreparationError::TooManySources(preparation_limit(
             SemanticPreparationBound::SourceEntries,
-            authorized_sources.len(),
+            entries,
         )));
     }
     let answer_sha256 = sha256(answer.as_bytes());
     let units = prepare_units(answer, &answer_sha256)?;
     let sources = prepare_sources(authorized_sources)?;
-    if sources.is_empty() {
+    if sources.is_empty() && word_counts.is_empty() {
         return Err(SemanticPreparationError::NoEvidence);
     }
-    let manifest_sha256 = manifest_sha256(&sources);
+    word_counts.sort_unstable_by(|a, b| a.evidence_id.cmp(&b.evidence_id));
+    if word_counts.windows(2).any(|pair| pair[0].evidence_id == pair[1].evidence_id) {
+        return Err(SemanticPreparationError::DuplicateSource);
+    }
+    let manifest_sha256 = manifest_sha256(&sources, &word_counts);
     let passages = prepare_passages(&sources);
     Ok(PreparedSemanticVerification {
         question: question.to_owned(),
@@ -205,15 +219,20 @@ pub(crate) fn prepare(
         manifest_sha256,
         units,
         sources,
+        word_counts,
         passages,
     })
 }
 
-pub(super) fn manifest_sha256(sources: &[SemanticSourceEntry]) -> String {
+pub(super) fn manifest_sha256(
+    sources: &[SemanticSourceEntry],
+    word_counts: &[SemanticWordCount],
+) -> String {
     let mut fields = vec![b"ironrag-semantic-manifest".as_slice()];
     for source in sources {
         fields.push(source.source_id.as_bytes());
     }
+    fields.extend(word_counts.iter().map(|count| count.evidence_id.as_bytes()));
     framed_hash(&fields)
 }
 
@@ -251,9 +270,10 @@ pub(crate) fn preparation_failure_report(
         question_sha256: sha256(question.as_bytes()),
         checked_answer_sha256: sha256(answer.as_bytes()),
         visible_answer_sha256: None,
-        evidence_manifest_sha256: manifest_sha256(&[]),
+        evidence_manifest_sha256: manifest_sha256(&[], &[]),
         answer_units: Vec::new(),
         sources: Vec::new(),
+        word_counts: Vec::new(),
         elapsed_ms,
         provider_call_id: None,
         preparation_limit: error.limit_measurement(),
@@ -268,7 +288,13 @@ fn sentence_spans(answer: &str) -> Vec<SemanticByteSpan> {
     let mut cursor = 0usize;
     while cursor < answer.len() {
         let ch = answer[cursor..].chars().next().expect("cursor is a char boundary");
-        let boundary = matches!(ch, '.' | '!' | '?') || ch == '\n';
+        // A dot between digits is a decimal separator, not the end of the
+        // assertion: splitting "28.6 s" would create an orphan "6 s" unit
+        // that cannot carry the evidence of the sentence it came from.
+        let decimal_point = ch == '.'
+            && answer[..cursor].chars().next_back().is_some_and(|before| before.is_ascii_digit())
+            && answer[cursor + 1..].chars().next().is_some_and(|after| after.is_ascii_digit());
+        let boundary = matches!(ch, '!' | '?') || ch == '\n' || (ch == '.' && !decimal_point);
         if !boundary {
             cursor += ch.len_utf8();
             continue;

@@ -173,16 +173,11 @@ pub struct MintTokenRequest {
     pub permission_kinds: Vec<IamPermissionKind>,
 }
 
-/// Partial update for `PATCH /iam/tokens/{tokenId}`. Only `label` and
-/// `expiresAt` are mutable post-mint — the permission scope
-/// (`permissionKinds`/`libraryIds`) is immutable once a token is minted, so
-/// that the audit invariant "this plaintext was created with exactly these
-/// permissions" always holds; changing scope means minting a new token and
-/// deleting the old one, not patching this one.
+/// Only `label` and `expiresAt` can change. To change permissions or
+/// libraries, issue a replacement token and delete the old one.
 ///
-/// `expiresAt` distinguishes three states: omitted (leave untouched),
-/// `null` (clear the expiry, making the token non-expiring), and a
-/// timestamp (set the expiry).
+/// Omit `expiresAt` to keep the expiry, send `null` to remove it or send
+/// a timestamp to set a new expiry.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchTokenRequest {
@@ -519,12 +514,8 @@ pub struct LibraryAccessEntryRequest {
     pub permission_kind: IamPermissionKind,
 }
 
-/// Declarative target state for a user's workspace + library access.
-///
-/// The handler reconciles the user's existing workspace/library grants against
-/// this set: grants not present here are revoked, missing ones are created, and
-/// matching ones are left untouched. Other grant kinds (system, document, etc.)
-/// are not touched by this endpoint.
+/// Complete set of workspace and library grants for this user. Omitted
+/// grants in these scopes are revoked. Other scopes are unchanged.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SetUserAccessRequest {
@@ -541,10 +532,7 @@ pub struct MeResponse {
     pub user: Option<UserResponse>,
     pub workspace_memberships: Vec<WorkspaceMembershipResponse>,
     pub effective_grants: Vec<GrantResponse>,
-    /// The authenticated browser session row this request proved, present only
-    /// for cookie-session callers. It is the value the financial caller fence
-    /// admits as `IamSession`, so a client can register itself without reading
-    /// or echoing its cookie. An API-token caller has no session and omits it.
+    /// Browser session ID. Omitted for API tokens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<Uuid>,
 }

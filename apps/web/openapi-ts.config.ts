@@ -3,7 +3,7 @@ import { defineConfig } from '@hey-api/openapi-ts'
 export default defineConfig({
   input: '../api/contracts/openapi.gen.yaml',
   output: {
-    path: 'src/shared/api/generated',
+    path: process.env.IRONRAG_SDK_OUTPUT_PATH ?? 'src/shared/api/generated',
     postProcess: [
       {
         command: 'node',

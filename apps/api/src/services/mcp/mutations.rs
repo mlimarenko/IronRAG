@@ -220,6 +220,7 @@ pub(crate) async fn update_document(
                 workspace_id: library.workspace_id,
                 library_id: library.id,
                 document_id: document.document_id,
+                base_revision_id: None,
                 idempotency_key: None,
                 requested_by_principal_id: Some(auth.principal_id),
                 request_surface: "mcp".to_owned(),
@@ -232,6 +233,7 @@ pub(crate) async fn update_document(
                 mime_type: request.replacement_mime_type,
                 file_bytes,
                 visibility_intent_id: request.visibility_intent_id,
+                pending_intent_operation_id: None,
                 enrichment_scope: None,
             };
             let payload_identity = hash_replace_payload(&command)?;
@@ -246,19 +248,15 @@ pub(crate) async fn update_document(
     }
 }
 
-/// Backs the `get_operation` MCP tool. Reads the same shared
-/// `ops_async_operation` store as `GET /v1/ops/operations/{operationId}`
-/// (authorized the same way, via `POLICY_OPERATION_READ`) rather than the
-/// content-mutation-specific receipt store the old `get_mutation_status`
-/// tool used — see plan §6.3/§6.4 convergence.
+/// Return the same authorized operation and child counts as the HTTP API.
 pub(crate) async fn get_operation(
     auth: &AuthContext,
     state: &AppState,
     operation_id: Uuid,
 ) -> Result<McpOperationStatus, ApiError> {
-    let _ = load_async_operation_and_authorize(auth, state, operation_id, POLICY_OPERATION_READ)
-        .await?;
-    let operation = state.application_services.ops.get_async_operation(state, operation_id).await?;
+    let operation =
+        load_async_operation_and_authorize(auth, state, operation_id, POLICY_OPERATION_READ)
+            .await?;
     let progress =
         state.application_services.ops.get_async_operation_progress(state, operation_id).await?;
     Ok(McpOperationStatus { operation, progress })

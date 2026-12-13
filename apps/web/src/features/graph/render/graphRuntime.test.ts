@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { GraphRuntime } from './graphRuntime'
 import type { GraphSceneModel } from './sceneModel'
 
@@ -48,7 +48,9 @@ it('redraws when fonts finish loading and stops observing them after disposal', 
     topologyKey: 'empty',
   }
   const labelCanvas = document.createElement('canvas')
-  labelCanvas.style.fontFamily = '"Example Canvas Family", serif'
+  labelCanvas.style.fontFamily = 'example-canvas-family, serif'
+  document.body.append(labelCanvas)
+  onTestFinished(() => labelCanvas.remove())
   const options = {
     model,
     glCanvas: document.createElement('canvas'),
@@ -59,7 +61,7 @@ it('redraws when fonts finish loading and stops observing them after disposal', 
   expect(fonts.load).not.toHaveBeenCalled()
   expect(requestFrame).not.toHaveBeenCalled()
   runtime.resize(320, 200, 1)
-  expect(fonts.load).toHaveBeenCalledWith('11px "Example Canvas Family", serif')
+  expect(fonts.load).toHaveBeenCalledWith('11px example-canvas-family, serif')
   expect(requestFrame).toHaveBeenCalledTimes(1)
 
   // Run the frame the measurement queued, so the runtime is idle again and the

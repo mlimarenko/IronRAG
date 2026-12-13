@@ -383,6 +383,14 @@ fn oidc_configuration_requires_all_core_values_and_redacts_secret() {
     let debug = format!("{oidc:?}");
     assert!(!debug.contains("oidc-secret-regression"));
     assert_eq!(oidc.required_group, "ironrag");
+    assert!(!oidc.admin_on_first_login);
+
+    settings.oidc_admin_on_first_login = true;
+    let oidc = settings
+        .resolved_oidc_settings()
+        .expect("complete OIDC must resolve with admin opt-in")
+        .expect("complete OIDC is enabled");
+    assert!(oidc.admin_on_first_login);
 }
 
 #[test]
@@ -405,6 +413,11 @@ fn blank_oidc_environment_values_disable_sso_but_mixed_values_fail_closed() {
     settings.oidc_issuer_url = None;
     settings.oidc_bootstrap_admin_subject = Some("configured-subject".into());
     assert!(validate_oidc_settings(&settings).is_err());
+
+    settings.oidc_bootstrap_admin_subject = None;
+    settings.oidc_admin_on_first_login = true;
+    let error = validate_oidc_settings(&settings).expect_err("admin opt-in must require OIDC");
+    assert!(error.contains("IRONRAG_OIDC_ADMIN_ON_FIRST_LOGIN"));
 }
 
 #[test]

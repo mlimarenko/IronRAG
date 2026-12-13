@@ -448,6 +448,22 @@ fn ui_agent_rejects_cross_library_single_scope_arguments() {
 }
 
 #[test]
+fn ui_word_count_is_bound_to_the_selected_library() {
+    use crate::interfaces::http::mcp::tools::documents::COUNT_WORD_OCCURRENCES_TOOL_NAME;
+
+    let active = "workspace-a/library-b";
+    let same = serde_json::json!({"library": active, "word": "Zevrin"});
+    let other = serde_json::json!({"library": "workspace-x/library-y", "word": "Zevrin"});
+    assert!(
+        validate_agent_tool_library_scope(COUNT_WORD_OCCURRENCES_TOOL_NAME, &same, active).is_ok()
+    );
+    assert!(
+        validate_agent_tool_library_scope(COUNT_WORD_OCCURRENCES_TOOL_NAME, &other, active)
+            .is_err()
+    );
+}
+
+#[test]
 fn ui_agent_rejects_cross_library_search_scope_arguments() {
     let arguments = serde_json::json!({
         "query": "focused probe",

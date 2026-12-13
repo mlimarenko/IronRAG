@@ -292,7 +292,6 @@ fn graph_node_relevance<'a>(
     target_entity_profiles: &[GraphTargetEntityProfile],
 ) -> Option<GraphNodeRelevance<'a>> {
     let label = node.label.to_lowercase();
-    let node_type = node.node_type.to_lowercase();
     let summary = node.summary.as_deref().unwrap_or_default().to_lowercase();
     let aliases = crate::shared::json_coercion::from_value_or_default::<Vec<String>>(
         "runtime_graph_node.aliases_json",
@@ -301,34 +300,37 @@ fn graph_node_relevance<'a>(
     .into_iter()
     .map(|alias| alias.to_lowercase())
     .collect::<Vec<_>>();
-    let label_tokens = normalized_alnum_tokens(&label, 3);
 
-    let mut target_fields = vec![GraphTargetEntityCoverageField {
-        text: &label,
-        kind: GraphTargetEntityCoverageFieldKind::Label,
-    }];
-    for alias in &aliases {
+    if !target_entity_profiles.is_empty() {
+        let mut target_fields = Vec::with_capacity(2 + aliases.len());
         target_fields.push(GraphTargetEntityCoverageField {
+            text: &label,
+            kind: GraphTargetEntityCoverageFieldKind::Label,
+        });
+        target_fields.extend(aliases.iter().map(|alias| GraphTargetEntityCoverageField {
             text: alias,
             kind: GraphTargetEntityCoverageFieldKind::Alias,
-        });
-    }
-    if !summary.is_empty() {
-        target_fields.push(GraphTargetEntityCoverageField {
-            text: &summary,
-            kind: GraphTargetEntityCoverageFieldKind::Summary,
-        });
-    }
-    if let Some(score) = explicit_target_entity_relevance(&target_fields, target_entity_profiles) {
-        return Some(GraphNodeRelevance { node, score });
+        }));
+        if !summary.is_empty() {
+            target_fields.push(GraphTargetEntityCoverageField {
+                text: &summary,
+                kind: GraphTargetEntityCoverageFieldKind::Summary,
+            });
+        }
+        let score = graph_target_entity_coverage_score(&target_fields, target_entity_profiles);
+        if score > 0 {
+            return Some(GraphNodeRelevance { node, score: score as f32 });
+        }
     }
 
+    let node_type = node.node_type.to_lowercase();
     let exact_match = relevance_profile.keywords.iter().any(|keyword| {
         label.contains(keyword.as_str())
             || summary.contains(keyword.as_str())
             || node_type.contains(keyword.as_str())
             || aliases.iter().any(|alias| alias.contains(keyword.as_str()))
     });
+    let label_tokens = normalized_alnum_tokens(&label, 3);
     let summary_tokens = normalized_alnum_tokens(&summary, 3);
     let node_type_tokens = normalized_alnum_tokens(&node_type, 3);
     let alias_tokens =
@@ -350,14 +352,6 @@ fn graph_node_relevance<'a>(
     }
 
     None
-}
-
-fn explicit_target_entity_relevance(
-    fields: &[GraphTargetEntityCoverageField<'_>],
-    target_entity_profiles: &[GraphTargetEntityProfile],
-) -> Option<f32> {
-    let score = graph_target_entity_coverage_score(fields, target_entity_profiles);
-    (score > 0).then_some(score as f32)
 }
 
 pub(super) fn lexical_relationship_hits(

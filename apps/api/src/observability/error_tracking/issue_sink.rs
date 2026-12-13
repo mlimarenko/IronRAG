@@ -28,6 +28,7 @@ use tokio::{sync::mpsc, time::Instant};
 use url::Url;
 
 use super::ReportableHttpFault;
+use crate::observability::metrics::{IssueReportOutcome, record_issue_report_outcome};
 
 const QUEUE_CAPACITY: usize = 8;
 const SEND_INTERVAL: Duration = Duration::from_secs(5);
@@ -72,18 +73,22 @@ fn init_issue_sink_with_roots(dsn_file: Option<&str>, roots: &[reqwest::Certific
 /// Queue one allowlisted server fault for reporting.
 ///
 /// Called from the synchronous completed-request boundary: it never awaits and
-/// never blocks. A disabled reporter, an unlisted status or a full queue all
-/// drop the report silently, so a product response is unaffected.
+/// never blocks on delivery. Unlisted faults are ignored. Local delivery
+/// outcomes are counted without logging report or receiver contents.
 pub(crate) fn report_http_server_failure(
     status: StatusCode,
     fault: Option<ReportableHttpFault>,
     trace_id: Option<&str>,
 ) {
-    let Some(reporter) = REPORTER.get().and_then(Option::as_ref) else {
+    let Some(report) = queued_report(status, fault, trace_id) else {
         return;
     };
-    if let Some(report) = queued_report(status, fault, trace_id) {
-        reporter.report(report);
+    let Some(reporter) = REPORTER.get().and_then(Option::as_ref) else {
+        record_issue_report_outcome(IssueReportOutcome::Disabled);
+        return;
+    };
+    if let Err(outcome) = reporter.try_enqueue(report) {
+        record_issue_report_outcome(outcome);
     }
 }
 
@@ -123,9 +128,12 @@ impl Reporter {
         Some(Self { queue })
     }
 
-    fn report(&self, report: Report) {
+    fn try_enqueue(&self, report: Report) -> Result<(), IssueReportOutcome> {
         // A full queue drops the event rather than delaying a product response.
-        let _ = self.queue.try_send(report);
+        self.queue.try_send(report).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => IssueReportOutcome::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => IssueReportOutcome::QueueClosed,
+        })
     }
 }
 
@@ -188,13 +196,13 @@ impl Transport {
             // One event per interval: a burst cannot become a request burst.
             tokio::time::sleep_until(next_send).await;
             next_send = Instant::now() + SEND_INTERVAL;
-            self.send(&report).await;
+            record_issue_report_outcome(self.send(&report).await);
         }
     }
 
-    async fn send(&self, report: &Report) {
+    async fn send(&self, report: &Report) -> IssueReportOutcome {
         let Some(body) = envelope(report.code, report.trace_id.as_deref()) else {
-            return;
+            return IssueReportOutcome::InvalidEnvelope;
         };
         // Best effort: the response is dropped unread, and neither delivery
         // failures nor receiver bodies enter application logs. The outer
@@ -205,7 +213,18 @@ impl Transport {
             .header(CONTENT_TYPE, "application/x-sentry-envelope")
             .header("x-sentry-auth", self.auth.clone())
             .body(body);
-        let _ = tokio::time::timeout(SEND_TIMEOUT, request.send()).await;
+        let Ok(result) = tokio::time::timeout(SEND_TIMEOUT, request.send()).await else {
+            return IssueReportOutcome::Timeout;
+        };
+        match result {
+            Ok(response) if response.status().is_success() => IssueReportOutcome::Receiver2xx,
+            Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+                IssueReportOutcome::RateLimited
+            }
+            Ok(_) => IssueReportOutcome::ReceiverNon2xx,
+            Err(error) if error.is_timeout() => IssueReportOutcome::Timeout,
+            Err(_) => IssueReportOutcome::TransportError,
+        }
     }
 }
 
@@ -227,10 +246,12 @@ impl Resolve for AsyncDns {
 
 /// A DSN is accepted only in the shape this transport can deliver to safely.
 ///
-/// HTTPS is mandatory, including loopback: the dedicated sender never speaks
-/// cleartext. Paths are validated before parsing so a normalized `..` can never
-/// select a different project, and the key is built into a sensitive header
-/// value.
+/// HTTPS is mandatory for external and loopback receivers; plain HTTP is
+/// permitted only for in-cluster Kubernetes service mesh hosts
+/// (`<service>.<namespace>.svc` and `<service>.<namespace>.svc.cluster.local`,
+/// where the mesh provides mTLS). Paths are validated before parsing so a
+/// normalized `..` can never select a different project, and the key is built
+/// into a sensitive header value.
 fn envelope_destination(dsn: &str) -> Option<(Url, HeaderValue)> {
     let (_, raw) = dsn.split_once("://")?;
     let (authority, path) = raw.split_once('/')?;
@@ -245,7 +266,12 @@ fn envelope_destination(dsn: &str) -> Option<(Url, HeaderValue)> {
         return None;
     }
     let mut destination = Url::parse(dsn).ok()?;
-    if destination.scheme() != "https"
+    let allowed_scheme = match destination.scheme() {
+        "https" => true,
+        "http" => destination.domain().is_some_and(is_cluster_mesh_host),
+        _ => false,
+    };
+    if !allowed_scheme
         || destination.password().is_some()
         || destination.port() == Some(0)
         || destination.query().is_some()
@@ -272,6 +298,20 @@ fn envelope_destination(dsn: &str) -> Option<(Url, HeaderValue)> {
     destination.set_username("").ok()?;
     destination.path_segments_mut().ok()?.pop().extend(["api", &project, "envelope", ""]);
     Some((destination, auth))
+}
+
+fn is_cluster_mesh_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let is_svc = matches!(labels.as_slice(), [_, _, "svc"] | [_, _, "svc", "cluster", "local"]);
+    is_svc && labels.iter().all(|label| is_valid_dns_label(label))
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label.as_bytes()[0].is_ascii_alphanumeric()
+        && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+        && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 fn valid_trace_id(trace_id: Option<&str>) -> Option<&str> {
@@ -368,6 +408,17 @@ mod tests {
     }
 
     #[test]
+    fn queue_full_and_closed_are_distinct_report_outcomes() {
+        let report = || Report { code: "http_internal_server_error", trace_id: None };
+        let (queue, receiver) = mpsc::channel(1);
+        let reporter = Reporter { queue };
+        assert_eq!(reporter.try_enqueue(report()), Ok(()));
+        assert_eq!(reporter.try_enqueue(report()), Err(IssueReportOutcome::QueueFull));
+        drop(receiver);
+        assert_eq!(reporter.try_enqueue(report()), Err(IssueReportOutcome::QueueClosed));
+    }
+
+    #[test]
     fn a_dsn_cannot_redirect_to_a_normalized_project_path() {
         let (destination, auth) =
             envelope_destination("https://fixturekey@errors.example.org/sentry/42")
@@ -386,12 +437,64 @@ mod tests {
         ] {
             assert!(envelope_destination(dsn).is_none(), "{dsn}");
         }
-        // HTTPS is mandatory even for loopback; cleartext is never accepted.
+        // HTTPS is mandatory for loopback and non-mesh hosts; cleartext is rejected.
         assert!(envelope_destination("https://fixturekey@127.0.0.1:8080/42").is_some());
         assert!(envelope_destination("https://fixturekey@[::1]:8080/42").is_some());
         for dsn in ["http://fixturekey@127.0.0.1:8080/42", "http://fixturekey@[::1]:8080/42"] {
             assert!(envelope_destination(dsn).is_none(), "{dsn}");
             assert!(Transport::from_dsn_with_trust(dsn, &[]).is_none(), "{dsn}");
+        }
+    }
+
+    #[test]
+    fn in_cluster_mesh_http_destinations_are_accepted_and_other_http_hosts_rejected() {
+        let (destination, auth) =
+            envelope_destination("http://fixturekey@glitchtip.glitchtip.svc:8000/5")
+                .expect("valid .svc mesh HTTP DSN");
+        assert_eq!(destination.as_str(), "http://glitchtip.glitchtip.svc:8000/api/5/envelope/");
+        assert!(auth.is_sensitive());
+        assert!(
+            Transport::from_dsn_with_trust(
+                "http://fixturekey@glitchtip.glitchtip.svc:8000/5",
+                &[],
+            )
+            .is_some()
+        );
+
+        let (fqdn_destination, fqdn_auth) =
+            envelope_destination("http://fixturekey@glitchtip.glitchtip.svc.cluster.local:8000/5")
+                .expect("valid .svc.cluster.local mesh HTTP DSN");
+        assert_eq!(
+            fqdn_destination.as_str(),
+            "http://glitchtip.glitchtip.svc.cluster.local:8000/api/5/envelope/"
+        );
+        assert!(fqdn_auth.is_sensitive());
+
+        let (default_port_destination, _) =
+            envelope_destination("http://fixturekey@glitchtip.glitchtip.svc/5")
+                .expect("valid .svc mesh HTTP DSN without explicit port");
+        assert_eq!(
+            default_port_destination.as_str(),
+            "http://glitchtip.glitchtip.svc/api/5/envelope/"
+        );
+
+        for dsn in [
+            "http://fixturekey@errors.example.org/5",
+            "http://fixturekey@svc:8000/5",
+            "http://fixturekey@glitchtip.svc:8000/5",
+            "http://fixturekey@a.b.c.svc:8000/5",
+            "http://fixturekey@glitchtip.glitchtip.svc.example.com:8000/5",
+            "http://fixturekey@glitchtip.glitchtip.svc.cluster.local.example.com:8000/5",
+            "http://fixturekey@glitchtip.glitchtip.svc.:8000/5",
+            "http://fixturekey@-glitchtip.glitchtip.svc:8000/5",
+            "http://fixturekey@glitchtip.glitchtip.svc:0/5",
+            "http://fixturekey@glitchtip.glitchtip.svc:8000/sentry/../5",
+            "http://fixturekey@glitchtip.glitchtip.svc:8000/5?x=1",
+            "http://fixturekey@glitchtip.glitchtip.svc:8000/5#frag",
+            "http://fixturekey:secret@glitchtip.glitchtip.svc:8000/5",
+            "ftp://fixturekey@glitchtip.glitchtip.svc:8000/5",
+        ] {
+            assert!(envelope_destination(dsn).is_none(), "{dsn}");
         }
     }
 
@@ -471,8 +574,9 @@ mod tests {
     async fn start_tls_receiver(
         cert_der: Vec<u8>,
         key_der: Vec<u8>,
+        response: StatusCode,
     ) -> (u16, mpsc::UnboundedReceiver<Observed>, Arc<Notify>) {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("tls protocol versions")
@@ -501,9 +605,9 @@ mod tests {
             let _ = posts.send(Observed::Post { alpn, request });
             task_release.notified().await;
             let _ = posts.send(Observed::Released);
-            let _ = tls
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await;
+            let headers =
+                format!("HTTP/1.1 {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", response);
+            let _ = tls.write_all(headers.as_bytes()).await;
             let _ = tls.shutdown().await;
         });
         (port, observed, release)
@@ -613,6 +717,27 @@ mod tests {
             .map(ToOwned::to_owned)
     }
 
+    #[tokio::test]
+    async fn delivery_outcomes_distinguish_receiver_http_statuses() {
+        let (cert, key) = synthetic_tls_identity();
+        let root = reqwest::Certificate::from_der(&cert).expect("fixture root");
+        for (status, outcome) in [
+            (StatusCode::ACCEPTED, IssueReportOutcome::Receiver2xx),
+            (StatusCode::TOO_MANY_REQUESTS, IssueReportOutcome::RateLimited),
+            (StatusCode::SERVICE_UNAVAILABLE, IssueReportOutcome::ReceiverNon2xx),
+        ] {
+            let (port, _posts, release) =
+                start_tls_receiver(cert.clone(), key.clone(), status).await;
+            let dsn = TempDsn::new(port);
+            let transport =
+                Transport::from_file_with_roots(dsn.0.as_path(), std::slice::from_ref(&root))
+                    .expect("fixture transport");
+            let report = Report { code: "http_internal_server_error", trace_id: None };
+            release.notify_one();
+            assert_eq!(transport.send(&report).await, outcome);
+        }
+    }
+
     // One test owns the process-wide reporter: the disabled phase must run
     // before the single `init`, and a second test could not reset it.
     #[tokio::test]
@@ -626,7 +751,8 @@ mod tests {
         let _subscriber = tracing::subscriber::set_default(subscriber);
 
         let (cert_der, key_der) = synthetic_tls_identity();
-        let (port, mut posts, release) = start_tls_receiver(cert_der.clone(), key_der).await;
+        let (port, mut posts, release) =
+            start_tls_receiver(cert_der.clone(), key_der, StatusCode::OK).await;
         let root = reqwest::Certificate::from_der(&cert_der).expect("test root");
         let api = start_api().await;
         let client = reqwest::Client::builder().no_proxy().build().expect("fixture client");

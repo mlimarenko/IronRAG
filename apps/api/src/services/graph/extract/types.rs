@@ -64,7 +64,7 @@ pub(crate) struct GraphExtractionStructuredChunkContext {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct GraphExtractionTechnicalFact {
     pub fact_kind: String,
-    #[serde(rename = "\u{63}anonicalValue")]
+    #[serde(rename = "canonicalValue")]
     pub normalized_value: String,
     pub display_value: String,
     pub qualifiers: Vec<TechnicalFactQualifier>,

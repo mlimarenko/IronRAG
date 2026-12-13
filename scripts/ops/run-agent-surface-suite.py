@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -108,6 +109,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         description="Run a multi-scenario suite over the authoritative agent surface probe."
     )
     parser.add_argument("--suite-path", default=str(DEFAULT_SUITE_PATH))
+    parser.add_argument("--external-agent-sessions", required=True,
+                        help="Private JSON object mapping every case ID to its OpenCode session ID.")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--login", default=DEFAULT_LOGIN)
     parser.add_argument("--library-id", required=True)
@@ -135,6 +138,7 @@ def build_case_command(
     workspace_id: str | None,
     case: dict[str, Any],
     report_path: pathlib.Path,
+    external_agent_session: str,
 ) -> list[str]:
     command = [
         sys.executable,
@@ -148,6 +152,8 @@ def build_case_command(
         "--output-path",
         str(report_path),
         "--probe-input-stdin",
+        "--external-agent-session",
+        external_agent_session,
     ]
     if workspace_id:
         command.extend(["--workspace-id", workspace_id])
@@ -203,6 +209,7 @@ def run_case(
     probe_password: str,
     reports_dir: pathlib.Path,
     case: dict[str, Any],
+    external_agent_session: str,
 ) -> CaseResult:
     case_id = validate_case_id(case.get("id"))
     report_path = case_report_path(reports_dir, case_id)
@@ -213,6 +220,7 @@ def run_case(
         workspace_id=workspace_id,
         case=case,
         report_path=report_path,
+        external_agent_session=external_agent_session,
     )
     question = case.get("question")
     control_payload = json.dumps(
@@ -284,6 +292,41 @@ def render_suite_report(
     write_private_text(output_path, report)
 
 
+def load_session_mapping(path: str, cases: list[Any]) -> dict[str, str]:
+    case_ids = []
+    for case in cases:
+        if not isinstance(case, dict):
+            raise ValueError("suite cases must be JSON objects")
+        case_ids.append(validate_case_id(case.get("id")))
+        if not isinstance(case.get("question"), str) or not case["question"].strip():
+            raise ValueError("suite cases require an exact question")
+    if len(set(case_ids)) != len(case_ids):
+        raise ValueError("suite contains duplicate case IDs")
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("session mapping contains duplicate case IDs")
+            result[key] = value
+        return result
+    try:
+        with open(path, encoding="utf-8") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("session mapping must be a private owner-only regular file")
+            mapping = json.load(source, object_pairs_hook=unique_object)
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError("session mapping could not be read as JSON") from error
+    if not isinstance(mapping, dict) or set(mapping) != set(case_ids):
+        raise ValueError("session mapping must cover exactly the suite case IDs")
+    if not all(isinstance(value, str) and re.fullmatch(r"ses_[A-Za-z0-9]+", value)
+               for value in mapping.values()):
+        raise ValueError("session mapping contains an invalid OpenCode session ID")
+    if len(set(mapping.values())) != len(mapping):
+        raise ValueError("session mapping contains duplicate session IDs")
+    return mapping
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     probe_password = os.environ.get(PROBE_PASSWORD_ENV)
@@ -296,15 +339,12 @@ def main(argv: list[str]) -> int:
     if not isinstance(cases, list) or not cases:
         raise SystemExit("suite must define a non-empty 'cases' list")
 
-    reports_dir = pathlib.Path(args.reports_dir)
-    ensure_private_directory(reports_dir)
     try:
-        for case in cases:
-            if not isinstance(case, dict):
-                raise ValueError("suite cases must be JSON objects")
-            case_report_path(reports_dir, case.get("id"))
+        sessions = load_session_mapping(args.external_agent_sessions, cases)
     except ValueError as error:
         raise SystemExit(str(error)) from error
+    reports_dir = pathlib.Path(args.reports_dir)
+    ensure_private_directory(reports_dir)
     output_path = (
         pathlib.Path(args.output_path)
         if args.output_path
@@ -321,6 +361,7 @@ def main(argv: list[str]) -> int:
             probe_password=probe_password,
             reports_dir=reports_dir,
             case=case,
+            external_agent_session=sessions[case["id"]],
         )
         for case in cases
     ]

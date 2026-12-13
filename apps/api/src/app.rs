@@ -43,7 +43,19 @@ pub async fn run() -> anyhow::Result<()> {
     let state = state::AppState::new_from_retained_settings(&mut config).await?;
     let deployment_id =
         crate::observability::resolve_deployment_id(&state.persistence.postgres).await;
-    crate::observability::init_tracing(deployment_id)?;
+    crate::observability::init_tracing(deployment_id, std::io::stdout())?;
+
+    // Both producer roles can execute a leased ingest attempt: the API through
+    // the explicit single-job execute endpoint and the worker through its
+    // dispatcher. Initialize the shared heartbeat executor before either role
+    // serves readiness or claims work, so an unavailable executor aborts
+    // startup instead of leaving a ready instance that cannot heartbeat. The
+    // one-shot startup authority never executes an attempt and must not create
+    // it.
+    if !matches!(role, ServiceRole::Startup) {
+        crate::services::ingest::worker::initialize_attempt_heartbeat_executor().await?;
+    }
+
     let graph_backend = state.graph_runtime.backend_name.as_str();
     let shutdown = shutdown::ShutdownSignal::new();
     let signal_listener = spawn_signal_listener(shutdown.clone());
@@ -71,6 +83,12 @@ pub async fn run() -> anyhow::Result<()> {
         shutdown.subscribe(),
     ) {
         critical_tasks.push(supervisor::CriticalTask::new("maintenance-scheduler", handle));
+    }
+    if let Some(handle) = crate::services::maintenance::scheduler::spawn_billing_maintenance(
+        state.clone(),
+        shutdown.subscribe(),
+    ) {
+        critical_tasks.push(supervisor::CriticalTask::new("billing-maintenance", handle));
     }
     if !state.settings.runs_maintenance_scheduler() {
         critical_tasks.push(supervisor::CriticalTask::new(
@@ -140,7 +158,11 @@ fn build_probe_router(state: state::AppState) -> Router {
 }
 
 fn build_http_router(state: state::AppState, probe_only: bool) -> Router {
-    let api_router = if probe_only { http::probe_router() } else { http::router() };
+    let api_router = if probe_only {
+        http::probe_router()
+    } else {
+        http::middleware::benchmark_guard::apply(http::router(), state.clone())
+    };
     apply_http_middleware(Router::new().nest("/v1", api_router), state)
 }
 

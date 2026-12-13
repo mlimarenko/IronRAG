@@ -8,7 +8,6 @@
 use crate::{
     app::state::AppState,
     domains::ingest::{IngestAttempt, IngestJob, IngestStageEvent},
-    infra::repositories::ingest_repository,
     interfaces::http::{
         auth::AuthContext,
         authorization::{
@@ -134,14 +133,7 @@ pub(crate) async fn cancel_ingest_job(
 ) -> Result<McpIngestJobSummary, ApiError> {
     let job = state.application_services.ingest.get_job(state, request.job_id).await?;
     authorize_library_permission(auth, job.workspace_id, job.library_id, POLICY_CONNECTOR_WRITE)?;
-    let canceled = ingest_repository::cancel_ingest_job(&state.persistence.postgres, job.id)
-        .await
-        .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
-    if canceled == 0 {
-        return Err(ApiError::BadRequest(
-            "Only queued or running jobs can be canceled".to_string(),
-        ));
-    }
+    state.application_services.ingest.cancel_job(state, job.id).await?;
     read_job_summary(state, job.id).await
 }
 

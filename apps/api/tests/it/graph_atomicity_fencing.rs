@@ -320,6 +320,51 @@ impl GraphAtomicityFixture {
             .context("published graph fixture snapshot")
     }
 
+    #[cfg(feature = "test-support")]
+    async fn race_scheduled_rebuild<T>(
+        &self,
+        attempt: &GraphAttempt,
+        rebuild: impl AsyncFnOnce(&AppState) -> T,
+        write: impl Future<Output = Result<()>>,
+    ) -> Result<(T, GraphDigest)> {
+        let pool = self.pool();
+        sqlx::query(
+            "update runtime_graph_snapshot set graph_status = 'stale' where library_id = $1",
+        )
+        .bind(self.library_id)
+        .execute(pool)
+        .await?;
+        let mut worker = self.state.clone();
+        worker.persistence.postgres =
+            PgPoolOptions::new().max_connections(1).connect(&self.database.database_url).await?;
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&worker.persistence.postgres)
+            .await?;
+
+        // Stop the rebuild at its first evidence write, after it took its snapshot.
+        let mut barrier = pool.begin().await?;
+        sqlx::query("lock table runtime_graph_evidence in share mode")
+            .execute(&mut *barrier)
+            .await?;
+        let writer = async {
+            wait_for_backend_lock(pool, pid, "runtime_graph_evidence").await?;
+            tokio::time::timeout(StdDuration::from_secs(5), write)
+                .await
+                .context("source change waited for the scheduled rebuild")??;
+            let committed =
+                graph_digest(self, attempt.job_id, attempt.attempt_id, self.revision_id).await?;
+            barrier.rollback().await?;
+            Ok::<_, anyhow::Error>(committed)
+        };
+        let (outcome, committed) = tokio::join!(rebuild(&worker), writer);
+        worker.persistence.postgres.close().await;
+        let committed = committed?;
+        let after =
+            graph_digest(self, attempt.job_id, attempt.attempt_id, self.revision_id).await?;
+        assert_graph_projection_unchanged(&committed, &after);
+        Ok((outcome, committed))
+    }
+
     async fn assert_summary_status(
         &self,
         expected: ironrag_contracts::graph::GraphStatus,
@@ -1206,6 +1251,91 @@ async fn late_visibility_then_targeted_refresh_cannot_publish_invalid_snapshot()
 #[cfg(feature = "test-support")]
 #[tokio::test]
 #[ignore = "requires local postgres with the pgvector extensions"]
+async fn stale_projection_wakes_after_source_publications_settle() -> Result<()> {
+    use ironrag_backend::services::maintenance::lease::{
+        self, AcquirePreference, MaintenanceClass, Scope,
+    };
+
+    let fixture = GraphAtomicityFixture::create("projection-wakeup").await?;
+    let result = async {
+        let pool = fixture.pool();
+        let class = MaintenanceClass::GraphProjection;
+        let scope = Scope::Library(fixture.library_id);
+        lease::ensure_row(pool, class, scope, Some(Utc::now() + chrono::Duration::days(1))).await?;
+        sqlx::query(
+            "update maintenance_job_run
+             set last_started_at = now() - interval '10 minutes',
+                 last_completed_at = now() - interval '9 minutes'
+             where class = $1 and scope_id = $2",
+        )
+        .bind(class.as_str())
+        .bind(fixture.library_id)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "insert into runtime_graph_snapshot (library_id, graph_status, projection_version)
+             values ($1, 'stale', 1)
+             on conflict (library_id) do update set graph_status = 'stale'",
+        )
+        .bind(fixture.library_id)
+        .execute(pool)
+        .await?;
+
+        let acquire = || {
+            lease::acquire_next_due(
+                pool,
+                class,
+                "projection-wakeup",
+                AcquirePreference::Fresh,
+                StdDuration::from_secs(3600),
+            )
+        };
+        assert!(acquire().await?.is_none(), "fresh publications must defer a rebuild");
+        let age_source = |seconds: f64| {
+            sqlx::query(
+                "update catalog_library
+                 set source_truth_version = (extract(epoch from now() -
+                     make_interval(secs => $2)) * 1000000)::bigint
+                 where id = $1",
+            )
+            .bind(fixture.library_id)
+            .bind(seconds)
+            .execute(pool)
+        };
+        age_source(660.0).await?;
+        assert!(acquire().await?.is_none(), "a source unchanged since the last run must not wake");
+        age_source(180.0).await?;
+        sqlx::query(
+            "update maintenance_job_run
+             set attempts = 1, last_completed_at = now() - interval '11 minutes'
+             where class = $1 and scope_id = $2",
+        )
+        .bind(class.as_str())
+        .bind(fixture.library_id)
+        .execute(pool)
+        .await?;
+        assert!(acquire().await?.is_none(), "a failed rebuild keeps its retry deadline");
+        sqlx::query(
+            "update maintenance_job_run
+             set attempts = 0, last_completed_at = now() - interval '9 minutes'
+             where class = $1 and scope_id = $2",
+        )
+        .bind(class.as_str())
+        .bind(fixture.library_id)
+        .execute(pool)
+        .await?;
+        let leased = acquire().await?.context("quiet stale projection must not wait for GC")?;
+        assert_eq!(leased.scope(), scope);
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+#[ignore = "requires local postgres with the pgvector extensions"]
 async fn gc_after_visibility_denial_invalidates_topology_and_preserves_extraction() -> Result<()> {
     let fixture = GraphAtomicityFixture::create("gc-denied-source").await?;
     let result = async {
@@ -1414,6 +1544,36 @@ async fn assert_content_completion_summary_boundary(
             fixture.pool(), fixture.workspace_id, fixture.library_id, "text_readable", false,
             "unpublished-candidate",
         ).await?;
+        // A later revision may already have prepared facts when this worker
+        // completes, regardless of whether its own publication is visible.
+        let later = create_prepared_revision(
+            fixture.pool(), fixture.workspace_id, fixture.library_id,
+            candidate.document_id, "later-prepared",
+        ).await?;
+        let now = Utc::now();
+        let fact = ironrag_backend::infra::knowledge_rows::KnowledgeTechnicalFactRow {
+            fact_id: Uuid::now_v7(),
+            workspace_id: fixture.workspace_id,
+            library_id: fixture.library_id,
+            document_id: candidate.document_id,
+            revision_id: later.revision_id,
+            fact_kind: "identifier".to_owned(),
+            normalized_value_text: "later".to_owned(),
+            normalized_value_exact: "later".to_owned(),
+            normalized_value_json: json!({"value": "later"}),
+            display_value: "later".to_owned(),
+            qualifiers_json: json!([]),
+            support_block_ids: vec![],
+            support_chunk_ids: vec![later.chunk_id],
+            confidence: Some(1.0),
+            extraction_kind: "deterministic".to_owned(),
+            conflict_group_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        fixture.state.document_store.replace_technical_facts(later.revision_id, &[fact]).await?;
+        sqlx::query("update knowledge_structured_revision set typed_fact_count = 1 where revision_id = $1")
+            .bind(later.revision_id).execute(fixture.pool()).await?;
         let profile = seed_candidate_embedding(&fixture, &candidate).await?;
         let entities = std::iter::once("Healthy Entity".to_owned())
             .chain((0..new_entity_count).map(|index| format!("Withheld Entity {index}"))).collect::<Vec<_>>();
@@ -1468,6 +1628,11 @@ async fn assert_content_completion_summary_boundary(
             },
             authorized,
         ).await?;
+        assert_eq!(
+            fixture.state.document_store.list_technical_facts_by_revision(later.revision_id).await?.len(),
+            1,
+            "completion must not delete another revision's prepared facts"
+        );
         let summaries_after = canonical_summary_seal(&fixture).await?;
         let after = graph_digest(&fixture, attempt.job_id, attempt.attempt_id, candidate.revision_id).await?;
         if denied {
@@ -1493,6 +1658,156 @@ async fn assert_content_completion_summary_boundary(
         assert!(content_fingerprint_repository::graph_projection_is_current(fixture.pool(), fixture.snapshot().await?.projection_identity()).await?);
         Ok(())
     }.await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+#[ignore = "requires local postgres with the pgvector extensions"]
+async fn scheduled_rebuild_yields_to_visibility_changes_before_publication() -> Result<()> {
+    use ironrag_backend::services::maintenance::{graph_projection, lease, scheduler};
+
+    let fixture = GraphAtomicityFixture::create("projection-writer").await?;
+    let result = async {
+        let pool = fixture.pool();
+        let library = fixture.library_id;
+        let (document, revision) =
+            fixture.publish_sibling_graph("withdrawn", &["Withdrawn Entity"]).await?;
+        let attempt = fixture
+            .create_graph_attempt(
+                fixture.revision_id,
+                fixture.chunk_id,
+                "retained",
+                &["Retained Entity", "Shared Entity"],
+            )
+            .await?;
+        assert!(fixture.reconcile_and_publish(&attempt).await? > 0);
+        let class = lease::MaintenanceClass::GraphProjection;
+        let scope = lease::Scope::Library(library);
+        lease::ensure_row(pool, class, scope, None).await?;
+        let ((), committed) = fixture
+            .race_scheduled_rebuild(
+                &attempt,
+                async |worker| {
+                    scheduler::process_graph_projection_class_once_for_test(
+                        worker,
+                        "projection-writer",
+                    )
+                    .await;
+                },
+                fixture.deny_source(document, revision),
+            )
+            .await?;
+        let run = lease::load(pool, class, scope).await?.context("missing projection lease")?;
+        assert_eq!(run.attempts, 0, "write contention must not exhaust retries");
+        assert!(run.last_completed_at.is_some() && run.error_code.is_none());
+
+        // A writer still holding the row must not wait behind the staged snapshot.
+        let mut writer = pool.begin().await?;
+        sqlx::query("select id from catalog_library where id = $1 for no key update")
+            .bind(library)
+            .execute(&mut *writer)
+            .await?;
+        let busy = tokio::time::timeout(
+            StdDuration::from_secs(5),
+            graph_projection::reconcile(&fixture.state, library),
+        )
+        .await
+        .context("publication waited for a concurrent writer")?;
+        writer.rollback().await?;
+        assert!(
+            matches!(
+                busy,
+                Err(GraphServiceError::Repository(sqlx::Error::Database(ref error)))
+                    if error.code().as_deref() == Some("55P03")
+            ),
+            "expected a nonblocking publication conflict, got {busy:?}"
+        );
+        let after =
+            graph_digest(&fixture, attempt.job_id, attempt.attempt_id, fixture.revision_id).await?;
+        assert_graph_projection_unchanged(&committed, &after);
+
+        graph_projection::reconcile(&fixture.state, library).await?;
+        let repaired = fixture.snapshot().await?;
+        assert_eq!(repaired.graph_status, "ready");
+        assert!(
+            content_fingerprint_repository::graph_projection_is_current(
+                pool,
+                repaired.projection_identity(),
+            )
+            .await?
+        );
+        assert_eq!(
+            content_fingerprint_repository::get_current_revision_id(pool, document).await?,
+            None
+        );
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+#[ignore = "requires local postgres with the pgvector extensions"]
+async fn scheduled_rebuild_rejects_retired_extractions_of_the_same_revision() -> Result<()> {
+    use ironrag_backend::services::maintenance::graph_projection;
+
+    let fixture = GraphAtomicityFixture::create("projection-retired").await?;
+    let result = async {
+        let revision = fixture.revision_id;
+        let published = fixture
+            .create_graph_attempt(
+                revision,
+                fixture.chunk_id,
+                "published",
+                &["Published Entity", "Shared Entity"],
+            )
+            .await?;
+        assert!(fixture.reconcile_and_publish(&published).await? > 0);
+        let refresh = fixture
+            .create_graph_attempt(
+                revision,
+                fixture.chunk_id,
+                "refresh",
+                &["Replacement Entity", "Shared Entity"],
+            )
+            .await?;
+        let (outcome, _) = fixture
+            .race_scheduled_rebuild(
+                &published,
+                async |worker| graph_projection::reconcile(worker, fixture.library_id).await,
+                async {
+                    let retired = runtime_graph_repository::retire_superseded_revision_graph_extractions_fenced(
+                        fixture.pool(),
+                        refresh.authority,
+                        fixture.document_id,
+                    )
+                    .await?;
+                    assert!(matches!(retired, IngestAttemptMutationOutcome::Applied(1)));
+                    Ok(())
+                },
+            )
+            .await?;
+        assert!(
+            matches!(
+                outcome,
+                Err(GraphServiceError::Repository(sqlx::Error::Database(ref error)))
+                    if error.code().as_deref() == Some("40001")
+            ),
+            "expected serialization failure after extraction retirement, got {outcome:?}"
+        );
+        assert!(fixture.reconcile_and_publish(&refresh).await? > 0);
+        assert_eq!(fixture.snapshot().await?.graph_status, "stale");
+        graph_projection::reconcile(&fixture.state, fixture.library_id).await?;
+        assert_eq!(fixture.snapshot().await?.graph_status, "ready");
+        let current = semantic_graph_projection(fixture.pool(), fixture.library_id).await?;
+        assert_attempt_entities(&current, "Published Entity", "Shared Entity", "Replacement Entity");
+        Ok(())
+    }
+    .await;
     fixture.cleanup().await?;
     result
 }

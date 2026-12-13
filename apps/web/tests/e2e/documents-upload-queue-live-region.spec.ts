@@ -115,11 +115,9 @@ for (const scenario of scenarios) {
         await expect(page.getByText('No documents yet')).toBeVisible()
       }
 
-      // Observed only: programmatic focus reaches the header action. Where focus
-      // went when the upload dialog closed is not asserted.
-      const addContent = page.getByRole('button', { name: 'Add content' })
-      await addContent.focus()
-      await expect(addContent).toBeFocused()
+      const upload = page.getByRole('button', { name: 'Upload documents' })
+      await upload.focus()
+      await expect(upload).toBeFocused()
 
       // The full guidance stays inside its row: no clipped or ellipsized text.
       const guidance = row.getByText(failureGuidance, { exact: true })
@@ -245,14 +243,15 @@ function recordContentPosts(page: Page) {
 }
 
 async function chooseFile(page: Page, inspect?: (dialog: Locator) => Promise<void>) {
-  await page
-    .locator('input[type="file"]')
-    .first()
-    .setInputFiles({
-      name: uploadName,
-      mimeType: 'text/plain',
-      buffer: Buffer.from('synthetic upload body'),
-    })
+  const [picker] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('button', { name: 'Upload documents' }).click(),
+  ])
+  await picker.setFiles({
+    name: uploadName,
+    mimeType: 'text/plain',
+    buffer: Buffer.from('synthetic upload body'),
+  })
 
   const dialog = page.getByRole('dialog', { name: 'Upload documents' })
   await expect(dialog).toBeVisible()

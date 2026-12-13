@@ -111,6 +111,16 @@ describe('DebugPanel', () => {
     expect(screen.queryByText('Graph extraction')).not.toBeInTheDocument()
   })
 
+  it('distinguishes a failed request from a missing recording and retries it', async () => {
+    mocks.getExecution.mockRejectedValueOnce(new Error('internal detail'))
+    renderDebugPanel({ executionId: 'execution-1' })
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Не удалось загрузить сведения о запросе.')
+    expect(alert).not.toHaveTextContent('internal detail')
+    fireEvent.click(screen.getByRole('button', { name: 'Повторить' }))
+    expect(await screen.findByText(/Телеметрия этапов не записана/)).toBeVisible()
+  })
+
   it('shows only the system prompt captured in the execution snapshot', async () => {
     renderDebugPanel({ context: capturedContext(), executionId: 'execution-1' })
 

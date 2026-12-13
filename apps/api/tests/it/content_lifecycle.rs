@@ -1740,13 +1740,28 @@ async fn authoritative_content_lifecycle_promotes_head_and_separates_readable_fr
             "an unfinished active revision must remain catching up without a running ingest job",
         );
 
+        let content = &fixture.state.application_services.content;
+        let before_hint = repositories::get_library_source_truth_version(
+            &fixture.state.persistence.postgres, fixture.library_id,
+        ).await?;
+        let blocked = content.update_active_revision_document_hint(
+            &fixture.state, document.id, None, Some("Too late".to_owned()),
+        ).await;
+        assert!(matches!(blocked, Err(ApiError::ConflictingMutation(_))));
+        assert_eq!(
+            repositories::get_library_source_truth_version(
+                &fixture.state.persistence.postgres, fixture.library_id,
+            ).await?,
+            before_hint,
+        );
         fixture
             .state
             .application_services
             .content
             .update_active_revision_document_hint(
                 &fixture.state,
-                document.id,
+                fully_readable_document.id,
+                None,
                 Some("Updated neutral source hint".to_string()),
             )
             .await
@@ -1757,14 +1772,14 @@ async fn authoritative_content_lifecycle_promotes_head_and_separates_readable_fr
         )
         .await?;
         assert!(
-            source_truth_after_hint > source_truth_after,
+            source_truth_after_hint > before_hint,
             "a readable document-hint update must invalidate cross-replica answer cache identities"
         );
 
         let authoritative_before_missing_projection =
             repositories::content_revision_repository::get_revision_by_id(
                 &fixture.state.persistence.postgres,
-                readable_revision.id,
+                fully_readable_revision.id,
             )
             .await?
             .context("authoritative readable revision missing before rollback regression")?;
@@ -1774,7 +1789,7 @@ async fn authoritative_content_lifecycle_promotes_head_and_separates_readable_fr
         )
         .await?;
         sqlx::query("delete from knowledge_revision where revision_id = $1")
-            .bind(readable_revision.id)
+            .bind(fully_readable_revision.id)
             .execute(&fixture.state.persistence.postgres)
             .await
             .context("failed to remove knowledge revision for rollback regression")?;
@@ -1785,7 +1800,8 @@ async fn authoritative_content_lifecycle_promotes_head_and_separates_readable_fr
             .content
             .update_active_revision_document_hint(
                 &fixture.state,
-                document.id,
+                fully_readable_document.id,
+                None,
                 Some("This update must roll back".to_string()),
             )
             .await
@@ -1803,7 +1819,7 @@ async fn authoritative_content_lifecycle_promotes_head_and_separates_readable_fr
         let authoritative_after_missing_projection =
             repositories::content_revision_repository::get_revision_by_id(
                 &fixture.state.persistence.postgres,
-                readable_revision.id,
+                fully_readable_revision.id,
             )
             .await?
             .context("authoritative readable revision disappeared after rollback regression")?;
@@ -1917,11 +1933,13 @@ async fn authoritative_content_lifecycle_edit_mutation_persists_source_for_repro
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             document_id: document.id,
+            base_revision_id: None,
             idempotency_key: Some("authoritative-edit".to_string()),
             requested_by_principal_id: Some(principal.id),
             request_surface: "rest".to_string(),
             source_identity: None,
             visibility_intent_id: None,
+            pending_intent_operation_id: None,
             file_bytes: edited_markdown.as_bytes().to_vec(),
             file_name: "Edited-note.md".to_owned(),
             mime_type: Some("text/markdown".to_owned()),
@@ -2600,11 +2618,13 @@ async fn authoritative_content_lifecycle_tracks_append_replace_delete_and_mutati
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             document_id: document.id,
+            base_revision_id: None,
             idempotency_key: Some("authoritative-replace".to_string()),
             requested_by_principal_id: Some(principal.id),
             request_surface: "rest".to_string(),
             source_identity: None,
             visibility_intent_id: None,
+            pending_intent_operation_id: None,
             file_name: "replacement.txt".to_string(),
             title: None,
             language_code: None,

@@ -1,4 +1,8 @@
-import type { AiBindingPurpose } from '@/shared/api/generated'
+import type {
+  AiBindingPurpose,
+  ModelCatalogEntryResponse,
+  ModelPricing,
+} from '@/shared/api/generated'
 import type { AIBinding, AIBindingState } from '@/shared/types'
 import {
   REASONING_MODE_NONE,
@@ -318,4 +322,57 @@ export function bindingRequestTuning(
     if (typeof value === 'string' && value) tuning[key] = value
   }
   return tuning
+}
+
+/**
+ * The model-card fields an "add this purpose" write has to echo back
+ * unchanged.
+ *
+ * The model PATCH always writes every mutable field, and `null` is a real
+ * value that clears a limit or tariff. A response that leaves a field out is
+ * therefore not the same as an explicit `null`: it cannot be told apart from
+ * "clear it", so this returns null and the caller refuses the write instead of
+ * filling the gap from a stale list.
+ */
+export type BindingModelCard = {
+  lifecycleState: string
+  purposes: AiBindingPurpose[]
+  contextWindow: number | null
+  maxOutputTokens: number | null
+  pricing: ModelPricing | null
+}
+
+/** The model and provider the operator actually picked for this binding. */
+export type BindingModelIdentity = {
+  modelId: string
+  providerCatalogId: string
+  modelName: string
+}
+
+/** A model the catalog retired must not gain a new purpose behind its back. */
+const PURPOSE_EXTENSION_LIFECYCLE_STATES = new Set(['active', 'preview'])
+
+export function bindingModelCard(
+  raw: ModelCatalogEntryResponse,
+  identity: BindingModelIdentity,
+): BindingModelCard | null {
+  if (
+    raw.id !== identity.modelId ||
+    raw.providerCatalogId !== identity.providerCatalogId ||
+    raw.modelName !== identity.modelName ||
+    !PURPOSE_EXTENSION_LIFECYCLE_STATES.has(raw.lifecycleState) ||
+    !Array.isArray(raw.allowedBindingPurposes) ||
+    raw.contextWindow === undefined ||
+    raw.maxOutputTokens === undefined ||
+    raw.pricing === undefined
+  ) {
+    return null
+  }
+  return {
+    lifecycleState: raw.lifecycleState,
+    purposes: raw.allowedBindingPurposes,
+    contextWindow: raw.contextWindow,
+    maxOutputTokens: raw.maxOutputTokens,
+    pricing: raw.pricing,
+  }
 }

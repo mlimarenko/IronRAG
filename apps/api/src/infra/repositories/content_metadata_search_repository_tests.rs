@@ -22,6 +22,39 @@ fn metadata_search_terms_extracts_version_prefix_with_word_context() {
 }
 
 #[test]
+fn metadata_search_terms_keeps_an_exact_identifier_stem_apart_from_ordinary_words() {
+    let terms = metadata_search_terms(
+        "IRG-524 живая проверка тот же поиск MCP до после исправления Taskonaut таймаут пайплайн выложили исправление",
+    );
+    assert_eq!(
+        terms.identifier_stems,
+        vec!["irg-524"],
+        "only the separator-and-digit identifier is a filename-stem candidate; ordinary words and the MCP acronym are not"
+    );
+}
+
+#[test]
+fn metadata_search_terms_strips_a_sentence_period_from_the_identifier_stem_only() {
+    let terms = metadata_search_terms("IRG-524. IRG-524-old 0.6.5");
+    assert_eq!(
+        terms.identifier_stems,
+        vec!["irg-524", "irg-524-old", "0.6.5"],
+        "the sentence period is removed, while the prefix decoy and interior dots stay intact"
+    );
+    assert!(
+        terms.generic.iter().any(|term| term == "irg-524."),
+        "generic dotted matching keeps the sentence period unchanged"
+    );
+}
+
+#[test]
+fn metadata_search_terms_does_not_reduce_a_longer_identifier_to_its_prefix() {
+    let terms = metadata_search_terms("IRG-524-old живая проверка");
+    assert!(!terms.identifier_stems.iter().any(|term| term == "irg-524"));
+    assert!(terms.identifier_stems.iter().any(|term| term == "irg-524-old"));
+}
+
+#[test]
 fn metadata_search_terms_requires_context_for_two_part_numbers() {
     let terms = metadata_search_terms("1.2");
     assert!(terms.version.is_empty());

@@ -51,6 +51,7 @@ do not enter that independent phase.
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -66,14 +67,17 @@ from .ironrag import (
     IronRagContentUnsupportedProblemError,
     IronRagError,
     IronRagNotFoundError,
+    IronRagOperationFailedError,
     IronRagProblemError,
 )
 from .observability import get_logger
 from .orchestrator import OrchestrationFailedError, OrchestrationOutcome, Orchestrator
 from .policy import DeleteAction, PushPolicy
+from .redaction import fingerprint
 from .routing import PolicyOverrides, Router, RoutingReloader
 from .source import (
     IncompleteCensusError,
+    ObservationOrderedSource,
     SourceAdapter,
     SourceDeleteEnforcement,
     SourceExclusion,
@@ -86,24 +90,43 @@ from .state import CursorRow, DocumentLocation, StateStore
 log = get_logger(__name__)
 
 
-def _item_error_context(exc: Exception) -> dict[str, str]:
-    context: dict[str, str] = {}
+_ERROR_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+
+
+def _sync_error_fields(event: str, exc: Exception) -> dict[str, str | int]:
+    kind = type(exc).__name__
+    fields: dict[str, str | int] = {"error_type": kind}
+    tokens: dict[str, str | None] = {}
     if isinstance(exc, httpx.ReadTimeout):
         try:
             request = exc.request
         except RuntimeError:
             # HTTPX permits transport exceptions without an attached request.
-            return context
-        if request.method:
-            context["request_method"] = request.method
-        if request.url.host:
-            context["request_host"] = request.url.host
+            pass
+        else:
+            tokens["request_method"] = request.method
+            tokens["request_host"] = request.url.host
+    elif isinstance(exc, httpx.HTTPStatusError):
+        fields["upstream_status"] = exc.response.status_code
     elif isinstance(exc, IronRagProblemError):
-        if exc.problem.code:
-            context["problem_code"] = exc.problem.code
-        if exc.problem.request_id:
-            context["request_id"] = exc.problem.request_id
-    return context
+        fields["upstream_status"] = exc.problem.status
+        tokens["problem_code"] = exc.problem.code
+        tokens["upstream_request_id"] = exc.problem.request_id
+        if isinstance(exc, IronRagContentUnsupportedProblemError):
+            fields["disposition"] = exc.failure_disposition
+    elif isinstance(exc, IronRagOperationFailedError):
+        fields["operation_id"] = str(exc.status.id)
+        tokens["failure_code"] = exc.status.failure_code
+        tokens["disposition"] = exc.status.failure_disposition
+    fields.update(
+        (key, value) for key, value in tokens.items() if value and _ERROR_TOKEN.fullmatch(value)
+    )
+    signature = ":".join(
+        str(fields.get(key, ""))
+        for key in ("upstream_status", "problem_code", "failure_code", "disposition")
+    )
+    fields["error_fingerprint"] = fingerprint(f"{kind}:{signature}", event)
+    return fields
 
 
 # A ref that keeps timing out still gets the full budget back this often, so a
@@ -149,7 +172,11 @@ class SyncReport:
     # Per-item wall-clock budget exceeded; transient, so it is its own counter
     # rather than an error.
     item_timeouts: int = 0
+    items_completed: int = 0
+    rate_limited_responses: int = 0
+    target_duration_seconds: float = 7200.0
     reaped: int = 0
+    reap_list_failures: int = 0
     errors: int = 0
     census_complete: bool = False
     """``iter_items`` finished normally, so the reaper ran on proven absence."""
@@ -157,12 +184,40 @@ class SyncReport:
     """Every enumerated parent has a recorded dependent census, so dependent kinds were reaped."""
     by_kind: dict[str, int] = field(default_factory=dict)
 
+    @property
+    def duration_seconds(self) -> float:
+        return max(0.0, (self.finished_at - self.started_at).total_seconds())
+
+    @property
+    def items_per_second(self) -> float:
+        duration = self.duration_seconds
+        if duration <= 0.0:
+            return 0.0
+        return round(self.items_completed / duration, 3)
+
+    @property
+    def slo_met(self) -> bool:
+        return (
+            self.census_complete
+            and self.dependent_census_complete
+            and self.errors == 0
+            and self.item_timeouts == 0
+            and self.reap_list_failures == 0
+            and self.deferred == 0
+            and self.duration_seconds <= self.target_duration_seconds
+        )
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "started_at": self.started_at.isoformat(),
             "finished_at": self.finished_at.isoformat(),
-            "duration_seconds": (self.finished_at - self.started_at).total_seconds(),
+            "duration_seconds": self.duration_seconds,
             "items_seen": self.items_seen,
+            "items_completed": self.items_completed,
+            "items_per_second": self.items_per_second,
+            "rate_limited_responses": self.rate_limited_responses,
+            "target_duration_seconds": self.target_duration_seconds,
+            "slo_met": self.slo_met,
             "created": self.created,
             "replaced": self.replaced,
             "noop_unchanged": self.noop_unchanged,
@@ -176,6 +231,7 @@ class SyncReport:
             "unrouted": self.unrouted,
             "item_timeouts": self.item_timeouts,
             "reaped": self.reaped,
+            "reap_list_failures": self.reap_list_failures,
             "errors": self.errors,
             "census_complete": self.census_complete,
             "dependent_census_complete": self.dependent_census_complete,
@@ -228,6 +284,8 @@ class SyncManager:
         item_timeout_seconds: float = 300.0,
         item_retry_timeout_seconds: float = 30.0,
         reaper_list_timeout_seconds: float = 30.0,
+        target_duration_seconds: float = 7200.0,
+        progress_interval_seconds: float = 60.0,
         routing_reloader: RoutingReloader | None = None,
     ) -> None:
         self._adapter = adapter
@@ -236,14 +294,29 @@ class SyncManager:
         self._orchestrator = orchestrator
         self._router = router
         self._state = state
+        if isinstance(adapter, ObservationOrderedSource):
+            adapter.observation_order = state.observation_order
         self._policies = policies
         self._concurrency = concurrency
         self._interval = interval_seconds
         self._item_timeout = item_timeout_seconds
         self._item_retry_timeout = item_retry_timeout_seconds
         self._reaper_list_timeout = reaper_list_timeout_seconds
+        self._target_duration_seconds = target_duration_seconds
+        self._progress_interval_seconds = progress_interval_seconds
         self._routing_reloader = routing_reloader
         self._run_lock = asyncio.Lock()
+        self._active_snapshot: dict[str, Any] | None = None
+        self._last_report: SyncReport | None = None
+
+    def status_snapshot(self) -> dict[str, Any]:
+        """Return live progress when a sweep is running, plus the last report."""
+        return {
+            "connector": self._adapter.name,
+            "running": self._run_lock.locked(),
+            "active": dict(self._active_snapshot) if self._active_snapshot is not None else None,
+            "last_report": self._last_report.as_dict() if self._last_report is not None else None,
+        }
 
     async def run_once(self, *, reason: str, wait_for_idle: bool = False) -> SyncReport:
         """Run the canonical sweep; background requests can await the single-flight owner."""
@@ -257,7 +330,16 @@ class SyncManager:
                 f"sync already running for connector {self._adapter.name}"
             )
         async with self._run_lock:
-            return await self._run_once_unlocked(reason=reason)
+            with structlog.contextvars.bound_contextvars(
+                run_id=uuid4().hex, connector=self._adapter.name
+            ):
+                try:
+                    return await self._run_once_unlocked(reason=reason)
+                except Exception as exc:
+                    self._log_sweep_error("sync.sweep_failed", reason, exc)
+                    raise
+                finally:
+                    self._active_snapshot = None
 
     async def run_on_request(self, requested: asyncio.Event) -> None:
         """Coalesce webhook cleanup requests into background canonical sweeps.
@@ -272,18 +354,54 @@ class SyncManager:
             requested.clear()
             try:
                 await self.run_once(reason="webhook-dependent-cleanup", wait_for_idle=True)
-            except Exception as exc:
-                log.error("sync.webhook_cleanup_error", error=str(exc))
+            except Exception:
+                # run_once records the failure with the sweep's correlation id.
+                continue
+
+    def _log_sweep_error(self, event: str, reason: str, exc: Exception) -> None:
+        log.error(event, reason=reason, **_sync_error_fields(event, exc))
 
     async def _run_once_unlocked(self, *, reason: str) -> SyncReport:
         await self._ironrag.ensure_visibility_contract()
         started = datetime.now(tz=UTC)
-        # One correlation id per sweep, inherited by every item task. The
-        # reaper and the report line carry it too, so an operator can join
-        # one sweep's records without guessing the time window.
-        structlog.contextvars.bind_contextvars(run_id=uuid4().hex)
-        log.info("sync.start", reason=reason, connector=self._adapter.name)
-        report = SyncReport(started_at=started, finished_at=started)
+        log.info("sync.start", reason=reason)
+        report = SyncReport(
+            started_at=started,
+            finished_at=started,
+            target_duration_seconds=self._target_duration_seconds,
+        )
+        rate_limit_baseline = getattr(self._ironrag, "rate_limited_responses", 0)
+        in_flight = 0
+
+        def _update_active_snapshot() -> dict[str, Any]:
+            elapsed = max(0.0, (datetime.now(tz=UTC) - started).total_seconds())
+            rate = round(report.items_completed / elapsed, 3) if elapsed > 0.0 else 0.0
+            rate_limited = max(
+                0, getattr(self._ironrag, "rate_limited_responses", 0) - rate_limit_baseline
+            )
+            snapshot = {
+                "reason": reason,
+                "started_at": started.isoformat(),
+                "elapsed_seconds": round(elapsed, 2),
+                "items_seen": report.items_seen,
+                "items_completed": report.items_completed,
+                "in_flight": in_flight,
+                "items_per_second": rate,
+                "item_timeouts": report.item_timeouts,
+                "errors": report.errors,
+                "rate_limited_responses": rate_limited,
+                "target_duration_seconds": self._target_duration_seconds,
+            }
+            self._active_snapshot = snapshot
+            return snapshot
+
+        async def _progress_reporter() -> None:
+            while True:
+                await asyncio.sleep(self._progress_interval_seconds)
+                snap = _update_active_snapshot()
+                log.info("sync.progress", **snap)
+
+        _update_active_snapshot()
         if self._routing_reloader is not None:
             await self._routing_reloader.reload_if_changed()
         # Snapshot scan scope and CAS evidence BEFORE enumeration can advance a
@@ -326,7 +444,6 @@ class SyncManager:
                         "sync.item.start",
                         kind=ref.kind,
                         item_id=ref.item_id,
-                        external_key=ref.external_key,
                         timeout_seconds=budget,
                         attempts=attempts,
                     )
@@ -340,7 +457,6 @@ class SyncManager:
                         "sync.item_timeout",
                         kind=ref.kind,
                         item_id=ref.item_id,
-                        external_key=ref.external_key,
                         timeout_seconds=budget,
                         attempts=recorded,
                     )
@@ -363,9 +479,7 @@ class SyncManager:
                         "sync.item_content_unsupported",
                         kind=ref.kind,
                         item_id=ref.item_id,
-                        external_key=ref.external_key,
-                        failure_code=exc.failure_code,
-                        disposition=exc.failure_disposition,
+                        **_sync_error_fields("sync.item_content_unsupported", exc),
                     )
                     report.skipped_unsupported += 1
                     return
@@ -376,8 +490,12 @@ class SyncManager:
                         "sync.item_error",
                         kind=ref.kind,
                         item_id=ref.item_id,
-                        error=str(exc.primary_error),
-                        dependent_error=(str(exc.dependent_error) if exc.dependent_error else None),
+                        dependent_error=(
+                            _sync_error_fields("sync.item_error", exc.dependent_error)
+                            if exc.dependent_error is not None
+                            else None
+                        ),
+                        **_sync_error_fields("sync.item_error", exc.primary_error),
                     )
                     for dep in exc.dependent_outcomes:
                         seen.setdefault(dep.ref.kind, set()).add(dep.ref.item_id)
@@ -391,10 +509,7 @@ class SyncManager:
                         "sync.item_error",
                         kind=ref.kind,
                         item_id=ref.item_id,
-                        external_key=ref.external_key,
-                        error_type=type(exc).__name__,
-                        error=str(exc) or repr(exc),
-                        **_item_error_context(exc),
+                        **_sync_error_fields("sync.item_error", exc),
                     )
                     report.errors += 1
                     return
@@ -408,36 +523,39 @@ class SyncManager:
                 _log_outcome(dep)
                 _tally(report, dep)
 
-        try:
-            async for ref in self._adapter.iter_items():
-                tasks.append(asyncio.create_task(process(ref)))
-            report.census_complete = True
-        except asyncio.CancelledError:
-            await self._abandon_sweep(tasks, report, reason)
-            raise
-        except IncompleteCensusError as exc:
-            log.error(
-                "sync.census_incomplete",
-                reason=exc.reason,
-                scopes=list(exc.scopes),
-            )
-            report.errors += 1
-        except Exception as exc:
-            log.error(
-                "sync.enumeration_error",
-                error_type=type(exc).__name__,
-                error=str(exc) or repr(exc),
-            )
-            report.errors += 1
+        async def tracked_process(ref: Any) -> None:
+            nonlocal in_flight
+            in_flight += 1
+            try:
+                await process(ref)
+            finally:
+                in_flight -= 1
+                report.items_completed += 1
+                _update_active_snapshot()
 
-        # Every enumerated item is pushed whether or not the census finished:
-        # the items are real, and returning (and releasing the single-flight
-        # lock) with pushes still in flight would let the next sweep race them.
+        async def enumerate_items() -> None:
+            try:
+                async for ref in self._adapter.iter_items():
+                    tasks.append(asyncio.create_task(tracked_process(ref)))
+                report.census_complete = True
+            except IncompleteCensusError as exc:
+                log.error("sync.census_incomplete", reason=exc.reason, scopes=list(exc.scopes))
+                report.errors += 1
+            except Exception as exc:
+                self._log_sweep_error("sync.enumeration_error", reason, exc)
+                report.errors += 1
+
+        progress_task = asyncio.create_task(_progress_reporter())
         try:
-            await asyncio.gather(*tasks, return_exceptions=False)
-        except asyncio.CancelledError:
+            await enumerate_items()
+            # Even an incomplete census must finish the pushes it already started.
+            await asyncio.gather(*tasks)
+        except (asyncio.CancelledError, Exception):
             await self._abandon_sweep(tasks, report, reason)
             raise
+        finally:
+            progress_task.cancel()
+            await asyncio.gather(progress_task, return_exceptions=True)
 
         if report.census_complete:
             # A present REQUIRED source retires old routes through accepted
@@ -465,7 +583,6 @@ class SyncManager:
             else:
                 log.warning(
                     "sync.dependent_census_incomplete",
-                    connector=self._adapter.name,
                     reason="an enumerated parent holds claims no census proves",
                     unproven_parents={
                         kind: sorted(ids)[:20] for kind, ids in sorted(unproven.items())
@@ -474,11 +591,16 @@ class SyncManager:
                 )
 
         report.finished_at = datetime.now(tz=UTC)
-        log.info(
-            "sync.done",
-            reason=reason,
-            **{k: v for k, v in report.as_dict().items() if k not in ("started_at", "finished_at")},
+        report.rate_limited_responses = max(
+            0, getattr(self._ironrag, "rate_limited_responses", 0) - rate_limit_baseline
         )
+        self._last_report = report
+        summary = {
+            k: v for k, v in report.as_dict().items() if k not in ("started_at", "finished_at")
+        }
+        if not report.slo_met:
+            log.warning("sync.slo_breached", reason=reason, **summary)
+        log.info("sync.done", reason=reason, **summary)
         return report
 
     def _item_timeout_attempts(self, ref: Any) -> int:
@@ -526,6 +648,7 @@ class SyncManager:
         report: SyncReport,
         reason: str,
     ) -> None:
+        pending = sum(not task.done() for task in tasks)
         for task in tasks:
             task.cancel()
         if tasks:
@@ -534,7 +657,7 @@ class SyncManager:
         log.warning(
             "sync.cancelled",
             reason=reason,
-            pending_tasks=sum(not task.done() for task in tasks),
+            pending_tasks=pending,
             **{k: v for k, v in report.as_dict().items() if k not in ("started_at", "finished_at")},
         )
 
@@ -692,7 +815,7 @@ class SyncManager:
         # but its old route is still required exact-key discovery scope.
         target_libs = self._router.target_libraries() | pre_sweep_library_scope.get(kind, set())
         for library_id in target_libs:
-            pairs = await self._list_reap_candidates(library_id, prefix)
+            pairs = await self._list_reap_candidates(library_id, prefix, report)
             if pairs is None:
                 continue
             await self._reap_library(sweep, library_id, pairs, pre_sweep_state)
@@ -701,12 +824,14 @@ class SyncManager:
         self,
         library_id: UUID,
         prefix: str,
+        report: SyncReport,
     ) -> list[tuple[str, str]] | None:
         """Exact-key listing for one library, or ``None`` when it must be skipped."""
         try:
             async with asyncio.timeout(self._reaper_list_timeout):
                 return await self._list_by_prefix(library_id, prefix)
         except TimeoutError:
+            report.reap_list_failures += 1
             log.warning(
                 "sync.reap.list_timeout",
                 library_id=str(library_id),
@@ -728,11 +853,12 @@ class SyncManager:
             )
             return None
         except IronRagError as exc:
+            report.reap_list_failures += 1
             log.warning(
                 "sync.reap.list_error",
                 library_id=str(library_id),
                 prefix=prefix,
-                error=str(exc),
+                **_sync_error_fields("sync.reap.list_error", exc),
             )
             return None
 
@@ -867,9 +993,11 @@ class SyncManager:
             except IronRagError as exc:
                 log.warning(
                     "sync.reap.delete_error",
-                    external_key=external_key,
+                    kind=sweep.kind,
+                    item_id=item_id,
                     document_id=document_id,
-                    error=str(exc),
+                    library_id=str(library_id),
+                    **_sync_error_fields("sync.reap.delete_error", exc),
                 )
                 sweep.report.errors += 1
 
@@ -911,9 +1039,10 @@ class SyncManager:
             except IronRagError as exc:
                 log.warning(
                     "sync.reap.confirm_error",
-                    external_key=canonical_key,
+                    kind=sweep.kind,
+                    item_id=evidence.item_id,
                     library_id=str(library_id),
-                    error=str(exc),
+                    **_sync_error_fields("sync.reap.confirm_error", exc),
                 )
                 sweep.report.errors += 1
 
@@ -943,24 +1072,21 @@ class SyncManager:
                 log.info("sync.periodic_skipped", reason=str(exc))
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
-                log.error("sync.periodic_error", error=str(exc))
+            except Exception:
+                # run_once records the failure with the sweep's correlation id.
+                continue
 
 
 def _log_outcome(outcome: OrchestrationOutcome) -> None:
-    """One-line per-document decision log: kind, id, action, reason, doc_id, library."""
     level = log.warning if outcome.action in ("unrouted", "fetch_deferred") else log.info
     level(
         f"sync.item.{outcome.action}",
         kind=outcome.ref.kind,
         item_id=outcome.ref.item_id,
-        external_key=outcome.ref.external_key,
         ironrag_document_id=outcome.ironrag_document_id,
         library_id=str(outcome.library_id) if outcome.library_id else None,
-        rule=outcome.rule_description,
-        detail=outcome.detail,
+        exclusion=outcome.exclusion.value,
         deferred=outcome.deferred,
-        title=(outcome.ref.raw or {}).get("name") or (outcome.ref.raw or {}).get("title"),
     )
 
 

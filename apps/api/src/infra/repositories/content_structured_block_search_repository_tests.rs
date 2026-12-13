@@ -10,7 +10,10 @@ fn structured_block_search_uses_indexed_language_neutral_fts() {
         STRUCTURED_BLOCK_SEARCH_SQL
             .contains("plainto_tsquery('simple'::regconfig, ironrag_unaccent($2))")
     );
-    assert!(STRUCTURED_BLOCK_SEARCH_SQL.contains("block.search_tsv @@ search_query.value"));
+    assert!(
+        STRUCTURED_BLOCK_SEARCH_SQL
+            .contains("block.search_tsv @@ (select value from search_query)")
+    );
     assert!(!STRUCTURED_BLOCK_SEARCH_SQL.contains("to_tsvector("));
     assert!(!STRUCTURED_BLOCK_SEARCH_SQL.contains("websearch_to_tsquery"));
 
@@ -63,7 +66,7 @@ fn structured_block_search_limits_documents_before_hydrating_original_text() {
     );
     assert!(dedupe_offset < limit_offset);
     assert!(limit_offset < source_text_offset);
-    assert_eq!(STRUCTURED_BLOCK_SEARCH_SQL.matches("block.text").count(), 1);
+    assert_eq!(STRUCTURED_BLOCK_SEARCH_SQL.matches("block.text as source_text").count(), 1);
     assert!(!STRUCTURED_BLOCK_SEARCH_SQL.contains("ts_headline("));
     assert!(!STRUCTURED_BLOCK_SEARCH_SQL.contains("ironrag_unaccent(block.text)"));
 }

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::scoring::{ProviderSemanticScore, parse_semantic_scores, validate_semantic_scores};
 use super::*;
 

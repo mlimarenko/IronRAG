@@ -14,8 +14,6 @@ pub enum StructuredChunkingError {
     UnrepresentableScalar,
     #[error("chunk {chunk_index} does not match its supporting blocks")]
     InvalidWindow { chunk_index: i32 },
-    #[error("chunk {chunk_index} requires a semantic split before input bounding")]
-    AmbiguousSplit { chunk_index: i32 },
     #[error("structured block {block_id} has no unambiguous source anchor")]
     UnmappedSource { block_id: Uuid },
     #[error("chunk source offsets exceed the supported range")]
@@ -40,24 +38,10 @@ pub(super) fn constrain_chunk_windows(
     let mut result = Vec::with_capacity(windows.len());
     for window in windows {
         let parts = window_parts(&window, &by_id)?;
-        let literal = window.content_text == window.normalized_text
-            && parts.iter().all(|part| part.block.text.trim() == part.block.normalized_text.trim());
-        let semantic_unit = matches!(
-            window.chunk_kind,
-            StructuredBlockKind::TableRow
-                | StructuredBlockKind::SourceProfile
-                | StructuredBlockKind::SourceUnit
-        );
-        let too_many_bytes =
-            profile.max_input_bytes.is_some_and(|limit| window.normalized_text.len() > limit);
         // max_chars is the existing grouping target, not the model's hard limit.
         // Repacking at that target would unnecessarily increase provider fanout.
-        let split = too_many_bytes;
-        if split && (!literal || semantic_unit) {
-            return Err(StructuredChunkingError::AmbiguousSplit {
-                chunk_index: window.chunk_index,
-            });
-        }
+        let split =
+            profile.max_input_bytes.is_some_and(|limit| window.normalized_text.len() > limit);
         let ranges = if split {
             text_windows(&window.normalized_text, profile)?
         } else {
@@ -100,7 +84,7 @@ pub(super) fn constrain_chunk_windows(
             fragment.chunk_index =
                 i32::try_from(result.len()).map_err(|_| StructuredChunkingError::OffsetOverflow)?;
             fragment.runtime_provenance = source
-                .map(|source| source_provenance(&parts, &range, &by_id, source, split))
+                .map(|source| source_provenance(&parts, &range, &by_id, source))
                 .transpose()?;
             result.push(fragment);
         }
@@ -189,7 +173,6 @@ fn source_provenance(
     range: &Range<usize>,
     by_id: &HashMap<Uuid, &StructuredBlockData>,
     source: &str,
-    split: bool,
 ) -> Result<ChunkSourceProvenance, StructuredChunkingError> {
     let mut spans = Vec::new();
     let mut exact = true;
@@ -214,9 +197,10 @@ fn source_provenance(
                         .map_err(|_| StructuredChunkingError::OffsetOverflow)?,
             });
         } else {
-            if split {
-                return Err(StructuredChunkingError::AmbiguousSplit { chunk_index: 0 });
-            }
+            // A transformed or semantic block cannot be sliced by the source
+            // offsets of its normalized text. The fragment still belongs to the
+            // block, so keep the whole anchor as a covering span instead of
+            // failing the revision permanently.
             exact = false;
             spans.push(anchor);
         }
@@ -387,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn transformed_table_is_anchored_but_never_split_by_an_unrelated_offset() {
+    fn transformed_table_splits_with_a_covering_source_anchor() {
         let source = "r\n|a|";
         let mut row = block("|a|", 2);
         row.block_kind = StructuredBlockKind::TableRow;
@@ -409,10 +393,38 @@ mod tests {
         assert!(restored.runtime_provenance.is_none());
         assert_eq!(restored.normalized_text, row.normalized_text);
         row.normalized_text = "column: ".repeat(4);
-        assert!(matches!(
-            build_structured_chunk_windows(&[row], profile, Some(source)),
-            Err(StructuredChunkingError::AmbiguousSplit { .. })
-        ));
+        let split = build_structured_chunk_windows(&[row], profile, Some(source))
+            .expect("a transformed row over the model byte bound is still ingestible");
+        assert_eq!(split.len(), 3);
+        for chunk in split {
+            assert!(chunk.normalized_text.len() <= 12);
+            assert!(matches!(chunk.runtime_provenance, Some(ChunkSourceProvenance::Covering(_))));
+        }
+    }
+
+    #[test]
+    fn transformed_paragraph_over_the_model_bound_splits_instead_of_failing() {
+        let text = "normalized: ".repeat(3);
+        let source = format!("raw {text}");
+        let mut input = block(&text, 4);
+        input.text = format!("raw {text}");
+        input.normalized_text = text.clone();
+        let chunks = build_structured_chunk_windows(
+            std::slice::from_ref(&input),
+            StructuredChunkingProfile {
+                max_chars: 64,
+                overlap_chars: 8,
+                max_input_bytes: Some(24),
+            },
+            Some(&source),
+        )
+        .expect("transformed paragraph is split with a covering anchor");
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.normalized_text.len() <= 24));
+        assert!(chunks.iter().all(|chunk| matches!(
+            chunk.runtime_provenance,
+            Some(ChunkSourceProvenance::Covering(_))
+        )));
     }
 
     #[test]

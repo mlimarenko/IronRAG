@@ -28,9 +28,12 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use super::super::mutation::map_admission_database_error;
 use crate::{
     app::state::AppState,
-    infra::repositories::{content_mutation_repository, content_revision_repository},
+    infra::repositories::{
+        admission_repository, content_mutation_repository, content_revision_repository,
+    },
     interfaces::http::router_support::ApiError,
     services::content::storage::ContentStorageService,
 };
@@ -125,18 +128,25 @@ pub(crate) struct PersistedRevisionSourceGuard {
 }
 
 impl PersistedRevisionSourceGuard {
-    /// Arms a guard for the blob about to be written to content storage.
-    ///
-    /// `storage_lock` is the per-library content storage advisory lock, taken
-    /// before the write and released on [`Self::disarm`] or on armed drop.
-    pub(crate) fn arm(
+    /// Acquire the storage lock before writing a blob. A rejected request
+    /// has nothing to reclaim until this succeeds.
+    pub(crate) async fn arm(
         state: &AppState,
         workspace_id: Uuid,
         library_id: Uuid,
         storage_key: String,
-        storage_lock: Transaction<'static, Postgres>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, ApiError> {
+        let mut storage_lock =
+            admission_repository::begin_request_admission(&state.persistence.postgres)
+                .await
+                .map_err(map_admission_database_error)?;
+        content_mutation_repository::acquire_content_library_storage_lock_in_tx(
+            &mut storage_lock,
+            library_id,
+        )
+        .await
+        .map_err(map_admission_database_error)?;
+        Ok(Self {
             reclaimer: Some(Arc::new(DatabaseStagedRevisionSourceReclaimer {
                 postgres: state.persistence.postgres.clone(),
                 storage: state.content_storage.clone(),
@@ -146,7 +156,7 @@ impl PersistedRevisionSourceGuard {
             storage_key,
             storage_lock: Some(storage_lock),
             armed: true,
-        }
+        })
     }
 
     /// Test seam: arm against a caller-supplied reclaimer and no real lock.

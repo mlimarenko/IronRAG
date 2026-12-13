@@ -31,6 +31,77 @@ pub struct ContentRevisionRow {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ContentTextWindowAddress {
+    pub(crate) document_id: Uuid,
+    pub(crate) revision_id: Uuid,
+    pub(crate) start: i32,
+    pub(crate) end: i32,
+}
+
+#[derive(Debug, FromRow)]
+pub(crate) struct PublishedContentTextWindow {
+    pub(crate) ordinal: i64,
+    pub(crate) start_byte: Option<i32>,
+    pub(crate) excerpt: String,
+    pub(crate) content_source_kind: String,
+    pub(crate) title: Option<String>,
+    pub(crate) source_uri: Option<String>,
+    pub(crate) storage_key: Option<String>,
+}
+
+/// Read only the requested half-open character ranges and their source
+/// metadata, from the same authoritative publication snapshot.
+pub(crate) async fn list_published_text_windows(
+    postgres: &PgPool,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    addresses: &[ContentTextWindowAddress],
+    need_byte_offsets: bool,
+) -> Result<Vec<PublishedContentTextWindow>, sqlx::Error> {
+    if addresses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let document_ids: Vec<_> = addresses.iter().map(|address| address.document_id).collect();
+    let revision_ids: Vec<_> = addresses.iter().map(|address| address.revision_id).collect();
+    let starts: Vec<_> = addresses.iter().map(|address| address.start).collect();
+    let ends: Vec<_> = addresses.iter().map(|address| address.end).collect();
+    sqlx::query_as(
+        "select requested.ordinal,
+                case when $7 then
+                    octet_length(convert_to(left(text.normalized_text, requested.start_offset), 'UTF8'))
+                end as start_byte,
+                substr(text.normalized_text, requested.start_offset + 1,
+                     requested.end_offset - requested.start_offset) as excerpt,
+                revision.content_source_kind::text as content_source_kind,
+                revision.title, revision.source_uri, revision.storage_key
+         from unnest($3::uuid[], $4::uuid[], $5::integer[], $6::integer[]) with ordinality
+              as requested(document_id, revision_id, start_offset, end_offset, ordinal)
+         join content_current_revision publication
+           on publication.document_id = requested.document_id
+          and publication.revision_id = requested.revision_id
+          and publication.workspace_id = $1 and publication.library_id = $2
+         join knowledge_revision text
+           on text.revision_id = publication.revision_id
+          and text.document_id = publication.document_id
+          and text.workspace_id = $1 and text.library_id = $2
+         join content_revision revision
+           on revision.id = publication.revision_id and revision.document_id = publication.document_id
+          and revision.workspace_id = $1 and revision.library_id = $2
+         where text.normalized_text is not null
+         order by requested.ordinal",
+    )
+    .bind(workspace_id)
+    .bind(library_id)
+    .bind(document_ids)
+    .bind(revision_ids)
+    .bind(starts)
+    .bind(ends)
+    .bind(need_byte_offsets)
+    .fetch_all(postgres)
+    .await
+}
+
 macro_rules! content_revision_projection {
     () => {
         "id,
@@ -51,14 +122,6 @@ macro_rules! content_revision_projection {
             created_by_principal_id,
             created_at"
     };
-}
-
-#[derive(Debug, Clone)]
-pub enum UpdateRevisionDocumentHintOutcome {
-    Updated(Box<ContentRevisionRow>),
-    RevisionNotFound,
-    KnowledgeProjectionNotFound,
-    VisibilityIntentRequired,
 }
 
 #[derive(Debug, Clone)]
@@ -157,13 +220,92 @@ pub async fn get_revision_admission_identity(
 }
 
 /// Reads the immutable replacement snapshot from the exact revision admission.
+///
+/// Revisions created before admission snapshots were stored have no
+/// `admission_identity`. When exactly one durable mutation item names the
+/// revision as its result, that item's recorded request identity is the same
+/// immutable replacement; more than one candidate stays ambiguous.
 pub async fn get_revision_replacement_identity(
     postgres: &PgPool,
     revision_id: Uuid,
 ) -> Result<Option<ironrag_contracts::documents::ReplacementIdentity>, sqlx::Error> {
-    Ok(get_revision_admission_identity(postgres, revision_id)
-        .await?
-        .map(|identity| identity.replacement().clone()))
+    if let Some(identity) = get_revision_admission_identity(postgres, revision_id).await? {
+        return Ok(Some(identity.replacement().clone()));
+    }
+    let recorded: Vec<serde_json::Value> = sqlx::query_scalar(
+        "select mutation.request_identity->'replacement'
+         from content_mutation_item item
+         join content_mutation mutation on mutation.id = item.mutation_id
+         where item.result_revision_id = $1
+           and mutation.request_identity ? 'replacement'
+         limit 2",
+    )
+    .bind(revision_id)
+    .fetch_all(postgres)
+    .await?;
+    if let [replacement] = recorded.as_slice() {
+        return serde_json::from_value(replacement.clone())
+            .map(Some)
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)));
+    }
+    // Old revisions can predate both the admission snapshot and the transient
+    // mutation payload. Their stored blob key carries the original filename;
+    // the remaining identity fields live on the immutable revision row.
+    type Row = (
+        String,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "select revision.checksum, revision.byte_size, revision.mime_type,
+                revision.title, revision.source_uri, revision.document_hint,
+                revision.language_code, revision.storage_key, document.external_key
+         from content_revision revision
+         join content_document document on document.id = revision.document_id
+         where revision.id = $1",
+    )
+    .bind(revision_id)
+    .fetch_optional(postgres)
+    .await?;
+    let Some((
+        checksum,
+        byte_size,
+        mime_type,
+        title,
+        source_uri,
+        document_hint,
+        language_code,
+        storage_key,
+        external_key,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let file_name = storage_key
+        .as_deref()
+        .and_then(|key| key.rsplit('/').next())
+        .and_then(|name| name.split_once('-').map(|(_, name)| name))
+        .filter(|name| !name.is_empty())
+        .or_else(|| external_key.as_deref().and_then(|key| key.rsplit(':').next()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or("source")
+        .to_string();
+    Ok(Some(ironrag_contracts::documents::ReplacementIdentity {
+        checksum,
+        byte_size,
+        mime_type,
+        file_name,
+        title,
+        language_code,
+        source_uri,
+        document_hint,
+    }))
 }
 
 pub async fn get_revision_by_id_with_executor<'e, E>(
@@ -314,109 +456,6 @@ pub async fn update_revision_storage_key(
     }
     transaction.commit().await?;
     Ok(UpdateRevisionStorageKeyOutcome::Updated(Box::new(revision)))
-}
-
-pub async fn update_revision_document_hint(
-    postgres: &PgPool,
-    revision_id: Uuid,
-    document_hint: Option<&str>,
-) -> Result<UpdateRevisionDocumentHintOutcome, sqlx::Error> {
-    let mut transaction = postgres.begin().await?;
-    let Some((document_id, workspace_id, library_id)) = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-        "select document_id, workspace_id, library_id
-             from content_revision
-             where id = $1",
-    )
-    .bind(revision_id)
-    .fetch_optional(&mut *transaction)
-    .await?
-    else {
-        transaction.rollback().await?;
-        return Ok(UpdateRevisionDocumentHintOutcome::RevisionNotFound);
-    };
-
-    // Parent-first locking matches every other answer-visible content
-    // transition. Persisted metadata, the query projection, and the cache
-    // generation either commit together or remain entirely unchanged.
-    if !super::catalog_repository::lock_library_for_lifecycle_event_with_executor(
-        &mut *transaction,
-        workspace_id,
-        library_id,
-    )
-    .await?
-    {
-        transaction.rollback().await?;
-        return Ok(UpdateRevisionDocumentHintOutcome::RevisionNotFound);
-    }
-
-    let protected: bool = sqlx::query_scalar("select exists (select 1 from content_document_head where document_id=$1 and visibility_intent_id is not null)")
-        .bind(document_id).fetch_one(&mut *transaction).await?;
-    if protected {
-        return Ok(UpdateRevisionDocumentHintOutcome::VisibilityIntentRequired);
-    }
-    let current: bool = sqlx::query_scalar("select exists (select 1 from content_current_revision where document_id=$1 and revision_id=$2)")
-        .bind(document_id).bind(revision_id).fetch_one(&mut *transaction).await?;
-    if !current {
-        let projection_exists: bool = sqlx::query_scalar("select exists (select 1 from knowledge_revision where revision_id=$1 and document_id=$2 and workspace_id=$3 and library_id=$4)")
-            .bind(revision_id).bind(document_id).bind(workspace_id).bind(library_id)
-            .fetch_one(&mut *transaction).await?;
-        return Ok(if projection_exists {
-            UpdateRevisionDocumentHintOutcome::RevisionNotFound
-        } else {
-            UpdateRevisionDocumentHintOutcome::KnowledgeProjectionNotFound
-        });
-    }
-
-    let updated_revision = sqlx::query_as::<_, ContentRevisionRow>(concat!(
-        "update content_revision
-         set document_hint = $2
-         where id = $1
-           and document_id = $3
-           and workspace_id = $4
-           and library_id = $5
-         returning
-            ",
-        content_revision_projection!()
-    ))
-    .bind(revision_id)
-    .bind(document_hint)
-    .bind(document_id)
-    .bind(workspace_id)
-    .bind(library_id)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    let Some(updated_revision) = updated_revision else {
-        transaction.rollback().await?;
-        return Ok(UpdateRevisionDocumentHintOutcome::RevisionNotFound);
-    };
-
-    let knowledge_updated = sqlx::query(
-        "update knowledge_revision
-         set document_hint = $2
-         where revision_id = $1
-           and document_id = $3
-           and workspace_id = $4
-           and library_id = $5",
-    )
-    .bind(revision_id)
-    .bind(document_hint)
-    .bind(document_id)
-    .bind(workspace_id)
-    .bind(library_id)
-    .execute(&mut *transaction)
-    .await?;
-    if knowledge_updated.rows_affected() != 1 {
-        transaction.rollback().await?;
-        return Ok(UpdateRevisionDocumentHintOutcome::KnowledgeProjectionNotFound);
-    }
-
-    super::catalog_repository::touch_library_source_truth_version_with_executor(
-        &mut *transaction,
-        library_id,
-    )
-    .await?;
-    transaction.commit().await?;
-    Ok(UpdateRevisionDocumentHintOutcome::Updated(Box::new(updated_revision)))
 }
 
 pub async fn list_revisions_by_ids(

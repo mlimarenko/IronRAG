@@ -9,14 +9,19 @@ import type {
   ContentDocumentDetailResponse,
   ContentDocumentHead,
   ContentDocumentListItem,
-  ContentMutationDetailResponse,
   ContentRevision,
-  CreateDocumentResponse,
+  CreateContentDocumentErrors,
+  CreateContentDocumentResponse,
+  CreateContentDocumentResponses,
+  CreateContentRevisionErrors,
+  CreateContentRevisionResponse,
+  CreateContentRevisionResponses,
   CreateWebIngestRunRequest,
   DocumentColumnFilters as GeneratedDocumentColumnFilters,
   DocumentFacetColumn as GeneratedDocumentFacetColumn,
   DocumentFacetValue as GeneratedDocumentFacetValue,
   DocumentFacetsResponse as GeneratedDocumentFacetsResponse,
+  DocumentHintBase,
   DocumentListPageResponse as GeneratedDocumentListPageResponse,
   DocumentListSortKey as GeneratedDocumentListSortKey,
   DocumentListSortOrder as GeneratedDocumentListSortOrder,
@@ -30,6 +35,7 @@ import type {
   OverwriteMode,
   PreparedSegmentDetail,
   PreparedSegmentsPageResponse,
+  ReprocessContentDocumentResponse,
   SnapshotImportAcceptedResponse,
   TechnicalFactsPageResponse,
   TypedTechnicalFact,
@@ -38,7 +44,7 @@ import type {
   WebIngestRunSummary,
 } from './generated'
 import { ASYNC_OPERATION_TERMINAL_STATES } from './ops'
-import { ApiError, type ApiErrorBody, readApiErrorBody, unwrap } from './runtime'
+import { ApiError, readApiErrorBody, unwrap } from './runtime'
 
 export type DocumentListItem = ContentDocumentListItem
 export type DocumentListPageResponse = GeneratedDocumentListPageResponse
@@ -219,9 +225,13 @@ export type WebIngestRunListItem = WebIngestRunSummary
 export type WebIngestRunPageItem = WebDiscoveredPage
 type WebIngestRunReceipt = GeneratedWebIngestRunReceipt
 
-type DocumentUploadResponse = CreateDocumentResponse
-type DocumentReprocessResponse = ContentMutationDetailResponse
-type DocumentMutationResponse = ContentMutationDetailResponse
+// The SDK exposes only the JSON request. Let the browser encode FormData
+// and set the multipart boundary for both file operations.
+const multipartOptions = {
+  bodySerializer: null,
+  headers: { 'Content-Type': null },
+  throwOnError: false,
+} as const
 
 interface DocumentUploadOptions {
   documentHint?: string | undefined
@@ -265,19 +275,11 @@ export const documentsApi = {
       ...(signal ? { signal } : {}),
     }).then((result): DocumentFacetsResponse => unwrap(result))
   },
-  get: (documentId: string) =>
-    Content.getContentDocument({ path: { documentId } }).then(
-      (result): ContentDocumentDetailResponse => unwrap(result),
-    ),
   upload: (
     libraryId: string,
     file: File,
     options?: DocumentUploadOptions,
-  ): Promise<DocumentUploadResponse> => {
-    // openapi-ts currently exposes only the first request body when an
-    // operation accepts both JSON and multipart. The generated client still
-    // owns authentication and response handling; pass FormData directly to it
-    // so the browser supplies the multipart boundary.
+  ): Promise<CreateContentDocumentResponse> => {
     const body = new FormData()
     const fileName = options?.fileName ?? file.name
     body.append('file', file, fileName)
@@ -285,19 +287,13 @@ export const documentsApi = {
     if (options?.externalKey) body.append('external_key', options.externalKey)
     if (options?.title) body.append('title', options.title)
     return generatedClient
-      .post<{ 201: DocumentUploadResponse }, ApiErrorBody>({
+      .post<CreateContentDocumentResponses, CreateContentDocumentErrors>({
+        ...multipartOptions,
         url: '/v1/content/libraries/{libraryId}/documents',
         path: { libraryId },
         body,
-        // Send the FormData untouched: the default JSON serializer would
-        // stringify it and the request would go out as text/plain, which the
-        // API rejects with 415. A null serializer also lets the browser set
-        // the multipart boundary itself.
-        bodySerializer: null,
-        headers: { 'Content-Type': null },
-        throwOnError: false,
       })
-      .then((result): DocumentUploadResponse => unwrap(result))
+      .then((result) => unwrap(result))
   },
   delete: (documentId: string) =>
     Content.deleteContentDocument({ path: { documentId } }).then((result) => {
@@ -306,22 +302,33 @@ export const documentsApi = {
   updateDocumentHint: async (
     documentId: string,
     documentHint: string | null,
-  ): Promise<string | null> => {
+    base: DocumentHintBase,
+  ) => {
     const detail = await Content.patchContentDocumentMetadata({
       path: { documentId },
-      body: { documentHint },
+      body: { documentHint, base },
     }).then((result): ContentDocumentDetailResponse => unwrap(result))
-    const savedDocumentHint = detail.activeRevision?.document_hint
-    if (typeof savedDocumentHint !== 'string' && savedDocumentHint !== null) {
+    const revision = detail.activeRevision
+    if (
+      detail.document?.id !== documentId ||
+      revision?.document_id !== documentId ||
+      !revision.id ||
+      revision.id !== base.revisionId ||
+      revision.id !== detail.head?.readable_revision_id
+    ) {
+      throw new Error('document hint response does not match the readable revision')
+    }
+    const hint = revision.document_hint
+    if (typeof hint !== 'string' && hint !== null) {
       throw new Error('document hint missing from saved response')
     }
-    return savedDocumentHint
+    return detail
   },
   reprocess: (documentId: string) =>
     Content.reprocessContentDocument({
       path: { documentId },
       body: {},
-    }).then((result): DocumentReprocessResponse => unwrap(result)),
+    }).then((result): ReprocessContentDocumentResponse => unwrap(result)),
   createWebIngestRun: (data: CreateWebIngestRunRequest) =>
     Content.createContentWebIngestRun({ body: data }).then((result): WebIngestRunReceipt =>
       unwrap(result),
@@ -340,29 +347,46 @@ export const documentsApi = {
     Content.cancelContentWebIngestRun({ path: { runId } }).then((result): WebIngestRunReceipt =>
       unwrap(result),
     ),
-  edit: (documentId: string, markdown: string) =>
+  edit: (
+    revision: Pick<
+      ContentRevision,
+      | 'id'
+      | 'document_id'
+      | 'mime_type'
+      | 'title'
+      | 'language_code'
+      | 'source_uri'
+      | 'document_hint'
+    >,
+    fileName: string,
+    markdown: string,
+  ) =>
     Content.createContentRevision({
-      path: { documentId },
-      body: { mode: 'replace', markdown },
-    }).then((result): DocumentMutationResponse => unwrap(result)),
-  replace: (documentId: string, file: File): Promise<DocumentMutationResponse> => {
+      path: { documentId: revision.document_id },
+      body: {
+        mode: 'replace',
+        baseRevisionId: revision.id,
+        fileName,
+        markdown,
+        mimeType: revision.mime_type,
+        title: revision.title ?? null,
+        languageCode: revision.language_code ?? null,
+        sourceUri: revision.source_uri ?? null,
+        documentHint: revision.document_hint ?? null,
+      },
+    }).then((result): CreateContentRevisionResponse => unwrap(result)),
+  replace: (documentId: string, file: File): Promise<CreateContentRevisionResponse> => {
     const body = new FormData()
     body.append('file', file, file.name)
 
     return generatedClient
-      .post<{ 202: DocumentMutationResponse }, ApiErrorBody>({
+      .post<CreateContentRevisionResponses, CreateContentRevisionErrors>({
+        ...multipartOptions,
         url: '/v1/content/documents/{documentId}/revisions',
         path: { documentId },
         body,
-        // Send the FormData untouched: the default JSON serializer would
-        // stringify it and the request would go out as text/plain, which the
-        // API rejects with 415. A null serializer also lets the browser set
-        // the multipart boundary itself.
-        bodySerializer: null,
-        headers: { 'Content-Type': null },
-        throwOnError: false,
       })
-      .then((result): DocumentMutationResponse => unwrap(result))
+      .then((result) => unwrap(result))
   },
   getHead: (documentId: string) =>
     Content.getContentDocumentHead({ path: { documentId } }).then((result): ContentDocumentHead =>
@@ -431,7 +455,11 @@ export const documentsApi = {
     }).then((result): Blob => unwrap(result)),
   getSourceText: async (sourceHref: string) => {
     const issuingEpoch = currentSessionEpoch()
-    const response = await fetch(sourceHref, { credentials: 'include', cache: 'no-store' })
+    const response = await fetch(sourceHref, {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+    })
     if (!response.ok) {
       // A document's source link is this API for stored uploads but the
       // origin site's own address for web-ingested pages. Only our own 401
@@ -440,20 +468,16 @@ export const documentsApi = {
       if (isApplicationOrigin(sourceHref)) reportUnauthorizedResponse(response.status, issuingEpoch)
       throw new ApiError(response.status, await readApiErrorBody(response))
     }
-    return response.text()
+    const bytes = await response.arrayBuffer()
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+    if (text.includes('\0')) throw new Error('Invalid text source')
+    return text
   },
-  getEditorSourceText: async (documentId: string) => {
+  getEditorSourceText: (documentId: string) => {
     const query = new URLSearchParams({ representation: 'editor_markdown' })
-    const issuingEpoch = currentSessionEpoch()
-    const response = await fetch(
+    return documentsApi.getSourceText(
       `/v1/content/documents/${encodeURIComponent(documentId)}/source?${query}`,
-      { credentials: 'include', cache: 'no-store' },
     )
-    if (!response.ok) {
-      reportUnauthorizedResponse(response.status, issuingEpoch)
-      throw new ApiError(response.status, await readApiErrorBody(response))
-    }
-    return response.text()
   },
   getRevisions: (documentId: string) =>
     Content.listContentRevisions({ path: { documentId } }).then((result): ContentRevision[] =>

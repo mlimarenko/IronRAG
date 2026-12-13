@@ -385,8 +385,8 @@ pub(crate) async fn execute_ingest_job(
     let mut abort_guard =
         WorkerAttemptAbortGuard::arm(Arc::clone(&state), job.id, attempt_id, initial_stage.clone());
 
-    let heartbeat_running = Arc::new(AtomicBool::new(true));
-    let heartbeat_guard = AttemptHeartbeatGuard::new(Arc::clone(&heartbeat_running));
+    let heartbeat_stop = CancellationToken::new();
+    let heartbeat_guard = AttemptHeartbeatGuard::new(heartbeat_stop.clone());
     let user_cancel_requested = Arc::new(AtomicBool::new(false));
     let operator_pause_requested = Arc::new(AtomicBool::new(false));
     let lease_lost_requested = Arc::new(AtomicBool::new(false));
@@ -398,14 +398,15 @@ pub(crate) async fn execute_ingest_job(
         attempt_id,
         job.id,
         heartbeat_interval,
-        Arc::clone(&heartbeat_running),
         AttemptHeartbeatSignal {
+            stop: heartbeat_stop,
             cancellation_token: cancellation_token.clone(),
             user_cancel_requested: Arc::clone(&user_cancel_requested),
             operator_pause_requested: Arc::clone(&operator_pause_requested),
             lease_lost_requested: Arc::clone(&lease_lost_requested),
         },
-    );
+    )
+    .await;
 
     let cancellation = PipelineCancellation {
         token: &cancellation_token,

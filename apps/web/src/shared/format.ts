@@ -1,3 +1,5 @@
+import type { TFunction } from 'i18next'
+
 // Cost roll-up shape shared by the documents and admin cost surfaces. Mirrors
 // the backend cost envelope (see costCoverage.ts for the coverage semantics).
 // `costRollupFreshness` is a *freshness* fact, independent of the pricing
@@ -73,27 +75,97 @@ export function formatBytes(value: number) {
   return `${size.toFixed(size >= 10 ? 0 : 1)} ${unit}`
 }
 
-export function formatCost(
+export function hasKnownCost(
+  summary: CostSummary | null,
+): summary is CostSummary & { totalCost: string; currencyCode: string } {
+  return Boolean(
+    summary?.costRollupFreshness === 'current' &&
+    summary.totalCost &&
+    summary.currencyCode &&
+    summary.costCoverage !== 'unknown',
+  )
+}
+
+/**
+ * The one phrase for a count of provider calls that carry no price. The numeric
+ * count still drives the shared i18n plural form; `formattedCount` is the same
+ * value with the locale's group separators, so the visible label matches every
+ * other count on the page.
+ */
+export function formatUnpricedCalls(count: number, t: TFunction, locale: string): string {
+  return t('documents.unpricedCalls', {
+    count,
+    formattedCount: formatNumber(count, locale),
+  })
+}
+
+/**
+ * The distinct noun phrases the shared plural label renders, without the count.
+ * Search and facet parsing match fragments against these forms, so the only
+ * label vocabulary stays in the translation.
+ */
+export function unpricedCallsLabelForms(t: TFunction, locale: string): string[] {
+  const forms = new Set<string>()
+  // One sample per grammatical number the application's locales select:
+  // English one/other and Russian one/few/many.
+  for (const count of [1, 2, 5, 11, 21]) {
+    const form = formatUnpricedCalls(count, t, locale)
+      .replace(/^\d+\s+/u, '')
+      .trim()
+    if (form) forms.add(form)
+  }
+  return [...forms]
+}
+
+/** A cost split into the primary amount and the coverage note it implies. */
+export type CostParts = Readonly<{
+  amount: string
+  note: string | null
+  unknown: boolean
+}>
+
+/**
+ * The primary amount and the partial-coverage note as separate values. A card
+ * can print the amount at headline size and the note as supporting text instead
+ * of squeezing both into one oversized line.
+ */
+export function formatCostParts(
   summary: CostSummary | null,
   unknownLabel: string,
-  unpricedLabel: string,
+  unpricedCallsLabel: (count: number) => string,
   locale: string,
   maximumFractionDigits = 2,
-) {
-  // A reconciling read carries no exact amount; an incomplete current read is
-  // "unknown". Neither may render as a fabricated zero.
-  if (!summary || summary.costRollupFreshness === 'reconciling') return unknownLabel
-  if (!summary.totalCost || !summary.currencyCode || summary.costCoverage === 'unknown')
-    return unknownLabel
+): CostParts {
+  if (!hasKnownCost(summary)) return { amount: unknownLabel, note: null, unknown: true }
   const amount = formatCurrencyAmount(
     summary.totalCost,
     summary.currencyCode,
     locale,
     maximumFractionDigits,
   )
-  if (summary.costCoverage === 'partial')
-    return `\u2265 ${amount} \u00b7 ${summary.unpricedProviderCallCount ?? 0} ${unpricedLabel}`
-  return amount
+  const partial = summary.costCoverage === 'partial'
+  return {
+    amount: partial ? `\u2265 ${amount}` : amount,
+    note: partial ? unpricedCallsLabel(summary.unpricedProviderCallCount ?? 0) : null,
+    unknown: false,
+  }
+}
+
+export function formatCost(
+  summary: CostSummary | null,
+  unknownLabel: string,
+  unpricedCallsLabel: (count: number) => string,
+  locale: string,
+  maximumFractionDigits = 2,
+) {
+  const parts = formatCostParts(
+    summary,
+    unknownLabel,
+    unpricedCallsLabel,
+    locale,
+    maximumFractionDigits,
+  )
+  return parts.note ? `${parts.amount} \u00b7 ${parts.note}` : parts.amount
 }
 
 /**

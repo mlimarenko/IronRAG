@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use ironrag_backend::{
@@ -26,11 +26,7 @@ use ironrag_backend::{
     },
 };
 
-struct TempPostgresDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
+use crate::temp_postgres_database::TempPostgresDatabase;
 
 fn assert_seeded_gc_report(
     report: &maintenance_gc::SupersededVectorGcReport,
@@ -597,6 +593,56 @@ async fn runtime_graph_scheduler_enforces_physical_budget_and_replays_lost_curso
     result
 }
 
+#[tokio::test]
+#[ignore = "requires local postgres and redis"]
+async fn lease_summary_groups_live_states_including_unrecognized_classes() -> Result<()> {
+    use maintenance_lease::StateCounts;
+
+    let fixture = KnowledgeLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        sqlx::query(
+            "insert into maintenance_job_run (class, scope_kind, scope_id, state)
+             values ('graph.projection', 'library', gen_random_uuid(), 'dead_letter'),
+                    ('graph.projection', 'library', gen_random_uuid(), 'dead_letter'),
+                    ('graph.projection', 'library', gen_random_uuid(), 'pending'),
+                    ('graph.projection', 'library', gen_random_uuid(), 'completed'),
+                    ('future.job', 'instance', null, 'leased'),
+                    ('gc.runtime-graph', 'instance', null, 'failed')",
+        )
+        .execute(pool)
+        .await?;
+
+        let rows = maintenance_lease::list_live(pool, None, None, 100).await?;
+        assert_eq!(rows.len(), 4);
+        let future =
+            maintenance_lease::list_live(pool, Some("future.job"), Some("leased"), 1).await?;
+        assert_eq!(future.len(), 1);
+        assert_eq!(future[0].class, "future.job");
+        assert!(
+            maintenance_lease::load(pool, MaintenanceClass::GcRuntimeGraph, Scope::Instance)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            maintenance_lease::count_by_state(pool).await?,
+            [
+                StateCounts { class: "future.job".into(), pending: 0, leased: 1, dead_letter: 0 },
+                StateCounts {
+                    class: "graph.projection".into(),
+                    pending: 1,
+                    leased: 0,
+                    dead_letter: 2,
+                },
+            ]
+        );
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
 /// One tick must drain more than a single row per class and requeue every
 /// processed row into the future, so overdue rows shrink instead of staying
 /// pinned behind a `library_count * tick_interval` walk.
@@ -1100,45 +1146,6 @@ async fn maintenance_tick_runs_a_full_pass_after_the_safety_interval() -> Result
     result
 }
 
-impl TempPostgresDatabase {
-    async fn create(base_database_url: &str) -> Result<Self> {
-        let admin_url = replace_database_name(base_database_url, "postgres")?;
-        let name = format!("knowledge_lifecycle_{}", Uuid::now_v7().simple());
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .context("failed to connect to postgres admin database for knowledge_lifecycle")?;
-
-        terminate_database_connections(&admin_pool, &name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop stale test database {name}"))?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("create database \"{name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to create test database {name}"))?;
-        admin_pool.close().await;
-
-        Ok(Self { database_url: replace_database_name(base_database_url, &name)?, admin_url, name })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin_pool =
-            PgPoolOptions::new().max_connections(1).connect(&self.admin_url).await.context(
-                "failed to reconnect postgres admin database for knowledge_lifecycle cleanup",
-            )?;
-        terminate_database_connections(&admin_pool, &self.name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop test database {}", self.name))?;
-        admin_pool.close().await;
-        Ok(())
-    }
-}
-
 struct KnowledgeLifecycleFixture {
     state: AppState,
     postgres: TempPostgresDatabase,
@@ -1151,7 +1158,8 @@ impl KnowledgeLifecycleFixture {
     async fn create() -> Result<Self> {
         let mut settings =
             Settings::from_env().context("failed to load settings for knowledge_lifecycle")?;
-        let postgres = TempPostgresDatabase::create(&settings.database_url).await?;
+        let postgres =
+            TempPostgresDatabase::create(&settings.database_url, "knowledge_lifecycle").await?;
         settings.database_url = postgres.database_url.clone();
         let content_storage_root = tempfile::Builder::new()
             .prefix("knowledge-lifecycle-")
@@ -1159,15 +1167,7 @@ impl KnowledgeLifecycleFixture {
             .context("failed to create knowledge lifecycle content storage")?;
         settings.content_storage_root = content_storage_root.path().to_string_lossy().into_owned();
 
-        let postgres_pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&postgres.database_url)
-            .await
-            .context("failed to connect knowledge_lifecycle postgres")?;
-        sqlx::raw_sql(include_str!("../../migrations/0001_init.sql"))
-            .execute(&postgres_pool)
-            .await
-            .context("failed to apply authoritative 0001_init.sql for knowledge_lifecycle")?;
+        let postgres_pool = postgres.migrated_pool().await?;
 
         let redis = redis::Client::open(settings.redis_url.clone())
             .context("failed to create redis client for knowledge_lifecycle")?;
@@ -1219,35 +1219,6 @@ impl KnowledgeLifecycleFixture {
         self.state.persistence.postgres.close().await;
         self.postgres.drop().await
     }
-}
-
-fn replace_database_name(database_url: &str, new_database: &str) -> Result<String> {
-    let (without_query, query_suffix) = database_url
-        .split_once('?')
-        .map_or((database_url, None), |(prefix, suffix)| (prefix, Some(suffix)));
-    let slash_index = without_query
-        .rfind('/')
-        .with_context(|| format!("database url is missing database name: {database_url}"))?;
-    let mut rebuilt = format!("{}{new_database}", &without_query[..=slash_index]);
-    if let Some(query) = query_suffix {
-        rebuilt.push('?');
-        rebuilt.push_str(query);
-    }
-    Ok(rebuilt)
-}
-
-async fn terminate_database_connections(postgres: &PgPool, database_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid)
-         from pg_stat_activity
-         where datname = $1
-           and pid <> pg_backend_pid()",
-    )
-    .bind(database_name)
-    .execute(postgres)
-    .await
-    .with_context(|| format!("failed to terminate connections for {database_name}"))?;
-    Ok(())
 }
 
 struct KnowledgeRevisionSeed<'a> {

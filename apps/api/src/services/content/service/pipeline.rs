@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::InlineMutationContext;
-use super::revision::{InlineFileSourceInput, PersistedRevisionSourceGuard};
+use super::revision::InlineFileSourceInput;
 
 use chrono::Utc;
 use tokio::time;
@@ -26,7 +26,6 @@ use crate::{
     },
     interfaces::http::router_support::{ApiError, map_runtime_lifecycle_error},
     services::{
-        content::storage::ContentStorageService,
         graph::extract::{
             GraphExtractionRequest, GraphExtractionStructuredChunkContext,
             GraphExtractionSubTypeHints, GraphExtractionTechnicalFact,
@@ -159,48 +158,19 @@ impl ContentService {
             command.mime_type.as_deref(),
             &command.file_bytes,
         )?;
-        let file_checksum = sha256_hex_bytes(&command.file_bytes);
-        let checksum_value = format!("sha256:{file_checksum}");
-        let file_name = command.file_name.trim().to_string();
         let replacement = command.replacement_identity()?;
-        let storage_lock =
-            repositories::content_mutation_repository::acquire_content_library_storage_lock(
-                &state.persistence.postgres,
-                command.library_id,
-            )
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        // Exact target, idempotency and checksum decisions belong to canonical
-        // admission under its library lock, not to a source-less preflight read.
-        let storage_key = ContentStorageService::build_revision_storage_key(
-            command.workspace_id,
-            command.library_id,
-            &file_name,
-            &checksum_value,
-        );
-        let mut staged_blob = PersistedRevisionSourceGuard::arm(
-            state,
-            command.workspace_id,
-            command.library_id,
-            storage_key.clone(),
-            storage_lock,
-        );
-        let persisted_storage_key = self
-            .persist_inline_file_source(
+        let (storage_key, mut staged_blob) = self
+            .persist_inline_file_source_with_storage_lock(
                 state,
                 InlineFileSourceInput {
                     workspace_id: command.workspace_id,
                     library_id: command.library_id,
-                    file_name: &file_name,
-                    checksum: &checksum_value,
+                    file_name: &replacement.file_name,
+                    checksum: &replacement.checksum,
                     file_bytes: &command.file_bytes,
                 },
             )
             .await?;
-        debug_assert_eq!(
-            persisted_storage_key, storage_key,
-            "persisted key must match the key armed on the guard",
-        );
         // IRG-203 SITE-6: the staged blob is on disk and the compensating guard
         // is armed, but the admission that would commit a revision referencing
         // it has not run. A one-shot test probe parks the caller in exactly that
@@ -217,7 +187,7 @@ impl ContentService {
                     workspace_id: command.workspace_id,
                     library_id: command.library_id,
                     external_key: command.external_key,
-                    file_name: Some(file_name.clone()),
+                    file_name: Some(replacement.file_name.clone()),
                     idempotency_key: command.idempotency_key,
                     created_by_principal_id: command.requested_by_principal_id,
                     request_surface: command.request_surface.clone(),
@@ -267,6 +237,7 @@ impl ContentService {
                 storage_key: command.storage_key,
                 requested_by_principal_id: command.requested_by_principal_id,
                 priority: 100,
+                admitted_html: command.admitted_html,
             },
             None,
         )
@@ -330,44 +301,19 @@ impl ContentService {
                     .to_string(),
             )
         })?;
-        let merged_checksum = sha256_hex_bytes(&merged_bytes);
-        let storage_file_name = appendable.replacement.file_name.clone();
-        let storage_lock =
-            repositories::content_mutation_repository::acquire_content_library_storage_lock(
-                &state.persistence.postgres,
-                command.library_id,
-            )
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        let storage_key = ContentStorageService::build_revision_storage_key(
-            command.workspace_id,
-            command.library_id,
-            &storage_file_name,
-            &format!("sha256:{merged_checksum}"),
-        );
-        let mut staged_blob = PersistedRevisionSourceGuard::arm(
-            state,
-            command.workspace_id,
-            command.library_id,
-            storage_key.clone(),
-            storage_lock,
-        );
-        let persisted_storage_key = self
-            .persist_inline_file_source(
+        let merged_checksum = format!("sha256:{}", sha256_hex_bytes(&merged_bytes));
+        let (storage_key, mut staged_blob) = self
+            .persist_inline_file_source_with_storage_lock(
                 state,
                 InlineFileSourceInput {
                     workspace_id: command.workspace_id,
                     library_id: command.library_id,
-                    file_name: &storage_file_name,
-                    checksum: &format!("sha256:{merged_checksum}"),
+                    file_name: &appendable.replacement.file_name,
+                    checksum: &merged_checksum,
                     file_bytes: &merged_bytes,
                 },
             )
             .await?;
-        debug_assert_eq!(
-            persisted_storage_key, storage_key,
-            "persisted key must match the key armed on the guard",
-        );
         let admission = self
             .admit_mutation(
                 state,
@@ -383,8 +329,8 @@ impl ContentService {
                     revision: Some(RevisionAdmission {
                         content_source_kind: "append".to_string(),
                         replacement: ironrag_contracts::documents::ReplacementIdentity {
-                            file_name: storage_file_name.clone(),
-                            checksum: format!("sha256:{merged_checksum}"),
+                            file_name: appendable.replacement.file_name,
+                            checksum: merged_checksum,
                             mime_type: source_mime_type.clone(),
                             byte_size: i64::try_from(merged_bytes.len()).unwrap_or(i64::MAX),
                             title: appendable.replacement.title,
@@ -412,7 +358,7 @@ impl ContentService {
         }
         self.materialize_inline_text_mutation(
             state,
-            &admission,
+            admission,
             merged_text,
             source_file_name,
             Some(source_mime_type),
@@ -430,46 +376,26 @@ impl ContentService {
             command.mime_type.as_deref(),
             &command.file_bytes,
         )?;
-        let file_checksum = sha256_hex_bytes(&command.file_bytes);
         let replacement = command.replacement_identity()?;
-        let storage_lock =
-            repositories::content_mutation_repository::acquire_content_library_storage_lock(
-                &state.persistence.postgres,
-                command.library_id,
-            )
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        let storage_key = ContentStorageService::build_revision_storage_key(
-            command.workspace_id,
-            command.library_id,
-            &replacement.file_name,
-            &format!("sha256:{file_checksum}"),
-        );
-        let mut staged_blob = PersistedRevisionSourceGuard::arm(
-            state,
-            command.workspace_id,
-            command.library_id,
-            storage_key.clone(),
-            storage_lock,
-        );
-        let persisted_storage_key = self
-            .persist_inline_file_source(
+        let source = command
+            .pending_intent_operation_id
+            .map_or(admission_repository::AdmissionSource::Direct, |operation_id| {
+                admission_repository::AdmissionSource::PendingIntent { operation_id }
+            });
+        let (storage_key, mut staged_blob) = self
+            .persist_inline_file_source_with_storage_lock(
                 state,
                 InlineFileSourceInput {
                     workspace_id: command.workspace_id,
                     library_id: command.library_id,
                     file_name: &replacement.file_name,
-                    checksum: &format!("sha256:{file_checksum}"),
+                    checksum: &replacement.checksum,
                     file_bytes: &command.file_bytes,
                 },
             )
             .await?;
-        debug_assert_eq!(
-            persisted_storage_key, storage_key,
-            "persisted key must match the key armed on the guard",
-        );
         let admission = self
-            .admit_mutation(
+            .admit_revision_mutation(
                 state,
                 AdmitMutationCommand {
                     workspace_id: command.workspace_id,
@@ -484,15 +410,16 @@ impl ContentService {
                         content_source_kind: "replace".to_string(),
                         replacement,
                         visibility_intent_id: command.visibility_intent_id,
-                        base_revision_id: None,
+                        base_revision_id: command.base_revision_id,
                         storage_key: Some(storage_key),
                     }),
                     parent_async_operation_id: None,
                     enrichment_scope: command.enrichment_scope,
                 },
+                source,
             )
             .await?;
-        // `admit_mutation` committed a revision that references the blob;
+        // `admit_revision_mutation` committed a revision that references the blob;
         // disarm releases the library storage lock.
         staged_blob.disarm();
         Ok(admission)

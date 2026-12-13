@@ -11,7 +11,14 @@ from dataclasses import dataclass, replace
 from typing import NotRequired, TypedDict
 from uuid import UUID
 
-from ironrag_connector.ironrag import DocumentResource, RevisionFile, RevisionProvenance
+from ironrag_connector.ironrag import (
+    DocumentResource,
+    OperationHandle,
+    OperationStatus,
+    RevisionAdmission,
+    RevisionFile,
+    RevisionProvenance,
+)
 from ironrag_connector.routing import ResolvedLibraryTarget, Router, RoutingConfig
 from ironrag_connector.source import (
     SourceDeleteEnforcement,
@@ -39,10 +46,28 @@ class RevisionRequest(TypedDict):
     appended_text: NotRequired[str | None]
     file: NotRequired[RevisionFile | None]
     visibility_intent_id: NotRequired[UUID | str | None]
+    pending_intent_operation_id: NotRequired[UUID | None]
     title: NotRequired[str | None]
     document_hint: NotRequired[str | None]
     provenance: NotRequired[RevisionProvenance]
     base_revision_id: NotRequired[UUID | str | None]
+    enrichment_scope: NotRequired[str | None]
+
+
+def revision_operation(
+    status: OperationStatus, handle: OperationHandle, request: RevisionRequest
+) -> OperationStatus:
+    return status.model_copy(
+        update={
+            "operation_kind": "content_mutation",
+            "subject_kind": "content_mutation",
+            "subject_id": handle.mutation_id,
+            "revision_admission": RevisionAdmission(
+                requestFingerprint=handle.request_fingerprint,
+                enrichmentScope=request.get("enrichment_scope"),
+            ),
+        }
+    )
 
 
 def revision_request_identity(
@@ -67,7 +92,9 @@ def revision_request_identity(
         provenance.language_code,
         provenance.source_uri,
         str(intent) if intent else None,
+        request.get("pending_intent_operation_id"),
         str(base_revision) if base_revision else None,
+        request.get("enrichment_scope"),
     )
 
 
@@ -202,6 +229,7 @@ def seed_document(
         library_id=library_id,
         external_key=ref.external_key,
         status="ready",
+        readable_revision_id=document_id,
     )
 
 

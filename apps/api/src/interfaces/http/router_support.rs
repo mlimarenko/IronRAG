@@ -7,6 +7,7 @@ mod vector_search;
 
 pub use api_error::ApiError;
 pub(crate) use audit_event::{RestAuditEvent, record_rest_audit_event};
+pub(super) use problem_response::ProblemLogFields;
 pub use problem_response::{
     ApiErrorBody, PROBLEM_JSON_CONTENT_TYPE, REQUEST_ID_HEADER, RequestId,
     attach_request_id_header, ensure_or_generate_request_id,

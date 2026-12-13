@@ -22,7 +22,9 @@ use super::{
     mcp_api_error_response, success_response, tool_error_result,
 };
 use document_image::VIEW_DOCUMENT_IMAGE_TOOL_NAME;
-use documents::{READ_DOCUMENT_TOOL_NAME, SEARCH_DOCUMENTS_TOOL_NAME};
+use documents::{
+    COUNT_WORD_OCCURRENCES_TOOL_NAME, READ_DOCUMENT_TOOL_NAME, SEARCH_DOCUMENTS_TOOL_NAME,
+};
 
 pub(crate) mod catalog;
 pub(crate) mod connector;
@@ -46,6 +48,22 @@ pub(crate) struct ToolCallContext<'a> {
     pub ui_query_parent:
         Option<crate::services::query::provider_billing::QueryProviderExecutionContext>,
     pub mcp: Option<McpCallContext<'a>>,
+}
+
+impl ToolCallContext<'_> {
+    fn check_document_scope(
+        &self,
+        document_id: uuid::Uuid,
+        workspace_id: uuid::Uuid,
+        library_id: uuid::Uuid,
+    ) -> Result<(), ApiError> {
+        if self.ui_query_parent.is_some_and(|parent| {
+            parent.workspace_id != workspace_id || parent.library_id != library_id
+        }) {
+            return Err(ApiError::resource_not_found("document", document_id));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -324,6 +342,12 @@ const TOOL_REGISTRY: &[ToolRegistryEntry] = &[
     },
     ToolRegistryEntry {
         name: "list_documents",
+        surfaces: ToolSurfaces::BOTH,
+        mutating: false,
+        visible: can_read_document_memory,
+    },
+    ToolRegistryEntry {
+        name: COUNT_WORD_OCCURRENCES_TOOL_NAME,
         surfaces: ToolSurfaces::BOTH,
         mutating: false,
         visible: can_read_document_memory,
@@ -844,7 +868,7 @@ mod tests {
             },
             mcp::{
                 McpToolSurface,
-                tools::{READ_DOCUMENT_TOOL_NAME, documents, grounded, visible_tool_names},
+                tools::{READ_DOCUMENT_TOOL_NAME, documents, visible_tool_names},
             },
         },
     };
@@ -934,6 +958,7 @@ mod tests {
         for surface in [McpToolSurface::Answer, McpToolSurface::Diagnostics] {
             let tools = visible_tool_names(&auth, surface).into_iter().collect::<BTreeSet<_>>();
             assert!(tools.contains("list_documents"));
+            assert!(tools.contains("count_word_occurrences"));
             assert!(tools.contains(READ_DOCUMENT_TOOL_NAME));
             assert!(!tools.contains("search_documents"));
             assert!(!tools.contains("get_graph_topology"));
@@ -955,6 +980,7 @@ mod tests {
             "list_workspaces",
             "list_libraries",
             "list_documents",
+            "count_word_occurrences",
             "search_documents",
             READ_DOCUMENT_TOOL_NAME,
             "search_entities",
@@ -1019,31 +1045,11 @@ mod tests {
     }
 
     #[test]
-    fn list_documents_descriptor_keeps_change_summaries_on_grounded_answer() {
+    fn list_documents_descriptor_distinguishes_inventory_from_content() {
         let descriptor = documents::descriptor("list_documents").expect("list_documents");
 
-        assert!(descriptor.description.contains("versioned change-summary questions"));
-        assert!(descriptor.description.contains("use `grounded_answer`"));
-        assert!(descriptor.description.contains("not as the final absence check"));
-    }
-
-    #[test]
-    fn grounded_answer_descriptor_guides_content_and_setup_probes() {
-        let descriptor = grounded::descriptor("grounded_answer").expect("grounded_answer");
-
-        assert!(descriptor.description.contains("exact current user question"));
-        assert!(descriptor.description.contains("built-in UI dispatches it"));
-        assert!(descriptor.description.contains("responseProfile=compact"));
-        assert!(descriptor.description.contains("maxReferences<=8"));
-        assert!(descriptor.description.contains("finalAnswerReady=true"));
-        assert!(descriptor.description.contains("one exact-query repair"));
-        assert!(descriptor.description.contains("clarification.required=true"));
-        assert!(descriptor.description.contains("mustPreserveSpans"));
-        assert!(
-            descriptor
-                .description
-                .contains(crate::services::mcp::agent_policy::AGENT_POLICY_VERSION)
-        );
+        assert!(descriptor.description.contains("totalCount counts matching records"));
+        assert!(descriptor.description.contains("neither searches body text nor establishes"));
     }
 
     #[test]
@@ -1051,11 +1057,13 @@ mod tests {
         let search = documents::descriptor("search_documents").expect("search_documents");
         let read = documents::descriptor(READ_DOCUMENT_TOOL_NAME).expect("read_document");
 
-        assert!(search.description.contains("grounded_answer"));
-        assert!(search.description.contains("search response alone is NOT enough"));
-        assert!(search.description.contains("Follow relevant hits with `read_document`"));
-        assert!(read.description.contains("after a `grounded_answer` result"));
-        assert!(read.description.contains("package/module, path, and parameter/default/example"));
+        assert!(search.description.contains("A bounded search cannot prove absence"));
+        assert!(search.description.contains("call read_document with documentId"));
+        assert!(search.description.contains("expectedRevisionId=latestRevisionId"));
+        assert!(!search.description.contains("grounded_answer"));
+        assert!(read.description.contains("published text, not the original file"));
+        assert!(read.description.contains("stale_revision"));
+        assert!(read.description.contains("advance continuationToken"));
     }
 
     #[test]

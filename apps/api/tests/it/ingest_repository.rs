@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+use crate::{
+    postgres_activity::wait_for_backend_lock, temp_postgres_database::TempPostgresDatabase,
+};
 use ironrag_backend::{
     app::config::Settings,
     domains::webhook::{WebhookEvent, revision_ready_event_id},
@@ -13,59 +16,9 @@ use ironrag_backend::{
     services::maintenance::lease::MaintenanceClass,
 };
 
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base_database_url: &str) -> Result<Self> {
-        let admin_url = replace_database_name(base_database_url, "postgres")?;
-        let database_name = format!("ingest_repository_{}", Uuid::now_v7().simple());
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .context("failed to connect admin postgres for ingest repository test")?;
-
-        terminate_database_connections(&admin_pool, &database_name).await?;
-        sqlx::query(AssertSqlSafe(format!("drop database if exists \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop stale test database {database_name}"))?;
-        sqlx::query(AssertSqlSafe(format!("create database \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to create test database {database_name}"))?;
-        admin_pool.close().await;
-
-        Ok(Self {
-            name: database_name.clone(),
-            admin_url,
-            database_url: replace_database_name(base_database_url, &database_name)?,
-        })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .context("failed to reconnect admin postgres for ingest repository cleanup")?;
-        terminate_database_connections(&admin_pool, &self.name).await?;
-        sqlx::query(AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop test database {}", self.name))?;
-        admin_pool.close().await;
-        Ok(())
-    }
-}
-
 struct IngestRepositoryFixture {
     pool: PgPool,
-    temp_database: TempDatabase,
+    temp_database: TempPostgresDatabase,
     workspace_id: Uuid,
     library_id: Uuid,
 }
@@ -74,17 +27,9 @@ impl IngestRepositoryFixture {
     async fn create() -> Result<Self> {
         let settings =
             Settings::from_env().context("failed to load settings for ingest repository test")?;
-        let temp_database = TempDatabase::create(&settings.database_url).await?;
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&temp_database.database_url)
-            .await
-            .context("failed to connect ingest repository test postgres")?;
-
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .context("failed to apply authoritative migrations for ingest repository test")?;
+        let temp_database =
+            TempPostgresDatabase::create(&settings.database_url, "ingest_repository").await?;
+        let pool = temp_database.migrated_pool().await?;
 
         let workspace = catalog_repository::create_workspace(
             &pool,
@@ -112,35 +57,6 @@ impl IngestRepositoryFixture {
         self.pool.close().await;
         self.temp_database.drop().await
     }
-}
-
-fn replace_database_name(database_url: &str, new_database: &str) -> Result<String> {
-    let (without_query, query_suffix) = database_url
-        .split_once('?')
-        .map_or((database_url, None), |(prefix, suffix)| (prefix, Some(suffix)));
-    let slash_index = without_query
-        .rfind('/')
-        .with_context(|| format!("database url is missing database name: {database_url}"))?;
-    let mut rebuilt = format!("{}{new_database}", &without_query[..=slash_index]);
-    if let Some(query) = query_suffix {
-        rebuilt.push('?');
-        rebuilt.push_str(query);
-    }
-    Ok(rebuilt)
-}
-
-async fn terminate_database_connections(postgres: &PgPool, database_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid)
-         from pg_stat_activity
-         where datname = $1
-           and pid <> pg_backend_pid()",
-    )
-    .bind(database_name)
-    .execute(postgres)
-    .await
-    .with_context(|| format!("failed to terminate connections for {database_name}"))?;
-    Ok(())
 }
 
 async fn create_queue_job(
@@ -321,6 +237,57 @@ async fn set_job_queue_lease(
 
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
+async fn projection_refresh_serializes_with_a_library_writer_and_a_finishing_job() -> Result<()> {
+    let fixture = IngestRepositoryFixture::create().await?;
+    let result = async {
+        let first = create_queue_job(&fixture, "leased", "first").await?;
+        let last = create_queue_job(&fixture, "leased", "last").await?;
+        let mut writer = fixture.pool.begin().await?;
+        anyhow::ensure!(
+            catalog_repository::lock_library_for_lifecycle_event_with_executor(
+                &mut *writer,
+                fixture.workspace_id,
+                fixture.library_id,
+            )
+            .await?
+        );
+        let mut worker = fixture.pool.acquire().await?;
+        let pid: i32 =
+            sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *worker).await?;
+        const FINISH: &str = "update ingest_job set queue_state = 'completed', completed_at = now()
+                              where id = $1 and queue_state = 'leased' returning id";
+        const PROJECTION: &str = "select readable_projection_version = source_truth_version
+                                  from catalog_library where id = $1";
+        let finish_last = async {
+            sqlx::query_scalar::<_, Uuid>(FINISH).bind(last.id).fetch_one(&mut *worker).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let finish_first = async {
+            wait_for_backend_lock(&fixture.pool, pid, "update ingest_job").await?;
+            sqlx::query_scalar::<_, Uuid>(FINISH).bind(first.id).fetch_one(&mut *writer).await?;
+            let current: Option<bool> = sqlx::query_scalar(PROJECTION)
+                .bind(fixture.library_id)
+                .fetch_one(&mut *writer)
+                .await?;
+            anyhow::ensure!(current.is_none(), "projection exposed before the last job committed");
+            writer.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(finish_last, finish_first)?;
+        let current: Option<bool> = sqlx::query_scalar(PROJECTION)
+            .bind(fixture.library_id)
+            .fetch_one(&fixture.pool)
+            .await?;
+        anyhow::ensure!(current == Some(true), "projection was not refreshed after both commits");
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
 async fn inline_attempt_lease_and_operation_transition_are_atomic() -> Result<()> {
     let fixture = IngestRepositoryFixture::create().await?;
 
@@ -470,12 +437,16 @@ async fn queue_lease_rechecks_job_library_after_parent_lock_wait() -> Result<()>
         .await?;
 
         let mut parent_lock = fixture.pool.begin().await?;
-        sqlx::query_scalar::<_, Uuid>("select id from catalog_library where id = $1 for update")
+        sqlx::query_scalar::<_, Uuid>("select id from catalog_library where id = $1 for share")
             .bind(fixture.library_id)
             .fetch_one(&mut *parent_lock)
             .await?;
 
-        let lease_pool = fixture.pool.clone();
+        let lease_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&fixture.temp_database.database_url)
+            .await?;
+        let pid = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&lease_pool).await?;
         let attempt = new_inline_attempt(job.id, "library-lock-race-token");
         let lease = tokio::spawn(async move {
             ingest_repository::create_ingest_attempt_for_queue_lease(
@@ -486,28 +457,7 @@ async fn queue_lease_rechecks_job_library_after_parent_lock_wait() -> Result<()>
             .await
         });
 
-        let mut observed_parent_lock_wait = false;
-        for _ in 0..200 {
-            let waiting: i64 = sqlx::query_scalar(
-                "select count(*)::bigint
-                 from pg_stat_activity
-                 where datname = current_database()
-                   and wait_event_type = 'Lock'
-                   and query like '%from catalog_library%'
-                   and query like '%for share%'",
-            )
-            .fetch_one(&fixture.pool)
-            .await?;
-            if waiting > 0 {
-                observed_parent_lock_wait = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        anyhow::ensure!(
-            observed_parent_lock_wait,
-            "queue lease did not reach the controlled parent-library lock wait"
-        );
+        wait_for_backend_lock(&fixture.pool, pid, "from catalog_library").await?;
 
         sqlx::query("update ingest_job set library_id = $2 where id = $1")
             .bind(job.id)

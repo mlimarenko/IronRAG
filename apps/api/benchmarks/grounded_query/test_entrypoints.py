@@ -94,6 +94,20 @@ class BenchmarkEntrypointTests(unittest.TestCase):
             self.assertEqual(benchmark.main(), 2)
             client.assert_not_called()
 
+    def test_bad_endpoint_authority_is_rejected_without_echoing_userinfo(self) -> None:
+        with (
+            mock.patch.object(benchmark.BenchmarkClient, "_new_session") as open_session,
+            self.assertRaises(ValueError) as rejected,
+        ):
+            benchmark.BenchmarkClient(
+                "https://test:marker@example.invalid\uff0fhost/v1", "test-session", "1" * 64
+            )
+        self.assertEqual(
+            str(rejected.exception), "benchmark base URL must be a canonical HTTPS /v1 endpoint"
+        )
+        self.assertTrue(rejected.exception.__suppress_context__)
+        open_session.assert_not_called()
+
     def test_make_missing_target_refuses_before_creating_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "not-created"

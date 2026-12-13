@@ -4,17 +4,41 @@ use uuid::Uuid;
 use super::identity::{content_request_identity, visibility_request_identity};
 use super::{
     AdmissionError, AdmissionFailpoint, AdmissionOutcome, ContentAdmissionBundle,
-    ContentAdmissionRequest, ContentAdmissionTarget, NewJob, NewMutation, NewOperation,
-    RevisionAdmission, check_failpoint, find_mutation_for_update, fingerprint, idempotency_scope,
-    insert_job, insert_mutation, insert_operation, load_job, load_operation_by_subject,
+    ContentAdmissionRequest, ContentAdmissionTarget, NewJob, NewMutation, RevisionAdmission,
+    begin_request_admission, check_failpoint, find_mutation_for_update, fingerprint,
+    idempotency_scope, insert_job, insert_mutation, load_job, load_operation_by_subject,
     lock_library,
 };
-use crate::domains::content::derive_document_role;
+use crate::domains::content::{DocumentHintBase, derive_document_role};
 use crate::infra::repositories::{
     catalog_repository, content_document_head_repository, content_document_repository,
     content_knowledge_projection_repository, content_mutation_repository,
-    content_revision_repository,
+    content_revision_repository, ingest_repository, ops_repository,
 };
+
+async fn insert_content_operation(
+    transaction: &mut Transaction<'_, Postgres>,
+    mutation: &content_mutation_repository::ContentMutationRow,
+    parent_async_operation_id: Option<Uuid>,
+) -> Result<ops_repository::OpsAsyncOperationRow, sqlx::Error> {
+    ops_repository::create_async_operation_with_transaction(
+        transaction,
+        &ops_repository::NewOpsAsyncOperation {
+            workspace_id: mutation.workspace_id,
+            library_id: Some(mutation.library_id),
+            operation_kind: "content_mutation",
+            surface_kind: &mutation.request_surface,
+            requested_by_principal_id: mutation.requested_by_principal_id,
+            status: "accepted",
+            subject_kind: "content_mutation",
+            subject_id: Some(mutation.id),
+            parent_async_operation_id,
+            completed_at: None,
+            failure_code: None,
+        },
+    )
+    .await
+}
 
 /// Admits a complete independent visibility bundle without claiming payload ownership.
 /// Replay returns the original item/floor and never clears a newer publication.
@@ -31,7 +55,7 @@ pub async fn admit_visibility_intent_with_failpoint(
     let identity = visibility_request_identity(request, &intent);
     let digest = fingerprint(&identity)?;
     let scope = idempotency_scope(request.workspace_id, request.requested_by_principal_id);
-    let mut transaction = postgres.begin().await?;
+    let mut transaction = begin_request_admission(postgres).await?;
     lock_library(&mut transaction, request.workspace_id, request.library_id).await?;
     // Compare immutable identity before taking any foreign mutation/document lock.
     let existing = find_mutation_for_update(
@@ -154,20 +178,7 @@ async fn create_visibility_effect(
     )
     .await?;
     check_failpoint(failpoint, AdmissionFailpoint::AfterMutation)?;
-    let operation = insert_operation(
-        transaction,
-        NewOperation {
-            workspace_id: request.workspace_id,
-            library_id: request.library_id,
-            operation_kind: "content_mutation",
-            surface_kind: &request.request_surface,
-            requested_by_principal_id: request.requested_by_principal_id,
-            subject_kind: "content_mutation",
-            subject_id: mutation.id,
-            parent_async_operation_id: None,
-        },
-    )
-    .await?;
+    let operation = insert_content_operation(transaction, &mutation, None).await?;
     check_failpoint(failpoint, AdmissionFailpoint::AfterAsyncOperation)?;
     let item =
         insert_mutation_item(transaction, mutation.id, request.document_id, None, None, "applied")
@@ -252,25 +263,53 @@ async fn lock_visibility_document(
     Ok(document)
 }
 
+/// Only the explicit pending-intent condition is part of the caller's request.
+#[derive(Clone, Copy)]
+pub(crate) enum AdmissionSource<'a> {
+    Direct,
+    StagedUpload(&'a [u8]),
+    Retry { observed_mutation_id: Uuid },
+    PendingIntent { operation_id: Uuid },
+}
+
+impl AdmissionSource<'_> {
+    fn pending_intent_operation_id(self) -> Option<Uuid> {
+        match self {
+            Self::PendingIntent { operation_id } => Some(operation_id),
+            Self::Direct | Self::StagedUpload(_) | Self::Retry { .. } => None,
+        }
+    }
+}
+
 pub async fn admit_content_with_failpoint(
     postgres: &sqlx::PgPool,
     request: &ContentAdmissionRequest,
     failpoint: Option<AdmissionFailpoint>,
 ) -> Result<AdmissionOutcome<ContentAdmissionBundle>, AdmissionError> {
-    let mut transaction = postgres.begin().await?;
-    let outcome = admit_content_in_transaction(&mut transaction, request, failpoint).await?;
+    admit_content_request(postgres, request, AdmissionSource::Direct, failpoint).await
+}
+
+pub(crate) async fn admit_content_request(
+    postgres: &sqlx::PgPool,
+    request: &ContentAdmissionRequest,
+    source: AdmissionSource<'_>,
+    failpoint: Option<AdmissionFailpoint>,
+) -> Result<AdmissionOutcome<ContentAdmissionBundle>, AdmissionError> {
+    if let AdmissionSource::StagedUpload(bytes) = source {
+        verify_staged_upload(request, bytes)?;
+    }
+    let mut transaction = begin_request_admission(postgres).await?;
+    let outcome =
+        admit_content_in_transaction(&mut transaction, request, source, failpoint).await?;
     transaction.commit().await?;
     Ok(outcome)
 }
 
-/// Only the guarded upload service calls this after persisting these actual bytes.
 /// JSON source metadata alone never authorizes completion of an unowned document.
-pub(crate) async fn admit_staged_upload_with_failpoint(
-    postgres: &sqlx::PgPool,
+fn verify_staged_upload(
     request: &ContentAdmissionRequest,
     bytes: &[u8],
-    failpoint: Option<AdmissionFailpoint>,
-) -> Result<AdmissionOutcome<ContentAdmissionBundle>, AdmissionError> {
+) -> Result<(), AdmissionError> {
     use sha2::{Digest as _, Sha256};
     let source = request
         .revision
@@ -283,28 +322,15 @@ pub(crate) async fn admit_staged_upload_with_failpoint(
     {
         return Err(AdmissionError::InvariantViolation("staged upload identity mismatch"));
     }
-    let mut transaction = postgres.begin().await?;
-    let outcome = admit_content_transaction(&mut transaction, request, failpoint, true).await?;
-    transaction.commit().await?;
-    Ok(outcome)
+    Ok(())
 }
 
-/// The canonical admission flow with commit ownership retained by its caller.
-/// Web capture locks the immutable parent in this transaction before admitting
-/// its independently owned page; it does not duplicate content writes.
+/// Web capture admits each page under the same transaction as its parent lock.
 pub(super) async fn admit_content_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     request: &ContentAdmissionRequest,
+    source: AdmissionSource<'_>,
     failpoint: Option<AdmissionFailpoint>,
-) -> Result<AdmissionOutcome<ContentAdmissionBundle>, AdmissionError> {
-    admit_content_transaction(transaction, request, failpoint, false).await
-}
-
-async fn admit_content_transaction(
-    transaction: &mut Transaction<'_, Postgres>,
-    request: &ContentAdmissionRequest,
-    failpoint: Option<AdmissionFailpoint>,
-    staged_upload: bool,
 ) -> Result<AdmissionOutcome<ContentAdmissionBundle>, AdmissionError> {
     let mut normalized = request.clone();
     if let Some(revision) = normalized.revision.as_mut() {
@@ -338,21 +364,32 @@ async fn admit_content_transaction(
         };
         return Err(AdmissionError::VisibilityBindingConflict { document_id });
     }
-    let mut request_identity = content_request_identity(request);
+    let mut request_identity =
+        content_request_identity(request, source.pending_intent_operation_id());
     if let Some(identity) = intent_identity.as_ref() {
         request_identity["sourceIdentity"] = identity["sourceIdentity"].clone();
         request_identity["materializationToken"] = identity["materializationToken"].clone();
     }
-    let request_fingerprint = fingerprint(&request_identity)?;
-
     if let Some(existing) = existing_owner {
+        // Neither request supplies a hint. A later edit to the same base must
+        // not change the identity of an already accepted operation.
+        if matches!(request.operation_kind.as_str(), "append" | "reprocess")
+            && let Some(hint) = existing
+                .request_identity
+                .as_ref()
+                .and_then(|identity| identity.pointer("/replacement/documentHint"))
+            && let Some(incoming) = request_identity.pointer_mut("/replacement/documentHint")
+        {
+            incoming.clone_from(hint);
+        }
         existing.verify_replay(&request_identity)?;
         let mutation = existing.into_row();
         let bundle = load_content_bundle(transaction, mutation).await?;
         return Ok(AdmissionOutcome::Replayed(bundle));
     }
 
-    if staged_upload {
+    let request_fingerprint = fingerprint(&request_identity)?;
+    if matches!(source, AdmissionSource::StagedUpload(_)) {
         reject_duplicate_staged_upload(transaction, request).await?;
     }
     let bundle = create_content_admission(
@@ -364,7 +401,7 @@ async fn admit_content_transaction(
             digest: &request_fingerprint,
             identity: &request_identity,
         },
-        staged_upload,
+        source,
     )
     .await?;
     check_failpoint(failpoint, AdmissionFailpoint::BeforeCommit)?;
@@ -379,10 +416,39 @@ async fn create_content_admission(
     request: &ContentAdmissionRequest,
     failpoint: Option<AdmissionFailpoint>,
     binding: AdmissionIdentity<'_>,
-    staged_upload: bool,
+    source: AdmissionSource<'_>,
 ) -> Result<ContentAdmissionBundle, AdmissionError> {
-    let document = create_or_lock_document(transaction, request, staged_upload).await?;
+    let document = create_or_lock_document(
+        transaction,
+        request,
+        matches!(source, AdmissionSource::StagedUpload(_)),
+    )
+    .await?;
     validate_current_payload_binding(transaction, request, document.id).await?;
+    if let AdmissionSource::PendingIntent { operation_id } = source {
+        validate_pending_intent_admission(transaction, request, &document, operation_id).await?;
+    }
+    // A replay never reaches this point. Cancellation must roll back with any
+    // later admission failure, including a lock timeout while queuing the job.
+    if let AdmissionSource::Retry { observed_mutation_id } = source {
+        let revision = request.revision.as_ref().filter(|revision| {
+            request.operation_kind == "reprocess" && revision.visibility_intent_id.is_none()
+        });
+        let base_revision_id = revision
+            .and_then(|revision| revision.base_revision_id)
+            .ok_or(AdmissionError::InvariantViolation("retry requires an unprotected base"))?;
+        ingest_repository::cancel_jobs_for_current_retry(
+            transaction,
+            ingest_repository::RetryMutationTarget {
+                workspace_id: request.workspace_id,
+                library_id: request.library_id,
+                document_id: document.id,
+                base_revision_id,
+                mutation_id: observed_mutation_id,
+            },
+        )
+        .await?;
+    }
     if request.operation_kind != "delete" {
         ensure_no_active_payload_mutation(transaction, document.id).await?;
     }
@@ -406,20 +472,8 @@ async fn create_content_admission(
 
     check_failpoint(failpoint, AdmissionFailpoint::AfterDocument)?;
 
-    let async_operation = insert_operation(
-        transaction,
-        NewOperation {
-            workspace_id: request.workspace_id,
-            library_id: request.library_id,
-            operation_kind: "content_mutation",
-            surface_kind: &request.request_surface,
-            requested_by_principal_id: request.requested_by_principal_id,
-            subject_kind: "content_mutation",
-            subject_id: mutation.id,
-            parent_async_operation_id: request.parent_async_operation_id,
-        },
-    )
-    .await?;
+    let async_operation =
+        insert_content_operation(transaction, &mutation, request.parent_async_operation_id).await?;
     check_failpoint(failpoint, AdmissionFailpoint::AfterAsyncOperation)?;
 
     let revision = match request.revision.as_ref() {
@@ -520,7 +574,7 @@ async fn queue_content_admission_payload(
 
 #[cfg(test)]
 fn content_fingerprint(request: &ContentAdmissionRequest) -> Result<String, AdmissionError> {
-    fingerprint(&content_request_identity(request))
+    fingerprint(&content_request_identity(request, None))
 }
 
 /// Locks the authenticated target before a replay lookup and reads binding only
@@ -597,6 +651,79 @@ async fn load_payload_intent_identity(
     Ok(Some(identity))
 }
 
+/// The document and head are locked. Check other libraries in a fresh
+/// READ COMMITTED snapshot after any concurrent insert of this key commits.
+async fn validate_pending_intent_admission(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &ContentAdmissionRequest,
+    document: &content_document_repository::ContentDocumentRow,
+    operation_id: Uuid,
+) -> Result<(), AdmissionError> {
+    let document_id = document.id;
+    let intent = request.revision.as_ref().and_then(|r| r.visibility_intent_id);
+    if request.operation_kind != "replace"
+        || intent.is_none()
+        || request.idempotency_key.as_deref().map(str::trim).is_none_or(str::is_empty)
+    {
+        return Err(AdmissionError::InvariantViolation(
+            "pending intent requires a bound replacement and idempotency key",
+        ));
+    }
+    content_document_repository::lock_external_key(
+        transaction,
+        document.workspace_id,
+        &document.external_key,
+    )
+    .await?;
+    content_document_repository::lock_snapshot_publication(
+        transaction,
+        document.workspace_id,
+        content_document_repository::SnapshotPublication::CheckSingleCopy,
+    )
+    .await?;
+    let pending: bool = sqlx::query_scalar(
+        "select exists (
+             select 1 from content_document_head h
+             join knowledge_document k on k.document_id = h.document_id
+             join content_mutation_item i on i.id = h.visibility_intent_id and i.document_id = h.document_id
+             join content_mutation m on m.id = i.mutation_id
+             join ops_async_operation o on o.subject_kind = 'content_mutation' and o.subject_id = m.id
+             where h.visibility_intent_id = $1 and h.document_id = $2
+               and h.active_revision_id is null and h.readable_revision_id is null
+               and k.active_revision_id is null and k.readable_revision_id is null
+               and k.workspace_id = $3 and k.library_id = $4 and k.external_key = $7
+               and k.document_state = 'active' and k.deleted_at is null
+               and i.visibility_intent_id is null
+               and not exists (select 1 from content_mutation_item other
+                               where other.mutation_id = m.id and other.id <> i.id)
+               and not exists (select 1 from ingest_job j where j.mutation_id = m.id)
+               and m.requested_by_principal_id = $5 and o.requested_by_principal_id = $5
+               and o.id = $6 and o.operation_kind = 'content_mutation'
+               and o.status = 'ready' and o.completed_at is not null
+               and o.workspace_id = $3 and o.library_id = $4
+               and not exists (
+                   select 1 from content_document d
+                   where d.workspace_id = $3 and d.external_key = $7 and d.id <> $2
+                     and d.document_state = 'active' and d.deleted_at is null
+               )
+             for share of k, i, m, o
+         )",
+    )
+    .bind(intent)
+    .bind(document_id)
+    .bind(request.workspace_id)
+    .bind(request.library_id)
+    .bind(request.requested_by_principal_id)
+    .bind(operation_id)
+    .bind(&document.external_key)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if !pending {
+        return Err(AdmissionError::VisibilityBindingConflict { document_id });
+    }
+    Ok(())
+}
+
 pub(crate) fn unbound_visibility_intent_required(
     current: Option<Uuid>,
     bound: Option<Uuid>,
@@ -645,16 +772,89 @@ async fn validate_current_payload_binding(
         }
     }
     if let Some(base_id) = revision.base_revision_id {
-        let base_is_current: bool = sqlx::query_scalar(
-            "select exists(select 1 from content_current_revision where document_id=$1 and revision_id=$2)",
-        ).bind(document_id).bind(base_id).fetch_one(&mut **transaction).await?;
-        if !base_is_current {
+        let base = readable_hint_base(transaction, document_id).await?;
+        if !base.is_some_and(|base| {
+            base.revision_id == base_id
+                && (current.is_some() || base.document_hint == revision.replacement.document_hint)
+        }) {
             return Err(AdmissionError::VisibilityBindingConflict { document_id });
         }
     }
     if request.operation_kind == "append" && revision.base_revision_id.is_none() {
         return Err(AdmissionError::VisibilityBindingConflict { document_id });
     }
+    Ok(())
+}
+
+async fn readable_hint_base(
+    transaction: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+) -> Result<Option<DocumentHintBase>, sqlx::Error> {
+    let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
+        "select r.id, r.document_hint from content_current_revision c
+         join content_revision r on r.id = c.revision_id where c.document_id = $1",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    Ok(row.map(|(revision_id, document_hint)| DocumentHintBase { revision_id, document_hint }))
+}
+
+pub(crate) async fn update_document_hint(
+    postgres: &sqlx::PgPool,
+    document_id: Uuid,
+    revision_id: Uuid,
+    base: Option<&DocumentHintBase>,
+    hint: Option<&str>,
+) -> Result<(), AdmissionError> {
+    let mut tx = begin_request_admission(postgres).await?;
+    let (workspace_id, library_id): (Uuid, Uuid) =
+        sqlx::query_as("select workspace_id, library_id from content_document where id = $1")
+            .bind(document_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(AdmissionError::TargetDocumentNotFound { document_id })?;
+    lock_library(&mut tx, workspace_id, library_id).await?;
+    let head = content_document_head_repository::get_document_head_for_update_with_executor(
+        &mut *tx,
+        document_id,
+    )
+    .await?
+    .ok_or(AdmissionError::TargetDocumentHeadIntegrity { document_id })?;
+    if head.visibility_intent_id.is_some() {
+        return Err(AdmissionError::VisibilityIntentRequired { document_id });
+    }
+    if head.readable_revision_id != Some(revision_id) {
+        return Err(AdmissionError::VisibilityBindingConflict { document_id });
+    }
+    ensure_no_active_payload_mutation(&mut tx, document_id).await?;
+    let current = readable_hint_base(&mut tx, document_id)
+        .await?
+        .ok_or(AdmissionError::DocumentProjectionUnavailable)?;
+    if base.is_some_and(|expected| expected != &current) {
+        return Err(AdmissionError::VisibilityBindingConflict { document_id });
+    }
+    for update in [
+        "update content_revision set document_hint=$1
+         where id=$2 and document_id=$3 and workspace_id=$4 and library_id=$5",
+        "update knowledge_revision set document_hint=$1
+         where revision_id=$2 and document_id=$3 and workspace_id=$4 and library_id=$5",
+    ] {
+        let result = sqlx::query(update)
+            .bind(hint)
+            .bind(revision_id)
+            .bind(document_id)
+            .bind(workspace_id)
+            .bind(library_id)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() != 1 {
+            return Err(AdmissionError::DocumentProjectionUnavailable);
+        }
+    }
+    catalog_repository::touch_library_source_truth_version_with_executor(&mut *tx, library_id)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -764,6 +964,17 @@ async fn complete_unowned_document(
     {
         return Err(refused());
     }
+    // Adoption alone must exclude new references while checking for owners.
+    // An uncommitted reference makes that check inconclusive.
+    sqlx::query_scalar::<_, Uuid>(
+        "select d.id from content_document d
+         join content_revision r on r.document_id = d.id
+         where d.id = $1 for update of d, r skip locked",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or_else(refused)?;
     let replacement = &source.replacement;
     // All persisted source identity must agree; absent historical optional metadata
     // is not invented. Dependencies/owners are exclusion criteria, not repair targets.
@@ -881,8 +1092,8 @@ async fn create_or_lock_document(
             // existing-document lookup below, run on this same transaction
             // after a unique-violation, needs the abort cleared first.
             sqlx::query("SAVEPOINT document_insert").execute(&mut **transaction).await?;
-            let document = match content_document_repository::create_document_with_executor(
-                &mut **transaction,
+            let document = match content_document_repository::create_document_in_transaction(
+                transaction,
                 &content_document_repository::NewContentDocument {
                     workspace_id: request.workspace_id,
                     library_id: request.library_id,
@@ -1209,7 +1420,7 @@ async fn load_content_bundle(
                         parent_revision_id, content_source_kind::text as content_source_kind,
                         checksum, mime_type, byte_size, title, language_code, source_uri,
                         document_hint, storage_key, created_by_principal_id, created_at
-                 from content_revision where id = $1 for update",
+                 from content_revision where id = $1 for share",
             )
             .bind(revision_id)
             .fetch_optional(&mut **transaction)
@@ -1312,7 +1523,7 @@ mod tests {
             [request.target.clone(), ContentAdmissionTarget::Existing { document_id: Uuid::max() }]
         {
             request.target = target;
-            let identity = content_request_identity(&request);
+            let identity = content_request_identity(&request, None);
             let target = match &request.target {
                 ContentAdmissionTarget::New { external_key, file_name, parent_external_key } => {
                     serde_json::json!({
@@ -1443,7 +1654,7 @@ mod tests {
 
     #[test]
     fn content_identity_contains_no_retired_visibility_authority() {
-        let identity = content_request_identity(&new_request());
+        let identity = content_request_identity(&new_request(), None);
         assert!(identity.get("visibilityPolicy").is_none());
         assert!(identity.get("visibility_policy").is_none());
         assert!(identity["revision"].get("visibilityIntentId").is_some());

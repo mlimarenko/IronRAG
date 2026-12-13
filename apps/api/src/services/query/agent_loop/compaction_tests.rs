@@ -261,6 +261,7 @@ fn compact_grounded_source_attribution_survives_model_budget() {
             response_classification: SemanticResponseClassification::FactualAnswer,
             missing_caveats: Vec::new(),
             units: vec![SemanticUnitVerdict {
+                word_count_claims: Vec::new(),
                 unit_id: unit_id.clone(),
                 support: SemanticClaimSupport::Supported,
                 asserts_document_absence: false,

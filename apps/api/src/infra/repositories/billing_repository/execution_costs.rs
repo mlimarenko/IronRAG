@@ -114,7 +114,7 @@ pub async fn get_execution_cost_read_snapshot<'e>(
             library_id: required_snapshot_field(row.library_id, "library_id")?,
             knowledge_document_id: row.knowledge_document_id,
             total_cost: required_snapshot_field(row.total_cost, "total_cost")?,
-            currency_code: required_snapshot_field(row.currency_code, "currency_code")?,
+            currency_code: row.currency_code,
             provider_call_count: required_snapshot_field(
                 row.provider_call_count,
                 "provider_call_count",
@@ -170,27 +170,46 @@ pub async fn list_execution_costs_by_execution_ids(
     .await
 }
 
-pub async fn list_execution_cost_rollups<'e>(
+/// One row per call, even without usage. Source vision ($1) needs both counters;
+/// search embeddings ($2) need input. A zero cache counter consumes no tariff.
+pub(crate) const PROVIDER_CALL_BILLING_SQL: &str = "
+    cross join lateral (
+        select min(charge.currency_code) as currency_code,
+               max(charge.currency_code) as max_currency_code,
+               sum(charge.total_price) as charged_total,
+               bpc.call_state = 'completed'
+               and count(charge.id) > 0
+               and bool_and(charge.id is not null or usage.quantity = 0)
+               and (bpc.call_kind not in ($1, $2) or bool_or(usage.usage_kind = 'prompt_tokens'))
+               and (bpc.call_kind <> $1 or bool_or(usage.usage_kind = 'completion_tokens'))
+                   as fully_priced
+        from billing_usage usage
+        left join billing_confirmed_charge charge on charge.usage_id = usage.id
+        where usage.provider_call_id = bpc.id
+    ) charges";
+
+pub async fn execution_cost_rollup<'e>(
     executor: impl Executor<'e, Database = Postgres>,
     owning_execution_kind: &str,
     owning_execution_id: Uuid,
-) -> Result<Vec<BillingExecutionCostRollupRow>, sqlx::Error> {
-    sqlx::query_as::<_, BillingExecutionCostRollupRow>(
+) -> Result<BillingExecutionCostRollupRow, sqlx::Error> {
+    sqlx::query_as::<_, BillingExecutionCostRollupRow>(sqlx::AssertSqlSafe(format!(
         "select
-            bc.currency_code,
-            sum(bc.total_price) as total_cost,
-            count(distinct bpc.id)::bigint as provider_call_count
-         from billing_charge bc
-         join billing_usage bu on bu.id = bc.usage_id
-         join billing_provider_call bpc on bpc.id = bu.provider_call_id
-         where bpc.owning_execution_kind = $1::billing_owning_execution_kind
-           and bpc.owning_execution_id = $2
-         group by bc.currency_code
-         order by bc.currency_code asc",
-    )
+            min(charges.currency_code) as currency_code,
+            min(charges.currency_code) is distinct from max(charges.max_currency_code) as mixed_currency,
+            coalesce(sum(charges.charged_total), 0) as total_cost,
+            count(*) filter (where bpc.call_state = 'completed') as provider_call_count,
+            count(*) filter (where not charges.fully_priced) as unpriced_provider_call_count
+         from billing_provider_call bpc
+         {PROVIDER_CALL_BILLING_SQL}
+         where bpc.owning_execution_kind = $3::billing_owning_execution_kind
+           and bpc.owning_execution_id = $4"
+    )))
+    .bind(crate::domains::billing::MCP_SOURCE_IMAGE_DESCRIPTION_CALL_KIND)
+    .bind(crate::domains::billing::KNOWLEDGE_SEARCH_EMBEDDING_CALL_KIND)
     .bind(owning_execution_kind)
     .bind(owning_execution_id)
-    .fetch_all(executor)
+    .fetch_one(executor)
     .await
 }
 

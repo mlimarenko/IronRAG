@@ -348,9 +348,9 @@ mod chunk_input_tests {
     use super::*;
 
     #[test]
-    fn ambiguous_source_mapping_is_terminal_not_a_provider_retry() {
+    fn unmapped_source_is_terminal_not_a_provider_retry() {
         let error = anyhow::Error::new(ContentServiceError::Internal(
-            StructuredChunkingError::AmbiguousSplit { chunk_index: 3 }.into(),
+            StructuredChunkingError::UnmappedSource { block_id: Uuid::now_v7() }.into(),
         ))
         .context("prepare revision");
         let failure = classify_content_ingest_failure(&error);
@@ -443,6 +443,21 @@ impl ContentExtractionError {
             failure_code: "stored_source_unavailable".to_string(),
             failure_disposition: OpsFailureDisposition::OperationalTerminal,
             message: format!("failed to read stored source {storage_ref}: {error}"),
+        }
+    }
+
+    /// A visibility-bound revision could not produce verified saved bytes: its
+    /// storage reference was absent, the blob was unavailable, or its length or
+    /// digest disagreed with the persisted admission. The raw storage detail is
+    /// never copied into the operator-facing message.
+    pub(super) fn stored_source_unavailable(revision_id: Uuid) -> Self {
+        Self {
+            provider_call_id: None,
+            failure_code: "stored_source_unavailable".to_string(),
+            failure_disposition: OpsFailureDisposition::OperationalTerminal,
+            message: format!(
+                "revision {revision_id} has no verified saved source bytes for its visibility-bound admission"
+            ),
         }
     }
 

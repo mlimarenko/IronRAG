@@ -37,6 +37,7 @@ fn management_projection_debug_redacts_remote_urls_and_errors() {
         target_url: "https://example.invalid/?token=subscription-secret".to_string(),
         event_types: vec!["revision.ready".to_string()],
         active: true,
+        delete_requested_at: None,
         created_at: now,
         updated_at: now,
     };

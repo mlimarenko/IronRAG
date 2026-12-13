@@ -340,27 +340,12 @@ fn grounded_answer_contextual_top_k_floor_matches_ui_agent_tool_default() {
 }
 
 #[test]
-fn grounded_answer_descriptor_is_bounded_and_preserves_agent_policy_signals() {
+fn grounded_answer_descriptor_uses_the_shared_policy_description() {
     let descriptor = descriptor("grounded_answer").expect("descriptor");
-    assert!(
-        descriptor.description.len()
-            <= crate::services::mcp::agent_policy::GROUNDED_ANSWER_DESCRIPTION_MAX_BYTES
+    assert_eq!(
+        descriptor.description,
+        crate::services::mcp::agent_policy::GROUNDED_ANSWER_TOOL_DESCRIPTION
     );
-    for signal in [
-        crate::services::mcp::agent_policy::AGENT_POLICY_VERSION,
-        "exact current user question",
-        "built-in UI dispatches it",
-        "responseProfile=compact",
-        "maxReferences<=8",
-        "finalAnswerReady=true",
-        "one exact-query repair",
-        "repairPolicy",
-        "maxAdditionalGroundedAnswerCalls",
-        "clarification.required=true",
-        "mustPreserveSpans",
-    ] {
-        assert!(descriptor.description.contains(signal), "missing descriptor signal: {signal}");
-    }
 }
 
 #[test]
@@ -705,6 +690,7 @@ fn must_preserve_spans_requires_authorized_cited_source_match_and_question_relev
         },
     ];
     detail.semantic_verification = Some(SemanticVerificationReport {
+        word_counts: Vec::new(),
         protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
         question_sha256: "a".repeat(64),
         checked_answer_sha256: "b".repeat(64),
@@ -735,6 +721,7 @@ fn must_preserve_spans_requires_authorized_cited_source_match_and_question_relev
                 missing_caveats: Vec::new(),
                 response_classification: SemanticResponseClassification::FactualAnswer,
                 units: vec![SemanticUnitVerdict {
+                    word_count_claims: Vec::new(),
                     unit_id: "u1".to_string(),
                     support: SemanticClaimSupport::Supported,
                     asserts_document_absence: false,
@@ -1108,6 +1095,7 @@ fn semantic_full_and_compact_keep_aggregate_outcome_and_checked_visible_identity
                 .iter()
                 .enumerate()
                 .map(|(index, unit)| SemanticUnitVerdict {
+                    word_count_claims: Vec::new(),
                     unit_id: unit.unit_id.clone(),
                     support: if index == 9 {
                         SemanticClaimSupport::Contradicted
@@ -1608,6 +1596,7 @@ fn omitted_limitation_stays_non_ready_and_never_leaks_source_into_preserve_spans
             related_fact_id: None,
         }];
     detail.semantic_verification = Some(SemanticVerificationReport {
+        word_counts: Vec::new(),
         protocol_version: SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
         question_sha256: "5".repeat(64),
         checked_answer_sha256: "6".repeat(64),
@@ -1641,6 +1630,7 @@ fn omitted_limitation_stays_non_ready_and_never_leaks_source_into_preserve_spans
                 missing_caveats: Vec::new(),
                 response_classification: SemanticResponseClassification::FactualAnswer,
                 units: vec![SemanticUnitVerdict {
+                    word_count_claims: Vec::new(),
                     unit_id: "u1".to_string(),
                     support: SemanticClaimSupport::Supported,
                     asserts_document_absence: false,
@@ -1821,6 +1811,7 @@ fn sample_execution_detail(ids: ExecutionDetailIds) -> AssistantExecutionDetail 
                 href: "urn:synthetic:contract".to_string(),
             }),
         }],
+        document_window_references: Vec::new(),
         technical_fact_references: vec![AssistantTechnicalFactReference {
             execution_id,
             fact_id,

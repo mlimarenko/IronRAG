@@ -1,4 +1,382 @@
 use super::*;
+use crate::infra::repositories::query_repository;
+use crate::mcp_types::{McpWordCountResponse, McpWordCountWitness};
+use ironrag_contracts::assistant::semantic_verification::WordCountDocument;
+use std::collections::BTreeSet;
+
+/// Canonical private identity of one count scope: the exact authenticated
+/// principal plus the canonical MCP authorized-document scope for one library.
+/// This is the only calculation used to record a portal binding and to decide
+/// whether a stored count may still be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CountScopeBinding {
+    principal_id: Uuid,
+    scope_digest: String,
+}
+
+fn word_count_scope_digest(ids: Option<&[Uuid]>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    match ids {
+        None => hash.update([0]),
+        Some(ids) => {
+            hash.update([1]);
+            let mut ids = ids.to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            for id in ids {
+                hash.update(id.as_bytes());
+            }
+        }
+    }
+    hex::encode(hash.finalize())
+}
+
+fn count_scope_binding(
+    auth: &AuthContext,
+    workspace_id: Uuid,
+    library_id: Uuid,
+) -> CountScopeBinding {
+    let ids = super::super::catalog::document_inventory_scope(auth, workspace_id, library_id);
+    CountScopeBinding {
+        principal_id: auth.principal_id,
+        scope_digest: word_count_scope_digest(ids.as_deref()),
+    }
+}
+
+/// Compare a stored count scope against the caller's current exact authority.
+/// A principal that still holds `query_run` but lost document/library read
+/// access must not match, even when the stored digest was computed over an
+/// empty granted-document set.
+fn current_count_scope_matches(
+    auth: &AuthContext,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    principal_id: Uuid,
+    scope_digest: &str,
+) -> bool {
+    auth.has_document_or_library_read_scope_for_library(
+        workspace_id,
+        library_id,
+        POLICY_MCP_MEMORY_READ,
+    ) && {
+        let current = count_scope_binding(auth, workspace_id, library_id);
+        current.principal_id == principal_id && current.scope_digest == scope_digest
+    }
+}
+
+async fn execution_count_scopes(
+    state: &AppState,
+    execution_ids: &[Uuid],
+) -> Result<Vec<query_repository::QueryExecutionCountScopeRow>, ApiError> {
+    query_repository::list_execution_count_scopes(&state.persistence.postgres, execution_ids)
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "count scope binding lookup failed"))
+}
+
+/// Prior count-derived prose cannot enter a new execution's unbound transcript.
+pub(crate) async fn non_replayable_count_execution_ids(
+    state: &AppState,
+    execution_ids: &[Uuid],
+) -> Result<BTreeSet<Uuid>, ApiError> {
+    excluded_count_execution_ids(state, execution_ids, |_| false).await
+}
+
+/// One batch for an execution detail or a complete session, including bindings
+/// inherited at child execution creation.
+pub(crate) async fn hidden_count_execution_ids(
+    auth: &AuthContext,
+    state: &AppState,
+    execution_ids: &[Uuid],
+) -> Result<BTreeSet<Uuid>, ApiError> {
+    excluded_count_execution_ids(state, execution_ids, |scope| {
+        scope.principal_id.zip(scope.scope_digest.as_deref()).is_some_and(
+            |(principal_id, digest)| {
+                current_count_scope_matches(
+                    auth,
+                    scope.workspace_id,
+                    scope.library_id,
+                    principal_id,
+                    digest,
+                )
+            },
+        )
+    })
+    .await
+}
+
+async fn excluded_count_execution_ids(
+    state: &AppState,
+    execution_ids: &[Uuid],
+    allow_bound: impl Fn(&query_repository::QueryExecutionCountScopeRow) -> bool,
+) -> Result<BTreeSet<Uuid>, ApiError> {
+    // A concurrent retention delete must not make already-read content unbound.
+    let mut excluded = execution_ids.iter().copied().collect::<BTreeSet<_>>();
+    for scope in execution_count_scopes(state, execution_ids).await? {
+        if (scope.principal_id.is_none() && scope.scope_digest.is_none()) || allow_bound(&scope) {
+            excluded.remove(&scope.execution_id);
+        }
+    }
+    Ok(excluded)
+}
+
+pub(crate) async fn execution_count_scope_is_visible(
+    auth: &AuthContext,
+    state: &AppState,
+    execution_id: Uuid,
+) -> Result<bool, ApiError> {
+    Ok(hidden_count_execution_ids(auth, state, &[execution_id]).await?.is_empty())
+}
+
+async fn record_execution_count_scope_binding(
+    state: &AppState,
+    execution_id: Uuid,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    binding: &CountScopeBinding,
+) -> Result<(), ApiError> {
+    use query_repository::CountScopeBindingWriteOutcome;
+    match query_repository::record_execution_count_scope_binding(
+        &state.persistence.postgres,
+        execution_id,
+        workspace_id,
+        library_id,
+        binding.principal_id,
+        &binding.scope_digest,
+    )
+    .await
+    .map_err(|error| ApiError::internal_with_log(error, "count scope binding failed"))?
+    {
+        CountScopeBindingWriteOutcome::Recorded | CountScopeBindingWriteOutcome::Unchanged => {
+            Ok(())
+        }
+        CountScopeBindingWriteOutcome::Conflict => Err(ApiError::Conflict(
+            "count scope changed during this execution; discard the count and retry the turn"
+                .to_string(),
+        )),
+        CountScopeBindingWriteOutcome::Missing => Err(ApiError::Unauthorized),
+    }
+}
+
+#[cfg(test)]
+mod word_count_scope_tests {
+    use super::*;
+
+    fn auth_with_document_read(
+        principal_id: Uuid,
+        workspace_id: Uuid,
+        library_id: Uuid,
+        document_id: Uuid,
+    ) -> AuthContext {
+        AuthContext {
+            token_id: Uuid::from_u128(10),
+            principal_id,
+            parent_principal_id: None,
+            workspace_id: Some(workspace_id),
+            token_kind: crate::interfaces::http::auth::AuthTokenKind::Principal(
+                crate::domains::iam::PrincipalKind::ApiToken,
+            ),
+            scopes: vec!["document_read".to_string()],
+            grants: vec![crate::interfaces::http::auth::AuthGrant {
+                id: Uuid::from_u128(11),
+                resource_kind: "document".to_string(),
+                resource_id: document_id,
+                permission_kind: "document_read".to_string(),
+                workspace_id: Some(workspace_id),
+                library_id: Some(library_id),
+                document_id: Some(document_id),
+            }],
+            workspace_memberships: Vec::new(),
+            visible_workspace_ids: std::collections::BTreeSet::new(),
+            is_system_admin: false,
+            system_role: None,
+        }
+    }
+
+    #[test]
+    fn count_scope_match_requires_exact_principal_and_current_document_scope() {
+        let workspace_id = Uuid::from_u128(1);
+        let library_id = Uuid::from_u128(2);
+        let document_id = Uuid::from_u128(3);
+        let principal_id = Uuid::from_u128(4);
+        let auth = auth_with_document_read(principal_id, workspace_id, library_id, document_id);
+        let binding = count_scope_binding(&auth, workspace_id, library_id);
+
+        assert!(current_count_scope_matches(
+            &auth,
+            workspace_id,
+            library_id,
+            binding.principal_id,
+            &binding.scope_digest,
+        ));
+        assert!(!current_count_scope_matches(
+            &auth,
+            workspace_id,
+            library_id,
+            Uuid::from_u128(9),
+            &binding.scope_digest,
+        ));
+
+        let mut revoked = auth;
+        revoked.grants.clear();
+        revoked.scopes.clear();
+        revoked.scopes.push("query_run".to_string());
+        revoked.grants.push(crate::interfaces::http::auth::AuthGrant {
+            id: Uuid::from_u128(12),
+            resource_kind: "library".to_string(),
+            resource_id: library_id,
+            permission_kind: "query_run".to_string(),
+            workspace_id: Some(workspace_id),
+            library_id: Some(library_id),
+            document_id: None,
+        });
+        assert!(!current_count_scope_matches(
+            &revoked,
+            workspace_id,
+            library_id,
+            binding.principal_id,
+            &binding.scope_digest,
+        ));
+    }
+
+    #[test]
+    fn grant_scope_witness_distinguishes_scope_and_ignores_order() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        assert_ne!(word_count_scope_digest(None), word_count_scope_digest(Some(&[])));
+        assert_ne!(word_count_scope_digest(Some(&[a])), word_count_scope_digest(Some(&[a, b])));
+        assert_eq!(
+            word_count_scope_digest(Some(&[a, b])),
+            word_count_scope_digest(Some(&[b, a, a]))
+        );
+    }
+}
+
+pub(crate) async fn count_word_occurrences(
+    auth: &AuthContext,
+    state: &AppState,
+    library_ref: &str,
+    word: &crate::infra::repositories::content_document_list_repository::ExactWord,
+    portal_query_execution_id: Option<Uuid>,
+) -> Result<McpWordCountResponse, ApiError> {
+    use crate::infra::repositories::content_document_list_repository::count_exact_word;
+
+    auth.require_any_scope(POLICY_MCP_MEMORY_READ)?;
+    let library =
+        super::super::catalog::load_library_for_document_inventory(auth, state, library_ref)
+            .await?;
+    let ids =
+        super::super::catalog::document_inventory_scope(auth, library.workspace_id, library.id);
+    if ids.as_ref().is_some_and(|ids| ids.len() > 10_000) {
+        return Err(ApiError::knowledge_not_ready("authorized document scope exceeds count limit"));
+    }
+    let result = count_exact_word(
+        &state.persistence.postgres,
+        library.workspace_id,
+        library.id,
+        ids.as_deref(),
+        word,
+    )
+    .await
+    .map_err(|error| match error {
+        sqlx::Error::RowNotFound => {
+            ApiError::knowledge_not_ready("library is inactive or deleting")
+        }
+        error => ApiError::internal_with_log(error, "word count failed"),
+    })?;
+    // The private binding is recorded before the payload can become model
+    // input or durable transcript. This runs for complete and partial counts
+    // alike; a direct MCP session has no portal execution to bind.
+    if let Some(execution_id) = portal_query_execution_id {
+        record_execution_count_scope_binding(
+            state,
+            execution_id,
+            library.workspace_id,
+            library.id,
+            &count_scope_binding(auth, library.workspace_id, library.id),
+        )
+        .await?;
+    }
+    Ok(McpWordCountResponse {
+        library: library_ref.to_owned(),
+        word: word.literal().to_owned(),
+        complete: result.incomplete_documents == 0,
+        total: result.total,
+        countable_documents: result.countable_documents,
+        incomplete_documents: result.incomplete_documents,
+        document_grants_only: ids.is_some(),
+        evidence: result
+            .evidence
+            .into_iter()
+            .map(|item| WordCountDocument {
+                document_id: item.document_id,
+                revision_id: item.revision_id,
+                document_title: item.document_title,
+                title_unique_in_scope: item.title_unique_in_scope,
+                count: item.count,
+            })
+            .collect(),
+        evidence_truncated: result.evidence_truncated,
+        witness: result.snapshot_digest.map(|snapshot_digest| McpWordCountWitness {
+            principal_id: auth.principal_id,
+            workspace_id: library.workspace_id,
+            library_id: library.id,
+            word: word.literal().to_owned(),
+            scope_digest: word_count_scope_digest(ids.as_deref()),
+            snapshot_digest,
+            source_truth_version: result.source_truth_version,
+        }),
+    })
+}
+
+/// Reauthorize and compare the entire active scope and current readable text.
+/// Equality relies on SHA-256 collision resistance and the original witness
+/// being retained unmodified by the trusted caller. The caller must supply a
+/// freshly authenticated context: grants are resolved before the SQL snapshot
+/// and are not locked with it. Equality proves the document snapshot at that
+/// query, not an absence of intervening changes or a lock.
+pub(crate) async fn word_count_witness_is_current(
+    auth: &AuthContext,
+    state: &AppState,
+    library_ref: &str,
+    observation: &McpWordCountResponse,
+) -> Result<bool, ApiError> {
+    let (Some(witness), Some(total)) = (&observation.witness, observation.exact_total()) else {
+        return Ok(false);
+    };
+    let word = crate::infra::repositories::content_document_list_repository::ExactWord::parse(
+        &witness.word,
+    )
+    .map_err(ApiError::invalid_mcp_tool_call)?;
+    let current = count_word_occurrences(auth, state, library_ref, &word, None).await?;
+    Ok(current.witness.as_ref() == Some(witness)
+        && current.exact_total() == Some(total)
+        && current.countable_documents == observation.countable_documents
+        && current.document_grants_only == observation.document_grants_only
+        && current.evidence.starts_with(&observation.evidence))
+}
+
+pub(crate) fn word_count_scope_matches(
+    auth: &AuthContext,
+    observation: &McpWordCountResponse,
+) -> bool {
+    let Some(witness) = &observation.witness else {
+        return false;
+    };
+    current_count_scope_matches(
+        auth,
+        witness.workspace_id,
+        witness.library_id,
+        witness.principal_id,
+        &witness.scope_digest,
+    ) && observation.document_grants_only
+        == super::super::catalog::document_inventory_scope(
+            auth,
+            witness.workspace_id,
+            witness.library_id,
+        )
+        .is_some()
+}
 
 pub(crate) async fn authorize_library_for_mcp(
     auth: &AuthContext,

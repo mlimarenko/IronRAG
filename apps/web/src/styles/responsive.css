@@ -1,12 +1,6 @@
 @media (max-width: 1100px) {
-  .command-trigger {
-    width: 180px;
-  }
   .metric-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .user-chip strong {
-    display: none;
   }
 }
 
@@ -25,59 +19,34 @@
   .topbar .mobile-menu {
     display: inline-flex;
   }
-  .mobile-overlay {
-    display: block;
-    position: fixed;
-    inset: 0;
-    padding: 0;
-    border: 0;
-    background: rgba(5, 7, 8, 0.55);
-    cursor: pointer;
-    z-index: 40;
-  }
   .mobile-drawer {
     display: flex;
-    position: fixed;
-    z-index: 50;
     inset: 0 auto 0 0;
-    width: min(256px, 86vw);
+    inline-size: min(256px, 86vw);
     background: var(--sidebar);
     color: var(--sidebar-text);
     border-right: 1px solid var(--border);
+    box-shadow: none;
     flex-direction: column;
   }
-  .mobile-drawer > .button {
-    position: absolute;
-    right: 8px;
-    top: 8px;
-    z-index: 2;
-    color: var(--sidebar-text);
-  }
-  .mobile-drawer .sidebar-brand {
-    padding-right: 56px;
-  }
-  .mobile-drawer .sidebar-footer {
-    display: none;
+  .mobile-drawer .primary-nav a {
+    min-height: 44px;
   }
   .topbar {
     padding: 0 12px;
     gap: 6px;
   }
+  .topbar :is(.mobile-menu, .account-trigger),
+  .modal-heading > .pui-button {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+    padding: 4px;
+  }
   .context-switcher {
     min-width: 0;
     flex: 1;
-    max-width: none;
     gap: 6px;
     padding: 6px;
-  }
-  .command-trigger {
-    display: none;
-  }
-  .topbar-actions {
-    margin-left: auto;
-  }
-  .user-chip {
-    padding: 2px;
   }
   .degraded-banner {
     justify-content: flex-start;
@@ -88,20 +57,24 @@
   }
   .page-header {
     flex-direction: column;
-    margin-bottom: 20px;
+    gap: 12px;
+    margin-bottom: 16px;
   }
   .page-header h1 {
-    font-size: 1.5rem;
+    font-size: clamp(1.25rem, 8vw, 1.5rem);
   }
   .page-header__actions {
     width: 100%;
   }
-  .page-header__actions .button {
-    flex: 1;
+  .page-header__actions .pui-button {
+    flex: 1 1 auto;
+  }
+  .page-header__actions .pui-button,
+  .state-card .pui-button {
+    min-block-size: max(44px, var(--button-target));
   }
   .metric-grid,
   .field-grid,
-  .webhook-grid,
   .inspector-facts {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -154,8 +127,7 @@
   .metric-card {
     min-height: 105px;
   }
-  .context-switcher .context-kicker,
-  .context-divider {
+  .context-switcher .context-kicker {
     display: none;
   }
   .context-switcher strong {

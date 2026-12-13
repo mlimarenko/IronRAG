@@ -26,6 +26,28 @@ export function createPendingAssistantMessage(now: number): AssistantMessage {
     content: '',
     timestamp: new Date(now).toISOString(),
     pending: true,
+    stopwatchStartMs: performance.now(),
+  }
+}
+
+export function projectTurnElapsed(
+  elapsedMs: number | undefined,
+  stopwatchStartMs: number | undefined,
+  atMs: number,
+): number {
+  return Math.max(0, elapsedMs ?? 0, atMs - (stopwatchStartMs ?? atMs))
+}
+
+// A faster server clock can move the display origin earlier, never later.
+export function advanceTurnElapsed(
+  message: AssistantMessage,
+  reportedMs: number,
+  observedAtMs: number,
+): Pick<AssistantMessage, 'elapsedMs' | 'stopwatchStartMs'> {
+  const elapsedMs = Math.max(message.elapsedMs ?? 0, reportedMs)
+  return {
+    elapsedMs,
+    stopwatchStartMs: Math.min(message.stopwatchStartMs ?? observedAtMs, observedAtMs - elapsedMs),
   }
 }
 
@@ -162,6 +184,7 @@ export function countAvailableEvidenceRecords(message: AssistantMessage): number
   return (
     (evidence.chunkRefs?.length ?? 0) +
     evidence.segmentRefs.length +
+    evidence.documentWindowRefs.length +
     evidence.factRefs.length +
     evidence.entityRefs.length +
     evidence.relationRefs.length

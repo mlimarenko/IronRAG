@@ -30,12 +30,12 @@ use ironrag_backend::{
         },
     },
     integrations::llm::{
-        ChatCompletionStatus, ChatRequest, ChatResponse, EmbeddingBatchRequest,
+        ChatCompletionStatus, ChatRequest, ChatResponse, ChatToolCall, EmbeddingBatchRequest,
         EmbeddingBatchResponse, EmbeddingRequest, EmbeddingResponse, LlmGateway, ToolUseRequest,
         ToolUseResponse, VisionRequest, VisionResponse,
     },
     interfaces::http::{mcp, query, router_support::ApiError},
-    services::query::llm_context_debug::{AgentStopReason, load_snapshot},
+    services::query::llm_context_debug::{AgentStopReason, ResponseToolCallDebug, load_snapshot},
     shared::{
         provider_send::{current_send_attribution, current_send_scope},
         secret_encryption::SecretPurpose,
@@ -44,7 +44,7 @@ use ironrag_backend::{
 use ironrag_contracts::assistant::{
     AssistantAnswerDisposition, AssistantExecutionDetail,
     semantic_verification::{
-        SemanticClaimSupport, SemanticCompleteness, SemanticSourceLocator,
+        SemanticClaimSupport, SemanticCompleteness, SemanticSourceEntry, SemanticSourceLocator,
         SemanticVerificationOutcome,
     },
 };
@@ -79,6 +79,17 @@ enum RepairCase {
     #[default]
     ProcedureStep,
     CompletenessCaveat,
+    /// The portal model chooses the read-only tools itself and writes the
+    /// final answer; no runtime-owned grounded-answer sequence exists.
+    PortalToolEvidence,
+}
+
+/// Exact source the portal model searches for and then reads.
+#[derive(Clone, Debug)]
+struct PortalChoice {
+    library_ref: String,
+    document_id: Uuid,
+    revision_id: Uuid,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +103,7 @@ struct SendObservation {
 #[derive(Default)]
 struct RepairGateway {
     case: RepairCase,
+    portal: Option<PortalChoice>,
     primary_child: Mutex<Option<Uuid>>,
     sends: Mutex<Vec<SendObservation>>,
     verifications: Mutex<Vec<VerificationObservation>>,
@@ -101,6 +113,10 @@ struct RepairGateway {
 impl RepairGateway {
     fn for_case(case: RepairCase) -> Self {
         Self { case, ..Self::default() }
+    }
+
+    fn for_portal(choice: PortalChoice) -> Self {
+        Self { case: RepairCase::PortalToolEvidence, portal: Some(choice), ..Self::default() }
     }
 
     fn records_receipt(&self) -> bool {
@@ -167,9 +183,6 @@ impl RepairGateway {
             current_send_attribution().context("fixture answer without execution attribution")?;
         match self.case {
             RepairCase::ProcedureStep => {
-                if call.call_kind == "query_agent" {
-                    return Ok("");
-                }
                 ensure!(
                     matches!(
                         call.call_kind.as_str(),
@@ -194,8 +207,123 @@ impl RepairGateway {
                 "query_answer_literal_revision" => Ok(CAVEAT_REVISED_ANSWER),
                 other => bail!("unexpected completeness fixture answer call kind: {other}"),
             },
+            RepairCase::PortalToolEvidence => {
+                bail!("the portal evidence fixture answers only the model tool-use turn")
+            }
         }
     }
+
+    /// One model-authored tool loop: search for the source, read the exact
+    /// revision the search hit published, then answer without another tool
+    /// call. The fixture refuses to proceed on a missing or changed result.
+    fn portal_tool_response(
+        &self,
+        request: &ToolUseRequest,
+    ) -> Result<(String, Vec<ChatToolCall>, &'static str)> {
+        let choice =
+            self.portal.as_ref().context("portal evidence answer without a source choice")?;
+        let search = latest_tool_message(request, "search_documents");
+        let read = latest_tool_message(request, "read_document");
+        match (search, read) {
+            (None, None) => Ok((
+                String::new(),
+                vec![ChatToolCall {
+                    id: "portal-search".to_string(),
+                    name: "search_documents".to_string(),
+                    arguments_json: json!({
+                        "query": QUESTION,
+                        "libraries": [choice.library_ref],
+                        "limit": 5,
+                        "includeReferences": true
+                    })
+                    .to_string(),
+                }],
+                "tool_calls",
+            )),
+            (Some(search), None) => {
+                let result: Value =
+                    serde_json::from_str(search).context("unreadable search tool result")?;
+                ensure!(
+                    result["isError"] == json!(false),
+                    "search_documents failed for the portal fixture: {result}"
+                );
+                let hits = result["structuredContent"]["hits"]
+                    .as_array()
+                    .with_context(|| format!("search_documents returned no hits: {result}"))?;
+                let hit = hits
+                    .iter()
+                    .find(|hit| hit["documentId"] == json!(choice.document_id))
+                    .with_context(|| {
+                        format!(
+                            "search_documents did not return document {}: {result}",
+                            choice.document_id
+                        )
+                    })?;
+                assert_eq!(
+                    hit["latestRevisionId"],
+                    json!(choice.revision_id),
+                    "search hit published an unexpected revision"
+                );
+                assert_eq!(
+                    hit["excerptKind"],
+                    json!("document_content"),
+                    "search hit is not exact readable content"
+                );
+                let revision_id =
+                    hit["latestRevisionId"].as_str().context("search hit latestRevisionId")?;
+                Ok((
+                    String::new(),
+                    vec![ChatToolCall {
+                        id: "portal-read".to_string(),
+                        name: "read_document".to_string(),
+                        arguments_json: json!({
+                            "documentId": choice.document_id,
+                            "expectedRevisionId": revision_id,
+                            "mode": "full",
+                            "includeReferences": true
+                        })
+                        .to_string(),
+                    }],
+                    "tool_calls",
+                ))
+            }
+            (Some(_), Some(read)) => {
+                let result: Value =
+                    serde_json::from_str(read).context("unreadable read tool result")?;
+                ensure!(
+                    result["isError"] == json!(false),
+                    "read_document failed for the portal fixture: {result}"
+                );
+                let content = &result["structuredContent"];
+                assert_eq!(
+                    content["documentId"],
+                    json!(choice.document_id),
+                    "read_document switched documents"
+                );
+                assert_eq!(
+                    content["latestRevisionId"],
+                    json!(choice.revision_id),
+                    "read_document switched revisions"
+                );
+                assert_eq!(
+                    content["content"],
+                    json!(CONTENT),
+                    "read_document returned unexpected canonical text"
+                );
+                Ok((SECOND_ANSWER.to_string(), Vec::new(), "stop"))
+            }
+            (None, Some(_)) => bail!("read_document ran before search_documents"),
+        }
+    }
+}
+
+fn latest_tool_message<'a>(request: &'a ToolUseRequest, name: &str) -> Option<&'a str> {
+    request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "tool" && message.name.as_deref() == Some(name))
+        .and_then(|message| message.content.as_deref())
 }
 
 #[async_trait]
@@ -234,6 +362,9 @@ impl LlmGateway for RepairGateway {
                     match self.case {
                         RepairCase::ProcedureStep => CONTENT.to_string(),
                         RepairCase::CompletenessCaveat => CAVEAT_CONTENT.to_string(),
+                        RepairCase::PortalToolEvidence => {
+                            bail!("the portal evidence fixture does not synthesize a hyde document")
+                        }
                     }
                 }
                 Some("query_answer") => {
@@ -273,14 +404,22 @@ impl LlmGateway for RepairGateway {
                 .join("\n");
             self.record_revision_prompt(prompt)?;
         }
+        let (output_text, tool_calls, finish_reason) = match self.case {
+            RepairCase::PortalToolEvidence => self.portal_tool_response(&request)?,
+            RepairCase::ProcedureStep | RepairCase::CompletenessCaveat => {
+                (self.answer()?.to_string(), Vec::new(), "stop")
+            }
+        };
         Ok(ToolUseResponse {
             provider_kind: std::mem::take(&mut request.provider_kind),
             model_name: std::mem::take(&mut request.model_name),
-            output_text: self.answer()?.to_string(),
-            tool_calls: Vec::new(),
-            finish_reason: Some("stop".to_string()),
+            output_text,
+            tool_calls,
+            finish_reason: Some(finish_reason.to_string()),
+            completion_status: ChatCompletionStatus::Complete,
             usage_json: json!({}),
             reasoning_content: None,
+            responses_replay: None,
         })
     }
 
@@ -319,7 +458,7 @@ fn verify_fixture_answer(gateway: &RepairGateway, prompt: &str) -> Result<String
     let sources = request["sources"].as_array().context("fixture verification sources")?;
     let units = request["units"].as_array().context("fixture verification units")?;
     let source_text = match case {
-        RepairCase::ProcedureStep => CONTENT,
+        RepairCase::ProcedureStep | RepairCase::PortalToolEvidence => CONTENT,
         RepairCase::CompletenessCaveat => CAVEAT_CONTENT,
     };
     let mut verdicts = Vec::with_capacity(units.len());
@@ -374,7 +513,7 @@ fn verify_fixture_answer(gateway: &RepairGateway, prompt: &str) -> Result<String
     }
 
     let (completeness, caveats) = match case {
-        RepairCase::ProcedureStep => {
+        RepairCase::ProcedureStep | RepairCase::PortalToolEvidence => {
             (if procedure_complete { "complete" } else { "undetermined" }, json!([]))
         }
         RepairCase::CompletenessCaveat => {
@@ -593,30 +732,45 @@ async fn seed_search(
     Ok(SourcePin { document_id, revision_id, chunk_id: chunk.id })
 }
 
-pub(super) async fn check_final_repair_readback() -> Result<()> {
+pub(super) async fn check_portal_evidence_readback() -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_test_writer()
         .try_init();
     let mut fixture = Box::pin(QueryGroundingAppFixture::create()).await?;
     fixture.state.retrieval_intelligence.semantic_rerank.mode = SemanticRerankMode::Off;
-    fixture.state.llm_gateway = Arc::new(RepairGateway::default());
-    let result = Box::pin(observe_repair(&fixture)).await;
+    let result = Box::pin(observe_portal_evidence_readback(&mut fixture)).await;
     let cleanup = fixture.cleanup().await;
     result.and(cleanup)
 }
 
-async fn observe_repair(fixture: &QueryGroundingAppFixture) -> Result<()> {
-    let state = &fixture.state;
-    let pool = &state.persistence.postgres;
+async fn observe_portal_evidence_readback(fixture: &mut QueryGroundingAppFixture) -> Result<()> {
     let profile_key = bind_provider(fixture).await?;
     let source = seed_search(fixture, profile_key, CONTENT, "repair-fixture-lantern").await?;
+    let library_ref = {
+        let pool = &fixture.state.persistence.postgres;
+        let workspace = catalog_repository::get_workspace_by_id(pool, fixture.workspace_id)
+            .await?
+            .context("portal evidence workspace")?;
+        let library = catalog_repository::get_library_by_id(pool, fixture.library_id)
+            .await?
+            .context("portal evidence library")?;
+        format!("{}/{}", workspace.slug, library.slug)
+    };
+    // The model chooses both tools; no runtime-owned grounded-answer call exists.
+    fixture.state.llm_gateway = Arc::new(RepairGateway::for_portal(PortalChoice {
+        library_ref: library_ref.clone(),
+        document_id: source.document_id,
+        revision_id: source.revision_id,
+    }));
+    let state = &fixture.state;
+    let pool = &state.persistence.postgres;
     let actor =
-        iam_repository::create_principal(pool, "user", "Repair search observer", None).await?;
+        iam_repository::create_principal(pool, "user", "Portal evidence reader", None).await?;
     let auth = crate::iam_token_support::scoped_workspace_auth(
         actor.id,
         fixture.workspace_id,
-        &["query_run", "query_read"],
+        &["query_run", "query_read", "library_read", "document_read"],
     );
     let response = Box::pin(query::create_session_turn(
         auth.clone(),
@@ -637,173 +791,120 @@ async fn observe_repair(fixture: &QueryGroundingAppFixture) -> Result<()> {
     )?;
     let bytes = tokio::time::timeout(
         Duration::from_secs(30),
-        axum::body::to_bytes(response.into_body(), 256 * 1024),
+        axum::body::to_bytes(response.into_body(), 512 * 1024),
     )
     .await??;
-    let mut failure = None;
-    let mut completion = None;
-    let mut finished_children = BTreeMap::new();
-    for data in std::str::from_utf8(&bytes)?.lines().filter_map(|line| line.strip_prefix("data: "))
-    {
-        let event: Value = serde_json::from_str(data)?;
-        if event["type"] == "failed" {
-            ensure!(failure.replace(event).is_none(), "SSE emitted failure twice");
-        } else if event["type"] == "completed" {
-            ensure!(completion.replace(event).is_none(), "SSE emitted completion twice");
-        } else {
-            let activity = &event["event"];
-            if event["type"] == "activity"
-                && activity["type"] == "tool_call_finished"
-                && activity["tool_name"] == "grounded_answer"
-            {
-                let iteration = usize::try_from(
-                    activity["iteration"].as_u64().context("tool activity iteration")?,
-                )?;
-                ensure!(
-                    activity["is_error"] == false,
-                    "grounded_answer tool error in iteration {iteration}"
-                );
-                let child = Uuid::parse_str(
-                    activity["child_execution_id"].as_str().with_context(|| {
-                        format!("iteration {iteration} has no child ID before evidence admission")
-                    })?,
-                )?;
-                ensure!(
-                    finished_children.insert(iteration, child).is_none(),
-                    "duplicate grounded_answer activity for iteration {iteration}"
-                );
-            }
-        }
-    }
-    let parent = load_snapshot(pool, parent_id).await?.context("parent snapshot")?;
-    let attempts = parent
-        .iterations
-        .iter()
-        .flat_map(|iteration| {
-            iteration.response_tool_calls.iter().filter(|call| call.name == "grounded_answer").map(
-                move |call| {
-                    (iteration.iteration, iteration.child_query_execution_ids.as_slice(), call)
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    ensure!(
-        finished_children.len() == 2,
-        "expected two pre-admission tool events: {finished_children:?}"
+    let observed = observe_portal_stream(&bytes)?;
+    let started: Vec<(usize, &str)> =
+        observed.tool_started.iter().map(|(iteration, name)| (*iteration, name.as_str())).collect();
+    assert_eq!(
+        started,
+        vec![(1, "search_documents"), (2, "read_document")],
+        "portal model tool requests are missing or reordered"
     );
-    if attempts.len() != 2 {
-        let outcomes: Vec<_> = attempts
-            .iter()
-            .map(|(iteration, children, call)| {
-                let result =
-                    call.result_json.as_ref().and_then(|value| value.get("structuredContent"));
-                (
-                    iteration,
-                    children,
-                    call.is_error,
-                    result.map(|row| &row["completion"]),
-                    result.map(|row| &row["answerBody"]),
-                )
-            })
-            .collect();
-        bail!("expected a primary and one repair, found {}: {outcomes:?}", attempts.len());
-    }
-    let mut seen = HashSet::from([parent_id]);
-    let mut previous_top_k = 0;
-    let mut final_child_id = None;
-    for (attempt, (iteration, retained_children, call)) in attempts.into_iter().enumerate() {
-        let child_id = finished_children
-            .remove(&iteration)
-            .with_context(|| format!("missing SSE child ID for iteration {iteration}"))?;
-        assert!(seen.insert(child_id), "attempt {attempt} reused an execution ID");
-        ensure!(
-            retained_children == [child_id],
-            "iteration {iteration} did not retain child {child_id} after evidence admission"
-        );
-        ensure!(!call.is_error, "grounded_answer attempt {attempt} failed: {:?}", call.result_json);
-        let arguments: Value = serde_json::from_str(&call.arguments_json)?;
-        eprintln!(
-            "parent={parent_id} child={child_id} iteration={iteration} sequenceAttempt={} topK={} retained_after_admission={}",
-            arguments["sequenceAttempt"],
-            arguments["topK"],
-            !retained_children.is_empty()
-        );
-        assert_eq!(arguments["query"], QUESTION);
-        assert_eq!(arguments["responseProfile"], "compact");
-        assert_eq!(arguments["sequenceAttempt"], attempt);
-        let top_k = arguments["topK"].as_u64().context("effective topK")?;
-        let result = call
-            .result_json
-            .as_ref()
-            .and_then(|value| value.get("structuredContent"))
-            .context("grounded_answer structured result")?;
-        eprintln!(
-            "child_gate={}",
-            json!({
-                "child": child_id,
-                "attempt": attempt,
-                "readiness": result["readiness"],
-                "sequenceBudget": result["sequenceBudget"],
-                "warningCodes": result["warnings"].as_array().into_iter().flatten()
-                    .filter_map(|warning| warning["code"].as_str()).collect::<Vec<_>>(),
-                "semanticStatus": result["semanticVerification"]["outcome"]["status"],
-                "semanticReason": result["semanticVerification"]["outcome"]["reason"],
-                "semanticCode": result["semanticVerification"]["outcome"]["code"],
-                "semanticSupport": result["semanticVerification"]["outcome"]["claimSupport"],
-                "semanticCompleteness": result["semanticVerification"]["outcome"]["completeness"]
-            })
-        );
-        if attempt == 0 {
-            assert_eq!(top_k, TOP_K);
-            assert_eq!(result["completion"]["reason"], "procedure_incomplete");
-            assert_eq!(result["repairPolicy"]["required"], true);
-        } else {
-            assert!(top_k > previous_top_k, "repair did not expand topK");
-            assert_eq!(result["executionId"], json!(child_id));
-            assert_eq!(result["completion"]["complete"], true);
-            assert_eq!(result["answerBody"], SECOND_ANSWER);
-            final_child_id = Some(child_id);
-        }
-        previous_top_k = top_k;
-        let child = load_snapshot(pool, child_id)
-            .await?
-            .with_context(|| format!("snapshot for grounded_answer child {child_id}"))?;
-        assert_eq!(child.execution_id, child_id);
-        assert_eq!(child.library_id, fixture.library_id);
-        assert_eq!(child.query_ir.context("child compiled query IR")?["act"], "configure_how");
-        for lane in ["retrieve.vector", "retrieve.lexical"] {
-            let span = child
-                .spans
-                .iter()
-                .find(|span| span.name == lane && span.kind == "lane")
-                .with_context(|| {
-                    format!("attempt {attempt} child {child_id}: missing executed {lane} span")
-                })?;
-            let rows = span.rows.context("executed lane row count")?;
-            eprintln!("child={child_id} lane={lane} hydrated_hits={rows}");
-            ensure!(rows > 0, "child {child_id}: no hydrated hits from {lane}");
-        }
-    }
-    assert!(finished_children.is_empty());
-    ensure!(failure.is_none(), "SSE did not deliver final repair for {parent_id}: {failure:?}");
-    let completion = completion.context("SSE never delivered the completed repair")?;
-    let streamed: AssistantExecutionDetail = serde_json::from_value(completion["detail"].clone())?;
-    let stop = parent.agent_loop.context("parent loop metadata")?;
-    assert_eq!(stop.tool_call_count, 2);
+    let finished: Vec<(usize, &str, bool)> = observed
+        .tool_finished
+        .iter()
+        .map(|(iteration, name, is_error)| (*iteration, name.as_str(), *is_error))
+        .collect();
+    assert_eq!(
+        finished,
+        vec![(1, "search_documents", false), (2, "read_document", false)],
+        "portal tool results must complete for both model-selected calls"
+    );
+    assert_eq!(
+        observed.model_responses,
+        vec![(1, 1, false), (2, 1, false), (3, 0, true)],
+        "portal stream did not expose the tool-only turns and final model answer in order"
+    );
+    ensure!(observed.failure.is_none(), "portal turn failed: {:?}", observed.failure);
+    let completion = observed.completion.context("SSE never delivered the portal completion")?;
+    ensure!(
+        !started.iter().any(|(_, name)| *name == "grounded_answer")
+            && !finished.iter().any(|(_, name, _)| *name == "grounded_answer"),
+        "the portal turn replayed a removed runtime-owned grounded_answer call"
+    );
 
+    let parent = load_snapshot(pool, parent_id).await?.context("portal parent snapshot")?;
+    let [searched, read, answer, verification] = parent.iterations.as_slice() else {
+        bail!(
+            "expected three agent rounds and a separate verifier record, got {} records",
+            parent.iterations.len()
+        );
+    };
+    assert_eq!(
+        [searched.iteration, read.iteration, answer.iteration, verification.iteration],
+        [1, 2, 3, 4]
+    );
+    ensure!(
+        parent.iterations.iter().all(|iteration| iteration.child_query_execution_ids.is_empty()),
+        "portal tool evidence must not create child query executions: {:?}",
+        parent
+            .iterations
+            .iter()
+            .map(|iteration| iteration.child_query_execution_ids.clone())
+            .collect::<Vec<_>>()
+    );
+    let search_call = only_tool_call(&searched.response_tool_calls, "search_documents")?;
+    let search_arguments: Value = serde_json::from_str(&search_call.arguments_json)?;
+    assert_eq!(search_arguments["query"], QUESTION);
+    assert_eq!(search_arguments["libraries"], json!([library_ref]));
+    let search_result = tool_structured_content(search_call)?;
+    let hits = search_result["hits"].as_array().context("search result hits")?;
+    let hit = hits
+        .iter()
+        .find(|hit| hit["documentId"] == json!(source.document_id))
+        .context("search result lost the seeded document")?;
+    assert_eq!(hit["latestRevisionId"], json!(source.revision_id));
+    assert_eq!(hit["excerptKind"], json!("document_content"));
+
+    let read_call = only_tool_call(&read.response_tool_calls, "read_document")?;
+    let read_arguments: Value = serde_json::from_str(&read_call.arguments_json)?;
+    assert_eq!(read_arguments["documentId"], json!(source.document_id));
+    assert_eq!(
+        read_arguments["expectedRevisionId"],
+        json!(source.revision_id),
+        "read_document must target the search hit's exact revision"
+    );
+    assert_eq!(read_arguments["mode"], json!("full"));
+    let read_result = tool_structured_content(read_call)?;
+    assert_eq!(read_result["documentId"], json!(source.document_id));
+    assert_eq!(read_result["latestRevisionId"], json!(source.revision_id));
+    assert_eq!(read_result["content"], json!(CONTENT));
+    assert_eq!(read_result["sliceStartOffset"], json!(0));
+    assert_eq!(read_result["sliceEndOffset"], json!(CONTENT.chars().count()));
+    ensure!(
+        answer.response_tool_calls.is_empty(),
+        "the model-authored final answer must not request another tool"
+    );
+    assert_eq!(answer.response_text.as_deref(), Some(SECOND_ANSWER));
+    ensure!(
+        verification.response_tool_calls.is_empty(),
+        "semantic verification must not extend the agent tool loop"
+    );
+    let verdict: Value = serde_json::from_str(
+        verification.response_text.as_deref().context("semantic verifier response")?,
+    )?;
+    assert_eq!(verdict["checkedAnswerSha256"], hex::encode(Sha256::digest(SECOND_ANSWER)));
+    assert_eq!(verdict["responseClassification"], "factual_answer");
+    let stop = parent.agent_loop.context("portal parent loop metadata")?;
+    assert_eq!(stop.tool_call_count, 2);
+    assert_eq!(stop.stopped_reason, AgentStopReason::FinalAnswer);
+    assert_eq!(parent.final_answer.as_deref(), Some(SECOND_ANSWER));
+
+    let streamed: AssistantExecutionDetail = serde_json::from_value(completion["detail"].clone())?;
     let axum::Json(detail) =
         Box::pin(query::get_execution(auth.clone(), State(state.clone()), Path(parent_id)))
             .await
             .map_err(|error| anyhow!("{error}"))?;
     assert_eq!(detail.execution.id, parent_id);
     assert_eq!(streamed.execution.id, parent_id);
-    assert_pinned_answer(&streamed, &source, SECOND_ANSWER, CONTENT)
-        .context("SSE repaired answer and evidence")?;
     assert_eq!(detail.execution.conversation_id, fixture.conversation_id);
     assert_eq!(detail.request_turn.as_ref().context("persisted request")?.content_text, QUESTION);
     assert_eq!(detail.response_turn, streamed.response_turn);
     assert_eq!(detail.execution.failure_code, None);
     assert_eq!(detail.runtime_summary.lifecycle_state, "completed");
+    let parent_turn_id = assert_portal_pinned_answer(&detail, &source, SECOND_ANSWER, CONTENT)?;
     let outsider =
         iam_repository::create_principal(pool, "user", "Other workspace reader", None).await?;
     let outsider_auth = crate::iam_token_support::scoped_workspace_auth(
@@ -815,32 +916,187 @@ async fn observe_repair(fixture: &QueryGroundingAppFixture) -> Result<()> {
         Box::pin(query::get_execution(outsider_auth, State(state.clone()), Path(parent_id))).await;
     assert!(matches!(denied, Err(ApiError::Unauthorized)));
     eprintln!(
-        "accepted={parent_id} stop={:?} owner_get=200 outsider_get=401 response_turn={:?} disposition={:?}",
-        stop.stopped_reason,
-        detail.response_turn.as_ref().map(|turn| turn.id),
-        detail.answer_disposition
-    );
-    assert_eq!(stop.stopped_reason, AgentStopReason::FinalAnswer);
-    assert_eq!(parent.final_answer.as_deref(), Some(SECOND_ANSWER));
-    let parent_turn_id = assert_pinned_answer(&detail, &source, SECOND_ANSWER, CONTENT)?;
-
-    let child_id = final_child_id.context("final repair child")?;
-    let axum::Json(child) =
-        Box::pin(query::get_execution(auth, State(state.clone()), Path(child_id)))
-            .await
-            .map_err(|error| anyhow!("{error}"))?;
-    assert_eq!(child.execution.id, child_id);
-    let child_turn_id = assert_pinned_answer(&child, &source, SECOND_ANSWER, CONTENT)?;
-    assert_ne!(parent_turn_id, child_turn_id);
-    assert_eq!(
-        detail.semantic_verification.as_ref().context("parent report")?.sources,
-        child.semantic_verification.as_ref().context("final child report")?.sources
-    );
-    eprintln!(
-        "accepted={parent_id} final_child={child_id} stop=final_answer response_turn={parent_turn_id} child_turn={child_turn_id} document={} revision={} chunk={} owner_get=200 outsider_get=401",
-        source.document_id, source.revision_id, source.chunk_id
+        "accepted={parent_id} stop={:?} owner_get=200 outsider_get=401 response_turn={parent_turn_id} disposition={:?} document={} revision={}",
+        stop.stopped_reason, detail.answer_disposition, source.document_id, source.revision_id
     );
     Ok(())
+}
+
+#[derive(Default)]
+struct PortalStreamObservation {
+    failure: Option<Value>,
+    completion: Option<Value>,
+    tool_started: Vec<(usize, String)>,
+    tool_finished: Vec<(usize, String, bool)>,
+    model_responses: Vec<(usize, usize, bool)>,
+}
+
+fn observe_portal_stream(bytes: &[u8]) -> Result<PortalStreamObservation> {
+    let mut observed = PortalStreamObservation::default();
+    for data in std::str::from_utf8(bytes)?.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        let event: Value = serde_json::from_str(data)?;
+        match event["type"].as_str() {
+            Some("failed") => {
+                ensure!(observed.failure.replace(event).is_none(), "SSE emitted failure twice");
+            }
+            Some("completed") => {
+                ensure!(
+                    observed.completion.replace(event).is_none(),
+                    "SSE emitted completion twice"
+                );
+            }
+            Some("activity") => {
+                let activity = &event["event"];
+                let iteration = || {
+                    usize::try_from(activity["iteration"].as_u64().context("activity iteration")?)
+                        .context("activity iteration does not fit usize")
+                };
+                match activity["type"].as_str() {
+                    Some("tool_call_started") => observed.tool_started.push((
+                        iteration()?,
+                        activity["tool_name"]
+                            .as_str()
+                            .context("tool_call_started tool name")?
+                            .to_string(),
+                    )),
+                    Some("tool_call_finished") => observed.tool_finished.push((
+                        iteration()?,
+                        activity["tool_name"]
+                            .as_str()
+                            .context("tool_call_finished tool name")?
+                            .to_string(),
+                        activity["is_error"].as_bool().context("tool_call_finished is_error")?,
+                    )),
+                    // The stream also emits an iteration-less turn summary
+                    // under this name; it is not a model response.
+                    Some("model_response") if activity.get("iteration").is_some() => {
+                        observed.model_responses.push((
+                            iteration()?,
+                            usize::try_from(
+                                activity["tool_call_count"]
+                                    .as_u64()
+                                    .context("model_response tool count")?,
+                            )?,
+                            activity["has_final_answer"]
+                                .as_bool()
+                                .context("model_response final answer flag")?,
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(observed)
+}
+
+fn only_tool_call<'a>(
+    calls: &'a [ResponseToolCallDebug],
+    expected: &str,
+) -> Result<&'a ResponseToolCallDebug> {
+    let [call] = calls else { bail!("expected one {expected} tool call, got {calls:?}") };
+    assert_eq!(call.name, expected);
+    ensure!(!call.is_error, "{expected} failed: {:?}", call.result_json);
+    Ok(call)
+}
+
+fn tool_structured_content(call: &ResponseToolCallDebug) -> Result<&Value> {
+    call.result_json
+        .as_ref()
+        .and_then(|result| result.get("structuredContent"))
+        .with_context(|| format!("{} returned no structured content", call.name))
+}
+
+fn assert_portal_pinned_answer(
+    detail: &AssistantExecutionDetail,
+    expected: &SourcePin,
+    expected_body: &str,
+    expected_content: &str,
+) -> Result<Uuid> {
+    assert_eq!(detail.answer_disposition, AssistantAnswerDisposition::FactualReady);
+    let turn = detail.response_turn.as_ref().context("persisted response turn")?;
+    assert_eq!(turn.execution_id, Some(detail.execution.id));
+    assert_eq!(turn.content_text, expected_body);
+    ensure!(
+        detail.chunk_references.is_empty(),
+        "portal tool evidence must not cite child chunk references: {:?}",
+        detail.chunk_references
+    );
+    let report = detail.semantic_verification.as_ref().context("persisted semantic report")?;
+    // Prepared segments are retrieved blocks, not model-read document windows.
+    // Portal tool evidence belongs to `document_window_references`, which is
+    // reconstructed from the published revision and the exact character range.
+    let pinned: Vec<_> = detail
+        .document_window_references
+        .iter()
+        .filter(|reference| {
+            reference.document_id == expected.document_id
+                && reference.revision_id == expected.revision_id
+        })
+        .collect();
+    ensure!(
+        !pinned.is_empty(),
+        "no document window pins document {} revision {}: {:?}",
+        expected.document_id,
+        expected.revision_id,
+        detail.document_window_references
+    );
+    let window = pinned
+        .iter()
+        .find(|reference| {
+            reference.slice_start_offset == 0
+                && reference.slice_end_offset == expected_content.chars().count()
+                && reference.excerpt == expected_content
+        })
+        .with_context(|| {
+            format!("the exact read window is not exposed as document evidence: {pinned:?}")
+        })?;
+    assert_eq!(window.execution_id, detail.execution.id);
+    // The window and the semantic report must identify the same admitted
+    // source; a readable excerpt alone cannot detach from the verified answer.
+    let report_source = report
+        .sources
+        .iter()
+        .find(|source| {
+            source.document_id == expected.document_id
+                && source.document_revision_id == expected.revision_id
+                && matches!(
+                    &source.locator,
+                    SemanticSourceLocator::DocumentSlice { start: 0, end }
+                        if *end == expected_content.chars().count()
+                )
+                && source.text == expected_content
+        })
+        .context("the semantic report does not expose the exact read window")?;
+    assert_eq!(
+        window.semantic_source_id.as_deref(),
+        Some(report_source.source_id.as_str()),
+        "the document window is not linked to the semantic source it proves"
+    );
+    let answer_hash = hex::encode(Sha256::digest(turn.content_text.as_bytes()));
+    assert_eq!(report.visible_answer_sha256.as_deref(), Some(answer_hash.as_str()));
+    let SemanticVerificationOutcome::Completed { assessment } = &report.outcome else {
+        bail!("semantic verifier did not complete: {:?}", report.outcome)
+    };
+    assert_eq!(assessment.claim_support, SemanticClaimSupport::Supported);
+    assert_eq!(assessment.completeness, SemanticCompleteness::Complete);
+    for source in &report.sources {
+        assert_eq!(source.document_id, expected.document_id);
+        assert_eq!(source.document_revision_id, expected.revision_id);
+    }
+    let sources: BTreeMap<&str, &SemanticSourceEntry> =
+        report.sources.iter().map(|source| (source.source_id.as_str(), source)).collect();
+    let mut links = 0;
+    for link in assessment.units.iter().flat_map(|unit| &unit.evidence) {
+        let source = sources
+            .get(link.source_id.as_str())
+            .with_context(|| format!("evidence links an unknown source: {}", link.source_id))?;
+        assert_eq!(source.text.get(link.span.start..link.span.end), Some(link.quote.as_str()));
+        links += 1;
+    }
+    ensure!(links > 0, "verified response has no exact evidence links");
+    Ok(turn.id)
 }
 
 fn assert_pinned_answer(

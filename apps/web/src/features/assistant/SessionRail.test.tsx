@@ -110,7 +110,7 @@ describe('SessionRail', () => {
     expect(explanation.id).toMatch(/session-actions-disabled$/)
     expect(row).not.toBeNull()
     expect(row?.getAttribute('aria-describedby')?.split(' ')).toContain(explanation.id)
-    expect(row).toHaveAttribute('title', explanation.textContent)
+    expect(row).not.toHaveAttribute('title')
   })
 
   it('cancels an inline rename before Escape closes History and restores its trigger', async () => {
@@ -157,5 +157,37 @@ describe('SessionRail', () => {
     expect(defaultProps.onRename).not.toHaveBeenCalled()
     await user.keyboard('{Escape}')
     await waitFor(() => expect(opener).toHaveFocus())
+  })
+
+  it('only saves a changed title once and returns to the row', async () => {
+    const user = userEvent.setup()
+    render(<SessionRail {...defaultProps} activeId={session.id} sessions={[session]} />)
+    expect(screen.getByRole('button', { name: session.title })).toHaveAttribute(
+      'aria-current',
+      'true',
+    )
+    const rename = () => screen.getByRole('button', { name: 'Переименовать' })
+    await user.click(rename())
+    const input = screen.getByRole('textbox', { name: 'Переименовать' })
+    const save = screen.getByRole('button', { name: 'Сохранить' })
+    expect(save).toBeDisabled()
+    await user.clear(input)
+    await user.type(input, '   {Enter}')
+    expect(save).toBeDisabled()
+    expect(defaultProps.onRename).not.toHaveBeenCalled()
+    await user.type(input, 'Документация  ')
+    await user.click(save)
+    expect(defaultProps.onRename).toHaveBeenCalledExactlyOnceWith(session.id, 'Документация')
+    expect(rename()).toHaveFocus()
+  })
+
+  it('shows a refresh failure with cached history and omits editor actions for viewers', async () => {
+    const user = userEvent.setup()
+    render(<SessionRail {...defaultProps} error canManage={false} sessions={[session]} />)
+    expect(screen.getByRole('button', { name: session.title })).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Переименовать' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Удалить' })).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Повторить' }))
+    expect(defaultProps.onRetry).toHaveBeenCalledOnce()
   })
 })

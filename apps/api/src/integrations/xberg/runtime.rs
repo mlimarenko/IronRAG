@@ -385,15 +385,18 @@ mod tests {
         for cancel in [true, false] {
             let test_dir = tempfile::tempdir().unwrap();
             let script = test_dir.path().join("native-fixture");
-            let request_file = test_dir.path().join("request.json");
-            let pid_file = test_dir.path().join("pid");
+            let request_file = script.with_extension("json");
+            let pid_file = script.with_extension("pid");
+            // Opening the PID file is not a readiness signal: it can still be empty.
             std::fs::write(
                 &script,
-                format!(
-                    "#!/bin/sh\ncat > '{}'\nprintf '%s' \"$$\" > '{}'\nexec /bin/sleep 30\n",
-                    request_file.display(),
-                    pid_file.display()
-                ),
+                r#"#!/bin/sh
+set -e
+cat > "$0.json"
+printf '%s' "$$" > "$0.pid.tmp"
+mv "$0.pid.tmp" "$0.pid"
+exec /bin/sleep 30
+"#,
             )
             .unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -429,7 +432,8 @@ mod tests {
             .expect("native child must start");
             let request: Request =
                 serde_json::from_slice(&std::fs::read(&request_file).unwrap()).unwrap();
-            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            let pid: std::num::NonZeroU32 =
+                std::fs::read_to_string(&pid_file).unwrap().parse().expect("native child PID");
             assert!(request.path.exists());
             if cancel {
                 task.abort();

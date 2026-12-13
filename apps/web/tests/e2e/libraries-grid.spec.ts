@@ -4,7 +4,7 @@ import type {
   CatalogLibraryResponse,
   IngestQueueItemResponse,
 } from '../../src/shared/api/generated'
-import { openMockedApp, watchBrowserIssues } from './mock-app'
+import { chooseOption, contrast, openMockedApp, watchBrowserIssues } from './mock-app'
 
 const libraries = ['Alpha library', 'Beta library', 'Null cost library'].map(
   (displayName, index): CatalogLibraryResponse => ({
@@ -35,6 +35,7 @@ const libraryGrid: NonNullable<BrowserMockConfig['libraryQueue']> = {
   libraries: {
     items: libraries.map((library, index) => ({
       ...library,
+      documentCount: [1234, 0, 17][index]!,
       queuedJobCount: index + 3,
       workspace: {
         id: library.workspaceId,
@@ -68,10 +69,252 @@ const libraryGrid: NonNullable<BrowserMockConfig['libraryQueue']> = {
   },
 }
 
+for (const width of [1440, 320]) {
+  for (const theme of ['light', 'dark']) {
+    test(`retains the library draft across nested dialogs in ${theme} at ${width}px`, async ({
+      page,
+    }, testInfo) => {
+      const issues = watchBrowserIssues(page, { readOnly: true })
+      await page.setViewportSize({ width, height: width === 320 ? 640 : 900 })
+      await page.addInitScript(
+        (theme) => localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme)),
+        theme,
+      )
+      await openMockedApp(page, '/admin/libraries', {
+        authenticated: true,
+        telemetryConsent: 'denied',
+        libraryQueue: libraryGrid,
+      })
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+      const row = page.getByRole('row').filter({ hasText: 'Alpha library' })
+      const open = row.getByRole('button', { name: /Alpha library/ })
+      await open.press('Enter')
+      const inspector = page.getByRole('dialog', { name: 'Alpha library' })
+      const name = inspector.getByRole('textbox', { name: 'Display name' })
+      await name.fill('Local draft')
+      const lifecycle = inspector.getByRole('combobox', { name: 'Lifecycle' })
+      await chooseOption(lifecycle, 'Archived')
+      await expect(lifecycle).toBeFocused()
+      await expect(lifecycle).toHaveText('Archived')
+      expect(
+        await inspector
+          .locator('.dialog-body')
+          .evaluate((node) => node.scrollWidth - node.clientWidth),
+      ).toBe(0)
+      await page.screenshot({ path: testInfo.outputPath('library-settings.png') })
+      const remove = inspector.getByRole('button', { name: 'Delete' })
+      await remove.press('Enter')
+      const confirmation = page.getByRole('dialog', { name: 'Delete library?' })
+      await expect(confirmation).toHaveAccessibleDescription(/Alpha library/)
+      await expect(confirmation.getByRole('button', { name: 'Cancel' })).toBeFocused()
+      await page.keyboard.press('Escape')
+      await expect(remove).toBeFocused()
+      const restore = inspector.getByRole('button', { name: 'Restore' })
+      await restore.press('Enter')
+      const dialog = page.getByRole('dialog', { name: 'Restore', exact: true })
+      const upload = dialog.getByLabel('Choose snapshot archive')
+      await dialog.getByRole('button', { name: 'Close', exact: true }).press('Tab')
+      await expect(upload).toBeFocused()
+      const chooser = page.waitForEvent('filechooser')
+      await upload.press('Enter')
+      const fileChooser = await chooser
+      await fileChooser.setFiles({
+        name: `${'a'.repeat(65)}.tar.zst`,
+        mimeType: 'application/zstd',
+        buffer: Buffer.from('fixture'),
+      })
+      await expect(dialog.getByRole('button', { name: 'Restore' })).toBeEnabled()
+      const target = dialog.getByRole('combobox', { name: 'Restore target' })
+      const mode = dialog.getByRole('combobox', { name: 'If data already exists' })
+      await chooseOption(mode, 'Replace existing data')
+      await expect(mode).toHaveAccessibleDescription(/Alpha library/)
+      await chooseOption(target, 'Workspace: Grid workspace 0')
+      await expect(mode).toHaveText('Stop the restore')
+      await expect(dialog.getByRole('alert')).toHaveCount(0)
+      await chooseOption(mode, 'Replace existing data')
+      const warning = dialog.getByRole('alert')
+      await expect(warning).toContainText('Grid workspace 0')
+      const colors = await warning.evaluate((node) => {
+        const { color, backgroundColor } = getComputedStyle(node)
+        return { color, backgroundColor }
+      })
+      expect(contrast(colors.color, colors.backgroundColor)).toBeGreaterThanOrEqual(4.5)
+      await page.screenshot({ path: testInfo.outputPath('restore.png') })
+      if (width === 320) await page.addStyleTag({ content: 'html {font-size:200%}' })
+      await mode.press('Enter')
+      await expect(page.getByRole('listbox')).toBeVisible()
+      await page.keyboard.press('Escape')
+      await expect(mode).toBeFocused()
+      expect(
+        await dialog
+          .locator('.dialog-body')
+          .evaluate((node) => node.scrollWidth - node.clientWidth),
+      ).toBe(0)
+      await page.keyboard.press('Escape')
+      await expect(restore).toBeFocused()
+      await expect(name).toHaveValue('Local draft')
+      await expect(lifecycle).toHaveText('Archived')
+      await page.keyboard.press('Escape')
+      const discard = page.getByRole('dialog', { name: 'Unsaved changes' })
+      await expect(discard).toHaveAccessibleDescription(/Alpha library/)
+      await expect(discard.getByRole('button', { name: 'Cancel' })).toBeFocused()
+      await page.keyboard.press('Escape')
+      await expect(restore).toBeFocused()
+      await expect(name).toHaveValue('Local draft')
+      await inspector.getByRole('button', { name: 'Cancel' }).press('Enter')
+      await expect(discard.getByRole('button', { name: 'Cancel' })).toBeFocused()
+      await page.screenshot({ path: testInfo.outputPath('discard-library.png') })
+      await discard.getByRole('button', { name: 'Close without saving' }).press('Enter')
+      await expect(open).toBeFocused()
+      await open.press('Enter')
+      await expect(name).toHaveValue('Alpha library')
+      await expect(discard).toHaveCount(0)
+      await page.keyboard.press('Escape')
+      await expect(open).toBeFocused()
+      await issues.assertClean()
+    })
+  }
+}
+
+test('keeps library actions and both backup targets reachable with enlarged text', async ({
+  page,
+}, testInfo) => {
+  const issues = watchBrowserIssues(page, { readOnly: true })
+  await page.setViewportSize({ width: 320, height: 600 })
+  await page.addInitScript(() => {
+    localStorage.setItem('ironrag.v1.locale', 'ru')
+    localStorage.setItem('ironrag.v1.theme', JSON.stringify('dark'))
+  })
+  await openMockedApp(page, '/admin/libraries', {
+    authenticated: true,
+    telemetryConsent: 'denied',
+    libraryQueue: libraryGrid,
+  })
+  await page.addStyleTag({ content: 'html { font-size: 200% }' })
+  const row = page.getByRole('row').filter({ hasText: 'Alpha library' })
+  const open = row.getByRole('button', { name: /Alpha library/ })
+  await open.press('Enter')
+  const inspector = page.getByRole('dialog', { name: 'Alpha library' })
+  const save = inspector.getByRole('button', { name: 'Сохранить' })
+  const name = inspector.getByRole('textbox', { name: 'Название', exact: true })
+  await expect(name).toHaveValue('Alpha library')
+  await expect(save).toBeDisabled()
+  await name.fill('Изменение')
+  await expect(save).toBeEnabled()
+  await save.focus()
+  await expect(save).toBeInViewport({ ratio: 1 })
+  await name.fill('Alpha library')
+  await expect(save).toBeDisabled()
+  await expect(inspector.getByRole('link', { name: 'Настроить привязки' })).toHaveAttribute(
+    'href',
+    '/admin/ai?scope=library&lib=grid-library-0',
+  )
+  await expect(inspector.getByRole('button', { name: 'Скачать рабочее пространство' })).toHaveCount(
+    0,
+  )
+  await page.keyboard.press('Escape')
+  await expect(open).toBeFocused()
+
+  const backup = row.getByRole('button', { name: 'Создать резервную копию' })
+  await backup.press('Enter')
+  const dialog = page.getByRole('dialog', { name: 'Создать резервную копию' })
+  const source = dialog.getByRole('checkbox', { name: 'Исходные файлы' })
+  await source.focus()
+  await expect(source).toBeInViewport({ ratio: 1 })
+  await source.press('Space')
+  await expect(source).not.toBeChecked()
+  for (const name of ['Скачать рабочее пространство', 'Скачать библиотеку']) {
+    const target = dialog.getByRole('button', { name })
+    await target.focus()
+    await expect(target).toBeInViewport({ ratio: 1 })
+    expect(await dialog.evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0)
+  }
+  await page.screenshot({ path: testInfo.outputPath('backup-actions.png') })
+  await page.keyboard.press('Escape')
+  await expect(backup).toBeFocused()
+  await issues.assertClean()
+})
+
+for (const { width, theme } of [
+  { width: 1440, theme: 'dark' },
+  { width: 320, theme: 'light' },
+]) {
+  test(`clears library sort and restores it from history at ${width}px in ${theme}`, async ({
+    page,
+  }) => {
+    const issues = watchBrowserIssues(page)
+    await page.setViewportSize({ width, height: 844 })
+    await page.addInitScript((theme) => {
+      localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
+    }, theme)
+    await openMockedApp(page, '/admin/libraries', {
+      authenticated: true,
+      libraryQueue: libraryGrid,
+    })
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    const table = page.getByRole('table')
+    const library = table.getByRole('columnheader', { name: /Library:/ })
+    await library.getByRole('button', { name: 'Library: Sort ascending' }).press('Enter')
+    await expect(library).toHaveAttribute('aria-sort', 'ascending')
+    const sorted = listRequest(page)
+    await library.getByRole('button', { name: 'Library: Sort descending' }).press('Enter')
+    expect(new URL((await sorted).url()).searchParams.get('sortOrder')).toBe('desc')
+    await library.getByRole('button', { name: 'Library: Clear sort' }).press('Enter')
+    await expect(table.locator('[aria-sort]')).toHaveCount(0)
+    await expect(page).not.toHaveURL(/[?&]sort=/)
+    await expect(library.getByRole('button', { name: 'Library: Sort ascending' })).toBeFocused()
+    await page.goBack()
+    await expect(library).toHaveAttribute('aria-sort', 'descending')
+    await page.goForward()
+    await expect(table.locator('[aria-sort]')).toHaveCount(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await issues.assertClean()
+  })
+}
+
 for (const { width, theme } of [
   { width: 1440, theme: 'light' },
   { width: 390, theme: 'dark' },
 ]) {
+  test(`uses current document counts in rows and filters at ${width}px in ${theme}`, async ({
+    page,
+  }, testInfo) => {
+    const issues = watchBrowserIssues(page)
+    await page.setViewportSize({ width, height: 844 })
+    await page.addInitScript((theme) => {
+      localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
+    }, theme)
+    await openMockedApp(page, '/admin/libraries', {
+      authenticated: true,
+      libraryQueue: libraryGrid,
+    })
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    const table = page.getByRole('table')
+    for (const [index, count] of ['1,234', '0', '17'].entries()) {
+      const row = table.getByRole('row').filter({ hasText: libraries[index]!.displayName })
+      await expect(row.getByRole('cell', { name: count, exact: true })).toBeVisible()
+    }
+    const sort = table.getByRole('button', { name: 'Documents: Sort ascending' })
+    const sorted = listRequest(page)
+    await sort.press('Enter')
+    expect(new URL((await sorted).url()).searchParams.get('sortBy')).toBe('documents')
+    await table.getByRole('button', { name: 'Values in Documents' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Documents', exact: true })
+    await expect(dialog.getByRole('checkbox')).toHaveCount(3)
+    await dialog.getByRole('searchbox', { name: 'Search values' }).fill('1,234')
+    await expect(dialog.getByRole('checkbox')).toHaveCount(1)
+    const filtered = listRequest(page)
+    await dialog.getByRole('checkbox', { name: /^1,234/ }).click()
+    expect(JSON.parse(new URL((await filtered).url()).searchParams.get('filters')!)).toEqual({
+      documents: [1234],
+    })
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await page.screenshot({ path: testInfo.outputPath('current-documents.png') })
+    await issues.assertClean()
+  })
+
   test(`creates and selects an exact library at ${width}px in ${theme}`, async ({
     page,
   }, testInfo) => {
@@ -114,13 +357,13 @@ for (const { width, theme } of [
       libraryCreation: created,
     })
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
-    const action = page.getByRole('button', { name: 'New library', exact: true })
+    const action = page.getByRole('button', { name: 'Create library', exact: true })
     await action.focus()
     await page.keyboard.press('Enter')
-    const dialog = page.getByRole('dialog', { name: 'Create a library' })
+    const dialog = page.getByRole('dialog', { name: 'Create library' })
     const scope = dialog.getByRole('combobox', { name: 'Workspace' })
-    await expect(scope).toHaveValue(workspaces[0]!.id)
-    await scope.selectOption(target.id)
+    await expect(scope).toHaveText(workspaces[0]!.name)
+    await chooseOption(scope, target.name)
     const input = dialog.getByRole('textbox', { name: 'Library name' })
     await input.fill(` ${name} `)
     await expect(dialog.getByRole('button', { name: 'Create library' })).toBeInViewport()
@@ -143,6 +386,60 @@ for (const { width, theme } of [
       { path: `/v1/catalog/workspaces/${target.id}/libraries`, body: { displayName: name } },
     ])
     await issues.assertClean()
+  })
+
+  test(`shows only the workspace refresh error at ${width}px in ${theme}`, async ({
+    page,
+  }, testInfo) => {
+    const now = new Date()
+    const workspace = libraryGrid.libraries.items[0]!.workspace
+    const writes: string[] = []
+    const pageErrors: string[] = []
+    await page.setViewportSize({ width, height: 844 })
+    await page.clock.setFixedTime(now)
+    await page.addInitScript((theme) => {
+      localStorage.setItem('ironrag.v1.locale', 'en')
+      localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
+    }, theme)
+    page.on('request', (request) => {
+      const path = new URL(request.url()).pathname
+      if (path.startsWith('/v1/') && !['GET', 'HEAD'].includes(request.method())) {
+        writes.push(`${request.method()} ${path}`)
+      }
+    })
+    page.on('pageerror', (error) => pageErrors.push(error.message))
+    await openMockedApp(page, '/admin/libraries', {
+      authenticated: true,
+      telemetryConsent: 'denied',
+      libraries,
+      libraryQueue: libraryGrid,
+      workspaces: [{ id: workspace.id, name: workspace.displayName, slug: workspace.slug }],
+      catalogWorkspaces: [],
+      catalogWorkspaceRefetchError: true,
+    })
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    const action = page.getByRole('button', { name: 'Create library', exact: true })
+    const dialog = page.getByRole('dialog', { name: 'Create library' })
+    const emptyHint = 'No workspace is available for a new library.'
+    await action.focus()
+    await page.keyboard.press('Enter')
+    await expect(dialog.getByRole('combobox', { name: 'Workspace' })).toHaveAccessibleDescription(
+      emptyHint,
+    )
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    await expect(action).toBeFocused()
+
+    await page.clock.setFixedTime(new Date(now.getTime() + 31_000))
+    await page.keyboard.press('Enter')
+    await expect(dialog.getByText('Could not load workspaces.')).toBeVisible()
+    await expect(dialog.getByText(emptyHint)).toHaveCount(0)
+    await expect(dialog.getByRole('button', { name: 'Try again' })).toBeEnabled()
+    await expect(dialog.getByRole('button', { name: 'Create library' })).toBeDisabled()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await page.screenshot({ path: testInfo.outputPath('workspace-refresh-error.png') })
+    expect(pageErrors).toEqual([])
+    expect(writes).toEqual([])
   })
 }
 
@@ -197,9 +494,9 @@ test('selects a created library after refreshing a stale workspace list', async 
     catalogWorkspaces: workspaces,
     libraryCreation: created,
   })
-  await page.getByRole('button', { name: 'New library', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: 'Create a library' })
-  await dialog.getByRole('combobox', { name: 'Workspace' }).selectOption(target.id)
+  await page.getByRole('button', { name: 'Create library', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Create library' })
+  await chooseOption(dialog.getByRole('combobox', { name: 'Workspace' }), target.name)
   await dialog.getByRole('textbox', { name: 'Library name' }).fill(name)
   await dialog.getByRole('button', { name: 'Create library' }).click()
 
@@ -215,27 +512,29 @@ test('selects a created library after refreshing a stale workspace list', async 
 
 async function verifyCostFacet(page: Page, testInfo: TestInfo) {
   const label = '≥ EUR 1.23 · 3 unpriced calls'
-  await page.getByRole('button', { name: 'Column Cost: sort and filter' }).click()
+  await page.getByRole('button', { name: 'Values in Cost' }).click()
+  const filter = page.getByRole('dialog', { name: 'Cost', exact: true })
+  const search = filter.getByRole('searchbox', { name: 'Search values', exact: true })
   const facetRequest = page.waitForRequest((request) => {
     const url = new URL(request.url())
     return (
       url.pathname === '/v1/admin/libraries/facets' && url.searchParams.get('facetSearch') === label
     )
   })
-  await page.getByRole('searchbox', { name: 'Search values', exact: true }).fill(label)
+  await search.fill(label)
   const facetQuery = new URL((await facetRequest).url()).searchParams
   expect(JSON.parse(facetQuery.get('facetSearchHints')!)).toEqual({
     costs: [{ amount: '1.23', currencyCode: 'EUR', coverage: 'partial', unpricedCallCount: 3 }],
   })
-  await expect(page.getByRole('menuitemcheckbox', { name: label, exact: true })).toBeVisible()
-  await expect(page.getByRole('menuitemcheckbox')).toHaveCount(1)
+  await expect(filter.getByText(label, { exact: true })).toBeVisible()
+  await expect(filter.getByRole('checkbox')).toHaveCount(1)
   await page.screenshot({ path: testInfo.outputPath('libraries-cost-facet.png'), fullPage: false })
 
-  await page.getByRole('searchbox', { name: 'Search values', exact: true }).fill('')
-  const nullOption = page.getByRole('menuitemcheckbox', { name: '∅', exact: true })
+  await search.fill('')
+  const nullOption = filter.getByText('∅', { exact: true })
   await expect(nullOption).toBeVisible()
   // Copy the shared menu's rendered label, not the feature's cost-unknown label.
-  const nullLabel = (await nullOption.getAttribute('aria-label'))!
+  const nullLabel = await nullOption.innerText()
   const nullRequest = page.waitForRequest((request) => {
     const url = new URL(request.url())
     return (
@@ -243,11 +542,11 @@ async function verifyCostFacet(page: Page, testInfo: TestInfo) {
       url.searchParams.get('facetSearch') === nullLabel
     )
   })
-  await page.getByRole('searchbox', { name: 'Search values', exact: true }).fill(nullLabel)
+  await search.fill(nullLabel)
   const nullQuery = new URL((await nullRequest).url()).searchParams
   expect(JSON.parse(nullQuery.get('facetSearchHints')!)).toEqual({ unavailable: true })
   await expect(nullOption).toBeVisible()
-  await expect(page.getByRole('menuitemcheckbox')).toHaveCount(1)
+  await expect(filter.getByRole('checkbox')).toHaveCount(1)
   await page.screenshot({
     path: testInfo.outputPath('libraries-null-cost-facet.png'),
     fullPage: false,
@@ -272,7 +571,7 @@ test('one whole-table search reaches the server over a numeric displayed value',
   await verifyCostFacet(page, testInfo)
 
   const request = listRequest(page)
-  await page.getByPlaceholder('Search libraries or workspaces...').fill('3')
+  await page.getByRole('searchbox', { name: 'Library or workspace' }).fill('3')
   const query = new URL((await request).url()).searchParams
   expect(query.get('search')).toBe('3')
   // The term names the queue column's displayed value, so the client also sends
@@ -290,22 +589,39 @@ test('header sort and column filter reach the server, then the queue link opens 
   await verifyCostFacet(page, testInfo)
 
   const table = page.locator('table')
-  await table.getByRole('button', { name: 'Column In queue: sort and filter' }).click()
-  const sorted = listRequest(page)
-  await page.getByRole('menuitem', { name: 'Sort descending' }).click()
+  await table.getByRole('button', { name: 'In queue: Sort ascending' }).click()
+  const sorted = page.waitForRequest((request) => {
+    const url = new URL(request.url())
+    return (
+      url.pathname === '/v1/admin/libraries' &&
+      url.searchParams.get('sortBy') === 'queue' &&
+      url.searchParams.get('sortOrder') === 'desc'
+    )
+  })
+  await table.getByRole('button', { name: 'In queue: Sort descending' }).click()
   const sortQuery = new URL((await sorted).url()).searchParams
   expect(sortQuery.get('sortBy')).toBe('queue')
   expect(sortQuery.get('sortOrder')).toBe('desc')
 
-  await page.keyboard.press('Escape')
-  await table.getByRole('button', { name: 'Column Workspace: sort and filter' }).click()
-  await page.getByRole('searchbox', { name: 'Search values' }).press('Control+a')
+  await table.getByRole('button', { name: /^Values in Workspace/ }).click()
+  const workspaceFilter = page.getByRole('dialog', { name: 'Workspace', exact: true })
   const filtered = listRequest(page)
-  await page.getByRole('menuitemcheckbox', { name: 'Grid workspace 0' }).click()
+  const workspace = workspaceFilter.getByRole('checkbox', { name: /^Grid workspace 0/ })
+  await workspace.click()
+  await expect(workspace).toBeChecked()
   const filterQuery = new URL((await filtered).url()).searchParams
   expect(filterQuery.get('filters')).toContain('Grid workspace 0')
+  const sharedUrl = new URL(page.url())
+  expect(sharedUrl.searchParams.get('sort')).toBe('queue:desc')
+  expect(sharedUrl.searchParams.get('filters')).toContain('Grid workspace 0')
 
   await page.keyboard.press('Escape')
+  await page.goBack()
+  await expect.poll(() => new URL(page.url()).searchParams.get('filters')).toBeNull()
+  await page.goForward()
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get('filters'))
+    .toContain('Grid workspace 0')
   const link = table.getByRole('link', {
     name: 'Open queue for Alpha library — jobs: 3',
     exact: true,

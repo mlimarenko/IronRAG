@@ -29,12 +29,6 @@ pub(crate) struct DeterministicQueryMessageSet {
     pub(crate) evidence_reproduction_refusal: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GroundedRepairMessageSet {
-    pub(crate) partial_answer_notice: &'static str,
-    pub(crate) unverified_answer_notice: &'static str,
-}
-
 /// Deterministic statements about an explicit document reference that is not
 /// in the searchable index. Each template names only what the store row
 /// proves; `{document}` is the literal. An active row can still be absent
@@ -110,16 +104,6 @@ pub(crate) const RU_DETERMINISTIC_QUERY_MESSAGES: DeterministicQueryMessageSet =
         evidence_reproduction_refusal: "Не удалось сформировать ответ по выбранным источникам: полученные фрагменты нельзя выдать за ответ. Этот ответ ограничен источниками, выбранными для этого вопроса.",
     };
 
-pub(crate) const EN_GROUNDED_REPAIR_MESSAGES: GroundedRepairMessageSet = GroundedRepairMessageSet {
-    partial_answer_notice: "The answer below contains only the source-verified portion. One additional focused retrieval attempt did not fully cover the request.",
-    unverified_answer_notice: "Below is the last completed system answer. One additional retrieval attempt did not close the gap, so completeness and verification are not guaranteed.",
-};
-
-pub(crate) const RU_GROUNDED_REPAIR_MESSAGES: GroundedRepairMessageSet = GroundedRepairMessageSet {
-    partial_answer_notice: "Ниже приведена только подтверждённая источниками часть ответа. Полностью покрыть запрос после одной дополнительной попытки поиска не удалось.",
-    unverified_answer_notice: "Ниже приведён последний завершённый системой ответ. Дополнительная попытка поиска не устранила пробел, поэтому полнота и проверка ответа не гарантированы.",
-};
-
 pub(crate) fn deterministic_answer_labels(language: QueryLanguage) -> DeterministicAnswerLabelSet {
     match language {
         QueryLanguage::Ru => RU_DETERMINISTIC_ANSWER_LABELS,
@@ -150,13 +134,6 @@ pub(crate) fn deterministic_query_messages(
     }
 }
 
-pub(crate) fn grounded_repair_messages(language: QueryLanguage) -> GroundedRepairMessageSet {
-    match language {
-        QueryLanguage::Ru => RU_GROUNDED_REPAIR_MESSAGES,
-        QueryLanguage::En | QueryLanguage::Auto => EN_GROUNDED_REPAIR_MESSAGES,
-    }
-}
-
 pub(crate) fn document_presence_messages(language: QueryLanguage) -> DocumentPresenceMessageSet {
     match language {
         QueryLanguage::Ru => RU_DOCUMENT_PRESENCE_MESSAGES,
@@ -166,20 +143,8 @@ pub(crate) fn document_presence_messages(language: QueryLanguage) -> DocumentPre
 
 #[cfg(test)]
 mod tests {
-    use super::{deterministic_answer_language, grounded_repair_messages};
+    use super::deterministic_answer_language;
     use crate::domains::query_ir::{QueryAct, QueryIR, QueryLanguage, QueryScope};
-
-    #[test]
-    fn repair_catalog_uses_only_the_explicit_typed_language() {
-        assert_eq!(
-            grounded_repair_messages(QueryLanguage::Auto).partial_answer_notice,
-            grounded_repair_messages(QueryLanguage::En).partial_answer_notice,
-        );
-        assert_ne!(
-            grounded_repair_messages(QueryLanguage::Ru).partial_answer_notice,
-            grounded_repair_messages(QueryLanguage::En).partial_answer_notice,
-        );
-    }
 
     #[test]
     fn answer_language_resolver_uses_typed_language_and_defaults_auto_to_english() {

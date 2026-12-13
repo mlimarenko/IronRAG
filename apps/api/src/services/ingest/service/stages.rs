@@ -62,6 +62,11 @@ impl IngestService {
         let Some((row, _attempt)) = appended else {
             return Err(ApiError::resource_not_found("active ingest_attempt", command.attempt_id));
         };
+        crate::observability::metrics::record_ingest_stage(
+            &stage_name,
+            &stage_state,
+            command.elapsed_ms,
+        );
         Ok(map_stage_event_row(row))
     }
 

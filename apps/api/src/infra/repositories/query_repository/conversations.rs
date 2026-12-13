@@ -15,6 +15,7 @@ pub async fn list_conversations_by_library(
             created_by_principal_id,
             title,
             conversation_state::text as conversation_state_text,
+            request_surface::text as request_surface,
             created_at,
             updated_at
          from query_conversation
@@ -43,6 +44,7 @@ pub async fn get_conversation_by_id(
             created_by_principal_id,
             title,
             conversation_state::text as conversation_state_text,
+            request_surface::text as request_surface,
             created_at,
             updated_at
          from query_conversation
@@ -93,6 +95,7 @@ pub async fn create_conversation(
             created_by_principal_id,
             title,
             conversation_state::text as conversation_state_text,
+            request_surface::text as request_surface,
             created_at,
             updated_at",
     )
@@ -230,6 +233,7 @@ pub async fn initialize_conversation_title(
             created_by_principal_id,
             title,
             conversation_state::text as conversation_state_text,
+            request_surface::text as request_surface,
             created_at,
             updated_at
          from query_conversation
@@ -267,6 +271,7 @@ pub async fn rename_ui_conversation(
             created_by_principal_id,
             title,
             conversation_state::text as conversation_state_text,
+            request_surface::text as request_surface,
             created_at,
             updated_at",
     )

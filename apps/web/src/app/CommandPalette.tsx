@@ -1,11 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Code2, Command, FilePlus2, Moon, type LucideIcon } from 'lucide-react'
+import { Code2, Command, Moon, type LucideIcon } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useApp } from '@/shared/contexts/app-context'
 import { adminNav, mainNav } from './navigation'
-import { usePreferences } from './preferences-context'
-import { Badge, Modal, SearchBox } from '@/shared/ui'
+import { themeLabelKeys, usePreferences } from './preferences-context'
+import { SearchBox } from '@/components/ui'
+import { Badge, Modal } from '@/shared/ui'
 
 type PaletteCommand = {
   label: string
@@ -32,11 +33,7 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement>(null)
   const listboxId = useId()
   const commands = useMemo(() => {
-    const themeLabel = {
-      dark: t('common.themeDark'),
-      light: t('common.themeLight'),
-      system: t('common.themeSystem'),
-    }[theme]
+    const themeLabel = t(themeLabelKeys[theme])
     // Derived from the sidebar tables rather than restated here: a second copy
     // drifted, and the palette ended up offering the assistant under a
     // different icon than the sidebar while reaching only one of the eight
@@ -48,12 +45,6 @@ export function CommandPalette({
         icon,
         run: () => navigate(route),
       })),
-      {
-        label: t('documents.add'),
-        category: t('nav.documents'),
-        icon: FilePlus2,
-        run: () => navigate('/documents?upload=1'),
-      },
       {
         label: t('shell.devMode'),
         state: devMode ? t('common.on') : t('common.off'),
@@ -194,7 +185,9 @@ export function CommandPalette({
           </button>
         ))}
       </div>
-      {filtered.length === 0 && <p role="status">{t('common.noMatches')}</p>}
+      {filtered.length === 0 && (
+        <output className="command-palette-empty">{t('common.noMatches')}</output>
+      )}
     </Modal>
   )
 }

@@ -73,6 +73,7 @@ fn runtime_profile(kind: &str) -> ProviderRuntimeProfile {
         embeddings_path: Some("/embeddings".to_string()),
         models_path: Some("/models".to_string()),
         score_criteria: Vec::new(),
+        tool_protocol: None,
     }
 }
 
@@ -124,10 +125,18 @@ async fn every_prepare_call_site_error(
         "open_embeddings_endpoint",
         gateway.open_embeddings_endpoint("openai", &resolved).await.expect_err("embeddings"),
     ));
-    failures.push((
-        "open_chat_endpoint",
-        gateway.open_chat_endpoint("openai", &resolved).await.expect_err("chat endpoint"),
-    ));
+    for (name, path) in [
+        ("chat endpoint", resolved.runtime.chat_path.as_str()),
+        ("Responses endpoint", super::openai_responses::TOOL_PATH),
+    ] {
+        failures.push((
+            name,
+            gateway
+                .open_provider_endpoint("openai", &resolved, path)
+                .await
+                .expect_err("generation endpoint"),
+        ));
+    }
     failures.push((
         "call_native_chat",
         gateway

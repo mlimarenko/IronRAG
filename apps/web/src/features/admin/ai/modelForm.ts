@@ -8,6 +8,7 @@ export type ModelForm = {
   contextWindow: string
   maxOutputTokens: string
   purposes: AiBindingPurpose[]
+  pricingEnabled: boolean
   currency: string
   input: string
   cachedInput: string
@@ -27,11 +28,12 @@ export const EMPTY_MODEL_FORM: ModelForm = {
   contextWindow: '',
   maxOutputTokens: '',
   purposes: [],
+  pricingEnabled: false,
   currency: 'USD',
-  input: '0',
-  cachedInput: '0',
-  cacheWrite: '0',
-  output: '0',
+  input: '',
+  cachedInput: '',
+  cacheWrite: '',
+  output: '',
   longEnabled: false,
   longThreshold: '',
   longInput: '',
@@ -40,7 +42,7 @@ export const EMPTY_MODEL_FORM: ModelForm = {
 }
 
 export function formFromModel(model: AdminModelOption): ModelForm {
-  const long = model.pricing.longContext
+  const long = model.pricing?.longContext
   return {
     providerCatalogId: model.providerCatalogId,
     modelName: model.modelName,
@@ -48,11 +50,12 @@ export function formFromModel(model: AdminModelOption): ModelForm {
     contextWindow: model.contextWindow == null ? '' : String(model.contextWindow),
     maxOutputTokens: model.maxOutputTokens == null ? '' : String(model.maxOutputTokens),
     purposes: model.allowedBindingPurposes,
-    currency: model.pricing.currencyCode,
-    input: model.pricing.inputPricePer1m,
-    cachedInput: model.pricing.cachedInputPricePer1m,
-    cacheWrite: model.pricing.cacheWriteInputPricePer1m,
-    output: model.pricing.outputPricePer1m,
+    pricingEnabled: model.pricing != null,
+    currency: model.pricing?.currencyCode ?? 'USD',
+    input: model.pricing?.inputPricePer1m ?? '',
+    cachedInput: model.pricing?.cachedInputPricePer1m ?? '',
+    cacheWrite: model.pricing?.cacheWriteInputPricePer1m ?? '',
+    output: model.pricing?.outputPricePer1m ?? '',
     longEnabled: Boolean(long),
     longThreshold: long ? String(long.thresholdTokens) : '',
     longInput: long?.inputPricePer1m ?? '',
@@ -61,12 +64,13 @@ export function formFromModel(model: AdminModelOption): ModelForm {
   }
 }
 
-export function pricingFromForm(form: ModelForm): ModelPricing {
+export function pricingFromForm(form: ModelForm): ModelPricing | null {
+  if (!form.pricingEnabled) return null
   return {
     currencyCode: form.currency.trim().toUpperCase(),
     inputPricePer1m: form.input,
-    cachedInputPricePer1m: form.cachedInput,
-    cacheWriteInputPricePer1m: form.cacheWrite,
+    cachedInputPricePer1m: form.cachedInput || null,
+    cacheWriteInputPricePer1m: form.cacheWrite || null,
     outputPricePer1m: form.output,
     ...(form.longEnabled
       ? {

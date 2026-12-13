@@ -172,7 +172,7 @@ pub(super) struct RetrievalLaneContext<'a> {
 pub(crate) struct DocumentChunkRetrievalRequest<'a> {
     pub(crate) state: &'a AppState,
     pub(crate) library_id: Uuid,
-    pub(crate) question: &'a str,
+    pub(crate) user_question: &'a str,
     pub(crate) forced_target_document_ids: Option<&'a BTreeSet<Uuid>>,
     pub(crate) plan: &'a RuntimeQueryPlan,
     pub(crate) limit: usize,
@@ -245,7 +245,7 @@ pub(crate) async fn retrieve_document_chunks(
     let DocumentChunkRetrievalRequest {
         state,
         library_id,
-        question,
+        user_question,
         forced_target_document_ids,
         plan,
         limit,
@@ -256,6 +256,7 @@ pub(crate) async fn retrieve_document_chunks(
         query_ir,
         include_debug,
     } = request;
+    let question = query_ir.map_or(user_question, |ir| ir.effective_retrieval_query(user_question));
     // Load the library's retrieval config to derive the lexical text-search
     // A retrieval pass requires an existing library with persisted retrieval
     // configuration; missing rows/configuration are integrity errors.
@@ -274,10 +275,10 @@ pub(crate) async fn retrieve_document_chunks(
     let text_search_config = resolve_text_search_config(Some(stored_retrieval_config))
         .context("failed to plan lexical retrieval from stored library configuration")?;
     let forced_pin = forced_target_document_ids.is_some_and(|ids| !ids.is_empty());
-    let targeted_document_ids = forced_target_document_ids
-        .filter(|ids| !ids.is_empty())
-        .cloned()
-        .unwrap_or_else(|| resolve_scoped_target_document_ids(question, query_ir, document_index));
+    let targeted_document_ids =
+        forced_target_document_ids.filter(|ids| !ids.is_empty()).cloned().unwrap_or_else(|| {
+            resolve_scoped_target_document_ids(user_question, query_ir, document_index)
+        });
     // P3 coverage fallback is armed only for a *compiler-inferred*
     // single-document focus pin. An explicit document reference (forced
     // target, or a title/filename the user literally named) is an intent

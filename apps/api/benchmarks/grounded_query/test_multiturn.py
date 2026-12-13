@@ -136,7 +136,7 @@ class MultiturnTests(unittest.TestCase):
                 if path.startswith("/billing/") and execution_id in (final, child):
                     result = evidence(
                         "0" if execution_id == final else "0.00157591",
-                        calls=0 if execution_id == final else 6,
+                        calls=1 if execution_id == final else 6,
                     )
                     result["owningExecutionId"] = execution_id
                     return result
@@ -389,7 +389,12 @@ class MultiturnTests(unittest.TestCase):
         self.assertFalse(summary["historyComplete"])
         result["turnExecutions"][0]["executionCost"]["evidence"]["components"][0][
             "billing"
-        ].update(unpricedProviderCallCount=2, costCoverage="unknown")
+        ].update(
+            unpricedProviderCallCount=2,
+            costCoverage="unknown",
+            totalCost=None,
+            currencyCode=None,
+        )
         summary = benchmark.build_conversation_cost_summary([result])
         self.assertFalse(summary["complete"])
         self.assertEqual(summary["coverageCounts"]["unknown"], 1)

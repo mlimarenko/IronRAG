@@ -1,9 +1,11 @@
-import { AlertTriangle, Download, LoaderCircle, Upload } from 'lucide-react'
-import { useState } from 'react'
+import { getBranding } from '@/app/branding'
+import { CheckboxField, Field, Select } from '@/components/ui'
+import { AlertTriangle, LoaderCircle, Upload } from 'lucide-react'
+import { useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Button, Modal } from '@/shared/ui'
-import { errorMessage } from '@/shared/lib/errorMessage'
+import { formatBytes } from '@/shared/format'
 import {
   downloadLibrarySnapshot,
   downloadWorkspaceSnapshot,
@@ -15,36 +17,6 @@ type SnapshotDialogProps = {
   row: AdminLibraryRow
   open: boolean
   onOpenChange: (open: boolean) => void
-}
-
-function ToggleRow({
-  checked,
-  disabled = false,
-  label,
-  description,
-  onChange,
-}: Readonly<{
-  checked: boolean
-  disabled?: boolean
-  label: string
-  description: string
-  onChange: (checked: boolean) => void
-}>) {
-  return (
-    <label className="snapshot-option">
-      <input
-        type="checkbox"
-        aria-label={label}
-        checked={checked}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.checked)}
-      />
-      <span>
-        <strong>{label}</strong>
-        <small>{description}</small>
-      </span>
-    </label>
-  )
 }
 
 export function SnapshotExportDialog({ row, open, onOpenChange }: Readonly<SnapshotDialogProps>) {
@@ -77,43 +49,36 @@ export function SnapshotExportDialog({ row, open, onOpenChange }: Readonly<Snaps
     <Modal
       open={open}
       onOpenChange={onOpenChange}
-      title={t('admin.snapshot.exportTitle')}
-      description={t('admin.snapshot.exportDesc')}
+      title={t('admin.snapshot.export')}
+      description={t('admin.snapshot.exportDesc', {
+        library: row.displayName,
+        workspace: row.workspace.displayName,
+      })}
       footer={
         <>
           <Button onClick={() => onOpenChange(false)}>{t('common.cancel')}</Button>
-          <Button onClick={exportWorkspace}>
-            <Download size={14} />
-            {t('admin.libraries.snapshot.exportWorkspace')}
-          </Button>
-          <Button variant="primary" onClick={exportLibrary}>
-            <Download size={14} />
+          <Button onClick={exportWorkspace}>{t('admin.libraries.snapshot.exportWorkspace')}</Button>
+          <Button variant="default" onClick={exportLibrary}>
             {t('admin.libraries.snapshot.exportLibrary')}
           </Button>
         </>
       }
     >
       <div className="snapshot-options">
-        <ToggleRow
-          checked
-          disabled
-          label={t('admin.snapshot.libraryDataLabel')}
-          description={t('admin.snapshot.libraryDataDesc')}
-          onChange={() => undefined}
-        />
-        <ToggleRow
+        <p>{t('admin.snapshot.libraryDataDesc')}</p>
+        <CheckboxField
           checked={includeBlobs}
           label={t('admin.snapshot.includeBlobsLabel')}
           description={t('admin.snapshot.includeBlobsDesc')}
           onChange={setIncludeBlobs}
         />
-        <ToggleRow
+        <CheckboxField
           checked={includeWorkspace}
           label={t('admin.snapshot.includeWorkspaceLabel')}
           description={t('admin.snapshot.includeWorkspaceDesc')}
           onChange={setIncludeWorkspace}
         />
-        <ToggleRow
+        <CheckboxField
           checked={includeAiConfig}
           label={t('admin.snapshot.includeAiConfigLabel')}
           description={t('admin.snapshot.includeAiConfigDesc')}
@@ -138,11 +103,14 @@ export function SnapshotRestoreDialog({
 }: Readonly<SnapshotRestoreDialogProps>) {
   const { t } = useTranslation()
   const [file, setFile] = useState<File | null>(null)
-  const [scope, setScope] = useState<'library' | 'workspace'>('library')
-  const [overwrite, setOverwrite] = useState<'reject' | 'replace'>('reject')
+  const [scope, setScope] = useState<RestoreSnapshotInput['scope']>('library')
+  const [overwrite, setOverwrite] = useState<RestoreSnapshotInput['overwrite']>('reject')
+  const warningId = useId()
+  const fileInfoId = useId()
+  const replacing = overwrite === 'replace'
 
   const runRestore = async () => {
-    if (!file) return
+    if (!file || busy) return
     try {
       await onRestore({
         scope,
@@ -157,8 +125,8 @@ export function SnapshotRestoreDialog({
           : t('admin.libraries.snapshot.workspaceImportReady'),
       )
       onOpenChange(false)
-    } catch (error: unknown) {
-      toast.error(errorMessage(error, t('admin.snapshot.importFailed')))
+    } catch {
+      toast.error(t('admin.snapshot.importFailed'))
     }
   }
 
@@ -166,67 +134,96 @@ export function SnapshotRestoreDialog({
     <Modal
       open={open}
       onOpenChange={onOpenChange}
-      title={t('admin.snapshot.importTitle')}
+      dismissible={!busy}
+      title={t('admin.snapshot.import')}
       description={t('admin.snapshot.importDesc', { productName: getBranding().displayName })}
       footer={
         <>
           <Button disabled={busy} onClick={() => onOpenChange(false)}>
             {t('common.cancel')}
           </Button>
-          <Button variant="primary" disabled={!file || busy} onClick={runRestore}>
-            {busy ? <LoaderCircle className="spin" size={14} /> : <Upload size={14} />}
-            {t('admin.snapshot.runImport')}
+          <Button
+            variant={replacing ? 'destructive' : 'default'}
+            disabled={!file || busy}
+            onClick={runRestore}
+          >
+            {busy && <LoaderCircle className="spin" size={14} aria-hidden="true" />}
+            {t('admin.snapshot.import')}
           </Button>
         </>
       }
     >
       <label className="file-drop">
-        <Upload size={24} />
+        <Upload size={20} aria-hidden="true" />
         <strong>{file?.name ?? t('admin.libraries.snapshot.chooseArchive')}</strong>
-        <span>
+        <span id={fileInfoId}>
           {file
-            ? t('admin.libraries.snapshot.archiveSize', {
-                size: (file.size / (1024 * 1024)).toFixed(1),
-              })
+            ? t('admin.libraries.snapshot.archiveSize', { size: formatBytes(file.size) })
             : t('admin.libraries.snapshot.archiveHint')}
         </span>
         <input
           type="file"
+          disabled={busy}
+          aria-label={t('admin.libraries.snapshot.chooseArchive')}
+          aria-describedby={fileInfoId}
           accept=".tar.zst,.zst,.tar,application/zstd,application/x-tar"
           onChange={(event) => setFile(event.target.files?.[0] ?? null)}
         />
       </label>
-      <div className="snapshot-restore-grid">
-        <label className="field">
-          <span>{t('admin.libraries.snapshot.restoreScope')}</span>
-          <select
-            className="input"
-            value={scope}
-            onChange={(event) => setScope(event.target.value as 'library' | 'workspace')}
-          >
-            <option value="library">{t('admin.libraries.snapshot.scopeLibrary')}</option>
-            <option value="workspace">{t('admin.libraries.snapshot.scopeWorkspace')}</option>
-          </select>
-        </label>
-        <label className="field">
-          <span>{t('admin.snapshot.overwriteTitle')}</span>
-          <select
-            className="input"
-            value={overwrite}
-            onChange={(event) => setOverwrite(event.target.value as 'reject' | 'replace')}
-          >
-            <option value="reject">{t('admin.snapshot.overwriteReject')}</option>
-            <option value="replace">{t('admin.snapshot.overwriteReplace')}</option>
-          </select>
-        </label>
+      <div className="grid gap-4">
+        <Field label={t('admin.libraries.snapshot.restoreScope')}>
+          {(control) => (
+            <Select<RestoreSnapshotInput['scope']>
+              {...control}
+              value={scope}
+              pending={busy}
+              options={[
+                {
+                  value: 'library',
+                  label: t('admin.libraries.snapshot.scopeLibrary', { name: row.displayName }),
+                },
+                {
+                  value: 'workspace',
+                  label: t('admin.libraries.snapshot.scopeWorkspace', {
+                    name: row.workspace.displayName,
+                  }),
+                },
+              ]}
+              onValueChange={(next) => {
+                if (scope !== next) setOverwrite('reject')
+                setScope(next)
+              }}
+            />
+          )}
+        </Field>
+        <Field
+          label={t('admin.snapshot.overwriteTitle')}
+          aria-describedby={replacing ? warningId : undefined}
+        >
+          {(control) => (
+            <Select<RestoreSnapshotInput['overwrite']>
+              {...control}
+              value={overwrite}
+              pending={busy}
+              options={[
+                { value: 'reject', label: t('admin.snapshot.overwriteReject') },
+                { value: 'replace', label: t('admin.snapshot.overwriteReplace') },
+              ]}
+              onValueChange={setOverwrite}
+            />
+          )}
+        </Field>
       </div>
-      {overwrite === 'replace' && (
-        <div className="snapshot-warning">
-          <AlertTriangle size={15} />
-          <span>{t('admin.snapshot.overwriteReplaceWarn')}</span>
+      {replacing && (
+        <div className="snapshot-warning" id={warningId} role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <span>
+            {t('admin.snapshot.overwriteReplaceWarn', {
+              name: scope === 'library' ? row.displayName : row.workspace.displayName,
+            })}
+          </span>
         </div>
       )}
     </Modal>
   )
 }
-import { getBranding } from '@/app/branding'

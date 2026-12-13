@@ -1,439 +1,297 @@
-<div align="center">
+# Установка и обновление IronRAG
 
-# Установка и начальная настройка
+[Ресурсы](./CAPACITY-PLANNING.md) · [Модели](./AI-BINDINGS.md) · [English](../en/INSTALL.md)
 
-### Интерактивная и автоматическая установка, ключи провайдеров и телеметрия
+Для нового сервера используйте [установщик](#новая-установка) или
+[Helm](#kubernetes). Если уже есть база, сначала прочитайте
+[порядок обновления](#обновление). В частности, **том PostgreSQL 18 нельзя
+подключать к PostgreSQL 19**.
 
-[Обзор](./README.md) | [English](../en/INSTALL.md) | [AI bindings](./AI-BINDINGS.md) | [Шифрование credential](./CREDENTIAL-ENCRYPTION.md) | [Capacity planning](./CAPACITY-PLANNING.md)
+## Новая установка
 
-</div>
+Нужны Bash, Docker с командой `docker compose` и доступ к образам.
+Для небольшого сервера с одним воркером и файловым хранилищем начните с
+4 vCPU и 6 ГиБ RAM. На таком хосте установщик предлагает `micro` для проб.
+Чтобы использовать базовые лимиты памяти Compose, выберите `small`.
 
-## Интерактивная установка
+1. В каталоге для новой установки скачайте скрипт и проверьте план:
 
-Для существующей установки v0.6.3 выполните
-[процедуру обновления до v0.6.4](#обновление-с-v063-до-v064) до запуска новых
-образов или повторного запуска установщика.
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/mlimarenko/IronRAG/master/install.sh -o install.sh
+   bash install.sh --profile small --non-interactive --plan-only
+   ```
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/IronRAG/master/install.sh | bash
+   `--plan-only` не загружает образы, не пишет `.env` и не проверяет
+   совместимость существующей БД. [Сравните профили и пики](./CAPACITY-PLANNING.md#профили-установщика).
+
+2. Запустите установку. По умолчанию скрипт берет последний публичный выпуск
+   и создает каталог `./ironrag`. Для конкретного выпуска и каталога укажите
+   их первыми аргументами: `bash install.sh "$VERSION" "$INSTALL_DIR"`.
+
+   ```sh
+   bash install.sh --profile small
+   cd ironrag
+   docker compose ps -a
+   ```
+
+3. Проверьте, что `startup` завершился с кодом `0`, а `backend`, `worker`
+   и `frontend` перешли в `healthy`. Если запуск прервался, начните с
+   `docker compose logs --tail=80 startup`. Не удаляйте тома для повторной попытки.
+4. Откройте [http://127.0.0.1:19000](http://127.0.0.1:19000) или выбранный порт.
+   Войдите под администратором или создайте его, если пропустили этот шаг.
+   До первого входа ограничьте доступ к порту: Compose публикует его на хосте.
+5. [Назначьте модели для задач библиотеки](./AI-BINDINGS.md).
+   Для изображений и сканов нужна привязка `extract_text` с поддержкой Vision.
+   Загрузите документ и [проверьте результат обработки](./PIPELINE.md).
+
+Сохраните `.env` вместе с резервной копией установки в защищенном хранилище.
+При первой установке скрипт создает `IRONRAG_CREDENTIAL_MASTER_KEY`. Другой
+ключ не расшифрует сохраненные данные. Если сохранились тома, но утрачен
+`.env`, восстановите исходный файл. `--reset-volumes` удаляет данные.
+Для сброса должны совпасть имя тома и метки Compose проекта и тома.
+Исключение для старых установок: у проекта `ironrag` можно сбросить том
+со стандартным именем, если Docker подтвердил отсутствие меток.
+
+## Автоматическая установка
+
+Для запуска без запросов используйте `--non-interactive`. Даже при передаче
+скрипта через канал установщик может открыть `/dev/tty`. Флаги порта и
+профиля имеют приоритет над `IRONRAG_PORT` и `IRONRAG_PROFILE`.
+
+```sh
+bash install.sh --non-interactive --profile small --port 8080
 ```
 
-Установщик проверяет ресурсы хоста, рекомендует профиль с ограничениями памяти,
-CPU и параллелизма загрузки, затем запрашивает порт и начальную учётную запись
-администратора. Перед записью он показывает итоговую конфигурацию. Ключи
-провайдеров задаются переменными окружения ниже или в интерфейсе. При повторном
-запуске сохраняются существующие секреты `.env` и выбранные ограничения, а
-образы IronRAG обновляются до выбранного тега версии.
+Для начальной учетной записи передайте вместе `IRONRAG_ADMIN_LOGIN`,
+`IRONRAG_ADMIN_EMAIL` и `IRONRAG_ADMIN_PASSWORD` через окружение либо
+оставьте все три пустыми. Передавайте секреты из защищенного хранилища,
+не в аргументах команд. Все параметры: `bash install.sh --help`.
 
-Текст на изображениях во всех профилях распознаёт LLM Vision через настроенный
-binding `extract_text`. Xberg извлекает native text/structure и рендерит страницы;
-ни один профиль не устанавливает локальную OCR-модель. Перед загрузкой изображений
-или сканов настройте Vision-совместимый binding в **Admin → AI → Bindings**.
+### Ключи провайдеров
 
-Установщик рекомендует `micro` при RAM меньше 8 GiB, `small` при RAM меньше
-16 GiB, `medium` при RAM меньше 32 GiB, иначе `large`. Лимиты воркера:
-768 MiB, 1536 MiB, 3072 MiB и 5120 MiB соответственно. Проверяется сумма caps
-с резервом max(512 MiB, 12% RAM) для хоста. В Compose лимит воркера по умолчанию
-3072 MiB; Helm запускает одну реплику с request 768 MiB и limit 3 GiB.
-Native rendering и кодирование изображений по-прежнему требуют ограниченной RAM;
-эти настройки не гарантируют ёмкость или качество распознавания любого корпуса.
+Добавьте их через интерфейс или задайте `IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64`.
+Это JSON-объект в стандартной кодировке Base64: ключ - точный `kind` провайдера,
+значение - строка ключа API. Base64 не шифрует данные. Установщику нужен
+Python 3 для проверки непустой карты.
 
-Для существующих закреплённых лимитов примените `--recompute-resources`.
-Иначе секреты и вручную заданные caps сохраняются. Образ backend собирает
-`ironrag-extract` по locked Cargo graph; распознавание текста изображений
-выполняет удалённый Vision-провайдер, а не встроенные модели.
+Ограничения: до 256 записей и 1 МиБ JSON до кодирования, до 128 байт UTF-8 на
+имя и 64 КиБ на значение. Непустая переменная окружения заменяет карту целиком;
+пустая сохраняет ее в `.env`. Старые переменные `IRONRAG_<PROVIDER>_API_KEY`
+нужно заменить картой. В `.env` используйте по одному присваиванию на строку;
+значение в кавычках может занимать несколько строк.
 
-Полный список флагов и переменных — `./install.sh --help`; `--plan-only`
-печатает обнаруженный профиль без записи и деплоя.
+### Вход, прокси и диагностика
 
-## Переход встроенного PostgreSQL на версию 19
+- [Настройки OIDC и роли](./IAM.md). Задайте внешний адрес в
+  `IRONRAG_FRONTEND_ORIGIN`. По умолчанию допущенный пользователь SSO получает
+  `viewer`. `IRONRAG_OIDC_ADMIN_ON_FIRST_LOGIN=true` выдает `admin` **всем**
+  новым допущенным пользователям, а не только одному.
+- [Обратный прокси, TLS и оформление](./FRONTEND-TRANSPORT.md).
+- [Журналы и телеметрия](./OBSERVABILITY.md). Для браузера адрес коллектора
+  `VITE_OTEL_EXPORTER_OTLP_ENDPOINT` задается при сборке. Передача требует
+  согласия пользователя. Для `/otlp/` веб-контейнер использует `IRONRAG_OTLP_UPSTREAM`.
+  Для отправки внутренних ошибок API в GlitchTip или Sentry используется файл
+  HTTPS DSN `IRONRAG_ERROR_REPORTING_DSN_FILE`.
+- [Хранение и смена ключа шифрования](./CREDENTIAL-ENCRYPTION.md).
 
-Новые установки со встроенной БД используют PostgreSQL 19 и pgvector 0.8.7.
-Для существующей БД PostgreSQL 18 нужна миграция, а не замена образа. Сохраните
-прежние том и образ. Не направляйте `PGDATA` PostgreSQL 19 на старые файлы и не
-удаляйте том, чтобы обойти отказ при запуске.
+## Из исходников
 
-1. Проверьте логический перенос на отдельном PostgreSQL 19. Сверьте кодировку,
-   локаль, расширения, роли и права, журнал миграций схемы, векторные индексы и
-   выборку записей. Измерьте длительность на копии базы. Хранилище контента,
-   ключ шифрования и учетные данные БД не меняйте.
-2. Остановите API, worker, коннекторы и другие процессы, которые пишут в базу,
-   и дождитесь окончания записей. Сделайте и проверьте свежую резервную копию.
-   Для базы используйте custom format `pg_dump`. Если нужны отдельные роли,
-   сохраните их определения. Дамп ролей может содержать хеши паролей; храните
-   его вместе с защищенной резервной копией. Прежний том не изменяйте.
-3. Инициализируйте PostgreSQL 19 на **новом** томе и восстановите базу
-   `pg_restore --exit-on-error`. В Compose сохраните имя проекта, укажите новый
-   том через `IRONRAG_POSTGRES_VOLUME_NAME` и запустите только БД:
-   `docker compose up -d --no-deps postgres`. В Helm подготовьте отдельный
-   кластер на новом PVC вне Service, через который работает приложение. При
-   переключении укажите этот PVC в `dependencies.postgres.persistence.existingClaim`.
-   Не запускайте обычную выкладку приложения до завершения восстановления.
-4. Проверьте версии сервера и расширения, журнал схемы, число записей, права
-   и векторный поиск на восстановленной базе. Запустите приложение с новым
-   томом и проверьте готовность до возврата трафика. Старый том остается
-   точкой отката только до первых записей на новом; после них простое
-   переключение назад потеряет новые данные.
+Для **нового** локального проекта с отдельными томами подготовьте `.env`
+из файлов текущей версии, затем соберите и запустите образы:
 
-Для внешнего PostgreSQL используйте процедуру обновления поставщика БД.
-Проверьте pgvector до изменения подключения IronRAG.
-
-## Обновление с v0.6.3 до v0.6.4
-
-Для обновления нужны окно обслуживания и защищенный переход
-[`text-publication-schema`](./CLI.md#migrate-text-publication-schema).
-Точный predecessor, условия отказа и поведение схемы описаны в справочнике этой
-команды. Не запускайте новый startup на старой схеме и не обходите отказ ручной
-правкой SQLx ledger.
-
-Подготовьте Compose-конфигурацию или Helm chart из опубликованного v0.6.4 и
-проверенные digest образов backend, frontend и всех включенных комплектных
-коннекторов. Миграция и новые startup, API и worker должны использовать **один
-digest backend**. Исполняемый файл поставляется по пути
-`/usr/local/bin/ironrag-maintenance`, это не `ironrag-cli`. Он читает окружение
-backend, включая `IRONRAG_DATABASE_URL`.
-
-Сохраните идентичность и настройки установки: проект Compose или release и
-namespace Helm, базу и том/PVC PostgreSQL, расширение vector и его данные, том
-или bucket исходных файлов, Secrets и `IRONRAG_CREDENTIAL_MASTER_KEY`.
-Не создавайте новые ключи и хранилища, не обновляйте PostgreSQL, Redis или
-расширение vector в рамках этой процедуры. При переходе на конфигурацию релиза
-сохраните текущие образы зависимостей, несущих данные.
-
-До dry-run и apply закройте прием новых запросов и данных коннекторов, дождитесь
-завершения текущей работы и остановите **всех** старых writers: API, workers и
-команды обслуживания. Учтите отдельные коннекторы, задания по расписанию и
-другие реплики. Исключите их повторный запуск supervisor, autoscaler или
-GitOps-контроллером. Одна команда остановки не доказывает дренирование. Убедитесь,
-что writers больше не работают, затем сделайте и проверьте резервную копию
-PostgreSQL и исходных файлов для отката. Сохраните соответствующие ключи,
-конфигурацию и образы v0.6.3. Зависимости должны оставаться доступны для команды
-обслуживания без запуска старого приложения.
-
-### Compose
-
-Используйте каталог существующей установки, прежнее имя проекта и `.env`.
-Измените только образы приложения; вместо placeholders укажите проверенные
-digest v0.6.4:
-
-```dotenv
-IRONRAG_BACKEND_IMAGE=pipingspace/ironrag-backend:v0.6.4@sha256:<backend-digest>
-IRONRAG_FRONTEND_IMAGE=pipingspace/ironrag-frontend:v0.6.4@sha256:<frontend-digest>
-```
-
-В [Compose-конфигурации](../../docker-compose.yml) `startup`, `backend` и `worker`
-используют общий образ backend и runtime-окружение. Проверьте конфигурацию и
-загрузите образы без запуска сервисов:
-
-```bash
-docker compose config --quiet
-docker compose pull startup backend worker frontend
-```
-
-После закрытия приема и завершения текущей работы остановите роли приложения.
-Внешних writers остановите отдельно; перед продолжением выполните описанную
-выше проверку резервной копии:
-
-```bash
-docker compose stop frontend backend worker startup
-```
-
-Запустите предварительную проверку из нового backend с окружением и mounts этого
-сервиса. `--no-deps` запрещает Compose запускать обычный startup и зависимости;
-`--entrypoint` выбирает поставляемый maintenance-бинарь:
-
-```bash
-docker compose run --rm --no-deps \
-  --entrypoint /usr/local/bin/ironrag-maintenance backend \
-  migrate text-publication-schema --json
-```
-
-Проверьте успешный результат dry-run и резервную копию до отдельного шага apply.
-Writers должны оставаться остановленными, образ и конфигурация не меняются:
-
-```bash
-docker compose run --rm --no-deps \
-  --entrypoint /usr/local/bin/ironrag-maintenance backend \
-  migrate text-publication-schema --apply --json
-```
-
-Только после успешного apply пересоздайте штатный контейнер startup:
-
-```bash
-docker compose up -d --no-deps --no-build --force-recreate startup
-docker compose logs --tail=80 startup
-docker compose ps -a startup
-```
-
-Дождитесь завершения `startup` с кодом 0. Наличия логов или работающего контейнера
-недостаточно. Затем замените API, worker и frontend:
-
-```bash
-docker compose up -d --no-deps --no-build backend worker frontend
+```sh
+git clone https://github.com/mlimarenko/IronRAG.git
+cd IronRAG
+IRONRAG_INSTALL_SKIP_DOWNLOAD=1 IRONRAG_INSTALL_SKIP_DEPLOY=1 \
+  bash install.sh local . --profile small --non-interactive
+make docker-local-build
+make docker-local-up
 docker compose ps -a
 ```
 
-Проверьте readiness API и worker и здоровье frontend. До открытия приема
-замените образы всех включенных коннекторов проверенными артефактами v0.6.4,
-сохранив их настройки. Эти команды не заменяют сервисы хранения и не удаляют тома.
+`make` берет версию из Git. Обычный `docker compose up` сам по себе не
+гарантирует запуск собранных локально образов.
 
-### Helm
+## Kubernetes
 
-Используйте прежние имя release и namespace и проверенный values-файл для chart
-из опубликованного v0.6.4. Сохраните образы зависимостей, Secrets, PVC и настройки
-хранения. В `api.image.digest` и `worker.image.digest` задайте один проверенный
-backend `sha256:…`, а в `web.image.digest` - проверенный digest frontend.
-Сохраните соответствующие repositories. Digest имеет приоритет над `image.tag`:
-смена тега при оставленном старом digest не заменит образ.
+Подготовьте файл [values](../../charts/ironrag/values.yaml) для своего домена,
+хранилища и версии образов. Проверьте `app.frontendOrigin`, образы `api`,
+`worker` и `web`. Если не заданы `digest` и `tag`, чарт использует
+`v<appVersion>` из [Chart.yaml](../../charts/ironrag/Chart.yaml).
 
-Штатный [startup Job](../../charts/ironrag/templates/startup-job.yaml) использует
-`api.image`; init containers API и worker ждут Job своей ревизии release.
-В chart **нет** value для команды миграции. Startup gate не останавливает старые
-pods: API использует rolling update. Обычный `helm upgrade` не заменяет
-дренирование writers и ручной переход схемы.
+1. Создайте Secret приложения по [шаблону](../../charts/ironrag/templates/runtime-secret.yaml),
+   включая `IRONRAG_CREDENTIAL_MASTER_KEY`. Укажите `runtimeSecret.existingSecret`
+   и `runtimeSecret.restartNonce`. При смене Secret меняйте и `restartNonce`.
+   Не дублируйте ключи в `app.providerSecrets` и `app.credentialMasterKey`.
+   Для OIDC внешний Secret обязателен.
+2. Для встроенных PostgreSQL и S4 настройте
+   [секрет зависимостей](../../charts/ironrag/templates/bundled-dependency-secret.yaml)
+   через `bundledDependencySecret.existingSecret` и `bundledDependencySecret.restartNonce`.
+   Проверьте, что параметры подключения приложения соответствуют зависимостям.
+3. Задайте `RELEASE`, `NAMESPACE` и путь `VALUES` к подготовленному файлу.
+   Из корня репозитория выполните:
 
-1. Закройте прием и приостановите GitOps reconciliation. Исключите восстановление
-   старого числа реплик через HPA или других владельцев, затем уменьшите число
-   реплик старых API и worker deployments до нуля, используя фактические имена
-   ресурсов установки. Остановите остальных writers и убедитесь, что все старые
-   writer pods и jobs завершены. Проверьте резервную копию.
-2. Подготовьте отдельный одноразовый maintenance Job. Для получения конфигурации
-   pod локально отрендерите только startup Job, а не Secrets. Здесь `RELEASE`,
-   `NAMESPACE` и `VALUES` задают существующую установку и проверенные values нового
-   релиза; команду выполняйте из checkout опубликованного v0.6.4:
-
-   ```bash
-   helm template "$RELEASE" ./charts/ironrag \
-     --namespace "$NAMESPACE" -f "$VALUES" \
-     --show-only templates/startup-job.yaml > maintenance-preview.yaml
+   ```sh
+   helm lint ./charts/ironrag -f "$VALUES"
+   helm upgrade --install "$RELEASE" ./charts/ironrag \
+     --namespace "$NAMESPACE" --create-namespace -f "$VALUES" \
+     --wait --wait-for-jobs --timeout 20m
    ```
 
-   Нужен режим `startup.mode=startup_job`. Задайте Job отдельное имя вне имен chart
-   `*-startup-r<revision>` и удалите Helm/Argo hook annotations, если они есть.
-   Установите `spec.backoffLimit: 0` и `restartPolicy: Never` для pod.
-   Сохраните ссылки на окружение, security context, mounts, pull secrets,
-   ожидание зависимостей и метки для network policy. Проверьте, что указанные
-   ConfigMap/Secret уже существуют и выбирают нужную БД, backend закреплен
-   проверенным digest, а service account и network policy допускают требуемый
-   доступ. На этом шаге не применяйте весь отрендеренный release.
-3. Переопределите команду и аргументы контейнера `startup`:
+Проверьте завершение `startup` и готовность API, воркера и веб-интерфейса.
+Для HPA пересчитайте [бюджет соединений](./CAPACITY-PLANNING.md#соединения-и-параллелизм).
+
+## Обновление
+
+Сверьте [изменения выпуска](../../CHANGELOG.md) и [переходы схемы](./CLI.md)
+с установленной версией. Не совмещайте смену основной версии PostgreSQL и
+переход схемы приложения. Сохраните имя проекта, тома, исходники, ключи и
+конфигурацию. Перед изменением данных проверьте резервную копию.
+
+Для совместимого обновления используйте прежний каталог установки и явный
+тег выпуска. Проверьте порт, внешний адрес, `docker-compose.yml` и `.env`.
+Установщик скачивает конфигурацию выпуска, меняет теги официальных образов
+приложения, но оставляет сторонние образы и ссылки с `@sha256:` без замены.
+Сверьте их версии самостоятельно.
+
+При повторном запуске установщик берет порт из `.env`, если вы не указали
+`--port` или `IRONRAG_PORT` в окружении. При смене порта он обновляет в
+`IRONRAG_FRONTEND_ORIGIN` только стандартную пару `127.0.0.1` и `localhost`
+с прежним портом. Собственные адреса сохраняются.
+
+При отмене на экране подтверждения или ошибке проверки `.env` и тома
+не меняются. `IRONRAG_INSTALL_SKIP_DEPLOY=1` только готовит файлы: не проверяет
+Compose, не скачивает образы и не трогает тома даже с `--reset-volumes`.
+Не используйте этот режим для восстановления утраченного `.env`.
+
+При подтвержденном сбросе установщик откладывает `HUP`, `INT` и `TERM`
+до записи нового `.env`. Если удаление томов или замена файла завершится
+ошибкой, установщик укажет путь к подготовленному `.env`. Перед повтором
+проверьте, какие тома сохранились. Удаление томов нельзя откатить,
+а от `SIGKILL` защиты нет.
+
+`--profile` сам по себе не заменяет закрепленные лимиты.
+`--recompute-resources` пересчитывает **весь** план. Если во время обновления
+продолжат работать старые контейнеры, [учтите память мигратора](./CAPACITY-PLANNING.md).
+После обновления повторите проверку `startup` и готовности сервисов.
+
+### Переход встроенного PostgreSQL на версию 19
+
+Новая установка использует PostgreSQL 19 и pgvector 0.8.7. Для PostgreSQL 18
+требуется логический перенос на новый том. Для внешней БД следуйте процедуре
+поставщика и проверьте совместимость pgvector.
+
+1. На копии базы проверьте перенос в отдельный PostgreSQL 19. Сверьте
+   кодировку, локаль, расширения, роли, права, журнал миграций, индексы и
+   выборку данных. Измерьте длительность переноса.
+2. Остановите запись из API, воркеров, коннекторов и плановых заданий.
+   После завершения записей сделайте и проверьте `pg_dump` в формате custom.
+   При необходимости сохраните роли отдельно. Дамп ролей может содержать
+   хеши паролей. Сохраните старый том и образ, хранилище файлов и ключи.
+3. Создайте PostgreSQL 19 на **новом томе**. В Compose смените
+   `IRONRAG_POSTGRES_VOLUME_NAME` и запустите только БД:
+   `docker compose up -d --no-deps postgres`. В Helm подготовьте отдельный
+   кластер вне действующего Service, при переключении укажите новый PVC в
+   `dependencies.postgres.persistence.existingClaim`.
+4. Восстановите базу с `pg_restore --exit-on-error`. Сверьте версии сервера
+   и pgvector, журнал миграций, число записей, права и векторный поиск.
+   Запустите приложение и проверьте готовность до возврата трафика.
+
+После первой записи в новую БД возврат к старому тому приведет к потере
+новых данных.
+
+### Обновление с v0.6.3 до v0.6.4
+
+Для этого перехода требуется окно обслуживания. Сверьте исходную схему с
+условиями [`text-publication-schema`](./CLI.md#migrate-text-publication-schema).
+Используйте конфигурацию нужного выпуска и один проверенный образ backend
+для миграции, `startup`, API и воркера. Сохраните версии PostgreSQL, pgvector,
+Redis и хранилище исходников.
+
+Закройте прием запросов, завершите текущую работу и остановите все процессы
+записи, включая внешние коннекторы и задания обслуживания. Исключите их
+автозапуск. Убедитесь, что запись прекратилась, проверьте согласованную
+резервную копию БД и файлов. Сохраните ключи, настройки и образы v0.6.3.
+БД и хранилище должны оставаться доступны во время перехода.
+
+#### Compose
+
+В прежнем `.env` укажите проверенные образы v0.6.4 в `IRONRAG_BACKEND_IMAGE`
+и `IRONRAG_FRONTEND_IMAGE`. Для остановки приложения и проверки без записи:
+
+```sh
+docker compose config --quiet
+docker compose pull startup backend worker frontend
+docker compose stop frontend backend worker startup
+docker compose run --rm --no-deps --entrypoint /usr/local/bin/ironrag-maintenance \
+  backend migrate text-publication-schema --json
+```
+
+Только после успешной проверки и подтверждения резервной копии примените
+переход. Не меняйте образ или окружение между проверкой и применением.
+
+```sh
+docker compose run --rm --no-deps --entrypoint /usr/local/bin/ironrag-maintenance \
+  backend migrate text-publication-schema --apply --json
+```
+
+После успешного применения пересоздайте `startup`:
+
+```sh
+docker compose up -d --no-deps --no-build --force-recreate startup
+docker compose ps -a startup
+```
+
+Дождитесь кода выхода `0`, затем выполните
+`docker compose up -d --no-deps --no-build backend worker frontend`.
+
+#### Helm
+
+1. Приостановите синхронизацию GitOps и HPA. Уменьшите число реплик
+   старых API и воркера до нуля. Проверьте остановку всех пишущих процессов.
+   В `api.image.digest` и `worker.image.digest` укажите одинаковый digest
+   backend, в `web.image.digest` - digest frontend. Они приоритетнее тегов.
+2. В режиме `startup.mode=startup_job` подготовьте шаблон отдельного Job:
+
+   ```sh
+   helm template "$RELEASE" ./charts/ironrag --namespace "$NAMESPACE" \
+     -f "$VALUES" --show-only templates/startup-job.yaml > maintenance-preview.yaml
+   ```
+
+3. Задайте отдельное имя вне `*-startup-r<revision>`, уберите аннотации
+   хуков Helm и Argo. Укажите `spec.backoffLimit: 0` и `restartPolicy: Never`.
+   Сохраните окружение, тома, контекст безопасности, проверку зависимостей,
+   доступ к образам и сетевые метки. Проверьте ссылки на ConfigMap, Secret,
+   БД и права сервисной учетной записи. Замените команду контейнера `startup`:
 
    ```yaml
    command: ["/usr/local/bin/ironrag-maintenance"]
    args: ["migrate", "text-publication-schema", "--json"]
    ```
 
-   Создайте проверенный Job в прежнем namespace. Дождитесь успешного завершения
-   и проверьте отчет. Для apply создайте второй Job с другим именем, тем же образом
-   и конфигурацией pod, добавив `"--apply"` в `args`. Требуется успешное
-   завершение: ошибка или таймаут Job не разрешают запуск приложения.
-4. После apply обновите существующий release с проверенными values и штатным
-   числом реплик. Прием остается закрыт до завершения нового startup Job и
-   готовности API, worker и web. Не используйте автоматический откат на старое
-   приложение после перехода схемы:
+4. Запустите Job в прежнем пространстве имен. После успешной проверки отчета
+   создайте второй Job с другим именем и `--apply` в `args`. Только после его
+   успеха обновите релиз с прежним числом реплик и `--wait --wait-for-jobs`.
+   Не включайте автоматический откат приложения на прежнюю схему.
 
-   ```bash
-   helm upgrade "$RELEASE" ./charts/ironrag \
-     --namespace "$NAMESPACE" -f "$VALUES" \
-     --wait --wait-for-jobs --timeout 20m
-   ```
+В обоих вариантах дождитесь готовности сервисов и обновите коннекторы до
+того же выпуска до открытия трафика. При ошибке оставьте запись остановленной.
+Не редактируйте журнал SQLx вручную. После применения схемы для возврата к
+v0.6.3 нужны согласованная копия данных и соответствующие ей образы.
 
-   До возобновления приема и reconciliation замените образы отдельно развернутых
-   коннекторов проверенными образами того же релиза.
+### Обновление с v0.6.2 до v0.6.3
 
-При отказе миграции или startup оставьте writers остановленными и разберите
-причину из отчета. После apply возврат только старых образов не откатывает схему:
-старый бинарь отклонит новый checksum. Для возврата к v0.6.3 восстановите
-согласованную резервную копию с соответствующим ей runtime. Переход не запускает
-re-ingest, не возвращает исторические head и не включает финансовые допуски или
-semantic rerank.
+У этих публичных версий совпадает контрольная сумма схемы. Сохраните `.env`,
+тома и ключи. Для приложения задайте теги `v0.6.3` в `IRONRAG_BACKEND_IMAGE`
+и `IRONRAG_FRONTEND_IMAGE` и выполните:
 
-## Обновление с v0.6.2 до v0.6.3
-
-Сохраните существующий проект Compose, `.env`, том PostgreSQL, том или bucket
-хранилища файлов и `IRONRAG_CREDENTIAL_MASTER_KEY`. Перед обновлением сделайте
-резервную копию. Не пересоздавайте тома и ключ шифрования.
-
-В существующем `.env` измените только образы приложения:
-
-```dotenv
-IRONRAG_BACKEND_IMAGE=pipingspace/ironrag-backend:v0.6.3
-IRONRAG_FRONTEND_IMAGE=pipingspace/ironrag-frontend:v0.6.3
-```
-
-Из каталога этой установки загрузите образы и замените сервисы приложения:
-
-```bash
+```sh
 docker compose pull startup backend worker frontend
 docker compose up -d startup backend worker frontend
 docker compose ps -a
-docker compose logs --tail=80 startup
 ```
 
-Образ backend общий для `startup`, `backend` и `worker`. Compose запускает новый
-контейнер startup перед API и worker. Для исправной установки публичного v0.6.2
-SQL-миграция не требуется: в v0.6.3 те же baseline и checksum. Startup
-автоматически проверяет существующую схему и завершается без изменения журнала
-миграций. Некорректный журнал или отсутствие объектов схемы останавливают запуск,
-а не исправляются скрыто.
-
-Убедитесь, что `startup` завершился с кодом 0, а сервисы приложения имеют статус
-healthy. Эти команды не загружают и не заменяют PostgreSQL, Redis или объектное
-хранилище. Обновление major-версии PostgreSQL или расширения vector в эту
-процедуру не входит.
-
-Отдельно развернутые комплектные коннекторы переведите на теги образов `v0.6.3`,
-сохранив их настройки. В Helm обновите backend-образы API и worker вместе с
-образом web, сохраните существующие Secrets и хранилища и дождитесь штатного
-startup job перед запуском приложения.
-
-Собственные REST-клиенты полного графа должны заменить
-`GET /v1/knowledge/libraries/{libraryId}/graph` на подготовку графа, описанную в
-[release notes](../../CHANGELOG.md#063). Встроенный frontend уже использует ее.
-
-## Из исходников
-
-```bash
-git clone https://github.com/mlimarenko/IronRAG.git
-cd IronRAG
-# Только для первой установки: API и worker не стартуют без ключа шифрования
-# учётных данных, а .env.example поставляет его пустым.
-# В этот же файл добавьте IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64.
-if [ ! -f .env ]; then
-  sed "s|^IRONRAG_CREDENTIAL_MASTER_KEY=.*|IRONRAG_CREDENTIAL_MASTER_KEY=$(openssl rand -base64 32)|" \
-    .env.example > .env
-fi
-docker compose up -d
-```
-
-Не переносите этот ключ между развёртываниями, не выводите его из другого
-секрета и не теряйте: им расшифровываются сохранённые учётные данные AI-аккаунтов
-и вебхуков ([Шифрование учётных данных](./CREDENTIAL-ENCRYPTION.md)).
-[Интерактивный установщик](#интерактивная-установка) создаёт такой ключ для
-нового `.env` сам. Не перезаписывайте существующий `.env` и не пересоздавайте его
-ключ, пока сохраняется том PostgreSQL развёртывания: сохранённые учётные данные
-останутся нерасшифровываемыми. Чтобы изменить порт, профиль ресурсов, ключи
-провайдеров или bootstrap-админа в существующей установке, повторно запустите
-`install.sh` — он сохраняет уже записанные секреты.
-
-Откройте [http://127.0.0.1:19000](http://127.0.0.1:19000), создайте admin-аккаунт,
-загрузите документ и задайте вопрос.
-
-## Брендинг фронтенда
-
-Чтобы изменить название развёртывания, логотип, компактную иконку и favicon без
-пересборки образа, смонтируйте runtime-файл `branding.json` и изображения с того
-же origin. JSON-контракт и Compose mounts описаны в разделе
-[Брендинг развёртывания](./FRONTEND-TRANSPORT.md#брендинг-развёртывания).
-По умолчанию остаётся IronRAG; брендинг не меняет права и аутентификацию.
-
-## Автоматическая установка
-
-Без терминала (форма `curl | bash`) или с `--yes` / `--non-interactive`
-установщик берёт ответы из флагов, переменных окружения и существующего
-`.env`. Приоритет для не-секретов: flags > env > prompt. Секреты (admin
-password, provider API keys) принимаются только через переменные окружения
-или заранее заполненный `.env` — никогда через флаги: argv виден другим
-процессам и попадает в history shell.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/IronRAG/master/install.sh -o install.sh
-IRONRAG_PORT=8080 \
-IRONRAG_PROFILE=small \
-IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64="$(printf '%s' '{"provider-alpha":"secret-value"}' | base64 | tr -d '\n')" \
-  bash install.sh --non-interactive
-```
-
-## OIDC SSO
-
-IronRAG использует confidential server-side Authorization Code client с PKCE.
-Зарегистрируйте у identity provider один точный HTTPS callback и настройте все
-переменные вместе. Если все пять обязательных переменных пусты, SSO выключен;
-частичная конфигурация отклоняется при startup.
-
-```env
-IRONRAG_OIDC_ISSUER_URL=https://id.example.com/realms/example
-IRONRAG_OIDC_CLIENT_ID=ironrag
-IRONRAG_OIDC_CLIENT_SECRET=<secret-manager-reference>
-IRONRAG_OIDC_REDIRECT_URL=https://ironrag.example.com/v1/iam/oidc/callback
-IRONRAG_OIDC_REQUIRED_GROUP=ironrag
-```
-
-Например, для деплоя на `https://ironrag.example.com` зарегистрируйте ровно
-`https://ironrag.example.com/v1/iam/oidc/callback` как client redirect URI и
-добавьте `https://ironrag.example.com` в `IRONRAG_FRONTEND_ORIGIN`. Не
-используйте wildcard redirect.
-
-`IRONRAG_OIDC_CLIENT_SECRET` — runtime credential. В managed deployment
-храните его в Vault или другом secret manager и инжектируйте как environment
-variable; не коммитьте в `.env`, не передавайте через command line и не
-встраивайте в image. Identity provider должен включать настроенную required
-group в проверенные user claims. Эта group допускает пользователя в IronRAG,
-но не выдаёт роль приложения IronRAG.
-
-Чтобы сделать один SSO identity первым локальным администратором IronRAG,
-задайте необязательный `IRONRAG_OIDC_BOOTSTRAP_ADMIN_SUBJECT` равным
-проверенному неизменяемому `sub` identity provider *до первого входа этого
-пользователя в IronRAG*. Это выдаёт локальную admin-роль только при первом JIT
-provisioning. Все остальные допущенные SSO users начинают с локальной ролью
-`viewer`; не используйте email для bootstrap или связывания account'ов. Роли и
-правила токенов описаны в [IAM.md](./IAM.md).
-
-Отдельный break-glass password administrator остаётся доступен через
-`IRONRAG_UI_BOOTSTRAP_ADMIN_LOGIN`, `IRONRAG_UI_BOOTSTRAP_ADMIN_EMAIL` и
-`IRONRAG_UI_BOOTSTRAP_ADMIN_PASSWORD`. Храните этот пароль также в secret
-manager. Startup сверяет его только для точного настроенного локального
-password administrator, никогда не для SSO user.
-
-## Ключи провайдеров в `.env`
-
-Соберите нужные ключи в один JSON-map, закодируйте standard base64 и положите
-в `.env`:
-
-```env
-IRONRAG_CREDENTIAL_MASTER_KEY=<padded-standard-base64-of-32-random-bytes>
-# Опционально; по умолчанию `default`.
-IRONRAG_CREDENTIAL_MASTER_KEY_ID=current-2026
-# Только при ротации; ID ключей должны быть отсортированы и уникальны.
-IRONRAG_CREDENTIAL_PREVIOUS_MASTER_KEYS=old-2025=<base64-key>,old-2026=<base64-key>
-IRONRAG_AI_PROVIDER_API_KEYS_JSON_B64=<standard-base64-of-compact-JSON-object>
-```
-
-Credential'ы автоматически регистрируются при следующем рестарте, а
-обнаруженные модели каталога становятся доступны в binding profiles
-админ-UI. Ключи provider-kind сохраняются как есть (без case folding
-и замены разделителей), поэтому новый провайдер в каталоге не требует
-изменения кода.
-
-Base64-конверт не даёт dotenv/Compose переинтерпретировать `$`, `#`, кавычки,
-backslash'и или Unicode внутри credential. Строки сохраняются byte-for-byte,
-включая ведущие и завершающие пробелы. Map ограничен 256 записями и 1 MiB
-decoded JSON; каждый provider kind — не более 128 UTF-8 байт, каждый
-credential — не более 64 KiB.
-
-Эта схема заменяет прежние `IRONRAG_<PROVIDER>_API_KEY`. Перед апгрейдом
-перенесите значения в JSON-map; startup и `install.sh` отклоняют
-некорректные или удалённые имена вместо молчаливого alias.
-
-`IRONRAG_CREDENTIAL_MASTER_KEY` обязателен для шифрования credential at rest.
-Свежий `install.sh` генерирует его сам. Ротация описана в
-[CREDENTIAL-ENCRYPTION.md](./CREDENTIAL-ENCRYPTION.md).
-
-## Telemetry
-
-Свежие установки ничего не экспортируют. Локальные structured logs остаются
-доступны; OpenTelemetry включается только при `IRONRAG_OTEL_ENABLED=true` и
-явном `OTEL_EXPORTER_OTLP_ENDPOINT` на collector под вашим контролем.
-Стабильный `ironrag.deployment.id` появляется только после этого opt-in.
-Экспорт логов отдельно выключен: в логах может быть содержимое документов и
-запросов.
-
-Телеметрия браузера (Core Web Vitals, ошибки JavaScript, отказы API, release
-health и продуктовые события) тоже выключена по умолчанию. Она встраивается в
-образ фронтенда через `VITE_OTEL_EXPORTER_OTLP_ENDPOINT` (базовый URL; приложение
-добавляет `/v1/traces`, `/v1/metrics` и `/v1/logs`) и остаётся выключенной, пока
-пользователь не даст согласие в интерфейсе. Same-origin путь `/otlp/`
-проксируется web-контейнером на `IRONRAG_OTLP_UPSTREAM`. Значения
-редактируются в браузере: содержимое документов, вопросы, логины, email,
-телефоны и query-параметры URL не экспортируются, а идентификатор сессии
-случайный для каждой вкладки.
+Проверьте код выхода `startup` и готовность сервисов. В Helm обновите
+образы API, воркера и веб-интерфейса вместе. Смените версии коннекторов,
+не обновляя БД и хранилище. Внешним клиентам полного графа нужен
+[новый порядок подготовки графа](../../CHANGELOG.md#063).

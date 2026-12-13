@@ -1,22 +1,24 @@
 import type {
   AiBindingPurpose,
+  AssistantDocumentWindowReference,
+  AssistantRuntimeStageSummary,
   AssistantVerificationState,
   DocumentReadiness as GeneratedDocumentReadiness,
   DocumentStatus as GeneratedDocumentStatus,
   GraphStatus as GeneratedGraphStatus,
   ProviderCapabilities as GeneratedProviderCapabilities,
   SemanticVerificationReport,
+  ShellRole,
 } from '@/shared/api/generated'
 import type { DocumentFailureNotice } from '@/shared/lib/document-processing'
 
-// Core domain types for IronRAG
+export type Role = ShellRole
 
 export interface User {
   id: string
   login: string
   displayName: string
-  accessLabel: string
-  role: 'admin' | 'operator' | 'viewer'
+  role: Role | null
 }
 
 export interface Workspace {
@@ -75,7 +77,6 @@ export interface DocumentItem {
   statusReason?: string | undefined
   failureNotice?: DocumentFailureNotice | undefined
   canRetry?: boolean | undefined
-  documentHint?: string | undefined
   externalKey?: string | undefined
   sourceKind?: string | undefined
   sourceUri?: string | undefined
@@ -119,15 +120,6 @@ export interface GraphEdge {
   weight: number
 }
 
-export interface GraphMetadata {
-  nodeCount: number
-  edgeCount: number
-  hiddenDisconnectedCount: number
-  status: GraphStatus
-  convergenceStatus: string
-  recommendedLayout?: string
-}
-
 // Assistant types
 export interface AssistantSession {
   id: string
@@ -166,8 +158,10 @@ export interface AssistantMessage {
   role: 'user' | 'assistant'
   content: string
   timestamp: string
-  /** Latest processing time measured and reported by the server. */
+  /** Highest processing time reported by the server. Only this counts toward expiry. */
   elapsedMs?: number
+  /** Display clock origin on the performance.now() timeline, including session creation. */
+  stopwatchStartMs?: number
   /**
    * Server-authoritative runtime wall-clock in milliseconds
    * (`runtimeSummary.completedAt − runtimeSummary.acceptedAt`). Absent until the
@@ -188,6 +182,7 @@ export interface AssistantMessage {
 export interface EvidenceBundle {
   semanticVerification?: SemanticVerificationReport
   segmentRefs: SegmentReference[]
+  documentWindowRefs: DocumentWindowReference[]
   factRefs: FactReference[]
   entityRefs: EntityReference[]
   relationRefs: RelationReference[]
@@ -195,7 +190,11 @@ export interface EvidenceBundle {
   verificationWarnings: string[]
   answerDisposition: AssistantAnswerDisposition
   clarification: AssistantClarification
-  runtimeSummary?: RuntimeSummary
+  runtimeStageSummaries?: AssistantRuntimeStageSummary[]
+}
+
+type DocumentWindowReference = Omit<AssistantDocumentWindowReference, 'sourceAccess'> & {
+  sourceAccess: SourceAccess | null
 }
 
 type AssistantAnswerDisposition =
@@ -259,19 +258,6 @@ interface RelationReference {
 }
 
 export type VerificationState = AssistantVerificationState
-
-interface RuntimeSummary {
-  totalSegments: number
-  totalFacts: number
-  totalEntities: number
-  totalRelations: number
-  stages: RuntimeStageSummary[]
-}
-
-interface RuntimeStageSummary {
-  stage: string
-  durationMs: number
-}
 
 // Admin types
 export interface APIToken {
@@ -511,5 +497,4 @@ export type Locale = (typeof AVAILABLE_LOCALES)[number]['code']
 // UI-local presentation enums (not API DTOs): device theme preference and the
 // four visual states a screen surface can render.
 export type Theme = 'light' | 'dark' | 'system'
-export type Role = User['role']
 export type DemoScenario = 'ready' | 'loading' | 'error' | 'empty'

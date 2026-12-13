@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -11,6 +12,7 @@ from typing import Any, Protocol
 from urllib.parse import quote
 
 from ironrag_connector import (
+    IncompleteCensusError,
     PolicyOverrides,
     SourceAdapter,
     SourceDeleteEnforcement,
@@ -24,6 +26,7 @@ from ironrag_connector import (
     SourceMaterializationEnforcement,
 )
 from ironrag_connector.observability import get_logger
+from ironrag_connector.source import ObservationOrder
 
 from .config import YouTrackSettings
 from .mapping import (
@@ -48,6 +51,19 @@ log = get_logger(__name__)
 _YOUTRACK_PROJECTION_VERSION = 3
 _CUSTOM_FIELDS_COLLECTION_ERROR = "YouTrack customFields was not a collection of objects"
 _TYPE_KEY = "$type"
+_ExpandedRef = tuple[SourceItemRef, bool, dict[str, Any]]
+
+
+class YouTrackArticleSnapshotError(YouTrackError):
+    """The article list or an article's listing token changed between passes."""
+
+
+class YouTrackIssueSnapshotError(YouTrackError):
+    """The set of issue IDs changed between passes."""
+
+
+class YouTrackRelatedSnapshotError(YouTrackError):
+    """Consecutive reads of the parent's related collections did not converge."""
 
 
 class YouTrackApi(Protocol):
@@ -85,6 +101,30 @@ class ItemObservationSkipped:
     reason: str
 
 
+async def _resolve_expansions(
+    kind: str,
+    item_ids: list[str],
+    expansions: list[Awaitable[_ExpandedRef]],
+    unstable_scopes: list[str],
+) -> list[_ExpandedRef]:
+    """Await one batch, withholding items whose related snapshot did not settle.
+
+    An unstable item is recorded for the caller's ``IncompleteCensusError`` and
+    left out; every other result is returned. Any other failure is re-raised,
+    so a broken listing or a lost credential still aborts the sweep.
+    """
+    results = await asyncio.gather(*expansions, return_exceptions=True)
+    expanded: list[_ExpandedRef] = []
+    for item_id, result in zip(item_ids, results, strict=True):
+        if isinstance(result, YouTrackRelatedSnapshotError):
+            unstable_scopes.append(f"{kind}:{item_id}")
+            continue
+        if isinstance(result, BaseException):
+            raise result
+        expanded.append(result)
+    return expanded
+
+
 class YouTrackAdapter(SourceAdapter):
     name = CONNECTOR_NAME
     kinds = KINDS
@@ -108,6 +148,7 @@ class YouTrackAdapter(SourceAdapter):
         self._excluded_projects = set(settings.excluded_projects())
         self._indexed_custom_fields = frozenset(settings.indexed_custom_fields())
         self._visibility_census: dict[str, dict[str, Any]] = {}
+        self.observation_order: ObservationOrder | None = None
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -193,50 +234,68 @@ class YouTrackAdapter(SourceAdapter):
         initial_identity = await self._client.validate_credentials()
         initial_identity_id = _required_string(initial_identity, "id")
 
+        batch_size = max(1, self._settings.sync_concurrency)
+
+        # A withheld item only withdraws the census proof at the sweep's end,
+        # so the framework skips the reaper and keeps its earlier copy.
+        unstable_scopes: list[str] = []
+
+        # Articles are cheap to enumerate and carry the product knowledge; yield
+        # them before the issue snapshot and its comment/link expansion so a
+        # long issue sweep cannot delay their publication for hours.
         article_snapshot = await self._stable_article_snapshot()
-        issue_snapshot = await self._stable_issue_snapshot()
-
-        article_refs: list[SourceItemRef] = []
         article_census = _VisibilityCensus(KIND_ARTICLE)
-        for article_id, article in article_snapshot.items():
-            if not self._include_article(article):
-                continue
-            article_census.in_scope += 1
-            chain = _article_access_chain(article_id, article_snapshot)
-            if _access_chain_is_unlimited(chain):
-                related = await self._stable_related_snapshot(KIND_ARTICLE, article_id)
-            else:
-                article_census.restricted_parents += 1
-                related = _empty_related_snapshot()
-            article_census.observe_related(related)
-            projected = _with_projection(article, chain=chain, related=related)
-            article_refs.append(self._article_ref(article_id, projected))
-
-        issue_refs: list[SourceItemRef] = []
-        issue_census = _VisibilityCensus(KIND_ISSUE)
-        for issue_id, issue in issue_snapshot.items():
-            if not self._include_issue(issue):
-                continue
-            issue_census.in_scope += 1
-            access = ({"item_id": issue_id, **_visibility_descriptor(issue.get("visibility"))},)
-            if _access_chain_is_unlimited(access):
-                related = await self._stable_related_snapshot(
-                    KIND_ISSUE,
-                    issue_id,
-                    expected_comment_count=self._issue_expected_comment_count(issue),
-                )
-            else:
-                issue_census.restricted_parents += 1
-                related = _empty_related_snapshot()
-            issue_census.observe_related(related)
-            projected = _with_projection(issue, chain=access, related=related)
-            issue_refs.append(self._issue_ref(issue_id, projected))
-
-        self._visibility_census = {
-            KIND_ARTICLE: article_census.as_log_fields(),
-            KIND_ISSUE: issue_census.as_log_fields(),
-        }
+        in_scope_articles = [
+            (article_id, article)
+            for article_id, article in article_snapshot.items()
+            if self._include_article(article)
+        ]
+        for start in range(0, len(in_scope_articles), batch_size):
+            batch = in_scope_articles[start : start + batch_size]
+            expanded = await _resolve_expansions(
+                KIND_ARTICLE,
+                [article_id for article_id, _ in batch],
+                [
+                    self._expand_article_ref(article_id, article, article_snapshot)
+                    for article_id, article in batch
+                ],
+                unstable_scopes,
+            )
+            for ref, restricted, related in expanded:
+                article_census.in_scope += 1
+                if restricted:
+                    article_census.restricted_parents += 1
+                article_census.observe_related(related)
+                yield ref
+        self._visibility_census = {KIND_ARTICLE: article_census.as_log_fields()}
         log.info("youtrack.visibility_census", **self._visibility_census[KIND_ARTICLE])
+
+        issue_snapshot = await self._stable_issue_snapshot()
+        issue_census = _VisibilityCensus(KIND_ISSUE)
+        in_scope_issues = [
+            (issue_id, issue)
+            for issue_id, issue in issue_snapshot.items()
+            if self._include_issue(issue)
+        ]
+        if self.observation_order is not None:
+            order = self.observation_order(KIND_ISSUE)
+            # Unseen issues lead. Equal keys keep the source order.
+            in_scope_issues.sort(key=lambda pair: order.get(pair[0], (0, "")))
+        for start in range(0, len(in_scope_issues), batch_size):
+            batch = in_scope_issues[start : start + batch_size]
+            expanded = await _resolve_expansions(
+                KIND_ISSUE,
+                [issue_id for issue_id, _ in batch],
+                [self._expand_issue_ref(issue_id, issue) for issue_id, issue in batch],
+                unstable_scopes,
+            )
+            for ref, restricted, related in expanded:
+                issue_census.in_scope += 1
+                if restricted:
+                    issue_census.restricted_parents += 1
+                issue_census.observe_related(related)
+                yield ref
+        self._visibility_census[KIND_ISSUE] = issue_census.as_log_fields()
         log.info("youtrack.visibility_census", **self._visibility_census[KIND_ISSUE])
 
         final_identity = await self._client.validate_credentials()
@@ -245,11 +304,46 @@ class YouTrackAdapter(SourceAdapter):
                 "YouTrack authenticated identity changed during snapshot validation; "
                 "retry next sweep"
             )
+        if unstable_scopes:
+            raise IncompleteCensusError(
+                f"{len(unstable_scopes)} YouTrack item(s) had an unstable related snapshot",
+                scopes=tuple(unstable_scopes),
+            )
 
-        for ref in article_refs:
-            yield ref
-        for ref in issue_refs:
-            yield ref
+    async def _expand_article_ref(
+        self,
+        article_id: str,
+        article: dict[str, Any],
+        article_snapshot: dict[str, dict[str, Any]],
+    ) -> tuple[SourceItemRef, bool, dict[str, Any]]:
+        chain = _article_access_chain(article_id, article_snapshot)
+        if _access_chain_is_unlimited(chain):
+            related = await self._stable_related_snapshot(KIND_ARTICLE, article_id)
+            restricted = False
+        else:
+            related = _empty_related_snapshot()
+            restricted = True
+        projected = _with_projection(article, chain=chain, related=related)
+        return self._article_ref(article_id, projected), restricted, related
+
+    async def _expand_issue_ref(
+        self,
+        issue_id: str,
+        issue: dict[str, Any],
+    ) -> tuple[SourceItemRef, bool, dict[str, Any]]:
+        access = ({"item_id": issue_id, **_visibility_descriptor(issue.get("visibility"))},)
+        if _access_chain_is_unlimited(access):
+            related = await self._stable_related_snapshot(
+                KIND_ISSUE,
+                issue_id,
+                expected_comment_count=self._issue_expected_comment_count(issue),
+            )
+            restricted = False
+        else:
+            related = _empty_related_snapshot()
+            restricted = True
+        projected = _with_projection(issue, chain=access, related=related)
+        return self._issue_ref(issue_id, projected), restricted, related
 
     async def _stable_article_snapshot(self) -> dict[str, dict[str, Any]]:
         # Articles change rarely enough that requiring the *exact* content
@@ -269,7 +363,7 @@ class YouTrackAdapter(SourceAdapter):
                 for article_id, article in current.items()
             }
             if previous_tokens is not None and current_tokens != previous_tokens:
-                raise YouTrackError(
+                raise YouTrackArticleSnapshotError(
                     "YouTrack article snapshot changed between validation passes; retry next sweep"
                 )
             previous_tokens = current_tokens
@@ -295,7 +389,7 @@ class YouTrackAdapter(SourceAdapter):
                 current[issue_id] = self._with_allowed_custom_fields(issue)
             current_ids = set(current)
             if previous_ids is not None and current_ids != previous_ids:
-                raise YouTrackError(
+                raise YouTrackIssueSnapshotError(
                     "YouTrack issue snapshot changed between validation passes; retry next sweep"
                 )
             previous_ids = current_ids
@@ -513,7 +607,7 @@ class YouTrackAdapter(SourceAdapter):
             if previous is not None and current == previous:
                 return current
             previous = current
-        raise YouTrackError(
+        raise YouTrackRelatedSnapshotError(
             f"YouTrack {kind} {item_id} related collections did not stabilize; retry next sweep"
         )
 
@@ -813,13 +907,20 @@ def _visibility_descriptor(raw: Any) -> dict[str, Any]:
             if (user_id := _optional_string(user.get("id"))) is not None
         }
     )
-    groups = sorted(
-        {
-            group_id
-            for group in _dict_items(raw.get("permittedGroups"))
-            if (group_id := _optional_string(group.get("id"))) is not None
-        }
-    )
+    group_rows = [
+        group
+        for group in _dict_items(raw.get("permittedGroups"))
+        if _optional_string(group.get("id")) is not None
+    ]
+    groups = sorted(str(group["id"]) for group in group_rows)
+    group_types = {group.get(_TYPE_KEY) for group in group_rows}
+    if "AllUsersGroup" in group_types or (
+        not users and len(group_rows) == 1 and group_types == {"RegisteredUsersGroup"}
+    ):
+        # "All users" and "Registered users" are YouTrack's built-in broad
+        # audiences, not narrow ACLs. The target library already owns the
+        # authenticated-user boundary, so these articles are safe to publish.
+        return {"kind": "unlimited"}
     return {"kind": "limited", "user_ids": users, "group_ids": groups}
 
 

@@ -7,13 +7,10 @@
 //! 2. Cancels query executions that outlived the configured turn deadline.
 //! 3. Deletes a statement- and row-bounded sweep of expired `PostgreSQL`
 //!    query-result winners.
-//! 4. Cancels abandoned provider-call reservations and repairs the bounded set
-//!    of affected execution-cost rollups.
-//! 5. Repairs a bounded batch of durable dirty execution-cost generations.
-//! 6. Bootstraps any missing `maintenance_job_run` rows for known
+//! 4. Bootstraps any missing `maintenance_job_run` rows for known
 //!    (class, scope) pairs, so a freshly-added library shows up in
 //!    the next tick without operator intervention.
-//! 7. For every class enabled in this build, atomically leases up to the
+//! 5. For every class enabled in this build, atomically leases up to the
 //!    class's per-tick batch of due rows and runs the matching sweeper for
 //!    each under a tokio task that refreshes the lease heartbeat every 30 s.
 //!
@@ -35,14 +32,10 @@
 //! safety `full_pass_interval`, or the library's
 //! `catalog_library.source_truth_version` advancing after that row's own
 //! `last_started_at`, throttled by the `class_interval` cooldown since its
-//! `last_completed_at`. `next_due_at` is therefore the single time-based
-//! schedule the acquire gate, the CLI and the backlog metric all read, and it
-//! never reports a row as overdue while the fence withholds it. Idle libraries
-//! — 99.5 % of the runtime-graph rows on the live instance never removed a row
-//! in their lifetime — dominated the old unconditional hourly walk, so the walk
-//! now follows the source fence while every row still gets a full pass every
-//! `full_pass_interval`. Fencing on the start, not the completion, means a
-//! generation bump landing while the row is leased re-arms it on the next tick.
+//! `last_completed_at`. Stale graph projections can wake earlier after
+//! publications settle. The acquire statement and backlog sampler use the
+//! same gate, including `next_due_at` for full passes and retries. Fencing
+//! on the start retains generation changes that land during a lease.
 //!
 //! `ActiveIngest` is treated as a soft retry signal — the (class,
 //! scope) pair is re-queued with a short backoff and `attempts` is NOT
@@ -66,6 +59,7 @@ mod observation_tests;
 pub use billing::{
     BillingExecutionCostRepairReport, BillingProviderCallReaperReport,
     reap_stale_billing_provider_calls_once, repair_dirty_billing_execution_costs_once,
+    spawn_billing_maintenance,
 };
 pub use query_result_cache::gc_expired_query_result_cache_once;
 
@@ -97,10 +91,6 @@ use crate::{
     shared::cancellation::AbortOnDrop,
 };
 
-use billing::{
-    STALE_BILLING_PROVIDER_CALL_AFTER, STALE_BILLING_PROVIDER_CALL_BATCH_LIMIT,
-    reap_stale_billing_provider_calls, repair_dirty_billing_execution_costs,
-};
 use query_executions::{reap_stale_query_executions, reconcile_orphan_query_operations};
 use query_result_cache::{
     QUERY_RESULT_CACHE_GC_BACKLOG_PROBE_LIMIT, QUERY_RESULT_CACHE_GC_BATCH_LIMIT,
@@ -236,8 +226,6 @@ pub fn spawn_maintenance_scheduler(
         class_interval_secs = config.class_interval.as_secs(),
         full_pass_interval_secs = config.full_pass_interval.as_secs(),
         stale_lease_after_secs = config.stale_lease_after.as_secs(),
-        stale_provider_call_after_secs = STALE_BILLING_PROVIDER_CALL_AFTER.as_secs(),
-        stale_provider_call_batch_limit = STALE_BILLING_PROVIDER_CALL_BATCH_LIMIT,
         query_result_cache_ttl_secs =
             crate::services::query::result_cache::QUERY_RESULT_CACHE_TTL_SECONDS,
         query_result_cache_gc_batch_limit = QUERY_RESULT_CACHE_GC_BATCH_LIMIT,
@@ -260,8 +248,6 @@ pub fn spawn_maintenance_scheduler(
         reap_stale_query_executions(&state, config.stale_lease_after).await;
         reconcile_orphan_query_operations(&state, config.stale_lease_after).await;
         gc_expired_query_result_cache(&state).await;
-        reap_stale_billing_provider_calls(&state).await;
-        repair_dirty_billing_execution_costs(&state).await;
         reconcile_orphan_content_mutations(&state).await;
         let mut next_nonterminal_sample =
             std::time::Instant::now() + nonterminal_records::NONTERMINAL_RECORD_SAMPLE_INTERVAL;
@@ -458,8 +444,6 @@ async fn run_tick(
     reap_stale_query_executions(state, config.stale_lease_after).await;
     reconcile_orphan_query_operations(state, config.stale_lease_after).await;
     gc_expired_query_result_cache(state).await;
-    reap_stale_billing_provider_calls(state).await;
-    repair_dirty_billing_execution_costs(state).await;
     reconcile_orphan_runtime_rows(state).await;
     reconcile_orphan_content_mutations(state).await;
     // New libraries show up between bootstrap and this tick — ensure
@@ -793,11 +777,17 @@ fn skipped_or_failed(
 
 async fn dispatch_graph_projection(state: &AppState, library_id: Uuid) -> DispatchOutcome {
     use crate::services::graph::error::GraphServiceError;
+    use crate::shared::database::{DatabaseErrorClass, classify_error};
     match super::graph_projection::reconcile(state, library_id).await {
         Ok(()) | Err(GraphServiceError::LibraryNotFound { .. }) => {
             DispatchOutcome::Ok(GcSweepDetail::no_work())
         }
         Err(GraphServiceError::WriteContention { .. }) => {
+            DispatchOutcome::Skipped { reason: GcSkipReason::LibraryBusy }
+        }
+        Err(GraphServiceError::Repository(error))
+            if classify_error(&error) == DatabaseErrorClass::Contention =>
+        {
             DispatchOutcome::Skipped { reason: GcSkipReason::LibraryBusy }
         }
         Err(error) => DispatchOutcome::Failed {

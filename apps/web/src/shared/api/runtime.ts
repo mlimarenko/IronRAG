@@ -4,8 +4,8 @@ import {
   type QueryKey,
   type SkipToken,
 } from '@tanstack/react-query'
-import type { CreateClientConfig } from './generated/client.gen'
-import type { client as GeneratedClient } from './generated/client.gen'
+import type { ApiErrorBody } from './generated'
+import type { CreateClientConfig, client as GeneratedClient } from './generated/client.gen'
 
 const responseStatuses = new WeakMap<object, number>()
 
@@ -71,7 +71,8 @@ export function createAppQueryClient(): QueryClient {
           }
         },
       },
-      mutations: { retry: 0 },
+      // Form submissions must settle now, not replay when connectivity returns.
+      mutations: { networkMode: 'always', retry: 0 },
     },
   })
 }
@@ -127,17 +128,7 @@ export function retryContractViolation(failureCount: number, error: unknown): bo
   return failureCount < 1
 }
 
-export interface ApiErrorBody {
-  [extension: string]: unknown
-  detail?: string
-  code?: string
-  title?: string
-  status?: number
-  type?: string
-  requestId?: string
-}
-
-export async function readApiErrorBody(response: Response): Promise<ApiErrorBody> {
+export async function readApiErrorBody(response: Response): Promise<Partial<ApiErrorBody>> {
   const status = response.status
   const text = await response.text().catch(() => '')
   if (!text) return { status }
@@ -151,17 +142,11 @@ export async function readApiErrorBody(response: Response): Promise<ApiErrorBody
     }
     return { status }
   }
-  if (typeof parsed !== 'object' || parsed === null) return { status }
-  const { detail, code, title } = parsed as Record<string, unknown>
-  return {
-    ...(typeof detail === 'string' ? { detail } : {}),
-    ...(typeof code === 'string' ? { code } : {}),
-    ...(typeof title === 'string' ? { title } : {}),
-    status,
-  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { status }
+  return toApiErrorBody(parsed, status)
 }
 
-function toApiErrorBody(error: unknown, status: number): ApiErrorBody {
+function toApiErrorBody(error: unknown, status: number): Partial<ApiErrorBody> {
   if (error instanceof Error) {
     return { detail: error.message, status }
   }
@@ -169,7 +154,12 @@ function toApiErrorBody(error: unknown, status: number): ApiErrorBody {
     return { detail: String(error), status }
   }
 
-  return { ...(error as Record<string, unknown>), status }
+  const body: Record<string, unknown> = { ...error, status }
+  for (const key of ['code', 'detail', 'title', 'type']) {
+    if (typeof body[key] !== 'string') delete body[key]
+  }
+  if (body.request_id !== null && typeof body.request_id !== 'string') delete body.request_id
+  return body
 }
 
 export class ApiError extends Error {
@@ -177,7 +167,7 @@ export class ApiError extends Error {
 
   constructor(
     public status: number,
-    public body: ApiErrorBody,
+    public body: Partial<ApiErrorBody>,
   ) {
     super(body.detail || body.title || `API error ${status}`)
     this.name = 'ApiError'
@@ -186,7 +176,7 @@ export class ApiError extends Error {
 }
 
 export type ApiProblem = Readonly<{
-  body: ApiErrorBody
+  body: Partial<ApiErrorBody>
   code: string | undefined
   status: number
 }>

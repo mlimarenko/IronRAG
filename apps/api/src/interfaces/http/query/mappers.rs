@@ -127,6 +127,7 @@ pub(super) fn map_execution_detail(
         response_turn,
         chunk_references,
         prepared_segment_references,
+        document_window_references,
         technical_fact_references,
         graph_node_references,
         graph_edge_references,
@@ -146,6 +147,7 @@ pub(super) fn map_execution_detail(
         runtime_stage_summaries,
         chunk_references,
         prepared_segment_references,
+        document_window_references,
         technical_fact_references,
         graph_node_references,
         graph_edge_references,
@@ -164,6 +166,7 @@ pub(super) fn map_execution_detail(
         response_turn,
         chunk_references: evidence.chunk_references,
         prepared_segment_references: evidence.prepared_segment_references,
+        document_window_references: evidence.document_window_references,
         technical_fact_references: evidence.technical_fact_references,
         entity_references: evidence.entity_references,
         relation_references: evidence.relation_references,
@@ -184,6 +187,7 @@ pub(super) fn map_execution_detail_to_evidence(
         runtime_stage_summaries: detail.runtime_stage_summaries,
         chunk_references: detail.chunk_references,
         prepared_segment_references: detail.prepared_segment_references,
+        document_window_references: detail.document_window_references,
         technical_fact_references: detail.technical_fact_references,
         graph_node_references: detail.graph_node_references,
         graph_edge_references: detail.graph_edge_references,
@@ -203,6 +207,7 @@ struct ExecutionEvidenceParts {
     runtime_stage_summaries: Vec<QueryRuntimeStageSummary>,
     chunk_references: Vec<QueryChunkReference>,
     prepared_segment_references: Vec<PreparedSegmentReference>,
+    document_window_references: Vec<crate::domains::query::DocumentWindowReference>,
     technical_fact_references: Vec<TechnicalFactReference>,
     graph_node_references: Vec<QueryGraphNodeReference>,
     graph_edge_references: Vec<QueryGraphEdgeReference>,
@@ -222,6 +227,7 @@ fn map_execution_evidence_parts(
         runtime_stage_summaries,
         chunk_references,
         prepared_segment_references,
+        document_window_references,
         technical_fact_references,
         graph_node_references,
         graph_edge_references,
@@ -236,6 +242,10 @@ fn map_execution_evidence_parts(
         prepared_segment_references: prepared_segment_references
             .into_iter()
             .map(map_prepared_segment_reference)
+            .collect(),
+        document_window_references: document_window_references
+            .into_iter()
+            .map(map_document_window_reference)
             .collect(),
         technical_fact_references: technical_fact_references
             .into_iter()
@@ -285,6 +295,11 @@ pub(crate) fn map_turn_execution_response(
             .prepared_segment_references
             .into_iter()
             .map(map_prepared_segment_reference)
+            .collect(),
+        document_window_references: outcome
+            .document_window_references
+            .into_iter()
+            .map(map_document_window_reference)
             .collect(),
         technical_fact_references: outcome
             .technical_fact_references
@@ -587,6 +602,22 @@ pub(super) fn map_chunk_reference(
     }
 }
 
+fn map_content_source_access(
+    access: crate::domains::content::ContentSourceAccess,
+) -> ironrag_contracts::assistant::AssistantContentSourceAccess {
+    ironrag_contracts::assistant::AssistantContentSourceAccess {
+        kind: match access.kind {
+            crate::domains::content::ContentSourceAccessKind::StoredDocument => {
+                "stored_document".to_string()
+            }
+            crate::domains::content::ContentSourceAccessKind::ExternalUrl => {
+                "external_url".to_string()
+            }
+        },
+        href: access.href,
+    }
+}
+
 pub(super) fn map_prepared_segment_reference(
     reference: PreparedSegmentReference,
 ) -> ironrag_contracts::assistant::AssistantPreparedSegmentReference {
@@ -602,19 +633,24 @@ pub(super) fn map_prepared_segment_reference(
         document_id: reference.document_id,
         document_title: reference.document_title,
         document_hint: reference.document_hint,
-        source_access: reference.source_access.map(|access| {
-            ironrag_contracts::assistant::AssistantContentSourceAccess {
-                kind: match access.kind {
-                    crate::domains::content::ContentSourceAccessKind::StoredDocument => {
-                        "stored_document".to_string()
-                    }
-                    crate::domains::content::ContentSourceAccessKind::ExternalUrl => {
-                        "external_url".to_string()
-                    }
-                },
-                href: access.href,
-            }
-        }),
+        source_access: reference.source_access.map(map_content_source_access),
+    }
+}
+
+pub(super) fn map_document_window_reference(
+    reference: crate::domains::query::DocumentWindowReference,
+) -> ironrag_contracts::assistant::AssistantDocumentWindowReference {
+    ironrag_contracts::assistant::AssistantDocumentWindowReference {
+        execution_id: reference.execution_id,
+        document_id: reference.document_id,
+        revision_id: reference.revision_id,
+        document_title: reference.document_title,
+        slice_start_offset: reference.slice_start_offset,
+        slice_end_offset: reference.slice_end_offset,
+        excerpt: reference.excerpt,
+        semantic_source_id: reference.semantic_source_id,
+        rank: reference.rank,
+        source_access: reference.source_access.map(map_content_source_access),
     }
 }
 

@@ -1,13 +1,9 @@
 # PostgreSQL image
 
 The database image extends a pinned pgvector image with PostgreSQL 19.0 and
-vector 0.8.7. One `apt-get install --only-upgrade` transaction moves nine
-Debian packages to their fixed versions: the four Perl packages
-(`5.36.0-7+deb12u4`), `apt` and `libapt-pkg6.0` (`2.6.2`), `openssl` and
-`libssl3` (`3.0.22-1~deb12u2`), and `libpcre2-8-0` (`10.42-1+deb12u2`); the apt
-and OpenSSL pins are the bookworm-security fixes. The build requires each pinned
-package to be installed, equal to its pin and not below it, and rejects a change
-to any other installed package.
+vector 0.8.7. The Dockerfile lists the Debian security pins once. The build
+upgrades only installed packages, checks every installed version against its
+pin, and rejects changes outside that list and the explicit purge list.
 
 The base image installs GnuPG only to verify apt repositories during the build.
 Neither the entrypoint nor the chart invokes `gpg`, and the container runs with a
@@ -21,10 +17,9 @@ signatures.
 linked by PostgreSQL itself and has no fixed bookworm package; the image keeps
 the bookworm library and the finding remains a publisher limitation.
 
-`/usr/local/bin/gosu` is copied from the canonical
-`piping-space/infrastructure/argocd/postgres` image instead of being built
-here; the build checks the accepted binary's `sha256` and `gosu --version`.
-PostgreSQL, libpq and vector runtime files keep their original hashes.
+The image runs as UID 999, so it removes the base image's unused
+`/usr/local/bin/gosu`. PostgreSQL, libpq and vector runtime files keep their
+original hashes.
 
 `image:postgres:build` publishes the source-bound artifact to the project's
 `postgres` image repository. It is separate from the application release cohort;

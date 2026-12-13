@@ -26,7 +26,6 @@ use crate::{
         content_document_head_repository::NewContentDocumentHead,
         content_document_repository::{self, NewContentDocument},
         content_knowledge_projection_repository::{self, PromoteDocumentHeadOutcome},
-        content_mutation_repository,
         content_revision_repository::{
             self, CreateContentRevisionOutcome, NewContentRevisionProjection,
         },

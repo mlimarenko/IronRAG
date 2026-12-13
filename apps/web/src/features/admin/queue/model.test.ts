@@ -11,6 +11,7 @@ import type {
   IngestStageEvent,
   IngestStageTimelineResponse,
 } from '@/shared/api/generated'
+import { parseGridFilters, parseGridSort, serializeGridFilters } from '@/shared/data-grid'
 import i18n from '@/shared/i18n'
 
 import {
@@ -19,17 +20,15 @@ import {
   mapJob,
   mapQueue,
   mapStageEvents,
-  parseQueueFilters,
-  parseQueueSort,
   queueBucketFor,
   queueBucketKeys,
+  queueFacetDecoders,
   queueFiltersFromUrl,
   queueGridColumns,
   QueueResponseError,
   queueParamsWithState,
   queueScreenPhase,
   resolveQueueRoute,
-  serializeQueueFilters,
   type QueueItem,
 } from './model'
 
@@ -365,36 +364,24 @@ describe('queue buckets', () => {
 })
 
 describe('queue grid URL encoding', () => {
-  it('round-trips filters and drops unknown columns and malformed keys', () => {
+  it('restores text and null queue facets without mistaking a string for a position', () => {
     const filters = { library_name: ['string:Manuals'], queue_state: ['null'] }
-    const encoded = serializeQueueFilters(filters)
-    expect(encoded).not.toBeNull()
-    expect(parseQueueFilters(encoded)).toEqual(filters)
-    expect(serializeQueueFilters({ library_name: [] })).toBeNull()
-    expect(parseQueueFilters('not json')).toEqual({})
-    expect(
-      parseQueueFilters(JSON.stringify({ nope: ['string:x'], library_name: ['garbage'] })),
-    ).toEqual({})
+    const encoded = serializeGridFilters({ ...filters, queue_position: ['string:5', 'number:0'] })
+    expect(parseGridFilters(encoded, queueFacetDecoders)).toEqual({
+      ...filters,
+      queue_position: ['number:0'],
+    })
   })
 
   it('parses only known queue columns and directions', () => {
-    expect(parseQueueSort('queue_position:asc')).toEqual({
+    expect(parseGridSort('queue_position:asc', queueFacetDecoders)).toEqual({
       columnId: 'queue_position',
       direction: 'asc',
     })
-    expect(parseQueueSort('queue_state:desc')).toEqual({
+    expect(parseGridSort('queue_state:desc', queueFacetDecoders)).toEqual({
       columnId: 'queue_state',
       direction: 'desc',
     })
-    expect(parseQueueSort('unknown:asc')).toBeNull()
-    expect(parseQueueSort('queue_position:sideways')).toBeNull()
-    expect(parseQueueSort(null)).toBeNull()
-  })
-
-  it('drops a filters document that is not a JSON object', () => {
-    for (const raw of ['[]', '42', 'null', '"text"', '{"queue_state":[]}']) {
-      expect(parseQueueFilters(raw)).toEqual({})
-    }
   })
 })
 

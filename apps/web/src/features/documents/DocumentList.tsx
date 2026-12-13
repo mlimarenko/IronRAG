@@ -1,23 +1,26 @@
-import { ChevronRight, Columns3, RefreshCw, X } from 'lucide-react'
+import { RefreshCw, X } from 'lucide-react'
 import { useMemo } from 'react'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 
+import { ASYNC_OPERATION_TERMINAL_STATES } from '@/shared/api'
 import { DataGrid, type GridServiceColumn } from '@/shared/data-grid'
-import { formatCost, type CostSummary } from '@/shared/format'
-import { documentStatusLabel } from '@/shared/lib/enumLabels'
+import {
+  formatCostParts,
+  formatUnpricedCalls,
+  hasKnownCost,
+  type CostSummary,
+} from '@/shared/format'
 import { screenPhase } from '@/shared/lib/screenPhase'
 import type { DocumentItem, Locale } from '@/shared/types'
-import { Button, IconButton, Panel, Progress, Segmented } from '@/shared/ui'
+import { Button, DetailPopover, IconButton, Progress } from '@/shared/ui'
 
 import type { useDocumentsListController } from './components/documents-page/useDocumentsListController'
 import type { useDocumentsQueries } from './components/documents-page/useDocumentsQueries'
 import { DocumentsFilterNotice } from './components/documents-page/DocumentsFilterNotice'
 import {
   documentsEmptyMessageKey,
-  isIndexingFilterBucket,
   PAGE_SIZE_OPTIONS,
-  UNION_STATUS_BUCKETS,
   type useDocumentsPageUrlState,
 } from './components/documents-page/documentsPageState'
 import { canReprocessDocument } from './model/documentAdapter'
@@ -28,26 +31,8 @@ type Props = {
   documents: ReturnType<typeof useDocumentsQueries>
   list: ReturnType<typeof useDocumentsListController>
   locale: Locale
-  showDetailColumns: boolean
   url: ReturnType<typeof useDocumentsPageUrlState>
 }
-
-const STATUS_BUCKETS = [
-  'all',
-  'ready',
-  'notready',
-  'inflight',
-  'vectorgap',
-  'graphgap',
-  'graphready',
-  'processing',
-  'queued',
-  'paused',
-  'pending_materialization',
-  'failed',
-  'canceled',
-  'empty',
-] as const
 
 function selectAllMatchingLabel(t: TFunction, expanding: boolean, total: number | null): string {
   if (expanding) return t('documents.selectAllBannerExpanding')
@@ -55,142 +40,29 @@ function selectAllMatchingLabel(t: TFunction, expanding: boolean, total: number 
   return t('documents.selectAllBannerAction', { total })
 }
 
-/**
- * The chip label for a status bucket. Union buckets stand for a set of statuses
- * rather than one document status, so their translations live beside the
- * primitive status keys instead of in `documentStatusLabel`.
- */
-function statusBucketLabel(t: TFunction, status: (typeof STATUS_BUCKETS)[number]): string {
-  if (status === 'all') return t('documents.all')
-  if (UNION_STATUS_BUCKETS.includes(status)) {
-    return t(`documents.status${status.charAt(0).toUpperCase()}${status.slice(1)}`)
-  }
-  return documentStatusLabel(status, t)
-}
-
-/**
- * The per-row action buttons. Module level so the grid's `cell` render is not a
- * component defined inside `DocumentList`, and so the permission and event
- * wiring reads once.
- */
-function DocumentRowActions({
-  document,
-  canWrite,
-  canReprocess,
-  onReprocess,
-  onOpen,
-  t,
-}: Readonly<{
-  document: DocumentItem
-  canWrite: boolean
-  canReprocess: boolean
-  onReprocess: (documentId: string) => void
-  onOpen: (document: DocumentItem) => void
-  t: TFunction
-}>) {
-  return (
-    <span className="document-row-actions">
-      {canWrite && canReprocess && (
-        <IconButton
-          label={t('documents.reprocess')}
-          onClick={(event) => {
-            event.stopPropagation()
-            onReprocess(document.id)
-          }}
-        >
-          <RefreshCw size={16} />
-        </IconButton>
-      )}
-      <IconButton
-        label={t('documents.openDocument')}
-        onClick={(event) => {
-          event.stopPropagation()
-          onOpen(document)
-        }}
-      >
-        <ChevronRight size={16} />
-      </IconButton>
-    </span>
-  )
-}
-
-/** The service column of row actions, built outside the component body. */
-function documentActionsColumn({
-  canWrite,
+function documentReprocessColumn({
   t,
   onReprocess,
-  onOpen,
 }: Readonly<{
-  canWrite: boolean
   t: TFunction
   onReprocess: (documentId: string) => void
-  onOpen: (document: DocumentItem) => void
 }>): GridServiceColumn<DocumentItem> {
   return {
     id: 'actions',
-    label: t('documents.openDocument'),
+    label: t('documents.reprocess'),
     align: 'end',
-    cell: (document) => (
-      <DocumentRowActions
-        document={document}
-        canWrite={canWrite}
-        canReprocess={canReprocessDocument(document)}
-        onReprocess={onReprocess}
-        onOpen={onOpen}
-        t={t}
-      />
-    ),
+    cell: (document) =>
+      canReprocessDocument(document) ? (
+        <IconButton label={t('documents.reprocess')} onClick={() => onReprocess(document.id)}>
+          <RefreshCw size={16} />
+        </IconButton>
+      ) : null,
   }
 }
 
-export function DocumentList({
-  canWrite,
-  documents,
-  list,
-  locale,
-  showDetailColumns,
-  url,
-}: Readonly<Props>) {
+export function DocumentList({ canWrite, documents, list, locale, url }: Readonly<Props>) {
   const { t } = useTranslation()
-  const counts = documents.statusCounts
   const selectDoc = documents.selectDoc
-  // `null` where the status aggregate holds no answer for a bucket. The
-  // indexing sets are resolved by the server against an indexing invariant, not
-  // counted per status, and a chip reading `· 0` on the set the operator was
-  // just sent to would be a plain lie.
-  const countFor = (status: (typeof STATUS_BUCKETS)[number]): number | null => {
-    if (status === 'all') return counts?.total ?? documents.totalCount ?? documents.items.length
-    if (status === 'notready')
-      return (
-        (counts?.processing ?? 0) +
-        (counts?.queued ?? 0) +
-        (counts?.paused ?? 0) +
-        (counts?.pendingMaterialization ?? 0) +
-        (counts?.failed ?? 0) +
-        (counts?.canceled ?? 0) +
-        (counts?.empty ?? 0)
-      )
-    if (status === 'inflight') return (counts?.processing ?? 0) + (counts?.queued ?? 0)
-    if (status === 'vectorgap' || status === 'graphgap' || status === 'graphready') return null
-    if (status === 'pending_materialization') return counts?.pendingMaterialization ?? 0
-    return counts?.[status] ?? 0
-  }
-  const statuses = STATUS_BUCKETS.filter(
-    (status) =>
-      status === 'all' ||
-      status === url.statusBucket ||
-      // A union bucket overlaps the primitive chips beside it, and would show
-      // a count identical to one of them whenever only one member has
-      // documents. It is where a counted figure elsewhere in the product
-      // links to, so it stays visible while the reader is in it — and the
-      // primitive buckets narrow from there — without crowding the row the
-      // rest of the time.
-      (!UNION_STATUS_BUCKETS.includes(status) && (countFor(status) ?? 0) > 0),
-  ).map((status) => {
-    const label = statusBucketLabel(t, status)
-    const count = documents.isScopePending ? null : countFor(status)
-    return { value: status, label: count == null ? label : `${label} · ${count}` }
-  })
   const reprocessableItems = documents.items.filter((document) => canReprocessDocument(document))
 
   const processingClockMs = documents.snapshotAt ? Date.parse(documents.snapshotAt) : Number.NaN
@@ -200,33 +72,34 @@ export function DocumentList({
       documentGridColumns({
         locale,
         t,
-        showDetailColumns,
         onOpen: (document) => selectDoc(document),
         processingClockMs,
       }),
-    [processingClockMs, locale, selectDoc, showDetailColumns, t],
+    [processingClockMs, locale, selectDoc, t],
   )
   const selectedFacets = useMemo(
     () => documentSelectedFacets(url.gridState.filters, t, locale),
     [locale, t, url.gridState.filters],
   )
   const serviceColumns = useMemo<GridServiceColumn<DocumentItem>[]>(
-    () => [
-      documentActionsColumn({
-        canWrite,
-        t,
-        onReprocess: (documentId) => void list.reprocessDocument(documentId),
-        onOpen: selectDoc,
-      }),
-    ],
-    [canWrite, list, selectDoc, t],
+    () =>
+      canWrite
+        ? [
+            documentReprocessColumn({
+              t,
+              onReprocess: (documentId) => void list.reprocessDocument(documentId),
+            }),
+          ]
+        : [],
+    [canWrite, list, t],
   )
 
-  // The unsorted list counts are the only signal an empty filtered set is a
-  // filter result and not an empty library; the grid below states it too, and
-  // both read the same sentence.
   const emptyMessage = t(
-    documentsEmptyMessageKey({ searchQuery: url.searchQuery, statusBucket: url.statusBucket }),
+    documentsEmptyMessageKey({
+      searchQuery: url.searchQuery,
+      indexingBucket: url.indexingBucket,
+      hasColumnFilters: Boolean(url.columnFilters),
+    }),
   )
   const hasRows = documents.items.length > 0
   const phase = screenPhase({
@@ -234,30 +107,45 @@ export function DocumentList({
     failed: Boolean(documents.loadError) && !hasRows,
     empty: !hasRows,
   })
+  const emptyIndex =
+    url.indexingBucket !== null &&
+    phase === 'empty' &&
+    !documents.isScopePending &&
+    !url.searchQuery &&
+    !url.columnFilters &&
+    !documents.pagination.canGoPrevious &&
+    !documents.pagination.canGoNext
 
   return (
     <>
-      <div className="cost-strip" aria-label={t('documents.expenses')}>
-        <span>{t('documents.expenses')}:</span>
+      <div className="cost-strip" role="group" aria-label={t('documents.expenses')}>
         <CostCell label={t('documents.costLibrary')} summary={documents.libraryCostSummary} />
         <span aria-hidden="true">·</span>
         <CostCell label={t('documents.costWorkspace')} summary={documents.workspaceCostSummary} />
       </div>
-      {isIndexingFilterBucket(url.statusBucket) && (
+      {url.indexingBucket && (
         <DocumentsFilterNotice
-          bucket={url.statusBucket}
+          bucket={url.indexingBucket}
           canWrite={canWrite}
+          onClear={() =>
+            url.updateSearchParamState({
+              status: null,
+              documentId: null,
+              ...(url.filters.pipeline_time?.length ? {} : { snapshotAt: null }),
+            })
+          }
           onSelectReprocessable={() =>
             list.setSelectedIds(new Set(reprocessableItems.map((document) => document.id)))
           }
           reprocessableCount={reprocessableItems.length}
-          visibleCount={documents.items.length}
+          hasRows={hasRows && !documents.isScopePending}
+          emptyText={emptyIndex ? emptyMessage : null}
         />
       )}
       {list.bulkProgress && (
         <BulkProgress progress={list.bulkProgress} onDismiss={() => list.setBulkRerun(null)} />
       )}
-      {list.showSelectAllMatching && (
+      {!documents.isScopePending && list.showSelectAllMatching && (
         <div className="select-all-banner">
           <span>{t('documents.selectAllBannerSelected', { count: list.selectedIds.size })}</span>
           <Button
@@ -271,17 +159,26 @@ export function DocumentList({
       )}
       {list.selectedIds.size > 0 && (
         <div className="bulk-bar">
-          <strong>{t('documents.nSelected', { count: list.selectedIds.size })}</strong>
+          <strong>{t('common.selectedCount', { count: list.selectedIds.size })}</strong>
           {canWrite && (
             <>
               <Button size="sm" onClick={() => void list.handleBulkCancel()}>
                 {t('documents.bulkCancel')}
               </Button>
-              <Button size="sm" onClick={() => void list.handleBulkReprocess()}>
-                {t('documents.bulkRetry')}
+              <Button
+                size="sm"
+                aria-label={t('documents.bulkRetry')}
+                onClick={() => void list.handleBulkReprocess()}
+              >
+                {t('documents.retry')}
               </Button>
-              <Button size="sm" variant="danger" onClick={() => void list.handleBulkDelete()}>
-                {t('documents.bulkDelete')}
+              <Button
+                size="sm"
+                variant="destructive"
+                aria-label={t('documents.bulkDelete')}
+                onClick={() => void list.handleBulkDelete()}
+              >
+                {t('common.delete')}
               </Button>
             </>
           )}
@@ -290,13 +187,22 @@ export function DocumentList({
           </IconButton>
         </div>
       )}
-      <Panel>
+      {!emptyIndex && documents.pagination.paginationError && (
+        <div className="inline-alert" role="alert">
+          <span>{documents.pagination.paginationError}</span>
+          <Button size="sm" onClick={documents.pagination.retryPagination}>
+            {t('common.tryAgain')}
+          </Button>
+        </div>
+      )}
+      {!emptyIndex && (
         <DataGrid<DocumentItem>
           mode="remote"
           rows={documents.items}
           rowId={(document) => document.id}
           columns={columns}
           serviceColumns={serviceColumns}
+          onOpenRow={selectDoc}
           selection={{
             mode: 'multiple',
             selectedIds: list.selectedIds,
@@ -325,6 +231,9 @@ export function DocumentList({
             canNext: documents.pagination.canGoNext,
             onPrevious: documents.pagination.goToPreviousPage,
             onNext: documents.pagination.goToNextPage,
+            page: documents.pagination.currentPageNumber,
+            pageTargets: documents.pagination.pageTargets,
+            onPage: documents.pagination.goToPage,
             shown: hasRows
               ? {
                   from: documents.pagination.visibleRangeStart,
@@ -332,61 +241,52 @@ export function DocumentList({
                 }
               : null,
           }}
-          toolbarExtras={
-            <>
-              <Button aria-pressed={showDetailColumns} onClick={list.toggleDetailColumns}>
-                <Columns3 size={15} />
-                {t('documents.additionalColumns')}
-              </Button>
-              <Segmented
-                value={url.statusBucket}
-                onChange={(status) =>
-                  url.updateSearchParamState({
-                    status: status === 'all' ? null : status,
-                    documentId: null,
-                  })
-                }
-                label={t('documents.statusFilter')}
-                items={statuses}
-              />
-            </>
-          }
         />
-      </Panel>
+      )}
     </>
   )
 }
 
 function CostCell({ label, summary }: Readonly<{ label: string; summary: CostSummary | null }>) {
   const { t, i18n } = useTranslation()
-  const unknownLabel = t('common.costUnknown')
+  const unknownLabel = t(
+    summary?.costCoverage === 'unknown' ? 'documents.costUnknown' : 'common.notAvailable',
+  )
   const updatingLabel = t('documents.costUpdating')
-  // While the owning rollup reconciles the backend withholds the amount; the
-  // cell names the state instead of printing a stale or fake value and makes no
-  // promise about when it will settle.
   const reconciling = summary?.costRollupFreshness === 'reconciling'
-  const unpricedCount = summary?.unpricedProviderCallCount ?? 0
-  const unpricedSuffix =
-    !reconciling && summary && unpricedCount > 0
-      ? ` · ${unpricedCount} ${t('documents.unpriced')}`
-      : ''
-  let formatted = unknownLabel
-  let title = `${label}: ${unknownLabel}`
-  if (reconciling) {
-    formatted = updatingLabel
-    title = `${label}: ${updatingLabel}`
-  } else if (summary) {
-    formatted = formatCost(summary, unknownLabel, t('documents.unpriced'), i18n.language).split(
-      ' · ',
-    )[0]!
-    if (summary.totalCost && summary.currencyCode) {
-      title = `${label}: ${summary.totalCost} ${summary.currencyCode}${unpricedSuffix}`
-    }
-  }
-  return (
-    <span className="cost-strip__item" title={title}>
+  const formatted = reconciling
+    ? updatingLabel
+    : formatCostParts(
+        summary,
+        unknownLabel,
+        (count) => formatUnpricedCalls(count, t, i18n.language),
+        i18n.language,
+      ).amount
+  const amount = (
+    <>
       <span>{label}</span> <strong>{formatted}</strong>
-    </span>
+    </>
+  )
+  if (!hasKnownCost(summary)) {
+    return <span className="cost-strip__item">{amount}</span>
+  }
+  const unpricedCount = summary.unpricedProviderCallCount ?? 0
+  const unpricedSuffix =
+    unpricedCount > 0 ? ` · ${formatUnpricedCalls(unpricedCount, t, i18n.language)}` : ''
+  const exact = `${label}: ${summary.totalCost} ${summary.currencyCode}${unpricedSuffix}`
+  return (
+    <DetailPopover
+      hint={exact}
+      aria-label={label}
+      className="cost-strip__detail"
+      trigger={
+        <button type="button" className="cost-strip__item">
+          {amount}
+        </button>
+      }
+    >
+      {exact}
+    </DetailPopover>
   )
 }
 
@@ -399,28 +299,36 @@ function BulkProgress({
 }>) {
   const { t } = useTranslation()
   const settled = progress.completed + progress.failed
-  const done = ['ready', 'failed', 'canceled'].includes(progress.status)
+  const done = ASYNC_OPERATION_TERMINAL_STATES.has(progress.status)
   const bulkLabel = done
     ? {
         delete: t('documents.bulkDeleteDone', { total: progress.total }),
-        reprocess: t('documents.bulkRerunDone', { total: progress.total }),
+        reprocess:
+          progress.status !== 'ready'
+            ? t('documents.bulkReprocessFailed')
+            : t('documents.bulkRerunDone', { total: progress.total }),
       }
     : {
         delete: t('documents.bulkDeleteInFlight', { settled, total: progress.total }),
         reprocess: t('documents.bulkRerunInFlight', { settled, total: progress.total }),
       }
+  const detail =
+    progress.failureReason ??
+    (progress.failed > 0
+      ? t('documents.bulkRerunFailedCount', { count: progress.failed })
+      : undefined)
   return (
     <div className="bulk-progress">
       <div>
         <strong>{bulkLabel[progress.kind]}</strong>
-        <small>
-          {progress.failed > 0 ? `${progress.failed} ${t('common.failed')}` : progress.operationId}
-        </small>
+        {detail && <small>{detail}</small>}
       </div>
-      <Progress
-        value={progress.total ? (settled / progress.total) * 100 : 0}
-        label={t('documents.pipeline')}
-      />
+      {!done && (
+        <Progress
+          value={progress.total ? (settled / progress.total) * 100 : 0}
+          label={t('documents.pipeline')}
+        />
+      )}
       {done && (
         <Button size="sm" variant="ghost" onClick={onDismiss}>
           {t('documents.bulkRerunDismiss')}

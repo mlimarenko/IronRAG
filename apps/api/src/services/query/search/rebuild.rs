@@ -316,6 +316,7 @@ pub(super) async fn ensure_rebuilt_chunk_embedding_inventory(
         state,
         library_id,
         embedding_profile_key,
+        crate::infra::knowledge_plane::ChunkVectorInventoryScope::Rebuild,
     )
     .await?;
     match (expected, index_state) {

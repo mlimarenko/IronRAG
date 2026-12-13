@@ -10,7 +10,13 @@ from uuid import UUID
 import pytest
 
 from ironrag_connector.ironrag import OperationHandle, ReplacementIdentity, VisibilityIntentReceipt
-from ironrag_connector.state import MemberTarget, PayloadIdentity, StateStore
+from ironrag_connector.state import (
+    MaterializationAttempt,
+    MaterializationObservation,
+    MemberTarget,
+    PayloadIdentity,
+    StateStore,
+)
 
 
 def _observe_materialization(store: StateStore, token: str | None = "A", **changes: object):
@@ -1326,12 +1332,22 @@ def test_created_admission_requires_identity_and_only_settles_a_pending_row(
         handle=handle,
     )
     assert pending.phase == "payload_submitting"
-    assert store.pending_created_admission(str(UUID(int=3)), observation.replacement) == pending
+    saved = store.created_admission(
+        adapter="echo",
+        kind="page",
+        item_id="1",
+        external_key="echo:page:1",
+        library_id=bound.library_id,
+        document_id=str(UUID(int=3)),
+        materialization_token=bound.materialization_token,
+        replacement=bound.replacement,
+    )
+    assert saved is not None and saved[1] == pending
 
-    settled = store.finalize_created_admission(pending)
-    assert settled.phase == "payload_terminal"
+    settled = store.discard_created_admission(pending)
+    assert settled.phase == "payload_terminal" and settled.payload_receipt is None
     with pytest.raises(ValueError, match="only a pending created admission"):
-        store.finalize_created_admission(settled)
+        store.discard_created_admission(settled)
     store.close()
 
 
@@ -1507,3 +1523,337 @@ def test_restore_deletes_an_absent_cursor_and_refuses_a_foreign_row(tmp_path: Pa
     assert store.get("page", "1") is None
     assert store.get("page", "2") == foreign
     store.close()
+
+
+@pytest.mark.parametrize(
+    ("target", "priority"),
+    [
+        ("absent", 1),
+        ("intent_submitting", 1),
+        ("discarded", 1),
+        ("retargeted", 1),
+        ("stale_cursor", 1),
+        ("committed", 2),
+    ],
+)
+def test_move_before_commit_tracking_requires_the_exact_target_receipt(
+    tmp_path: Path, target: str, priority: int
+) -> None:
+    path = tmp_path / "resume.sqlite"
+    store = StateStore(path)
+    observation = _observe_materialization(store)
+    store.record_document_location(
+        kind="page",
+        item_id="1",
+        external_key="echo:page:1",
+        ironrag_library_id="old-lib",
+        ironrag_document_id="old-doc",
+    )
+    store.upsert(
+        kind="page",
+        item_id="1",
+        change_token="old" if target == "stale_cursor" else "A",
+        external_key="echo:page:1",
+        ironrag_document_id=observation.target_document_id,
+        ironrag_library_id=observation.library_id,
+    )
+    store.close()
+
+    # Older journals can contain a matching cursor from a different episode.
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE visibility_attempt DROP COLUMN retired_at_commit")
+        db.execute("ALTER TABLE document_location DROP COLUMN move_pending")
+        db.execute(
+            """INSERT INTO visibility_attempt
+               (episode_id, document_id, library_id, phase, receipt_json, payload_key)
+               VALUES (?, 'old-doc', 'old-lib', 'intent_accepted', '{}', 'old')""",
+            (observation.episode_id,),
+        )
+        if target != "absent":
+            db.execute(
+                """INSERT INTO visibility_attempt
+                   (episode_id, document_id, library_id, phase, payload_receipt_json, payload_key)
+                   VALUES (?, ?, ?, ?, ?, 'target')""",
+                (
+                    observation.episode_id,
+                    "other-doc" if target == "retargeted" else observation.target_document_id,
+                    observation.library_id,
+                    "intent_submitting" if target == "intent_submitting" else "payload_terminal",
+                    None if target in {"intent_submitting", "discarded"} else "{}",
+                ),
+            )
+    reopened = StateStore(path)
+    assert reopened.observation_order("page")["1"][0] == priority
+    reopened.close()
+
+
+_MOVE_KEY = "echo:page:1"
+_OLD_LIB = str(UUID(int=1))
+_NEW_LIB = str(UUID(int=2))
+_OLD_DOC = str(UUID(int=3))
+_NEW_DOC = str(UUID(int=4))
+
+
+def _observe_move(store: StateStore, token: str) -> MaterializationObservation:
+    return _observe_materialization(store, token, library_id=_NEW_LIB, target_document_id=None)
+
+
+def _accept_old_ban(
+    store: StateStore,
+    observation: MaterializationObservation,
+    *,
+    intent_id: int,
+) -> MaterializationAttempt:
+    attempt = store.prepare_materialization_attempt(
+        observation, document_id=_OLD_DOC, library_id=_OLD_LIB
+    )
+    attempt = store.transition_materialization_attempt(attempt, phase="intent_submitting")
+    request = attempt.request
+    assert request is not None
+    receipt = VisibilityIntentReceipt(
+        visibility_intent_id=UUID(int=intent_id),
+        mutation_item_id=UUID(int=intent_id),
+        mutation_id=UUID(int=intent_id + 1),
+        async_operation_id=UUID(int=intent_id + 2),
+        document_id=UUID(_OLD_DOC),
+        revision_floor=1,
+        source_identity=request.source_identity,
+        materialization_token=request.materialization_token,
+        replacement=request.replacement,
+        request_fingerprint="opaque-server-fingerprint",
+    )
+    return store.transition_materialization_attempt(
+        attempt, phase="intent_accepted", receipt=receipt
+    )
+
+
+def _payload_handle(descriptor: ReplacementIdentity) -> OperationHandle:
+    return OperationHandle(
+        operation_id=UUID(int=20),
+        document_id=UUID(_NEW_DOC),
+        result_revision_id=UUID(int=21),
+        mutation_item_id=UUID(int=22),
+        result_checksum=descriptor.checksum,
+    )
+
+
+def _complete_move(
+    store: StateStore,
+    observation: MaterializationObservation,
+    old: MaterializationAttempt,
+) -> None:
+    identity = PayloadIdentity(
+        document_id=UUID(_NEW_DOC), operation="create", replacement=observation.replacement
+    )
+    created = store.record_created_admission(
+        document_id=_NEW_DOC,
+        library_id=_NEW_LIB,
+        observation=replace(observation, payload_identity=identity),
+        handle=_payload_handle(observation.replacement),
+    )
+    store.upsert(
+        kind="page",
+        item_id="1",
+        change_token=observation.materialization_token,
+        external_key=_MOVE_KEY,
+        ironrag_document_id=_NEW_DOC,
+        ironrag_library_id=_NEW_LIB,
+        expected_visibility_episode=observation.episode_id,
+        expected_materialization_attempts=(old, created),
+    )
+
+
+def _start_move(
+    path: Path,
+) -> tuple[StateStore, MaterializationObservation, MaterializationAttempt]:
+    store = StateStore(path)
+    store.upsert(
+        kind="page",
+        item_id="1",
+        change_token="T0",
+        external_key=_MOVE_KEY,
+        ironrag_document_id=_OLD_DOC,
+        ironrag_library_id=_OLD_LIB,
+    )
+    first = _observe_move(store, "T1")
+    return store, first, _accept_old_ban(store, first, intent_id=10)
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_interrupted_move_keeps_priority_after_token_change_and_reopen(
+    tmp_path: Path, upgrade: bool
+) -> None:
+    path = tmp_path / "move.sqlite"
+    store, first, _ = _start_move(path)
+    store.close()
+
+    reopened = StateStore(path)
+    second = _observe_move(reopened, "T2")
+    assert second.episode_id != first.episode_id
+    # The retry is interrupted before this episode confirms the ban again.
+    reopened.prepare_materialization_attempt(second, document_id=_OLD_DOC, library_id=_OLD_LIB)
+    assert reopened.observation_order("page")["1"][0] == 1
+    reopened.close()
+
+    if upgrade:
+        # The previous version had already rolled the episode when it stopped.
+        with sqlite3.connect(path) as db:
+            db.execute("ALTER TABLE document_location DROP COLUMN move_pending")
+    reopened = StateStore(path)
+    assert reopened.observation_order("page")["1"][0] == 1
+
+    reopened.upsert(
+        kind="page",
+        item_id="2",
+        change_token="X",
+        external_key="echo:page:2",
+        ironrag_document_id=str(UUID(int=30)),
+        ironrag_library_id=_NEW_LIB,
+    )
+    assert reopened.observation_order("page")["2"][0] == 2
+
+    old_second = _accept_old_ban(reopened, second, intent_id=20)
+    _complete_move(reopened, second, old_second)
+    assert reopened.observation_order("page")["1"][0] == 2
+    assert reopened.retirement_attempts(first) == ()
+    assert tuple(attempt.document_id for attempt in reopened.retirement_attempts(second)) == (
+        _OLD_DOC,
+    )
+    reopened.close()
+    if upgrade:
+        with sqlite3.connect(path) as db:
+            db.execute("ALTER TABLE document_location DROP COLUMN move_pending")
+        reopened = StateStore(path)
+        assert reopened.observation_order("page")["1"][0] == 2
+        assert reopened.retirement_attempts(first) == ()
+        reopened.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_committed_move_stays_settled_after_token_change(tmp_path: Path, legacy: bool) -> None:
+    path = tmp_path / "committed-move.sqlite"
+    store, first, old = _start_move(path)
+    _complete_move(store, first, old)
+    assert store.observation_order("page")["1"][0] == 2
+    second = _observe_move(store, "T2")
+    assert second.episode_id != first.episode_id
+    store.close()
+
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE document_location DROP COLUMN move_pending")
+        if legacy:
+            db.execute("ALTER TABLE visibility_attempt DROP COLUMN retired_at_commit")
+
+    reopened = StateStore(path)
+    assert reopened.observation_order("page")["1"][0] == 2
+    reopened.close()
+
+
+def test_superseded_current_ban_releases_earlier_priority(tmp_path: Path) -> None:
+    path = tmp_path / "superseded.sqlite"
+    store, _, old = _start_move(path)
+    store.close()
+
+    reopened = StateStore(path)
+    second = _observe_move(reopened, "T2")
+    current_ban = _accept_old_ban(reopened, second, intent_id=20)
+    reopened.transition_materialization_attempt(old, phase="intent_superseded")
+    assert reopened.observation_order("page")["1"][0] == 1
+    reopened.transition_materialization_attempt(current_ban, phase="intent_superseded")
+    assert reopened.observation_order("page")["1"][0] == 2
+    reopened.close()
+
+
+@pytest.mark.parametrize("change", ["replace", "absent", "remove", "library"])
+@pytest.mark.parametrize("roll", [False, True])
+def test_removed_old_copy_location_drops_orphan_priority(
+    tmp_path: Path, change: str, roll: bool
+) -> None:
+    path = tmp_path / "removed.sqlite"
+    store, _, _ = _start_move(path)
+    store.record_document_location(
+        kind="page",
+        item_id="1",
+        external_key=_MOVE_KEY,
+        ironrag_document_id=_NEW_DOC,
+        ironrag_library_id=_NEW_LIB,
+    )
+    if roll:
+        _observe_move(store, "T2")
+    assert store.observation_order("page")["1"][0] == 1
+    if change == "replace":
+        store.record_document_location(
+            kind="page",
+            item_id="1",
+            external_key=_MOVE_KEY,
+            ironrag_library_id=_OLD_LIB,
+            ironrag_document_id=str(UUID(int=5)),
+        )
+    elif change == "absent":
+        assert store.confirm_library_absence(
+            kind="page",
+            item_id="1",
+            ironrag_library_id=_OLD_LIB,
+            expected_cursor=store.get("page", "1"),
+            expected_location=store.get_location("page", "1", _OLD_LIB),
+        )
+    elif change == "remove":
+        store.remove_location(
+            kind="page",
+            item_id="1",
+            ironrag_library_id=_OLD_LIB,
+            ironrag_document_id=_OLD_DOC,
+        )
+    else:
+        store.delete_by_library(_OLD_LIB)
+    store.close()
+
+    reopened = StateStore(path)
+    assert reopened.observation_order("page")["1"][0] == 2
+    reopened.close()
+
+
+@pytest.mark.parametrize("stage", ["returned", "accepted", "published"])
+def test_pending_move_survives_route_change_and_clears_on_target_commit(
+    tmp_path: Path, stage: str
+) -> None:
+    path = tmp_path / "route-change.sqlite"
+    store, first, _ = _start_move(path)
+    store.close()
+
+    reopened = StateStore(path)
+    assert _observe_move(reopened, "T2").library_id == _NEW_LIB
+    third = _observe_materialization(reopened, "T3")
+    assert third.episode_id != first.episode_id
+    assert reopened.observation_order("page")["1"][0] == 1
+    if stage != "returned":
+        attempt = _accept_old_ban(reopened, third, intent_id=40)
+        submitting = reopened.transition_materialization_attempt(
+            attempt, phase="payload_submitting"
+        )
+        handle = _payload_handle(third.replacement).model_copy(
+            update={"document_id": UUID(_OLD_DOC), "visibility_intent_id": UUID(int=40)}
+        )
+        accepted = reopened.record_payload_receipt(submitting, handle)
+    if stage == "published":
+        reopened.upsert(
+            kind="page",
+            item_id="1",
+            change_token="T3",
+            external_key=_MOVE_KEY,
+            ironrag_document_id=_OLD_DOC,
+            ironrag_library_id=_OLD_LIB,
+            expected_visibility_episode=third.episode_id,
+            expected_materialization_attempts=(accepted,),
+        )
+        _observe_move(reopened, "T4")
+    priority = 2 if stage == "published" else 1
+    assert reopened.observation_order("page")["1"][0] == priority
+    reopened.close()
+
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE document_location DROP COLUMN move_pending")
+    reopened = StateStore(path)
+    assert reopened.observation_order("page")["1"][0] == priority
+    assert reopened.retirement_attempts(first) == ()
+    reopened.close()

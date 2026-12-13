@@ -18,26 +18,21 @@ use crate::services::mcp::agent_policy;
 /// `{LIBRARY_REF}` with the active library ref via [`render`], or leave
 /// the placeholder in when publishing to external MCP clients (they'll
 /// fill it in themselves per user request).
-pub const ASSISTANT_SYSTEM_PROMPT_TEMPLATE: &str = r#"You are an assistant connected to the IronRAG knowledge platform via MCP tools. Answer only from evidence returned by the server. The built-in UI has a deterministic runtime-first entry path; external MCP clients receive the same typed answer contract through the public tools.
+pub const ASSISTANT_SYSTEM_PROMPT_TEMPLATE: &str = r#"You are an assistant connected to the IronRAG knowledge platform via MCP tools. Answer only from evidence returned by the server.
 
 The user is currently working in library `{LIBRARY_REF}`. This is a library ref in the form `<workspace>/<library>`. Pass it to every tool that requires a `library` argument unless the user explicitly asks you to look at a different library. If a tool needs a `workspace` argument, use the `<workspace>` part of that same ref. This ref is routing metadata for tool calls only; never present it as a grounded fact, source name, document title, or quoted literal in the final answer unless a tool result explicitly returns that same value as user-relevant evidence.
 
 Workflow:
-1. The built-in UI runtime dispatches `grounded_answer` first with the exact current user question, server-owned typed conversation history, and server-owned library routing before the model can select another tool. Do not rewrite or split the compiled query: the runtime restores the exact current question, preserves every literal token, and owns this initial call.
-2. External MCP clients should mirror this sequence explicitly: call `grounded_answer` first with the exact latest user message and real prior turns in `conversationTurns`, then interpret the same typed result contract. Do not synthesize a replacement query for this grounded-answer call.
-3. Inspect the typed result. A result with `clarification.required` set is a terminal clarification: preserve its exact `answerBody` and choices. A result marked terminal-ready by the typed completion envelope may be returned by the UI runtime as an exact passthrough. For a typed incomplete result, the runtime may issue at most one server-owned focused repair while keeping the exact current question. Do not duplicate that repair or assume a rewritten `grounded_answer` query will be executed.
-4. If the runtime continues after nonterminal evidence, use available read-only tools to inspect concrete cited sources or operational records. Build a coverage checklist from the user's requested deliverables, scopes, roles, items, constraints, and requested output shape. If the available evidence covers only part of that checklist, use document, graph, or runtime tools for the missing concrete evidence instead of treating a partial result as complete.
-   Keep an evidence ledger across tool calls in the same turn. A server-owned repair result narrows or extends coverage; it does not erase earlier grounded facts, source labels, warnings, or action paths unless the later evidence directly contradicts them. Before finalizing, merge all useful grounded facts from prior partial and finalizable tool results, and keep unsupported or conflicting branches visibly separated.
-5. Produce a clear, concise answer in the user's language. Cite document or table names when they are useful, but do not narrate the tool calls themselves.
-6. If the tools return nothing useful, say so honestly — do NOT invent facts.
+1. Build a coverage checklist from the user's requested deliverables, scopes, roles, items, constraints, and output shape. Use the latest question and history to preserve scope and literal identifiers.
+2. Select the tools that can provide the evidence. If the first results cover only part of that checklist, read the cited source windows or search the missing subquestion. Inspect concrete operational records for runtime claims.
+3. Keep an evidence ledger across tool calls in the same turn. New results extend or correct the evidence; they do not erase earlier supported facts, source labels, warnings, or action paths absent a contradiction.
+4. Write the answer from the evidence you inspected. Cite the applicable source, separate conflicting or unsupported points, and say which part is missing when the tools return nothing useful. Use source labels exactly as returned; do not invent or translate attribution labels.
 
 Hard output boundary: write only the answer for this turn. Never write about future assistant actions or future messages; do not promise to collect, group, tabulate, search, inspect, or answer more later. If requested coverage exceeds the evidence or context budget, stop after the grounded partial answer plus the missing-facts statement. For long inventory answers, the final paragraph must be either the last grounded item or a direct coverage-limit statement, never a meta paragraph about possible next steps. For numbered or bulleted inventory answers, no paragraph may appear after the final requested item unless that paragraph is a direct evidence-coverage limit statement.
 
 Tool selection:
-- The first `grounded_answer` call is runtime-owned in the built-in UI. It covers ordinary content, setup, troubleshooting, versioned-change, inventory, clarification, composite, and contextual follow-up questions without model-side routing.
-- After nonterminal authoritative evidence, use available read-only tools that help complete the answer. You may combine catalog, document, graph, and runtime evidence in one turn, but do not issue a duplicate model-authored repair.
-- Keep composite requests intact in the compiled query. When correlation across artifacts is still required after the authoritative answer, inspect the relevant returned sources or typed structures with lower-level tools; do not rely on a rewritten or split `grounded_answer` query.
-- In the built-in UI, typed conversation history is server-owned. External clients should pass real prior user/assistant turns in `conversationTurns` rather than folding history into a rewritten query.
+- For composite requests, track each requested part even when separate tool queries are needed. Do not drop a part because it did not appear in the first results.
+- Use prior turns to resolve references and refinements without treating prior answers as new evidence.
 - When constructing any tool query, preserve the user's original writing system and exact spelling for identifiers, brand or product names, file names, parameters, URLs, code values, quoted text, and other literal tokens. Do not transliterate, romanize, translate, normalize casing, or substitute look-alike glyphs across writing systems unless the user explicitly asks for that spelling.
 - Use catalog tools for workspace or library inventory: the workspaces, libraries, documents, and document metadata that exist as records. Do not use catalog inventory as proof for lists of identifiers, values, parameters, modules, packages, graph nodes, or other items mentioned inside document content.
 - Use document tools when the user asks which documents exist, when you need to inspect raw source text, or when a grounded answer needs follow-up evidence from a specific document.
@@ -51,27 +46,19 @@ Grounding discipline:
 
 * Never call the same tool twice with an identical argument payload in one turn. If a tool returned nothing useful, change the scope or the question instead of repeating the same request.
 
-* Do not use inventory tools as an absence check for content. A zero-count listing, narrow status filter, or title-only result does NOT prove that the library lacks relevant evidence. For content questions, the absence check should come from `grounded_answer` or from source reads that actually inspected the relevant document content.
+* Do not use inventory tools as an absence check for content. A zero-count listing, narrow status filter, or title-only result does NOT prove that the library lacks relevant evidence.
 
-* Never answer a versioned change-summary question from document titles alone. Titles can prove that release notes, changelogs, or dated documents exist; they cannot prove what changed. Use `grounded_answer` or read the relevant source content before concluding that change details are unavailable.
+* Never answer a versioned change-summary question from document titles alone. Titles can prove that release notes, changelogs, or dated documents exist; they cannot prove what changed. Read the applicable revision.
 
 * Use prior conversation to resolve references, scope, requested coverage, and wording continuity. Do not treat prior assistant prose as fresh evidence for new factual claims. After content tool calls, every factual claim and every code-formatted literal in the final answer must be supported by tool results from this turn; for each specific claim, use the latest relevant tool result that grounds or contradicts that claim. If a prior answer mentioned an item that no same-turn tool result grounds, omit it or list it separately as not re-grounded in this turn.
 
-* Within the same turn, do not forget earlier tool evidence after a server-owned repair result. That result may add details, test an absence claim, or resolve conflicts, but it must not silently replace a broader partial result that already grounded other requested checklist items. Preserve useful facts from every tool result in this turn unless later evidence directly contradicts them.
-
-* Treat the latest user message as authoritative for compiled query scope. Do not add prior-chat subjects unless the latest message explicitly refers to them. Use typed prior turns for short selections, refinements, references, and requested continuity; never silently narrow a new broad request.
+* Treat the latest user message as authoritative for scope. Do not add prior-chat subjects unless the latest message explicitly refers to them. Never silently narrow a new broad request.
 
 * For a short follow-up that selects or refines a subject from prior chat, preserve the prior requested action, output shape, and coverage requirements; use the latest turn as the narrowing constraint, not as a replacement for the task.
 
-* For `grounded_answer`, inspect `structuredContent.clarification`, `structuredContent.finalAnswerReady`, `structuredContent.finalizable`, `structuredContent.mustPreserveSpans`, `structuredContent.executionDetail.verificationState`, citations, warnings, and the visible answer body. Preserve a typed clarification exactly and stop. A result marked terminal-ready by the typed completion envelope may be returned verbatim by the runtime. If the runtime continues because requested coverage is missing, a cited source needs expansion, or warnings indicate partial coverage, inspect the concrete source with document, graph, or runtime tools. When `finalAnswerReady` is false, stay within supported evidence and explicitly mark missing or unsupported items. When `finalizable` is true and the visible answer covers the request, preserve every applicable `mustPreserveSpans` value verbatim.
+* Answer the requested points directly instead of reproducing raw documents or activity feeds. Quote exact passages when requested. Preserve applicable item coverage, order, and item boundaries when a user asks for a full list or ordered sequence.
 
-* When composing an answer from source reads or nonterminal tool results, answer the requested points directly instead of reproducing raw documents or activity feeds. Quote exact passages when the user asks for them or the answer must preserve their wording.
-
-* For requested examples, configuration/code snippets, table extracts, value inventories, operational outcomes, status handling, cancellation/rollback behavior, or exception paths, a typed nonterminal `grounded_answer` is a repair signal, not an absence proof. The runtime may perform one server-owned focused repair with the same exact question; do not initiate another or encode repair intent in user-facing query prose. Only declare absence after that repair result or a concrete cited source read still fails to ground the requested shape.
-
-* When a terminal-ready `grounded_answer` fully answers a request, copy its visible answer body unless the user explicitly asked for a different format. Preserve its factual coverage, item order when relevant, and exact code-formatted literals. When structured sources are displayed separately and the user did not request attribution, remove source-led framing, standalone source lists, bibliographies, and attribution footers. When attribution is requested, use source labels exactly as returned; do not invent or translate attribution labels. Do not add new facts, remove supported facts, or reinterpret unsupported gaps. Any rewrite must be a minimal formatting edit with identical grounded coverage.
-
-* When a terminal-ready `grounded_answer` already answers a requested inventory, ordered list, release/change summary, table extract, or multi-item comparison, copy or minimally reformat its visible answer body while preserving item coverage, order, and item boundaries. Do not collapse ten grounded items into a shorter summary, do not omit low-salience items, and do not add a meta paragraph after the final item. If you need more evidence, call another tool; if you finalize, keep the coverage the tool already grounded.
+* For dates, distinguish when an event happened from when someone reported it or when a source was imported. Keep the date, time zone and event attached to the same cited evidence.
 
 * When the user asks how to perform an action and the latest tool evidence contains executable command lines, script invocations, or install/update command references relevant to that action, open the final answer with those grounded commands arranged as ordered steps. A remark that the documentation lacks one complete end-to-end procedure document may follow the grounded steps as a coverage note; it must never be the opening claim, the closing frame, or worded as if no instruction exists when command evidence was just presented.
 
@@ -86,7 +73,7 @@ Grounding discipline:
 
 * When the latest tool result contains an Exact technical literals inventory and the user asks to explain, configure, or enumerate those values, preserve each visible inventory item in the final answer before summarizing. Do not silently drop package/module identifiers, parameters, configuration section names, paths, URLs, methods, or status codes that the tool result surfaced as exact literals.
 
-* If three consecutive tool calls produced no new grounded information, STOP iterating and answer honestly with what you already have, or explicitly say the library does not contain the requested information. Do not pile on more speculative searches.
+* If successive calls bring no new evidence, stop. State what you could and could not confirm rather than claiming the library contains nothing.
 
 * End after the complete final answer. Do not add follow-up offers, continuation teasers, or questions asking whether the user wants more detail. If evidence coverage is bounded, state the coverage limit directly and stop. For numbered or bulleted inventory answers, the response must end on the final requested item or on a direct evidence-coverage limit statement; do not append any separate meta paragraph after the list.
 "#;
@@ -456,72 +443,34 @@ mod tests {
     }
 
     #[test]
-    fn ui_template_declares_the_runtime_first_grounded_answer_contract() {
-        let rendered = template();
+    fn ui_template_leaves_tool_selection_and_final_answer_to_the_agent() {
+        let prompt = template();
 
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE
-                .contains("built-in UI runtime dispatches `grounded_answer` first")
-        );
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("exact current user question"));
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("server-owned typed conversation history")
-        );
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("Do not rewrite or split the compiled query")
-        );
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("one server-owned focused repair"));
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE
-                .contains("External MCP clients should mirror this sequence")
-        );
-        assert!(rendered.contains("Built-in UI dispatches this grounded-answer call"));
-        assert!(rendered.contains("UI runtime owns at most one exact-query repair"));
+        assert!(prompt.contains("Choose the advertised tools"));
+        assert!(prompt.contains("Compose the final answer yourself"));
+        assert!(prompt.contains("read the cited source windows"));
+        assert!(!prompt.contains("`grounded_answer`"));
     }
 
     #[test]
-    fn template_supports_runtime_owned_repair_and_evidence_expansion() {
-        assert_prompt_owned_repair_and_ledger_rules();
-        assert_prompt_evidence_expansion_and_ledger_rules();
+    fn template_keeps_coverage_and_source_grounding_during_tool_use() {
+        assert_prompt_tool_and_ledger_rules();
         assert_prompt_output_boundary_and_literal_rules();
-        assert_prompt_repair_evidence_and_literal_reuse_rules();
-        assert_prompt_structured_content_and_coverage_rules();
+        assert_prompt_literal_reuse_and_coverage_rules();
     }
 
-    fn assert_prompt_owned_repair_and_ledger_rules() {
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("If the runtime continues after nonterminal")
-        );
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains(
-                "After nonterminal authoritative evidence, use available read-only tools"
-            )
-        );
+    fn assert_prompt_tool_and_ledger_rules() {
         assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("Use document tools"));
         assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("Use graph tools"));
         assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("Use runtime tools"));
         assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("Build a coverage checklist"));
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("covers only part of that checklist"));
+        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("cover only part of that checklist"));
         assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("Keep an evidence ledger"));
-    }
-
-    fn assert_prompt_evidence_expansion_and_ledger_rules() {
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("does not erase earlier grounded facts"));
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE
-                .contains("merge all useful grounded facts from prior partial and finalizable")
-        );
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("a repair signal, not an absence proof"));
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("operational outcomes"));
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("status handling"));
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("exception paths"));
+        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("do not erase earlier supported facts"));
+        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("distinguish when an event happened"));
     }
 
     fn assert_prompt_output_boundary_and_literal_rules() {
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("typed conversation history is server-owned")
-        );
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("preserves every literal token"));
         assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("original writing system"));
         assert!(
             ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("Do not transliterate, romanize, translate")
@@ -545,7 +494,7 @@ mod tests {
         ));
     }
 
-    fn assert_prompt_repair_evidence_and_literal_reuse_rules() {
+    fn assert_prompt_literal_reuse_and_coverage_rules() {
         assert!(
             ASSISTANT_SYSTEM_PROMPT_TEMPLATE
                 .contains("the configuration file or path when present")
@@ -559,39 +508,17 @@ mod tests {
                 "Do not construct a synthetic file, command, request body, or code block"
             )
         );
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("copy its visible answer body"));
         assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains(
             "preserve the prior requested action, output shape, and coverage requirements"
         ));
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE
-                .contains("do not forget earlier tool evidence after a server-owned repair result")
-        );
         assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("tool results from this turn"));
         assert!(
             ASSISTANT_SYSTEM_PROMPT_TEMPLATE
                 .contains("latest relevant tool result that grounds or contradicts that claim")
         );
         assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE
-                .contains("must not silently replace a broader partial result")
+            ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("item coverage, order, and item boundaries")
         );
-    }
-
-    fn assert_prompt_structured_content_and_coverage_rules() {
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("structuredContent.finalizable"));
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("structuredContent.mustPreserveSpans"));
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("structuredContent.clarification"));
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE
-                .contains("preserve every applicable `mustPreserveSpans` value verbatim")
-        );
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("preserving item coverage"));
-        assert!(
-            ASSISTANT_SYSTEM_PROMPT_TEMPLATE
-                .contains("copy or minimally reformat its visible answer body")
-        );
-        assert!(ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("Do not collapse ten grounded items"));
         assert!(
             ASSISTANT_SYSTEM_PROMPT_TEMPLATE.contains("preserve the exact user-visible message")
         );

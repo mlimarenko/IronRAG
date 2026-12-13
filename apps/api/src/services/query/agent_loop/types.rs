@@ -3,24 +3,14 @@ use super::*;
 pub(super) const RUNTIME_RETRIEVED_CONTEXT_TOOL: &str = "ironrag_retrieved_context";
 pub(super) const RUNTIME_LITERAL_REVISION_CONTEXT_TOOL: &str = "ironrag_literal_revision_context";
 pub(super) const GROUNDED_ANSWER_TOOL_NAME: &str = "grounded_answer";
-pub(super) const RUNTIME_REPAIR_ARGUMENT_FIELD: &str = "_ironragRuntimeRepair";
-pub(super) const GROUNDED_ANSWER_LIFECYCLE_COMPLETED: &str = "completed";
 pub(super) const TOOL_MODEL_DEFAULT_CONTENT_CHAR_LIMIT: usize = 3_000;
 pub(super) const TOOL_MODEL_GROUNDED_ANSWER_CONTENT_CHAR_LIMIT: usize = 12_000;
-pub(super) const TOOL_MODEL_READ_DOCUMENT_CONTENT_CHAR_LIMIT: usize = 5_000;
+pub(super) const AGENT_READ_WINDOW_CHARS: u64 = 3_000;
 pub(super) const TOOL_MODEL_STRUCTURED_JSON_CHAR_LIMIT: usize = 8_000;
 pub(super) const TOOL_MODEL_GROUNDED_REFERENCE_LIMIT: usize = 8;
 pub(super) const TOOL_DEBUG_RESULT_JSON_CHAR_LIMIT: usize = 96_000;
 pub(super) const TOOL_GROUNDING_FRAGMENT_CHAR_LIMIT: usize = 20_000;
 pub(super) const TOOL_GROUNDING_TOTAL_CHAR_LIMIT: usize = 80_000;
-pub(super) const GROUNDED_EVIDENCE_LEDGER_ENTRY_LIMIT: usize = 6;
-pub(super) const GROUNDED_EVIDENCE_LEDGER_ANSWER_CHARS: usize = 1_600;
-pub(super) const GROUNDED_EVIDENCE_LEDGER_SPAN_LIMIT: usize = 32;
-pub(super) const GROUNDED_EVIDENCE_LEDGER_SOURCE_LABEL_LIMIT: usize = 24;
-pub(super) const GROUNDED_EVIDENCE_LEDGER_TEXT_CHARS: usize = 10_000;
-pub(super) const GROUNDED_EVIDENCE_LEDGER_GUARD_MIN_ANCHORS: usize = 3;
-pub(super) const GROUNDED_EVIDENCE_LEDGER_GUARD_MIN_MISSING_HIGH_SIGNAL_ANCHORS: usize = 2;
-pub(super) const SOFT_FINAL_ANSWER_MIN_SUCCESSFUL_TOOLS: usize = 4;
 /// Consecutive tool-running iterations that may yield zero successful *new*
 /// tool results (every call errored, was suppressed as a duplicate, or
 /// replayed an earlier result) before the loop forces a final answer instead
@@ -29,51 +19,16 @@ pub(super) const SOFT_FINAL_ANSWER_MIN_SUCCESSFUL_TOOLS: usize = 4;
 /// catching a genuine no-progress loop early.
 pub(super) const NO_PROGRESS_ITERATION_LIMIT: usize = 2;
 /// Hard upper bound for a single tool-call wait, independent of how much turn
-/// deadline is left. The per-call wait is `min(remaining turn deadline, this)`
-/// so one hung tool future can never consume the whole turn budget. Falls back
-/// to this when the caller supplies no soft tool-collection target; otherwise
-/// the soft target (the configured per-tool-call SLO threaded into the turn)
-/// bounds the wait.
+/// deadline is left. It bounds one call, not the evidence-collection phase.
 pub(super) const PER_TOOL_CALL_MAX_WAIT: Duration = Duration::from_secs(35);
-// Initial `grounded_answer` uses the remaining assistant-turn deadline instead
-// of a separate cap: large libraries can spend most of that budget in
+// `grounded_answer` uses the remaining assistant-turn deadline instead of a
+// separate cap: large libraries can spend most of that budget in
 // retrieve→source-context alone, and a fixed sub-deadline aborts before the
 // pipeline can finish even though the turn still has time left.
-// A repair is optional recovery after a completed authoritative answer. Bound it
-// below a full grounded-answer execution so a slow second retrieval cannot consume
-// the turn; the completed first result remains available as an explicit
-// partial fallback.
-pub(super) const GROUNDED_ANSWER_REPAIR_MAX_WAIT: Duration = Duration::from_secs(45);
-pub(super) const GROUNDED_ANSWER_REPAIR_TOP_K_INCREMENT: usize = 8;
-pub(super) const GROUNDED_ANSWER_REPAIR_TOP_K_HEADROOM: usize = 1;
-pub(super) const STRUCTURAL_IDENTIFIER_MIN_CHARS: usize = 4;
-pub(super) const STRUCTURAL_IDENTIFIER_MAX_CHARS: usize = 400;
-pub(super) const STRUCTURAL_LITERAL_ANCHOR_MAX_CHARS: usize = 180;
-pub(super) const VERIFIED_GROUNDED_LITERAL_GUARD_MIN_LITERALS: usize = 4;
 /// Final result of one assistant turn.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(crate) enum AgentAnswerProvenance {
-    Composed,
-    GroundedAnswerPassthrough,
-}
-
-/// Typed finalizer-owned outcome coupled to an exact grounded-answer
-/// `grounded_answer` passthrough. Composed answers intentionally carry no
-/// child outcome because the parent finalizer owns their disposition.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct AgentGroundedAnswerOutcome {
-    /// Actual grounded_answer execution metadata, including a cache hit's
-    /// source execution. Never extracted from model prose or a report summary.
-    pub source_execution_id: Option<Uuid>,
-    pub disposition: QueryAnswerDisposition,
-    pub clarification: QueryClarification,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct AgentTurnResult {
     pub answer: String,
-    pub answer_provenance: AgentAnswerProvenance,
-    pub grounded_answer_outcome: Option<AgentGroundedAnswerOutcome>,
     pub usage_json: serde_json::Value,
     /// One immutable attribution record per actual provider response.
     pub provider_calls: Vec<QueryProviderCall>,
@@ -84,8 +39,7 @@ pub(crate) struct AgentTurnResult {
         crate::services::query::execution::semantic_verification::SelectedEvidenceMeasurement,
     >,
     /// Collected from actual MCP tool results, not assistant-authored JSON.
-    /// Parent semantic reuse additionally checks the completed durable runtime,
-    /// execution scope and persisted checked-input identities.
+    /// Parent verification checks the durable runtime scope before using child evidence.
     pub child_query_execution_ids: Vec<Uuid>,
     /// Per-iteration capture of the exact LLM request/response chain,
     /// for the assistant debug panel. Populated unconditionally — the
@@ -166,7 +120,6 @@ pub(crate) struct McpToolAgentTurnInput<'a> {
     pub iteration_cap: usize,
     pub max_parallel_actions: usize,
     pub deadline: Duration,
-    pub soft_final_answer_deadline: Option<Duration>,
     pub activity_tx: Option<Sender<AgentLoopActivityEvent>>,
 }
 
@@ -194,6 +147,5 @@ pub enum AgentLoopActivityEvent {
         elapsed_ms: u64,
         is_error: bool,
         child_execution_id: Option<Uuid>,
-        result_preview: Option<String>,
     },
 }

@@ -1,5 +1,5 @@
 import type { Attributes } from '@opentelemetry/api'
-import type { ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace-base'
+import type { ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace'
 
 import { trackEvent } from './events'
 import { normalizeRoute } from './redaction'
@@ -27,8 +27,8 @@ const CLIENT_SPAN_KIND = 2
 const PRODUCT_ROUTES: ProductRoute[] = [
   {
     method: 'POST',
-    pattern: /^\/v1\/iam\/session$/,
-    route: '/v1/iam/session',
+    pattern: /^\/v1\/iam\/sessions$/,
+    route: '/v1/iam/sessions',
     successEvent: 'login_succeeded',
     failureEvent: 'login_failed',
   },
@@ -62,8 +62,8 @@ const PRODUCT_ROUTES: ProductRoute[] = [
   },
   {
     method: 'POST',
-    pattern: /^\/v1\/ingest\/libraries\/[^/]+\/jobs$/,
-    route: '/v1/ingest/libraries/:libraryId/jobs',
+    pattern: /^\/v1\/content\/web-runs$/,
+    route: '/v1/content/web-runs',
     successEvent: 'ingest_started',
     failureEvent: 'ingest_start_failed',
   },

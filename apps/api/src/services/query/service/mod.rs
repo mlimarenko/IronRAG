@@ -223,6 +223,7 @@ pub struct QueryTurnExecutionResult {
     pub context_bundle_id: Uuid,
     pub chunk_references: Vec<QueryChunkReference>,
     pub prepared_segment_references: Vec<PreparedSegmentReference>,
+    pub document_window_references: Vec<crate::domains::query::DocumentWindowReference>,
     pub technical_fact_references: Vec<TechnicalFactReference>,
     pub graph_node_references: Vec<QueryGraphNodeReference>,
     pub graph_edge_references: Vec<QueryGraphEdgeReference>,

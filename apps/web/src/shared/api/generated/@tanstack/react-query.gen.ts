@@ -2,10 +2,9 @@
 
 import { type DefaultError, type InfiniteData, infiniteQueryOptions, queryOptions, type UseMutationOptions } from '@tanstack/react-query';
 
-import type { TDataShape } from '../client';
 import { client } from '../client.gen';
 import { Admin, Ai, Audit, Automation, Billing, Catalog, Content, Iam, Ingest, Knowledge, Ops, type Options, Provisioning, Query, Runtime, System, Webhooks } from '../sdk.gen';
-import type { BatchCancelContentDocumentsData, BatchCancelContentDocumentsResponse, BatchDeleteContentDocumentsData, BatchDeleteContentDocumentsResponse, BatchReprocessContentDocumentsData, BatchReprocessContentDocumentsResponse, BulkIngestQueueActionData, BulkIngestQueueActionResponse2, CancelContentWebIngestRunData, CancelContentWebIngestRunResponse, CancelIngestQueueJobData, CancelIngestQueueJobResponse, CompleteIamOidcLoginData, CreateAiAccountData, CreateAiAccountResponse, CreateAiBindingValidationData, CreateAiBindingValidationResponse, CreateAiLibraryBindingData, CreateAiLibraryBindingResponse, CreateAiModelData, CreateAiModelResponse, CreateAiProviderData, CreateAiProviderResponse, CreateCatalogLibraryData, CreateCatalogLibraryResponse, CreateCatalogWorkspaceData, CreateCatalogWorkspaceResponse, CreateContentDocumentData, CreateContentDocumentResponse, CreateContentRevisionData, CreateContentRevisionResponse, CreateContentVisibilityIntentData, CreateContentVisibilityIntentResponse, CreateContentWebIngestRunData, CreateContentWebIngestRunResponse, CreateIamBootstrapData, CreateIamBootstrapResponse, CreateIamSessionData, CreateIamSessionResponse, CreateIamUserData, CreateIamUserResponse, CreateKnowledgeGraphPreparationData, CreateKnowledgeGraphPreparationResponse, CreateProvisionedKeyData, CreateProvisionedKeyResponse, CreateProvisionedLibraryData, CreateProvisionedLibraryResponse, CreateProvisionedWorkspaceData, CreateProvisionedWorkspaceResponse, CreateQuerySessionData, CreateQuerySessionResponse, CreateQuerySessionTurnData, CreateQuerySessionTurnResponse, CreateServiceIdentityData, CreateServiceIdentityResponse, CreateWebhookSubscriptionData, CreateWebhookSubscriptionResponse, DeleteAiAccountData, DeleteAiAccountResponse, DeleteAiLibraryBindingData, DeleteAiLibraryBindingResponse, DeleteAiModelData, DeleteAiModelResponse, DeleteAiProviderData, DeleteAiProviderResponse, DeleteCatalogLibraryData, DeleteCatalogLibraryResponse, DeleteCatalogWorkspaceData, DeleteCatalogWorkspaceResponse, DeleteContentDocumentData, DeleteContentDocumentResponse, DeleteIamSessionData, DeleteIamTokenData, DeleteIamTokenResponse, DeleteIamUserData, DeleteIamUserResponse, DeleteProvisionedLibraryData, DeleteProvisionedLibraryResponse, DeleteProvisionedWorkspaceData, DeleteProvisionedWorkspaceResponse, DeleteQuerySessionData, DeleteQuerySessionResponse, DeleteServiceIdentityData, DeleteServiceIdentityResponse, DeleteWebhookSubscriptionData, DeleteWebhookSubscriptionResponse, EnqueueKnowledgeGraphReextractBatchData, EnqueueKnowledgeGraphReextractBatchResponse, ExecuteIngestQueueJobData, ExecuteIngestQueueJobResponse, ExportCatalogWorkspaceSnapshotData, ExportCatalogWorkspaceSnapshotResponse, ExportLibrarySnapshotData, ExportLibrarySnapshotResponse, GetAiAccountData, GetAiAccountResponse, GetAiBindingValidationData, GetAiBindingValidationResponse, GetAiLibraryBindingData, GetAiLibraryBindingResponse, GetAiModelData, GetAiModelResponse, GetAiProviderData, GetAiProviderResponse, GetAssistantSystemPromptData, GetAssistantSystemPromptResponse, GetAsyncOperationData, GetAsyncOperationResponse, GetBillingExecutionCostData, GetBillingExecutionCostResponse, GetCatalogLibraryData, GetCatalogLibraryResponse, GetCatalogLibraryRetrievalConfigData, GetCatalogLibraryRetrievalConfigResponse, GetCatalogWorkspaceData, GetCatalogWorkspaceResponse, GetContentDocumentByExternalKeyData, GetContentDocumentByExternalKeyResponse, GetContentDocumentData, GetContentDocumentHeadData, GetContentDocumentHeadResponse, GetContentDocumentResponse, GetContentDocumentSourceData, GetContentDocumentSourceResponse, GetContentWebIngestRunData, GetContentWebIngestRunResponse, GetHealthData, GetHealthResponse, GetIamBootstrapData, GetIamBootstrapResponse, GetIamContextData, GetIamContextResponse, GetIamMeData, GetIamMeResponse, GetIamPreferencesData, GetIamPreferencesResponse, GetIamSessionData, GetIamSessionResponse, GetIamTokenData, GetIamTokenResponse, GetIamUserAccessData, GetIamUserAccessResponse, GetIngestAttemptData, GetIngestAttemptResponse, GetIngestJobData, GetIngestJobResponse, GetKnowledgeContextBundleData, GetKnowledgeContextBundleResponse, GetKnowledgeEntityData, GetKnowledgeEntityResponse, GetKnowledgeGraphPreparationData, GetKnowledgeGraphPreparationResponse, GetKnowledgeGraphPreparationResultData, GetKnowledgeGraphPreparationResultResponse, GetKnowledgeGraphReextractProgressData, GetKnowledgeGraphReextractProgressResponse, GetKnowledgeLibrarySummaryData, GetKnowledgeLibrarySummaryResponse, GetKnowledgeRelationData, GetKnowledgeRelationResponse, GetLatestVersionData, GetLatestVersionResponse, GetLibraryCostSummaryData, GetLibraryCostSummaryResponse, GetLibraryDashboardData, GetLibraryDashboardResponse, GetLibraryStateData, GetLibraryStateResponse, GetMcpCapabilitiesData, GetMcpCapabilitiesResponse, GetMcpDiagnosticsCapabilitiesData, GetMcpDiagnosticsCapabilitiesResponse, GetOpenApiContractData, GetOpenApiContractResponse, GetProvisioningDeletionOperationData, GetProvisioningDeletionOperationResponse, GetQueryExecutionData, GetQueryExecutionLlmContextData, GetQueryExecutionLlmContextResponse, GetQueryExecutionResponse, GetQuerySessionData, GetQuerySessionResponse, GetQuerySessionTurnData, GetQuerySessionTurnResponse, GetReadinessData, GetReadinessError, GetReadinessResponse, GetRuntimeExecutionData, GetRuntimeExecutionResponse, GetRuntimeExecutionTraceData, GetRuntimeExecutionTraceResponse, GetServiceIdentityData, GetServiceIdentityResponse, GetVersionData, GetVersionResponse, GetWebhookSubscriptionData, GetWebhookSubscriptionResponse, GetWorkspaceCostSummaryData, GetWorkspaceCostSummaryResponse, ImportCatalogWorkspaceSnapshotData, ImportCatalogWorkspaceSnapshotResponse, ImportLibrarySnapshotData, ImportLibrarySnapshotResponse, ListAdminLibrariesData, ListAdminLibrariesResponse, ListAdminLibraryFacetsData, ListAdminLibraryFacetsResponse, ListAiAccountsData, ListAiAccountsResponse, ListAiBindingValidationsData, ListAiBindingValidationsResponse, ListAiLibraryBindingsData, ListAiLibraryBindingsResponse, ListAiModelsData, ListAiModelsResponse, ListAiProvidersData, ListAiProvidersResponse, ListAuditEventFacetsData, ListAuditEventFacetsResponse, ListAuditEventsData, ListAuditEventsResponse, ListAvailableProviderModelsData, ListAvailableProviderModelsResponse, ListBillingChargesData, ListBillingChargesResponse, ListBillingLibraryDocumentCostsData, ListBillingLibraryDocumentCostsResponse, ListBillingProviderCallsData, ListBillingProviderCallsResponse, ListCatalogLibrariesData, ListCatalogLibrariesResponse, ListCatalogWorkspacesData, ListCatalogWorkspacesResponse, ListChunksData, ListChunksResponse, ListContentDocumentFacetsData, ListContentDocumentFacetsResponse, ListContentDocumentsData, ListContentDocumentsResponse, ListContentPreparedSegmentsData, ListContentPreparedSegmentsResponse, ListContentRevisionsData, ListContentRevisionsResponse, ListContentTechnicalFactsData, ListContentTechnicalFactsResponse, ListContentWebIngestRunPagesData, ListContentWebIngestRunPagesResponse, ListContentWebIngestRunsData, ListContentWebIngestRunsResponse, ListIamTokensData, ListIamTokensResponse, ListIamUsersData, ListIamUsersResponse, ListIngestJobAttemptsData, ListIngestJobAttemptsResponse, ListIngestJobsData, ListIngestJobsResponse, ListIngestQueueData, ListIngestQueueResponse, ListIngestStageEventsData, ListIngestStageEventsResponse, ListKnowledgeContextBundlesData, ListKnowledgeContextBundlesResponse, ListKnowledgeLibraryGenerationsData, ListKnowledgeLibraryGenerationsResponse, ListKnowledgeRelationsData, ListKnowledgeRelationsResponse, ListProvisionedKeysData, ListProvisionedKeysResponse, ListQuerySessionsData, ListQuerySessionsResponse, ListQuerySessionTurnsData, ListQuerySessionTurnsResponse, ListServiceIdentitiesData, ListServiceIdentitiesResponse, ListWebhookDeliveryAttemptsData, ListWebhookDeliveryAttemptsResponse, ListWebhookSubscriptionsData, ListWebhookSubscriptionsResponse, MintIamTokenData, MintIamTokenResponse, MoveIngestQueueJobData, MoveIngestQueueJobResponse, PatchContentDocumentMetadataData, PatchContentDocumentMetadataResponse, PatchIamTokenData, PatchIamTokenResponse, PatchIamUserData, PatchIamUserResponse, PatchServiceIdentityData, PatchServiceIdentityResponse, PauseIngestQueueJobData, PauseIngestQueueJobResponse, PostMcpDiagnosticsRequestData, PostMcpRequestData, RenameQuerySessionData, RenameQuerySessionResponse, ReprocessContentDocumentData, ReprocessContentDocumentResponse, ResumeIngestQueueJobData, ResumeIngestQueueJobResponse, RetryIngestQueueJobData, RetryIngestQueueJobResponse, RevokeProvisionedKeyData, RevokeProvisionedKeyResponse, RevokeServiceIdentityData, RevokeServiceIdentityResponse, RotateServiceIdentityData, RotateServiceIdentityResponse, SearchKnowledgeLibraryData, SearchKnowledgeLibraryResponse, SeedIamPreferencesData, SeedIamPreferencesResponse, SetIamUserAccessData, SetIamUserAccessResponse, StartIamOidcLoginData, UpdateAiAccountData, UpdateAiAccountResponse, UpdateAiLibraryBindingData, UpdateAiLibraryBindingResponse, UpdateAiModelData, UpdateAiModelResponse, UpdateAiProviderData, UpdateAiProviderResponse, UpdateCatalogLibraryData, UpdateCatalogLibraryRecognitionPolicyData, UpdateCatalogLibraryRecognitionPolicyResponse, UpdateCatalogLibraryResponse, UpdateCatalogLibraryRetrievalConfigData, UpdateCatalogLibraryRetrievalConfigResponse, UpdateCatalogLibraryWebIngestPolicyData, UpdateCatalogLibraryWebIngestPolicyResponse, UpdateCatalogWorkspaceData, UpdateCatalogWorkspaceResponse, UpdateIamPreferencesData, UpdateIamPreferencesResponse, UpdateWebhookSubscriptionData, UpdateWebhookSubscriptionResponse } from '../types.gen';
+import type { BatchCancelContentDocumentsData, BatchCancelContentDocumentsResponse, BatchDeleteContentDocumentsData, BatchDeleteContentDocumentsResponse, BatchReprocessContentDocumentsData, BatchReprocessContentDocumentsResponse, BulkIngestQueueActionData, BulkIngestQueueActionResponse2, CancelContentWebIngestRunData, CancelContentWebIngestRunResponse, CancelIngestQueueJobData, CancelIngestQueueJobResponse, CompleteIamOidcLoginData, CreateAiAccountData, CreateAiAccountResponse, CreateAiBindingValidationData, CreateAiBindingValidationResponse, CreateAiLibraryBindingData, CreateAiLibraryBindingResponse, CreateAiModelData, CreateAiModelResponse, CreateAiProviderData, CreateAiProviderResponse, CreateCatalogLibraryData, CreateCatalogLibraryResponse, CreateCatalogWorkspaceData, CreateCatalogWorkspaceResponse, CreateContentDocumentData, CreateContentDocumentError, CreateContentDocumentResponse, CreateContentRevisionData, CreateContentRevisionError, CreateContentRevisionResponse, CreateContentVisibilityIntentData, CreateContentVisibilityIntentError, CreateContentVisibilityIntentResponse, CreateContentWebIngestRunData, CreateContentWebIngestRunError, CreateContentWebIngestRunResponse, CreateIamBootstrapData, CreateIamBootstrapResponse, CreateIamSessionData, CreateIamSessionResponse, CreateIamUserData, CreateIamUserResponse, CreateKnowledgeGraphPreparationData, CreateKnowledgeGraphPreparationResponse, CreateProvisionedKeyData, CreateProvisionedKeyResponse, CreateProvisionedLibraryData, CreateProvisionedLibraryResponse, CreateProvisionedWorkspaceData, CreateProvisionedWorkspaceResponse, CreateQuerySessionData, CreateQuerySessionResponse, CreateQuerySessionTurnData, CreateQuerySessionTurnResponse, CreateServiceIdentityData, CreateServiceIdentityResponse, CreateWebhookSubscriptionData, CreateWebhookSubscriptionResponse, DeleteAiAccountData, DeleteAiAccountResponse, DeleteAiLibraryBindingData, DeleteAiLibraryBindingResponse, DeleteAiModelData, DeleteAiModelResponse, DeleteAiProviderData, DeleteAiProviderResponse, DeleteCatalogLibraryData, DeleteCatalogLibraryResponse, DeleteCatalogWorkspaceData, DeleteCatalogWorkspaceResponse, DeleteContentDocumentData, DeleteContentDocumentError, DeleteContentDocumentResponse, DeleteIamSessionData, DeleteIamSessionResponse, DeleteIamTokenData, DeleteIamTokenResponse, DeleteIamUserData, DeleteIamUserResponse, DeleteProvisionedLibraryData, DeleteProvisionedLibraryResponse, DeleteProvisionedWorkspaceData, DeleteProvisionedWorkspaceResponse, DeleteQuerySessionData, DeleteQuerySessionResponse, DeleteServiceIdentityData, DeleteServiceIdentityResponse, DeleteWebhookSubscriptionData, DeleteWebhookSubscriptionResponse, EnqueueKnowledgeGraphReextractBatchData, EnqueueKnowledgeGraphReextractBatchResponse, ExecuteIngestQueueJobData, ExecuteIngestQueueJobResponse, ExportCatalogWorkspaceSnapshotData, ExportCatalogWorkspaceSnapshotResponse, ExportLibrarySnapshotData, ExportLibrarySnapshotResponse, GetAiAccountData, GetAiAccountResponse, GetAiBindingValidationData, GetAiBindingValidationResponse, GetAiLibraryBindingData, GetAiLibraryBindingResponse, GetAiModelData, GetAiModelResponse, GetAiProviderData, GetAiProviderResponse, GetAssistantSystemPromptData, GetAssistantSystemPromptResponse, GetAsyncOperationData, GetAsyncOperationResponse, GetBillingExecutionCostData, GetBillingExecutionCostResponse, GetCatalogLibraryData, GetCatalogLibraryResponse, GetCatalogLibraryRetrievalConfigData, GetCatalogLibraryRetrievalConfigResponse, GetCatalogWorkspaceData, GetCatalogWorkspaceResponse, GetContentDocumentByExternalKeyData, GetContentDocumentByExternalKeyResponse, GetContentDocumentData, GetContentDocumentHeadData, GetContentDocumentHeadResponse, GetContentDocumentResponse, GetContentDocumentSourceData, GetContentDocumentSourceResponse, GetContentWebIngestRunData, GetContentWebIngestRunResponse, GetHealthData, GetHealthResponse, GetIamBootstrapData, GetIamBootstrapResponse, GetIamContextData, GetIamContextResponse, GetIamMeData, GetIamMeResponse, GetIamPreferencesData, GetIamPreferencesResponse, GetIamSessionData, GetIamSessionResponse, GetIamTokenData, GetIamTokenResponse, GetIamUserAccessData, GetIamUserAccessResponse, GetIngestActivityData, GetIngestActivityResponse, GetIngestAttemptData, GetIngestAttemptResponse, GetIngestJobData, GetIngestJobResponse, GetKnowledgeContextBundleData, GetKnowledgeContextBundleResponse, GetKnowledgeEntityData, GetKnowledgeEntityResponse, GetKnowledgeGraphPreparationData, GetKnowledgeGraphPreparationResponse, GetKnowledgeGraphPreparationResultData, GetKnowledgeGraphPreparationResultResponse, GetKnowledgeGraphReextractProgressData, GetKnowledgeGraphReextractProgressResponse, GetKnowledgeLibrarySummaryData, GetKnowledgeLibrarySummaryResponse, GetKnowledgeRelationData, GetKnowledgeRelationResponse, GetLatestVersionData, GetLatestVersionResponse, GetLibraryCostSummaryData, GetLibraryCostSummaryResponse, GetLibraryDashboardData, GetLibraryDashboardResponse, GetLibraryStateData, GetLibraryStateResponse, GetMcpCapabilitiesData, GetMcpCapabilitiesResponse, GetMcpDiagnosticsCapabilitiesData, GetMcpDiagnosticsCapabilitiesResponse, GetOpenApiContractData, GetOpenApiContractResponse, GetProvisioningDeletionOperationData, GetProvisioningDeletionOperationResponse, GetQueryExecutionData, GetQueryExecutionLlmContextData, GetQueryExecutionLlmContextResponse, GetQueryExecutionResponse, GetQuerySessionData, GetQuerySessionResponse, GetQuerySessionTurnData, GetQuerySessionTurnResponse, GetReadinessData, GetReadinessError, GetReadinessResponse, GetRuntimeExecutionData, GetRuntimeExecutionResponse, GetRuntimeExecutionTraceData, GetRuntimeExecutionTraceResponse, GetServiceIdentityData, GetServiceIdentityResponse, GetVersionData, GetVersionResponse, GetWebhookSubscriptionData, GetWebhookSubscriptionResponse, GetWorkspaceCostSummaryData, GetWorkspaceCostSummaryResponse, ImportCatalogWorkspaceSnapshotData, ImportCatalogWorkspaceSnapshotResponse, ImportLibrarySnapshotData, ImportLibrarySnapshotResponse, ListAdminLibrariesData, ListAdminLibrariesResponse, ListAdminLibraryFacetsData, ListAdminLibraryFacetsResponse, ListAiAccountsData, ListAiAccountsResponse, ListAiBindingValidationsData, ListAiBindingValidationsResponse, ListAiLibraryBindingsData, ListAiLibraryBindingsResponse, ListAiModelsData, ListAiModelsResponse, ListAiProvidersData, ListAiProvidersResponse, ListAuditEventFacetsData, ListAuditEventFacetsResponse, ListAuditEventsData, ListAuditEventsResponse, ListAvailableProviderModelsData, ListAvailableProviderModelsResponse, ListBillingChargesData, ListBillingChargesResponse, ListBillingLibraryDocumentCostsData, ListBillingLibraryDocumentCostsResponse, ListBillingProviderCallsData, ListBillingProviderCallsResponse, ListCatalogLibrariesData, ListCatalogLibrariesResponse, ListCatalogWorkspacesData, ListCatalogWorkspacesResponse, ListChunksData, ListChunksResponse, ListContentDocumentFacetsData, ListContentDocumentFacetsResponse, ListContentDocumentsData, ListContentDocumentsResponse, ListContentPreparedSegmentsData, ListContentPreparedSegmentsResponse, ListContentRevisionsData, ListContentRevisionsResponse, ListContentTechnicalFactsData, ListContentTechnicalFactsResponse, ListContentWebIngestRunPagesData, ListContentWebIngestRunPagesResponse, ListContentWebIngestRunsData, ListContentWebIngestRunsResponse, ListIamTokensData, ListIamTokensResponse, ListIamUsersData, ListIamUsersResponse, ListIngestJobAttemptsData, ListIngestJobAttemptsResponse, ListIngestJobsData, ListIngestJobsResponse, ListIngestQueueData, ListIngestQueueResponse, ListIngestStageEventsData, ListIngestStageEventsResponse, ListKnowledgeContextBundlesData, ListKnowledgeContextBundlesResponse, ListKnowledgeLibraryGenerationsData, ListKnowledgeLibraryGenerationsResponse, ListKnowledgeRelationsData, ListKnowledgeRelationsResponse, ListProvisionedKeysData, ListProvisionedKeysResponse, ListQuerySessionsData, ListQuerySessionsResponse, ListQuerySessionTurnsData, ListQuerySessionTurnsResponse, ListServiceIdentitiesData, ListServiceIdentitiesResponse, ListWebhookDeliveryAttemptsData, ListWebhookDeliveryAttemptsResponse, ListWebhookSubscriptionsData, ListWebhookSubscriptionsResponse, MintIamTokenData, MintIamTokenResponse, MoveIngestQueueJobData, MoveIngestQueueJobResponse, PatchContentDocumentMetadataData, PatchContentDocumentMetadataError, PatchContentDocumentMetadataResponse, PatchIamTokenData, PatchIamTokenResponse, PatchIamUserData, PatchIamUserResponse, PatchServiceIdentityData, PatchServiceIdentityResponse, PauseIngestQueueJobData, PauseIngestQueueJobResponse, PostMcpDiagnosticsRequestData, PostMcpRequestData, RenameQuerySessionData, RenameQuerySessionResponse, ReprocessContentDocumentData, ReprocessContentDocumentError, ReprocessContentDocumentResponse, ResumeIngestQueueJobData, ResumeIngestQueueJobResponse, RetryIngestQueueJobData, RetryIngestQueueJobResponse, RevokeProvisionedKeyData, RevokeProvisionedKeyResponse, RevokeServiceIdentityData, RevokeServiceIdentityResponse, RotateServiceIdentityData, RotateServiceIdentityResponse, SearchKnowledgeLibraryData, SearchKnowledgeLibraryResponse, SeedIamPreferencesData, SeedIamPreferencesResponse, SetIamUserAccessData, SetIamUserAccessResponse, StartIamOidcLoginData, UpdateAiAccountData, UpdateAiAccountResponse, UpdateAiLibraryBindingData, UpdateAiLibraryBindingResponse, UpdateAiModelData, UpdateAiModelResponse, UpdateAiProviderData, UpdateAiProviderResponse, UpdateCatalogLibraryData, UpdateCatalogLibraryRecognitionPolicyData, UpdateCatalogLibraryRecognitionPolicyResponse, UpdateCatalogLibraryResponse, UpdateCatalogLibraryRetrievalConfigData, UpdateCatalogLibraryRetrievalConfigResponse, UpdateCatalogLibraryWebIngestPolicyData, UpdateCatalogLibraryWebIngestPolicyResponse, UpdateCatalogWorkspaceData, UpdateCatalogWorkspaceResponse, UpdateIamPreferencesData, UpdateIamPreferencesResponse, UpdateWebhookSubscriptionData, UpdateWebhookSubscriptionResponse } from '../types.gen';
 
 export type QueryKey<TOptions extends Options> = [
     Pick<TOptions, 'baseUrl' | 'body' | 'headers' | 'path' | 'query'> & {
@@ -43,9 +42,10 @@ const createQueryKey = <TOptions extends Options>(id: string, options?: TOptions
 export const listAdminLibrariesQueryKey = (options?: Options<ListAdminLibrariesData>) => createQueryKey('listAdminLibraries', options);
 
 /**
- * List admin libraries.
+ * List libraries across workspaces.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * System administrators can filter and sort libraries. Counts and costs
+ * cover the matching set, not just the current page.
  */
 export const listAdminLibrariesOptions = (options?: Options<ListAdminLibrariesData>) => queryOptions<ListAdminLibrariesResponse, DefaultError, ListAdminLibrariesResponse, ReturnType<typeof listAdminLibrariesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -60,15 +60,7 @@ export const listAdminLibrariesOptions = (options?: Options<ListAdminLibrariesDa
     queryKey: listAdminLibrariesQueryKey(options)
 });
 
-type InfinitePageParams = Pick<QueryKey<Options>[0], 'body' | 'headers' | 'path' | 'query'>;
-
-type InfinitePageParam = number | InfinitePageParams;
-
-type InfiniteStringPageParam = string | InfinitePageParams;
-
-type GenericInfinitePageParams<TData extends TDataShape> = Pick<QueryKey<Options<TData>>[0], 'body' | 'headers' | 'path' | 'query'>;
-
-const createInfiniteParams = <K extends InfinitePageParams>(queryKey: QueryKey<Options>, page: K) => {
+const createInfiniteParams = <K extends Pick<QueryKey<Options>[0], 'body' | 'headers' | 'path' | 'query'>>(queryKey: QueryKey<Options>, page: K) => {
     const params = { ...queryKey[0] };
     if (page.body) {
         params.body = {
@@ -100,38 +92,43 @@ const createInfiniteParams = <K extends InfinitePageParams>(queryKey: QueryKey<O
 export const listAdminLibrariesInfiniteQueryKey = (options?: Options<ListAdminLibrariesData>): QueryKey<Options<ListAdminLibrariesData>> => createQueryKey('listAdminLibraries', options, true);
 
 /**
- * List admin libraries.
+ * List libraries across workspaces.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * System administrators can filter and sort libraries. Counts and costs
+ * cover the matching set, not just the current page.
  */
-export const listAdminLibrariesInfiniteOptions = (options?: Options<ListAdminLibrariesData>) => infiniteQueryOptions<ListAdminLibrariesResponse, DefaultError, InfiniteData<ListAdminLibrariesResponse>, QueryKey<Options<ListAdminLibrariesData>>, InfinitePageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListAdminLibrariesData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                offset: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Admin.listAdminLibraries({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listAdminLibrariesInfiniteQueryKey(options)
-});
+export const listAdminLibrariesInfiniteOptions = (options?: Options<ListAdminLibrariesData>) => {
+    const opts = infiniteQueryOptions<ListAdminLibrariesResponse, DefaultError, InfiniteData<ListAdminLibrariesResponse>, QueryKey<Options<ListAdminLibrariesData>>, number | Pick<QueryKey<Options<ListAdminLibrariesData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListAdminLibrariesData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    offset: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Admin.listAdminLibraries({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listAdminLibrariesInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 export const listAdminLibraryFacetsQueryKey = (options: Options<ListAdminLibraryFacetsData>) => createQueryKey('listAdminLibraryFacets', options);
 
 /**
- * List admin library facets.
+ * List distinct values for a library column.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Use `facetSearch` to narrow the choices. A `facetCursor` is valid only
+ * for the column that issued it.
  */
 export const listAdminLibraryFacetsOptions = (options: Options<ListAdminLibraryFacetsData>) => queryOptions<ListAdminLibraryFacetsResponse, DefaultError, ListAdminLibraryFacetsResponse, ReturnType<typeof listAdminLibraryFacetsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -149,9 +146,10 @@ export const listAdminLibraryFacetsOptions = (options: Options<ListAdminLibraryF
 export const listAiAccountsQueryKey = (options?: Options<ListAiAccountsData>) => createQueryKey('listAiAccounts', options);
 
 /**
- * List ai accounts.
+ * List AI accounts.
  *
- * Manages stored AI provider accounts used by runtime bindings. Use these endpoints from the admin UI or automation when registering, rotating, or listing provider secrets without exposing secret material in responses. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Set `scopeKind` to list accounts defined at that scope. Omit it to
+ * include accounts visible from the selected workspace or library.
  */
 export const listAiAccountsOptions = (options?: Options<ListAiAccountsData>) => queryOptions<ListAiAccountsResponse, DefaultError, ListAiAccountsResponse, ReturnType<typeof listAiAccountsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -167,9 +165,10 @@ export const listAiAccountsOptions = (options?: Options<ListAiAccountsData>) => 
 });
 
 /**
- * Create ai account.
+ * Create an AI account.
  *
- * Manages stored AI provider accounts used by runtime bindings. Use these endpoints from the admin UI or automation when registering, rotating, or listing provider secrets without exposing secret material in responses. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Stores the provider credentials in the requested scope and returns the
+ * new account with its secret redacted.
  */
 export const createAiAccountMutation = (options?: Partial<Options<CreateAiAccountData>>): UseMutationOptions<CreateAiAccountResponse, DefaultError, Options<CreateAiAccountData>> => {
     const mutationOptions: UseMutationOptions<CreateAiAccountResponse, DefaultError, Options<CreateAiAccountData>> = {
@@ -186,9 +185,9 @@ export const createAiAccountMutation = (options?: Partial<Options<CreateAiAccoun
 };
 
 /**
- * Delete ai account.
+ * Delete an AI account.
  *
- * Manages stored AI provider accounts used by runtime bindings. Use these endpoints from the admin UI or automation when registering, rotating, or listing provider secrets without exposing secret material in responses. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * Remove or reassign all bindings first. An account still in use returns `409`.
  */
 export const deleteAiAccountMutation = (options?: Partial<Options<DeleteAiAccountData>>): UseMutationOptions<DeleteAiAccountResponse, DefaultError, Options<DeleteAiAccountData>> => {
     const mutationOptions: UseMutationOptions<DeleteAiAccountResponse, DefaultError, Options<DeleteAiAccountData>> = {
@@ -207,9 +206,9 @@ export const deleteAiAccountMutation = (options?: Partial<Options<DeleteAiAccoun
 export const getAiAccountQueryKey = (options: Options<GetAiAccountData>) => createQueryKey('getAiAccount', options);
 
 /**
- * Get ai account.
+ * Get an AI account.
  *
- * Manages stored AI provider accounts used by runtime bindings. Use these endpoints from the admin UI or automation when registering, rotating, or listing provider secrets without exposing secret material in responses. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * `apiKeySummary` indicates whether a key is configured without returning it.
  */
 export const getAiAccountOptions = (options: Options<GetAiAccountData>) => queryOptions<GetAiAccountResponse, DefaultError, GetAiAccountResponse, ReturnType<typeof getAiAccountQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -225,9 +224,10 @@ export const getAiAccountOptions = (options: Options<GetAiAccountData>) => query
 });
 
 /**
- * Update ai account.
+ * Update an AI account.
  *
- * Manages stored AI provider accounts used by runtime bindings. Use these endpoints from the admin UI or automation when registering, rotating, or listing provider secrets without exposing secret material in responses. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Send the last `updatedAt` as `expectedUpdatedAt`. If another edit
+ * changed the account, reload it after the `409` before saving again.
  */
 export const updateAiAccountMutation = (options?: Partial<Options<UpdateAiAccountData>>): UseMutationOptions<UpdateAiAccountResponse, DefaultError, Options<UpdateAiAccountData>> => {
     const mutationOptions: UseMutationOptions<UpdateAiAccountResponse, DefaultError, Options<UpdateAiAccountData>> = {
@@ -246,9 +246,10 @@ export const updateAiAccountMutation = (options?: Partial<Options<UpdateAiAccoun
 export const listAvailableProviderModelsQueryKey = (options: Options<ListAvailableProviderModelsData>) => createQueryKey('listAvailableProviderModels', options);
 
 /**
- * List available provider models.
+ * List available provider models for an AI account.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Queries the provider with this account's credentials. The provider
+ * may list a model without publishing its price.
  */
 export const listAvailableProviderModelsOptions = (options: Options<ListAvailableProviderModelsData>) => queryOptions<ListAvailableProviderModelsResponse, DefaultError, ListAvailableProviderModelsResponse, ReturnType<typeof listAvailableProviderModelsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -266,9 +267,10 @@ export const listAvailableProviderModelsOptions = (options: Options<ListAvailabl
 export const listAiLibraryBindingsQueryKey = (options?: Options<ListAiLibraryBindingsData>) => createQueryKey('listAiLibraryBindings', options);
 
 /**
- * List ai library bindings.
+ * List AI bindings at one scope.
  *
- * Manages library-level AI runtime bindings. A binding assigns an account and model to a purpose (embedding, query answering, graph extraction, and other AI purposes) for one library, with tuning parameters (system prompt, temperature, top-p, output token budget) stored inline. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Set `scopeKind` to `instance`, `workspace` or `library`. The latter
+ * two require `workspaceId` or `libraryId`, respectively.
  */
 export const listAiLibraryBindingsOptions = (options?: Options<ListAiLibraryBindingsData>) => queryOptions<ListAiLibraryBindingsResponse, DefaultError, ListAiLibraryBindingsResponse, ReturnType<typeof listAiLibraryBindingsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -284,9 +286,10 @@ export const listAiLibraryBindingsOptions = (options?: Options<ListAiLibraryBind
 });
 
 /**
- * Create ai library binding.
+ * Assign an account and model to an AI task.
  *
- * Manages library-level AI runtime bindings. A binding assigns an account and model to a purpose (embedding, query answering, graph extraction, and other AI purposes) for one library, with tuning parameters (system prompt, temperature, top-p, output token budget) stored inline. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Choose a scope and `bindingPurpose`. The binding starts as `active`
+ * unless you set `bindingState` to `disabled`.
  */
 export const createAiLibraryBindingMutation = (options?: Partial<Options<CreateAiLibraryBindingData>>): UseMutationOptions<CreateAiLibraryBindingResponse, DefaultError, Options<CreateAiLibraryBindingData>> => {
     const mutationOptions: UseMutationOptions<CreateAiLibraryBindingResponse, DefaultError, Options<CreateAiLibraryBindingData>> = {
@@ -303,9 +306,9 @@ export const createAiLibraryBindingMutation = (options?: Partial<Options<CreateA
 };
 
 /**
- * Delete ai library binding.
+ * Delete an AI binding.
  *
- * Manages library-level AI runtime bindings. A binding assigns an account and model to a purpose (embedding, query answering, graph extraction, and other AI purposes) for one library, with tuning parameters (system prompt, temperature, top-p, output token budget) stored inline. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * The account and model remain available for other bindings.
  */
 export const deleteAiLibraryBindingMutation = (options?: Partial<Options<DeleteAiLibraryBindingData>>): UseMutationOptions<DeleteAiLibraryBindingResponse, DefaultError, Options<DeleteAiLibraryBindingData>> => {
     const mutationOptions: UseMutationOptions<DeleteAiLibraryBindingResponse, DefaultError, Options<DeleteAiLibraryBindingData>> = {
@@ -324,9 +327,9 @@ export const deleteAiLibraryBindingMutation = (options?: Partial<Options<DeleteA
 export const getAiLibraryBindingQueryKey = (options: Options<GetAiLibraryBindingData>) => createQueryKey('getAiLibraryBinding', options);
 
 /**
- * Get ai library binding.
+ * Get an AI binding.
  *
- * Manages library-level AI runtime bindings. A binding assigns an account and model to a purpose (embedding, query answering, graph extraction, and other AI purposes) for one library, with tuning parameters (system prompt, temperature, top-p, output token budget) stored inline. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Check which account, model and generation settings a purpose uses.
  */
 export const getAiLibraryBindingOptions = (options: Options<GetAiLibraryBindingData>) => queryOptions<GetAiLibraryBindingResponse, DefaultError, GetAiLibraryBindingResponse, ReturnType<typeof getAiLibraryBindingQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -342,9 +345,10 @@ export const getAiLibraryBindingOptions = (options: Options<GetAiLibraryBindingD
 });
 
 /**
- * Update ai library binding.
+ * Update an AI binding.
  *
- * Manages library-level AI runtime bindings. A binding assigns an account and model to a purpose (embedding, query answering, graph extraction, and other AI purposes) for one library, with tuning parameters (system prompt, temperature, top-p, output token budget) stored inline. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Supply the account, model and `bindingState`. The existing scope and
+ * purpose stay the same.
  */
 export const updateAiLibraryBindingMutation = (options?: Partial<Options<UpdateAiLibraryBindingData>>): UseMutationOptions<UpdateAiLibraryBindingResponse, DefaultError, Options<UpdateAiLibraryBindingData>> => {
     const mutationOptions: UseMutationOptions<UpdateAiLibraryBindingResponse, DefaultError, Options<UpdateAiLibraryBindingData>> = {
@@ -363,9 +367,9 @@ export const updateAiLibraryBindingMutation = (options?: Partial<Options<UpdateA
 export const listAiBindingValidationsQueryKey = (options: Options<ListAiBindingValidationsData>) => createQueryKey('listAiBindingValidations', options);
 
 /**
- * List ai binding validations.
+ * List binding validation attempts.
  *
- * Manages library-level AI runtime bindings. A binding assigns an account and model to a purpose (embedding, query answering, graph extraction, and other AI purposes) for one library, with tuning parameters (system prompt, temperature, top-p, output token budget) stored inline. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Returns the binding's validation history, newest first.
  */
 export const listAiBindingValidationsOptions = (options: Options<ListAiBindingValidationsData>) => queryOptions<ListAiBindingValidationsResponse, DefaultError, ListAiBindingValidationsResponse, ReturnType<typeof listAiBindingValidationsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -381,14 +385,10 @@ export const listAiBindingValidationsOptions = (options: Options<ListAiBindingVa
 });
 
 /**
- * Creates a binding-validation attempt. Resource-shaped replacement for the
- * former RPC-verb `POST .../validate`: the handler already created a real
- * record with a `pending` → `succeeded`/`failed` lifecycle (`ai_binding_validation`,
- * unchanged by this redesign); the defect was the unpollable verb-shaped
- * form, not the underlying action. `Location` points at the created
- * validation's own item-read endpoint below.
+ * Create a binding validation attempt.
  *
- * Manages library-level AI runtime bindings. A binding assigns an account and model to a purpose (embedding, query answering, graph extraction, and other AI purposes) for one library, with tuning parameters (system prompt, temperature, top-p, output token budget) stored inline. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Creates a `pending` record. The `Location` header points to this
+ * attempt, not to the binding's validation history.
  */
 export const createAiBindingValidationMutation = (options?: Partial<Options<CreateAiBindingValidationData>>): UseMutationOptions<CreateAiBindingValidationResponse, DefaultError, Options<CreateAiBindingValidationData>> => {
     const mutationOptions: UseMutationOptions<CreateAiBindingValidationResponse, DefaultError, Options<CreateAiBindingValidationData>> = {
@@ -407,9 +407,9 @@ export const createAiBindingValidationMutation = (options?: Partial<Options<Crea
 export const getAiBindingValidationQueryKey = (options: Options<GetAiBindingValidationData>) => createQueryKey('getAiBindingValidation', options);
 
 /**
- * Get ai binding validation.
+ * Get a binding validation attempt.
  *
- * Manages library-level AI runtime bindings. A binding assigns an account and model to a purpose (embedding, query answering, graph extraction, and other AI purposes) for one library, with tuning parameters (system prompt, temperature, top-p, output token budget) stored inline. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Check `validationState` and, on failure, `failureCode` and `message`.
  */
 export const getAiBindingValidationOptions = (options: Options<GetAiBindingValidationData>) => queryOptions<GetAiBindingValidationResponse, DefaultError, GetAiBindingValidationResponse, ReturnType<typeof getAiBindingValidationQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -427,9 +427,10 @@ export const getAiBindingValidationOptions = (options: Options<GetAiBindingValid
 export const listAiModelsQueryKey = (options?: Options<ListAiModelsData>) => createQueryKey('listAiModels', options);
 
 /**
- * List ai models.
+ * List AI models.
  *
- * Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Filter by provider, workspace, library or account to check model
+ * availability. A model without `pricing` has no confirmed rate.
  */
 export const listAiModelsOptions = (options?: Options<ListAiModelsData>) => queryOptions<ListAiModelsResponse, DefaultError, ListAiModelsResponse, ReturnType<typeof listAiModelsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -445,9 +446,10 @@ export const listAiModelsOptions = (options?: Options<ListAiModelsData>) => quer
 });
 
 /**
- * Create ai model.
+ * Register an AI model.
  *
- * Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Omit `pricing` if the rates are unknown. Set a rate to zero only when
+ * the provider confirms that use is free.
  */
 export const createAiModelMutation = (options?: Partial<Options<CreateAiModelData>>): UseMutationOptions<CreateAiModelResponse, DefaultError, Options<CreateAiModelData>> => {
     const mutationOptions: UseMutationOptions<CreateAiModelResponse, DefaultError, Options<CreateAiModelData>> = {
@@ -464,12 +466,10 @@ export const createAiModelMutation = (options?: Partial<Options<CreateAiModelDat
 };
 
 /**
- * Real hard delete; 409 when a binding still references
- * this model. The reversible pause is `PATCH {lifecycleState:"disabled"}`
- * above — the two are distinct operations, not two paths to the same
- * result.
+ * Delete an AI model.
  *
- * Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * A binding that still references the model blocks deletion (`409`).
+ * To pause the model instead, update its `lifecycleState` to `disabled`.
  */
 export const deleteAiModelMutation = (options?: Partial<Options<DeleteAiModelData>>): UseMutationOptions<DeleteAiModelResponse, DefaultError, Options<DeleteAiModelData>> => {
     const mutationOptions: UseMutationOptions<DeleteAiModelResponse, DefaultError, Options<DeleteAiModelData>> = {
@@ -488,9 +488,10 @@ export const deleteAiModelMutation = (options?: Partial<Options<DeleteAiModelDat
 export const getAiModelQueryKey = (options: Options<GetAiModelData>) => createQueryKey('getAiModel', options);
 
 /**
- * Get ai model.
+ * Get an AI model.
  *
- * Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Check available accounts, supported purposes, token limits and pricing.
+ * An absent cache rate is unknown, not zero.
  */
 export const getAiModelOptions = (options: Options<GetAiModelData>) => queryOptions<GetAiModelResponse, DefaultError, GetAiModelResponse, ReturnType<typeof getAiModelQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -506,9 +507,10 @@ export const getAiModelOptions = (options: Options<GetAiModelData>) => queryOpti
 });
 
 /**
- * Update ai model.
+ * Update an AI model.
  *
- * Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * `pricing` is required. Send the current rates to keep them, new rates
+ * to replace them or `null` to clear them.
  */
 export const updateAiModelMutation = (options?: Partial<Options<UpdateAiModelData>>): UseMutationOptions<UpdateAiModelResponse, DefaultError, Options<UpdateAiModelData>> => {
     const mutationOptions: UseMutationOptions<UpdateAiModelResponse, DefaultError, Options<UpdateAiModelData>> = {
@@ -527,9 +529,10 @@ export const updateAiModelMutation = (options?: Partial<Options<UpdateAiModelDat
 export const listAiProvidersQueryKey = (options?: Options<ListAiProvidersData>) => createQueryKey('listAiProviders', options);
 
 /**
- * List ai providers.
+ * List AI providers.
  *
- * Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * The catalog includes disabled providers. Check `lifecycleState` before
+ * selecting one.
  */
 export const listAiProvidersOptions = (options?: Options<ListAiProvidersData>) => queryOptions<ListAiProvidersResponse, DefaultError, ListAiProvidersResponse, ReturnType<typeof listAiProvidersQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -545,9 +548,10 @@ export const listAiProvidersOptions = (options?: Options<ListAiProvidersData>) =
 });
 
 /**
- * Create ai provider.
+ * Register an AI provider.
  *
- * Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * A system administrator sets the API style, default URL, capabilities
+ * and initial lifecycle state.
  */
 export const createAiProviderMutation = (options?: Partial<Options<CreateAiProviderData>>): UseMutationOptions<CreateAiProviderResponse, DefaultError, Options<CreateAiProviderData>> => {
     const mutationOptions: UseMutationOptions<CreateAiProviderResponse, DefaultError, Options<CreateAiProviderData>> = {
@@ -564,12 +568,10 @@ export const createAiProviderMutation = (options?: Partial<Options<CreateAiProvi
 };
 
 /**
- * Real hard delete; 409 when a model still references this provider. The
- * reversible pause is `PATCH {lifecycleState:"disabled"}` above — the two
- * are distinct operations (obtained by not deleting FK references but
- * blocking on them), not two paths to the same result.
+ * Delete an AI provider.
  *
- * Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * A model that still references the provider blocks deletion (`409`).
+ * To pause the provider instead, update its `lifecycleState` to `disabled`.
  */
 export const deleteAiProviderMutation = (options?: Partial<Options<DeleteAiProviderData>>): UseMutationOptions<DeleteAiProviderResponse, DefaultError, Options<DeleteAiProviderData>> => {
     const mutationOptions: UseMutationOptions<DeleteAiProviderResponse, DefaultError, Options<DeleteAiProviderData>> = {
@@ -588,9 +590,9 @@ export const deleteAiProviderMutation = (options?: Partial<Options<DeleteAiProvi
 export const getAiProviderQueryKey = (options: Options<GetAiProviderData>) => createQueryKey('getAiProvider', options);
 
 /**
- * Get ai provider.
+ * Get an AI provider.
  *
- * Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Check the API style, default URL, capabilities and lifecycle state.
  */
 export const getAiProviderOptions = (options: Options<GetAiProviderData>) => queryOptions<GetAiProviderResponse, DefaultError, GetAiProviderResponse, ReturnType<typeof getAiProviderQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -606,9 +608,10 @@ export const getAiProviderOptions = (options: Options<GetAiProviderData>) => que
 });
 
 /**
- * Update ai provider.
+ * Update an AI provider.
  *
- * Reads the AI provider catalog used by the admin configuration screens. Operators use this metadata to choose providers, models, capabilities, pricing, and binding targets. Every model row carries its vendor rates; billing prices provider calls directly from the model. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Include the provider kind, display name and API style even when
+ * changing only `lifecycleState`.
  */
 export const updateAiProviderMutation = (options?: Partial<Options<UpdateAiProviderData>>): UseMutationOptions<UpdateAiProviderResponse, DefaultError, Options<UpdateAiProviderData>> => {
     const mutationOptions: UseMutationOptions<UpdateAiProviderResponse, DefaultError, Options<UpdateAiProviderData>> = {
@@ -627,9 +630,10 @@ export const updateAiProviderMutation = (options?: Partial<Options<UpdateAiProvi
 export const listAuditEventsQueryKey = (options?: Options<ListAuditEventsData>) => createQueryKey('listAuditEvents', options);
 
 /**
- * List audit events.
+ * Search audit events.
  *
- * Reads immutable audit events. Security and operations teams use this endpoint to inspect who performed sensitive actions and which resources were affected. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Keep the same sort order when following a cursor. Only system
+ * administrators can request the internal view.
  */
 export const listAuditEventsOptions = (options?: Options<ListAuditEventsData>) => queryOptions<ListAuditEventsResponse, DefaultError, ListAuditEventsResponse, ReturnType<typeof listAuditEventsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -647,40 +651,43 @@ export const listAuditEventsOptions = (options?: Options<ListAuditEventsData>) =
 export const listAuditEventsInfiniteQueryKey = (options?: Options<ListAuditEventsData>): QueryKey<Options<ListAuditEventsData>> => createQueryKey('listAuditEvents', options, true);
 
 /**
- * List audit events.
+ * Search audit events.
  *
- * Reads immutable audit events. Security and operations teams use this endpoint to inspect who performed sensitive actions and which resources were affected. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Keep the same sort order when following a cursor. Only system
+ * administrators can request the internal view.
  */
-export const listAuditEventsInfiniteOptions = (options?: Options<ListAuditEventsData>) => infiniteQueryOptions<ListAuditEventsResponse, DefaultError, InfiniteData<ListAuditEventsResponse>, QueryKey<Options<ListAuditEventsData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListAuditEventsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Audit.listAuditEvents({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listAuditEventsInfiniteQueryKey(options)
-});
+export const listAuditEventsInfiniteOptions = (options?: Options<ListAuditEventsData>) => {
+    const opts = infiniteQueryOptions<ListAuditEventsResponse, DefaultError, InfiniteData<ListAuditEventsResponse>, QueryKey<Options<ListAuditEventsData>>, string | Pick<QueryKey<Options<ListAuditEventsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListAuditEventsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Audit.listAuditEvents({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listAuditEventsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 export const listAuditEventFacetsQueryKey = (options: Options<ListAuditEventFacetsData>) => createQueryKey('listAuditEventFacets', options);
 
 /**
- * The values of one audit column over the whole filtered set, each column's
- * own selection excluded. The caller's scope is resolved exactly as the list
- * endpoint resolves it, so a facet never reveals a value the list would hide.
+ * List distinct values for an audit column.
  *
- * Reads immutable audit events. Security and operations teams use this endpoint to inspect who performed sensitive actions and which resources were affected. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * The server applies the caller's access limits and all filters except
+ * the selection on the requested column.
  */
 export const listAuditEventFacetsOptions = (options: Options<ListAuditEventFacetsData>) => queryOptions<ListAuditEventFacetsResponse, DefaultError, ListAuditEventFacetsResponse, ReturnType<typeof listAuditEventFacetsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -698,9 +705,10 @@ export const listAuditEventFacetsOptions = (options: Options<ListAuditEventFacet
 export const getBillingExecutionCostQueryKey = (options: Options<GetBillingExecutionCostData>) => createQueryKey('getBillingExecutionCost', options);
 
 /**
- * Get billing execution cost.
+ * Get the cost of an execution.
  *
- * Reads billing and cost attribution data collected from runtime executions. Use these endpoints for dashboards, audits, and per-execution/provider-call cost inspection. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * `partial` includes only confirmed charges. With `unknown`, `totalCost`
+ * and `currencyCode` are `null`. Mixed currencies return HTTP 409.
  */
 export const getBillingExecutionCostOptions = (options: Options<GetBillingExecutionCostData>) => queryOptions<GetBillingExecutionCostResponse, DefaultError, GetBillingExecutionCostResponse, ReturnType<typeof getBillingExecutionCostQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -718,9 +726,10 @@ export const getBillingExecutionCostOptions = (options: Options<GetBillingExecut
 export const listBillingChargesQueryKey = (options: Options<ListBillingChargesData>) => createQueryKey('listBillingCharges', options);
 
 /**
- * List billing charges.
+ * List billing charges for an execution.
  *
- * Reads billing and cost attribution data collected from runtime executions. Use these endpoints for dashboards, audits, and per-execution/provider-call cost inspection. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Each charge links a usage record to its unit price, total and currency.
+ * Set `includeTotal=true` to request a row count.
  */
 export const listBillingChargesOptions = (options: Options<ListBillingChargesData>) => queryOptions<ListBillingChargesResponse, DefaultError, ListBillingChargesResponse, ReturnType<typeof listBillingChargesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -738,38 +747,43 @@ export const listBillingChargesOptions = (options: Options<ListBillingChargesDat
 export const listBillingChargesInfiniteQueryKey = (options: Options<ListBillingChargesData>): QueryKey<Options<ListBillingChargesData>> => createQueryKey('listBillingCharges', options, true);
 
 /**
- * List billing charges.
+ * List billing charges for an execution.
  *
- * Reads billing and cost attribution data collected from runtime executions. Use these endpoints for dashboards, audits, and per-execution/provider-call cost inspection. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Each charge links a usage record to its unit price, total and currency.
+ * Set `includeTotal=true` to request a row count.
  */
-export const listBillingChargesInfiniteOptions = (options: Options<ListBillingChargesData>) => infiniteQueryOptions<ListBillingChargesResponse, DefaultError, InfiniteData<ListBillingChargesResponse>, QueryKey<Options<ListBillingChargesData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListBillingChargesData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Billing.listBillingCharges({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listBillingChargesInfiniteQueryKey(options)
-});
+export const listBillingChargesInfiniteOptions = (options: Options<ListBillingChargesData>) => {
+    const opts = infiniteQueryOptions<ListBillingChargesResponse, DefaultError, InfiniteData<ListBillingChargesResponse>, QueryKey<Options<ListBillingChargesData>>, string | Pick<QueryKey<Options<ListBillingChargesData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListBillingChargesData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Billing.listBillingCharges({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listBillingChargesInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 export const listBillingProviderCallsQueryKey = (options: Options<ListBillingProviderCallsData>) => createQueryKey('listBillingProviderCalls', options);
 
 /**
- * List billing provider calls.
+ * List provider calls for an execution.
  *
- * Reads billing and cost attribution data collected from runtime executions. Use these endpoints for dashboards, audits, and per-execution/provider-call cost inspection. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Each call records its model, state and timing. A recorded call does
+ * not by itself confirm a charge.
  */
 export const listBillingProviderCallsOptions = (options: Options<ListBillingProviderCallsData>) => queryOptions<ListBillingProviderCallsResponse, DefaultError, ListBillingProviderCallsResponse, ReturnType<typeof listBillingProviderCallsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -787,38 +801,43 @@ export const listBillingProviderCallsOptions = (options: Options<ListBillingProv
 export const listBillingProviderCallsInfiniteQueryKey = (options: Options<ListBillingProviderCallsData>): QueryKey<Options<ListBillingProviderCallsData>> => createQueryKey('listBillingProviderCalls', options, true);
 
 /**
- * List billing provider calls.
+ * List provider calls for an execution.
  *
- * Reads billing and cost attribution data collected from runtime executions. Use these endpoints for dashboards, audits, and per-execution/provider-call cost inspection. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Each call records its model, state and timing. A recorded call does
+ * not by itself confirm a charge.
  */
-export const listBillingProviderCallsInfiniteOptions = (options: Options<ListBillingProviderCallsData>) => infiniteQueryOptions<ListBillingProviderCallsResponse, DefaultError, InfiniteData<ListBillingProviderCallsResponse>, QueryKey<Options<ListBillingProviderCallsData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListBillingProviderCallsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Billing.listBillingProviderCalls({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listBillingProviderCallsInfiniteQueryKey(options)
-});
+export const listBillingProviderCallsInfiniteOptions = (options: Options<ListBillingProviderCallsData>) => {
+    const opts = infiniteQueryOptions<ListBillingProviderCallsResponse, DefaultError, InfiniteData<ListBillingProviderCallsResponse>, QueryKey<Options<ListBillingProviderCallsData>>, string | Pick<QueryKey<Options<ListBillingProviderCallsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListBillingProviderCallsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Billing.listBillingProviderCalls({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listBillingProviderCallsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 export const getLibraryCostSummaryQueryKey = (options: Options<GetLibraryCostSummaryData>) => createQueryKey('getLibraryCostSummary', options);
 
 /**
- * Get library cost summary.
+ * Get the cost of a library.
  *
- * Reads billing and cost attribution data collected from runtime executions. Use these endpoints for dashboards, audits, and per-execution/provider-call cost inspection. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Wait for `costRollupFreshness: current` before reading the total.
+ * Mixed currencies return HTTP 409.
  */
 export const getLibraryCostSummaryOptions = (options: Options<GetLibraryCostSummaryData>) => queryOptions<GetLibraryCostSummaryResponse, DefaultError, GetLibraryCostSummaryResponse, ReturnType<typeof getLibraryCostSummaryQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -836,9 +855,10 @@ export const getLibraryCostSummaryOptions = (options: Options<GetLibraryCostSumm
 export const listBillingLibraryDocumentCostsQueryKey = (options: Options<ListBillingLibraryDocumentCostsData>) => createQueryKey('listBillingLibraryDocumentCosts', options);
 
 /**
- * List billing library document costs.
+ * List per-document cost summaries for a library.
  *
- * Reads billing and cost attribution data collected from runtime executions. Use these endpoints for dashboards, audits, and per-execution/provider-call cost inspection. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * While `costRollupFreshness` is `reconciling`, the page is empty.
+ * Charges in different currencies for the same document return HTTP 409.
  */
 export const listBillingLibraryDocumentCostsOptions = (options: Options<ListBillingLibraryDocumentCostsData>) => queryOptions<ListBillingLibraryDocumentCostsResponse, DefaultError, ListBillingLibraryDocumentCostsResponse, ReturnType<typeof listBillingLibraryDocumentCostsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -856,38 +876,43 @@ export const listBillingLibraryDocumentCostsOptions = (options: Options<ListBill
 export const listBillingLibraryDocumentCostsInfiniteQueryKey = (options: Options<ListBillingLibraryDocumentCostsData>): QueryKey<Options<ListBillingLibraryDocumentCostsData>> => createQueryKey('listBillingLibraryDocumentCosts', options, true);
 
 /**
- * List billing library document costs.
+ * List per-document cost summaries for a library.
  *
- * Reads billing and cost attribution data collected from runtime executions. Use these endpoints for dashboards, audits, and per-execution/provider-call cost inspection. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * While `costRollupFreshness` is `reconciling`, the page is empty.
+ * Charges in different currencies for the same document return HTTP 409.
  */
-export const listBillingLibraryDocumentCostsInfiniteOptions = (options: Options<ListBillingLibraryDocumentCostsData>) => infiniteQueryOptions<ListBillingLibraryDocumentCostsResponse, DefaultError, InfiniteData<ListBillingLibraryDocumentCostsResponse>, QueryKey<Options<ListBillingLibraryDocumentCostsData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListBillingLibraryDocumentCostsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Billing.listBillingLibraryDocumentCosts({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listBillingLibraryDocumentCostsInfiniteQueryKey(options)
-});
+export const listBillingLibraryDocumentCostsInfiniteOptions = (options: Options<ListBillingLibraryDocumentCostsData>) => {
+    const opts = infiniteQueryOptions<ListBillingLibraryDocumentCostsResponse, DefaultError, InfiniteData<ListBillingLibraryDocumentCostsResponse>, QueryKey<Options<ListBillingLibraryDocumentCostsData>>, string | Pick<QueryKey<Options<ListBillingLibraryDocumentCostsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListBillingLibraryDocumentCostsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Billing.listBillingLibraryDocumentCosts({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listBillingLibraryDocumentCostsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 export const getWorkspaceCostSummaryQueryKey = (options: Options<GetWorkspaceCostSummaryData>) => createQueryKey('getWorkspaceCostSummary', options);
 
 /**
- * Get workspace cost summary.
+ * Get the cost of a workspace.
  *
- * Reads billing and cost attribution data collected from runtime executions. Use these endpoints for dashboards, audits, and per-execution/provider-call cost inspection. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * The summary covers all libraries in the workspace. Confirmed charges
+ * in different currencies cannot be added and return `409`.
  */
 export const getWorkspaceCostSummaryOptions = (options: Options<GetWorkspaceCostSummaryData>) => queryOptions<GetWorkspaceCostSummaryResponse, DefaultError, GetWorkspaceCostSummaryResponse, ReturnType<typeof getWorkspaceCostSummaryQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -905,9 +930,10 @@ export const getWorkspaceCostSummaryOptions = (options: Options<GetWorkspaceCost
 export const getCatalogLibraryQueryKey = (options: Options<GetCatalogLibraryData>) => createQueryKey('getCatalogLibrary', options);
 
 /**
- * Get catalog library.
+ * Get a library.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Check recognition and retrieval settings, lifecycle state and any
+ * missing AI bindings for ingest or queries.
  */
 export const getCatalogLibraryOptions = (options: Options<GetCatalogLibraryData>) => queryOptions<GetCatalogLibraryResponse, DefaultError, GetCatalogLibraryResponse, ReturnType<typeof getCatalogLibraryQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -923,9 +949,9 @@ export const getCatalogLibraryOptions = (options: Options<GetCatalogLibraryData>
 });
 
 /**
- * Update catalog library.
+ * Update a library.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * A workspace administrator can update its metadata and lifecycle state.
  */
 export const updateCatalogLibraryMutation = (options?: Partial<Options<UpdateCatalogLibraryData>>): UseMutationOptions<UpdateCatalogLibraryResponse, DefaultError, Options<UpdateCatalogLibraryData>> => {
     const mutationOptions: UseMutationOptions<UpdateCatalogLibraryResponse, DefaultError, Options<UpdateCatalogLibraryData>> = {
@@ -942,9 +968,10 @@ export const updateCatalogLibraryMutation = (options?: Partial<Options<UpdateCat
 };
 
 /**
- * Update catalog library recognition policy.
+ * Update a library's recognition policy.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Choose the engine for raster images with `rasterImageEngine`.
+ * Requires library write permission.
  */
 export const updateCatalogLibraryRecognitionPolicyMutation = (options?: Partial<Options<UpdateCatalogLibraryRecognitionPolicyData>>): UseMutationOptions<UpdateCatalogLibraryRecognitionPolicyResponse, DefaultError, Options<UpdateCatalogLibraryRecognitionPolicyData>> => {
     const mutationOptions: UseMutationOptions<UpdateCatalogLibraryRecognitionPolicyResponse, DefaultError, Options<UpdateCatalogLibraryRecognitionPolicyData>> = {
@@ -963,9 +990,9 @@ export const updateCatalogLibraryRecognitionPolicyMutation = (options?: Partial<
 export const getCatalogLibraryRetrievalConfigQueryKey = (options: Options<GetCatalogLibraryRetrievalConfigData>) => createQueryKey('getCatalogLibraryRetrievalConfig', options);
 
 /**
- * Get catalog library retrieval config.
+ * Get a library's retrieval configuration.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Reading these settings requires library write permission.
  */
 export const getCatalogLibraryRetrievalConfigOptions = (options: Options<GetCatalogLibraryRetrievalConfigData>) => queryOptions<GetCatalogLibraryRetrievalConfigResponse, DefaultError, GetCatalogLibraryRetrievalConfigResponse, ReturnType<typeof getCatalogLibraryRetrievalConfigQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -981,9 +1008,10 @@ export const getCatalogLibraryRetrievalConfigOptions = (options: Options<GetCata
 });
 
 /**
- * Update catalog library retrieval config.
+ * Update a library's retrieval configuration.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Requires library write permission. The server validates the settings
+ * before saving them.
  */
 export const updateCatalogLibraryRetrievalConfigMutation = (options?: Partial<Options<UpdateCatalogLibraryRetrievalConfigData>>): UseMutationOptions<UpdateCatalogLibraryRetrievalConfigResponse, DefaultError, Options<UpdateCatalogLibraryRetrievalConfigData>> => {
     const mutationOptions: UseMutationOptions<UpdateCatalogLibraryRetrievalConfigResponse, DefaultError, Options<UpdateCatalogLibraryRetrievalConfigData>> = {
@@ -1000,9 +1028,10 @@ export const updateCatalogLibraryRetrievalConfigMutation = (options?: Partial<Op
 };
 
 /**
- * Update catalog library web ingest policy.
+ * Update a library's web ingest policy.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Set `crawlFilter` for URLs to visit and `materializationFilter` for
+ * pages to save as documents. Requires library write permission.
  */
 export const updateCatalogLibraryWebIngestPolicyMutation = (options?: Partial<Options<UpdateCatalogLibraryWebIngestPolicyData>>): UseMutationOptions<UpdateCatalogLibraryWebIngestPolicyResponse, DefaultError, Options<UpdateCatalogLibraryWebIngestPolicyData>> => {
     const mutationOptions: UseMutationOptions<UpdateCatalogLibraryWebIngestPolicyResponse, DefaultError, Options<UpdateCatalogLibraryWebIngestPolicyData>> = {
@@ -1021,9 +1050,9 @@ export const updateCatalogLibraryWebIngestPolicyMutation = (options?: Partial<Op
 export const listCatalogWorkspacesQueryKey = (options?: Options<ListCatalogWorkspacesData>) => createQueryKey('listCatalogWorkspaces', options);
 
 /**
- * List catalog workspaces.
+ * List workspaces.
  *
- * Manages catalog workspaces. Workspaces group libraries, IAM scope, billing summaries, and administrative ownership boundaries. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Returns the workspaces visible to the caller.
  */
 export const listCatalogWorkspacesOptions = (options?: Options<ListCatalogWorkspacesData>) => queryOptions<ListCatalogWorkspacesResponse, DefaultError, ListCatalogWorkspacesResponse, ReturnType<typeof listCatalogWorkspacesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1039,9 +1068,9 @@ export const listCatalogWorkspacesOptions = (options?: Options<ListCatalogWorksp
 });
 
 /**
- * Create catalog workspace.
+ * Create a workspace.
  *
- * Manages catalog workspaces. Workspaces group libraries, IAM scope, billing summaries, and administrative ownership boundaries. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * The caller must be a system administrator.
  */
 export const createCatalogWorkspaceMutation = (options?: Partial<Options<CreateCatalogWorkspaceData>>): UseMutationOptions<CreateCatalogWorkspaceResponse, DefaultError, Options<CreateCatalogWorkspaceData>> => {
     const mutationOptions: UseMutationOptions<CreateCatalogWorkspaceResponse, DefaultError, Options<CreateCatalogWorkspaceData>> = {
@@ -1058,9 +1087,10 @@ export const createCatalogWorkspaceMutation = (options?: Partial<Options<CreateC
 };
 
 /**
- * Delete catalog workspace.
+ * Delete a workspace.
  *
- * Manages catalog workspaces. Workspaces group libraries, IAM scope, billing summaries, and administrative ownership boundaries. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * Requires a system administrator. Check the operation returned with
+ * `202` to find out when deletion finishes.
  */
 export const deleteCatalogWorkspaceMutation = (options?: Partial<Options<DeleteCatalogWorkspaceData>>): UseMutationOptions<DeleteCatalogWorkspaceResponse, DefaultError, Options<DeleteCatalogWorkspaceData>> => {
     const mutationOptions: UseMutationOptions<DeleteCatalogWorkspaceResponse, DefaultError, Options<DeleteCatalogWorkspaceData>> = {
@@ -1079,9 +1109,9 @@ export const deleteCatalogWorkspaceMutation = (options?: Partial<Options<DeleteC
 export const getCatalogWorkspaceQueryKey = (options: Options<GetCatalogWorkspaceData>) => createQueryKey('getCatalogWorkspace', options);
 
 /**
- * Get catalog workspace.
+ * Get a workspace.
  *
- * Manages catalog workspaces. Workspaces group libraries, IAM scope, billing summaries, and administrative ownership boundaries. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns the workspace ID, slug, display name and lifecycle state.
  */
 export const getCatalogWorkspaceOptions = (options: Options<GetCatalogWorkspaceData>) => queryOptions<GetCatalogWorkspaceResponse, DefaultError, GetCatalogWorkspaceResponse, ReturnType<typeof getCatalogWorkspaceQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1097,11 +1127,9 @@ export const getCatalogWorkspaceOptions = (options: Options<GetCatalogWorkspaceD
 });
 
 /**
- * Partial update of a workspace's `slug`/`displayName`/`lifecycleState`.
- * Never existed in any prior version of this API — restricted to system
- * admins, same authorization boundary as create/delete.
+ * Update a workspace.
  *
- * Manages catalog workspaces. Workspaces group libraries, IAM scope, billing summaries, and administrative ownership boundaries. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * A system administrator can partially update its `slug`, `displayName` and `lifecycleState`.
  */
 export const updateCatalogWorkspaceMutation = (options?: Partial<Options<UpdateCatalogWorkspaceData>>): UseMutationOptions<UpdateCatalogWorkspaceResponse, DefaultError, Options<UpdateCatalogWorkspaceData>> => {
     const mutationOptions: UseMutationOptions<UpdateCatalogWorkspaceResponse, DefaultError, Options<UpdateCatalogWorkspaceData>> = {
@@ -1120,9 +1148,9 @@ export const updateCatalogWorkspaceMutation = (options?: Partial<Options<UpdateC
 export const listCatalogLibrariesQueryKey = (options: Options<ListCatalogLibrariesData>) => createQueryKey('listCatalogLibraries', options);
 
 /**
- * List catalog libraries.
+ * List libraries in a workspace.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Use `offset` and `limit` to page through libraries visible to the caller.
  */
 export const listCatalogLibrariesOptions = (options: Options<ListCatalogLibrariesData>) => queryOptions<ListCatalogLibrariesResponse, DefaultError, ListCatalogLibrariesResponse, ReturnType<typeof listCatalogLibrariesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1140,36 +1168,39 @@ export const listCatalogLibrariesOptions = (options: Options<ListCatalogLibrarie
 export const listCatalogLibrariesInfiniteQueryKey = (options: Options<ListCatalogLibrariesData>): QueryKey<Options<ListCatalogLibrariesData>> => createQueryKey('listCatalogLibraries', options, true);
 
 /**
- * List catalog libraries.
+ * List libraries in a workspace.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Use `offset` and `limit` to page through libraries visible to the caller.
  */
-export const listCatalogLibrariesInfiniteOptions = (options: Options<ListCatalogLibrariesData>) => infiniteQueryOptions<ListCatalogLibrariesResponse, DefaultError, InfiniteData<ListCatalogLibrariesResponse>, QueryKey<Options<ListCatalogLibrariesData>>, InfinitePageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListCatalogLibrariesData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                offset: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Catalog.listCatalogLibraries({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listCatalogLibrariesInfiniteQueryKey(options)
-});
+export const listCatalogLibrariesInfiniteOptions = (options: Options<ListCatalogLibrariesData>) => {
+    const opts = infiniteQueryOptions<ListCatalogLibrariesResponse, DefaultError, InfiniteData<ListCatalogLibrariesResponse>, QueryKey<Options<ListCatalogLibrariesData>>, number | Pick<QueryKey<Options<ListCatalogLibrariesData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListCatalogLibrariesData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    offset: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Catalog.listCatalogLibraries({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listCatalogLibrariesInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 /**
- * Create catalog library.
+ * Create a library.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * The caller must be a workspace administrator.
  */
 export const createCatalogLibraryMutation = (options?: Partial<Options<CreateCatalogLibraryData>>): UseMutationOptions<CreateCatalogLibraryResponse, DefaultError, Options<CreateCatalogLibraryData>> => {
     const mutationOptions: UseMutationOptions<CreateCatalogLibraryResponse, DefaultError, Options<CreateCatalogLibraryData>> = {
@@ -1186,9 +1217,10 @@ export const createCatalogLibraryMutation = (options?: Partial<Options<CreateCat
 };
 
 /**
- * Delete catalog library.
+ * Delete a library.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * Requires a workspace administrator. Check the operation returned with
+ * `202` to find out when deletion finishes.
  */
 export const deleteCatalogLibraryMutation = (options?: Partial<Options<DeleteCatalogLibraryData>>): UseMutationOptions<DeleteCatalogLibraryResponse, DefaultError, Options<DeleteCatalogLibraryData>> => {
     const mutationOptions: UseMutationOptions<DeleteCatalogLibraryResponse, DefaultError, Options<DeleteCatalogLibraryData>> = {
@@ -1207,11 +1239,10 @@ export const deleteCatalogLibraryMutation = (options?: Partial<Options<DeleteCat
 export const exportCatalogWorkspaceSnapshotQueryKey = (options: Options<ExportCatalogWorkspaceSnapshotData>) => createQueryKey('exportCatalogWorkspaceSnapshot', options);
 
 /**
- * Streams a whole-workspace snapshot as a plain `application/x-tar` archive
- * that bundles every library in the workspace (each embedded library
- * archive is already zstd-compressed).
+ * Export a workspace snapshot.
  *
- * Manages catalog workspaces. Workspaces group libraries, IAM scope, billing summaries, and administrative ownership boundaries. Call it to export a portable library archive for backup, migration, or offline inspection.
+ * Only system administrators can download the tar archive. Each library
+ * has its own tar.zst entry. Source files can include hidden revisions.
  */
 export const exportCatalogWorkspaceSnapshotOptions = (options: Options<ExportCatalogWorkspaceSnapshotData>) => queryOptions<ExportCatalogWorkspaceSnapshotResponse, DefaultError, ExportCatalogWorkspaceSnapshotResponse, ReturnType<typeof exportCatalogWorkspaceSnapshotQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1227,15 +1258,11 @@ export const exportCatalogWorkspaceSnapshotOptions = (options: Options<ExportCat
 });
 
 /**
- * Restores a whole workspace from a plain-tar snapshot body (full-replace
- * `PUT`), provisioning one fresh library per embedded archive. Admits the
- * restore for async processing and returns `202 Accepted` with
- * `Location: /v1/ops/operations/{operationId}` — the same async-admission
- * pattern used by `content::create_revision` and the library snapshot
- * import, rather than blocking the request on a potentially very large
- * multi-library restore.
+ * Import a workspace snapshot.
  *
- * Manages catalog workspaces. Workspaces group libraries, IAM scope, billing summaries, and administrative ownership boundaries. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Send an uncompressed tar archive as a system administrator. Import creates
+ * a library for each embedded archive. On failure, the server attempts to
+ * remove the libraries it created.
  */
 export const importCatalogWorkspaceSnapshotMutation = (options?: Partial<Options<ImportCatalogWorkspaceSnapshotData>>): UseMutationOptions<ImportCatalogWorkspaceSnapshotResponse, DefaultError, Options<ImportCatalogWorkspaceSnapshotData>> => {
     const mutationOptions: UseMutationOptions<ImportCatalogWorkspaceSnapshotResponse, DefaultError, Options<ImportCatalogWorkspaceSnapshotData>> = {
@@ -1254,9 +1281,9 @@ export const importCatalogWorkspaceSnapshotMutation = (options?: Partial<Options
 export const listChunksQueryKey = (options?: Options<ListChunksData>) => createQueryKey('listChunks', options);
 
 /**
- * List chunks.
+ * List revision chunks.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Returns chunks for the document's readable revision when the caller can read the document.
  */
 export const listChunksOptions = (options?: Options<ListChunksData>) => queryOptions<ListChunksResponse, DefaultError, ListChunksResponse, ReturnType<typeof listChunksQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1272,9 +1299,10 @@ export const listChunksOptions = (options?: Options<ListChunksData>) => queryOpt
 });
 
 /**
- * Batch cancel content documents.
+ * Cancel document processing in a batch.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it from bulk-action UI flows; the response describes accepted items and any per-item admission failures.
+ * Send 1 to 100,000 document IDs. Check `success` and `jobsCancelled`
+ * for each document.
  */
 export const batchCancelContentDocumentsMutation = (options?: Partial<Options<BatchCancelContentDocumentsData>>): UseMutationOptions<BatchCancelContentDocumentsResponse, DefaultError, Options<BatchCancelContentDocumentsData>> => {
     const mutationOptions: UseMutationOptions<BatchCancelContentDocumentsResponse, DefaultError, Options<BatchCancelContentDocumentsData>> = {
@@ -1291,9 +1319,10 @@ export const batchCancelContentDocumentsMutation = (options?: Partial<Options<Ba
 };
 
 /**
- * Batch delete content documents.
+ * Delete documents in a batch.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it from bulk-action UI flows; the response describes accepted items and any per-item admission failures.
+ * Send 1 to 100,000 document IDs from one library. A `202` accepts the
+ * request. Use `batchOperationId` to check progress and final status.
  */
 export const batchDeleteContentDocumentsMutation = (options?: Partial<Options<BatchDeleteContentDocumentsData>>): UseMutationOptions<BatchDeleteContentDocumentsResponse, DefaultError, Options<BatchDeleteContentDocumentsData>> => {
     const mutationOptions: UseMutationOptions<BatchDeleteContentDocumentsResponse, DefaultError, Options<BatchDeleteContentDocumentsData>> = {
@@ -1310,17 +1339,10 @@ export const batchDeleteContentDocumentsMutation = (options?: Partial<Options<Ba
 };
 
 /**
- * Shared async batch-reprocess handler.
+ * Reprocess documents in a batch.
  *
- * Accepts an arbitrary list of documents, creates one **parent** `ops_async_operation`
- * row immediately, and spawns a background task that admits one child reprocess
- * mutation per document (linked back to the parent). The handler returns
- * `202 Accepted` the moment the parent row is persisted — callers poll the
- * parent operation via `GET /v1/ops/operations/{id}` to observe progress.
- *
- * This is the shared mechanism for ANY future batch endpoint that needs
- * to fan out to many per-subject mutations. No dedicated `batch_job` table
- * exists; the parent/child async-op graph IS the tracking state.
+ * Send 1 to 100,000 document IDs from one library. Poll the batch operation
+ * for the final status. The default reprocessing timeout is one hour.
  */
 export const batchReprocessContentDocumentsMutation = (options?: Partial<Options<BatchReprocessContentDocumentsData>>): UseMutationOptions<BatchReprocessContentDocumentsResponse, DefaultError, Options<BatchReprocessContentDocumentsData>> => {
     const mutationOptions: UseMutationOptions<BatchReprocessContentDocumentsResponse, DefaultError, Options<BatchReprocessContentDocumentsData>> = {
@@ -1337,12 +1359,12 @@ export const batchReprocessContentDocumentsMutation = (options?: Partial<Options
 };
 
 /**
- * Delete content document.
+ * Delete a document.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * Returns a mutation capturing the deletion; the caller needs document write permission.
  */
-export const deleteContentDocumentMutation = (options?: Partial<Options<DeleteContentDocumentData>>): UseMutationOptions<DeleteContentDocumentResponse, DefaultError, Options<DeleteContentDocumentData>> => {
-    const mutationOptions: UseMutationOptions<DeleteContentDocumentResponse, DefaultError, Options<DeleteContentDocumentData>> = {
+export const deleteContentDocumentMutation = (options?: Partial<Options<DeleteContentDocumentData>>): UseMutationOptions<DeleteContentDocumentResponse, DeleteContentDocumentError, Options<DeleteContentDocumentData>> => {
+    const mutationOptions: UseMutationOptions<DeleteContentDocumentResponse, DeleteContentDocumentError, Options<DeleteContentDocumentData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await Content.deleteContentDocument({
                 ...options,
@@ -1358,9 +1380,9 @@ export const deleteContentDocumentMutation = (options?: Partial<Options<DeleteCo
 export const getContentDocumentQueryKey = (options: Options<GetContentDocumentData>) => createQueryKey('getContentDocument', options);
 
 /**
- * Get content document.
+ * Get a document.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns document details to callers with document read permission.
  */
 export const getContentDocumentOptions = (options: Options<GetContentDocumentData>) => queryOptions<GetContentDocumentResponse, DefaultError, GetContentDocumentResponse, ReturnType<typeof getContentDocumentQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1376,12 +1398,14 @@ export const getContentDocumentOptions = (options: Options<GetContentDocumentDat
 });
 
 /**
- * Patch content document metadata.
+ * Update a document hint.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Send `documentHint` explicitly, using `null` to clear it. To detect
+ * concurrent edits, include the original `revisionId` and `documentHint`
+ * in `base`.
  */
-export const patchContentDocumentMetadataMutation = (options?: Partial<Options<PatchContentDocumentMetadataData>>): UseMutationOptions<PatchContentDocumentMetadataResponse, DefaultError, Options<PatchContentDocumentMetadataData>> => {
-    const mutationOptions: UseMutationOptions<PatchContentDocumentMetadataResponse, DefaultError, Options<PatchContentDocumentMetadataData>> = {
+export const patchContentDocumentMetadataMutation = (options?: Partial<Options<PatchContentDocumentMetadataData>>): UseMutationOptions<PatchContentDocumentMetadataResponse, PatchContentDocumentMetadataError, Options<PatchContentDocumentMetadataData>> => {
+    const mutationOptions: UseMutationOptions<PatchContentDocumentMetadataResponse, PatchContentDocumentMetadataError, Options<PatchContentDocumentMetadataData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await Content.patchContentDocumentMetadata({
                 ...options,
@@ -1397,9 +1421,9 @@ export const patchContentDocumentMetadataMutation = (options?: Partial<Options<P
 export const getContentDocumentHeadQueryKey = (options: Options<GetContentDocumentHeadData>) => createQueryKey('getContentDocumentHead', options);
 
 /**
- * Get content document head.
+ * Get a document's head revision.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns the active head revision summary to callers with document read permission.
  */
 export const getContentDocumentHeadOptions = (options: Options<GetContentDocumentHeadData>) => queryOptions<GetContentDocumentHeadResponse, DefaultError, GetContentDocumentHeadResponse, ReturnType<typeof getContentDocumentHeadQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1417,9 +1441,9 @@ export const getContentDocumentHeadOptions = (options: Options<GetContentDocumen
 export const listContentPreparedSegmentsQueryKey = (options: Options<ListContentPreparedSegmentsData>) => createQueryKey('listContentPreparedSegments', options);
 
 /**
- * List content prepared segments.
+ * List prepared document segments.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Returns prepared segments for a document the caller can read.
  */
 export const listContentPreparedSegmentsOptions = (options: Options<ListContentPreparedSegmentsData>) => queryOptions<ListContentPreparedSegmentsResponse, DefaultError, ListContentPreparedSegmentsResponse, ReturnType<typeof listContentPreparedSegmentsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1437,39 +1461,42 @@ export const listContentPreparedSegmentsOptions = (options: Options<ListContentP
 export const listContentPreparedSegmentsInfiniteQueryKey = (options: Options<ListContentPreparedSegmentsData>): QueryKey<Options<ListContentPreparedSegmentsData>> => createQueryKey('listContentPreparedSegments', options, true);
 
 /**
- * List content prepared segments.
+ * List prepared document segments.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Returns prepared segments for a document the caller can read.
  */
-export const listContentPreparedSegmentsInfiniteOptions = (options: Options<ListContentPreparedSegmentsData>) => infiniteQueryOptions<ListContentPreparedSegmentsResponse, DefaultError, InfiniteData<ListContentPreparedSegmentsResponse>, QueryKey<Options<ListContentPreparedSegmentsData>>, InfinitePageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListContentPreparedSegmentsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                offset: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Content.listContentPreparedSegments({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listContentPreparedSegmentsInfiniteQueryKey(options)
-});
+export const listContentPreparedSegmentsInfiniteOptions = (options: Options<ListContentPreparedSegmentsData>) => {
+    const opts = infiniteQueryOptions<ListContentPreparedSegmentsResponse, DefaultError, InfiniteData<ListContentPreparedSegmentsResponse>, QueryKey<Options<ListContentPreparedSegmentsData>>, number | Pick<QueryKey<Options<ListContentPreparedSegmentsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListContentPreparedSegmentsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    offset: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Content.listContentPreparedSegments({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listContentPreparedSegmentsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 /**
- * Reprocess content document.
+ * Reprocess a document.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Returns a mutation describing the reprocess; archived libraries and conflicting mutations are rejected.
  */
-export const reprocessContentDocumentMutation = (options?: Partial<Options<ReprocessContentDocumentData>>): UseMutationOptions<ReprocessContentDocumentResponse, DefaultError, Options<ReprocessContentDocumentData>> => {
-    const mutationOptions: UseMutationOptions<ReprocessContentDocumentResponse, DefaultError, Options<ReprocessContentDocumentData>> = {
+export const reprocessContentDocumentMutation = (options?: Partial<Options<ReprocessContentDocumentData>>): UseMutationOptions<ReprocessContentDocumentResponse, ReprocessContentDocumentError, Options<ReprocessContentDocumentData>> => {
+    const mutationOptions: UseMutationOptions<ReprocessContentDocumentResponse, ReprocessContentDocumentError, Options<ReprocessContentDocumentData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await Content.reprocessContentDocument({
                 ...options,
@@ -1485,9 +1512,9 @@ export const reprocessContentDocumentMutation = (options?: Partial<Options<Repro
 export const listContentRevisionsQueryKey = (options: Options<ListContentRevisionsData>) => createQueryKey('listContentRevisions', options);
 
 /**
- * List content revisions.
+ * List document revisions.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Returns the current published revision, or the newest admitted revision if none is published, when available for inspection.
  */
 export const listContentRevisionsOptions = (options: Options<ListContentRevisionsData>) => queryOptions<ListContentRevisionsResponse, DefaultError, ListContentRevisionsResponse, ReturnType<typeof listContentRevisionsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1503,16 +1530,12 @@ export const listContentRevisionsOptions = (options: Options<ListContentRevision
 });
 
 /**
- * Creates a new revision of a document. Content-negotiated on
- * `Content-Type`, mirroring `create_document`'s pattern: `application/json`
- * with `{mode:"append"|"replace", appendedText|markdown}` covers text
- * changes; `multipart/form-data` replaces the underlying file bytes. One
- * creation door for revisions, async (202 + Location to the tracked operation).
+ * Append text or replace the document source.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Use the operation URL in `Location` to check processing status.
  */
-export const createContentRevisionMutation = (options?: Partial<Options<CreateContentRevisionData>>): UseMutationOptions<CreateContentRevisionResponse, DefaultError, Options<CreateContentRevisionData>> => {
-    const mutationOptions: UseMutationOptions<CreateContentRevisionResponse, DefaultError, Options<CreateContentRevisionData>> = {
+export const createContentRevisionMutation = (options?: Partial<Options<CreateContentRevisionData>>): UseMutationOptions<CreateContentRevisionResponse, CreateContentRevisionError, Options<CreateContentRevisionData>> => {
+    const mutationOptions: UseMutationOptions<CreateContentRevisionResponse, CreateContentRevisionError, Options<CreateContentRevisionData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await Content.createContentRevision({
                 ...options,
@@ -1528,9 +1551,9 @@ export const createContentRevisionMutation = (options?: Partial<Options<CreateCo
 export const getContentDocumentSourceQueryKey = (options: Options<GetContentDocumentSourceData>) => createQueryKey('getContentDocumentSource', options);
 
 /**
- * Get content document source.
+ * Download a document source.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it when the UI or an integration needs the original stored source file rather than extracted text or derived metadata.
+ * Returns original source bytes for the inspection revision; document read permission is required.
  */
 export const getContentDocumentSourceOptions = (options: Options<GetContentDocumentSourceData>) => queryOptions<GetContentDocumentSourceResponse, DefaultError, GetContentDocumentSourceResponse, ReturnType<typeof getContentDocumentSourceQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1548,9 +1571,9 @@ export const getContentDocumentSourceOptions = (options: Options<GetContentDocum
 export const listContentTechnicalFactsQueryKey = (options: Options<ListContentTechnicalFactsData>) => createQueryKey('listContentTechnicalFacts', options);
 
 /**
- * List content technical facts.
+ * List document technical facts.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Returns technical facts extracted from a document the caller can read.
  */
 export const listContentTechnicalFactsOptions = (options: Options<ListContentTechnicalFactsData>) => queryOptions<ListContentTechnicalFactsResponse, DefaultError, ListContentTechnicalFactsResponse, ReturnType<typeof listContentTechnicalFactsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1568,39 +1591,43 @@ export const listContentTechnicalFactsOptions = (options: Options<ListContentTec
 export const listContentTechnicalFactsInfiniteQueryKey = (options: Options<ListContentTechnicalFactsData>): QueryKey<Options<ListContentTechnicalFactsData>> => createQueryKey('listContentTechnicalFacts', options, true);
 
 /**
- * List content technical facts.
+ * List document technical facts.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Returns technical facts extracted from a document the caller can read.
  */
-export const listContentTechnicalFactsInfiniteOptions = (options: Options<ListContentTechnicalFactsData>) => infiniteQueryOptions<ListContentTechnicalFactsResponse, DefaultError, InfiniteData<ListContentTechnicalFactsResponse>, QueryKey<Options<ListContentTechnicalFactsData>>, InfinitePageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListContentTechnicalFactsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                offset: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Content.listContentTechnicalFacts({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listContentTechnicalFactsInfiniteQueryKey(options)
-});
+export const listContentTechnicalFactsInfiniteOptions = (options: Options<ListContentTechnicalFactsData>) => {
+    const opts = infiniteQueryOptions<ListContentTechnicalFactsResponse, DefaultError, InfiniteData<ListContentTechnicalFactsResponse>, QueryKey<Options<ListContentTechnicalFactsData>>, number | Pick<QueryKey<Options<ListContentTechnicalFactsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListContentTechnicalFactsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    offset: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Content.listContentTechnicalFacts({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listContentTechnicalFactsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 /**
- * Create content visibility intent.
+ * Create a visibility intent.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Hides the current revision without starting an ingest job. An exact
+ * replay returns the original receipt without changing visibility again.
  */
-export const createContentVisibilityIntentMutation = (options?: Partial<Options<CreateContentVisibilityIntentData>>): UseMutationOptions<CreateContentVisibilityIntentResponse, DefaultError, Options<CreateContentVisibilityIntentData>> => {
-    const mutationOptions: UseMutationOptions<CreateContentVisibilityIntentResponse, DefaultError, Options<CreateContentVisibilityIntentData>> = {
+export const createContentVisibilityIntentMutation = (options?: Partial<Options<CreateContentVisibilityIntentData>>): UseMutationOptions<CreateContentVisibilityIntentResponse, CreateContentVisibilityIntentError, Options<CreateContentVisibilityIntentData>> => {
+    const mutationOptions: UseMutationOptions<CreateContentVisibilityIntentResponse, CreateContentVisibilityIntentError, Options<CreateContentVisibilityIntentData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await Content.createContentVisibilityIntent({
                 ...options,
@@ -1616,12 +1643,9 @@ export const createContentVisibilityIntentMutation = (options?: Partial<Options<
 export const listContentDocumentsQueryKey = (options: Options<ListContentDocumentsData>) => createQueryKey('listContentDocuments', options);
 
 /**
- * Primary slim paginated document list.
+ * List documents in a library.
  *
- * Response shape is `DocumentListPageResponse { items, next_cursor, total_count }`.
- * Each `items[i]` is a `ContentDocumentListItem` with only the fields the
- * documents page actually renders — status/readiness are derived server-side.
- * The inspector panel fetches full detail via `/content/documents/{id}`.
+ * Returns a filtered, paginated list with server-derived status and readiness.
  */
 export const listContentDocumentsOptions = (options: Options<ListContentDocumentsData>) => queryOptions<ListContentDocumentsResponse, DefaultError, ListContentDocumentsResponse, ReturnType<typeof listContentDocumentsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1639,46 +1663,43 @@ export const listContentDocumentsOptions = (options: Options<ListContentDocument
 export const listContentDocumentsInfiniteQueryKey = (options: Options<ListContentDocumentsData>): QueryKey<Options<ListContentDocumentsData>> => createQueryKey('listContentDocuments', options, true);
 
 /**
- * Primary slim paginated document list.
+ * List documents in a library.
  *
- * Response shape is `DocumentListPageResponse { items, next_cursor, total_count }`.
- * Each `items[i]` is a `ContentDocumentListItem` with only the fields the
- * documents page actually renders — status/readiness are derived server-side.
- * The inspector panel fetches full detail via `/content/documents/{id}`.
+ * Returns a filtered, paginated list with server-derived status and readiness.
  */
-export const listContentDocumentsInfiniteOptions = (options: Options<ListContentDocumentsData>) => infiniteQueryOptions<ListContentDocumentsResponse, DefaultError, InfiniteData<ListContentDocumentsResponse>, QueryKey<Options<ListContentDocumentsData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListContentDocumentsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Content.listContentDocuments({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listContentDocumentsInfiniteQueryKey(options)
-});
+export const listContentDocumentsInfiniteOptions = (options: Options<ListContentDocumentsData>) => {
+    const opts = infiniteQueryOptions<ListContentDocumentsResponse, DefaultError, InfiniteData<ListContentDocumentsResponse>, QueryKey<Options<ListContentDocumentsData>>, string | Pick<QueryKey<Options<ListContentDocumentsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListContentDocumentsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Content.listContentDocuments({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listContentDocumentsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 /**
- * Creates a document in the target library. Content-negotiated on
- * `Content-Type`: `application/json` admits metadata/inline-text documents;
- * `multipart/form-data` admits a file upload. Both bodies converge on the same
- * `CreateDocumentAdmission` result and the same 201 + Location response —
- * there is one creation door, not two.
+ * Create a document from metadata or upload a file.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * JSON accepts metadata, not inline text. To submit text, upload a file or
+ * send a JSON revision to `POST /v1/content/documents/{documentId}/revisions`.
  */
-export const createContentDocumentMutation = (options?: Partial<Options<CreateContentDocumentData>>): UseMutationOptions<CreateContentDocumentResponse, DefaultError, Options<CreateContentDocumentData>> => {
-    const mutationOptions: UseMutationOptions<CreateContentDocumentResponse, DefaultError, Options<CreateContentDocumentData>> = {
+export const createContentDocumentMutation = (options?: Partial<Options<CreateContentDocumentData>>): UseMutationOptions<CreateContentDocumentResponse, CreateContentDocumentError, Options<CreateContentDocumentData>> => {
+    const mutationOptions: UseMutationOptions<CreateContentDocumentResponse, CreateContentDocumentError, Options<CreateContentDocumentData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await Content.createContentDocument({
                 ...options,
@@ -1696,7 +1717,7 @@ export const getContentDocumentByExternalKeyQueryKey = (options: Options<GetCont
 /**
  * Look up one active document by its exact connector identity.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * The external key must be nonempty and contain no NUL; library read permission is required.
  */
 export const getContentDocumentByExternalKeyOptions = (options: Options<GetContentDocumentByExternalKeyData>) => queryOptions<GetContentDocumentByExternalKeyResponse, DefaultError, GetContentDocumentByExternalKeyResponse, ReturnType<typeof getContentDocumentByExternalKeyQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1714,12 +1735,9 @@ export const getContentDocumentByExternalKeyOptions = (options: Options<GetConte
 export const listContentDocumentFacetsQueryKey = (options: Options<ListContentDocumentFacetsData>) => createQueryKey('listContentDocumentFacets', options);
 
 /**
- * Distinct values of one grid column, keyset-paginated on the canonical
- * value. Self-excludes the selected column's own filter and applies every
- * other filter/search/scope predicate over the same base CTE as the list, so
- * a facet count and the page it opens cannot disagree.
+ * List document facet values.
  *
- * Manages document content and derived document views. These endpoints are used by document workspaces, upload flows, source viewers, revision history, and document-level diagnostics. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Returns paginated distinct values for one column, applying the other filters but excluding that column's own filter.
  */
 export const listContentDocumentFacetsOptions = (options: Options<ListContentDocumentFacetsData>) => queryOptions<ListContentDocumentFacetsResponse, DefaultError, ListContentDocumentFacetsResponse, ReturnType<typeof listContentDocumentFacetsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1737,9 +1755,10 @@ export const listContentDocumentFacetsOptions = (options: Options<ListContentDoc
 export const exportLibrarySnapshotQueryKey = (options: Options<ExportLibrarySnapshotData>) => createQueryKey('exportLibrarySnapshot', options);
 
 /**
- * Streams a library snapshot as `application/zstd` (tar.zst).
+ * Export a library snapshot.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it to export a portable library archive for backup, migration, or offline inspection.
+ * Only system administrators can download the tar.zst archive. `include`
+ * defaults to `library_data,blobs`. Source files can include hidden revisions.
  */
 export const exportLibrarySnapshotOptions = (options: Options<ExportLibrarySnapshotData>) => queryOptions<ExportLibrarySnapshotResponse, DefaultError, ExportLibrarySnapshotResponse, ReturnType<typeof exportLibrarySnapshotQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1755,9 +1774,11 @@ export const exportLibrarySnapshotOptions = (options: Options<ExportLibrarySnaps
 });
 
 /**
- * Restores a library from a tar.zst snapshot body.
+ * Import a library snapshot.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it to import a previously exported library archive into the selected library scope.
+ * Send the tar.zst archive as the request body. Only system administrators
+ * can restore a library. Import preserves text visibility and indexing state
+ * but does not resume unfinished ingest jobs.
  */
 export const importLibrarySnapshotMutation = (options?: Partial<Options<ImportLibrarySnapshotData>>): UseMutationOptions<ImportLibrarySnapshotResponse, DefaultError, Options<ImportLibrarySnapshotData>> => {
     const mutationOptions: UseMutationOptions<ImportLibrarySnapshotResponse, DefaultError, Options<ImportLibrarySnapshotData>> = {
@@ -1776,9 +1797,9 @@ export const importLibrarySnapshotMutation = (options?: Partial<Options<ImportLi
 export const listContentWebIngestRunsQueryKey = (options?: Options<ListContentWebIngestRunsData>) => createQueryKey('listContentWebIngestRuns', options);
 
 /**
- * List content web ingest runs.
+ * List web ingest runs.
  *
- * Manages web-ingest runs. These endpoints submit seed URLs, inspect crawl/materialization results, list candidate pages, and cancel active web ingestion. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Specify a library; the caller needs library read permission.
  */
 export const listContentWebIngestRunsOptions = (options?: Options<ListContentWebIngestRunsData>) => queryOptions<ListContentWebIngestRunsResponse, DefaultError, ListContentWebIngestRunsResponse, ReturnType<typeof listContentWebIngestRunsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1794,12 +1815,12 @@ export const listContentWebIngestRunsOptions = (options?: Options<ListContentWeb
 });
 
 /**
- * Create content web ingest run.
+ * Start a web ingest run.
  *
- * Manages web-ingest runs. These endpoints submit seed URLs, inspect crawl/materialization results, list candidate pages, and cancel active web ingestion. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Requires library write permission and returns a receipt when the run is accepted for processing.
  */
-export const createContentWebIngestRunMutation = (options?: Partial<Options<CreateContentWebIngestRunData>>): UseMutationOptions<CreateContentWebIngestRunResponse, DefaultError, Options<CreateContentWebIngestRunData>> => {
-    const mutationOptions: UseMutationOptions<CreateContentWebIngestRunResponse, DefaultError, Options<CreateContentWebIngestRunData>> = {
+export const createContentWebIngestRunMutation = (options?: Partial<Options<CreateContentWebIngestRunData>>): UseMutationOptions<CreateContentWebIngestRunResponse, CreateContentWebIngestRunError, Options<CreateContentWebIngestRunData>> => {
+    const mutationOptions: UseMutationOptions<CreateContentWebIngestRunResponse, CreateContentWebIngestRunError, Options<CreateContentWebIngestRunData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await Content.createContentWebIngestRun({
                 ...options,
@@ -1815,9 +1836,10 @@ export const createContentWebIngestRunMutation = (options?: Partial<Options<Crea
 export const getContentWebIngestRunQueryKey = (options: Options<GetContentWebIngestRunData>) => createQueryKey('getContentWebIngestRun', options);
 
 /**
- * Get content web ingest run.
+ * Get a web ingest run.
  *
- * Manages web-ingest runs. These endpoints submit seed URLs, inspect crawl/materialization results, list candidate pages, and cancel active web ingestion. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns the crawl settings, state, page counts and last activity.
+ * Requires read access to the library.
  */
 export const getContentWebIngestRunOptions = (options: Options<GetContentWebIngestRunData>) => queryOptions<GetContentWebIngestRunResponse, DefaultError, GetContentWebIngestRunResponse, ReturnType<typeof getContentWebIngestRunQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1833,9 +1855,9 @@ export const getContentWebIngestRunOptions = (options: Options<GetContentWebInge
 });
 
 /**
- * Cancel content web ingest run.
+ * Cancel a web ingest run.
  *
- * Manages web-ingest runs. These endpoints submit seed URLs, inspect crawl/materialization results, list candidate pages, and cancel active web ingestion. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Requires library write permission and returns a receipt when cancellation is accepted.
  */
 export const cancelContentWebIngestRunMutation = (options?: Partial<Options<CancelContentWebIngestRunData>>): UseMutationOptions<CancelContentWebIngestRunResponse, DefaultError, Options<CancelContentWebIngestRunData>> => {
     const mutationOptions: UseMutationOptions<CancelContentWebIngestRunResponse, DefaultError, Options<CancelContentWebIngestRunData>> = {
@@ -1854,9 +1876,10 @@ export const cancelContentWebIngestRunMutation = (options?: Partial<Options<Canc
 export const listContentWebIngestRunPagesQueryKey = (options: Options<ListContentWebIngestRunPagesData>) => createQueryKey('listContentWebIngestRunPages', options);
 
 /**
- * List content web ingest run pages.
+ * List pages discovered by a web ingest run.
  *
- * Manages web-ingest runs. These endpoints submit seed URLs, inspect crawl/materialization results, list candidate pages, and cancel active web ingestion. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Check each page's `candidateState` and `classificationReason` to see
+ * why it was included or skipped. Requires read access to the library.
  */
 export const listContentWebIngestRunPagesOptions = (options: Options<ListContentWebIngestRunPagesData>) => queryOptions<ListContentWebIngestRunPagesResponse, DefaultError, ListContentWebIngestRunPagesResponse, ReturnType<typeof listContentWebIngestRunPagesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1874,9 +1897,9 @@ export const listContentWebIngestRunPagesOptions = (options: Options<ListContent
 export const getHealthQueryKey = (options?: Options<GetHealthData>) => createQueryKey('getHealth', options);
 
 /**
- * Check backend liveness.
+ * Check whether the service is running.
  *
- * Reads service health, readiness, version, or release metadata. Monitoring systems and the UI shell use these endpoints before calling heavier APIs. Call it for cheap liveness checks; it does not prove that downstream stores or AI bindings are ready.
+ * Returns the service name, environment and role without probing dependencies.
  */
 export const getHealthOptions = (options?: Options<GetHealthData>) => queryOptions<GetHealthResponse, DefaultError, GetHealthResponse, ReturnType<typeof getHealthQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1894,9 +1917,10 @@ export const getHealthOptions = (options?: Options<GetHealthData>) => queryOptio
 export const getIamBootstrapQueryKey = (options?: Options<GetIamBootstrapData>) => createQueryKey('getIamBootstrap', options);
 
 /**
- * Get iam bootstrap.
+ * Get the bootstrap status.
  *
- * Manages browser authentication and bootstrap state. The web shell uses these endpoints for login, logout, session restore, first-admin setup, and access-label resolution. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Check whether the first administrator still needs to be created and
+ * whether OIDC sign-in is available. No sign-in is required.
  */
 export const getIamBootstrapOptions = (options?: Options<GetIamBootstrapData>) => queryOptions<GetIamBootstrapResponse, DefaultError, GetIamBootstrapResponse, ReturnType<typeof getIamBootstrapQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1912,9 +1936,10 @@ export const getIamBootstrapOptions = (options?: Options<GetIamBootstrapData>) =
 });
 
 /**
- * Create iam bootstrap.
+ * Set up the first administrator.
  *
- * Manages browser authentication and bootstrap state. The web shell uses these endpoints for login, logout, session restore, first-admin setup, and access-label resolution. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Setup is available only before the first administrator is configured.
+ * The `201` response starts a browser session and sets its cookie.
  */
 export const createIamBootstrapMutation = (options?: Partial<Options<CreateIamBootstrapData>>): UseMutationOptions<CreateIamBootstrapResponse, DefaultError, Options<CreateIamBootstrapData>> => {
     const mutationOptions: UseMutationOptions<CreateIamBootstrapResponse, DefaultError, Options<CreateIamBootstrapData>> = {
@@ -1933,9 +1958,10 @@ export const createIamBootstrapMutation = (options?: Partial<Options<CreateIamBo
 export const getIamContextQueryKey = (options?: Options<GetIamContextData>) => createQueryKey('getIamContext', options);
 
 /**
- * Get iam context.
+ * Resolve the browser session context.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Reports whether setup, sign-in or an authenticated session applies.
+ * Only a browser session cookie identifies the signed-in user.
  */
 export const getIamContextOptions = (options?: Options<GetIamContextData>) => queryOptions<GetIamContextResponse, DefaultError, GetIamContextResponse, ReturnType<typeof getIamContextQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1953,9 +1979,10 @@ export const getIamContextOptions = (options?: Options<GetIamContextData>) => qu
 export const getIamMeQueryKey = (options?: Options<GetIamMeData>) => createQueryKey('getIamMe', options);
 
 /**
- * Get iam me.
+ * Get the authenticated principal.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Inspect workspace memberships and effective grants. Only browser
+ * sessions include `sessionId`.
  */
 export const getIamMeOptions = (options?: Options<GetIamMeData>) => queryOptions<GetIamMeResponse, DefaultError, GetIamMeResponse, ReturnType<typeof getIamMeQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1973,9 +2000,11 @@ export const getIamMeOptions = (options?: Options<GetIamMeData>) => queryOptions
 export const completeIamOidcLoginQueryKey = (options?: Options<CompleteIamOidcLoginData>) => createQueryKey('completeIamOidcLogin', options);
 
 /**
- * Complete iam oidc login.
+ * Complete OIDC sign-in.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Use the documented parameters and request body schema to call it from the web UI, automation, or service integrations.
+ * On success, the `303` response sets a session cookie and redirects to
+ * the validated return path. On failure it redirects to `/login` with
+ * `ssoError=denied` or `ssoError=failed`.
  */
 export const completeIamOidcLoginOptions = (options?: Options<CompleteIamOidcLoginData>) => queryOptions<unknown, DefaultError, unknown, ReturnType<typeof completeIamOidcLoginQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -1993,9 +2022,10 @@ export const completeIamOidcLoginOptions = (options?: Options<CompleteIamOidcLog
 export const startIamOidcLoginQueryKey = (options?: Options<StartIamOidcLoginData>) => createQueryKey('startIamOidcLogin', options);
 
 /**
- * Start iam oidc login.
+ * Start OIDC sign-in.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Use the documented parameters and request body schema to call it from the web UI, automation, or service integrations.
+ * Pass a same-origin path in `returnTo`. The `303` response sets a
+ * short-lived cookie and redirects the browser to the identity provider.
  */
 export const startIamOidcLoginOptions = (options?: Options<StartIamOidcLoginData>) => queryOptions<unknown, DefaultError, unknown, ReturnType<typeof startIamOidcLoginQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2013,9 +2043,10 @@ export const startIamOidcLoginOptions = (options?: Options<StartIamOidcLoginData
 export const getIamPreferencesQueryKey = (options?: Options<GetIamPreferencesData>) => createQueryKey('getIamPreferences', options);
 
 /**
- * Get iam preferences.
+ * Get account preferences.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Requires a browser session. A `null` consent value means the user has
+ * not yet chosen whether to share telemetry.
  */
 export const getIamPreferencesOptions = (options?: Options<GetIamPreferencesData>) => queryOptions<GetIamPreferencesResponse, DefaultError, GetIamPreferencesResponse, ReturnType<typeof getIamPreferencesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2031,9 +2062,10 @@ export const getIamPreferencesOptions = (options?: Options<GetIamPreferencesData
 });
 
 /**
- * Update iam preferences.
+ * Update account preferences.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Saves telemetry consent for the signed-in user. A different
+ * `expectedPrincipalId` returns `409` without changing the preference.
  */
 export const updateIamPreferencesMutation = (options?: Partial<Options<UpdateIamPreferencesData>>): UseMutationOptions<UpdateIamPreferencesResponse, DefaultError, Options<UpdateIamPreferencesData>> => {
     const mutationOptions: UseMutationOptions<UpdateIamPreferencesResponse, DefaultError, Options<UpdateIamPreferencesData>> = {
@@ -2050,9 +2082,10 @@ export const updateIamPreferencesMutation = (options?: Partial<Options<UpdateIam
 };
 
 /**
- * Seed iam preferences.
+ * Set an initial telemetry preference.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * If the user has already chosen, returns that choice without replacing
+ * it. `expectedPrincipalId` must match the signed-in account.
  */
 export const seedIamPreferencesMutation = (options?: Partial<Options<SeedIamPreferencesData>>): UseMutationOptions<SeedIamPreferencesResponse, DefaultError, Options<SeedIamPreferencesData>> => {
     const mutationOptions: UseMutationOptions<SeedIamPreferencesResponse, DefaultError, Options<SeedIamPreferencesData>> = {
@@ -2073,7 +2106,8 @@ export const listServiceIdentitiesQueryKey = (options?: Options<ListServiceIdent
 /**
  * List service identities.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * System administrators with an OIDC identity can list their own
+ * service identities. Set `workspaceId` to restrict the list.
  */
 export const listServiceIdentitiesOptions = (options?: Options<ListServiceIdentitiesData>) => queryOptions<ListServiceIdentitiesResponse, DefaultError, ListServiceIdentitiesResponse, ReturnType<typeof listServiceIdentitiesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2089,9 +2123,10 @@ export const listServiceIdentitiesOptions = (options?: Options<ListServiceIdenti
 });
 
 /**
- * Create service identity.
+ * Create a service identity.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Choose `provisioningAuthority` or a `workspaceId` with direct library
+ * grants. Reuse an `idempotencyKey` only for an identical request.
  */
 export const createServiceIdentityMutation = (options?: Partial<Options<CreateServiceIdentityData>>): UseMutationOptions<CreateServiceIdentityResponse, DefaultError, Options<CreateServiceIdentityData>> => {
     const mutationOptions: UseMutationOptions<CreateServiceIdentityResponse, DefaultError, Options<CreateServiceIdentityData>> = {
@@ -2108,9 +2143,10 @@ export const createServiceIdentityMutation = (options?: Partial<Options<CreateSe
 };
 
 /**
- * Delete service identity.
+ * Delete a revoked service identity.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * Revoke the identity first or the request returns `409`. Successful
+ * deletion returns `204` without a body.
  */
 export const deleteServiceIdentityMutation = (options?: Partial<Options<DeleteServiceIdentityData>>): UseMutationOptions<DeleteServiceIdentityResponse, DefaultError, Options<DeleteServiceIdentityData>> => {
     const mutationOptions: UseMutationOptions<DeleteServiceIdentityResponse, DefaultError, Options<DeleteServiceIdentityData>> = {
@@ -2129,9 +2165,10 @@ export const deleteServiceIdentityMutation = (options?: Partial<Options<DeleteSe
 export const getServiceIdentityQueryKey = (options: Options<GetServiceIdentityData>) => createQueryKey('getServiceIdentity', options);
 
 /**
- * Get service identity.
+ * Get a service identity.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Inspect the identity's scope and direct grants. An identity owned by
+ * another user returns `404`.
  */
 export const getServiceIdentityOptions = (options: Options<GetServiceIdentityData>) => queryOptions<GetServiceIdentityResponse, DefaultError, GetServiceIdentityResponse, ReturnType<typeof getServiceIdentityQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2147,9 +2184,10 @@ export const getServiceIdentityOptions = (options: Options<GetServiceIdentityDat
 });
 
 /**
- * Patch service identity.
+ * Update a service identity.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Send the complete set of direct library grants and optionally change the
+ * label or expiry. The identity must be active and scoped to a workspace.
  */
 export const patchServiceIdentityMutation = (options?: Partial<Options<PatchServiceIdentityData>>): UseMutationOptions<PatchServiceIdentityResponse, DefaultError, Options<PatchServiceIdentityData>> => {
     const mutationOptions: UseMutationOptions<PatchServiceIdentityResponse, DefaultError, Options<PatchServiceIdentityData>> = {
@@ -2166,9 +2204,10 @@ export const patchServiceIdentityMutation = (options?: Partial<Options<PatchServ
 };
 
 /**
- * Revoke service identity.
+ * Revoke a service identity.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Revocation invalidates the credentials but leaves the identity
+ * available for inspection. Delete it separately if no longer needed.
  */
 export const revokeServiceIdentityMutation = (options?: Partial<Options<RevokeServiceIdentityData>>): UseMutationOptions<RevokeServiceIdentityResponse, DefaultError, Options<RevokeServiceIdentityData>> => {
     const mutationOptions: UseMutationOptions<RevokeServiceIdentityResponse, DefaultError, Options<RevokeServiceIdentityData>> = {
@@ -2185,9 +2224,10 @@ export const revokeServiceIdentityMutation = (options?: Partial<Options<RevokeSe
 };
 
 /**
- * Rotate service identity.
+ * Rotate a service identity credential.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Rotation invalidates the previous credential. An exact replay returns
+ * the same replacement while it remains active.
  */
 export const rotateServiceIdentityMutation = (options?: Partial<Options<RotateServiceIdentityData>>): UseMutationOptions<RotateServiceIdentityResponse, DefaultError, Options<RotateServiceIdentityData>> => {
     const mutationOptions: UseMutationOptions<RotateServiceIdentityResponse, DefaultError, Options<RotateServiceIdentityData>> = {
@@ -2204,12 +2244,12 @@ export const rotateServiceIdentityMutation = (options?: Partial<Options<RotateSe
 };
 
 /**
- * Delete iam session.
+ * End the current browser session.
  *
- * Manages browser authentication and bootstrap state. The web shell uses these endpoints for login, logout, session restore, first-admin setup, and access-label resolution. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * Revokes the session and clears its cookie. The `204` response has no body.
  */
-export const deleteIamSessionMutation = (options?: Partial<Options<DeleteIamSessionData>>): UseMutationOptions<unknown, DefaultError, Options<DeleteIamSessionData>> => {
-    const mutationOptions: UseMutationOptions<unknown, DefaultError, Options<DeleteIamSessionData>> = {
+export const deleteIamSessionMutation = (options?: Partial<Options<DeleteIamSessionData>>): UseMutationOptions<DeleteIamSessionResponse, DefaultError, Options<DeleteIamSessionData>> => {
+    const mutationOptions: UseMutationOptions<DeleteIamSessionResponse, DefaultError, Options<DeleteIamSessionData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await Iam.deleteIamSession({
                 ...options,
@@ -2225,9 +2265,10 @@ export const deleteIamSessionMutation = (options?: Partial<Options<DeleteIamSess
 export const getIamSessionQueryKey = (options?: Options<GetIamSessionData>) => createQueryKey('getIamSession', options);
 
 /**
- * Get iam session.
+ * Get the current browser session.
  *
- * Manages browser authentication and bootstrap state. The web shell uses these endpoints for login, logout, session restore, first-admin setup, and access-label resolution. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Use the browser cookie to retrieve the session ID, expiry and user.
+ * A bearer token cannot identify a browser session.
  */
 export const getIamSessionOptions = (options?: Options<GetIamSessionData>) => queryOptions<GetIamSessionResponse, DefaultError, GetIamSessionResponse, ReturnType<typeof getIamSessionQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2243,9 +2284,10 @@ export const getIamSessionOptions = (options?: Options<GetIamSessionData>) => qu
 });
 
 /**
- * Create iam session.
+ * Start a browser session.
  *
- * Manages browser authentication and bootstrap state. The web shell uses these endpoints for login, logout, session restore, first-admin setup, and access-label resolution. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * A successful password sign-in sets the session cookie. If the server
+ * returns `429`, respect `Retry-After` before trying again.
  */
 export const createIamSessionMutation = (options?: Partial<Options<CreateIamSessionData>>): UseMutationOptions<CreateIamSessionResponse, DefaultError, Options<CreateIamSessionData>> => {
     const mutationOptions: UseMutationOptions<CreateIamSessionResponse, DefaultError, Options<CreateIamSessionData>> = {
@@ -2264,9 +2306,10 @@ export const createIamSessionMutation = (options?: Partial<Options<CreateIamSess
 export const listIamTokensQueryKey = (options?: Options<ListIamTokensData>) => createQueryKey('listIamTokens', options);
 
 /**
- * List iam tokens.
+ * List API tokens.
  *
- * Manages API tokens and token lifecycle. Operators use these endpoints to mint, list, revoke, or delete bearer tokens for users, services, and MCP clients. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * System administrators can filter tokens by `workspaceId`. The list
+ * omits token secrets.
  */
 export const listIamTokensOptions = (options?: Options<ListIamTokensData>) => queryOptions<ListIamTokensResponse, DefaultError, ListIamTokensResponse, ReturnType<typeof listIamTokensQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2282,9 +2325,11 @@ export const listIamTokensOptions = (options?: Options<ListIamTokensData>) => qu
 });
 
 /**
- * Mint iam token.
+ * Mint an API token.
  *
- * Manages API tokens and token lifecycle. Operators use these endpoints to mint, list, revoke, or delete bearer tokens for users, services, and MCP clients. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Supply `workspaceId`, a nonempty label and permissions valid for
+ * the selected workspace or libraries. Only this response includes
+ * the plaintext token.
  */
 export const mintIamTokenMutation = (options?: Partial<Options<MintIamTokenData>>): UseMutationOptions<MintIamTokenResponse, DefaultError, Options<MintIamTokenData>> => {
     const mutationOptions: UseMutationOptions<MintIamTokenResponse, DefaultError, Options<MintIamTokenData>> = {
@@ -2301,9 +2346,9 @@ export const mintIamTokenMutation = (options?: Partial<Options<MintIamTokenData>
 };
 
 /**
- * Delete iam token.
+ * Delete an API token.
  *
- * Manages API tokens and token lifecycle. Operators use these endpoints to mint, list, revoke, or delete bearer tokens for users, services, and MCP clients. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * The server revokes active tokens before deleting them. A `204` has no body.
  */
 export const deleteIamTokenMutation = (options?: Partial<Options<DeleteIamTokenData>>): UseMutationOptions<DeleteIamTokenResponse, DefaultError, Options<DeleteIamTokenData>> => {
     const mutationOptions: UseMutationOptions<DeleteIamTokenResponse, DefaultError, Options<DeleteIamTokenData>> = {
@@ -2322,9 +2367,9 @@ export const deleteIamTokenMutation = (options?: Partial<Options<DeleteIamTokenD
 export const getIamTokenQueryKey = (options: Options<GetIamTokenData>) => createQueryKey('getIamToken', options);
 
 /**
- * Get iam token.
+ * Get an API token.
  *
- * Manages API tokens and token lifecycle. Operators use these endpoints to mint, list, revoke, or delete bearer tokens for users, services, and MCP clients. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns the token's metadata, scope, and grants without the plaintext secret.
  */
 export const getIamTokenOptions = (options: Options<GetIamTokenData>) => queryOptions<GetIamTokenResponse, DefaultError, GetIamTokenResponse, ReturnType<typeof getIamTokenQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2340,9 +2385,10 @@ export const getIamTokenOptions = (options: Options<GetIamTokenData>) => queryOp
 });
 
 /**
- * Patch iam token.
+ * Update an API token.
  *
- * Manages API tokens and token lifecycle. Operators use these endpoints to mint, list, revoke, or delete bearer tokens for users, services, and MCP clients. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Change the label or expiry without changing the token's permissions.
+ * Omitted fields keep their current values.
  */
 export const patchIamTokenMutation = (options?: Partial<Options<PatchIamTokenData>>): UseMutationOptions<PatchIamTokenResponse, DefaultError, Options<PatchIamTokenData>> => {
     const mutationOptions: UseMutationOptions<PatchIamTokenResponse, DefaultError, Options<PatchIamTokenData>> = {
@@ -2361,9 +2407,9 @@ export const patchIamTokenMutation = (options?: Partial<Options<PatchIamTokenDat
 export const listIamUsersQueryKey = (options?: Options<ListIamUsersData>) => createQueryKey('listIamUsers', options);
 
 /**
- * List iam users.
+ * List IAM users.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Returns every user principal with its system role. Requires a system administrator.
  */
 export const listIamUsersOptions = (options?: Options<ListIamUsersData>) => queryOptions<ListIamUsersResponse, DefaultError, ListIamUsersResponse, ReturnType<typeof listIamUsersQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2379,9 +2425,10 @@ export const listIamUsersOptions = (options?: Options<ListIamUsersData>) => quer
 });
 
 /**
- * Create iam user.
+ * Create an IAM user.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * The login must be unique after conversion to lowercase. The email
+ * address must also be unique.
  */
 export const createIamUserMutation = (options?: Partial<Options<CreateIamUserData>>): UseMutationOptions<CreateIamUserResponse, DefaultError, Options<CreateIamUserData>> => {
     const mutationOptions: UseMutationOptions<CreateIamUserResponse, DefaultError, Options<CreateIamUserData>> = {
@@ -2398,9 +2445,10 @@ export const createIamUserMutation = (options?: Partial<Options<CreateIamUserDat
 };
 
 /**
- * Delete iam user.
+ * Delete an IAM user.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * Disables the principal and revokes sessions and grants (`204`, no body).
+ * The last administrator cannot be deleted.
  */
 export const deleteIamUserMutation = (options?: Partial<Options<DeleteIamUserData>>): UseMutationOptions<DeleteIamUserResponse, DefaultError, Options<DeleteIamUserData>> => {
     const mutationOptions: UseMutationOptions<DeleteIamUserResponse, DefaultError, Options<DeleteIamUserData>> = {
@@ -2417,9 +2465,10 @@ export const deleteIamUserMutation = (options?: Partial<Options<DeleteIamUserDat
 };
 
 /**
- * Patch iam user.
+ * Change a user's system role.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Promote another user before demoting the last administrator or the
+ * update returns `409`.
  */
 export const patchIamUserMutation = (options?: Partial<Options<PatchIamUserData>>): UseMutationOptions<PatchIamUserResponse, DefaultError, Options<PatchIamUserData>> => {
     const mutationOptions: UseMutationOptions<PatchIamUserResponse, DefaultError, Options<PatchIamUserData>> = {
@@ -2438,9 +2487,10 @@ export const patchIamUserMutation = (options?: Partial<Options<PatchIamUserData>
 export const getIamUserAccessQueryKey = (options: Options<GetIamUserAccessData>) => createQueryKey('getIamUserAccess', options);
 
 /**
- * Get iam user access.
+ * Get a user's access grants.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Save the `ETag` returned with the workspace and library grants to
+ * detect changes on the next update.
  */
 export const getIamUserAccessOptions = (options: Options<GetIamUserAccessData>) => queryOptions<GetIamUserAccessResponse, DefaultError, GetIamUserAccessResponse, ReturnType<typeof getIamUserAccessQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2456,9 +2506,10 @@ export const getIamUserAccessOptions = (options: Options<GetIamUserAccessData>) 
 });
 
 /**
- * Set iam user access.
+ * Replace a user's access grants.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Submit the complete set of workspace and library grants. Send the
+ * previous `ETag` in `If-Match` to reject a stale update with `409`.
  */
 export const setIamUserAccessMutation = (options?: Partial<Options<SetIamUserAccessData>>): UseMutationOptions<SetIamUserAccessResponse, DefaultError, Options<SetIamUserAccessData>> => {
     const mutationOptions: UseMutationOptions<SetIamUserAccessResponse, DefaultError, Options<SetIamUserAccessData>> = {
@@ -2474,12 +2525,34 @@ export const setIamUserAccessMutation = (options?: Partial<Options<SetIamUserAcc
     return mutationOptions;
 };
 
+export const getIngestActivityQueryKey = (options?: Options<GetIngestActivityData>) => createQueryKey('getIngestActivity', options);
+
+/**
+ * Summarize ingest activity.
+ *
+ * Combines the current queue with jobs that reached a terminal state
+ * in the last 15 minutes, limited to libraries the caller can inspect.
+ */
+export const getIngestActivityOptions = (options?: Options<GetIngestActivityData>) => queryOptions<GetIngestActivityResponse, DefaultError, GetIngestActivityResponse, ReturnType<typeof getIngestActivityQueryKey>>({
+    queryFn: async ({ queryKey, signal }) => {
+        const { data } = await Ingest.getIngestActivity({
+            ...options,
+            ...queryKey[0],
+            signal,
+            throwOnError: true
+        });
+        return data;
+    },
+    queryKey: getIngestActivityQueryKey(options)
+});
+
 export const getIngestAttemptQueryKey = (options: Options<GetIngestAttemptData>) => createQueryKey('getIngestAttempt', options);
 
 /**
- * Get ingest attempt.
+ * Get an ingest attempt.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns the selected attempt with its parent job and current readiness,
+ * even if a later retry exists.
  */
 export const getIngestAttemptOptions = (options: Options<GetIngestAttemptData>) => queryOptions<GetIngestAttemptResponse, DefaultError, GetIngestAttemptResponse, ReturnType<typeof getIngestAttemptQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2497,9 +2570,10 @@ export const getIngestAttemptOptions = (options: Options<GetIngestAttemptData>) 
 export const listIngestStageEventsQueryKey = (options: Options<ListIngestStageEventsData>) => createQueryKey('listIngestStageEvents', options);
 
 /**
- * List ingest stage events.
+ * Inspect the stages of an ingest attempt.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * The timeline covers one attempt. Use the job's attempt history to
+ * compare retries.
  */
 export const listIngestStageEventsOptions = (options: Options<ListIngestStageEventsData>) => queryOptions<ListIngestStageEventsResponse, DefaultError, ListIngestStageEventsResponse, ReturnType<typeof listIngestStageEventsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2517,9 +2591,10 @@ export const listIngestStageEventsOptions = (options: Options<ListIngestStageEve
 export const getIngestJobQueryKey = (options: Options<GetIngestJobData>) => createQueryKey('getIngestJob', options);
 
 /**
- * Get ingest job.
+ * Get an ingest job.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * The response includes readiness, the latest attempt if one has started,
+ * and the associated operation if present.
  */
 export const getIngestJobOptions = (options: Options<GetIngestJobData>) => queryOptions<GetIngestJobResponse, DefaultError, GetIngestJobResponse, ReturnType<typeof getIngestJobQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2537,13 +2612,10 @@ export const getIngestJobOptions = (options: Options<GetIngestJobData>) => query
 export const listIngestJobAttemptsQueryKey = (options: Options<ListIngestJobAttemptsData>) => createQueryKey('listIngestJobAttempts', options);
 
 /**
- * Paginated attempt history for one job, newest first. Net-new: a job
- * previously had Get (`GET .../jobs/{jobId}`, latest attempt only) and
- * Create-via-retry (`POST .../jobs/{jobId}/attempts`), but no List — an
- * operator diagnosing a flaky ingest had no way to see the full retry
- * history in one call.
+ * List attempts for an ingest job.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Attempts appear newest first. The default page contains up to 50
+ * attempts; `limit` allows up to 500.
  */
 export const listIngestJobAttemptsOptions = (options: Options<ListIngestJobAttemptsData>) => queryOptions<ListIngestJobAttemptsResponse, DefaultError, ListIngestJobAttemptsResponse, ReturnType<typeof listIngestJobAttemptsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2561,46 +2633,43 @@ export const listIngestJobAttemptsOptions = (options: Options<ListIngestJobAttem
 export const listIngestJobAttemptsInfiniteQueryKey = (options: Options<ListIngestJobAttemptsData>): QueryKey<Options<ListIngestJobAttemptsData>> => createQueryKey('listIngestJobAttempts', options, true);
 
 /**
- * Paginated attempt history for one job, newest first. Net-new: a job
- * previously had Get (`GET .../jobs/{jobId}`, latest attempt only) and
- * Create-via-retry (`POST .../jobs/{jobId}/attempts`), but no List — an
- * operator diagnosing a flaky ingest had no way to see the full retry
- * history in one call.
+ * List attempts for an ingest job.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Attempts appear newest first. The default page contains up to 50
+ * attempts; `limit` allows up to 500.
  */
-export const listIngestJobAttemptsInfiniteOptions = (options: Options<ListIngestJobAttemptsData>) => infiniteQueryOptions<ListIngestJobAttemptsResponse, DefaultError, InfiniteData<ListIngestJobAttemptsResponse>, QueryKey<Options<ListIngestJobAttemptsData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListIngestJobAttemptsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Ingest.listIngestJobAttempts({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listIngestJobAttemptsInfiniteQueryKey(options)
-});
+export const listIngestJobAttemptsInfiniteOptions = (options: Options<ListIngestJobAttemptsData>) => {
+    const opts = infiniteQueryOptions<ListIngestJobAttemptsResponse, DefaultError, InfiniteData<ListIngestJobAttemptsResponse>, QueryKey<Options<ListIngestJobAttemptsData>>, string | Pick<QueryKey<Options<ListIngestJobAttemptsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListIngestJobAttemptsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Ingest.listIngestJobAttempts({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listIngestJobAttemptsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 export const listIngestJobsQueryKey = (options: Options<ListIngestJobsData>) => createQueryKey('listIngestJobs', options);
 
 /**
- * Paginated job history for one library, newest first.
+ * List ingest jobs for a library.
  *
- * Replaces the old flat `GET /v1/ingest/jobs?workspaceId=&libraryId=` — the
- * handler 400-ed without `libraryId` in practice, so it was already a
- * lyingly-optional query parameter. `libraryId` is now an honest required
- * path segment (memory/2026-07-17-rest-api-query-refactor-plan.md §8:
- * "RESTORED+RENAME").
+ * Jobs appear newest first. Filter by `status` and use `nextCursor`
+ * to continue through the history.
  */
 export const listIngestJobsOptions = (options: Options<ListIngestJobsData>) => queryOptions<ListIngestJobsResponse, DefaultError, ListIngestJobsResponse, ReturnType<typeof listIngestJobsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2618,46 +2687,43 @@ export const listIngestJobsOptions = (options: Options<ListIngestJobsData>) => q
 export const listIngestJobsInfiniteQueryKey = (options: Options<ListIngestJobsData>): QueryKey<Options<ListIngestJobsData>> => createQueryKey('listIngestJobs', options, true);
 
 /**
- * Paginated job history for one library, newest first.
+ * List ingest jobs for a library.
  *
- * Replaces the old flat `GET /v1/ingest/jobs?workspaceId=&libraryId=` — the
- * handler 400-ed without `libraryId` in practice, so it was already a
- * lyingly-optional query parameter. `libraryId` is now an honest required
- * path segment (memory/2026-07-17-rest-api-query-refactor-plan.md §8:
- * "RESTORED+RENAME").
+ * Jobs appear newest first. Filter by `status` and use `nextCursor`
+ * to continue through the history.
  */
-export const listIngestJobsInfiniteOptions = (options: Options<ListIngestJobsData>) => infiniteQueryOptions<ListIngestJobsResponse, DefaultError, InfiniteData<ListIngestJobsResponse>, QueryKey<Options<ListIngestJobsData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListIngestJobsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Ingest.listIngestJobs({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listIngestJobsInfiniteQueryKey(options)
-});
+export const listIngestJobsInfiniteOptions = (options: Options<ListIngestJobsData>) => {
+    const opts = infiniteQueryOptions<ListIngestJobsResponse, DefaultError, InfiniteData<ListIngestJobsResponse>, QueryKey<Options<ListIngestJobsData>>, string | Pick<QueryKey<Options<ListIngestJobsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListIngestJobsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Ingest.listIngestJobs({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listIngestJobsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 export const listIngestQueueQueryKey = (options?: Options<ListIngestQueueData>) => createQueryKey('listIngestQueue', options);
 
 /**
- * Relocated from `GET /v1/ops/ingest-queue` (see the module-level comment
- * above). Stays `pub` (not `pub(crate)`) because the still-`ops`-scoped
- * queue mutation handlers (`move`/`retry`/`pause`/`resume`/`cancel`/`bulk`,
- * a sibling module) call back into this function to return the refreshed
- * queue after mutating.
+ * List active ingest jobs.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Filter by workspace or library. Counts of running, queued and paused
+ * jobs include only libraries visible to the caller.
  */
 export const listIngestQueueOptions = (options?: Options<ListIngestQueueData>) => queryOptions<ListIngestQueueResponse, DefaultError, ListIngestQueueResponse, ReturnType<typeof listIngestQueueQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2675,9 +2741,10 @@ export const listIngestQueueOptions = (options?: Options<ListIngestQueueData>) =
 export const getKnowledgeContextBundleQueryKey = (options: Options<GetKnowledgeContextBundleData>) => createQueryKey('getKnowledgeContextBundle', options);
 
 /**
- * Get knowledge context bundle.
+ * Inspect a query's context bundle.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns retrieval traces and references to the selected chunks,
+ * entities, relations and evidence.
  */
 export const getKnowledgeContextBundleOptions = (options: Options<GetKnowledgeContextBundleData>) => queryOptions<GetKnowledgeContextBundleResponse, DefaultError, GetKnowledgeContextBundleResponse, ReturnType<typeof getKnowledgeContextBundleQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2695,9 +2762,10 @@ export const getKnowledgeContextBundleOptions = (options: Options<GetKnowledgeCo
 export const listKnowledgeContextBundlesQueryKey = (options: Options<ListKnowledgeContextBundlesData>) => createQueryKey('listKnowledgeContextBundles', options);
 
 /**
- * List knowledge context bundles.
+ * List saved context bundles for a library.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Each page includes the total number of bundles. Use a bundle ID to
+ * inspect the retrieval traces and the sources selected for that query.
  */
 export const listKnowledgeContextBundlesOptions = (options: Options<ListKnowledgeContextBundlesData>) => queryOptions<ListKnowledgeContextBundlesResponse, DefaultError, ListKnowledgeContextBundlesResponse, ReturnType<typeof listKnowledgeContextBundlesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2715,38 +2783,43 @@ export const listKnowledgeContextBundlesOptions = (options: Options<ListKnowledg
 export const listKnowledgeContextBundlesInfiniteQueryKey = (options: Options<ListKnowledgeContextBundlesData>): QueryKey<Options<ListKnowledgeContextBundlesData>> => createQueryKey('listKnowledgeContextBundles', options, true);
 
 /**
- * List knowledge context bundles.
+ * List saved context bundles for a library.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Each page includes the total number of bundles. Use a bundle ID to
+ * inspect the retrieval traces and the sources selected for that query.
  */
-export const listKnowledgeContextBundlesInfiniteOptions = (options: Options<ListKnowledgeContextBundlesData>) => infiniteQueryOptions<ListKnowledgeContextBundlesResponse, DefaultError, InfiniteData<ListKnowledgeContextBundlesResponse>, QueryKey<Options<ListKnowledgeContextBundlesData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListKnowledgeContextBundlesData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Knowledge.listKnowledgeContextBundles({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listKnowledgeContextBundlesInfiniteQueryKey(options)
-});
+export const listKnowledgeContextBundlesInfiniteOptions = (options: Options<ListKnowledgeContextBundlesData>) => {
+    const opts = infiniteQueryOptions<ListKnowledgeContextBundlesResponse, DefaultError, InfiniteData<ListKnowledgeContextBundlesResponse>, QueryKey<Options<ListKnowledgeContextBundlesData>>, string | Pick<QueryKey<Options<ListKnowledgeContextBundlesData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListKnowledgeContextBundlesData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Knowledge.listKnowledgeContextBundles({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listKnowledgeContextBundlesInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 export const getKnowledgeEntityQueryKey = (options: Options<GetKnowledgeEntityData>) => createQueryKey('getKnowledgeEntity', options);
 
 /**
- * Get knowledge entity.
+ * Inspect a graph entity.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns the passages that mention the entity, supporting evidence
+ * and the technical facts linked to it.
  */
 export const getKnowledgeEntityOptions = (options: Options<GetKnowledgeEntityData>) => queryOptions<GetKnowledgeEntityResponse, DefaultError, GetKnowledgeEntityResponse, ReturnType<typeof getKnowledgeEntityQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2764,18 +2837,10 @@ export const getKnowledgeEntityOptions = (options: Options<GetKnowledgeEntityDat
 export const listKnowledgeLibraryGenerationsQueryKey = (options: Options<ListKnowledgeLibraryGenerationsData>) => createQueryKey('listKnowledgeLibraryGenerations', options);
 
 /**
- * Paginated history of graph-generation/build runs for the library,
- * distinct from the single `latestGeneration` field on `/summary`.
+ * Get the current library generation.
  *
- * The derivation this wraps (`derive_library_generation_rows`) currently
- * synthesizes at most one row — the library's *current* readable
- * generation state — because there is no build-history table with a
- * writer in the ingest/graph pipeline yet. This endpoint is the correct,
- * honest read surface for that state today; `nextCursor` is always
- * `null` because there is never more than one page. Real multi-row build
- * history (timings, degraded passes over time) requires a schema change
- * plus a pipeline write-path and is out of scope for this read-surface
- * restoration.
+ * The list contains at most one entry, derived from text, vector and
+ * graph readiness. It is empty if none of the three is ready.
  */
 export const listKnowledgeLibraryGenerationsOptions = (options: Options<ListKnowledgeLibraryGenerationsData>) => queryOptions<ListKnowledgeLibraryGenerationsResponse, DefaultError, ListKnowledgeLibraryGenerationsResponse, ReturnType<typeof listKnowledgeLibraryGenerationsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2791,9 +2856,10 @@ export const listKnowledgeLibraryGenerationsOptions = (options: Options<ListKnow
 });
 
 /**
- * Create knowledge graph preparation.
+ * Prepare the published graph for download.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * A `202` means preparation is in progress. A `200` returns a terminal
+ * status, which may indicate failure or expiry rather than a ready graph.
  */
 export const createKnowledgeGraphPreparationMutation = (options?: Partial<Options<CreateKnowledgeGraphPreparationData>>): UseMutationOptions<CreateKnowledgeGraphPreparationResponse, DefaultError, Options<CreateKnowledgeGraphPreparationData>> => {
     const mutationOptions: UseMutationOptions<CreateKnowledgeGraphPreparationResponse, DefaultError, Options<CreateKnowledgeGraphPreparationData>> = {
@@ -2812,9 +2878,10 @@ export const createKnowledgeGraphPreparationMutation = (options?: Partial<Option
 export const getKnowledgeGraphPreparationQueryKey = (options: Options<GetKnowledgeGraphPreparationData>) => createQueryKey('getKnowledgeGraphPreparation', options);
 
 /**
- * Get knowledge graph preparation.
+ * Check graph preparation status.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Use `retryAfterMs` to schedule the next check. When `status` is `ready`,
+ * download the result before `expiresAt`.
  */
 export const getKnowledgeGraphPreparationOptions = (options: Options<GetKnowledgeGraphPreparationData>) => queryOptions<GetKnowledgeGraphPreparationResponse, DefaultError, GetKnowledgeGraphPreparationResponse, ReturnType<typeof getKnowledgeGraphPreparationQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2832,9 +2899,10 @@ export const getKnowledgeGraphPreparationOptions = (options: Options<GetKnowledg
 export const getKnowledgeGraphPreparationResultQueryKey = (options: Options<GetKnowledgeGraphPreparationResultData>) => createQueryKey('getKnowledgeGraphPreparationResult', options);
 
 /**
- * Get knowledge graph preparation result.
+ * Download the prepared graph as NDJSON.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * A `409` means the result is not ready or a newer graph has replaced it.
+ * Request a new preparation if the result has expired (`410`).
  */
 export const getKnowledgeGraphPreparationResultOptions = (options: Options<GetKnowledgeGraphPreparationResultData>) => queryOptions<GetKnowledgeGraphPreparationResultResponse, DefaultError, GetKnowledgeGraphPreparationResultResponse, ReturnType<typeof getKnowledgeGraphPreparationResultQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2852,9 +2920,10 @@ export const getKnowledgeGraphPreparationResultOptions = (options: Options<GetKn
 export const getKnowledgeGraphReextractProgressQueryKey = (options: Options<GetKnowledgeGraphReextractProgressData>) => createQueryKey('getKnowledgeGraphReextractProgress', options);
 
 /**
- * Get knowledge graph reextract progress.
+ * Check graph extraction progress.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Compare readable documents with current, incomplete and missing
+ * extractions. Queue counts distinguish waiting, leased and paused jobs.
  */
 export const getKnowledgeGraphReextractProgressOptions = (options: Options<GetKnowledgeGraphReextractProgressData>) => queryOptions<GetKnowledgeGraphReextractProgressResponse, DefaultError, GetKnowledgeGraphReextractProgressResponse, ReturnType<typeof getKnowledgeGraphReextractProgressQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2870,9 +2939,10 @@ export const getKnowledgeGraphReextractProgressOptions = (options: Options<GetKn
 });
 
 /**
- * Enqueue knowledge graph reextract batch.
+ * Queue a batch of graph extractions.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Set `includeNeverExtracted` to `false` to skip documents with no prior
+ * extraction. Check `enqueued`, `skippedLiveJobs` and `failures` for the outcome.
  */
 export const enqueueKnowledgeGraphReextractBatchMutation = (options?: Partial<Options<EnqueueKnowledgeGraphReextractBatchData>>): UseMutationOptions<EnqueueKnowledgeGraphReextractBatchResponse, DefaultError, Options<EnqueueKnowledgeGraphReextractBatchData>> => {
     const mutationOptions: UseMutationOptions<EnqueueKnowledgeGraphReextractBatchResponse, DefaultError, Options<EnqueueKnowledgeGraphReextractBatchData>> = {
@@ -2891,11 +2961,10 @@ export const enqueueKnowledgeGraphReextractBatchMutation = (options?: Partial<Op
 export const listKnowledgeRelationsQueryKey = (options: Options<ListKnowledgeRelationsData>) => createQueryKey('listKnowledgeRelations', options);
 
 /**
- * Paginated parent collection for the restored relation item read below.
- * Slim rows only (no per-relation evidence expansion) — callers that need
- * the full detail follow up with `GET .../relations/{relationId}`.
+ * List relations in the library graph.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * The page omits supporting evidence. Request a relation by ID to see
+ * the facts and sources behind it.
  */
 export const listKnowledgeRelationsOptions = (options: Options<ListKnowledgeRelationsData>) => queryOptions<ListKnowledgeRelationsResponse, DefaultError, ListKnowledgeRelationsResponse, ReturnType<typeof listKnowledgeRelationsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2913,40 +2982,43 @@ export const listKnowledgeRelationsOptions = (options: Options<ListKnowledgeRela
 export const listKnowledgeRelationsInfiniteQueryKey = (options: Options<ListKnowledgeRelationsData>): QueryKey<Options<ListKnowledgeRelationsData>> => createQueryKey('listKnowledgeRelations', options, true);
 
 /**
- * Paginated parent collection for the restored relation item read below.
- * Slim rows only (no per-relation evidence expansion) — callers that need
- * the full detail follow up with `GET .../relations/{relationId}`.
+ * List relations in the library graph.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * The page omits supporting evidence. Request a relation by ID to see
+ * the facts and sources behind it.
  */
-export const listKnowledgeRelationsInfiniteOptions = (options: Options<ListKnowledgeRelationsData>) => infiniteQueryOptions<ListKnowledgeRelationsResponse, DefaultError, InfiniteData<ListKnowledgeRelationsResponse>, QueryKey<Options<ListKnowledgeRelationsData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListKnowledgeRelationsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Knowledge.listKnowledgeRelations({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listKnowledgeRelationsInfiniteQueryKey(options)
-});
+export const listKnowledgeRelationsInfiniteOptions = (options: Options<ListKnowledgeRelationsData>) => {
+    const opts = infiniteQueryOptions<ListKnowledgeRelationsResponse, DefaultError, InfiniteData<ListKnowledgeRelationsResponse>, QueryKey<Options<ListKnowledgeRelationsData>>, string | Pick<QueryKey<Options<ListKnowledgeRelationsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListKnowledgeRelationsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Knowledge.listKnowledgeRelations({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listKnowledgeRelationsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 export const getKnowledgeRelationQueryKey = (options: Options<GetKnowledgeRelationData>) => createQueryKey('getKnowledgeRelation', options);
 
 /**
- * Get knowledge relation.
+ * Inspect a graph relation.
  *
- * Reads the knowledge model derived from ingested documents. These endpoints power graph workbench views, document memory search, context-bundle inspection, and entity/relation drill-downs. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns the relation, the technical facts that support it and a
+ * summary of the source evidence.
  */
 export const getKnowledgeRelationOptions = (options: Options<GetKnowledgeRelationData>) => queryOptions<GetKnowledgeRelationResponse, DefaultError, GetKnowledgeRelationResponse, ReturnType<typeof getKnowledgeRelationQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2962,9 +3034,10 @@ export const getKnowledgeRelationOptions = (options: Options<GetKnowledgeRelatio
 });
 
 /**
- * Search knowledge library.
+ * Search documents and graph facts in a library.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it when the caller has a query and needs ranked candidates before reading or drilling into a specific resource.
+ * Set `limit` for document hits and `chunkHitLimitPerDocument` for
+ * matching passages. Retry the search if the sources change during the request.
  */
 export const searchKnowledgeLibraryMutation = (options?: Partial<Options<SearchKnowledgeLibraryData>>): UseMutationOptions<SearchKnowledgeLibraryResponse, DefaultError, Options<SearchKnowledgeLibraryData>> => {
     const mutationOptions: UseMutationOptions<SearchKnowledgeLibraryResponse, DefaultError, Options<SearchKnowledgeLibraryData>> = {
@@ -2983,9 +3056,10 @@ export const searchKnowledgeLibraryMutation = (options?: Partial<Options<SearchK
 export const getKnowledgeLibrarySummaryQueryKey = (options: Options<GetKnowledgeLibrarySummaryData>) => createQueryKey('getKnowledgeLibrarySummary', options);
 
 /**
- * Get knowledge library summary.
+ * Check document and graph coverage.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Check `graphStatus` before using the stored node and edge counts.
+ * The summary also reports document counts by status and the latest generation.
  */
 export const getKnowledgeLibrarySummaryOptions = (options: Options<GetKnowledgeLibrarySummaryData>) => queryOptions<GetKnowledgeLibrarySummaryResponse, DefaultError, GetKnowledgeLibrarySummaryResponse, ReturnType<typeof getKnowledgeLibrarySummaryQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3001,9 +3075,9 @@ export const getKnowledgeLibrarySummaryOptions = (options: Options<GetKnowledgeL
 });
 
 /**
- * Execute answer-surface MCP JSON-RPC.
+ * Call MCP tools for library questions.
  *
- * Main JSON-RPC endpoint for external MCP clients and other agent runtimes. It implements MCP Streamable HTTP 2025-11-25: every well-formed initialize request negotiates to the required protocol version, and every subsequent request must send the exact negotiated `Mcp-Protocol-Version` header. It supports MCP initialization, tool listing, and tool invocation over the answer surface. Tools on this surface are read-oriented and designed for agentic question answering: catalog discovery, document search/read, graph inspection, runtime trace lookup, and `grounded_answer`. For user-facing answers, clients should let the agent choose tools from the listed schemas. Do not mechanically wrap every user message as a `grounded_answer` call; composite questions often need several document, graph, runtime, and grounded-answer probes before final synthesis.
+ * Start with `initialize` over MCP Streamable HTTP. On subsequent requests send the returned `Mcp-Session-Id` and `Mcp-Protocol-Version: 2025-11-25`.
  */
 export const postMcpRequestMutation = (options?: Partial<Options<PostMcpRequestData>>): UseMutationOptions<unknown, DefaultError, Options<PostMcpRequestData>> => {
     const mutationOptions: UseMutationOptions<unknown, DefaultError, Options<PostMcpRequestData>> = {
@@ -3022,9 +3096,9 @@ export const postMcpRequestMutation = (options?: Partial<Options<PostMcpRequestD
 export const getMcpCapabilitiesQueryKey = (options?: Options<GetMcpCapabilitiesData>) => createQueryKey('getMcpCapabilities', options);
 
 /**
- * List answer MCP capabilities for the caller.
+ * List MCP tools for answering questions.
  *
- * Returns the answer-surface MCP tools visible to the authenticated principal. External MCP clients and the UI assistant setup flow can use this endpoint to discover whether the token can see workspaces, libraries, documents, graph tools, runtime tools, and `grounded_answer`. The response is authorization-scoped: workspace and library counts reflect only what the token can access, and the tool list omits tools disallowed for the token kind or policy.
+ * Check which tools the caller can use, including `grounded_answer`. Workspace and library counts reflect the caller's access.
  */
 export const getMcpCapabilitiesOptions = (options?: Options<GetMcpCapabilitiesData>) => queryOptions<GetMcpCapabilitiesResponse, DefaultError, GetMcpCapabilitiesResponse, ReturnType<typeof getMcpCapabilitiesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3040,9 +3114,9 @@ export const getMcpCapabilitiesOptions = (options?: Options<GetMcpCapabilitiesDa
 });
 
 /**
- * Execute diagnostics MCP JSON-RPC.
+ * Call MCP diagnostic tools.
  *
- * JSON-RPC endpoint for operational MCP clients using the same MCP Streamable HTTP 2025-11-25 lifecycle as the answer surface. Every well-formed initialize request negotiates to the required protocol version, and every subsequent request must send the exact negotiated `Mcp-Protocol-Version` header. This surface is intended for debugging and automation that needs runtime state or traces, not for ordinary library question answering. Use `/v1/mcp/diagnostics/capabilities` first to check which diagnostic tools the token may call. Keep this surface separate from answer agents when a token should not expose operational inspection tools to normal chat flows.
+ * Use `initialize` on this endpoint before inspecting runtime state or traces. Send the returned `Mcp-Session-Id` and `Mcp-Protocol-Version: 2025-11-25` on subsequent requests.
  */
 export const postMcpDiagnosticsRequestMutation = (options?: Partial<Options<PostMcpDiagnosticsRequestData>>): UseMutationOptions<unknown, DefaultError, Options<PostMcpDiagnosticsRequestData>> => {
     const mutationOptions: UseMutationOptions<unknown, DefaultError, Options<PostMcpDiagnosticsRequestData>> = {
@@ -3061,9 +3135,9 @@ export const postMcpDiagnosticsRequestMutation = (options?: Partial<Options<Post
 export const getMcpDiagnosticsCapabilitiesQueryKey = (options?: Options<GetMcpDiagnosticsCapabilitiesData>) => createQueryKey('getMcpDiagnosticsCapabilities', options);
 
 /**
- * List diagnostics MCP capabilities for the caller.
+ * List MCP diagnostic tools.
  *
- * Returns the diagnostics MCP tool surface visible to the authenticated principal. Use this before wiring operational agents that inspect runtime state, traces, or backend diagnostics rather than answering library-content questions. The diagnostics surface is separate from `/v1/mcp` so tokens can expose operational tools without expanding the normal answer surface.
+ * Returns the tools the caller can use at `/v1/mcp/diagnostics` to inspect runtime state and traces.
  */
 export const getMcpDiagnosticsCapabilitiesOptions = (options?: Options<GetMcpDiagnosticsCapabilitiesData>) => queryOptions<GetMcpDiagnosticsCapabilitiesResponse, DefaultError, GetMcpDiagnosticsCapabilitiesResponse, ReturnType<typeof getMcpDiagnosticsCapabilitiesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3081,9 +3155,9 @@ export const getMcpDiagnosticsCapabilitiesOptions = (options?: Options<GetMcpDia
 export const getOpenApiContractQueryKey = (options?: Options<GetOpenApiContractData>) => createQueryKey('getOpenApiContract', options);
 
 /**
- * Download the OpenAPI contract.
+ * Download the public OpenAPI contract.
  *
- * Returns the generated OpenAPI 3.1 contract served by the running backend. Swagger UI and API clients use it as the HTTP contract source. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * The YAML uses the configured public API origin or `/` for same-origin requests.
  */
 export const getOpenApiContractOptions = (options?: Options<GetOpenApiContractData>) => queryOptions<GetOpenApiContractResponse, DefaultError, GetOpenApiContractResponse, ReturnType<typeof getOpenApiContractQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3099,9 +3173,10 @@ export const getOpenApiContractOptions = (options?: Options<GetOpenApiContractDa
 });
 
 /**
- * Bulk ingest queue action.
+ * Apply one queue action to multiple jobs.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Inspect `results` for each job: a successful response can include
+ * skipped or failed actions alongside applied changes.
  */
 export const bulkIngestQueueActionMutation = (options?: Partial<Options<BulkIngestQueueActionData>>): UseMutationOptions<BulkIngestQueueActionResponse2, DefaultError, Options<BulkIngestQueueActionData>> => {
     const mutationOptions: UseMutationOptions<BulkIngestQueueActionResponse2, DefaultError, Options<BulkIngestQueueActionData>> = {
@@ -3118,9 +3193,10 @@ export const bulkIngestQueueActionMutation = (options?: Partial<Options<BulkInge
 };
 
 /**
- * Cancel ingest queue job.
+ * Cancel an active ingest job.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * The response contains the refreshed queue. Jobs that have already
+ * reached a terminal state cannot be canceled.
  */
 export const cancelIngestQueueJobMutation = (options?: Partial<Options<CancelIngestQueueJobData>>): UseMutationOptions<CancelIngestQueueJobResponse, DefaultError, Options<CancelIngestQueueJobData>> => {
     const mutationOptions: UseMutationOptions<CancelIngestQueueJobResponse, DefaultError, Options<CancelIngestQueueJobData>> = {
@@ -3137,9 +3213,10 @@ export const cancelIngestQueueJobMutation = (options?: Partial<Options<CancelIng
 };
 
 /**
- * Execute ingest queue job.
+ * Run a specific queued job.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Returns only this job and its latest attempt. Requires library write
+ * access, not queue read access. A worker cannot claim a leased job again.
  */
 export const executeIngestQueueJobMutation = (options?: Partial<Options<ExecuteIngestQueueJobData>>): UseMutationOptions<ExecuteIngestQueueJobResponse, DefaultError, Options<ExecuteIngestQueueJobData>> => {
     const mutationOptions: UseMutationOptions<ExecuteIngestQueueJobResponse, DefaultError, Options<ExecuteIngestQueueJobData>> = {
@@ -3156,9 +3233,10 @@ export const executeIngestQueueJobMutation = (options?: Partial<Options<ExecuteI
 };
 
 /**
- * Move ingest queue job.
+ * Reorder a queued or paused job.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Move the job one position `up` or `down`, or send it to the `top`
+ * or `bottom` of the queue.
  */
 export const moveIngestQueueJobMutation = (options?: Partial<Options<MoveIngestQueueJobData>>): UseMutationOptions<MoveIngestQueueJobResponse, DefaultError, Options<MoveIngestQueueJobData>> => {
     const mutationOptions: UseMutationOptions<MoveIngestQueueJobResponse, DefaultError, Options<MoveIngestQueueJobData>> = {
@@ -3175,9 +3253,10 @@ export const moveIngestQueueJobMutation = (options?: Partial<Options<MoveIngestQ
 };
 
 /**
- * Pause ingest queue job.
+ * Pause an ingest job.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Only queued or running jobs can be paused. The response includes the
+ * refreshed queue.
  */
 export const pauseIngestQueueJobMutation = (options?: Partial<Options<PauseIngestQueueJobData>>): UseMutationOptions<PauseIngestQueueJobResponse, DefaultError, Options<PauseIngestQueueJobData>> => {
     const mutationOptions: UseMutationOptions<PauseIngestQueueJobResponse, DefaultError, Options<PauseIngestQueueJobData>> = {
@@ -3194,9 +3273,10 @@ export const pauseIngestQueueJobMutation = (options?: Partial<Options<PauseInges
 };
 
 /**
- * Resume ingest queue job.
+ * Resume a paused ingest job.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Returns the job to the queue for a worker to pick up. It does not
+ * wait for processing to finish.
  */
 export const resumeIngestQueueJobMutation = (options?: Partial<Options<ResumeIngestQueueJobData>>): UseMutationOptions<ResumeIngestQueueJobResponse, DefaultError, Options<ResumeIngestQueueJobData>> => {
     const mutationOptions: UseMutationOptions<ResumeIngestQueueJobResponse, DefaultError, Options<ResumeIngestQueueJobData>> = {
@@ -3213,9 +3293,10 @@ export const resumeIngestQueueJobMutation = (options?: Partial<Options<ResumeIng
 };
 
 /**
- * Retry ingest queue job.
+ * Requeue an ingest job.
  *
- * Reads or controls ingest runtime state. Operators use these endpoints to inspect queued work, attempts, stage events, and document-processing failures. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * A queued or paused job can be retried. A leased job must have a stale
+ * lease before it can return to the queue.
  */
 export const retryIngestQueueJobMutation = (options?: Partial<Options<RetryIngestQueueJobData>>): UseMutationOptions<RetryIngestQueueJobResponse, DefaultError, Options<RetryIngestQueueJobData>> => {
     const mutationOptions: UseMutationOptions<RetryIngestQueueJobResponse, DefaultError, Options<RetryIngestQueueJobData>> = {
@@ -3234,9 +3315,10 @@ export const retryIngestQueueJobMutation = (options?: Partial<Options<RetryInges
 export const getLibraryStateQueryKey = (options: Options<GetLibraryStateData>) => createQueryKey('getLibraryState', options);
 
 /**
- * Get library state.
+ * Inspect library readiness.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns the library state, knowledge generations and warnings that
+ * explain which parts of the library are available.
  */
 export const getLibraryStateOptions = (options: Options<GetLibraryStateData>) => queryOptions<GetLibraryStateResponse, DefaultError, GetLibraryStateResponse, ReturnType<typeof getLibraryStateQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3254,9 +3336,10 @@ export const getLibraryStateOptions = (options: Options<GetLibraryStateData>) =>
 export const getLibraryDashboardQueryKey = (options: Options<GetLibraryDashboardData>) => createQueryKey('getLibraryDashboard', options);
 
 /**
- * Get library dashboard.
+ * Get the library dashboard.
  *
- * Manages catalog libraries and their policies. Libraries own documents, knowledge graph data, assistant sessions, ingest settings, and query readiness. Call it to hydrate dashboards with one server-computed view instead of issuing many smaller requests.
+ * Returns document status counts, graph coverage, recent documents,
+ * web import summaries and items that need attention.
  */
 export const getLibraryDashboardOptions = (options: Options<GetLibraryDashboardData>) => queryOptions<GetLibraryDashboardResponse, DefaultError, GetLibraryDashboardResponse, ReturnType<typeof getLibraryDashboardQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3274,9 +3357,10 @@ export const getLibraryDashboardOptions = (options: Options<GetLibraryDashboardD
 export const getAsyncOperationQueryKey = (options: Options<GetAsyncOperationData>) => createQueryKey('getAsyncOperation', options);
 
 /**
- * Get async operation.
+ * Get the status of an asynchronous operation.
  *
- * Executes an IronRAG HTTP API operation. The endpoint is bearer-authenticated unless explicitly documented otherwise and returns JSON shaped by the OpenAPI schema. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * For a batch, check the parent status. Child counts only cover work
+ * admitted so far and can change while the batch is running.
  */
 export const getAsyncOperationOptions = (options: Options<GetAsyncOperationData>) => queryOptions<GetAsyncOperationResponse, DefaultError, GetAsyncOperationResponse, ReturnType<typeof getAsyncOperationQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3294,9 +3378,9 @@ export const getAsyncOperationOptions = (options: Options<GetAsyncOperationData>
 export const listProvisionedKeysQueryKey = (options?: Options<ListProvisionedKeysData>) => createQueryKey('listProvisionedKeys', options);
 
 /**
- * List provisioned keys.
+ * List provisioned service identities.
  *
- * Lists direct child identities. A workspace filter is accepted only for an active workspace immutably owned by the caller.
+ * Only direct children of the calling identity appear. The workspace filter requires an active workspace owned by that identity.
  */
 export const listProvisionedKeysOptions = (options?: Options<ListProvisionedKeysData>) => queryOptions<ListProvisionedKeysResponse, DefaultError, ListProvisionedKeysResponse, ReturnType<typeof listProvisionedKeysQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3312,9 +3396,9 @@ export const listProvisionedKeysOptions = (options?: Options<ListProvisionedKeys
 });
 
 /**
- * Create provisioned key.
+ * Issue a key for a library.
  *
- * Mints a library-scoped child credential only for active resources immutably owned by the caller. The child expiry cannot exceed the active parent identity expiry.
+ * The provisioning identity must own the active library and its workspace. The key cannot outlive its parent identity.
  */
 export const createProvisionedKeyMutation = (options?: Partial<Options<CreateProvisionedKeyData>>): UseMutationOptions<CreateProvisionedKeyResponse, DefaultError, Options<CreateProvisionedKeyData>> => {
     const mutationOptions: UseMutationOptions<CreateProvisionedKeyResponse, DefaultError, Options<CreateProvisionedKeyData>> = {
@@ -3331,9 +3415,9 @@ export const createProvisionedKeyMutation = (options?: Partial<Options<CreatePro
 };
 
 /**
- * Revoke provisioned key.
+ * Revoke a provisioned key.
  *
- * Revokes a direct child identity while transactionally rechecking the active parent provisioning authority.
+ * Only the active parent provisioning identity can revoke a direct child's credential.
  */
 export const revokeProvisionedKeyMutation = (options?: Partial<Options<RevokeProvisionedKeyData>>): UseMutationOptions<RevokeProvisionedKeyResponse, DefaultError, Options<RevokeProvisionedKeyData>> => {
     const mutationOptions: UseMutationOptions<RevokeProvisionedKeyResponse, DefaultError, Options<RevokeProvisionedKeyData>> = {
@@ -3352,9 +3436,9 @@ export const revokeProvisionedKeyMutation = (options?: Partial<Options<RevokePro
 export const getProvisioningDeletionOperationQueryKey = (options: Options<GetProvisioningDeletionOperationData>) => createQueryKey('getProvisioningDeletionOperation', options);
 
 /**
- * Get provisioning deletion operation.
+ * Check a provisioning deletion.
  *
- * Returns a deletion operation only to the provisioning identity that requested it.
+ * Only the provisioning identity that requested deletion can read its status.
  */
 export const getProvisioningDeletionOperationOptions = (options: Options<GetProvisioningDeletionOperationData>) => queryOptions<GetProvisioningDeletionOperationResponse, DefaultError, GetProvisioningDeletionOperationResponse, ReturnType<typeof getProvisioningDeletionOperationQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3370,9 +3454,9 @@ export const getProvisioningDeletionOperationOptions = (options: Options<GetProv
 });
 
 /**
- * Create provisioned workspace.
+ * Create or reuse a workspace.
  *
- * Creates a workspace owned by the calling provisioning identity. An existing slug is adopted only when its immutable provisioning owner and active lifecycle match.
+ * An existing slug returns `200` only for an active workspace owned by the calling provisioning identity. A new workspace returns `201`.
  */
 export const createProvisionedWorkspaceMutation = (options?: Partial<Options<CreateProvisionedWorkspaceData>>): UseMutationOptions<CreateProvisionedWorkspaceResponse, DefaultError, Options<CreateProvisionedWorkspaceData>> => {
     const mutationOptions: UseMutationOptions<CreateProvisionedWorkspaceResponse, DefaultError, Options<CreateProvisionedWorkspaceData>> = {
@@ -3389,9 +3473,9 @@ export const createProvisionedWorkspaceMutation = (options?: Partial<Options<Cre
 };
 
 /**
- * Delete provisioned workspace.
+ * Schedule deletion of a workspace and its libraries.
  *
- * Admits deletion only for an active workspace and all of its library children whose immutable provisioning owner is the caller. Workspace grants do not establish ownership.
+ * The provisioning identity must own the active workspace and every library in it. Workspace grants alone do not confer ownership.
  */
 export const deleteProvisionedWorkspaceMutation = (options?: Partial<Options<DeleteProvisionedWorkspaceData>>): UseMutationOptions<DeleteProvisionedWorkspaceResponse, DefaultError, Options<DeleteProvisionedWorkspaceData>> => {
     const mutationOptions: UseMutationOptions<DeleteProvisionedWorkspaceResponse, DefaultError, Options<DeleteProvisionedWorkspaceData>> = {
@@ -3408,9 +3492,9 @@ export const deleteProvisionedWorkspaceMutation = (options?: Partial<Options<Del
 };
 
 /**
- * Create provisioned library.
+ * Create or reuse a library.
  *
- * Creates a library under an active workspace owned by the calling provisioning identity. Adoption requires immutable ownership of both resources and no deletion in progress.
+ * The provisioning identity must own the active workspace. Reusing an existing library also requires ownership of that library and no pending deletion.
  */
 export const createProvisionedLibraryMutation = (options?: Partial<Options<CreateProvisionedLibraryData>>): UseMutationOptions<CreateProvisionedLibraryResponse, DefaultError, Options<CreateProvisionedLibraryData>> => {
     const mutationOptions: UseMutationOptions<CreateProvisionedLibraryResponse, DefaultError, Options<CreateProvisionedLibraryData>> = {
@@ -3427,9 +3511,9 @@ export const createProvisionedLibraryMutation = (options?: Partial<Options<Creat
 };
 
 /**
- * Delete provisioned library.
+ * Schedule deletion of a library.
  *
- * Admits deletion only when the active workspace and active library have the calling provisioning identity as their immutable owner.
+ * Both the workspace and the library must be active and owned by the calling provisioning identity. Check the returned operation for completion.
  */
 export const deleteProvisionedLibraryMutation = (options?: Partial<Options<DeleteProvisionedLibraryData>>): UseMutationOptions<DeleteProvisionedLibraryResponse, DefaultError, Options<DeleteProvisionedLibraryData>> => {
     const mutationOptions: UseMutationOptions<DeleteProvisionedLibraryResponse, DefaultError, Options<DeleteProvisionedLibraryData>> = {
@@ -3448,9 +3532,9 @@ export const deleteProvisionedLibraryMutation = (options?: Partial<Options<Delet
 export const getQueryExecutionQueryKey = (options: Options<GetQueryExecutionData>) => createQueryKey('getQueryExecution', options);
 
 /**
- * Inspect one assistant execution.
+ * Inspect an assistant execution.
  *
- * Loads the persisted execution detail for a completed or failed assistant turn. This is the main trace endpoint for the debug inspector and external operators: it includes request/response turns, citations, selected chunks, prepared segments, graph references, verifier verdict, runtime stage summary, policy decisions, and child tool executions when the turn used the agent loop.
+ * Returns recorded turns, evidence, verification results and tool calls. If a stream breaks, use its `x-ironrag-query-execution-id` instead of resubmitting the message.
  */
 export const getQueryExecutionOptions = (options: Options<GetQueryExecutionData>) => queryOptions<GetQueryExecutionResponse, DefaultError, GetQueryExecutionResponse, ReturnType<typeof getQueryExecutionQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3468,9 +3552,9 @@ export const getQueryExecutionOptions = (options: Options<GetQueryExecutionData>
 export const getQueryExecutionLlmContextQueryKey = (options: Options<GetQueryExecutionLlmContextData>) => createQueryKey('getQueryExecutionLlmContext', options);
 
 /**
- * Inspect captured LLM context for one execution.
+ * Inspect an execution's model transcript.
  *
- * Returns the durable model transcript captured for an assistant execution: system messages, prior conversation messages, tool definitions, tool-call arguments, tool results, final model responses, token usage, and stop reasons. The UI debug inspector uses this endpoint to show the full prompt/tool context that produced an answer. The endpoint is intended for debugging and audit, not for user-facing answer rendering.
+ * Review captured messages, tool definitions, calls, responses and token usage. A `404` can mean the execution exists but no transcript was recorded.
  */
 export const getQueryExecutionLlmContextOptions = (options: Options<GetQueryExecutionLlmContextData>) => queryOptions<GetQueryExecutionLlmContextResponse, DefaultError, GetQueryExecutionLlmContextResponse, ReturnType<typeof getQueryExecutionLlmContextQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3490,7 +3574,7 @@ export const listQuerySessionsQueryKey = (options: Options<ListQuerySessionsData
 /**
  * List assistant sessions for one library.
  *
- * Returns the chat sessions visible to the caller for the requested library, most recently updated first. The web UI uses this endpoint to populate the assistant sidebar and restore recent conversations. The session list is retention-bounded per library, so the full set always fits on one page and `nextCursor` is always `null`.
+ * Returns the retained sessions and their turn counts, most recently updated first. The response has no continuation cursor.
  */
 export const listQuerySessionsOptions = (options: Options<ListQuerySessionsData>) => queryOptions<ListQuerySessionsResponse, DefaultError, ListQuerySessionsResponse, ReturnType<typeof listQuerySessionsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3508,7 +3592,7 @@ export const listQuerySessionsOptions = (options: Options<ListQuerySessionsData>
 /**
  * Create an assistant session.
  *
- * Creates a persistent assistant conversation scoped to one library. The session stores the user and assistant turns, execution ids, verifier state, citations, runtime traces, and debug snapshots produced by later turns.
+ * The new conversation belongs to one library and starts with no turns. The `Location` header points to the session.
  */
 export const createQuerySessionMutation = (options?: Partial<Options<CreateQuerySessionData>>): UseMutationOptions<CreateQuerySessionResponse, DefaultError, Options<CreateQuerySessionData>> => {
     const mutationOptions: UseMutationOptions<CreateQuerySessionResponse, DefaultError, Options<CreateQuerySessionData>> = {
@@ -3527,7 +3611,7 @@ export const createQuerySessionMutation = (options?: Partial<Options<CreateQuery
 /**
  * Delete an assistant session.
  *
- * Deletes one owned UI assistant session and its query-owned turns, executions, caches, and context snapshots. Active executions and sessions retained as provenance for an external replay are rejected with a conflict; independent audit and runtime records remain available under their retention policies.
+ * Session owners and library writers with query access can delete the session and its query history. Viewers cannot delete sessions. Audit and runtime records expire separately.
  */
 export const deleteQuerySessionMutation = (options?: Partial<Options<DeleteQuerySessionData>>): UseMutationOptions<DeleteQuerySessionResponse, DefaultError, Options<DeleteQuerySessionData>> => {
     const mutationOptions: UseMutationOptions<DeleteQuerySessionResponse, DefaultError, Options<DeleteQuerySessionData>> = {
@@ -3546,9 +3630,9 @@ export const deleteQuerySessionMutation = (options?: Partial<Options<DeleteQuery
 export const getQuerySessionQueryKey = (options: Options<GetQuerySessionData>) => createQueryKey('getQuerySession', options);
 
 /**
- * Load one assistant session with turns.
+ * Get an assistant session with evidence.
  *
- * Returns the hydrated conversation used by the UI chat pane: session metadata, user turns, assistant turns, execution identifiers, citations, and verification state. Use this after selecting a session from the list or after a page reload to reconstruct the visible conversation.
+ * Returns session details and visible turns, including execution IDs, citations and verification results when available.
  */
 export const getQuerySessionOptions = (options: Options<GetQuerySessionData>) => queryOptions<GetQuerySessionResponse, DefaultError, GetQuerySessionResponse, ReturnType<typeof getQuerySessionQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3566,7 +3650,7 @@ export const getQuerySessionOptions = (options: Options<GetQuerySessionData>) =>
 /**
  * Rename an assistant session.
  *
- * Persists a bounded, non-empty display title for one UI assistant session. The caller must have query access to the session scope and must either own the session or hold library-management permission.
+ * Session owners and library writers need query access. Viewers cannot rename sessions. The title must contain 1–72 characters after whitespace is collapsed.
  */
 export const renameQuerySessionMutation = (options?: Partial<Options<RenameQuerySessionData>>): UseMutationOptions<RenameQuerySessionResponse, DefaultError, Options<RenameQuerySessionData>> => {
     const mutationOptions: UseMutationOptions<RenameQuerySessionResponse, DefaultError, Options<RenameQuerySessionData>> = {
@@ -3585,9 +3669,9 @@ export const renameQuerySessionMutation = (options?: Partial<Options<RenameQuery
 export const listQuerySessionTurnsQueryKey = (options: Options<ListQuerySessionTurnsData>) => createQueryKey('listQuerySessionTurns', options);
 
 /**
- * List turns recorded for one assistant session.
+ * List turns in an assistant session.
  *
- * Returns the bounded, chronological turn history for one assistant session: recorded content, author, and the execution that produced or consumed each turn (without hydrated evidence). Use `GET /v1/query/sessions/{sessionId}/turns/{turnId}` for one turn, or `GET /v1/query/sessions/{sessionId}` for the fully hydrated conversation with evidence.
+ * Returns the visible messages in chronological order, with authors and execution IDs. Get the session itself to include evidence.
  */
 export const listQuerySessionTurnsOptions = (options: Options<ListQuerySessionTurnsData>) => queryOptions<ListQuerySessionTurnsResponse, DefaultError, ListQuerySessionTurnsResponse, ReturnType<typeof listQuerySessionTurnsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3603,9 +3687,9 @@ export const listQuerySessionTurnsOptions = (options: Options<ListQuerySessionTu
 });
 
 /**
- * Run one UI assistant turn.
+ * Send a message to the assistant.
  *
- * Executes one user message through the same MCP-style tool loop used to simulate an external agent in the web UI. The model receives the available answer-surface tool schemas, chooses one or more tool calls, may run independent calls in parallel, reads the tool results, and then writes the final answer. For normal JSON clients the endpoint returns the completed `AssistantExecutionDetail`. When the request `Accept` header includes `text/event-stream`, the same endpoint streams `assistant_turn` SSE events: model requests, model responses, tool-call start/finish activity, periodic working heartbeats, and finally a terminal `completed` or `failed` event. A `failed` event carries `code`, the same stable slug this API's problem responses use, alongside the human-readable `message`.
+ * The default response is JSON. Set `Accept: text/event-stream` to receive `assistant_turn` events until `completed` or `failed`; failures include `code` and `message`.
  */
 export const createQuerySessionTurnMutation = (options?: Partial<Options<CreateQuerySessionTurnData>>): UseMutationOptions<CreateQuerySessionTurnResponse, DefaultError, Options<CreateQuerySessionTurnData>> => {
     const mutationOptions: UseMutationOptions<CreateQuerySessionTurnResponse, DefaultError, Options<CreateQuerySessionTurnData>> = {
@@ -3624,9 +3708,9 @@ export const createQuerySessionTurnMutation = (options?: Partial<Options<CreateQ
 export const getQuerySessionTurnQueryKey = (options: Options<GetQuerySessionTurnData>) => createQueryKey('getQuerySessionTurn', options);
 
 /**
- * Load one assistant session turn.
+ * Get a recorded turn.
  *
- * Returns a single immutable turn from an assistant session: recorded content, author, timestamp, and the execution that produced or consumed it. Turns are append-only historical records — there is no item-level update or delete, only `POST .../turns` to record a new one and `DELETE /v1/query/sessions/{sessionId}` to erase the whole session, preserving the same audit trail that protects execution traces.
+ * Use the session and turn IDs together to retrieve the message, author, timestamp and associated execution.
  */
 export const getQuerySessionTurnOptions = (options: Options<GetQuerySessionTurnData>) => queryOptions<GetQuerySessionTurnResponse, DefaultError, GetQuerySessionTurnResponse, ReturnType<typeof getQuerySessionTurnQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3644,9 +3728,9 @@ export const getQuerySessionTurnOptions = (options: Options<GetQuerySessionTurnD
 export const getAssistantSystemPromptQueryKey = (options?: Options<GetAssistantSystemPromptData>) => createQueryKey('getAssistantSystemPrompt', options);
 
 /**
- * Get the recommended MCP assistant system prompt.
+ * Get the MCP assistant prompt.
  *
- * Returns the exact prompt text used by the built-in UI assistant and recommended for external MCP clients. The template teaches a generic tool-using agent how to choose IronRAG tools, pass conversation history, iterate over results, prefer high-signal grounded-answer probes for content questions, and avoid answering from catalog titles alone. Pass `libraryId` when the caller wants the same template rendered with a concrete `<workspace>/<library>` reference for copy-paste setup. Omit it to fetch only the reusable template with the `{LIBRARY_REF}` placeholder.
+ * Returns the shared prompt template. Pass `libraryId` to also get the prompt with `{LIBRARY_REF}` replaced by the workspace and library slugs.
  */
 export const getAssistantSystemPromptOptions = (options?: Options<GetAssistantSystemPromptData>) => queryOptions<GetAssistantSystemPromptResponse, DefaultError, GetAssistantSystemPromptResponse, ReturnType<typeof getAssistantSystemPromptQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3664,9 +3748,10 @@ export const getAssistantSystemPromptOptions = (options?: Options<GetAssistantSy
 export const getReadinessQueryKey = (options?: Options<GetReadinessData>) => createQueryKey('getReadiness', options);
 
 /**
- * Check backend readiness.
+ * Check whether the service can accept traffic.
  *
- * Reads service health, readiness, version, or release metadata. Monitoring systems and the UI shell use these endpoints before calling heavier APIs. Call it from load balancers, deploy checks, and UI startup gates; it reports whether dependencies and required bootstrap state are usable.
+ * Inspect the dependency, storage and startup checks in the response
+ * body even when the status is `503`.
  */
 export const getReadinessOptions = (options?: Options<GetReadinessData>) => queryOptions<GetReadinessResponse, GetReadinessError, GetReadinessResponse, ReturnType<typeof getReadinessQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3686,7 +3771,7 @@ export const getRuntimeExecutionQueryKey = (options: Options<GetRuntimeExecution
 /**
  * Inspect one runtime execution.
  *
- * Loads the agent/tool-level runtime execution snapshot: owner, task/surface kind, lifecycle state, active stage, turn budget/count, failure code, and a redaction-safe policy summary. Distinct from a query execution — a runtime execution can be owned by a query turn, a graph-extraction attempt, or another agentic task, and is referenced independently via `runtimeExecutionId` in the audit filter set. The MCP tool `get_runtime_execution` is a thin wrapper over this same read.
+ * Use the runtime ID, not a query execution ID. Returns the owner, current stage, turn budget, failure details and policy summary. MCP: `get_runtime_execution`.
  */
 export const getRuntimeExecutionOptions = (options: Options<GetRuntimeExecutionData>) => queryOptions<GetRuntimeExecutionResponse, DefaultError, GetRuntimeExecutionResponse, ReturnType<typeof getRuntimeExecutionQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3704,9 +3789,9 @@ export const getRuntimeExecutionOptions = (options: Options<GetRuntimeExecutionD
 export const getRuntimeExecutionTraceQueryKey = (options: Options<GetRuntimeExecutionTraceData>) => createQueryKey('getRuntimeExecutionTrace', options);
 
 /**
- * Inspect the full stage/action/policy trace of one runtime execution.
+ * Get a runtime execution trace.
  *
- * Returns the complete `stages[]`/`actions[]`/`policy_decisions[]` trace recorded for one runtime execution, in addition to the execution snapshot itself. Use this for deep debugging of an agentic run: per-stage timing and outcome, per-action tool calls and usage, and every policy decision with its reason code. Traces are unbounded — long agentic executions can produce large stage/action counts; a size limit or pagination may be added at a later stage. The MCP tool `get_runtime_execution_trace` is a thin wrapper over this same read.
+ * Returns the execution, `stages`, `actions` and `policyDecisions` in one response. Large traces are not paginated. MCP: `get_runtime_execution_trace`.
  */
 export const getRuntimeExecutionTraceOptions = (options: Options<GetRuntimeExecutionTraceData>) => queryOptions<GetRuntimeExecutionTraceResponse, DefaultError, GetRuntimeExecutionTraceResponse, ReturnType<typeof getRuntimeExecutionTraceQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3724,9 +3809,10 @@ export const getRuntimeExecutionTraceOptions = (options: Options<GetRuntimeExecu
 export const getVersionQueryKey = (options?: Options<GetVersionData>) => createQueryKey('getVersion', options);
 
 /**
- * Get running service version.
+ * Identify the running build.
  *
- * Reads service health, readiness, version, or release metadata. Monitoring systems and the UI shell use these endpoints before calling heavier APIs. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Returns the service version, role, content visibility contract and
+ * runtime limits. Certificate hashes are null when no pins are configured.
  */
 export const getVersionOptions = (options?: Options<GetVersionData>) => queryOptions<GetVersionResponse, DefaultError, GetVersionResponse, ReturnType<typeof getVersionQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3744,9 +3830,10 @@ export const getVersionOptions = (options?: Options<GetVersionData>) => queryOpt
 export const getLatestVersionQueryKey = (options?: Options<GetLatestVersionData>) => createQueryKey('getLatestVersion', options);
 
 /**
- * Get latest version.
+ * Check for a newer release.
  *
- * Reads service health, readiness, version, or release metadata. Monitoring systems and the UI shell use these endpoints before calling heavier APIs. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Compare the running version with the latest release known to the server.
+ * The release version and URL may be absent.
  */
 export const getLatestVersionOptions = (options?: Options<GetLatestVersionData>) => queryOptions<GetLatestVersionResponse, DefaultError, GetLatestVersionResponse, ReturnType<typeof getLatestVersionQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3762,9 +3849,10 @@ export const getLatestVersionOptions = (options?: Options<GetLatestVersionData>)
 });
 
 /**
- * Delete webhook subscription.
+ * Delete a webhook subscription.
  *
- * Manages outbound webhook subscriptions and delivery attempts. External systems use these subscriptions to receive document and revision lifecycle notifications. Call it to remove or revoke a resource. Destructive operations are authorized, audited, and may return an asynchronous operation when cleanup continues in the background.
+ * A `202` means a delivery is still in progress. Repeat `DELETE` until
+ * the server returns `204`.
  */
 export const deleteWebhookSubscriptionMutation = (options?: Partial<Options<DeleteWebhookSubscriptionData>>): UseMutationOptions<DeleteWebhookSubscriptionResponse, DefaultError, Options<DeleteWebhookSubscriptionData>> => {
     const mutationOptions: UseMutationOptions<DeleteWebhookSubscriptionResponse, DefaultError, Options<DeleteWebhookSubscriptionData>> = {
@@ -3783,9 +3871,10 @@ export const deleteWebhookSubscriptionMutation = (options?: Partial<Options<Dele
 export const getWebhookSubscriptionQueryKey = (options: Options<GetWebhookSubscriptionData>) => createQueryKey('getWebhookSubscription', options);
 
 /**
- * Get webhook subscription.
+ * Get a webhook subscription.
  *
- * Manages outbound webhook subscriptions and delivery attempts. External systems use these subscriptions to receive document and revision lifecycle notifications. Call it when the caller already has the resource identifier and needs the latest authorized server view.
+ * Check the destination, event types and active status without retrieving
+ * the signing secret or custom headers.
  */
 export const getWebhookSubscriptionOptions = (options: Options<GetWebhookSubscriptionData>) => queryOptions<GetWebhookSubscriptionResponse, DefaultError, GetWebhookSubscriptionResponse, ReturnType<typeof getWebhookSubscriptionQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3801,9 +3890,10 @@ export const getWebhookSubscriptionOptions = (options: Options<GetWebhookSubscri
 });
 
 /**
- * Update webhook subscription.
+ * Update a webhook subscription.
  *
- * Manages outbound webhook subscriptions and delivery attempts. External systems use these subscriptions to receive document and revision lifecycle notifications. Call it to replace or partially update server-owned configuration. The request body is validated before changes are persisted.
+ * Omit `secret` to keep the current signing secret. Set `active` to
+ * `false` to disable delivery without deleting the subscription.
  */
 export const updateWebhookSubscriptionMutation = (options?: Partial<Options<UpdateWebhookSubscriptionData>>): UseMutationOptions<UpdateWebhookSubscriptionResponse, DefaultError, Options<UpdateWebhookSubscriptionData>> => {
     const mutationOptions: UseMutationOptions<UpdateWebhookSubscriptionResponse, DefaultError, Options<UpdateWebhookSubscriptionData>> = {
@@ -3824,7 +3914,8 @@ export const listWebhookDeliveryAttemptsQueryKey = (options: Options<ListWebhook
 /**
  * List webhook delivery attempts.
  *
- * Manages outbound webhook subscriptions and delivery attempts. External systems use these subscriptions to receive document and revision lifecycle notifications. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Attempts appear newest first. Use `state` to filter the history for
+ * this subscription.
  */
 export const listWebhookDeliveryAttemptsOptions = (options: Options<ListWebhookDeliveryAttemptsData>) => queryOptions<ListWebhookDeliveryAttemptsResponse, DefaultError, ListWebhookDeliveryAttemptsResponse, ReturnType<typeof listWebhookDeliveryAttemptsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3844,36 +3935,41 @@ export const listWebhookDeliveryAttemptsInfiniteQueryKey = (options: Options<Lis
 /**
  * List webhook delivery attempts.
  *
- * Manages outbound webhook subscriptions and delivery attempts. External systems use these subscriptions to receive document and revision lifecycle notifications. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Attempts appear newest first. Use `state` to filter the history for
+ * this subscription.
  */
-export const listWebhookDeliveryAttemptsInfiniteOptions = (options: Options<ListWebhookDeliveryAttemptsData>) => infiniteQueryOptions<ListWebhookDeliveryAttemptsResponse, DefaultError, InfiniteData<ListWebhookDeliveryAttemptsResponse>, QueryKey<Options<ListWebhookDeliveryAttemptsData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListWebhookDeliveryAttemptsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Webhooks.listWebhookDeliveryAttempts({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listWebhookDeliveryAttemptsInfiniteQueryKey(options)
-});
+export const listWebhookDeliveryAttemptsInfiniteOptions = (options: Options<ListWebhookDeliveryAttemptsData>) => {
+    const opts = infiniteQueryOptions<ListWebhookDeliveryAttemptsResponse, DefaultError, InfiniteData<ListWebhookDeliveryAttemptsResponse>, QueryKey<Options<ListWebhookDeliveryAttemptsData>>, string | Pick<QueryKey<Options<ListWebhookDeliveryAttemptsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListWebhookDeliveryAttemptsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Webhooks.listWebhookDeliveryAttempts({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listWebhookDeliveryAttemptsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 export const listWebhookSubscriptionsQueryKey = (options: Options<ListWebhookSubscriptionsData>) => createQueryKey('listWebhookSubscriptions', options);
 
 /**
- * List webhook subscriptions.
+ * List webhook subscriptions for a workspace.
  *
- * Manages outbound webhook subscriptions and delivery attempts. External systems use these subscriptions to receive document and revision lifecycle notifications. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Subscriptions appear oldest first. Pass `nextCursor` as `cursor`
+ * to continue.
  */
 export const listWebhookSubscriptionsOptions = (options: Options<ListWebhookSubscriptionsData>) => queryOptions<ListWebhookSubscriptionsResponse, DefaultError, ListWebhookSubscriptionsResponse, ReturnType<typeof listWebhookSubscriptionsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3891,36 +3987,41 @@ export const listWebhookSubscriptionsOptions = (options: Options<ListWebhookSubs
 export const listWebhookSubscriptionsInfiniteQueryKey = (options: Options<ListWebhookSubscriptionsData>): QueryKey<Options<ListWebhookSubscriptionsData>> => createQueryKey('listWebhookSubscriptions', options, true);
 
 /**
- * List webhook subscriptions.
+ * List webhook subscriptions for a workspace.
  *
- * Manages outbound webhook subscriptions and delivery attempts. External systems use these subscriptions to receive document and revision lifecycle notifications. Call it for paginated or filtered table views. Prefer server-side filters and cursors over fetching broad result sets into the client.
+ * Subscriptions appear oldest first. Pass `nextCursor` as `cursor`
+ * to continue.
  */
-export const listWebhookSubscriptionsInfiniteOptions = (options: Options<ListWebhookSubscriptionsData>) => infiniteQueryOptions<ListWebhookSubscriptionsResponse, DefaultError, InfiniteData<ListWebhookSubscriptionsResponse>, QueryKey<Options<ListWebhookSubscriptionsData>>, InfiniteStringPageParam>(
-// @ts-ignore
-{
-    queryFn: async ({ pageParam, queryKey, signal }) => {
-        // @ts-ignore
-        const page: GenericInfinitePageParams<ListWebhookSubscriptionsData> = typeof pageParam === 'object' ? pageParam : {
-            query: {
-                cursor: pageParam
-            }
-        };
-        const params = createInfiniteParams(queryKey, page);
-        const { data } = await Webhooks.listWebhookSubscriptions({
-            ...options,
-            ...params,
-            signal,
-            throwOnError: true
-        });
-        return data;
-    },
-    queryKey: listWebhookSubscriptionsInfiniteQueryKey(options)
-});
+export const listWebhookSubscriptionsInfiniteOptions = (options: Options<ListWebhookSubscriptionsData>) => {
+    const opts = infiniteQueryOptions<ListWebhookSubscriptionsResponse, DefaultError, InfiniteData<ListWebhookSubscriptionsResponse>, QueryKey<Options<ListWebhookSubscriptionsData>>, string | Pick<QueryKey<Options<ListWebhookSubscriptionsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListWebhookSubscriptionsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    cursor: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await Webhooks.listWebhookSubscriptions({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listWebhookSubscriptionsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
 
 /**
- * Create webhook subscription.
+ * Subscribe to workspace events.
  *
- * Manages outbound webhook subscriptions and delivery attempts. External systems use these subscriptions to receive document and revision lifecycle notifications. Call it to create work or submit a command. Some commands complete synchronously, while ingest, mutation, and runtime work can continue asynchronously.
+ * Set `libraryId` to restrict deliveries to one library. The response
+ * omits the signing secret and custom headers.
  */
 export const createWebhookSubscriptionMutation = (options?: Partial<Options<CreateWebhookSubscriptionData>>): UseMutationOptions<CreateWebhookSubscriptionResponse, DefaultError, Options<CreateWebhookSubscriptionData>> => {
     const mutationOptions: UseMutationOptions<CreateWebhookSubscriptionResponse, DefaultError, Options<CreateWebhookSubscriptionData>> = {

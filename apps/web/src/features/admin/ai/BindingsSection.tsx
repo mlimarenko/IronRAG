@@ -2,16 +2,28 @@ import { useId, useMemo, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { Checkbox, Field, Select, Textarea, TextField } from '@/components/ui'
 import type { AiBindingPurpose } from '@/shared/api/generated'
 import { getApiProblem } from '@/shared/api'
 import { bindingStateLabel } from '@/shared/lib/enumLabels'
 import type { AIAccount, AIBinding, AIBindingState, AIScopeKind } from '@/shared/types'
-import { Badge, Button, Modal, Panel, SettingsList, SettingsListItem } from '@/shared/ui'
+import {
+  Badge,
+  Button,
+  ConfirmAction,
+  ErrorState,
+  LoadingState,
+  Modal,
+  Panel,
+  SettingsList,
+  SettingsListItem,
+} from '@/shared/ui'
 import type { AdminModelOption } from '../model/aiAdapter'
 import { buildModelPickerOptions, type ModelPickerOption } from '../model/modelPicker'
 import { OPENAI_COMPATIBLE_RUNTIME_KIND } from '../model/reasoningCapability'
 import { ModelPickerField } from './ModelPickerField'
 import { ReasoningField } from './ReasoningField'
+import { DataBoundary } from './common'
 import {
   BINDING_PURPOSES,
   isDecisionBindingPurpose,
@@ -23,7 +35,12 @@ import {
   type AiScopeContext,
   type BindingResolution,
 } from '../model/aiConfig'
-import { useAiAdminMutations, useAvailableProviderModels, useBindingDetail } from './api'
+import {
+  fetchBindingModelCard,
+  useAiAdminMutations,
+  useAvailableProviderModels,
+  useBindingDetail,
+} from './api'
 import { BindingRoute, ValidationHistory } from './BindingSupport'
 import {
   EMPTY_BINDING_FORM,
@@ -39,20 +56,7 @@ import {
   type ManagedReasoningMode,
 } from './bindingForm'
 import { aiScopeLabel } from './labels'
-import { errorText, parseJsonObject, scopeBody } from './utils'
-
-/**
- * What a model costs when the provider publishes no rates. Zero is what the
- * catalog stores, so the dialog warns before the operator commits rather than
- * letting a paid model report as free.
- */
-const ZERO_PRICING = {
-  currencyCode: 'USD',
-  inputPricePer1m: '0',
-  cachedInputPricePer1m: '0',
-  cacheWriteInputPricePer1m: '0',
-  outputPricePer1m: '0',
-} as const
+import { editorRecord, errorText, parseJsonObject, scopeBody } from './utils'
 
 export function BindingsSection({
   selectedScope,
@@ -76,8 +80,9 @@ export function BindingsSection({
   const formId = useId()
   const [editingPurpose, setEditingPurpose] = useState<AiBindingPurpose | null>(null)
   const [editingBindingId, setEditingBindingId] = useState<string | null>(null)
-  const [form, setForm] = useState<BindingForm>(EMPTY_BINDING_FORM)
+  const [draft, setForm] = useState<BindingForm | null>(null)
   const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
   const detail = useBindingDetail(editingBindingId)
   const resolutionByPurpose = useMemo(
     () =>
@@ -96,44 +101,30 @@ export function BindingsSection({
     [bindingsForScope, instanceBindings, selectedScope, workspaceBindings],
   )
   const resolution = editingPurpose ? resolutionByPurpose.get(editingPurpose) : undefined
+  const { record, loading, unavailable: readFailed } = editorRecord(editingBindingId, detail)
+  const unavailable =
+    readFailed ||
+    (resolution?.localBinding?.id ?? null) !== editingBindingId ||
+    (record &&
+      (record.purpose !== editingPurpose ||
+        record.scopeKind !== selectedScope ||
+        record.workspaceId !== resolution?.localBinding?.workspaceId ||
+        record.libraryId !== resolution?.localBinding?.libraryId))
+  const form = draft ?? (record ? formFromBinding(record) : EMPTY_BINDING_FORM)
   const selectedAccount = availableAccounts.find((account) => account.id === form.accountId)
-  // Two sources, one list. The catalog holds what this build seeded and what an
-  // operator added; the provider knows what the key actually reaches right now.
-  // A router seeds no chat models at all, so without the second source its
-  // dropdown was empty with nothing to explain it.
+  const serviceTier = requestTuningValue(form.extraJson, 'serviceTier')
   const availableModels = useAvailableProviderModels(
-    editingPurpose && selectedAccount ? selectedAccount.id : null,
+    editingPurpose && !loading && !unavailable && selectedAccount ? selectedAccount.id : null,
   )
-  const providerModels = models.filter(
-    (model) => !selectedAccount || model.providerCatalogId === selectedAccount.providerId,
-  )
-  const options = useMemo(
-    () =>
-      buildModelPickerOptions({
-        purpose: editingPurpose,
-        catalog: providerModels,
-        // Every column the picker shows comes from here. Mapping only the name
-        // and the modalities left the table with a dash in every cell while the
-        // API was returning context windows and rates for four hundred models.
-        discovered: (availableModels.data ?? []).map((model) => ({
-          modelName: model.modelName,
-          inputModalities: model.inputModalities,
-          contextWindow: model.contextWindow,
-          maxOutputTokens: model.maxOutputTokens,
-          pricing: model.pricing
-            ? {
-                currencyCode: model.pricing.currencyCode,
-                inputPricePer1m: model.pricing.inputPricePer1m,
-                outputPricePer1m: model.pricing.outputPricePer1m,
-              }
-            : null,
-        })),
-      }),
-    // `providerModels` is derived per render; its identity changes every time,
-    // so the list it was derived from is what the memo keys on.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [editingPurpose, models, selectedAccount?.providerId, availableModels.data],
-  )
+  const discovered = availableModels.isError ? undefined : availableModels.data
+  const options = useMemo(() => {
+    if (!selectedAccount || !editingPurpose) return []
+    return buildModelPickerOptions({
+      purpose: editingPurpose,
+      catalog: models.filter((model) => model.providerCatalogId === selectedAccount.providerId),
+      discovered: discovered ?? [],
+    })
+  }, [editingPurpose, models, selectedAccount, discovered])
   const selectableOptions = options.filter((option) => option.selectable)
   const selectedOption = options.find((option) => option.key === form.modelId)
   const selectedModel = models.find((model) => model.id === selectedOption?.modelCatalogId)
@@ -142,11 +133,6 @@ export function BindingsSection({
     selectedModel &&
     !selectedModel.availableAccountIds.includes(selectedAccount.id),
   )
-  // The typed reasoning selection is capability-aware: the exact model's catalog
-  // confirmation decides whether a mode may be offered, and a non-OpenAI
-  // runtime has no confirmed wire adapter, so nothing is selectable there. The
-  // decision table itself lives in `deriveReasoningJournal`, where it is one
-  // pure function instead of a spread of branches across this render.
   const reasoning = deriveReasoningJournal({
     purpose: editingPurpose,
     hasSelectedAccount: Boolean(selectedAccount),
@@ -154,19 +140,27 @@ export function BindingsSection({
     runtimeCapable: selectedAccount?.provider?.runtime?.kind === OPENAI_COMPATIBLE_RUNTIME_KIND,
     form,
   })
+  const canSave =
+    !loading &&
+    !unavailable &&
+    !saving &&
+    !mutations.bindingUpdate.isPending &&
+    selectedAccount?.state === 'active' &&
+    selectedOption?.selectable &&
+    !selectedUnavailable &&
+    !reasoning.blocked
 
   const close = () => {
     setEditingPurpose(null)
     setEditingBindingId(null)
-    setForm(EMPTY_BINDING_FORM)
+    setForm(null)
     setError('')
   }
   const open = (purpose: AiBindingPurpose) => {
     const resolved = resolutionByPurpose.get(purpose)
     setEditingPurpose(purpose)
     setEditingBindingId(resolved?.localBinding?.id ?? null)
-    if (resolved?.localBinding) setForm(formFromBinding(resolved.localBinding))
-    else {
+    if (!resolved?.localBinding) {
       const suggestion = suggestBindingSelection({
         purpose,
         availableAccounts,
@@ -174,8 +168,6 @@ export function BindingsSection({
         preferredAccountId: resolved?.effectiveBinding?.accountId,
         preferredModelCatalogId: resolved?.effectiveBinding?.modelCatalogId,
       })
-      // The suggestion names a catalog row, and a catalog row's option key is
-      // its id, so this lands on the same entry the dropdown will show.
       setForm({
         ...EMPTY_BINDING_FORM,
         accountId: suggestion.accountId,
@@ -189,17 +181,12 @@ export function BindingsSection({
    * catalog. A binding can only point at a catalog row, so this is the step
    * that turns "the provider offers this" into something bindable.
    *
-   * Fields come from what the provider published: absent means absent. The one
-   * exception is the price, which the catalog cannot leave unset — a router
-   * that publishes no rates yields zeros, and the dialog says so before the
-   * operator commits.
+   * Fields come from what the provider published: absent means absent.
    */
-  const catalogIdForSelection = async (option: ModelPickerOption): Promise<string> => {
+  const catalogIdForSelection = async (option: ModelPickerOption): Promise<string | null> => {
     if (!editingPurpose) throw new Error('a binding is always edited for a purpose')
     if (!option.modelCatalogId) {
-      const listed = (availableModels.data ?? []).find(
-        (model) => model.modelName === option.modelName,
-      )
+      const listed = discovered?.find((model) => model.modelName === option.modelName)
       const created = await mutations.modelCreate.mutateAsync({
         providerCatalogId: selectedAccount?.providerId ?? '',
         modelName: option.modelName,
@@ -208,35 +195,45 @@ export function BindingsSection({
         contextWindow: listed?.contextWindow ?? null,
         maxOutputTokens: listed?.maxOutputTokens ?? null,
         metadataJson: { observedInputModalities: listed?.inputModalities ?? [] },
-        pricing: listed?.pricing ?? ZERO_PRICING,
+        pricing: listed?.pricing ?? null,
       })
       return created.id
     }
     if (option.note === 'adds_purpose') {
-      const model = models.find((entry) => entry.id === option.modelCatalogId)
-      if (model) {
+      // The list the dialog opened with may predate another operator's edit.
+      // Extending a purpose rewrites every mutable field on the model, so the
+      // write starts from a fresh read and repeats exactly what it holds. A
+      // card with a different identity, a retired state, or an incomplete
+      // limit or tariff is refused: a missing field is not the same as null,
+      // and null clears the limit or tariff.
+      const card = await fetchBindingModelCard({
+        modelId: option.modelCatalogId,
+        providerCatalogId: selectedAccount?.providerId ?? '',
+        modelName: option.modelName,
+      }).catch(() => null)
+      if (!card) return null
+      if (!card.purposes.includes(editingPurpose)) {
         await mutations.modelUpdate.mutateAsync({
-          id: model.id,
+          id: option.modelCatalogId,
           body: {
-            lifecycleState: model.lifecycleState ?? 'active',
-            allowedBindingPurposes: [...model.allowedBindingPurposes, editingPurpose],
-            contextWindow: model.contextWindow ?? null,
-            maxOutputTokens: model.maxOutputTokens ?? null,
-            pricing: model.pricing,
+            lifecycleState: card.lifecycleState,
+            allowedBindingPurposes: [...card.purposes, editingPurpose],
+            contextWindow: card.contextWindow,
+            maxOutputTokens: card.maxOutputTokens,
+            pricing: card.pricing,
           },
         })
       }
     }
     return option.modelCatalogId
   }
-  const bodyFromForm = (modelCatalogId: string) => {
+  const bodyFromForm = () => {
     const extra = applyManagedReasoningMode(
       parseJsonObject(form.extraJson) ?? {},
       form.reasoningMode,
     )
     return {
       accountId: form.accountId,
-      modelCatalogId,
       bindingState: form.state,
       systemPrompt: form.systemPrompt.trim() || undefined,
       temperature: form.temperature ? Number(form.temperature) : undefined,
@@ -247,12 +244,21 @@ export function BindingsSection({
   }
   const save = async (event: FormEvent) => {
     event.preventDefault()
-    if (!editingPurpose || selectedUnavailable || !selectedOption || reasoning.blocked) return
+    if (!canSave || !editingPurpose) return
     setError('')
+    setSaving(true)
+    let savingBinding = false
     try {
-      const body = bodyFromForm(await catalogIdForSelection(selectedOption))
-      if (resolution?.localBinding)
-        await mutations.bindingUpdate.mutateAsync({ id: resolution.localBinding.id, body })
+      const parameters = bodyFromForm()
+      const catalogId = await catalogIdForSelection(selectedOption)
+      if (!catalogId) {
+        setError(t('admin.aiPanel.messages.modelLoadFailed'))
+        return
+      }
+      const body = { ...parameters, modelCatalogId: catalogId }
+      savingBinding = true
+      if (editingBindingId)
+        await mutations.bindingUpdate.mutateAsync({ id: editingBindingId, body })
       else
         await mutations.bindingCreate.mutateAsync({
           ...scopeBody(selectedScope, scopeContext),
@@ -270,66 +276,70 @@ export function BindingsSection({
         reasoning.rawConflict !== null
       // The server's reason is authoritative but internal prose; a reasoning
       // write the operator can act on gets a localized explanation instead.
-      if (reasoningPresent && problem && problem.status >= 400 && problem.status < 500) {
+      if (
+        savingBinding &&
+        reasoningPresent &&
+        problem &&
+        problem.status >= 400 &&
+        problem.status < 500
+      ) {
         setError(t('admin.aiPanel.reasoning.saveRejected'))
         return
       }
-      setError(errorText(saveError, t('admin.aiPanel.messages.bindingSaveFailed'), t))
+      setError(
+        errorText(
+          saveError,
+          savingBinding
+            ? t('admin.aiPanel.messages.bindingSaveFailed')
+            : t('admin.aiPanel.messages.modelSaveFailed'),
+          t,
+        ),
+      )
+    } finally {
+      setSaving(false)
     }
   }
-  const unsetStoredReasoning = () =>
-    setForm((current) => ({ ...current, reasoningStored: { kind: 'unset' } }))
+  const unsetStoredReasoning = () => setForm({ ...form, reasoningStored: { kind: 'unset' } })
   const setPendingReasoning = (mode: ManagedReasoningMode) =>
-    setForm((current) => ({
-      ...current,
+    setForm({
+      ...form,
       reasoningMode: mode,
       reasoningStored: { kind: 'unset' },
-      reasoningTarget:
-        mode === '' ? null : { accountId: current.accountId, modelId: current.modelId },
-    }))
+      reasoningTarget: mode === '' ? null : { accountId: form.accountId, modelId: form.modelId },
+    })
   const unsetPendingReasoning = () => setPendingReasoning('')
   const removeConflictingParameter = (parameter: string) =>
-    setForm((current) => ({
-      ...current,
-      extraJson: withoutExtraParameter(current.extraJson, parameter),
-    }))
+    setForm({ ...form, extraJson: withoutExtraParameter(form.extraJson, parameter) })
   const removeManagedKeyFromRaw = () =>
-    setForm((current) => ({
-      ...current,
-      extraJson: withoutManagedReasoningMode(current.extraJson).extraJson,
-    }))
+    setForm({ ...form, extraJson: withoutManagedReasoningMode(form.extraJson).extraJson })
   const reset = async (binding: AIBinding) => {
-    if (
-      !window.confirm(
-        t('admin.aiPanel.dialogs.resetBindingDescription', {
-          purpose: purposeLabel(binding.purpose, t),
-        }),
-      )
-    ) {
-      return
-    }
     try {
       await mutations.bindingDelete.mutateAsync(binding.id)
       toast.success(t('admin.aiPanel.messages.overrideRemoved'))
     } catch (deleteError) {
-      toast.error(errorText(deleteError, t('admin.aiPanel.messages.overrideRemoveFailed'), t))
+      toast.error(
+        errorText(deleteError, t('admin.aiPanel.messages.overrideRemoveFailed'), t, 'delete'),
+      )
     }
   }
   const toggle = async (binding: AIBinding) => {
-    const body = formFromBinding(binding)
-    await mutations.bindingUpdate.mutateAsync({
-      id: binding.id,
-      body: {
-        accountId: body.accountId,
-        modelCatalogId: body.modelId,
-        bindingState: binding.state === 'active' ? 'disabled' : 'active',
-        systemPrompt: binding.systemPrompt,
-        temperature: binding.temperature,
-        topP: binding.topP,
-        maxOutputTokensOverride: binding.maxOutputTokens,
-        extraParametersJson: binding.extraParams,
-      },
-    })
+    try {
+      await mutations.bindingUpdate.mutateAsync({
+        id: binding.id,
+        body: {
+          accountId: binding.accountId,
+          modelCatalogId: binding.modelCatalogId,
+          bindingState: binding.state === 'active' ? 'disabled' : 'active',
+          systemPrompt: binding.systemPrompt,
+          temperature: binding.temperature,
+          topP: binding.topP,
+          maxOutputTokensOverride: binding.maxOutputTokens,
+          extraParametersJson: binding.extraParams,
+        },
+      })
+    } catch (toggleError) {
+      toast.error(errorText(toggleError, t('admin.aiPanel.messages.bindingSaveFailed'), t))
+    }
   }
 
   return (
@@ -352,7 +362,7 @@ export function BindingsSection({
                     )}
                     {resolved.sourceKind && (
                       <span>
-                        {resolved.localBinding
+                        {resolved.sourceKind === selectedScope
                           ? t('admin.aiPanel.localBinding')
                           : t('admin.aiPanel.inheritedBinding', {
                               scope: aiScopeLabel(resolved.sourceKind, t),
@@ -371,32 +381,33 @@ export function BindingsSection({
                 }
                 actions={
                   <Button size="sm" variant="ghost" onClick={() => open(purpose)}>
-                    {binding ? t('common.edit') : t('admin.aiPanel.actions.setDefault')}
+                    {resolved.localBinding || binding
+                      ? t('common.edit')
+                      : t('admin.aiPanel.actions.setDefault')}
                   </Button>
                 }
               >
                 <p>{purposeDescription(purpose, t)}</p>
                 {resolved.localBinding && (
                   <div className="binding-settings">
-                    <label className="switch">
-                      <input
-                        type="checkbox"
+                    <label className="check-field">
+                      <Checkbox
                         checked={resolved.localBinding.state === 'active'}
                         disabled={mutations.bindingUpdate.isPending}
-                        onChange={() => void toggle(resolved.localBinding as AIBinding)}
+                        onCheckedChange={() => void toggle(resolved.localBinding as AIBinding)}
                       />
-                      <span />
                       {t('admin.aiPanel.actions.toggleBinding')}
                     </label>
                     {selectedScope !== 'instance' && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
+                      <ConfirmAction
+                        key={resolved.localBinding.id}
+                        action={t('admin.aiPanel.actions.resetInheritance')}
+                        description={t('admin.aiPanel.dialogs.resetBindingDescription', {
+                          purpose: purposeLabel(purpose, t),
+                        })}
                         disabled={mutations.bindingDelete.isPending}
-                        onClick={() => void reset(resolved.localBinding as AIBinding)}
-                      >
-                        {t('admin.aiPanel.actions.resetInheritance')}
-                      </Button>
+                        onConfirm={() => void reset(resolved.localBinding as AIBinding)}
+                      />
                     )}
                   </div>
                 )}
@@ -408,6 +419,7 @@ export function BindingsSection({
       <Modal
         open={Boolean(editingPurpose)}
         onOpenChange={(next) => !next && close()}
+        dismissible={!saving}
         title={`${resolution?.localBinding ? t('common.edit') : t('admin.aiPanel.actions.override')} · ${editingPurpose ? purposeLabel(editingPurpose, t) : ''}`}
         description={
           editingPurpose ? purposeDescription(editingPurpose, t) : t('admin.inheritance')
@@ -415,19 +427,15 @@ export function BindingsSection({
         wide
         footer={
           <>
-            <Button type="button" onClick={close}>
+            <Button type="button" disabled={saving} onClick={close}>
               {t('admin.cancel')}
             </Button>
             <Button
-              variant="primary"
+              variant="default"
               type="submit"
               form={formId}
-              disabled={
-                selectedUnavailable ||
-                reasoning.blocked ||
-                mutations.bindingCreate.isPending ||
-                mutations.bindingUpdate.isPending
-              }
+              disabled={!canSave}
+              aria-busy={saving}
             >
               {t('admin.save')}
             </Button>
@@ -448,141 +456,126 @@ export function BindingsSection({
                 })}
               </span>
             )}
-            {resolution && (
+            {resolution && resolution.sourceKind !== selectedScope && (
               <BindingRoute resolved={resolution} accounts={availableAccounts} models={models} />
             )}
           </div>
-          {editingBindingId && detail.isPending ? (
-            <div className="ai-empty">{t('admin.loading')}</div>
-          ) : (
-            <div className="field-grid">
-              <label className="field field--wide">
-                <span>{t('admin.aiPanel.fields.account')}</span>
-                <select
-                  className="input"
-                  required
-                  value={form.accountId}
-                  onChange={(event) => {
-                    const account = availableAccounts.find(
-                      (entry) => entry.id === event.target.value,
-                    )
-                    const decisionOnly = account?.provider?.capabilities?.decision === 'supported'
-                    const accountId = event.target.value
-                    setForm((current) => ({
-                      ...current,
-                      accountId,
-                      modelId: '',
-                      reasoningTarget: null,
-                      ...(decisionOnly ? { state: 'disabled' } : {}),
-                    }))
-                  }}
-                >
-                  <option value="">{t('admin.aiPanel.placeholders.selectAccount')}</option>
-                  {availableAccounts
-                    .filter(
-                      (account) =>
-                        account.state === 'active' &&
-                        providerServesPurpose(account.provider, editingPurpose),
-                    )
-                    .map((account) => (
-                      <option key={account.id} value={account.id}>
-                        {account.label} · {aiScopeLabel(account.scopeKind, t)}
-                      </option>
-                    ))}
-                </select>
-                {selectedAccount?.provider?.capabilities?.decision === 'supported' &&
+          <DataBoundary
+            loading={loading}
+            error={unavailable}
+            errorTitle={t('admin.aiPanel.messages.bindingLoadFailed')}
+            onRetry={() => void detail.refetch()}
+          >
+            <div className="field-grid" inert={saving}>
+              <Field
+                className="field--wide"
+                label={t('admin.aiPanel.fields.account')}
+                required
+                description={
+                  selectedAccount?.provider?.capabilities?.decision === 'supported' &&
                   editingPurpose !== null &&
-                  isDecisionBindingPurpose(editingPurpose) && (
-                    <small>{t('admin.aiPanel.messages.decisionBindingNotice')}</small>
-                  )}
-              </label>
-              <div className="field field--wide">
-                <span>{t('admin.model')}</span>
-                {selectedAccount ? (
-                  <ModelPickerField
-                    key={selectedAccount.id}
-                    options={options}
-                    value={form.modelId}
-                    loading={availableModels.isFetching}
-                    onChange={(key) =>
-                      setForm((current) =>
-                        current.accountId !== selectedAccount.id
-                          ? current
-                          : {
-                              ...current,
-                              modelId: key,
-                              reasoningTarget:
-                                current.modelId === key ? current.reasoningTarget : null,
-                            },
-                      )
-                    }
+                  isDecisionBindingPurpose(editingPurpose) &&
+                  t('admin.aiPanel.messages.decisionBindingNotice')
+                }
+              >
+                {(control) => (
+                  <Select
+                    {...control}
+                    value={form.accountId}
+                    options={[
+                      { value: '', label: t('admin.aiPanel.placeholders.selectAccount') },
+                      ...availableAccounts
+                        .filter(
+                          (entry) =>
+                            entry.state === 'active' &&
+                            providerServesPurpose(entry.provider, editingPurpose),
+                        )
+                        .map((entry) => ({
+                          value: entry.id,
+                          label: `${entry.label} · ${aiScopeLabel(entry.scopeKind, t)}`,
+                        })),
+                    ]}
+                    onValueChange={(accountId) => {
+                      const account = availableAccounts.find((entry) => entry.id === accountId)
+                      const decisionOnly = account?.provider?.capabilities?.decision === 'supported'
+                      setForm({
+                        ...form,
+                        accountId,
+                        modelId: '',
+                        reasoningTarget: null,
+                        ...(decisionOnly ? { state: 'disabled' } : {}),
+                      })
+                    }}
                   />
-                ) : (
-                  <p className="ai-empty">{t('admin.aiPanel.placeholders.selectAccount')}</p>
                 )}
-                {/* The picker is not a form control, so the browser cannot
-                    require it. Without this a dialog could be submitted with
-                    nothing chosen and fail at the API instead of on screen. */}
-                <input
-                  type="text"
-                  className="model-picker__requirement"
-                  required
-                  tabIndex={-1}
-                  aria-hidden="true"
-                  value={form.modelId}
-                  onChange={() => undefined}
-                />
-                <ModelFieldHints
-                  providerModelsFailed={availableModels.isError}
-                  providerModelsLoading={availableModels.isFetching}
-                  optionCount={options.length}
-                  selectableCount={selectableOptions.length}
-                  selectedNote={selectedOption?.note}
-                  selectedPriceMissing={!selectedOption?.price}
-                  selectedUnavailable={selectedUnavailable}
-                />
-              </div>
+              </Field>
+              {selectedAccount && (
+                <div className="field--wide binding-model">
+                  {availableModels.isError && (
+                    <ErrorState
+                      title={t('admin.aiPanel.messages.providerModelsUnavailable')}
+                      onRetry={() => void availableModels.refetch()}
+                      retrying={availableModels.isFetching}
+                    />
+                  )}
+                  {availableModels.isFetching &&
+                    !availableModels.isError &&
+                    options.length === 0 && (
+                      <LoadingState label={t('admin.aiPanel.messages.loadingProviderModels')} />
+                    )}
+                  {(options.length > 0 ||
+                    (!availableModels.isError && !availableModels.isFetching)) && (
+                    <ModelPickerField
+                      key={selectedAccount.id}
+                      options={options}
+                      value={form.modelId}
+                      onChange={(key) =>
+                        setForm({
+                          ...form,
+                          modelId: key,
+                          reasoningTarget: form.modelId === key ? form.reasoningTarget : null,
+                        })
+                      }
+                    />
+                  )}
+                  <ModelFieldHints
+                    noCompatibleModels={
+                      options.length > 0 &&
+                      selectableOptions.length === 0 &&
+                      !availableModels.isFetching &&
+                      !availableModels.isError
+                    }
+                    selectedNote={selectedOption?.note}
+                    selectedPriceMissing={!selectedOption?.price}
+                    selectedUnavailable={selectedUnavailable}
+                  />
+                </div>
+              )}
               <details
                 className="ai-binding-parameters field--wide"
                 open={reasoning.blocked || undefined}
               >
-                <summary>{t('admin.aiWizard.steps.model.title')}</summary>
+                <summary>{t('admin.aiPanel.fields.modelParameters')}</summary>
                 <div className="field-grid">
-                  <label className="field">
-                    <span>{t('admin.temperature')}</span>
-                    <input
-                      className="input"
+                  {(['temperature', 'topP'] as const).map((field) => (
+                    <TextField
+                      key={field}
+                      label={t(`admin.${field}`)}
                       type="number"
                       step="0.1"
-                      value={form.temperature}
-                      onChange={(event) => setForm({ ...form, temperature: event.target.value })}
+                      value={form[field]}
+                      onChange={(event) => setForm({ ...form, [field]: event.target.value })}
                     />
-                  </label>
-                  <label className="field">
-                    <span>{t('admin.topP')}</span>
-                    <input
-                      className="input"
-                      type="number"
-                      step="0.1"
-                      value={form.topP}
-                      onChange={(event) => setForm({ ...form, topP: event.target.value })}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>{t('admin.maxOutputTokens')}</span>
-                    <input
-                      className="input"
-                      type="number"
-                      min="0"
-                      value={form.maxOutputTokens}
-                      onChange={(event) =>
-                        setForm({ ...form, maxOutputTokens: event.target.value })
-                      }
-                    />
-                  </label>
+                  ))}
+                  <TextField
+                    label={t('admin.maxOutputTokens')}
+                    type="number"
+                    min="0"
+                    value={form.maxOutputTokens}
+                    onChange={(event) => setForm({ ...form, maxOutputTokens: event.target.value })}
+                  />
                   {reasoning.show && (
                     <ReasoningField
-                      formId={formId}
                       journal={reasoning}
                       mode={form.reasoningMode}
                       onSelectMode={setPendingReasoning}
@@ -594,99 +587,91 @@ export function BindingsSection({
                     />
                   )}
                   {selectedAccount?.provider?.capabilities?.flexTier === 'supported' && (
-                    <label className="field">
-                      <span>{t('admin.aiPanel.fields.serviceTier')}</span>
-                      <select
-                        className="input"
-                        value={requestTuningValue(form.extraJson, 'serviceTier') ?? ''}
-                        disabled={requestTuningValue(form.extraJson, 'serviceTier') === null}
-                        onChange={(event) =>
-                          setForm({
-                            ...form,
-                            extraJson: withRequestTuning(
-                              form.extraJson,
-                              'serviceTier',
-                              event.target.value,
-                            ),
-                          })
-                        }
-                      >
-                        <option value="">{t('admin.aiPanel.requestTuning.tier.standard')}</option>
-                        {SERVICE_TIERS.map((tier) => (
-                          <option key={tier} value={tier}>
-                            {t(`admin.aiPanel.requestTuning.tier.${tier}`)}
-                          </option>
-                        ))}
-                      </select>
-                      <small className="field-hint">
-                        {t('admin.aiPanel.requestTuning.tierHint')}
-                      </small>
-                    </label>
-                  )}
-                  <label className="field">
-                    <span>{t('admin.status')}</span>
-                    <select
-                      className="input"
-                      value={form.state}
-                      onChange={(event) =>
-                        setForm({ ...form, state: event.target.value as AIBindingState })
-                      }
+                    <Field
+                      label={t('admin.aiPanel.fields.serviceTier')}
+                      description={t('admin.aiPanel.requestTuning.tierHint')}
                     >
-                      {(['active', 'disabled'] as const).map((state) => (
-                        <option key={state} value={state}>
-                          {bindingStateLabel(state, t)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="field field--wide">
-                    <span>{t('admin.aiPanel.fields.systemPrompt')}</span>
-                    <textarea
-                      className="input"
-                      value={form.systemPrompt}
-                      onChange={(event) => setForm({ ...form, systemPrompt: event.target.value })}
-                    />
-                  </label>
-                  <label className="field field--wide">
-                    <span>{t('admin.aiPanel.fields.extraParametersJson')}</span>
-                    <textarea
-                      className="input code-input"
-                      value={form.extraJson}
-                      onChange={(event) => setForm({ ...form, extraJson: event.target.value })}
-                    />
-                    <small className="field-hint">{t('admin.aiPanel.notices.promptCache')}</small>
-                  </label>
+                      {(control) => (
+                        <Select
+                          {...control}
+                          value={serviceTier ?? ''}
+                          disabled={serviceTier === null}
+                          options={[
+                            { value: '', label: t('admin.aiPanel.requestTuning.tier.standard') },
+                            ...SERVICE_TIERS.map((tier) => ({
+                              value: tier,
+                              label: t(`admin.aiPanel.requestTuning.tier.${tier}`),
+                            })),
+                          ]}
+                          onValueChange={(tier) =>
+                            setForm({
+                              ...form,
+                              extraJson: withRequestTuning(form.extraJson, 'serviceTier', tier),
+                            })
+                          }
+                        />
+                      )}
+                    </Field>
+                  )}
+                  <Field label={t('admin.status')}>
+                    {(control) => (
+                      <Select<AIBindingState>
+                        {...control}
+                        value={form.state}
+                        options={(['active', 'disabled'] as const).map((state) => ({
+                          value: state,
+                          label: bindingStateLabel(state, t),
+                        }))}
+                        onValueChange={(state) => setForm({ ...form, state })}
+                      />
+                    )}
+                  </Field>
+                  <Field className="field--wide" label={t('admin.aiPanel.fields.systemPrompt')}>
+                    {(control) => (
+                      <Textarea
+                        {...control}
+                        value={form.systemPrompt}
+                        onChange={(event) => setForm({ ...form, systemPrompt: event.target.value })}
+                      />
+                    )}
+                  </Field>
+                  <Field
+                    className="field--wide"
+                    label={t('admin.aiPanel.fields.extraParametersJson')}
+                    description={t('admin.aiPanel.notices.promptCache')}
+                  >
+                    {(control) => (
+                      <Textarea
+                        {...control}
+                        className="code-input"
+                        value={form.extraJson}
+                        onChange={(event) => setForm({ ...form, extraJson: event.target.value })}
+                      />
+                    )}
+                  </Field>
                 </div>
               </details>
             </div>
-          )}
-          {error && <p className="ai-inline-error">{error}</p>}
-          {resolution?.localBinding && <ValidationHistory bindingId={resolution.localBinding.id} />}
+            {error && (
+              <p className="ai-inline-error" role="alert">
+                {error}
+              </p>
+            )}
+            {editingBindingId && <ValidationHistory bindingId={editingBindingId} />}
+          </DataBoundary>
         </form>
       </Modal>
     </>
   )
 }
 
-/**
- * Why the model picker cannot offer what the operator needs: provider listing
- * failure, empty catalog, nothing selectable for this purpose, an entry that
- * will be created on save, or an unavailable selection. Every line names one
- * condition, so the dialog never relies on the operator inferring it.
- */
 function ModelFieldHints({
-  providerModelsFailed,
-  providerModelsLoading,
-  optionCount,
-  selectableCount,
+  noCompatibleModels,
   selectedNote,
   selectedPriceMissing,
   selectedUnavailable,
 }: Readonly<{
-  providerModelsFailed: boolean
-  providerModelsLoading: boolean
-  optionCount: number
-  selectableCount: number
+  noCompatibleModels: boolean
   selectedNote: ModelPickerOption['note'] | undefined
   selectedPriceMissing: boolean
   selectedUnavailable: boolean
@@ -694,15 +679,7 @@ function ModelFieldHints({
   const { t } = useTranslation()
   return (
     <>
-      {providerModelsFailed && (
-        <small>{t('admin.aiPanel.messages.providerModelsUnavailable')}</small>
-      )}
-      {optionCount === 0 && !providerModelsLoading && (
-        <small>{t('admin.aiPanel.messages.providerHasNoModels')}</small>
-      )}
-      {optionCount > 0 && selectableCount === 0 && (
-        <small>{t('admin.aiPanel.messages.noModelServesPurpose')}</small>
-      )}
+      {noCompatibleModels && <small>{t('admin.aiPanel.messages.noModelServesPurpose')}</small>}
       {selectedNote === 'not_in_catalog' && (
         <small>{t('admin.aiPanel.messages.modelWillBeAdded')}</small>
       )}

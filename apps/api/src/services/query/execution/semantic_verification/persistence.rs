@@ -91,7 +91,8 @@ fn validate_recorded_snapshot(report: &SemanticVerificationReport) -> anyhow::Re
         );
     }
     anyhow::ensure!(
-        report.answer_units.len() <= MAX_ANSWER_UNITS && report.sources.len() <= MAX_SOURCE_ENTRIES,
+        report.answer_units.len() <= MAX_ANSWER_UNITS
+            && report.sources.len() + report.word_counts.len() <= MAX_SOURCE_ENTRIES,
         "recorded semantic input exceeds entry bounds"
     );
     anyhow::ensure!(
@@ -131,16 +132,24 @@ fn validate_recorded_snapshot(report: &SemanticVerificationReport) -> anyhow::Re
         );
     }
     anyhow::ensure!(
-        report.evidence_manifest_sha256 == preparation::manifest_sha256(&report.sources),
+        report.word_counts.iter().all(super::word_count::valid)
+            && report.word_counts.windows(2).all(|pair| pair[0].evidence_id < pair[1].evidence_id),
+        "invalid recorded word count evidence"
+    );
+    anyhow::ensure!(
+        report.evidence_manifest_sha256
+            == preparation::manifest_sha256(&report.sources, &report.word_counts),
         "recorded semantic manifest hash mismatch"
     );
     if report.answer_units.is_empty() {
-        anyhow::ensure!(report.sources.is_empty() && !matches!(report.outcome, ironrag_contracts::assistant::semantic_verification::SemanticVerificationOutcome::Completed { .. }), "completed or sourced report lacks checked answer units");
+        anyhow::ensure!(report.sources.is_empty() && report.word_counts.is_empty() && !matches!(report.outcome, ironrag_contracts::assistant::semantic_verification::SemanticVerificationOutcome::Completed { .. }), "completed or sourced report lacks checked answer units");
         return Ok(());
     }
     let raw = report.answer_units.iter().map(|unit| unit.text.as_str()).collect::<String>();
     anyhow::ensure!(
-        raw.len() <= MAX_ANSWER_UTF8_BYTES && !raw.trim().is_empty() && !report.sources.is_empty(),
+        raw.len() <= MAX_ANSWER_UTF8_BYTES
+            && !raw.trim().is_empty()
+            && (!report.sources.is_empty() || !report.word_counts.is_empty()),
         "invalid recorded semantic answer input"
     );
     anyhow::ensure!(
@@ -153,7 +162,7 @@ fn validate_recorded_snapshot(report: &SemanticVerificationReport) -> anyhow::Re
         // Recorded links are already server-resolved. Validate them against the
         // immutable recorded source bytes with the same owner as live provider
         // output; do not reconstruct or re-resolve provider handles here.
-        let prepared = PreparedSemanticVerification { question: String::new(), question_sha256: report.question_sha256.clone(), answer_sha256: report.checked_answer_sha256.clone(), manifest_sha256: report.evidence_manifest_sha256.clone(), units: report.answer_units.clone(), sources: report.sources.clone(), passages: Vec::new() };
+        let prepared = PreparedSemanticVerification { question: String::new(), question_sha256: report.question_sha256.clone(), answer_sha256: report.checked_answer_sha256.clone(), manifest_sha256: report.evidence_manifest_sha256.clone(), units: report.answer_units.clone(), sources: report.sources.clone(), word_counts: report.word_counts.clone(), passages: Vec::new() };
         let mut validated = assessment.clone();
         prepared.validate_assessment(&mut validated)?;
         anyhow::ensure!(validated == *assessment, "recorded semantic assessment disagrees with canonical validation");

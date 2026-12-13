@@ -18,7 +18,7 @@ where
 {
     sqlx::query_scalar(
         "with bundle as (
-            select context.bundle_id as id
+             select context.bundle_id as id, context.candidate_summary
             from query_execution execution
             join knowledge_context_bundle context
               on context.bundle_id = execution.context_bundle_id
@@ -101,7 +101,17 @@ where
             where current_revision.revision_id is null
                or source.workspace_id is distinct from $2
                or source.library_id is distinct from $3
-         )",
+          ) and not exists (
+             select 1 from bundle
+             cross join lateral jsonb_array_elements(coalesce(
+                bundle.candidate_summary #> '{semanticVerification,wordCounts}', '[]'::jsonb
+             )) receipt(value)
+             left join catalog_library library on library.id = $3 and library.workspace_id = $2
+             where library.lifecycle_state is distinct from 'active'
+                or receipt.value->>'libraryId' is distinct from library.id::text
+                or receipt.value->>'sourceTruthVersion' is distinct from
+                    coalesce(library.source_truth_version, 1)::text
+          )",
     )
     .bind(execution_id)
     .bind(workspace_id)
@@ -478,8 +488,9 @@ async fn lock_replay_source(
            and source_runtime.failure_code is null
            and bundle.workspace_id = $2
            and bundle.library_id = $3
-           and bundle.bundle_state = 'ready'
-           and bundle.verification_state = 'verified'
+            and bundle.bundle_state = 'ready'
+            and bundle.verification_state = 'verified'
+            and not (coalesce(bundle.candidate_summary->'semanticVerification', '{}'::jsonb) ? 'wordCounts')
            and nullif(btrim(response_turn.content_text), '') is not null
          for share of source_execution, source_runtime, response_turn, bundle",
     )

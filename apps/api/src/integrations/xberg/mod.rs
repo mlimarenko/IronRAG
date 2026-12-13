@@ -10,7 +10,7 @@ use super::extraction_protocol::{Extraction, Operation};
 use crate::shared::extraction::ExtractionOutput;
 
 pub use self::output::validate_response;
-pub use super::extraction_protocol::{CONTRACT, ENGINE, PRODUCER, PROFILE};
+pub use super::extraction_protocol::{CONTRACT, PRODUCER, PROFILE, engine_identity};
 /// Includes the unknown-header-role projection of plain native PDF tables.
 pub(crate) const TEXT_SEMANTICS: &str = "native-decoded/vision-literal/2";
 pub(crate) const XBERG_WAITERS_PER_PROCESS: usize = 2;

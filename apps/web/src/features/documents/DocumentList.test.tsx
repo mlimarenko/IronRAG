@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import i18n from '@/shared/i18n'
-import type { CostSummary } from '@/shared/format'
+import { formatUnpricedCalls, type CostSummary } from '@/shared/format'
 import type { DocumentItem } from '@/shared/types'
 
 import { DocumentList } from './DocumentList'
@@ -33,33 +33,14 @@ function buildDocument(overrides: DocumentItemOverrides = {}): DocumentItem {
   } as DocumentItem
 }
 
-function stubPagination(overrides: Record<string, unknown> = {}) {
-  return {
-    canGoNext: false,
-    canGoPrevious: false,
-    currentPageNumber: 1,
-    goToNextPage: vi.fn(),
-    goToPage: vi.fn(),
-    goToPreviousPage: vi.fn(),
-    pageSize: 50,
-    show: false,
-    totalPages: null,
-    visibleRangeEnd: 0,
-    visibleRangeStart: 0,
-    ...overrides,
-  }
-}
-
 function stubDocuments({
   items,
   filteredTotal,
   pagination,
-  statusCounts = null,
 }: {
   items: DocumentItem[]
   filteredTotal: number | null
-  pagination: ReturnType<typeof stubPagination>
-  statusCounts?: DocumentsQueries['statusCounts']
+  pagination?: Partial<DocumentsQueries['pagination']>
 }): DocumentsQueries {
   return {
     activateListPollGrace: vi.fn(),
@@ -74,7 +55,24 @@ function stubDocuments({
     libraryCostSummary: null,
     loadError: null,
     loadFirstPage: vi.fn(),
-    pagination,
+    pagination: {
+      canGoNext: filteredTotal !== null && filteredTotal > items.length,
+      canGoPrevious: false,
+      currentPageNumber: 1,
+      goToNextPage: vi.fn(),
+      goToPage: vi.fn(),
+      goToPreviousPage: vi.fn(),
+      pageSize: 50,
+      pageTargets: [],
+      paginationError: null,
+      retryPagination: vi.fn(),
+      navigating: false,
+      show: false,
+      totalPages: null,
+      visibleRangeStart: items.length ? 1 : 0,
+      visibleRangeEnd: items.length,
+      ...pagination,
+    },
     searchDerivation: { search: '', searchStatus: [], normalizedSearch: null, searchRanges: null },
     selectDoc: vi.fn(),
     selectedDoc: null,
@@ -86,9 +84,8 @@ function stubDocuments({
     },
     sortBy: 'uploaded_at',
     sortOrder: 'desc',
-    statusCounts,
-    totalCount: null,
     webRuns: [],
+    webRunsFailed: false,
     webRunsRefreshing: false,
     workspaceCostSummary: null,
   } as unknown as DocumentsQueries
@@ -109,13 +106,13 @@ function stubList(overrides: Record<string, unknown> = {}) {
     setSelectedIds: vi.fn(),
     showSelectAllMatching: false,
     toggleAllVisible: vi.fn(),
-    toggleDetailColumns: vi.fn(),
     toggleSelection: vi.fn(),
     ...overrides,
   } as unknown as DocumentsList
 }
 
-function stubUrl(statusBucket: UrlState['statusBucket'], searchQuery = ''): UrlState {
+function stubUrl(overrides: Partial<UrlState> = {}): UrlState {
+  const searchQuery = overrides.searchQuery ?? ''
   return {
     applyGridState: vi.fn(),
     columnFilters: undefined,
@@ -128,45 +125,59 @@ function stubUrl(statusBucket: UrlState['statusBucket'], searchQuery = ''): UrlS
       page: 1,
       pageSize: 50,
     },
-    listFilter: {},
+    indexing: undefined,
+    indexingBucket: null,
     pageSize: 50,
     searchQuery,
     selectedDocumentId: null,
     snapshotAt: null,
     sortValue: 'uploaded_at:desc',
-    statusBucket,
+    tab: 'documents',
     updateSearchParamState: vi.fn(),
-  } as unknown as UrlState
+    ...overrides,
+  }
 }
 
 function renderList({
   canWrite = false,
   documents,
   list,
-  showDetailColumns = false,
   url,
 }: {
   canWrite?: boolean
   documents: DocumentsQueries
   list: DocumentsList
-  showDetailColumns?: boolean
   url: UrlState
 }) {
   return render(
     <MemoryRouter>
-      <DocumentList
-        canWrite={canWrite}
-        documents={documents}
-        list={list}
-        locale="en"
-        showDetailColumns={showDetailColumns}
-        url={url}
-      />
+      <DocumentList canWrite={canWrite} documents={documents} list={list} locale="en" url={url} />
     </MemoryRouter>,
   )
 }
 
 describe('DocumentList selection actions', () => {
+  it('opens the document from a data cell but does not open it from the checkbox', async () => {
+    await i18n.changeLanguage('en')
+    const user = userEvent.setup()
+    const document = buildDocument()
+    const documents = stubDocuments({
+      items: [document],
+      filteredTotal: 1,
+    })
+    const list = stubList()
+    renderList({ documents, list, url: stubUrl() })
+    const row = screen.getByRole('row', { name: /handbook\.txt/ })
+
+    await user.click(within(row).getByRole('cell', { name: 'text/plain' }))
+    expect(documents.selectDoc).toHaveBeenCalledExactlyOnceWith(document)
+    expect(list.toggleAllVisible).not.toHaveBeenCalled()
+
+    await user.click(within(row).getByRole('checkbox'))
+    expect(list.toggleAllVisible).toHaveBeenCalledExactlyOnceWith(true, [document])
+    expect(documents.selectDoc).toHaveBeenCalledTimes(1)
+  })
+
   for (const [locale, label] of [
     ['en', 'Clear selection'],
     ['ru', 'Снять выделение'],
@@ -181,10 +192,9 @@ describe('DocumentList selection actions', () => {
           documents: stubDocuments({
             items: [buildDocument()],
             filteredTotal: 1,
-            pagination: stubPagination(),
           }),
           list,
-          url: stubUrl('all'),
+          url: stubUrl(),
         })
 
         const clear = screen.getByRole('button', { name: label })
@@ -220,21 +230,20 @@ describe('DocumentList empty state', () => {
           buildDocument({ id: 'zero-byte', fileName: 'empty.txt', fileSize: 0 }),
         ],
         filteredTotal: 2,
-        pagination: stubPagination(),
       }),
       list: stubList(),
-      url: stubUrl('all'),
+      url: stubUrl(),
     })
-    const absent = screen.getByText('Not available').closest('tr')!
+    const absent = within(screen.getByRole('table')).getByText('Not available').closest('tr')!
     expect(absent).not.toHaveTextContent('0 B')
     expect(screen.getByText('empty.txt').closest('tr')).toHaveTextContent('0 B')
   })
 
   it('names a filtered empty set instead of claiming the library is empty', () => {
     renderList({
-      documents: stubDocuments({ items: [], filteredTotal: null, pagination: stubPagination() }),
+      documents: stubDocuments({ items: [], filteredTotal: null }),
       list: stubList(),
-      url: stubUrl('failed'),
+      url: stubUrl({ columnFilters: { status: ['failed'] } }),
     })
 
     // "No documents yet" is the true-empty-library sentence; a status filter
@@ -243,22 +252,64 @@ describe('DocumentList empty state', () => {
     expect(screen.getByText('No documents in this filter')).toBeInTheDocument()
   })
 
-  it('names an empty indexing-gap set as no gaps, not a missing library', () => {
+  it.each([null, 0])(
+    'offers only a reset for an empty index result with total %s',
+    (filteredTotal) => {
+      renderList({
+        canWrite: true,
+        documents: stubDocuments({ items: [], filteredTotal }),
+        list: stubList(),
+        url: stubUrl({ indexing: 'vector_gap', indexingBucket: 'vectorgap' }),
+      })
+
+      expect(screen.queryByText('No documents yet')).not.toBeInTheDocument()
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'No documents are missing their semantic index',
+      )
+      expect(screen.queryByRole('table')).toBeNull()
+      expect(screen.queryByRole('note')).toBeNull()
+      expect(screen.getByRole('button')).toHaveAccessibleName('Clear indexing filter')
+    },
+  )
+
+  it('keeps search and filters editable when a search narrows an index result to zero', () => {
     renderList({
-      documents: stubDocuments({ items: [], filteredTotal: null, pagination: stubPagination() }),
+      canWrite: true,
+      documents: stubDocuments({ items: [], filteredTotal: 0 }),
       list: stubList(),
-      url: stubUrl('vectorgap'),
+      url: stubUrl({ indexing: 'vector_gap', indexingBucket: 'vectorgap', searchQuery: 'missing' }),
     })
 
-    expect(screen.queryByText('No documents yet')).not.toBeInTheDocument()
-    expect(screen.getByText('No documents are missing their semantic index')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('missing')).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Values in Status' })).toBeEnabled()
+    expect(screen.getByRole('note')).toHaveTextContent('Documents missing their semantic index')
+    expect(screen.queryByText('No documents are missing their semantic index')).toBeNull()
+    expect(screen.queryByText(/No document on this page can be reprocessed/)).toBeNull()
+  })
+
+  it.each([
+    { isScopePending: true },
+    { isLoading: true },
+    { loadError: 'Could not load documents' },
+  ])('does not treat an unsettled index result as empty: %o', (state) => {
+    renderList({
+      documents: {
+        ...stubDocuments({ items: [], filteredTotal: 0 }),
+        ...state,
+      },
+      list: stubList(),
+      url: stubUrl({ indexing: 'graph_gap', indexingBucket: 'graphgap' }),
+    })
+
+    expect(screen.queryByText('No ready documents are missing fact relationships')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Clear indexing filter' })).toBeEnabled()
   })
 
   it('keeps the true-empty library message for an unfiltered list', () => {
     renderList({
-      documents: stubDocuments({ items: [], filteredTotal: 0, pagination: stubPagination() }),
+      documents: stubDocuments({ items: [], filteredTotal: 0 }),
       list: stubList(),
-      url: stubUrl('all'),
+      url: stubUrl(),
     })
 
     expect(screen.getByText('No documents yet')).toBeInTheDocument()
@@ -270,63 +321,23 @@ describe('DocumentList pagination summary', () => {
     await i18n.changeLanguage('en')
   })
 
-  it('offers localized paused and pending-content status filters with scoped counts', () => {
-    renderList({
-      documents: stubDocuments({
-        items: [
-          buildDocument({ status: 'paused' }),
-          buildDocument({ id: 'doc-2', status: 'pending_materialization' }),
-        ],
-        filteredTotal: 2,
-        pagination: stubPagination(),
-        statusCounts: {
-          total: 2,
-          readable: 0,
-          ready: 0,
-          queued: 0,
-          processing: 0,
-          paused: 1,
-          pendingMaterialization: 1,
-          canceled: 0,
-          failed: 0,
-          empty: 0,
-        },
-      }),
-      list: stubList(),
-      url: stubUrl('all'),
-    })
-    expect(screen.getByRole('button', { name: 'Paused · 1' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Awaiting content · 1' })).toBeInTheDocument()
-  })
-
-  it('does not present the old scope count under a pending new search', () => {
+  it('hides the old scope count and select-all action under a pending new search', () => {
     renderList({
       documents: {
         ...stubDocuments({
           items: [buildDocument()],
           filteredTotal: 21,
-          pagination: stubPagination(),
-          statusCounts: {
-            total: 21,
-            readable: 21,
-            ready: 21,
-            queued: 0,
-            paused: 0,
-            pendingMaterialization: 0,
-            processing: 0,
-            canceled: 0,
-            failed: 0,
-            empty: 0,
-          },
         }),
         isScopePending: true,
       },
-      list: stubList(),
-      url: stubUrl('all', 'new search'),
+      list: stubList({ selectedIds: new Set(['doc-1']), showSelectAllMatching: true }),
+      url: stubUrl({ searchQuery: 'new search' }),
     })
     expect(screen.queryByText('21 rows')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Ready' })).toBeInTheDocument()
-    expect(screen.getByRole('table')).toHaveAttribute('aria-busy', 'true')
+    expect(screen.queryByText('Row 1 of 21')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Select all 21' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Values in Status' })).toBeInTheDocument()
+    expect(screen.getByRole('table').closest('.data-grid')).toHaveAttribute('aria-busy', 'true')
   })
 
   it('omits the total when the filtered total is unknown', () => {
@@ -338,10 +349,9 @@ describe('DocumentList pagination summary', () => {
       documents: stubDocuments({
         items,
         filteredTotal: null,
-        pagination: stubPagination({ show: true, visibleRangeEnd: 2, visibleRangeStart: 1 }),
       }),
       list: stubList(),
-      url: stubUrl('graphgap'),
+      url: stubUrl({ indexing: 'graph_gap', indexingBucket: 'graphgap' }),
     })
 
     expect(screen.getByText('1–2')).toBeInTheDocument()
@@ -354,13 +364,57 @@ describe('DocumentList pagination summary', () => {
       documents: stubDocuments({
         items,
         filteredTotal: 42,
-        pagination: stubPagination({ show: true, visibleRangeEnd: 2, visibleRangeStart: 1 }),
       }),
       list: stubList(),
-      url: stubUrl('all'),
+      url: stubUrl(),
     })
 
     expect(screen.getByText('1–2 of 42')).toBeInTheDocument()
+  })
+
+  it('does not mark the grid busy while a background page transition runs', () => {
+    renderList({
+      documents: stubDocuments({
+        items: [buildDocument()],
+        filteredTotal: 42,
+        pagination: {
+          navigating: true,
+          canGoNext: false,
+          pageTargets: [1, 2],
+          totalPages: 2,
+        },
+      }),
+      list: stubList(),
+      url: stubUrl(),
+    })
+
+    const grid = screen.getByRole('table').closest('.data-grid')
+    expect(grid).not.toHaveAttribute('aria-busy')
+    expect(screen.getByRole('button', { name: 'Page 2' })).toBeEnabled()
+    for (const name of ['Previous', 'Next']) {
+      expect(screen.getByRole('button', { name })).toHaveAttribute('aria-disabled', 'true')
+    }
+  })
+
+  it('shows a localized page failure with a retry that keeps the current page', async () => {
+    const retryPagination = vi.fn()
+    renderList({
+      documents: stubDocuments({
+        items: [buildDocument()],
+        filteredTotal: 42,
+        pagination: {
+          paginationError: 'Could not open the requested page',
+          retryPagination,
+        },
+      }),
+      list: stubList(),
+      url: stubUrl(),
+    })
+
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('Could not open the requested page')
+    await userEvent.setup().click(within(alert).getByRole('button', { name: 'Try again' }))
+    expect(retryPagination).toHaveBeenCalledOnce()
   })
 })
 
@@ -369,27 +423,24 @@ describe('DocumentList column headers', () => {
     await i18n.changeLanguage('en')
   })
 
-  it('sends a detail-column sort as a server sort, not a page-scoped reorder', async () => {
+  it('offers cost sorting in the column on first render and sends it to the server', async () => {
     // Regression: Cost used to be a page-local sort that never reached the
     // list request. The header must now drive the shared grid state, whose sort
     // is what crosses the wire.
     const applyGridState = vi.fn()
-    const url = { ...stubUrl('all'), applyGridState } as unknown as UrlState
+    const url = stubUrl({ applyGridState })
     renderList({
       documents: stubDocuments({
         items: [buildDocument({ id: 'a' })],
         filteredTotal: 10,
-        pagination: stubPagination({ show: true, visibleRangeEnd: 1, visibleRangeStart: 1 }),
       }),
       list: stubList(),
-      showDetailColumns: true,
       url,
     })
 
     await userEvent
       .setup()
-      .click(within(screen.getByRole('columnheader', { name: /Cost/ })).getByRole('button'))
-    await userEvent.setup().click(screen.getByRole('menuitem', { name: /ascending/i }))
+      .click(within(screen.getByRole('columnheader', { name: /Cost/ })).getAllByRole('button')[0]!)
 
     expect(applyGridState).toHaveBeenCalledOnce()
     expect(applyGridState.mock.calls[0]![0](url.gridState)).toEqual(
@@ -410,6 +461,15 @@ describe('DocumentList cost freshness', () => {
     display?: string
   }[] = [
     { name: 'absent summary', summary: null },
+    {
+      name: 'unpriced calls without a known charge',
+      summary: {
+        costRollupFreshness: 'current',
+        costCoverage: 'unknown',
+        unpricedProviderCallCount: 1,
+      },
+      display: 'Unknown',
+    },
     { name: 'missing currency', summary: { costRollupFreshness: 'current', totalCost: '1.23' } },
     {
       name: 'known zero',
@@ -446,33 +506,39 @@ describe('DocumentList cost freshness', () => {
     },
   ]
 
-  it.each(cases)('preserves cost text and title for $name', ({ summary, exactTitle, display }) => {
-    const { container } = renderList({
-      documents: {
-        ...stubDocuments({
-          items: [buildDocument()],
-          filteredTotal: 1,
-          pagination: stubPagination(),
-        }),
-        libraryCostSummary: summary,
-      },
-      list: stubList(),
-      url: stubUrl('all'),
-    })
-    const unpricedSuffix =
-      exactTitle && summary?.unpricedProviderCallCount
-        ? ` · ${summary.unpricedProviderCallCount} ${i18n.t('documents.unpriced')}`
-        : ''
-    const expectedTitle = exactTitle
-      ? `${exactTitle}${unpricedSuffix}`
-      : (display ?? i18n.t('common.costUnknown'))
-    const cell = within(container).getByTitle(`Library cost: ${expectedTitle}`)
-    expect(within(cell).getByText(display ?? i18n.t('common.costUnknown'))).toBeInTheDocument()
-    if (summary?.costRollupFreshness === 'reconciling') {
-      expect(cell.textContent).not.toContain('123.45')
-      expect(cell.title).not.toContain('unpriced')
-    }
-  })
+  it.each(cases)(
+    'shows exact cost details only for a known amount: $name',
+    async ({ summary, exactTitle, display }) => {
+      const { container } = renderList({
+        documents: {
+          ...stubDocuments({
+            items: [buildDocument()],
+            filteredTotal: 1,
+          }),
+          libraryCostSummary: summary,
+        },
+        list: stubList(),
+        url: stubUrl(),
+      })
+      const unpricedSuffix =
+        exactTitle && summary?.unpricedProviderCallCount
+          ? ` · ${formatUnpricedCalls(summary.unpricedProviderCallCount, i18n.getFixedT('en'), 'en')}`
+          : ''
+      const cell = within(container).getByText('Library cost').parentElement!
+      expect(within(cell).getByText(display ?? i18n.t('common.notAvailable'))).toBeInTheDocument()
+      expect(cell).not.toHaveAttribute('title')
+      if (exactTitle) {
+        await userEvent.click(cell)
+        expect(screen.getByRole('dialog', { name: 'Library cost' })).toHaveTextContent(
+          `Library cost: ${exactTitle}${unpricedSuffix}`,
+        )
+      }
+      if (summary?.costRollupFreshness === 'reconciling') {
+        expect(cell.textContent).not.toContain('123.45')
+        expect(cell).not.toHaveRole('button')
+      }
+    },
+  )
 
   it('marks a reconciling cost cell as updating, never a fabricated amount', () => {
     const { container } = renderList({
@@ -480,7 +546,6 @@ describe('DocumentList cost freshness', () => {
         ...stubDocuments({
           items: [buildDocument()],
           filteredTotal: 1,
-          pagination: stubPagination(),
         }),
         libraryCostSummary: {
           costRollupFreshness: 'reconciling',
@@ -492,10 +557,10 @@ describe('DocumentList cost freshness', () => {
         },
       } as unknown as DocumentsQueries,
       list: stubList(),
-      url: stubUrl('all'),
+      url: stubUrl(),
     })
 
-    expect(within(container).getByTitle(/Library cost: Updating/)).toBeInTheDocument()
+    expect(within(container).getByText('Library cost').parentElement).toHaveTextContent('Updating')
     expect(container.textContent).not.toContain('\u2265')
   })
 })

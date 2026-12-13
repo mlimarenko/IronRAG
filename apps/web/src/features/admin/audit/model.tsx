@@ -10,30 +10,24 @@ import type { AuditEventPageResponse, AuditEventResponse } from '@/shared/api/ge
 import {
   gridFacetKey,
   gridFacetValue,
+  textFacet,
   type GridColumn,
   type GridFacetOption,
   type GridState,
 } from '@/shared/data-grid'
 import { formatCurrencyAmount, formatDate } from '@/shared/format'
 import { parseLocalizedDateRange } from '@/shared/lib/localizedDateRange'
+import { Tooltip } from '@/shared/Tooltip'
 import type { Locale } from '@/shared/types'
 import { Badge } from '@/shared/ui'
 
-/**
- * The audit grid columns. Ids are the server's own vocabulary — the `sortBy`
- * values, the `facetColumn` values and the query-parameter names all agree on
- * `actor`, `action`, `surface`, `result` and `created_at` — so a column id maps
- * to a facet request and a server sort without a lookup table that could drift.
- */
-const AUDIT_GRID_COLUMNS: readonly AuditGridColumnId[] = [
-  'actor',
-  'action',
-  'surface',
-  'result',
-  'created_at',
-]
-
-const GRID_COLUMN_IDS = new Set<string>(AUDIT_GRID_COLUMNS)
+export const auditFacetDecoders = {
+  actor: textFacet,
+  action: textFacet,
+  surface: textFacet,
+  result: textFacet,
+  created_at: textFacet,
+} satisfies Record<AuditGridColumnId, typeof textFacet>
 
 /** The one localized formatting for a whole timestamp, shared by cells and facets. */
 const TIMESTAMP_FORMAT: Intl.DateTimeFormatOptions = {
@@ -206,8 +200,6 @@ export function auditFacetLabel(
   }
 }
 
-/** Whether a selection list carries the null bucket, typed (`null` key) — never the string "null". */
-
 /** Server facet rows -> typed grid options. The key is derived here, never trusted from the wire. */
 export function auditFacetOptions(
   column: AuditGridColumnId,
@@ -221,7 +213,6 @@ export function auditFacetOptions(
       key: gridFacetKey(value),
       value,
       label: auditFacetLabel(column, value, row.label, t, locale),
-      ...(value === null ? {} : { title: value }),
       count: row.count,
     }
   })
@@ -246,7 +237,7 @@ export function auditSelectedFacets(
   const result: Record<string, GridFacetOption[]> = {}
   for (const [columnId, keys] of Object.entries(filters)) {
     if (keys.length === 0) continue
-    if (!GRID_COLUMN_IDS.has(columnId)) continue
+    if (!Object.hasOwn(auditFacetDecoders, columnId)) continue
     const column = columnId as AuditGridColumnId
     result[columnId] = keys.map((key) => {
       const decoded = gridFacetValue(key)
@@ -311,7 +302,9 @@ export function auditGridColumns({
           <strong>{localizeAuditAction(event.actionKind, t)}</strong>
           {shouldShowAuditMessage(event) ? <p>{event.redactedMessage}</p> : null}
           {compactAuditSubject(event.subjectSummary) ? (
-            <small title={event.subjectSummary}>{compactAuditSubject(event.subjectSummary)}</small>
+            <Tooltip content={event.subjectSummary}>
+              <small>{compactAuditSubject(event.subjectSummary)}</small>
+            </Tooltip>
           ) : null}
           {showAssistant && event.assistantCall ? (
             <>
@@ -367,9 +360,11 @@ export function auditGridColumns({
       align: 'end',
       value: (event) => event.createdAt,
       cell: (event) => (
-        <time dateTime={event.createdAt} title={event.createdAt}>
-          {formatDate(event.createdAt, locale, TIMESTAMP_FORMAT)}
-        </time>
+        <Tooltip content={event.createdAt}>
+          <time dateTime={event.createdAt}>
+            {formatDate(event.createdAt, locale, TIMESTAMP_FORMAT)}
+          </time>
+        </Tooltip>
       ),
       displayText: (event) => formatDate(event.createdAt, locale, TIMESTAMP_FORMAT),
     },
@@ -467,53 +462,6 @@ export function deriveAuditSearch(raw: string, locale: Locale, t: TFunction): Au
     any = true
   }
   return any ? hints : {}
-}
-
-/** Validate a typed filter key without throwing on a malformed URL value. */
-function isValidFilterKey(key: string): boolean {
-  try {
-    gridFacetValue(key)
-    return true
-  } catch {
-    return false
-  }
-}
-
-/** Decode the `filters` URL parameter; unknown columns and malformed keys are dropped. */
-export function parseAuditFilters(raw: string | null | undefined): GridState['filters'] {
-  if (!raw) return {}
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return {}
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-  const filters: GridState['filters'] = {}
-  for (const [columnId, keys] of Object.entries(parsed as Record<string, unknown>)) {
-    if (!GRID_COLUMN_IDS.has(columnId) || !Array.isArray(keys)) continue
-    const valid = keys.filter(
-      (key): key is string => typeof key === 'string' && isValidFilterKey(key),
-    )
-    if (valid.length > 0) filters[columnId] = valid
-  }
-  return filters
-}
-
-/** Encode the grid filters for the URL; null when nothing is selected. */
-export function serializeAuditFilters(filters: GridState['filters']): string | null {
-  const entries = Object.entries(filters).filter(([, keys]) => keys.length > 0)
-  if (entries.length === 0) return null
-  return JSON.stringify(Object.fromEntries(entries))
-}
-
-/** Decode the `sort` URL parameter into a grid sort, or null. */
-export function parseAuditSort(raw: string | null | undefined): GridState['sort'] {
-  if (!raw) return null
-  const [columnId, direction] = raw.split(':')
-  if (!columnId || (direction !== 'asc' && direction !== 'desc')) return null
-  if (!GRID_COLUMN_IDS.has(columnId)) return null
-  return { columnId, direction }
 }
 
 const COLUMN_FILTER_FIELD = {

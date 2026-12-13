@@ -13,6 +13,7 @@ import pytest
 
 import ironrag_connector.sources.youtrack.adapter as youtrack_adapter_module
 from ironrag_connector import (
+    IncompleteCensusError,
     PolicyOverrides,
     PushPolicy,
     ResolvedLibraryTarget,
@@ -35,6 +36,9 @@ from ironrag_connector.sources.youtrack.adapter import (
     ItemObservationSkipped,
     YouTrackAdapter,
     YouTrackApi,
+    YouTrackArticleSnapshotError,
+    YouTrackIssueSnapshotError,
+    YouTrackRelatedSnapshotError,
 )
 from ironrag_connector.sources.youtrack.config import YouTrackSettings
 from ironrag_connector.sources.youtrack.mapping import KIND_ARTICLE, KIND_ISSUE
@@ -554,6 +558,26 @@ async def test_iter_items_emits_stable_identity_routing_and_composite_token() ->
         "reporter_login": "writer",
     }
     assert client.validation_count == 2
+
+
+@pytest.mark.asyncio
+async def test_iter_items_yields_articles_before_issue_related_expansion() -> None:
+    article = _article()
+    issue = _issue()
+    client = FakeYouTrackClient(
+        [article],
+        {"226-0": article},
+        issue_summaries=[issue],
+        issue_details={"3-0": issue},
+    )
+    adapter = _adapter(_settings(), client=client)
+    iterator = adapter.iter_items()
+
+    first = await anext(iterator)
+
+    assert first.kind == KIND_ARTICLE
+    assert all(kind == KIND_ARTICLE for kind, _ in client.comment_reads)
+    assert client.issue_fetches == []
 
 
 @pytest.mark.asyncio
@@ -1168,6 +1192,47 @@ async def test_iter_items_emits_both_kinds_together() -> None:
     assert adapter.primary_kinds == (KIND_ARTICLE, KIND_ISSUE)
 
 
+@pytest.mark.asyncio
+async def test_issue_walk_visits_unseen_then_moves_then_oldest_and_preserves_ties() -> None:
+    issues = [_issue(id=f"3-{n}") for n in range(7)]
+    adapter = _adapter(_settings(), client=FakeYouTrackClient([], {}, issue_summaries=issues))
+    adapter.observation_order = lambda kind: {
+        "3-0": (2, "2026-01-02T00:00:00+00:00"),
+        "3-1": (2, "2026-01-01T00:00:00+00:00"),
+        "3-3": (2, "2026-01-01T00:00:00+00:00"),
+        "3-5": (1, "2026-02-02T00:00:00+00:00"),
+        "3-6": (1, "2026-02-01T00:00:00+00:00"),
+    }
+
+    assert [ref.item_id async for ref in adapter.iter_items()] == [
+        "3-2",
+        "3-4",
+        "3-6",
+        "3-5",
+        "3-1",
+        "3-3",
+        "3-0",
+    ]
+
+
+def test_observation_order_uses_the_latest_copy_per_item(tmp_path: Path) -> None:
+    state = StateStore(tmp_path / "state.sqlite")
+    key = "youtrack:issue:3-0"
+    for library_id in ("lib-1", "lib-2"):
+        state.record_document_location(
+            kind=KIND_ISSUE,
+            item_id="3-0",
+            external_key=key,
+            ironrag_document_id=f"doc-{library_id}",
+            ironrag_library_id=library_id,
+        )
+
+    copies = state.locations_for(KIND_ISSUE, "3-0")
+    assert state.observation_order(KIND_ISSUE) == {"3-0": (2, max(c.observed_at for c in copies))}
+    assert state.observation_order(KIND_ARTICLE) == {}
+    state.close()
+
+
 def test_complete_primary_censuses_require_missing_deletion() -> None:
     adapter = _adapter(_settings(), client=FakeYouTrackClient([], {}))
 
@@ -1249,6 +1314,43 @@ async def test_iter_items_census_restricted_parent_reads_no_children() -> None:
     # A restricted access chain means the related collections are never read,
     # so a restricted parent cannot leak child bytes through the census either.
     assert client.comment_reads == []
+
+
+@pytest.mark.asyncio
+async def test_registered_users_visibility_is_indexable_but_narrow_group_is_not() -> None:
+    registered = _article(
+        visibility={
+            "$type": "LimitedVisibility",
+            "permittedUsers": [],
+            "permittedGroups": [
+                {
+                    "id": "3-9",
+                    "name": "Зарегистрированные пользователи",
+                    "$type": "RegisteredUsersGroup",
+                }
+            ],
+        }
+    )
+    narrow = _article(
+        id="226-1",
+        idReadable="DOCS-A-2",
+        visibility={
+            "$type": "LimitedVisibility",
+            "permittedUsers": [],
+            "permittedGroups": [{"id": "3-10", "$type": "UserGroup"}],
+        },
+    )
+    client = FakeYouTrackClient([registered, narrow], {"226-0": registered, "226-1": narrow})
+    adapter = _adapter(_settings(), client=client)
+
+    refs = [ref async for ref in adapter.iter_items()]
+
+    assert len(refs) == 2
+    assert adapter._visibility_census[KIND_ARTICLE]["restricted_parents"] == 1
+    registered_fetch = await adapter.fetch(refs[0])
+    narrow_fetch = await adapter.fetch(refs[1])
+    assert isinstance(registered_fetch, SourceFetchMaterialized)
+    assert isinstance(narrow_fetch, SourceFetchDelete)
 
 
 @pytest.mark.asyncio
@@ -1340,7 +1442,7 @@ async def test_issue_snapshot_still_aborts_when_the_id_set_itself_changes() -> N
 
     adapter = _adapter(_settings(), client=AppearingIssueClient())
 
-    with pytest.raises(YouTrackError, match="issue snapshot changed between validation passes"):
+    with pytest.raises(YouTrackIssueSnapshotError, match="issue snapshot changed"):
         _ = [ref async for ref in adapter.iter_items()]
 
 
@@ -1693,7 +1795,7 @@ class ChangingIdentityClient(FakeYouTrackClient):
 async def test_inconsistent_validation_snapshots_abort_before_yielding() -> None:
     adapter = _adapter(_settings(), client=ChangingSnapshotClient())
 
-    with pytest.raises(YouTrackError, match="changed between validation passes"):
+    with pytest.raises(YouTrackArticleSnapshotError, match="changed between validation passes"):
         _ = [ref async for ref in adapter.iter_items()]
 
 
@@ -2474,28 +2576,126 @@ async def test_embedded_link_target_missing_from_paginated_snapshot_requires_del
     assert fetched.enforcement is SourceDeleteEnforcement.REQUIRED
 
 
+class _OneItemRelatedDriftClient(FakeYouTrackClient):
+    """Drift exactly one item's related collection between validation passes."""
+
+    def __init__(
+        self,
+        *,
+        kind: str,
+        unstable_id: str,
+        summaries: list[dict[str, object]],
+        details: dict[str, dict[str, object]],
+        issue_summaries: list[dict[str, object]] | None = None,
+        issue_details: dict[str, dict[str, object]] | None = None,
+    ) -> None:
+        super().__init__(
+            summaries,
+            details,
+            issue_summaries=issue_summaries,
+            issue_details=issue_details,
+        )
+        self._kind = kind
+        self._unstable_id = unstable_id
+        self._drift_reads = 0
+
+    async def list_issue_comments(self, issue_id: str) -> AsyncIterator[dict[str, object]]:
+        if self._kind != KIND_ISSUE or issue_id != self._unstable_id:
+            async for comment in super().list_issue_comments(issue_id):
+                yield comment
+            return
+        self._drift_reads += 1
+        yield _comment(
+            "7-drift", f"version-{self._drift_reads}", created=100, updated=self._drift_reads
+        )
+
+    async def list_article_comments(self, article_id: str) -> AsyncIterator[dict[str, object]]:
+        if self._kind != KIND_ARTICLE or article_id != self._unstable_id:
+            async for comment in super().list_article_comments(article_id):
+                yield comment
+            return
+        self._drift_reads += 1
+        yield _comment(
+            "8-drift", f"version-{self._drift_reads}", created=100, updated=self._drift_reads
+        )
+
+
 @pytest.mark.asyncio
-async def test_related_collections_must_stabilize_before_ref_is_yielded() -> None:
-    issue = _issue(commentsCount=1)
+@pytest.mark.parametrize("kind", [KIND_ISSUE, KIND_ARTICLE])
+async def test_unstable_related_snapshot_withholds_one_item_and_finishes_both_batches(
+    kind: str,
+) -> None:
+    """The unstable item is withheld; its batch neighbour and the next batch publish."""
 
-    class DriftingCommentsClient(FakeYouTrackClient):
-        def __init__(self) -> None:
-            super().__init__([], {}, issue_summaries=[issue], issue_details={"3-0": issue})
-            self._comment_reads = 0
+    if kind == KIND_ISSUE:
+        unstable = _issue(id="3-1", idReadable="IRG-84", commentsCount=1)
+        client = _OneItemRelatedDriftClient(
+            kind=kind,
+            unstable_id="3-1",
+            summaries=[],
+            details={},
+            issue_summaries=[unstable, _issue(), _issue(id="3-2", idReadable="IRG-85")],
+            issue_details={"3-1": unstable},
+        )
+        expected = ["3-0", "3-2"]
+    else:
+        unstable = _article(id="226-1", idReadable="DOCS-A-2", attachments=[])
+        client = _OneItemRelatedDriftClient(
+            kind=kind,
+            unstable_id="226-1",
+            summaries=[
+                unstable,
+                _article(attachments=[]),
+                _article(id="226-2", idReadable="DOCS-A-3", attachments=[]),
+            ],
+            details={},
+        )
+        expected = ["226-0", "226-2"]
+    adapter = _adapter(_settings(sync_concurrency=2), client=client)
 
+    yielded: list[SourceItemRef] = []
+    with pytest.raises(IncompleteCensusError) as raised:
+        async for ref in adapter.iter_items():
+            yielded.append(ref)
+
+    assert [ref.item_id for ref in yielded] == expected
+    assert raised.value.scopes == (f"{kind}:{unstable['id']}",)
+
+
+@pytest.mark.asyncio
+async def test_related_listing_failure_still_aborts_the_whole_sweep() -> None:
+    """A whole-listing error is not an item-local snapshot and must not be hidden."""
+
+    class FailingListingClient(FakeYouTrackClient):
         async def list_issue_comments(self, issue_id: str) -> AsyncIterator[dict[str, object]]:
-            self._comment_reads += 1
-            yield _comment(
-                "7-1",
-                f"version-{self._comment_reads}",
-                created=100,
-                updated=self._comment_reads,
-            )
+            raise YouTrackError("issues comments endpoint failed")
+            yield {}  # pragma: no cover
 
-    adapter = _adapter(_settings(), client=DriftingCommentsClient())
+    issue = _issue(commentsCount=1)
+    client = FailingListingClient([], {}, issue_summaries=[issue], issue_details={"3-0": issue})
+    adapter = _adapter(_settings(), client=client)
 
-    with pytest.raises(YouTrackError, match="related collections did not stabilize"):
+    with pytest.raises(YouTrackError):
         _ = [ref async for ref in adapter.iter_items()]
+
+
+@pytest.mark.asyncio
+async def test_observe_item_still_surfaces_an_unstable_related_snapshot() -> None:
+    """Enumeration isolates the item-local error; a direct observation keeps it."""
+
+    unstable = _issue(id="3-1", idReadable="IRG-84", commentsCount=1)
+    client = _OneItemRelatedDriftClient(
+        kind=KIND_ISSUE,
+        unstable_id="3-1",
+        summaries=[],
+        details={},
+        issue_summaries=[unstable],
+        issue_details={"3-1": unstable},
+    )
+    adapter = _adapter(_settings(), client=client)
+
+    with pytest.raises(YouTrackRelatedSnapshotError):
+        await adapter.observe_item(KIND_ISSUE, "3-1")
 
 
 @pytest.mark.asyncio

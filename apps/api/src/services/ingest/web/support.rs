@@ -1,6 +1,43 @@
 use super::*;
 
-use crate::shared::extraction::file_extract::{ExtractionFailureClass, UploadAdmissionError};
+use crate::{
+    infra::repositories::ingest_repository::ContentRevisionIngestUnitCompletedArtifact,
+    services::ingest::service::INGEST_STAGE_EXTRACT_CONTENT,
+    shared::extraction::{
+        file_extract::{ExtractionFailureClass, FileExtractionPlan, UploadAdmissionError},
+        html_main_content::HTML_EXTRACTION_KIND,
+    },
+};
+
+pub(super) fn admitted_html_unit(
+    plan: FileExtractionPlan,
+) -> Option<ContentRevisionIngestUnitCompletedArtifact> {
+    use sha2::{Digest as _, Sha256};
+    if plan.extraction_kind != HTML_EXTRACTION_KIND {
+        return None;
+    }
+    let content = plan.source_text.unwrap_or_default();
+    let checksum = format!("sha256:{}", hex::encode(Sha256::digest(content.as_bytes())));
+    Some(ContentRevisionIngestUnitCompletedArtifact {
+        stage_name: INGEST_STAGE_EXTRACT_CONTENT.into(),
+        unit_ordinal: 1,
+        unit_kind: HTML_EXTRACTION_KIND.into(),
+        range_start: 1,
+        range_end: 1,
+        content_text: Some(content),
+        structure_hints_json: None,
+        source_metadata_json: None,
+        source_map_json: Some(plan.source_map),
+        warnings_json: serde_json::json!(plan.extraction_warnings),
+        usage_json: plan.usage_json,
+        provider_kind: None,
+        model_name: None,
+        content_checksum: Some(checksum),
+        details_json: serde_json::json!({}),
+        elapsed_ms: None,
+        started_at: None,
+    })
+}
 
 /// Admission only: deterministic native inspection, never a paid recognition pass.
 pub(super) async fn inspect_web_resource(

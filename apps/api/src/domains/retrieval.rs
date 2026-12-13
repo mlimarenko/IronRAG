@@ -21,25 +21,21 @@ use serde::{Deserialize, Serialize};
 /// libraries.
 pub const DEFAULT_TEXT_SEARCH_CONFIG: &str = "simple";
 
-/// Top-level per-library retrieval configuration persisted as the
-/// `catalog_library.retrieval_config` JSONB column.
+/// Search settings for one library.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub struct RetrievalConfig {
-    /// Persisted configuration must supply every field explicitly.
+    /// Supply the full lexical configuration when saving changes.
     pub lexical: RetrievalLexicalConfig,
 }
 
-/// Lexical-lane knobs sourced by the Postgres search store when rendering the
-/// full-text-search SQL.
+/// PostgreSQL full-text search settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub struct RetrievalLexicalConfig {
-    /// Name of the Postgres text-search configuration (`regconfig`) used by the
-    /// `to_tsquery` / `websearch_to_tsquery` constructors in the lexical lane.
-    /// Validated against the live `pg_ts_config` catalog at write time.
+    /// Text search configuration name. It must exist in `pg_ts_config` when saved.
     pub text_search_config: String,
 }
 

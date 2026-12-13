@@ -440,7 +440,7 @@ impl AuditService {
             apply_assistant_cost_observation(
                 summary,
                 row.total_cost,
-                &row.currency_code,
+                row.currency_code.as_deref(),
                 row.provider_call_count,
                 row.unpriced_provider_call_count,
             );
@@ -669,7 +669,7 @@ fn render_query_execution_audit_message(
 fn apply_assistant_cost_observation(
     summary: &mut AuditAssistantCallSummary,
     total_cost: Decimal,
-    currency_code: &str,
+    currency_code: Option<&str>,
     provider_call_count: i32,
     unpriced_provider_call_count: i32,
 ) {
@@ -790,7 +790,7 @@ mod tests {
     fn an_audit_summary_without_a_cost_observation_fabricates_no_zero() {
         let mut summary = summary_with_descriptor_count(5);
 
-        apply_assistant_cost_observation(&mut summary, Decimal::ZERO, "USD", 0, 0);
+        apply_assistant_cost_observation(&mut summary, Decimal::ZERO, None, 0, 0);
 
         assert_eq!(summary.total_cost, None);
         assert_eq!(summary.currency_code, None);
@@ -806,7 +806,7 @@ mod tests {
     fn a_fully_priced_audit_scope_keeps_its_genuine_zero() {
         let mut summary = summary_with_descriptor_count(0);
 
-        apply_assistant_cost_observation(&mut summary, Decimal::ZERO, "USD", 2, 0);
+        apply_assistant_cost_observation(&mut summary, Decimal::ZERO, Some("USD"), 2, 0);
 
         assert_eq!(summary.total_cost, Some(Decimal::ZERO));
         assert_eq!(summary.currency_code.as_deref(), Some("USD"));
@@ -819,7 +819,7 @@ mod tests {
     fn an_unresolved_only_audit_scope_is_unknown_without_an_amount() {
         let mut summary = summary_with_descriptor_count(0);
 
-        apply_assistant_cost_observation(&mut summary, Decimal::ZERO, "USD", 0, 3);
+        apply_assistant_cost_observation(&mut summary, Decimal::ZERO, None, 0, 3);
 
         assert_eq!(summary.total_cost, None);
         assert_eq!(summary.currency_code, None);
@@ -833,7 +833,7 @@ mod tests {
         let subtotal = Decimal::from_str_exact("0.2500").expect("valid decimal");
         let mut summary = summary_with_descriptor_count(0);
 
-        apply_assistant_cost_observation(&mut summary, subtotal, "USD", 1, 1);
+        apply_assistant_cost_observation(&mut summary, subtotal, Some("USD"), 1, 1);
 
         assert_eq!(summary.total_cost, Some(subtotal));
         assert_eq!(summary.currency_code.as_deref(), Some("USD"));

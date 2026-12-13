@@ -1,4 +1,5 @@
 use super::*;
+use crate::interfaces::http::mcp::tools::documents::COUNT_WORD_OCCURRENCES_TOOL_NAME;
 
 pub(super) fn validate_ui_agent_tool_allowed(
     tool_name: &str,
@@ -53,6 +54,7 @@ pub(super) fn tool_uses_single_library_scope(tool_name: &str) -> bool {
     matches!(
         tool_name,
         GROUNDED_ANSWER_TOOL_NAME
+            | COUNT_WORD_OCCURRENCES_TOOL_NAME
             | "list_documents"
             | "search_entities"
             | "get_graph_topology"

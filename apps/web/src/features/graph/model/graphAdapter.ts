@@ -4,12 +4,11 @@ import type {
   ContentRevision,
   KnowledgeEntityDetailResponse,
 } from '@/shared/api/generated'
-import type { GraphEdge, GraphMetadata, GraphNode, GraphNodeType } from '@/shared/types'
+import type { GraphEdge, GraphNode, GraphNodeType } from '@/shared/types'
 
 type GraphTopology = {
   nodes: GraphNode[]
   edges: GraphEdge[]
-  meta: GraphMetadata
 }
 
 function mapNodeType(t: string | undefined): GraphNodeType {
@@ -107,17 +106,7 @@ export function mapGraphTopology(topology: KnowledgeGraphTopologyResponse): Grap
 
   const nodes: GraphNode[] = [...entityNodes, ...documentNodes]
 
-  const status = topology.status ?? (nodes.length > 0 ? 'ready' : 'empty')
-
-  const meta: GraphMetadata = {
-    nodeCount: nodes.length,
-    edgeCount: edges.length,
-    hiddenDisconnectedCount: 0,
-    status,
-    convergenceStatus: topology.convergenceStatus ?? 'current',
-  }
-
-  return { nodes, edges, meta }
+  return { nodes, edges }
 }
 
 /**

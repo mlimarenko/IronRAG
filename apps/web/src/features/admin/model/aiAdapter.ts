@@ -38,7 +38,7 @@ function optionalNumber(value: number | null | undefined) {
 }
 
 export type AdminModelOption = AIModelOption & {
-  pricing: ModelPricing
+  pricing: ModelPricing | null
   /**
    * The exact pair reasoning capability this catalog row confirms, projected
    * from its `metadataJson` for the binding selector. Display/selection only;
@@ -174,7 +174,7 @@ function mapModelOption(raw: ModelCatalogEntryResponse): AdminModelOption {
       typeof raw.metadataJson === 'object' &&
       'seedSource' in (raw.metadataJson as Record<string, unknown>),
     ),
-    pricing: raw.pricing,
+    pricing: raw.pricing ?? null,
   }
 }
 

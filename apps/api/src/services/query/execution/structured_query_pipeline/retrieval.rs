@@ -74,7 +74,7 @@ async fn document_lane_future(
     Box::pin(retrieve_document_chunks(DocumentChunkRetrievalRequest {
         state: context.state,
         library_id: context.library_id,
-        question: context.question,
+        user_question: context.user_question,
         forced_target_document_ids: context.locked_target_document_ids,
         plan: &planning.plan,
         limit: planning.candidate_limit,
@@ -129,7 +129,7 @@ struct StructuredRetrievalContext<'a> {
     include_debug: bool,
     state: &'a AppState,
     library_id: Uuid,
-    question: &'a str,
+    user_question: &'a str,
     planning: &'a StructuredQueryPlanningStage,
     query_ir: Option<&'a crate::domains::query_ir::QueryIR>,
     target_entity_profiles: &'a [super::super::graph_retrieval::GraphTargetEntityProfile],
@@ -173,7 +173,7 @@ impl StructuredRetrievalContext<'_> {
                     run_document_lane(DocumentChunkRetrievalRequest {
                         state: self.state,
                         library_id: self.library_id,
-                        question: self.question,
+                        user_question: self.user_question,
                         forced_target_document_ids: self.locked_target_document_ids,
                         plan: &planning.plan,
                         limit: planning.candidate_limit,
@@ -241,11 +241,12 @@ impl StructuredRetrievalContext<'_> {
 pub(crate) async fn retrieve_structured_query(
     state: &AppState,
     library_id: Uuid,
-    question: &str,
+    user_question: &str,
     mut planning: StructuredQueryPlanningStage,
     query_ir: Option<&crate::domains::query_ir::QueryIR>,
     include_debug: bool,
 ) -> anyhow::Result<StructuredQueryRetrievalStage> {
+    let question = query_ir.map_or(user_question, |ir| ir.effective_retrieval_query(user_question));
     let technical_literal_intent =
         effective_technical_literal_intent(question, query_ir, planning.technical_literal_intent);
     planning.technical_literal_intent = technical_literal_intent;
@@ -264,7 +265,7 @@ pub(crate) async fn retrieve_structured_query(
     );
     let candidate_limit = planning.candidate_limit;
     let document_filter_ids =
-        resolve_scoped_target_document_ids(question, query_ir, document_index);
+        resolve_scoped_target_document_ids(user_question, query_ir, document_index);
     let locked_target_document_ids =
         (!document_filter_ids.is_empty()).then_some(&document_filter_ids);
     ensure_required_graph_projection(plan.planned_mode, planning.graph_store_unavailable)?;
@@ -279,7 +280,7 @@ pub(crate) async fn retrieve_structured_query(
         include_debug,
         state,
         library_id,
-        question,
+        user_question,
         planning: &planning,
         query_ir,
         target_entity_profiles: &target_entity_profiles,

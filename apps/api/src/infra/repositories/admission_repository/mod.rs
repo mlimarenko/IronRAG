@@ -4,8 +4,8 @@ mod materialization;
 mod types;
 mod web;
 
+pub(crate) use content::{AdmissionSource, admit_content_request, update_document_hint};
 pub use content::{admit_content_with_failpoint, admit_visibility_intent_with_failpoint};
-pub(crate) use content::{admit_staged_upload_with_failpoint, unbound_visibility_intent_required};
 pub use materialization::admit_web_capture_materialization_with_failpoint;
 pub use types::{
     AdmissionError, AdmissionFailpoint, AdmissionIngestJobRow, AdmissionOutcome,
@@ -36,6 +36,22 @@ const KEY_OWNERS: &str = "select r.id, r.workspace_id, r.idempotency_scope,
     exists(select 1 from content_mutation_predecessor_audit a where a.id=r.id) as historical
     from content_mutation_reference r where r.request_surface=$1::surface_kind and r.idempotency_key=$2
     and (r.idempotency_scope=$3 or r.reservation_principal_id=$4) order by r.id";
+
+/// Bound both staging and admission locks. Workers processing accepted runs
+/// and reclaiming staged files use their own transactions.
+pub(crate) async fn begin_request_admission(
+    postgres: &sqlx::PgPool,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut transaction = postgres.begin().await?;
+    // pg_settings reports milliseconds; zero means unlimited. Keep stricter limits.
+    sqlx::query(
+        "select set_config('lock_timeout', least(nullif(setting::int, 0), 2000)::text, true)
+         from pg_settings where name = 'lock_timeout'",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    Ok(transaction)
+}
 
 async fn lock_library(
     transaction: &mut Transaction<'_, Postgres>,
@@ -89,7 +105,9 @@ pub async fn has_bound_content_key(
         .await
 }
 
-pub use identity::{fingerprint, verify_fingerprint};
+pub use identity::{
+    RevisionAdmissionEvidence, fingerprint, verified_revision_admission, verify_fingerprint,
+};
 
 fn check_failpoint(
     requested: Option<AdmissionFailpoint>,
@@ -223,46 +241,6 @@ async fn load_operation_by_subject(
     .bind(subject_kind)
     .bind(subject_id)
     .fetch_optional(&mut **transaction)
-    .await?)
-}
-
-struct NewOperation<'a> {
-    pub workspace_id: Uuid,
-    pub library_id: Uuid,
-    pub operation_kind: &'a str,
-    pub surface_kind: &'a str,
-    pub requested_by_principal_id: Option<Uuid>,
-    pub subject_kind: &'a str,
-    pub subject_id: Uuid,
-    pub parent_async_operation_id: Option<Uuid>,
-}
-
-async fn insert_operation(
-    transaction: &mut Transaction<'_, Postgres>,
-    input: NewOperation<'_>,
-) -> Result<ops_repository::OpsAsyncOperationRow, AdmissionError> {
-    Ok(sqlx::query_as::<_, ops_repository::OpsAsyncOperationRow>(
-        "insert into ops_async_operation (
-            id, workspace_id, library_id, operation_kind, surface_kind,
-            requested_by_principal_id, status, subject_kind, subject_id,
-            parent_async_operation_id, created_at
-         ) values ($1, $2, $3, $4, $5::surface_kind, $6, 'accepted', $7, $8, $9, now())
-         returning
-            id, workspace_id, library_id, operation_kind,
-            surface_kind::text as surface_kind, status::text as status,
-            subject_kind, subject_id, parent_async_operation_id,
-            created_at, completed_at, failure_code, failure_disposition, result_json",
-    )
-    .bind(Uuid::now_v7())
-    .bind(input.workspace_id)
-    .bind(input.library_id)
-    .bind(input.operation_kind)
-    .bind(input.surface_kind)
-    .bind(input.requested_by_principal_id)
-    .bind(input.subject_kind)
-    .bind(input.subject_id)
-    .bind(input.parent_async_operation_id)
-    .fetch_one(&mut **transaction)
     .await?)
 }
 

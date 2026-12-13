@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { queries } from '@/shared/api'
 import type { DocumentItem } from '@/shared/types'
+import { editableRevision, editableSource } from '../editor/editorSurfaceMode'
 
 import { SELECTED_DETAIL_REFRESH_MS } from './documentsPageState'
 
@@ -29,8 +30,31 @@ export function useInspectorQueries(selectedDoc: DocumentItem | null) {
     },
     [queryClient],
   )
+  const result = docQuery.isSuccess ? docQuery.data : null
+  const detail =
+    selectedDoc &&
+    result?.document?.id === selectedDoc.id &&
+    (!result.activeRevision || result.activeRevision.document_id === selectedDoc.id)
+      ? result
+      : null
+  const revision = detail?.activeRevision
+  const hintRevision = editableRevision(detail)
   return {
     fetchSelectedDetail,
-    inspectorLifecycle: docQuery.data?.lifecycle ?? null,
+    inspectorLifecycle: detail?.lifecycle ?? null,
+    inspectorDetailPending: docQuery.isPending,
+    document: selectedDoc
+      ? {
+          ...selectedDoc,
+          fileName: detail?.fileName ?? null,
+          fileType: revision?.mime_type ?? null,
+          fileSize: revision?.byte_size ?? null,
+          documentHint: revision?.document_hint ?? undefined,
+          hintBase: hintRevision
+            ? { revisionId: hintRevision.id, documentHint: hintRevision.document_hint ?? null }
+            : null,
+          editorSource: editableSource(detail),
+        }
+      : null,
   }
 }

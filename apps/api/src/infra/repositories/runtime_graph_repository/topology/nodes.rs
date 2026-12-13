@@ -2,8 +2,9 @@ use sqlx::{Executor, PgPool, Postgres};
 use uuid::Uuid;
 
 use super::super::query_fragments::{
-    admitted_runtime_graph_nodes_query, bulk_current_graph_target_bodies, current_graph_target,
-    runtime_graph_node_columns, runtime_graph_nodes_by_ids_or_document_type_select_query,
+    admitted_runtime_graph_nodes_query, bulk_current_graph_target_bodies,
+    bulk_current_graph_targets, current_graph_target, runtime_graph_node_columns,
+    runtime_graph_nodes_by_ids_or_document_type_select_query,
 };
 use super::super::types::{RuntimeGraphNodeRow, RuntimeGraphQueryNodeRow};
 use super::scan_transaction::begin_topology_scan_tx;
@@ -79,12 +80,13 @@ pub async fn count_admitted_runtime_graph_entities_by_library(
     projection_version: i64,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(concat!(
+        bulk_current_graph_targets!("node"),
         "select count(*)::bigint
          from runtime_graph_node as node
-         where library_id = $1
-           and projection_version = $2
-           and node_type <> 'document' and ",
-        current_graph_target!("node", "node")
+         join admitted on admitted.target_id = node.id
+         where node.library_id = $1
+           and node.projection_version = $2
+           and node.node_type <> 'document'"
     ))
     .bind(library_id)
     .bind(projection_version)

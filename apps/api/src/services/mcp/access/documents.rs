@@ -68,7 +68,11 @@ mod search;
 pub(crate) use grounding::{
     collect_revision_grounding_references, readability_state_from_kind, readable_status_reason,
 };
-pub(crate) use management::{authorize_library_for_mcp, delete_document, list_documents};
+pub(crate) use management::{
+    authorize_library_for_mcp, count_word_occurrences, delete_document,
+    execution_count_scope_is_visible, hidden_count_execution_ids, list_documents,
+    non_replayable_count_execution_ids, word_count_scope_matches, word_count_witness_is_current,
+};
 pub(crate) use read::read_document;
 pub(crate) use resolution::{
     load_knowledge_chunks_by_ids, resolve_search_embedding_context, resolve_search_libraries,

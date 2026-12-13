@@ -54,6 +54,7 @@ fn native_pdf_plan(pages: &[&str]) -> crate::shared::extraction::file_extract::F
             .collect(),
         visual_inputs: vec![],
         warnings: vec![],
+        html: None,
     };
     let native =
         validate_response(Response::new(Ok(native), std::time::Duration::ZERO, None), &request)
@@ -81,6 +82,22 @@ fn prepare_native_pdf_plan(
         plan.structure_hints,
         StructuredPreparationService::default(),
     )
+}
+
+#[test]
+fn extracted_text_with_nul_prepares_after_hints_are_sanitized() {
+    let chunk = "IronRAG must keep punctuation and identifiers exact while removing NUL bytes. ";
+    let text = format!("{}{}{}", chunk.repeat(40), '\0', chunk.repeat(40));
+    let plan = crate::shared::extraction::file_extract::build_inline_text_extraction_plan(&text);
+    let prepared = prepare_extracted_content(
+        "text_like".into(),
+        plan.normalization_profile,
+        plan.source_text.expect("source text"),
+        plan.normalized_text.expect("normalized text"),
+        plan.structure_hints,
+        StructuredPreparationService::default(),
+    );
+    assert!(!prepared.ordered_blocks.is_empty());
 }
 
 #[test]

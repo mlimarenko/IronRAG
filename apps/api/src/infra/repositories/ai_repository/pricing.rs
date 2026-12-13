@@ -5,6 +5,7 @@ use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
 
 use crate::domains::ai::{ModelLongContextPricing, ModelPricing};
+use crate::domains::provider_profiles::CatalogCacheWriteMultipliers;
 pub use crate::domains::provider_profiles::{
     AdmittedCaller, CALLER_BINDING_FORMAT_VERSION, CallerBinding, FinancialAdmission,
     FinancialAdmissionState, FinancialChatMediaAdmission, FinancialModelAllowance,
@@ -474,6 +475,7 @@ pub(crate) async fn lock_active_financial_scope(
 pub struct ProviderBillingUsageProfileRow {
     pub usage_policy_json: Option<serde_json::Value>,
     pub service_tier_multipliers_json: Option<serde_json::Value>,
+    pub catalog_cache_write_multipliers: Option<sqlx::types::Json<CatalogCacheWriteMultipliers>>,
 }
 
 pub async fn get_provider_billing_usage_profile<'e>(
@@ -483,7 +485,9 @@ pub async fn get_provider_billing_usage_profile<'e>(
     sqlx::query_as::<_, ProviderBillingUsageProfileRow>(
         "select
             capability_flags_json -> 'usagePolicy' as usage_policy_json,
-            capability_flags_json -> 'serviceTierMultipliers' as service_tier_multipliers_json
+            capability_flags_json -> 'serviceTierMultipliers' as service_tier_multipliers_json,
+            nullif(capability_flags_json -> 'catalogCacheWriteMultipliers', 'null'::jsonb)
+                as catalog_cache_write_multipliers
          from ai_provider_catalog
          where id = $1",
     )
@@ -492,26 +496,78 @@ pub async fn get_provider_billing_usage_profile<'e>(
     .await
 }
 
-#[derive(Debug, Clone, FromRow)]
-struct ModelPricingRow {
-    currency_code: String,
-    input_price_per_1m: Decimal,
-    cached_input_price_per_1m: Decimal,
-    cache_write_input_price_per_1m: Decimal,
-    output_price_per_1m: Decimal,
+#[derive(Debug, Clone, Default, FromRow)]
+pub struct ModelPricingRow {
+    currency_code: Option<String>,
+    input_price_per_1m: Option<Decimal>,
+    cached_input_price_per_1m: Option<Decimal>,
+    cache_write_input_price_per_1m: Option<Decimal>,
+    output_price_per_1m: Option<Decimal>,
     long_context_threshold_tokens: Option<i32>,
     long_context_input_price_per_1m: Option<Decimal>,
     long_context_cached_input_price_per_1m: Option<Decimal>,
     long_context_output_price_per_1m: Option<Decimal>,
 }
 
-/// Vendor rates of one model row, typed for charge computation.
+impl ModelPricingRow {
+    pub fn into_pricing(self) -> Result<Option<ModelPricing>, sqlx::Error> {
+        let long_context = match (
+            self.long_context_threshold_tokens,
+            self.long_context_input_price_per_1m,
+            self.long_context_cached_input_price_per_1m,
+            self.long_context_output_price_per_1m,
+        ) {
+            (Some(threshold_tokens), Some(input), Some(cached), Some(output)) => {
+                Some(ModelLongContextPricing {
+                    threshold_tokens,
+                    input_price_per_1m: input,
+                    cached_input_price_per_1m: cached,
+                    output_price_per_1m: output,
+                })
+            }
+            (None, None, None, None) => None,
+            _ => return Err(sqlx::Error::Decode("partial long-context pricing".into())),
+        };
+        match (self.currency_code, self.input_price_per_1m, self.output_price_per_1m) {
+            (Some(currency_code), Some(input_price_per_1m), Some(output_price_per_1m)) => {
+                Ok(Some(ModelPricing {
+                    currency_code,
+                    input_price_per_1m,
+                    cached_input_price_per_1m: self.cached_input_price_per_1m,
+                    cache_write_input_price_per_1m: self.cache_write_input_price_per_1m,
+                    output_price_per_1m,
+                    long_context,
+                }))
+            }
+            (None, None, None)
+                if long_context.is_none()
+                    && self.cached_input_price_per_1m.is_none()
+                    && self.cache_write_input_price_per_1m.is_none() =>
+            {
+                Ok(None)
+            }
+            _ => Err(sqlx::Error::Decode("partial base pricing".into())),
+        }
+    }
+}
+
+#[derive(FromRow)]
+pub struct BillingModelRow {
+    pub model_name: String,
+    pub pricing_from_catalog: bool,
+    #[sqlx(flatten)]
+    pub pricing: ModelPricingRow,
+}
+
+/// A missing model is an error; an existing model can have no tariff.
 pub async fn get_model_pricing<'e>(
     executor: impl Executor<'e, Database = Postgres>,
     model_catalog_id: Uuid,
-) -> Result<Option<ModelPricing>, sqlx::Error> {
-    let row = sqlx::query_as::<_, ModelPricingRow>(
+) -> Result<BillingModelRow, sqlx::Error> {
+    sqlx::query_as::<_, BillingModelRow>(
         "select
+            model_name,
+            pricing_from_catalog,
             currency_code,
             input_price_per_1m,
             cached_input_price_per_1m,
@@ -525,34 +581,8 @@ pub async fn get_model_pricing<'e>(
          where id = $1",
     )
     .bind(model_catalog_id)
-    .fetch_optional(executor)
-    .await?;
-    Ok(row.map(|row| {
-        let long_context = match (
-            row.long_context_threshold_tokens,
-            row.long_context_input_price_per_1m,
-            row.long_context_cached_input_price_per_1m,
-            row.long_context_output_price_per_1m,
-        ) {
-            (Some(threshold_tokens), Some(input), Some(cached_input), Some(output)) => {
-                Some(ModelLongContextPricing {
-                    threshold_tokens,
-                    input_price_per_1m: input,
-                    cached_input_price_per_1m: cached_input,
-                    output_price_per_1m: output,
-                })
-            }
-            _ => None,
-        };
-        ModelPricing {
-            currency_code: row.currency_code,
-            input_price_per_1m: row.input_price_per_1m,
-            cached_input_price_per_1m: row.cached_input_price_per_1m,
-            cache_write_input_price_per_1m: row.cache_write_input_price_per_1m,
-            output_price_per_1m: row.output_price_per_1m,
-            long_context,
-        }
-    }))
+    .fetch_one(executor)
+    .await
 }
 
 #[cfg(test)]

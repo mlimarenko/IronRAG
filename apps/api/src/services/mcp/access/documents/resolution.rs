@@ -1,5 +1,7 @@
 use super::*;
+use crate::integrations::retry::with_single_provider_attempt;
 use crate::services::ai_catalog_service::ResolvedRuntimeBinding;
+use crate::services::ops::billing::provider_reservation::ProviderCallReservation;
 use crate::services::query::execution::operational_provider_failure as operational_embedding_failure;
 use crate::services::query::vector_dimensions::EmbeddingProfileInventoryVersion;
 
@@ -71,9 +73,13 @@ pub(crate) async fn resolve_search_embedding_context(
     };
     drop(_vector_guard);
 
-    let embedding_result = state
-        .llm_gateway
-        .embed(EmbeddingRequest {
+    // The web knowledge search owns this exact paid query embedding through a
+    // knowledge_search reservation. MCP search must use the same owner so the
+    // provider ledger can attribute every physical send instead of refusing it.
+    let mut provider_call =
+        ProviderCallReservation::reserve_knowledge_search(state, library_id, &binding).await?;
+    let embedding_result = with_single_provider_attempt(provider_call.scoped(
+        state.llm_gateway.embed(EmbeddingRequest {
             provider_kind: binding.provider_kind.clone(),
             model_name: binding.model_name.clone(),
             input: query_text.to_string(),
@@ -81,25 +87,32 @@ pub(crate) async fn resolve_search_embedding_context(
             base_url_override: binding.provider_base_url.clone(),
             extra_parameters_json: binding.extra_parameters_json.clone(),
             dispatch: Some(binding.dispatch_authority()),
-        })
-        .await;
+        }),
+    ))
+    .await;
     let embedding = match embedding_result {
-        Ok(embedding) => embedding,
-        Err(error) if operational_embedding_failure(&error) => {
-            ensure_active_embedding_profile_key(state, library_id, &embedding_profile_key)
+        Ok(embedding) => {
+            provider_call.complete(&embedding.usage_json).await?;
+            embedding
+        }
+        Err(error) => {
+            provider_call.fail().await?;
+            if operational_embedding_failure(&error) {
+                ensure_active_embedding_profile_key(state, library_id, &embedding_profile_key)
+                    .await
+                    .map_err(map_runtime_lifecycle_error)?;
+                ensure_embedding_profile_inventory_version_current(
+                    state,
+                    library_id,
+                    inventory_version,
+                )
                 .await
                 .map_err(map_runtime_lifecycle_error)?;
-            ensure_embedding_profile_inventory_version_current(
-                state,
-                library_id,
-                inventory_version,
-            )
-            .await
-            .map_err(map_runtime_lifecycle_error)?;
-            warn!(%library_id, "MCP search embedding provider unavailable");
-            return Ok(SearchEmbeddingResolution::ProviderUnavailable);
+                warn!(%library_id, "MCP search embedding provider unavailable");
+                return Ok(SearchEmbeddingResolution::ProviderUnavailable);
+            }
+            return Err(map_search_embedding_failure(error));
         }
-        Err(error) => return Err(map_search_embedding_failure(error)),
     };
 
     validate_resolved_search_embedding(

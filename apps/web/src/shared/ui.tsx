@@ -1,66 +1,102 @@
 import {
   ActionGroup,
-  Dialog as MedeoDialog,
+  Button as SharedButton,
+  Dialog,
   DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
   DialogHeader,
-  DialogOverlay,
   DialogTitle,
   ErrorState as MedeoErrorState,
-} from '@piping-space/ui'
-import * as Dialog from '@radix-ui/react-dialog'
-import { AlertTriangle, ChevronRight, Copy, Inbox, LoaderCircle, Search, X } from 'lucide-react'
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  Tabs as SharedTabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+  Textarea,
+} from '@/components/ui'
+import { AlertTriangle, ChevronRight, Copy, Inbox, LoaderCircle, X } from 'lucide-react'
 import {
+  useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
-  type ButtonHTMLAttributes,
   type ComponentProps,
+  type ReactElement,
   type ReactNode,
   type RefObject,
 } from 'react'
 import { toast } from 'sonner'
 import { useTranslation } from 'react-i18next'
 import type { DemoScenario } from '@/shared/types'
+import { Tooltip } from './Tooltip'
 
 export { ActionGroup }
 
-type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
-  variant?: 'primary' | 'secondary' | 'ghost' | 'danger'
-  size?: 'sm' | 'md' | 'icon'
+let dialogGeneration = 0
+
+export function DetailPopover({
+  hint,
+  trigger,
+  ...content
+}: Omit<ComponentProps<typeof PopoverContent>, 'onCloseAutoFocus'> & {
+  hint: string
+  trigger: ReactElement
+}) {
+  const restoring = useRef(false)
+  return (
+    <Popover>
+      <Tooltip content={hint}>
+        <PopoverTrigger
+          asChild
+          onFocus={(event) => {
+            if (restoring.current) event.preventDefault()
+          }}
+        >
+          {trigger}
+        </PopoverTrigger>
+      </Tooltip>
+      <PopoverContent
+        {...content}
+        onCloseAutoFocus={() => {
+          // Radix restores focus synchronously. Escape must not reopen the hint.
+          restoring.current = true
+          queueMicrotask(() => {
+            restoring.current = false
+          })
+        }}
+      />
+    </Popover>
+  )
 }
 
-export function Button({
-  variant = 'secondary',
-  size = 'md',
-  className = '',
-  ...props
-}: ButtonProps) {
-  // `type` defaults to "submit" inside a <form>; every caller that wants that
-  // passes type="submit" explicitly, so "button" is the safe default here and
-  // the spread still lets a caller override it.
-  return (
-    <button
-      data-slot="button"
-      type="button"
-      className={`button button--${variant} button--${size} ${className}`}
-      {...props}
-    />
-  )
+type ButtonProps = ComponentProps<typeof SharedButton>
+
+export function Button({ variant = 'outline', ...props }: ButtonProps) {
+  return <SharedButton {...props} variant={variant} />
 }
 
 export function IconButton({
   label,
+  title,
+  hint = true,
   children,
   ...props
-}: ButtonProps & { label: string; children: ReactNode }) {
-  return (
-    <Button size="icon" variant="ghost" aria-label={label} title={label} {...props}>
+}: ButtonProps & { label: string; children: ReactNode; hint?: boolean }) {
+  const button = (
+    <Button size="icon" variant="ghost" aria-label={label} {...props}>
       {children}
     </Button>
   )
+  // A tooltip is its own dismissable layer. Close controls and controls that
+  // receive focus inside a dialog keep Escape for the dialog itself, so they
+  // render the same button without a hint.
+  if (!hint) return button
+  return <Tooltip content={title ?? label}>{button}</Tooltip>
 }
 
 export function Badge({
@@ -129,8 +165,8 @@ export function SettingsListItem({
         </button>
         {description && <div className="settings-row__description">{description}</div>}
       </div>
-      <div className="settings-row__summary">{summary}</div>
-      <div className="settings-row__actions">{actions}</div>
+      {summary != null && <div className="settings-row__summary">{summary}</div>}
+      {actions && <div className="settings-row__actions">{actions}</div>}
       <div id={detailsId} className="settings-row__details" hidden={!expanded}>
         {children}
       </div>
@@ -161,17 +197,61 @@ export function PageHeader({
   )
 }
 
-function useDialogFocus(initialFocus?: RefObject<HTMLElement | null>) {
+type FocusFallback = () => HTMLElement | null
+
+function useDialogFocus(
+  open: boolean,
+  initialFocus?: RefObject<HTMLElement | null>,
+  fallbackFocus?: FocusFallback,
+) {
   const opener = useRef<HTMLElement | null>(null)
+  const closedAt = useRef<number | null>(null)
+  // Radix can deliver the first close after a second dialog has opened and closed.
+  useLayoutEffect(() => {
+    if (!open) return
+    dialogGeneration++
+    closedAt.current = null
+    return () => {
+      closedAt.current = dialogGeneration
+    }
+  }, [open])
+
+  // Remember the last control focused while the dialog is closed. Radix moves
+  // focus into the layer before an open handler can read it, so the opener
+  // cannot be captured reliably from onOpenAutoFocus.
+  useEffect(() => {
+    if (open) return
+    const remember = () => {
+      const active = document.activeElement
+      if (active instanceof HTMLElement) opener.current = active
+    }
+    document.addEventListener('focusin', remember)
+    document.addEventListener('pointerdown', remember, true)
+    document.addEventListener('keydown', remember, true)
+    return () => {
+      document.removeEventListener('focusin', remember)
+      document.removeEventListener('pointerdown', remember, true)
+      document.removeEventListener('keydown', remember, true)
+    }
+  }, [open])
   return {
     onOpenAutoFocus(event: Event) {
-      opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      if (!opener.current || !opener.current.isConnected) {
+        const active = document.activeElement
+        if (active instanceof HTMLElement && active !== document.body) {
+          opener.current = active
+        }
+      }
       if (initialFocus?.current) {
         event.preventDefault()
         initialFocus.current.focus()
       }
     },
     onCloseAutoFocus(event: Event) {
+      if (closedAt.current !== dialogGeneration) {
+        event.preventDefault()
+        return
+      }
       const focused = document.activeElement
       // FocusScope closes asynchronously. Preserve focus already moved outside it.
       if (
@@ -184,12 +264,51 @@ function useDialogFocus(initialFocus?: RefObject<HTMLElement | null>) {
         event.preventDefault()
         return
       }
-      if (opener.current?.isConnected) {
+      const target = opener.current
+      if (target?.isConnected && !target.matches(':disabled')) {
         event.preventDefault()
-        opener.current.focus()
+        target.focus()
+        return
+      }
+      const next = fallbackFocus?.()
+      if (next) {
+        event.preventDefault()
+        next.focus()
+        return
+      }
+      const label = target?.getAttribute('aria-label')
+      if (label) {
+        event.preventDefault()
+        document.querySelector<HTMLElement>(`[aria-label="${CSS.escape(label)}"]`)?.focus()
       }
     },
   }
+}
+
+function revealDialogControl(body: HTMLElement, target: Element) {
+  if (body.contains(target) && target.getBoundingClientRect().height <= body.clientHeight - 16) {
+    target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }
+}
+
+// If the heading and actions leave less than a field and its label, scroll the whole dialog.
+function fitDialog(dialog: HTMLDivElement | null) {
+  if (!dialog || typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(() => {
+    const header = dialog.firstElementChild?.clientHeight ?? 0
+    const footer = dialog.querySelector(':scope > .dialog-footer')?.clientHeight ?? 0
+    const available = dialog.clientHeight - header - footer
+    const scrollAll = available < 6 * parseFloat(getComputedStyle(dialog).fontSize)
+    dialog.toggleAttribute('data-scroll-all', scrollAll)
+    // Text zoom can move the focused field after the keyboard event has finished.
+    const active = document.activeElement
+    if (active && (scrollAll || active.matches(':focus-visible')) && !dialog.matches(':active')) {
+      revealDialogControl(dialog, active)
+    }
+  })
+  observer.observe(dialog)
+  for (const child of dialog.children) observer.observe(child)
+  return () => observer.disconnect()
 }
 
 export function Modal({
@@ -201,21 +320,33 @@ export function Modal({
   footer,
   wide = false,
   initialFocus,
+  fallbackFocus,
+  dismissible = true,
 }: Readonly<{
   open: boolean
   onOpenChange: (open: boolean) => void
   title: string
   description?: string | undefined
-  children: ReactNode
+  children?: ReactNode
   footer?: ReactNode
   wide?: boolean
   initialFocus?: RefObject<HTMLElement | null>
+  fallbackFocus?: FocusFallback | undefined
+  dismissible?: boolean
 }>) {
   const { t } = useTranslation()
-  const focus = useDialogFocus(initialFocus)
+  const focus = useDialogFocus(open, initialFocus, fallbackFocus)
+  // Scrolling during pointer focus can move the target before pointerup.
+  const pointerDown = useRef(false)
   return (
-    <MedeoDialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (next || dismissible) onOpenChange(next)
+      }}
+    >
       <DialogContent
+        ref={fitDialog}
         className={`dialog-content ${wide ? 'dialog-content--wide' : ''}`}
         {...focus}
         {...(!description && { 'aria-describedby': undefined })}
@@ -223,16 +354,126 @@ export function Modal({
         <DialogHeader className="modal-heading">
           <DialogTitle>{title}</DialogTitle>
           <DialogClose asChild>
-            <IconButton label={t('common.close')}>
+            <IconButton label={t('common.close')} hint={false} disabled={!dismissible}>
               <X size={18} />
             </IconButton>
           </DialogClose>
           {description && <DialogDescription>{description}</DialogDescription>}
         </DialogHeader>
-        <div className="dialog-body">{children}</div>
-        {footer && <DialogFooter className="dialog-footer">{footer}</DialogFooter>}
+        {children != null && (
+          <div
+            className="dialog-body"
+            onPointerDownCapture={() => {
+              pointerDown.current = true
+            }}
+            onPointerUpCapture={() => {
+              pointerDown.current = false
+            }}
+            onPointerCancelCapture={() => {
+              pointerDown.current = false
+            }}
+            onKeyDownCapture={() => {
+              pointerDown.current = false
+            }}
+            onFocus={(event) => {
+              if (!pointerDown.current) revealDialogControl(event.currentTarget, event.target)
+            }}
+          >
+            {children}
+          </div>
+        )}
+        {footer && <DialogFooter>{footer}</DialogFooter>}
       </DialogContent>
-    </MedeoDialog>
+    </Dialog>
+  )
+}
+
+type Confirmation = Readonly<{
+  action: string
+  label?: string
+  description: string
+  disabled?: boolean | undefined
+  onConfirm: () => void
+}>
+
+export function ConfirmDialog({
+  action,
+  label = action,
+  description,
+  disabled,
+  pending,
+  error,
+  onConfirm,
+  onClose,
+  fallbackFocus,
+}: Confirmation & {
+  onClose: () => void
+  fallbackFocus?: FocusFallback
+  pending?: boolean
+  error?: string | undefined
+}) {
+  const { t } = useTranslation()
+  const cancel = useRef<HTMLButtonElement>(null)
+  return (
+    <Modal
+      open
+      onOpenChange={onClose}
+      initialFocus={cancel}
+      fallbackFocus={fallbackFocus}
+      dismissible={!pending}
+      title={label}
+      description={description}
+      footer={
+        <>
+          {error && !pending && (
+            <span className="pui-field__error basis-full" role="alert">
+              {error}
+            </span>
+          )}
+          <Button ref={cancel} disabled={pending} onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            variant="destructive"
+            disabled={disabled}
+            aria-disabled={pending}
+            aria-busy={pending}
+            onClick={() => {
+              if (!pending) onConfirm()
+            }}
+          >
+            {pending && <LoaderCircle className="spin" size={14} aria-hidden="true" />}
+            {action}
+          </Button>
+        </>
+      }
+    />
+  )
+}
+
+export function ConfirmAction(props: Confirmation) {
+  const [open, setOpen] = useState(false)
+  return (
+    <>
+      <Button
+        size="sm"
+        aria-label={props.label}
+        disabled={props.disabled}
+        onClick={() => setOpen(true)}
+      >
+        {props.action}
+      </Button>
+      {open && (
+        <ConfirmDialog
+          {...props}
+          onClose={() => setOpen(false)}
+          onConfirm={() => {
+            setOpen(false)
+            props.onConfirm()
+          }}
+        />
+      )}
+    </>
   )
 }
 
@@ -240,39 +481,45 @@ export function Drawer({
   open,
   onOpenChange,
   title,
+  description,
   children,
+  footer,
   onEscapeKeyDown,
+  fallbackFocus,
 }: Readonly<{
   open: boolean
   onOpenChange: (open: boolean) => void
   title: string
+  description?: ReactNode
   children: ReactNode
+  footer?: ReactNode
   onEscapeKeyDown?: (event: KeyboardEvent) => void
+  fallbackFocus?: FocusFallback
 }>) {
   const { t } = useTranslation()
-  const focus = useDialogFocus()
+  const focus = useDialogFocus(open, undefined, fallbackFocus)
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Portal>
-        <DialogOverlay />
-        <Dialog.Content
-          className="drawer-content"
-          aria-describedby={undefined}
-          onEscapeKeyDown={onEscapeKeyDown}
-          {...focus}
-        >
-          <div className="dialog-heading">
-            <Dialog.Title>{title}</Dialog.Title>
-            <Dialog.Close asChild>
-              <IconButton label={t('common.close')}>
-                <X size={18} />
-              </IconButton>
-            </Dialog.Close>
-          </div>
-          <div className="drawer-body">{children}</div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        ref={fitDialog}
+        className="drawer-content"
+        {...(description == null && { 'aria-describedby': undefined })}
+        onEscapeKeyDown={onEscapeKeyDown}
+        {...focus}
+      >
+        <DialogHeader className="modal-heading drawer-heading">
+          <DialogTitle>{title}</DialogTitle>
+          <DialogClose asChild>
+            <IconButton label={t('common.close')} hint={false}>
+              <X size={18} />
+            </IconButton>
+          </DialogClose>
+          {description != null && <DialogDescription>{description}</DialogDescription>}
+        </DialogHeader>
+        <div className="drawer-body">{children}</div>
+        {footer && <DialogFooter className="drawer-footer">{footer}</DialogFooter>}
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -308,20 +555,24 @@ export function CopyButton({
     setManualValue(value)
   }
 
+  const button = (
+    <Button
+      size="sm"
+      variant="ghost"
+      className={className ?? ''}
+      {...(iconOnly ? { 'aria-label': text } : {})}
+      onClick={() => {
+        void copy()
+      }}
+    >
+      <Copy size={14} />
+      {iconOnly ? null : text}
+    </Button>
+  )
+
   return (
     <>
-      <Button
-        size="sm"
-        variant="ghost"
-        className={className ?? ''}
-        {...(iconOnly ? { title: text, 'aria-label': text } : {})}
-        onClick={() => {
-          void copy()
-        }}
-      >
-        <Copy size={14} />
-        {iconOnly ? null : text}
-      </Button>
+      {iconOnly ? <Tooltip content={text}>{button}</Tooltip> : button}
       {manualValue === value && (
         <Modal
           open
@@ -332,9 +583,8 @@ export function CopyButton({
             if (!open) setManualValue(null)
           }}
         >
-          <textarea
+          <Textarea
             ref={inputRef}
-            className="input"
             aria-label={t('common.copyText')}
             value={manualValue}
             readOnly
@@ -344,6 +594,29 @@ export function CopyButton({
         </Modal>
       )}
     </>
+  )
+}
+
+export function NoticeState({
+  title,
+  description,
+  icon,
+  action,
+}: Readonly<{
+  title: string
+  description?: string | undefined
+  icon: ReactNode
+  action?: ReactNode
+}>) {
+  return (
+    <div className="state-card state-card--stacked">
+      {icon}
+      <div>
+        <strong>{title}</strong>
+        {description && <p>{description}</p>}
+        {action}
+      </div>
+    </div>
   )
 }
 
@@ -359,7 +632,7 @@ export function ScreenState({
   scenario: DemoScenario
   emptyText?: string
   // What the operator can do next — an empty screen must never be a dead end.
-  emptyHint?: string
+  emptyHint?: string | undefined
   action?: ReactNode
   errorText?: string
   onRetry?: () => void
@@ -383,43 +656,39 @@ export function ScreenState({
     )
   if (scenario === 'empty')
     return (
-      // Not a checkmark: "nothing here yet" is not a success, and an icon
-      // sitting beside the paragraph read as a stray glyph rather than part
-      // of the state.
-      <div className="state-card state-card--stacked">
-        <Inbox size={26} />
-        <div>
-          <strong>{emptyText ?? t('common.empty')}</strong>
-          {emptyHint && <p>{emptyHint}</p>}
-          {action}
-        </div>
-      </div>
+      <NoticeState
+        title={emptyText ?? t('common.empty')}
+        description={emptyHint}
+        icon={<Inbox size={26} aria-hidden="true" />}
+        action={action}
+      />
     )
   return <>{children}</>
 }
 
-export function Segmented({
+export function Segmented<Value extends string>({
   value,
   onChange,
   items,
   label,
 }: Readonly<{
-  value: string
-  onChange: (value: string) => void
-  items: Array<{ value: string; label: string }>
+  value: Value
+  onChange: (value: Value) => void
+  items: ReadonlyArray<{ value: Value; label: string }>
   label: string
 }>) {
   return (
     <div className="segmented" role="group" aria-label={label}>
       {items.map((item) => (
-        <button
-          type="button"
+        <Button
+          variant="ghost"
+          size="sm"
           key={item.value}
-          className={value === item.value ? 'is-active' : ''}
+          aria-pressed={value === item.value}
           onClick={() => onChange(item.value)}
         >
           {item.label}
-        </button>
+        </Button>
       ))}
     </div>
   )
@@ -441,68 +710,33 @@ export function Tabs<Value extends string>({
   children: ReactNode
 }>) {
   return (
-    <div className="tabs-layout" data-slot="tabs">
-      <div className="tabs" data-slot="tabs-list" role="tablist" aria-label={label}>
-        {items.map((item, index) => (
-          <button
-            key={item.value}
-            type="button"
-            data-slot="tabs-trigger"
-            role="tab"
-            id={`${id}-tab-${item.value}`}
-            aria-controls={`${id}-panel-${item.value}`}
-            aria-selected={value === item.value}
-            tabIndex={value === item.value ? 0 : -1}
-            onClick={() => onChange(item.value)}
-            onKeyDown={(event) => {
-              let nextIndex: number
-              switch (event.key) {
-                case 'ArrowRight':
-                  nextIndex = (index + 1) % items.length
-                  break
-                case 'ArrowLeft':
-                  nextIndex = (index + items.length - 1) % items.length
-                  break
-                case 'Home':
-                  nextIndex = 0
-                  break
-                case 'End':
-                  nextIndex = items.length - 1
-                  break
-                default:
-                  return
-              }
-              event.preventDefault()
-              const nextItem = items[nextIndex]
-              if (!nextItem) return
-              onChange(nextItem.value)
-              const tabs =
-                event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
-                  '[role="tab"]',
-                )
-              tabs?.[nextIndex]?.focus()
-            }}
-          >
+    <SharedTabs
+      id={id}
+      className="page-tabs"
+      value={value}
+      onValueChange={(next) => {
+        const selected = items.find((item) => item.value === next)
+        if (selected) onChange(selected.value)
+      }}
+    >
+      <TabsList aria-label={label}>
+        {items.map((item) => (
+          <TabsTrigger key={item.value} value={item.value}>
             {item.label}
-            {item.suffix && <span aria-hidden="true">{item.suffix}</span>}
-          </button>
+            {item.suffix && (
+              <span className="tabs-count" aria-hidden="true">
+                {item.suffix}
+              </span>
+            )}
+          </TabsTrigger>
         ))}
-      </div>
+      </TabsList>
       {items.map((item) => (
-        <div
-          key={item.value}
-          className="tab-panel"
-          data-slot="tabs-content"
-          role="tabpanel"
-          id={`${id}-panel-${item.value}`}
-          aria-labelledby={`${id}-tab-${item.value}`}
-          hidden={value !== item.value}
-          tabIndex={0}
-        >
+        <TabsContent key={item.value} value={item.value} tabIndex={-1}>
           {value === item.value ? children : null}
-        </div>
+        </TabsContent>
       ))}
-    </div>
+    </SharedTabs>
   )
 }
 
@@ -535,13 +769,13 @@ export function LoadingState({
 }: Readonly<{ label?: string; className?: string; children?: ReactNode }>) {
   const { t } = useTranslation()
   return (
-    <div className={`state-card ${className}`} role="status">
+    <output className={`state-card ${className}`}>
       <LoaderCircle className="spin" size={22} aria-hidden="true" />
-      <div>
+      <span>
         <strong>{label ?? t('common.loading')}</strong>
         {children}
-      </div>
-    </div>
+      </span>
+    </output>
   )
 }
 
@@ -549,12 +783,14 @@ export function ErrorState({
   title,
   description,
   onRetry,
+  retryLabel,
   retrying = false,
   className = '',
 }: Readonly<{
   title: string
   description?: string | undefined
   onRetry?: (() => void) | undefined
+  retryLabel?: ReactNode
   retrying?: boolean
   className?: string
 }>) {
@@ -568,40 +804,10 @@ export function ErrorState({
       actions={
         onRetry && (
           <Button size="sm" onClick={onRetry} disabled={retrying} aria-busy={retrying}>
-            {t('common.tryAgain')}
+            {retryLabel ?? t('common.tryAgain')}
           </Button>
         )
       }
     />
-  )
-}
-
-/** Single-line filter input used by every searchable list. */
-export function SearchBox({
-  value,
-  onChange,
-  placeholder,
-  'aria-label': label,
-  ...inputProps
-}: Readonly<
-  Omit<ComponentProps<'input'>, 'className' | 'defaultValue' | 'onChange' | 'value'> & {
-    value: string
-    onChange: (value: string) => void
-  }
->) {
-  const { t } = useTranslation()
-  const hint = placeholder ?? t('common.search')
-  return (
-    <div className="search-box">
-      <Search size={16} aria-hidden="true" />
-      <input
-        {...inputProps}
-        className="input"
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        placeholder={hint}
-        aria-label={label ?? hint}
-      />
-    </div>
   )
 }

@@ -43,7 +43,7 @@ pub(crate) async fn plan_structured_query(
         question: question.to_string(),
         explicit_mode: mode,
     });
-    let plan = build_task_query_plan(&QueryPlanTaskInput {
+    let mut plan = build_task_query_plan(&QueryPlanTaskInput {
         question: question.to_string(),
         top_k: Some(top_k),
         explicit_mode: Some(mode),
@@ -77,6 +77,7 @@ pub(crate) async fn plan_structured_query(
         }
         Err(error) => return Err(error),
     };
+    plan.planned_mode = degrade_graph_only_mode(plan.planned_mode, graph_store_unavailable);
     log_graph_index_loaded(
         library_id,
         graph_index_started.elapsed().as_millis(),
@@ -112,12 +113,39 @@ pub(crate) async fn plan_structured_query(
     })
 }
 
+/// Graph-only plans cannot read a stale snapshot. Text and vector lanes are
+/// still valid evidence; Hybrid retrieval degrades graph explicitly instead of
+/// failing the turn.
+pub(super) const fn degrade_graph_only_mode(
+    mode: RuntimeQueryMode,
+    graph_store_unavailable: bool,
+) -> RuntimeQueryMode {
+    if graph_store_unavailable && matches!(mode, RuntimeQueryMode::Local | RuntimeQueryMode::Global)
+    {
+        RuntimeQueryMode::Hybrid
+    } else {
+        mode
+    }
+}
+
 pub(super) fn graph_projection_store_unavailable(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<crate::services::knowledge::error::KnowledgeServiceError>(),
-        Some(crate::services::knowledge::error::KnowledgeServiceError::Internal(inner))
-            if inner.downcast_ref::<crate::services::knowledge::runtime_read::RuntimeGraphStoreUnavailable>().is_some()
-    )
+    match error.downcast_ref::<crate::services::knowledge::error::KnowledgeServiceError>() {
+        Some(crate::services::knowledge::error::KnowledgeServiceError::Internal(inner)) => inner
+            .downcast_ref::<crate::services::knowledge::runtime_read::RuntimeGraphStoreUnavailable>(
+            )
+            .is_some(),
+        // A stale/unpublished snapshot has no safe graph projection to read,
+        // but it must not fail the whole turn: text and vector lanes can still
+        // answer. Only this exact absence degrades; corrupt identities remain
+        // fail-closed.
+        Some(crate::services::knowledge::error::KnowledgeServiceError::GraphIntegrity {
+            message,
+        }) => message.contains("snapshot is not published"),
+        Some(crate::services::knowledge::error::KnowledgeServiceError::GraphNotReady {
+            message,
+        }) => message.contains("snapshot is not published"),
+        _ => false,
+    }
 }
 
 /// Embed the query string for the vector lane plus, when the plan asks for

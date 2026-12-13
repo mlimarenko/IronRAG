@@ -332,12 +332,9 @@ async fn assert_receipt_usage(
         })
         .unwrap_or_default();
     assert_eq!(usage, expected, "embedding must price observed input without inventing output");
-    let unpriced = billing_repository::count_unpriced_provider_calls_by_execution(
-        pool,
-        "knowledge_search",
-        owner_id,
-    )
-    .await?;
+    let unpriced = billing_repository::execution_cost_rollup(pool, "knowledge_search", owner_id)
+        .await?
+        .unpriced_provider_call_count;
     assert_eq!(unpriced, i64::from(input_tokens.is_none() || call_state != "completed"));
     Ok(unpriced)
 }
@@ -377,8 +374,7 @@ async fn assert_receipt_cost_rollup(
     }
     assert_eq!(
         cost.total_cost,
-        input_tokens
-            .map_or(Decimal::ZERO, |tokens| { Decimal::from(tokens) / Decimal::from(1_000_000) })
+        input_tokens.map(|tokens| Decimal::from(tokens) / Decimal::from(1_000_000))
     );
     Ok(())
 }
@@ -455,6 +451,10 @@ async fn knowledge_search_embedding_dimension_rejection_retains_paid_usage() -> 
 async fn knowledge_search_embedding_profile_rejection_retains_paid_usage() -> Result<()> {
     check_http_outcome(Outcome::ChangedProfile, StatusCode::CONFLICT, Some(17)).await
 }
+
+/// More than one embedding batch at the fixed 64-item batch size, so the
+/// accounting checks cover every real dispatch instead of one whole revision.
+const BATCH_TEST_CHUNK_COUNT: usize = 65;
 
 struct IngestBatchGateway {
     pool: PgPool,
@@ -578,10 +578,10 @@ async fn prepare_ingest_batch_fixture(
         .into_iter()
         .next()
         .context("seed chunk")?;
-    for index in 1..17 {
+    for index in 1..BATCH_TEST_CHUNK_COUNT {
         let mut chunk = template.clone();
         chunk.chunk_id = Uuid::now_v7();
-        chunk.chunk_index = index;
+        chunk.chunk_index = index as i32;
         chunk.content_text = format!("batch evidence {index}");
         chunk.normalized_text = chunk.content_text.clone();
         fixture.state.document_store.upsert_chunk(&chunk).await?;
@@ -677,7 +677,7 @@ async fn run_ingest_batch_case(fail_second: bool, refuse_reservation: bool) -> R
             assert_eq!(rows, 0);
             return Ok(());
         }
-        assert_eq!(calls.len(), 2, "dimension learning and remainder require distinct calls");
+        assert_eq!(calls.len(), 2, "each real embedding batch reserves a distinct provider call");
         assert_ne!(calls[0], calls[1]);
         let rows: Vec<(Uuid, String)> = sqlx::query_as(
             "select id, call_state::text from billing_provider_call
@@ -695,7 +695,7 @@ async fn run_ingest_batch_case(fail_second: bool, refuse_reservation: bool) -> R
             assert!(rows.contains(&(calls[1], "failed".to_string())));
         } else {
             let outcome = result.expect("both batches complete before success");
-            assert_eq!(outcome.chunks_embedded, 17);
+            assert_eq!(outcome.chunks_embedded, BATCH_TEST_CHUNK_COUNT);
             assert!(rows.contains(&(calls[1], "completed".to_string())));
             let tokens: i64 = sqlx::query_scalar(
                 "select quantity::bigint from billing_usage where provider_call_id=$1 and usage_kind='prompt_tokens'",

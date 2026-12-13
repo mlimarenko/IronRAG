@@ -25,9 +25,11 @@ pub(crate) async fn read_document(
     if normalized.expected_revision_id.is_some()
         && normalized.expected_revision_id != latest_revision_id
     {
-        return Err(ApiError::invalid_continuation_token(
-            "continuation revision is no longer published",
-        ));
+        return Err(if request.continuation_token.is_some() {
+            ApiError::invalid_continuation_token("continuation revision is no longer published")
+        } else {
+            ApiError::StaleRevision("requested document revision is no longer published".into())
+        });
     }
     let source_access = state_view.source_access.as_ref().map(map_source_access);
     let visual_description = load_source_visual_description(state, &state_view).await?;
@@ -220,6 +222,10 @@ pub(crate) async fn resolve_document_state(
     let latest_revision_id = snapshot.head.readable_revision_id;
     let content_summary =
         state.application_services.content.get_document(state, document_id).await?;
+    // `get_document` derives source access from canonical `content_revision`
+    // rows, so the readable revision's advertised original matches what
+    // `/source` can actually serve.
+    let source_access = content_summary.source_access.clone();
     // No readiness summary means the knowledge-plane row is deleted. For a
     // single-document read that is a missing document, not an internal fault.
     let readiness_summary = content_summary
@@ -231,19 +237,6 @@ pub(crate) async fn resolve_document_state(
         .and_then(|revision| revision.title.clone())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| knowledge_document.external_key.clone());
-    let source_descriptor = readable_revision.as_ref().map(|revision| {
-        crate::services::content::source_access::describe_content_source(
-            revision.document_id,
-            Some(revision.revision_id),
-            crate::services::content::source_access::ContentSourceInputs {
-                content_source_kind: &revision.revision_kind,
-                source_uri: revision.source_uri.as_deref(),
-                storage_key: revision.storage_ref.as_deref(),
-                title: revision.title.as_deref(),
-                external_key: document_title.as_str(),
-            },
-        )
-    });
     let readable_revision_mime_type =
         readable_revision.as_ref().map(|revision| revision.mime_type.clone());
     let readable_revision_source_uri =
@@ -373,7 +366,7 @@ pub(crate) async fn resolve_document_state(
         status_reason,
         mime_type: readable_revision_mime_type,
         source_uri: readable_revision_source_uri,
-        source_access: source_descriptor.and_then(|descriptor| descriptor.access),
+        source_access,
         storage_ref: readable_revision_storage_ref,
         content,
         chunk_references,

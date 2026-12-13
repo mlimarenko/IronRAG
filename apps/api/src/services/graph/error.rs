@@ -112,7 +112,6 @@ impl From<ApiError> for GraphServiceError {
             | ApiError::StaleRevision(message)
             | ApiError::ConflictingMutation(message)
             | ApiError::IdempotencyConflict(message)
-            | ApiError::MissingPrice(message)
             | ApiError::KnowledgeNotReady(message)
             | ApiError::SettlementRefreshFailed(message) => Self::StateConflict { message },
             ApiError::GraphWriteContention(message) => Self::WriteContention { message },

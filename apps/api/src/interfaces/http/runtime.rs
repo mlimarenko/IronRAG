@@ -17,7 +17,10 @@ use crate::{
     infra::repositories::runtime_repository,
     interfaces::http::{
         auth::AuthContext,
-        authorization::{POLICY_RUNTIME_READ, load_runtime_execution_and_authorize},
+        authorization::{
+            POLICY_RUNTIME_READ, ensure_runtime_count_scope_visible,
+            load_runtime_execution_and_authorize,
+        },
         router_support::{
             ApiError, map_runtime_execution_row, map_runtime_policy_decision_row,
             map_runtime_trace_view,
@@ -112,7 +115,7 @@ pub struct RuntimeExecutionTraceResponse {
     tag = "runtime",
     operation_id = "getRuntimeExecution",
     summary = "Inspect one runtime execution.",
-    description = "Loads the agent/tool-level runtime execution snapshot: owner, task/surface kind, lifecycle state, active stage, turn budget/count, failure code, and a redaction-safe policy summary. Distinct from a query execution — a runtime execution can be owned by a query turn, a graph-extraction attempt, or another agentic task, and is referenced independently via `runtimeExecutionId` in the audit filter set. The MCP tool `get_runtime_execution` is a thin wrapper over this same read.",
+    description = "Use the runtime ID, not a query execution ID. Returns the owner, current stage, turn budget, failure details and policy summary. MCP: `get_runtime_execution`.",
     params(("executionId" = uuid::Uuid, Path, description = "Runtime execution identifier")),
     responses(
         (status = 200, description = "Runtime execution snapshot", body = RuntimeExecutionResponse),
@@ -141,6 +144,7 @@ pub async fn get_runtime_execution(
     )
     .await
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+    ensure_runtime_count_scope_visible(&auth, &state, &execution).await?;
     Ok(Json(map_runtime_execution_response(
         map_runtime_execution_row(execution)?,
         build_policy_summary(
@@ -157,8 +161,8 @@ pub async fn get_runtime_execution(
     path = "/v1/runtime/executions/{executionId}/trace",
     tag = "runtime",
     operation_id = "getRuntimeExecutionTrace",
-    summary = "Inspect the full stage/action/policy trace of one runtime execution.",
-    description = "Returns the complete `stages[]`/`actions[]`/`policy_decisions[]` trace recorded for one runtime execution, in addition to the execution snapshot itself. Use this for deep debugging of an agentic run: per-stage timing and outcome, per-action tool calls and usage, and every policy decision with its reason code. Traces are unbounded — long agentic executions can produce large stage/action counts; a size limit or pagination may be added at a later stage. The MCP tool `get_runtime_execution_trace` is a thin wrapper over this same read.",
+    summary = "Get a runtime execution trace.",
+    description = "Returns the execution, `stages`, `actions` and `policyDecisions` in one response. Large traces are not paginated. MCP: `get_runtime_execution_trace`.",
     params(("executionId" = uuid::Uuid, Path, description = "Runtime execution identifier")),
     responses(
         (status = 200, description = "Runtime execution trace with stages, actions, and policy decisions", body = RuntimeExecutionTraceResponse),
@@ -195,6 +199,7 @@ pub async fn get_runtime_execution_trace(
     )
     .await
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+    ensure_runtime_count_scope_visible(&auth, &state, &execution).await?;
     let trace = map_runtime_trace_view(execution, stages, actions, policy_decisions)?;
     Ok(Json(map_runtime_trace_response(trace)))
 }

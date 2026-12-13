@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18n from 'i18next'
 import { MemoryRouter, useLocation } from 'react-router-dom'
@@ -7,9 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AssistantEvidenceView } from './model/assistantAdapter'
 import { mapAssistantTurnToEvidence } from './model/assistantAdapter'
 import { EvidenceDrawer } from './EvidenceDrawer'
-import { documentsApi } from '@/shared/api'
-import { ApiError } from '@/shared/api/runtime'
-import { toast } from 'sonner'
 import type {
   AssistantEvidenceBundle,
   AssistantPreparedSegmentReference,
@@ -23,6 +20,7 @@ vi.mock('@/shared/contexts/app-context', () => ({
 const emptyEvidence: AssistantEvidenceView = {
   answerDisposition: 'non_terminal',
   chunkRefs: [],
+  documentWindowRefs: [],
   clarification: {
     answerCandidates: [],
     question: null,
@@ -32,13 +30,7 @@ const emptyEvidence: AssistantEvidenceView = {
   factRefs: [],
   referenceSummary: null,
   relationRefs: [],
-  runtimeSummary: {
-    stages: [],
-    totalEntities: 0,
-    totalFacts: 0,
-    totalRelations: 0,
-    totalSegments: 0,
-  },
+  runtimeStageSummaries: [],
   segmentRefs: [],
   verificationState: 'not_run',
   verificationWarnings: [],
@@ -91,6 +83,7 @@ function evidenceFromSegments(
     clarification: { required: false, question: null, answerCandidates: [] },
     chunkReferences: [],
     preparedSegmentReferences,
+    documentWindowReferences: [],
     technicalFactReferences: [],
     entityReferences: [],
     relationReferences: [],
@@ -195,14 +188,15 @@ describe('EvidenceDrawer', () => {
           value: 'GET',
         },
       ],
-      runtimeSummary: {
-        ...emptyEvidence.runtimeSummary!,
-        stages: [{ durationMs: 125, stage: 'extract_graph' }],
-        totalFacts: 1,
-      },
+      runtimeStageSummaries: [
+        { durationMs: 125, stageKind: 'extract_graph', stageLabel: 'Extract graph' },
+        { durationMs: null, stageKind: 'plan', stageLabel: 'Plan' },
+      ],
     })
 
-    expect(await screen.findByText('Извлечение графа')).toBeInTheDocument()
+    await userEvent.setup().click(await screen.findByText('Этапы запроса'))
+    expect(screen.getByText('Извлечение графа')).toBeVisible()
+    expect(screen.getByText('Нет данных')).toBeVisible()
     expect(screen.getByText('HTTP-метод')).toBeInTheDocument()
     expect(screen.queryByText('Extract graph')).not.toBeInTheDocument()
     expect(screen.queryByText('Http method')).not.toBeInTheDocument()
@@ -215,6 +209,101 @@ describe('EvidenceDrawer', () => {
     expect(within(dialog).getAllByRole('heading', { name: 'Оценка ответа' })).toHaveLength(1)
     expect(within(dialog).getByRole('heading', { level: 2 })).toHaveTextContent('Оценка ответа')
     expect(within(dialog).queryByText('Источники · 0')).toBeNull()
+  })
+
+  it('shows the scoped exact total separately from the bounded document breakdown', async () => {
+    const total = 'Total: 7 occurrences of Zevrin (authorized documents)\n'
+    const documentId = '00000000-0000-4000-8000-000000000001'
+    const breakdown = `Notes: 3 occurrences of Zevrin (document: ${documentId})`
+    const report: SemanticVerificationReport = {
+      ...semanticReport(),
+      answerUnits: [
+        { unitId: 'count', span: { start: 0, end: total.length }, text: total },
+        {
+          unitId: 'breakdown',
+          span: { start: total.length, end: total.length + breakdown.length },
+          text: breakdown,
+        },
+      ],
+      sources: [],
+      wordCounts: [
+        {
+          evidenceId: 'count-1',
+          libraryId: 'library-1',
+          library: 'qa/counts',
+          word: 'Zevrin',
+          total: 7,
+          countableDocuments: 2,
+          documentGrantsOnly: true,
+          snapshotSha256: 'a'.repeat(64),
+          sourceTruthVersion: 1,
+          documents: [
+            {
+              documentId,
+              documentTitle: 'QA notes',
+              titleUniqueInScope: true,
+              revisionId: 'revision-1',
+              count: 3,
+            },
+          ],
+          evidenceTruncated: true,
+        },
+      ],
+      outcome: {
+        status: 'completed',
+        assessment: {
+          claimSupport: 'supported',
+          completeness: 'complete',
+          responseClassification: 'factual_answer',
+          missingCaveats: [],
+          units: [
+            {
+              unitId: 'count',
+              support: 'supported',
+              assertsDocumentAbsence: false,
+              evidence: [],
+              wordCountClaims: [
+                {
+                  evidenceId: 'count-1',
+                  scope: 'authorized_documents',
+                  occurrences: 7,
+                  assertion: total.trimEnd(),
+                  documentIndex: null,
+                },
+              ],
+            },
+            {
+              unitId: 'breakdown',
+              support: 'supported',
+              assertsDocumentAbsence: false,
+              evidence: [],
+              wordCountClaims: [
+                {
+                  evidenceId: 'count-1',
+                  scope: 'document',
+                  occurrences: 3,
+                  assertion: breakdown,
+                  documentIndex: 0,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }
+
+    renderDrawer({ ...emptyEvidence, semanticVerification: report })
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByRole('heading', { name: 'Подсчёт целого слова' })).toBeVisible()
+    expect(dialog.getByText('Вхождений: 7')).toBeVisible()
+    expect(
+      dialog.getByText('Только документы с правом чтения в qa/counts. Проверено текстов: 2.'),
+    ).toBeVisible()
+    expect(dialog.getByText('QA notes: 3')).toBeVisible()
+    expect(
+      dialog.getByText('Показаны не все документы с вхождениями. Итоговый счёт точный.'),
+    ).toBeVisible()
+    expect(dialog.queryByLabelText('Точная цитата из источника')).not.toBeInTheDocument()
   })
 
   it('separates the report outcomes and does not link to an unconfirmed revision', async () => {
@@ -418,8 +507,10 @@ describe('EvidenceDrawer', () => {
       referenceSummary: { returnedCount: 15, totalCount: 27, truncated: true },
     })
     expect(await screen.findByText('Показано 12 из 27')).toBeInTheDocument()
+    expect(screen.getByRole('dialog')).toHaveAccessibleName('Источники · 27')
     expect(screen.queryByText('Citation 13')).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: i18n.t('assistant.showMore') }))
+    expect(screen.getByText('Citation 13').closest('article')).toHaveFocus()
     expect(screen.getByText('Citation 15')).toBeInTheDocument()
     expect(screen.getByText('Показано 15 из 27')).toBeInTheDocument()
     expect(
@@ -449,60 +540,65 @@ describe('EvidenceDrawer', () => {
     expect(consoleError.mock.calls.flat().join(' ')).not.toContain('same key')
   })
 
-  it('downloads the pinned revision for a segment without a source href', async () => {
-    const user = userEvent.setup()
-    const errorToast = vi.spyOn(toast, 'error')
-    const download = vi
-      .spyOn(documentsApi, 'getSourceBlob')
-      .mockRejectedValue(new ApiError(404, { code: 'source_missing' }))
+  it('keeps the selected excerpt but does not infer a source from a stale URI or bare IDs', async () => {
+    const [segment] = evidenceFromSegments([
+      preparedSegment({ documentId: 'document-1', revisionId: 'revision-1' }),
+    ]).segmentRefs
     const documentId = '00000000-0000-0000-0000-0000000000aa'
-    renderDrawer(
-      evidenceFromSegments([preparedSegment({ documentId, documentTitle: 'Access handbook' })]),
-    )
-
-    expect(await screen.findByText('Access handbook')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Скачать ревизию источника' }))
-    expect(download).toHaveBeenCalledWith(documentId, 'revision-1', { redirect: 'error' })
-    await waitFor(() =>
-      expect(errorToast).toHaveBeenCalledWith(i18n.t('documents.revisionDownloadFailed')),
-    )
-    expect(download).toHaveBeenCalledTimes(1)
-    expect(screen.getByLabelText('location')).toHaveTextContent('/')
-  })
-
-  it('uses the chunk revision from the server rather than guessing a source', async () => {
-    const download = vi.spyOn(documentsApi, 'getSourceBlob').mockRejectedValue(new Error('denied'))
-    const evidence = evidenceFromSegments([])
-    const mapped = mapAssistantTurnToEvidence({
-      ...({
-        chunkReferences: [
-          {
-            chunkId: 'chunk-1',
-            executionId: 'execution-1',
-            documentId: 'document-1',
-            revisionId: 'revision-2',
-            rank: 1,
-            score: 0.5,
-            sectionPath: [],
-          },
-        ],
-        preparedSegmentReferences: [],
-        technicalFactReferences: [],
-        entityReferences: [],
-        relationReferences: [],
-        runtimeStageSummaries: [],
-        runtimeSummary: {},
-        verificationState: 'verified',
-        verificationWarnings: [],
-      } as unknown as AssistantEvidenceBundle),
+    const revisionId = 'revision-1'
+    renderDrawer({
+      ...evidenceFromSegments([]),
+      segmentRefs: [
+        {
+          ...segment!,
+          documentId,
+          revisionId,
+          sourceUri: 'https://old.example.test/original',
+          sourceAccess: null,
+          excerpt: 'Only administrators can enable it.',
+        },
+      ],
     })
-    renderDrawer({ ...evidence, chunkRefs: mapped.chunkRefs })
-    await userEvent.click(await screen.findByRole('button', { name: 'Скачать ревизию источника' }))
-    expect(download).toHaveBeenCalledWith('document-1', 'revision-2', { redirect: 'error' })
-    expect(screen.getByLabelText('location')).toHaveTextContent('/')
+
+    expect(await screen.findByText('Only administrators can enable it.')).toBeInTheDocument()
+    expect(
+      screen.queryByRole('link', { name: /Открыть исходный документ|Открыть исходную ссылку/ }),
+    ).toBeNull()
+    expect(screen.queryByRole('button', { name: /Скачать ревизию источника/ })).toBeNull()
   })
 
-  it('offers no source action when the revision is missing or invalid', async () => {
+  it('shows a document window at its own address without offering a missing original', async () => {
+    const excerpt = 'Вход\n  Только по сертификату'
+    const documentId = '00000000-0000-7000-8000-0000000000aa'
+    const revisionId = '00000000-0000-7000-8000-0000000000bb'
+    const end = 19 + Array.from(excerpt).length
+    renderDrawer({
+      ...emptyEvidence,
+      documentWindowRefs: [
+        {
+          executionId: '00000000-0000-7000-8000-0000000000cc',
+          documentId,
+          revisionId,
+          documentTitle: 'Политика доступа',
+          sliceStartOffset: 19,
+          sliceEndOffset: end,
+          excerpt,
+          rank: 1,
+          sourceAccess: null,
+        },
+      ],
+    })
+
+    const item = within(screen.getByRole('article'))
+    expect(await item.findByText('Политика доступа')).toBeInTheDocument()
+    expect(item.getByText(`${documentId}@${revisionId}`)).toBeInTheDocument()
+    expect(item.getByText(`Символы [19, ${end})`)).toBeInTheDocument()
+    expect(item.getByText('Вход Только по сертификату').textContent).toBe(excerpt)
+    expect(item.queryByRole('link')).toBeNull()
+    expect(item.queryByRole('button')).toBeNull()
+  })
+
+  it('offers no source action for bare chunk document and revision IDs', async () => {
     renderDrawer({
       ...emptyEvidence,
       chunkRefs: [
@@ -518,10 +614,25 @@ describe('EvidenceDrawer', () => {
         },
       ],
     })
-    expect(await screen.findByText('Показано 2 из 2')).toBeInTheDocument()
+    expect(await screen.findAllByRole('article')).toHaveLength(2)
+    expect(screen.queryByText('Показано 2 из 2')).not.toBeInTheDocument()
     expect(
       screen.queryByRole('button', { name: /Открыть исходный документ|Скачать ревизию источника/ }),
     ).toBeNull()
+    expect(
+      screen.queryByRole('link', { name: /Открыть исходный документ|Открыть исходную ссылку/ }),
+    ).toBeNull()
+  })
+
+  it('links to the specific graph node without turning its id into navigation parameters', () => {
+    renderDrawer({
+      ...emptyEvidence,
+      entityRefs: [{ entityId: 'node & 3', label: 'Retention', type: 'topic', relevance: 0.8 }],
+    })
+    expect(screen.getByRole('link', { name: 'Открыть граф' })).toHaveAttribute(
+      'href',
+      '/graph?nodeId=node+%26+3',
+    )
   })
 
   it('follows the source location the server sent for a prepared segment', async () => {
@@ -540,5 +651,17 @@ describe('EvidenceDrawer', () => {
     expect(
       screen.queryByRole('button', { name: /Открыть исходный документ|Скачать ревизию источника/ }),
     ).toBeNull()
+  })
+
+  it('opens a trusted external source only from canonical source access', async () => {
+    const href = 'https://docs.example.test/guide'
+    renderDrawer(
+      evidenceFromSegments([preparedSegment({ sourceAccess: { href, kind: 'external_url' } })]),
+    )
+
+    const link = await screen.findByRole('link', { name: 'Открыть исходную ссылку' })
+    expect(link).toHaveAttribute('href', href)
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noreferrer')
   })
 })

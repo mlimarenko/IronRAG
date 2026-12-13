@@ -12,7 +12,9 @@ use ironrag_backend::{
     app::{config::Settings, seed_clean_v1_ai_catalog, state::AppState},
     domains::{
         agent_runtime::{RuntimeExecutionOwnerKind, RuntimeLifecycleState, RuntimeTaskKind},
-        billing::{BillingExecutionOwnerKind, CostRollupFreshness, PricingBillingUnit},
+        billing::{
+            BillingExecutionOwnerKind, CostCoverageStatus, CostRollupFreshness, PricingBillingUnit,
+        },
     },
     infra::{
         persistence::Persistence,
@@ -29,7 +31,9 @@ use ironrag_backend::{
     },
     services::{
         catalog_service::{CreateLibraryCommand, CreateWorkspaceCommand},
-        content::service::ListDocumentsPageCommand,
+        content::{
+            document_accounting::load_document_lifecycle, service::ListDocumentsPageCommand,
+        },
         ingest::service::{AdmitIngestJobCommand, INGEST_STAGE_EMBED_CHUNK, LeaseAttemptCommand},
         ops::billing::{
             CaptureExecutionBillingCommand, CaptureIngestAttemptBillingCommand,
@@ -645,8 +649,7 @@ async fn terminate_database_connections(postgres: &PgPool, database_name: &str) 
 
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
-async fn cache_write_usage_stays_separate_and_unpriced_without_an_explicit_catalog_entry()
--> Result<()> {
+async fn cache_write_usage_keeps_an_explicit_zero_rate() -> Result<()> {
     let fixture = BillingRollupsFixture::create().await?;
 
     let result = async {
@@ -681,8 +684,10 @@ async fn cache_write_usage_stays_separate_and_unpriced_without_an_explicit_catal
             .await
             .context("failed to capture disjoint cache billing")?
             .context("disjoint cache billing should produce a rollup")?;
-        assert_eq!(cost.total_cost, Decimal::new(31, 1));
+        assert_eq!(cost.total_cost, Some(Decimal::new(31, 1)));
         assert_eq!(cost.provider_call_count, 1);
+        assert_eq!(cost.unpriced_provider_call_count, 0);
+        assert_eq!(cost.cost_coverage, CostCoverageStatus::Complete);
 
         let provider_call = fixture
             .state
@@ -743,9 +748,6 @@ async fn cache_write_usage_stays_separate_and_unpriced_without_an_explicit_catal
             )
             .await?
             .items;
-        // Pricing lives on the model row, so the cache-write usage prices at
-        // the model's explicit zero rate instead of being skipped as
-        // uncovered: every usage row now carries a charge.
         assert_eq!(charges.len(), 4);
         let cache_write_charge = charges
             .iter()
@@ -756,6 +758,262 @@ async fn cache_write_usage_stays_separate_and_unpriced_without_an_explicit_catal
     }
     .await;
 
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn upgrade_preserves_ledger_and_distinguishes_seeded_from_operator_zero() -> Result<()> {
+    let settings = Settings::from_env()?;
+    let database = TempDatabase::create(&settings.database_url).await?;
+    let pool = PgPoolOptions::new().max_connections(2).connect(&database.database_url).await?;
+    let result = async {
+        let migrations = sqlx::migrate!("./migrations");
+        migrations.run_to(11, &pool).await?;
+        let provider = Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"ironrag:typesafe:provider");
+        let model = Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"ironrag:typesafe:model:jev-latest");
+        let owner = Uuid::now_v7();
+        sqlx::query(
+            "with provider as (
+                insert into ai_provider_catalog(id, provider_kind, display_name, api_style)
+                values ($1, 'typesafe', 'TypeSafe', 'typesafe_system_one') returning id
+             )
+             insert into ai_model_catalog(id, provider_catalog_id, model_name, metadata_json)
+             select $2, id, 'jev-latest', '{\"seedSource\":\"clean_v1\"}' from provider",
+        )
+        .bind(provider).bind(model).execute(&pool).await?;
+        sqlx::query(
+            "with workspace as (
+                insert into catalog_workspace(slug, display_name) values ('cost', 'Cost') returning id
+             ), library as (
+                insert into catalog_library(workspace_id, slug, display_name)
+                select id, 'cost', 'Cost' from workspace returning workspace_id, id
+             ), calls as (
+                insert into billing_provider_call(workspace_id, library_id, owning_execution_kind,
+                    owning_execution_id, provider_catalog_id, model_catalog_id, call_kind, call_state)
+                select workspace_id, id, 'query_execution', $1, $2, $3, 'query_rerank', 'completed'
+                from library returning id
+             ), usage as (
+                insert into billing_usage(provider_call_id, usage_kind, billing_unit, quantity)
+                select id, 'prompt_tokens', 'per_1m_input_tokens', 100 from calls returning id
+             )
+             insert into billing_charge(usage_id, currency_code, unit_price, total_price)
+             select id, 'USD', 0, 0 from usage",
+        )
+        .bind(owner).bind(provider).bind(model).execute(&pool).await?;
+        sqlx::query(
+            "insert into billing_execution_cost(owning_execution_kind, owning_execution_id,
+                workspace_id, library_id, currency_code, unpriced_provider_call_count)
+             select 'query_execution', uuidv7(), workspace_id, id, 'USD', 1 from catalog_library",
+        )
+        .execute(&pool).await?;
+        for edited in [false, true] {
+            let mut tx = pool.begin().await?;
+            if edited {
+                sqlx::query(
+                    "with event as (
+                        insert into audit_event(surface_kind, action_kind, result_kind)
+                        values ('rest', 'ai.model_catalog.update', 'succeeded') returning id
+                     )
+                     insert into audit_event_subject(audit_event_id, subject_kind, subject_id)
+                     select id, 'model_catalog', $1 from event",
+                )
+                .bind(model).execute(&mut *tx).await?;
+            }
+            migrations.run(&mut *tx).await?;
+            let ledger: (i64, Decimal, Decimal) = sqlx::query_as(
+                "select count(*), sum(quantity), sum(total_price) from billing_usage u
+                 join billing_charge c on c.usage_id = u.id",
+            )
+            .fetch_one(&mut *tx).await?;
+            assert_eq!(ledger, (1, Decimal::from(100), Decimal::ZERO));
+            let cost = billing_repository::execution_cost_rollup(&mut *tx, "query_execution", owner).await?;
+            assert_eq!(cost.provider_call_count, 1);
+            assert_eq!(cost.unpriced_provider_call_count, i64::from(!edited));
+            assert_eq!(cost.currency_code.as_deref(), edited.then_some("USD"));
+            let queued: bool = sqlx::query_scalar(
+                "select exists(select 1 from billing_execution_cost_rollup_state
+                 where owning_execution_id = $1 and dirty_generation > applied_generation)",
+            )
+            .bind(owner).fetch_one(&mut *tx).await?;
+            assert_eq!(queued, !edited);
+            let placeholder: Option<String> = sqlx::query_scalar(
+                "select currency_code from billing_execution_cost",
+            ).fetch_one(&mut *tx).await?;
+            assert_eq!(placeholder, None);
+            if edited {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+        }
+        seed_clean_v1_ai_catalog(&pool).await?;
+        let preserved = ironrag_backend::infra::repositories::ai_repository::get_model_pricing(&pool, model)
+            .await?.pricing.into_pricing()?.context("operator price survives catalog refresh")?;
+        assert_eq!(preserved.input_price_per_1m, Decimal::ZERO);
+        Ok(())
+    }.await;
+    pool.close().await;
+    database.drop().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn partial_and_unknown_rates_agree_across_call_stage_document_and_library() -> Result<()> {
+    let fixture = BillingRollupsFixture::create().await?;
+    let result = async {
+        let state = &fixture.state;
+        let billing = &state.application_services.billing;
+        let pool = &state.persistence.postgres;
+        let catalog = create_synthetic_disjoint_pricing_catalog(pool).await?;
+        let document_id: Uuid = sqlx::query_scalar(
+            "insert into content_document (workspace_id, library_id, external_key)
+             values ($1, $2, 'costs.md') returning id",
+        )
+        .bind(fixture.workspace_id)
+        .bind(fixture.library_id)
+        .fetch_one(pool)
+        .await?;
+        sqlx::query("update ingest_job set knowledge_document_id = $1 where id = (select job_id from ingest_attempt where id = $2)")
+            .bind(document_id).bind(fixture.ingest_attempt_id).execute(pool).await?;
+        sqlx::query("update ai_model_catalog set currency_code = 'EUR', cached_input_price_per_1m = null, cache_write_input_price_per_1m = null where id = $1")
+            .bind(catalog.model_catalog_id).execute(pool).await?;
+        let reserve = || write_provider_call(&fixture, Uuid::now_v7(), TestProviderCall {
+            owning_execution_kind: "ingest_attempt",
+            owning_execution_id: fixture.ingest_attempt_id,
+            runtime_execution_id: None,
+            runtime_task_kind: None,
+            provider_catalog_id: catalog.provider_catalog_id,
+            model_catalog_id: catalog.model_catalog_id,
+            call_kind: "graph_extract",
+        });
+        let usage = serde_json::json!({
+            "input_tokens": 1000000, "output_tokens": 500000,
+            "cache_read_input_tokens": 300, "cache_creation_input_tokens": 200,
+        });
+        let partial = reserve().await?;
+        let charged = billing.complete_reserved_provider_call(state, partial, &usage).await?
+            .context("missing partial execution cost")?;
+        assert_eq!(charged.total_cost, Some(Decimal::from(2)));
+        assert_eq!(charged.currency_code.as_deref(), Some("EUR"));
+        assert_eq!(charged.unpriced_provider_call_count, 1);
+        assert_eq!(charged.cost_coverage, CostCoverageStatus::Partial);
+
+        sqlx::query("update ai_model_catalog set currency_code = null, input_price_per_1m = null, output_price_per_1m = null where id = $1")
+            .bind(catalog.model_catalog_id).execute(pool).await?;
+        billing.complete_reserved_provider_call(state, partial, &usage).await?;
+        let unknown = reserve().await?;
+        billing.complete_reserved_provider_call(state, unknown, &usage).await?;
+        for (call_id, expected_charges) in [(partial, 2), (unknown, 0)] {
+            let rows: (i64, i64) = sqlx::query_as(
+                "select count(*), count(c.id) from billing_usage u
+                 left join billing_charge c on c.usage_id = u.id where u.provider_call_id = $1",
+            ).bind(call_id).fetch_one(pool).await?;
+            assert_eq!(rows, (4, expected_charges));
+        }
+        let lifecycle = load_document_lifecycle(state, fixture.workspace_id, fixture.library_id, document_id).await?;
+        let library = billing.get_library_cost_summary(state, fixture.library_id).await?;
+        let documents = billing.list_document_costs_for_library(state, fixture.library_id).await?;
+        let document = documents.items.first().context("missing document cost")?;
+        let attempt = lifecycle.attempts.first().context("missing attempt")?;
+        let stage = attempt.stage_events.iter().find(|stage| stage.stage == "extract_graph").context("missing graph stage")?;
+        assert_eq!(stage.priced_provider_call_count, Some(0));
+        assert_eq!(stage.provider_call_count, Some(2));
+        for (amount, currency, coverage, missing) in [
+            (stage.estimated_cost, &stage.currency_code, stage.cost_coverage, stage.unpriced_provider_call_count),
+            (attempt.total_cost, &attempt.currency_code, attempt.cost_coverage, attempt.unpriced_provider_call_count),
+            (lifecycle.total_cost, &lifecycle.currency_code, lifecycle.cost_coverage, lifecycle.unpriced_provider_call_count),
+            (document.total_cost, &document.currency_code, document.cost_coverage, Some(document.unpriced_provider_call_count)),
+            (library.total_cost, &library.currency_code, library.cost_coverage, library.unpriced_provider_call_count),
+        ] {
+            assert_eq!(amount, Some(Decimal::from(2)));
+            assert_eq!(currency.as_deref(), Some("EUR"));
+            assert_eq!(coverage, Some(CostCoverageStatus::Partial));
+            assert_eq!(missing, Some(2));
+        }
+        sqlx::query("update billing_charge set currency_code = 'USD' where usage_id in
+            (select id from billing_usage where provider_call_id = $1 and usage_kind = 'prompt_tokens')")
+            .bind(partial).execute(pool).await?;
+        let mixed = load_document_lifecycle(state, fixture.workspace_id, fixture.library_id, document_id)
+            .await.expect_err("mixed currencies within one call");
+        assert!(mixed.to_string().contains("multiple currencies"));
+        Ok(())
+    }.await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn responses_cache_writes_use_disjoint_ttls_and_the_catalog_context_tier() -> Result<()> {
+    let fixture = BillingRollupsFixture::create().await?;
+    let result = async {
+        let state = &fixture.state;
+        let pool = &state.persistence.postgres;
+        let (provider_catalog_id, model_catalog_id) = sqlx::query_as::<_, (Uuid, Uuid)>(
+            "select provider.id, model.id from ai_provider_catalog provider
+             join ai_model_catalog model on model.provider_catalog_id = provider.id
+             where provider.provider_kind = 'openai' and model.model_name = 'gpt-5.6-sol'",
+        )
+        .fetch_one(pool)
+        .await?;
+        let mut total = Decimal::ZERO;
+        for (input, manual, cost) in [
+            (12_000, false, Decimal::new(10575, 5)),
+            (282_000, false, Decimal::new(28965, 4)),
+            (12_000, true, Decimal::new(44, 3)),
+        ] {
+            if manual {
+                sqlx::query(
+                    "update ai_model_catalog set pricing_from_catalog = false,
+                             cache_write_input_price_per_1m = 1 where id = $1",
+                )
+                .bind(model_catalog_id)
+                .execute(pool)
+                .await?;
+            }
+            let id = write_provider_call(
+                &fixture,
+                Uuid::now_v7(),
+                TestProviderCall {
+                    owning_execution_kind: "query_execution",
+                    owning_execution_id: fixture.query_execution_id,
+                    runtime_execution_id: Some(fixture.query_runtime_execution_id),
+                    runtime_task_kind: Some(RuntimeTaskKind::QueryAnswer.as_str()),
+                    provider_catalog_id,
+                    model_catalog_id,
+                    call_kind: "query_answer",
+                },
+            )
+            .await?;
+            let usage = serde_json::json!({
+                "input_tokens": input, "output_tokens": 1000,
+                "input_tokens_details": {
+                    "cached_tokens": 4000, "cache_write_tokens": 7000,
+                    "cache_write_tokens_details": {"ttl_30m_tokens": 3000, "ttl_12h_tokens": 4000}
+                }
+            });
+            let rollup = state
+                .application_services
+                .billing
+                .complete_reserved_provider_call(state, id, &usage)
+                .await?
+                .context("rollup")?;
+            total += cost;
+            assert_eq!(rollup.total_cost, Some(total));
+            assert_eq!(rollup.cost_coverage, CostCoverageStatus::Complete);
+            let rows = billing_repository::list_usage_by_provider_call(pool, id).await?;
+            assert_eq!(rows.len(), 5);
+            assert_eq!(
+                rows.iter().map(|row| row.quantity).sum::<Decimal>(),
+                Decimal::from(input + 1000)
+            );
+        }
+        Ok(())
+    }
+    .await;
     fixture.cleanup().await?;
     result
 }
@@ -952,8 +1210,10 @@ async fn authoritative_billing_rollups_cover_query_and_ingest_executions() -> Re
             )
             .await
             .context("failed to capture unpriced planning provider call")?
-            .context("unpriced provider attempt should still produce a zero-cost rollup")?;
-        assert_eq!(unpriced.total_cost, Decimal::ZERO);
+            .context("unpriced attempts still contribute to call counts")?;
+        assert_eq!(unpriced.total_cost, None);
+        assert_eq!(unpriced.currency_code, None);
+        assert_eq!(unpriced.cost_coverage, CostCoverageStatus::Unknown);
         assert_eq!(unpriced.provider_call_count, 1);
 
         let query_cost = billing
@@ -978,8 +1238,8 @@ async fn authoritative_billing_rollups_cover_query_and_ingest_executions() -> Re
             .await
             .context("failed to capture query answer billing")?
             .context("query execution cost should be priced")?;
-        assert_eq!(query_cost.currency_code, "USD");
-        assert_eq!(query_cost.total_cost, query_model.cost_for(4000, 1000));
+        assert_eq!(query_cost.currency_code.as_deref(), Some("USD"));
+        assert_eq!(query_cost.total_cost, Some(query_model.cost_for(4000, 1000)));
         assert_eq!(query_cost.provider_call_count, 2);
 
         let provider_catalog_id = query_model.provider_id;
@@ -1091,7 +1351,7 @@ async fn authoritative_billing_rollups_cover_query_and_ingest_executions() -> Re
         );
         assert_eq!(
             first_rollup.total_cost,
-            query_model.cost_for(4000, 1000) + query_model.cost_for(2000, 0)
+            Some(query_model.cost_for(4000, 1000) + query_model.cost_for(2000, 0))
         );
         assert_eq!(first_rollup.provider_call_count, 3);
 
@@ -1115,8 +1375,8 @@ async fn authoritative_billing_rollups_cover_query_and_ingest_executions() -> Re
             .await
             .context("failed to capture ingest attempt billing")?
             .context("ingest attempt cost should be priced")?;
-        assert_eq!(ingest_cost.currency_code, "USD");
-        assert_eq!(ingest_cost.total_cost, Decimal::new(156, 5));
+        assert_eq!(ingest_cost.currency_code.as_deref(), Some("USD"));
+        assert_eq!(ingest_cost.total_cost, Some(Decimal::new(156, 5)));
         assert_eq!(ingest_cost.provider_call_count, 1);
 
         let mut provider_calls = billing
@@ -1214,7 +1474,7 @@ async fn authoritative_billing_rollups_cover_query_and_ingest_executions() -> Re
             .context("failed to load stored query execution cost")?;
         assert_eq!(
             stored_query_cost.total_cost,
-            query_model.cost_for(4000, 1000) + query_model.cost_for(2000, 0)
+            Some(query_model.cost_for(4000, 1000) + query_model.cost_for(2000, 0))
         );
         assert_eq!(stored_query_cost.provider_call_count, 3);
 
@@ -1222,7 +1482,7 @@ async fn authoritative_billing_rollups_cover_query_and_ingest_executions() -> Re
             .get_execution_cost(&fixture.state, "ingest_attempt", fixture.ingest_attempt_id)
             .await
             .context("failed to load stored ingest execution cost")?;
-        assert_eq!(stored_ingest_cost.total_cost, Decimal::new(156, 5));
+        assert_eq!(stored_ingest_cost.total_cost, Some(Decimal::new(156, 5)));
         assert_eq!(stored_ingest_cost.provider_call_count, 1);
 
         Ok(())
@@ -1492,7 +1752,7 @@ async fn distinct_provider_calls_serialize_rollup_and_terminal_failures_refresh_
             .await
             .context("failed to load concurrent execution cost")?;
         assert_eq!(priced.provider_call_count, 2);
-        assert!(priced.total_cost > Decimal::ZERO);
+        assert!(priced.total_cost.is_some_and(|cost| cost > Decimal::ZERO));
 
         sqlx::query(
             "update billing_execution_cost
@@ -1661,6 +1921,54 @@ async fn durable_dirty_generation_recovers_a_crash_before_derived_rollup() -> Re
             .context("idempotent durable repair retry failed")?;
         assert_eq!(repeated.examined, 0);
         assert_eq!(repeated.repaired, 0);
+
+        billing_repository::mark_execution_cost_rollup_dirty(
+            &fixture.state.persistence.postgres,
+            &provider_call,
+        )
+        .await?;
+        // Fill the first batch with older orphans. The live execution must be
+        // repaired without either the graph scheduler or an idle interval.
+        sqlx::query(
+            "insert into billing_execution_cost_rollup_state (
+                 owning_execution_kind, owning_execution_id, workspace_id, library_id,
+                 dirty_at, next_attempt_at
+             )
+             select 'query_execution'::billing_owning_execution_kind, uuidv7(), $1, $2,
+                    now() - interval '1 minute', now() - interval '1 minute'
+             from generate_series(1, $3::bigint)",
+        )
+        .bind(fixture.workspace_id)
+        .bind(fixture.library_id)
+        .bind(billing_repository::MAX_DIRTY_EXECUTION_COST_REPAIR_BATCH_LIMIT)
+        .execute(&fixture.state.persistence.postgres)
+        .await?;
+
+        let mut worker_state = fixture.state.clone();
+        worker_state.settings.service_role = "worker".to_owned();
+        worker_state.settings.maintenance_enabled = true;
+        worker_state.settings.maintenance_tick_interval_seconds = 60;
+        let (shutdown, receiver) = tokio::sync::broadcast::channel(1);
+        let task = ironrag_backend::services::maintenance::scheduler::spawn_billing_maintenance(
+            worker_state,
+            receiver,
+        )
+        .context("worker should start billing maintenance")?;
+        let convergence = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut check = tokio::time::interval(std::time::Duration::from_millis(50));
+            loop {
+                check.tick().await;
+                let summary = billing.get_library_cost_summary(&fixture.state, fixture.library_id).await?;
+                if summary.cost_rollup_freshness == CostRollupFreshness::Current {
+                    return Ok::<_, anyhow::Error>(summary);
+                }
+            }
+        })
+        .await;
+        let _ = shutdown.send(());
+        task.await.context("billing maintenance task failed")?;
+        let summary = convergence.context("billing backlog did not drain before the idle tick")??;
+        assert_eq!(summary.total_cost, original.total_cost);
         Ok(())
     }
     .await;
@@ -1769,7 +2077,7 @@ async fn historical_query_billing_repairs_after_conversation_retention_deletes_e
             .await
             .context("historical billing cursor still blocked library reads after repair")?;
         assert_eq!(repaired_summary.cost_rollup_freshness, CostRollupFreshness::Current);
-        assert_eq!(repaired_summary.total_cost, Some(original.total_cost));
+        assert_eq!(repaired_summary.total_cost, original.total_cost);
         Ok(())
     }
     .await;
@@ -1908,7 +2216,7 @@ async fn scope_cost_snapshot_never_mixes_clean_health_with_a_newer_dirty_generat
         assert!(!before.rollup_dirty);
         assert!(before.terminal_error_code.is_none());
         assert_eq!(before.rows.len(), 1);
-        assert_eq!(before.rows[0].total_cost, initial.total_cost);
+        assert_eq!(Some(before.rows[0].total_cost), initial.total_cost);
         assert_eq!(before.rows[0].provider_call_count, 1);
 
         let (provider_catalog_id, model_catalog_id) =
@@ -2055,6 +2363,29 @@ async fn mixed_currency_execution_becomes_terminal_without_retry_or_stale_scope_
         assert_eq!(terminal_state.applied_generation, terminal_state.dirty_generation);
         assert_eq!(terminal_state.terminal_error_code.as_deref(), Some("mixed_currency"));
 
+        let call = billing_repository::list_provider_calls_by_execution_page(
+            &fixture.state.persistence.postgres,
+            "query_execution",
+            fixture.query_execution_id,
+            None,
+            1,
+        )
+        .await?
+        .into_iter()
+        .next()
+        .context("mixed-currency ledger call is missing")?;
+        billing_repository::mark_execution_cost_rollup_dirty(&fixture.state.persistence.postgres, &call)
+            .await?;
+        let repair =
+            ironrag_backend::services::maintenance::scheduler::repair_dirty_billing_execution_costs_once(
+                &fixture.state,
+                100,
+            )
+            .await?;
+        assert_eq!(repair.examined, 1);
+        assert_eq!(repair.repaired, 1, "an acknowledged terminal generation leaves the queue");
+        assert_eq!(repair.failed, 0);
+
         let repeated =
             ironrag_backend::services::maintenance::scheduler::repair_dirty_billing_execution_costs_once(
                 &fixture.state,
@@ -2108,7 +2439,7 @@ async fn scope_summaries_fail_closed_instead_of_summing_mixed_currencies() -> Re
                 library_id: fixture.library_id,
                 knowledge_document_id: None,
                 total_cost: Decimal::new(125, 2),
-                currency_code: "USD",
+                currency_code: Some("USD"),
                 provider_call_count: 1,
                 unpriced_provider_call_count: 0,
             },
@@ -2124,7 +2455,7 @@ async fn scope_summaries_fail_closed_instead_of_summing_mixed_currencies() -> Re
                 library_id: fixture.library_id,
                 knowledge_document_id: None,
                 total_cost: Decimal::new(900, 2),
-                currency_code: "EUR",
+                currency_code: Some("EUR"),
                 provider_call_count: 1,
                 unpriced_provider_call_count: 0,
             },
@@ -2149,6 +2480,21 @@ async fn scope_summaries_fail_closed_instead_of_summing_mixed_currencies() -> Re
             .await
             .expect_err("a workspace total must never combine unlike currencies");
         assert!(workspace_error.to_string().contains("multiple currencies"));
+        // A missing charge is not a second payment currency.
+        sqlx::query("update billing_execution_cost set total_cost = 0, currency_code = null, unpriced_provider_call_count = 1 where owning_execution_id = $1")
+            .bind(fixture.query_execution_id)
+            .execute(&fixture.state.persistence.postgres)
+            .await?;
+        let billing = &fixture.state.application_services.billing;
+        let library = billing.get_library_cost_summary(&fixture.state, fixture.library_id).await?;
+        let workspace = billing.get_workspace_cost_summary(&fixture.state, fixture.workspace_id).await?;
+        assert_eq!(library.total_cost, Some(Decimal::from(9)));
+        assert_eq!(library.currency_code.as_deref(), Some("EUR"));
+        assert_eq!(library.cost_coverage, Some(CostCoverageStatus::Partial));
+        assert_eq!(library.unpriced_provider_call_count, Some(1));
+        assert_eq!(workspace.total_cost, library.total_cost);
+        assert_eq!(workspace.currency_code, library.currency_code);
+        assert_eq!(workspace.cost_coverage, library.cost_coverage);
         Ok(())
     }
     .await;
@@ -2192,7 +2538,7 @@ async fn dirty_library_defers_only_its_scope_while_a_clean_library_stays_current
                 library_id: fixture.library_id,
                 knowledge_document_id: None,
                 total_cost: clean_total,
-                currency_code: "USD",
+                currency_code: Some("USD"),
                 provider_call_count: 2,
                 unpriced_provider_call_count: 0,
             },
@@ -2212,7 +2558,7 @@ async fn dirty_library_defers_only_its_scope_while_a_clean_library_stays_current
                 library_id: second_library.id,
                 knowledge_document_id: None,
                 total_cost: Decimal::new(777, 2),
-                currency_code: "USD",
+                currency_code: Some("USD"),
                 provider_call_count: 1,
                 unpriced_provider_call_count: 0,
             },
@@ -2563,7 +2909,8 @@ async fn execution_cost_requires_measured_provider_call_evidence() -> Result<()>
             failed_cost.cost_coverage,
             ironrag_backend::domains::billing::CostCoverageStatus::Unknown
         );
-        assert_eq!(failed_cost.total_cost, Decimal::ZERO);
+        assert_eq!(failed_cost.total_cost, None);
+        assert_eq!(failed_cost.currency_code, None);
 
         // A completed call whose payload carries no priced usage was never priced
         // at all. Its absence of charges must keep the execution unknown instead
@@ -2645,9 +2992,9 @@ async fn inline_ingest_billing_capture_produces_provider_calls_and_rollup() -> R
             .context("failed to capture inline ingest billing")?
             .context("inline ingest capture should return priced rollup")?;
 
-        assert_ne!(ingest_cost.total_cost, Decimal::ZERO);
+        assert!(ingest_cost.total_cost.is_some_and(|cost| cost > Decimal::ZERO));
         assert_eq!(ingest_cost.provider_call_count, 1);
-        assert_eq!(ingest_cost.currency_code, "USD");
+        assert_eq!(ingest_cost.currency_code.as_deref(), Some("USD"));
 
         let provider_calls = billing
             .list_execution_provider_calls_page(

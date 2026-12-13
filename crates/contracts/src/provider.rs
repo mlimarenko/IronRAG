@@ -40,6 +40,14 @@ pub enum ProviderStructuredOutputMode {
     Unsupported,
 }
 
+/// Provider-specific protocol for a tool round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub enum ProviderToolProtocol {
+    /// Use the stateless OpenAI Responses endpoint for function calling.
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 /// Protocol details needed to construct requests for a provider kind.
@@ -54,6 +62,9 @@ pub struct ProviderRuntimeProfile {
     pub structured_output: ProviderStructuredOutputMode,
     /// Provider-relative path for chat or response generation.
     pub chat_path: String,
+    /// Dedicated protocol for function calling, when different from chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_protocol: Option<ProviderToolProtocol>,
     /// Provider-relative embedding path when embeddings are supported.
     pub embeddings_path: Option<String>,
     /// Provider-relative model-list path when discovery is supported.
@@ -155,9 +166,7 @@ pub struct ProviderModelDiscovery {
     pub mode: ProviderModelDiscoveryMode,
     /// Discovery endpoints grouped by capability family.
     pub paths: Vec<ProviderModelDiscoveryPath>,
-    /// Currency the provider's listing quotes its rates in, when it is known.
-    /// The listing itself carries a bare number, so a rouble-priced router and
-    /// a dollar-priced one are indistinguishable without this.
+    /// Currency of the published rates, or `null` if unknown.
     #[serde(default)]
     pub listed_pricing_currency: Option<String>,
 }
@@ -175,10 +184,7 @@ pub enum ProviderCapabilityState {
 }
 
 impl ProviderCapabilityState {
-    /// The honest default for a capability a persisted row predates: absent
-    /// means the catalog never declared it, which is `Unsupported`, not
-    /// `Unknown` — a provider that shipped before the `decision` capability
-    /// existed is not thereby a provider the catalog is merely unsure about.
+    /// Missing capabilities default to `Unsupported`, not `Unknown`.
     #[must_use]
     pub const fn unsupported() -> Self {
         Self::Unsupported
@@ -201,14 +207,10 @@ pub struct ProviderCapabilities {
     pub tools: ProviderCapabilityState,
     /// Remote model-discovery availability.
     pub model_discovery: ProviderCapabilityState,
-    /// Typed decision-model availability (`TypeSafe` System One). Defaults to
-    /// `Unsupported` so a persisted row written before this capability
-    /// existed deserializes as "this provider is not a decision provider"
-    /// rather than failing to parse.
+    /// Decision model support (TypeSafe System One). Defaults to `unsupported`.
     #[serde(default = "ProviderCapabilityState::unsupported")]
     pub decision: ProviderCapabilityState,
-    /// Whether the endpoint accepts `service_tier: "flex"`, the half-price
-    /// tier for latency-tolerant work. Defaults to `Unsupported`.
+    /// Whether the endpoint accepts `service_tier: "flex"`. Defaults to `unsupported`.
     #[serde(default = "ProviderCapabilityState::unsupported")]
     pub flex_tier: ProviderCapabilityState,
 }

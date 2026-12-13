@@ -7,6 +7,10 @@ use chrono::{DateTime, Utc};
 use sqlx::{Executor, FromRow, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use super::{
+    CURRENT_LIBRARY_PREPARED_REVISIONS_SQL, CURRENT_LIBRARY_READY_CHUNKS_SQL,
+    PUBLISHED_VECTOR_CHANNEL_SQL,
+};
 use crate::domains::query_ir::literal_text_is_identifier_shaped;
 use crate::domains::retrieval::DEFAULT_TEXT_SEARCH_CONFIG;
 use crate::infra::postgres::pg_vector_config::{
@@ -14,11 +18,12 @@ use crate::infra::postgres::pg_vector_config::{
 };
 use crate::infra::{
     knowledge_plane::{
-        ActiveEmbeddingProfileSource, ChunkLexicalQuery, ChunkVectorProfileInventory,
-        IngestAttemptMutationOutcome, IngestVectorWriteFence, LexicalQueryOrigin, SearchStore,
-        StagedVectorRebuildPromotion, VECTOR_PLANE_DATA_ADVISORY_LOCK_PREFIX,
-        VECTOR_REBUILD_STAGING_PROFILE_DIGEST_LEN, VECTOR_REBUILD_STAGING_PROFILE_PREFIX,
-        VectorPlaneDeleteOutcome, VectorSimilaritySearchInput, VectorWriteFence,
+        ActiveEmbeddingProfileSource, ChunkLexicalQuery, ChunkVectorInventoryScope,
+        ChunkVectorProfileInventory, IngestAttemptMutationOutcome, IngestVectorWriteFence,
+        LexicalQueryOrigin, SearchStore, StagedVectorRebuildPromotion,
+        VECTOR_PLANE_DATA_ADVISORY_LOCK_PREFIX, VECTOR_REBUILD_STAGING_PROFILE_DIGEST_LEN,
+        VECTOR_REBUILD_STAGING_PROFILE_PREFIX, VectorPlaneDeleteOutcome,
+        VectorSimilaritySearchInput, VectorWriteFence,
     },
     knowledge_rows::{
         KNOWLEDGE_CHUNK_VECTOR_KIND, KNOWLEDGE_ENTITY_VECTOR_KIND, KnowledgeChunkSearchRow,
@@ -270,6 +275,14 @@ pub(crate) use vector_mutation::{
     sweep_superseded_chunk_vectors, validate_ingest_revision_vector_coverage,
 };
 
+#[cfg(test)]
+mod database_url {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/support/database_url.rs"));
+}
+#[cfg(test)]
+mod temp_postgres_database {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/support/temp_postgres_database.rs"));
+}
 #[cfg(test)]
 mod lexical_tests;
 #[cfg(test)]

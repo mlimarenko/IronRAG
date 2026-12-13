@@ -198,7 +198,7 @@ where
         pool,
         tx,
         ctx.library_id,
-        target.source_truth_version,
+        &target,
         stats_mode,
         &row_counts,
     )
@@ -524,12 +524,23 @@ pub(super) async fn finalize_library_restore_transaction(
     pool: &PgPool,
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     library_id: Uuid,
-    locked_source_truth_version: i64,
+    target: &LibraryRestoreTarget,
     stats_mode: RestoreStatsMode,
     counts_pg: &BTreeMap<String, u64>,
 ) -> anyhow::Result<()> {
-    advance_restored_library_source_truth_version(&mut tx, library_id, locked_source_truth_version)
+    use crate::infra::repositories::content_document_repository;
+
+    advance_restored_library_source_truth_version(&mut tx, library_id, target.source_truth_version)
         .await?;
+    if counts_pg.get("content_document").is_some_and(|count| *count > 0) {
+        content_document_repository::lock_snapshot_publication(
+            &mut tx,
+            target.workspace_id,
+            content_document_repository::SnapshotPublication::Publish,
+        )
+        .await
+        .context("serialize snapshot publication with pending replacements")?;
+    }
     tx.commit().await.context("commit snapshot tx")?;
     if stats_mode == RestoreStatsMode::PerLibrary
         && let Err(error) = analyze_imported_postgres_tables(pool, counts_pg).await

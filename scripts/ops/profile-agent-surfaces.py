@@ -24,10 +24,11 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 from urllib import error as urllib_error
+from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 
@@ -63,6 +64,28 @@ CANONICAL_VERIFICATION_STATES = frozenset(
     }
 )
 MCP_ANSWER_ROUTE = "/v1/mcp"
+AUDIT_EVENTS_ROUTE = "/v1/audit/events"
+AUDIT_REQUEST_EVENT_LIMIT = 12
+MCP_TOOL_CALL_ACTION = "mcp.tools.call"
+MCP_SCOPE_ACTIONS = frozenset(
+    {"agent.memory.search", "agent.memory.read", "query.execution.run"}
+)
+MCP_TOOL_EVENT_ACTIONS = frozenset(
+    {
+        "agent.graph.list_relations",
+        "agent.graph.search_entities",
+        "agent.graph.topology",
+        "agent.memory.delete_document",
+        "agent.memory.list_documents",
+        "agent.memory.update",
+        "agent.memory.upload",
+        "agent.memory.view_document_image",
+        "agent.memory.web_ingest.cancel",
+        "agent.memory.web_ingest.submit",
+    }
+)
+MCP_CONTROL_ACTIONS = frozenset({"mcp.initialize", "mcp.capabilities.read", "mcp.tools.list"})
+MCP_TOOL_CALL_MESSAGE = re.compile(r"MCP tool '[^']+' call succeeded\.\Z")
 MCP_DIAGNOSTICS_ROUTE = "/v1/mcp/diagnostics"
 MCP_ANSWER_CAPABILITIES_ROUTE = "/v1/mcp/capabilities"
 MCP_PROTOCOL_HEADER = "mcp-protocol-version"
@@ -266,6 +289,515 @@ class GroundedAnswerSummary:
     verifier_level: str | None
     runtime_execution_id: str | None
     references: tuple[str, ...]
+    final_answer_ready: bool = False
+
+
+@dataclass(frozen=True)
+class NativeAgentTerminal:
+    answer_text: str
+    agent_id: str
+    trace_id: str
+    user_time_ms: int
+    completed_time_ms: int
+    tool_windows: tuple[tuple[int, int], ...] = ()
+    request_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExpectedAgentActor:
+    principal_id: str
+    principal_kind: str
+    role: str | None
+
+
+@dataclass(frozen=True)
+class PortalLibrary:
+    library_id: str
+    workspace_id: str
+
+
+@dataclass(frozen=True)
+class AgentProvenance:
+    session_id: str
+    trace_id: str
+    request_ids: tuple[str, ...]
+    portal_actor_id: str
+    portal_actor_kind: str
+    portal_role: str | None
+    external_actor_id: str
+    external_actor_kind: str
+    external_role: str | None
+    library_id: str
+    release_version: str
+    environment: str
+    deployment_id: str
+    tool_names: tuple[str, ...]
+    diagnostic_count: int = 0
+    audit_role_present: bool = False
+    rights_equal: str = "unproven"
+
+
+def native_opencode_get(path: str) -> Any:
+    try:
+        proc = subprocess.run(
+            ["opencode", "api", "get", path], capture_output=True, text=True,
+            check=False, timeout=30, env=sanitized_subprocess_environment(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError("external agent native evidence unavailable") from exc
+    if proc.returncode:
+        raise RuntimeError("external agent native evidence unavailable")
+    try:
+        return json.loads(proc.stdout)
+    except ValueError as exc:
+        raise RuntimeError("external agent native evidence invalid") from exc
+
+
+def native_ironrag_server(session_id: str, base_url: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    session = native_opencode_get(f"/api/session/{session_id}")
+    data = session.get("data") if isinstance(session, dict) else None
+    location = data.get("location") if isinstance(data, dict) else None
+    directory = location.get("directory") if isinstance(location, dict) else None
+    if not isinstance(directory, str) or not directory.startswith("/"):
+        raise RuntimeError("external agent session location unavailable")
+    config = native_opencode_get("/api/config?" + urlencode({"location[directory]": directory}))
+    if not isinstance(config, list):
+        raise RuntimeError("external agent session configuration unavailable")
+    servers: dict[str, dict[str, Any]] = {}
+    for entry in config:
+        if not isinstance(entry, dict):
+            raise RuntimeError("external agent session configuration invalid")
+        info = entry.get("info")
+        mcp = info.get("mcp") if isinstance(info, dict) else None
+        definitions = mcp.get("servers") if isinstance(mcp, dict) else None
+        if definitions is None:
+            continue
+        if not isinstance(definitions, dict):
+            raise RuntimeError("external agent MCP configuration invalid")
+        for name, definition in definitions.items():
+            if not isinstance(name, str) or not name or not isinstance(definition, dict):
+                raise RuntimeError("external agent MCP configuration invalid")
+            servers.setdefault(name, {}).update(definition)
+    try:
+        expected = urlsplit(base_url.rstrip("/") + MCP_ANSWER_ROUTE)
+    except ValueError as exc:
+        raise RuntimeError("external agent IronRAG MCP endpoint invalid") from exc
+    matches = []
+    for name, definition in servers.items():
+        address = definition.get("url")
+        if definition.get("type") == "remote" and definition.get("disabled") is not True and isinstance(address, str):
+            try:
+                url = urlsplit(address)
+            except ValueError as exc:
+                raise RuntimeError("external agent MCP configuration invalid") from exc
+            if (url.scheme, url.netloc, url.path) == (expected.scheme, expected.netloc, expected.path) and not url.query and not url.fragment:
+                matches.append(name)
+    if not matches:
+        raise RuntimeError("external agent IronRAG MCP server missing")
+    return tuple(matches), tuple(servers)
+
+
+def read_native_agent_messages(session_id: str) -> list[dict[str, Any]]:
+    if not re.fullmatch(r"ses_[A-Za-z0-9]+", session_id):
+        raise RuntimeError("external agent session identifier is invalid")
+    messages: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_cursors: set[str] = set()
+    query = "order=asc"
+    for _ in range(20):
+        try:
+            proc = subprocess.run(
+                ["opencode", "api", "get", f"/api/session/{session_id}/message?{query}"],
+                capture_output=True, text=True, check=False, timeout=30,
+                env=sanitized_subprocess_environment(),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError("external agent native messages unavailable") from exc
+        if proc.returncode:
+            raise RuntimeError("external agent native messages unavailable")
+        try:
+            payload = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise RuntimeError("external agent native messages invalid") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise RuntimeError("external agent native messages invalid")
+        page = payload["data"]
+        cursor = payload.get("cursor")
+        if not isinstance(cursor, dict):
+            raise RuntimeError("external agent pagination cursor missing")
+        next_cursor = cursor.get("next")
+        if next_cursor is not None and not isinstance(next_cursor, str):
+            raise RuntimeError("external agent pagination cursor invalid")
+        for message in page:
+            if not isinstance(message, dict):
+                raise RuntimeError("external agent native message invalid")
+            message_id = message.get("id")
+            if not isinstance(message_id, str) or not message_id or message_id in seen_ids:
+                raise RuntimeError("external agent duplicate or missing message ID")
+            seen_ids.add(message_id)
+            messages.append(message)
+        if not page:
+            if next_cursor:
+                raise RuntimeError("external agent empty page has continuation")
+            return messages
+        if not next_cursor:
+            return messages
+        if next_cursor in seen_cursors:
+            raise RuntimeError("external agent repeated pagination cursor")
+        seen_cursors.add(next_cursor)
+        query = urlencode({"cursor": next_cursor})
+    raise RuntimeError("external agent pagination limit exceeded")
+
+
+def extract_native_agent_terminal(
+    messages: list[dict[str, Any]], question: str,
+    ironrag_servers: tuple[str, ...], server_names: tuple[str, ...],
+) -> NativeAgentTerminal:
+    users = [m for m in messages if m.get("type") == "user"]
+    if len(users) != 1 or users[0].get("text") != question:
+        raise RuntimeError("external agent question or one-user turn mismatch")
+    metadata = users[0].get("metadata")
+    trace_id = metadata.get("ironragTraceId") if isinstance(metadata, dict) else None
+    if not isinstance(trace_id, str) or not re.fullmatch(r"[0-9a-f]{32}", trace_id) or trace_id == "0" * 32:
+        raise RuntimeError("external agent native trace metadata missing or invalid")
+
+    def timestamp(message: dict[str, Any], key: str) -> int:
+        time_value = message.get("time")
+        value = time_value.get(key) if isinstance(time_value, dict) else None
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise RuntimeError("external agent message time missing")
+        return value
+
+    assistants = [m for m in messages if m.get("type") == "assistant"]
+    terminals = [m for m in assistants if m.get("finish") == "stop"]
+    if len(terminals) != 1:
+        raise RuntimeError("external agent terminal missing or ambiguous")
+    terminal = terminals[0]
+    idles = [m for m in messages if m.get("type") == "idle"]
+    if len(idles) != 1 or idles[0].get("outcome") != "succeeded":
+        raise RuntimeError("external agent successful idle missing or ambiguous")
+    user_time = timestamp(users[0], "created")
+    created = timestamp(terminal, "created")
+    completed = timestamp(terminal, "completed")
+    idle_time = timestamp(idles[0], "created")
+    if not user_time < created <= completed < idle_time:
+        raise RuntimeError("external agent terminal and idle order invalid")
+    if any(timestamp(m, "created") > created for m in assistants if m is not terminal):
+        raise RuntimeError("external agent terminal is not final")
+    model = terminal.get("model")
+    agent = terminal.get("agent")
+    if not isinstance(model, dict) or model.get("providerID") != "openai" or model.get("id") != "gpt-6-luna":
+        raise RuntimeError("external agent model does not match assay")
+    if not isinstance(agent, str) or not agent.strip():
+        raise RuntimeError("external agent identity missing")
+    content = terminal.get("content")
+    if not isinstance(content, list):
+        raise RuntimeError("external agent terminal text missing")
+    text_parts = [p.get("text") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+    if not text_parts or not all(isinstance(t, str) for t in text_parts):
+        raise RuntimeError("external agent terminal text missing")
+    text = "\n".join(text_parts).strip()
+    if not text:
+        raise RuntimeError("external agent terminal text missing")
+    windows = []
+    for assistant in assistants:
+        if assistant is terminal:
+            continue
+        parts = assistant.get("content")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict) or part.get("type") != "tool":
+                continue
+            name, state = part.get("name"), part.get("state")
+            if not isinstance(name, str) or not isinstance(state, dict) or state.get("status") != "completed":
+                continue
+            candidates = [server for server in server_names if name.startswith(server + "_")]
+            if not candidates or max(candidates, key=len) not in ironrag_servers:
+                continue
+            try:
+                ran = timestamp(part, "ran")
+                tool_completed = timestamp(part, "completed")
+            except RuntimeError:
+                continue
+            if user_time <= ran <= tool_completed <= created:
+                windows.append((ran, tool_completed))
+    if not windows:
+        raise RuntimeError("external agent completed IronRAG MCP tool invocation missing")
+    return NativeAgentTerminal(text, agent, trace_id, user_time, completed, tuple(windows))
+
+
+def verify_native_agent_trace(
+    terminal: NativeAgentTerminal, release: dict[str, str]
+) -> tuple[str, ...]:
+    environment = sanitized_subprocess_environment()
+    environment.pop("OTEL_ANALYZE_TEMPO_HOST", None)
+    environment.pop("OTEL_ANALYZE_TEMPO_URL", None)
+    try:
+        proc = subprocess.run(
+            ["otel-analyze", "trace", terminal.trace_id, "--json"],
+            capture_output=True, text=True, check=False, timeout=30,
+            env=environment,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError("external agent MCP trace unavailable") from exc
+    if proc.returncode:
+        raise RuntimeError("external agent MCP trace unavailable")
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise RuntimeError("external agent MCP trace invalid") from exc
+    if not isinstance(payload, dict) or payload.get("traceId") != terminal.trace_id:
+        raise RuntimeError("external agent MCP trace identity mismatch")
+    spans = payload.get("spans")
+    if not isinstance(spans, list) or not spans:
+        raise RuntimeError("external agent MCP trace has no spans")
+    request_ids: list[str] = []
+    for span in spans:
+        if not isinstance(span, dict):
+            raise RuntimeError("external agent MCP trace span invalid")
+        service, name = span.get("service"), span.get("name")
+        start, end = span.get("startTimeUnixNano"), span.get("endTimeUnixNano")
+        if not isinstance(service, str) or not service or not isinstance(name, str) or not name or not isinstance(span.get("error"), bool):
+            raise RuntimeError("external agent MCP trace span invalid")
+        if not all(isinstance(t, int) and not isinstance(t, bool) and t > 0 for t in (start, end)) or end < start:
+            raise RuntimeError("external agent MCP trace span time invalid")
+        if (
+            service == release["service"] and name == "http_request" and not span["error"]
+            and span.get("serviceVersion") == release["version"]
+            and span.get("deploymentEnvironment") == release["environment"]
+            and span.get("deploymentId") == release["deploymentId"]
+            and span.get("httpMethod") == "POST"
+            and span.get("httpRoute") == MCP_ANSWER_ROUTE
+            and span.get("httpStatus") == 200
+            and isinstance(span.get("requestId"), str) and bool(span["requestId"].strip())
+            and any(start >= ran * 1_000_000 and end < (done + 1) * 1_000_000
+                    for ran, done in terminal.tool_windows)
+        ):
+            request_id = span["requestId"].strip()
+            if request_id not in request_ids:
+                request_ids.append(request_id)
+    if not request_ids:
+        raise RuntimeError("external agent MCP span missing from completed tool invocation")
+    return tuple(request_ids)
+
+
+def capture_native_agent_terminal(
+    session_id: str, question: str, base_url: str, release: dict[str, str]
+) -> NativeAgentTerminal:
+    messages = read_native_agent_messages(session_id)
+    server, names = native_ironrag_server(session_id, base_url)
+    terminal = extract_native_agent_terminal(messages, question, server, names)
+    request_ids = verify_native_agent_trace(terminal, release)
+    return replace(terminal, request_ids=request_ids)
+
+
+def read_release_identity(session: CurlSession) -> dict[str, str]:
+    sample = session.request_json("GET", "/v1/version")
+    if sample.status_code != 200 or not isinstance(sample.payload, dict):
+        raise RuntimeError("service release identity unavailable")
+    keys = ("service", "version", "environment", "deploymentId")
+    if any(not isinstance(sample.payload.get(key), str) or not sample.payload[key].strip()
+           for key in keys):
+        raise RuntimeError("service release identity incomplete")
+    return {key: sample.payload[key] for key in keys}
+
+
+def read_expected_actor(session: CurlSession, bearer_token: str | None) -> ExpectedAgentActor:
+    sample = session.request_json("GET", "/v1/iam/me", bearer_token=bearer_token)
+    payload = sample.payload
+    if sample.status_code != 200 or not isinstance(payload, dict):
+        raise RuntimeError("authenticated actor identity unavailable")
+    principal = payload.get("principal")
+    if not isinstance(principal, dict):
+        raise RuntimeError("authenticated actor principal missing")
+    principal_id = principal.get("id")
+    principal_kind = principal.get("principalKind")
+    status = principal.get("status")
+    if (
+        not isinstance(principal_id, str) or not principal_id
+        or not isinstance(principal_kind, str) or not principal_kind
+    ):
+        raise RuntimeError("authenticated actor principal incomplete")
+    if status != "active":
+        raise RuntimeError("authenticated actor principal is not active")
+    user = payload.get("user")
+    role: str | None = None
+    if user is not None:
+        if not isinstance(user, dict):
+            raise RuntimeError("authenticated actor user invalid")
+        role = user.get("role")
+        if not isinstance(role, str) or not role:
+            raise RuntimeError("authenticated actor role missing")
+    grants = payload.get("effectiveGrants")
+    if not isinstance(grants, list):
+        raise RuntimeError("authenticated actor grants unavailable")
+    return ExpectedAgentActor(principal_id, principal_kind, role)
+
+
+def read_authorized_portal_library(
+    session: CurlSession, bearer_token: str | None, library_id: str
+) -> PortalLibrary:
+    sample = session.request_json(
+        "GET", f"/v1/catalog/libraries/{library_id}", bearer_token=bearer_token
+    )
+    payload = sample.payload
+    if sample.status_code != 200 or not isinstance(payload, dict):
+        raise RuntimeError("authorized portal library unavailable")
+    if payload.get("id") != library_id:
+        raise RuntimeError("authorized portal library identity mismatch")
+    workspace_id = payload.get("workspaceId")
+    if not isinstance(workspace_id, str) or not workspace_id:
+        raise RuntimeError("authorized portal library workspace missing")
+    return PortalLibrary(library_id, workspace_id)
+
+
+def _read_mcp_request_audit(
+    session: CurlSession, request_id: str
+) -> tuple[dict[str, Any], ...]:
+    query = urlencode(
+        {"internal": "true", "search": request_id, "limit": AUDIT_REQUEST_EVENT_LIMIT}
+    )
+    sample = session.request_json("GET", f"{AUDIT_EVENTS_ROUTE}?{query}")
+    payload = sample.payload
+    if sample.status_code != 200 or not isinstance(payload, dict):
+        raise RuntimeError("MCP request audit unavailable")
+    items = payload.get("items")
+    if not isinstance(items, list):
+        raise RuntimeError("MCP request audit invalid")
+    events: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise RuntimeError("MCP request audit event invalid")
+        if item.get("requestId") == request_id:
+            events.append(item)
+    if not events:
+        raise RuntimeError("MCP request audit returned no exact events")
+    return tuple(events)
+
+
+def _validate_audit_actor(
+    event: dict[str, Any], expected: ExpectedAgentActor
+) -> bool:
+    actor_id = event.get("actorPrincipalId")
+    actor = event.get("actorPrincipal")
+    if not isinstance(actor_id, str) or not actor_id or not isinstance(actor, dict):
+        raise RuntimeError("MCP request audit actor missing")
+    if actor_id != expected.principal_id or actor.get("id") != expected.principal_id:
+        raise RuntimeError("MCP request audit actor does not match authenticated bearer actor")
+    if actor.get("principalKind") != expected.principal_kind:
+        raise RuntimeError(
+            "MCP request audit actor kind does not match authenticated bearer actor"
+        )
+    if actor.get("status") != "active":
+        raise RuntimeError("MCP request audit actor is not active")
+    return "role" in actor
+
+
+def _audit_subject_libraries(
+    event: dict[str, Any], workspace_id: str
+) -> tuple[str, ...]:
+    subjects = event.get("subjects")
+    if not isinstance(subjects, list):
+        raise RuntimeError("MCP request audit subjects invalid")
+    library_ids: list[str] = []
+    for subject in subjects:
+        if not isinstance(subject, dict):
+            raise RuntimeError("MCP request audit subject invalid")
+        library_id = subject.get("libraryId")
+        if not isinstance(library_id, str) or not library_id:
+            raise RuntimeError("MCP request audit subject scope missing")
+        subject_workspace_id = subject.get("workspaceId")
+        if subject_workspace_id is not None and subject_workspace_id != workspace_id:
+            raise RuntimeError("MCP request audit subject workspace mismatch")
+        library_ids.append(library_id)
+    return tuple(library_ids)
+
+
+def verify_agent_provenance(
+    session: CurlSession,
+    terminal: NativeAgentTerminal,
+    portal_actor: ExpectedAgentActor,
+    external_actor: ExpectedAgentActor,
+    portal_library: PortalLibrary,
+    release: dict[str, str],
+    session_id: str,
+) -> AgentProvenance:
+    if not terminal.request_ids:
+        raise RuntimeError("external agent MCP request identity missing")
+    tool_names: list[str] = []
+    subject_libraries: set[str] = set()
+    successful_tool_calls = 0
+    scope_seen = False
+    diagnostic_count = 0
+    audit_role_present = False
+    # Protocol and failed events are diagnostics; only successful tool calls
+    # and successful scope subjects are positive provenance evidence.
+    for request_id in terminal.request_ids:
+        for event in _read_mcp_request_audit(session, request_id):
+            audit_role_present = (
+                _validate_audit_actor(event, external_actor) or audit_role_present
+            )
+            action_kind = event.get("actionKind")
+            result_kind = event.get("resultKind")
+            if not isinstance(action_kind, str) or not isinstance(result_kind, str):
+                raise RuntimeError("MCP request audit action or result missing")
+            if action_kind == MCP_TOOL_CALL_ACTION:
+                if result_kind != "succeeded":
+                    diagnostic_count += 1
+                    continue
+                message = event.get("redactedMessage")
+                if not isinstance(message, str) or MCP_TOOL_CALL_MESSAGE.fullmatch(message) is None:
+                    raise RuntimeError("MCP request audit tool call message invalid")
+                successful_tool_calls += 1
+                tool_names.append(message.split("'", 2)[1])
+            elif action_kind in MCP_SCOPE_ACTIONS:
+                if result_kind != "succeeded":
+                    diagnostic_count += 1
+                    continue
+                libraries = _audit_subject_libraries(event, portal_library.workspace_id)
+                if not libraries:
+                    raise RuntimeError("MCP request audit scope evidence missing")
+                subject_libraries.update(libraries)
+                scope_seen = True
+            elif action_kind in MCP_TOOL_EVENT_ACTIONS:
+                if result_kind != "succeeded":
+                    diagnostic_count += 1
+                    continue
+                subject_libraries.update(
+                    _audit_subject_libraries(event, portal_library.workspace_id)
+                )
+            elif action_kind in MCP_CONTROL_ACTIONS:
+                if event.get("subjects"):
+                    raise RuntimeError("MCP request audit control event has unexpected scope")
+                diagnostic_count += 1
+            else:
+                raise RuntimeError("MCP request audit action is unknown")
+    if successful_tool_calls == 0:
+        raise RuntimeError("MCP request audit has no successful tool call")
+    if not scope_seen:
+        raise RuntimeError("MCP request audit has no successful scope evidence")
+    if subject_libraries != {portal_library.library_id}:
+        raise RuntimeError("MCP request audit scope does not match the authorized portal library")
+    return AgentProvenance(
+        session_id=session_id,
+        trace_id=terminal.trace_id,
+        request_ids=terminal.request_ids,
+        portal_actor_id=portal_actor.principal_id,
+        portal_actor_kind=portal_actor.principal_kind,
+        portal_role=portal_actor.role,
+        external_actor_id=external_actor.principal_id,
+        external_actor_kind=external_actor.principal_kind,
+        external_role=external_actor.role,
+        library_id=portal_library.library_id,
+        release_version=release["version"],
+        environment=release["environment"],
+        deployment_id=release["deploymentId"],
+        tool_names=tuple(tool_names),
+        diagnostic_count=diagnostic_count,
+        audit_role_present=audit_role_present,
+        rights_equal="unproven",
+    )
 
 
 @dataclass(frozen=True)
@@ -290,6 +822,7 @@ class CurlSession:
             prefix="ironrag-agent-probe-cookies-", delete=False
         ).name
         self._mcp_sessions: dict[str, tuple[str, str | None]] = {}
+        self._logged_in = False
 
     def cleanup(self) -> None:
         for route, (session_id, bearer_token) in tuple(self._mcp_sessions.items()):
@@ -376,6 +909,8 @@ class CurlSession:
         )
 
     def login(self, login: str, password: str) -> None:
+        if self._logged_in:
+            return
         payload = json.dumps({"login": login, "password": password})
         proc = subprocess.run(
             [
@@ -405,6 +940,7 @@ class CurlSession:
             raise RuntimeError(f"login returned invalid JSON: {proc.stdout[:200]!r}") from exc
         if not body.get("sessionId"):
             raise RuntimeError(f"login failed: {proc.stdout[:200]!r}")
+        self._logged_in = True
 
     def request_json(
         self,
@@ -1406,7 +1942,9 @@ def _compact_reference_tokens(compact_references: Any) -> tuple[str, ...]:
     return tuple(sorted(references))
 
 
-def _summarize_compact_grounded_answer(payload: dict[str, Any]) -> GroundedAnswerSummary:
+def summarize_grounded_answer(payload: dict[str, Any]) -> GroundedAnswerSummary:
+    if payload.get("responseProfile") != "compact":
+        raise ValueError("grounded_answer probe expected a compact response")
     answer_text = payload.get("answerBody")
     verifier = payload.get("verifier")
     verifier_level = verifier.get("state") if isinstance(verifier, dict) else None
@@ -1424,20 +1962,7 @@ def _summarize_compact_grounded_answer(payload: dict[str, Any]) -> GroundedAnswe
             runtime_execution_id if isinstance(runtime_execution_id, str) else None
         ),
         references=_compact_reference_tokens(compact_references),
-    )
-
-
-def summarize_grounded_answer(payload: dict[str, Any]) -> GroundedAnswerSummary:
-    if payload.get("responseProfile") == "compact":
-        return _summarize_compact_grounded_answer(payload)
-    execution_detail = payload.get("executionDetail")
-    if isinstance(execution_detail, dict):
-        return summarize_assistant_turn_artifacts(execution_detail)
-    return GroundedAnswerSummary(
-        answer_text="",
-        verifier_level=None,
-        runtime_execution_id=None,
-        references=(),
+        final_answer_ready=payload.get("finalAnswerReady") is True,
     )
 
 
@@ -1505,6 +2030,10 @@ class GateInputs:
     assistant_forbid_any: list[str]
     expected_search_top_label: str | None
     tool_samples: list[tuple[str, CurlSample]]
+    external_agent_answer: NativeAgentTerminal | None = None
+    external_agent_provenance: AgentProvenance | None = None
+    external_agent_error: str | None = None
+    diagnostic_grounded_answer: bool = False
 
 
 def _gate_check(
@@ -1720,6 +2249,82 @@ def _build_document_gate_checks(inputs: GateInputs, thresholds: GateThresholds) 
     return checks
 
 
+def _answer_text_gate_checks(
+    prefix: str,
+    answer_text: str,
+    inputs: GateInputs,
+) -> list[GateCheck]:
+    checks: list[GateCheck] = []
+    if inputs.assistant_require_all:
+        checks.append(
+            _gate_check(
+                f"{prefix}.required_terms",
+                contains_all_terms(answer_text, inputs.assistant_require_all),
+                f"required={inputs.assistant_require_all}",
+            )
+        )
+    if inputs.assistant_forbid_any:
+        checks.append(
+            _gate_check(
+                f"{prefix}.forbidden_terms",
+                not contains_any_term(answer_text, inputs.assistant_forbid_any),
+                f"forbidden={inputs.assistant_forbid_any}",
+            )
+        )
+    return checks
+
+
+def _external_agent_provenance_detail(provenance: AgentProvenance) -> str:
+    return (
+        f"session={provenance.session_id} trace={provenance.trace_id} "
+        f"request={','.join(provenance.request_ids)} "
+        f"portal={provenance.portal_actor_id}/{provenance.portal_actor_kind}/"
+        f"{provenance.portal_role or 'none'} "
+        f"external={provenance.external_actor_id}/{provenance.external_actor_kind}/"
+        f"{provenance.external_role or 'none'} "
+        f"audit_role={'present' if provenance.audit_role_present else 'absent'} "
+        f"rights_equal={provenance.rights_equal} "
+        f"library={provenance.library_id} "
+        f"release={provenance.release_version}@{provenance.environment} "
+        f"deploymentId={provenance.deployment_id} "
+        f"tools={','.join(provenance.tool_names)} "
+        f"diagnostics={provenance.diagnostic_count}"
+    )
+
+
+def external_agent_gate_checks(
+    answer: NativeAgentTerminal | None, inputs: GateInputs
+) -> list[GateCheck]:
+    if not isinstance(answer, NativeAgentTerminal):
+        return [GateCheck(
+            "external_agent.capture", "fail",
+            getattr(inputs, "external_agent_error", None)
+            or "independent external-agent terminal capture unavailable; MCP output is diagnostic only",
+        )]
+    provenance = getattr(inputs, "external_agent_provenance", None)
+    if (
+        isinstance(provenance, AgentProvenance)
+        and provenance.trace_id == answer.trace_id
+        and provenance.request_ids == answer.request_ids
+    ):
+        provenance_check = GateCheck(
+            "external_agent.provenance", "pass",
+            _external_agent_provenance_detail(provenance),
+        )
+    else:
+        provenance_check = GateCheck(
+            "external_agent.provenance", "fail",
+            "release, authenticated actor and library scope are not bound to the MCP request",
+        )
+    checks = [
+        provenance_check,
+        GateCheck("external_agent.terminal", "pass", "native stop and successful idle observed"),
+    ]
+    if isinstance(answer.answer_text, str):
+        checks.extend(_answer_text_gate_checks("external_agent", answer.answer_text, inputs))
+    return checks
+
+
 def _optional_assistant_gate_checks(
     run_number: int,
     summary: AssistantTurnSummary,
@@ -1727,7 +2332,7 @@ def _optional_assistant_gate_checks(
     thresholds: GateThresholds,
 ) -> list[GateCheck]:
     prefix = f"assistant.run_{run_number}"
-    checks: list[GateCheck] = []
+    checks = _answer_text_gate_checks(prefix, summary.answer_text, inputs)
     if thresholds.max_first_frame_ms is not None:
         first_frame_ms = (
             int(summary.time_to_first_frame_s * 1000)
@@ -1740,22 +2345,6 @@ def _optional_assistant_gate_checks(
                 first_frame_ms is not None
                 and first_frame_ms <= thresholds.max_first_frame_ms,
                 f"first_frame_ms={first_frame_ms or 'n/a'} max={thresholds.max_first_frame_ms}",
-            )
-        )
-    if inputs.assistant_require_all:
-        checks.append(
-            _gate_check(
-                f"{prefix}.required_terms",
-                contains_all_terms(summary.answer_text, inputs.assistant_require_all),
-                f"required={inputs.assistant_require_all}",
-            )
-        )
-    if inputs.assistant_forbid_any:
-        checks.append(
-            _gate_check(
-                f"{prefix}.forbidden_terms",
-                not contains_any_term(summary.answer_text, inputs.assistant_forbid_any),
-                f"forbidden={inputs.assistant_forbid_any}",
             )
         )
     if thresholds.max_completed_ms is not None:
@@ -1818,10 +2407,10 @@ def _assistant_run_gate_checks(
                 f"min={thresholds.assistant_min_references}"
             ),
         ),
-        GateCheck(
-            label=f"{prefix}.completed",
-            status="pass",
-            detail=f"completed={format_seconds(summary.time_to_completed_s)}",
+        _gate_check(
+            f"{prefix}.completed",
+            summary.completion_state == "completed" and bool(summary.query_execution_id),
+            f"state={summary.completion_state or 'missing'} queryExecutionId={summary.query_execution_id or 'missing'}",
         ),
     ]
     checks.extend(
@@ -1854,7 +2443,7 @@ def _runtime_execution_gate_checks(
     return [
         _gate_check(
             "mcp.get_runtime_execution_alignment",
-            summary.runtime_execution_id == expected_runtime_id,
+            bool(expected_runtime_id) and summary.runtime_execution_id == expected_runtime_id,
             (
                 f"probe={summary.runtime_execution_id or 'missing'} "
                 f"assistant={expected_runtime_id or 'missing'}"
@@ -1883,7 +2472,7 @@ def _runtime_trace_gate_checks(
     return [
         _gate_check(
             "mcp.get_runtime_execution_trace_alignment",
-            summary.runtime_execution_id == expected_runtime_id,
+            bool(expected_runtime_id) and summary.runtime_execution_id == expected_runtime_id,
             (
                 f"probe={summary.runtime_execution_id or 'missing'} "
                 f"assistant={expected_runtime_id or 'missing'}"
@@ -2003,11 +2592,13 @@ def _cross_surface_contract_gate(
 def _build_grounded_answer_gate_checks(inputs: GateInputs, thresholds: GateThresholds) -> list[GateCheck]:
     grounded = inputs.grounded_answer_summary
     if grounded is None:
+        if not inputs.diagnostic_grounded_answer:
+            return []
         return [
             GateCheck(
                 label="mcp.grounded_answer",
                 status="fail",
-                detail="grounded_answer probe missing",
+                detail="grounded_answer diagnostic requested but missing",
             )
         ]
     checks = [
@@ -2074,7 +2665,11 @@ def build_gate_checks(inputs: GateInputs, thresholds: GateThresholds) -> list[Ga
     checks.extend(_build_document_gate_checks(inputs, thresholds))
     checks.extend(_build_assistant_gate_checks(inputs, thresholds))
     checks.extend(_build_runtime_gate_checks(inputs))
-    checks.extend(_build_grounded_answer_gate_checks(inputs, thresholds))
+    checks.extend(
+        GateCheck(check.label, "warn" if check.status == "fail" else check.status, check.detail)
+        for check in _build_grounded_answer_gate_checks(inputs, thresholds)
+    )
+    checks.extend(external_agent_gate_checks(inputs.external_agent_answer, inputs))
     checks.extend(_build_tool_latency_gate_checks(inputs, thresholds))
     return checks
 
@@ -2317,7 +2912,7 @@ def _runtime_and_preview_report(summaries: ReportSummaries) -> str:
 
 def _grounded_answer_report(summary: GroundedAnswerSummary | None) -> str:
     if summary is None:
-        return "| n/a | n/a | n/a | 0 |\n"
+        return "| not requested | n/a | n/a | 0 |\n"
     preview = format_preview(summary.answer_text).replace("|", "\\|")
     return (
         f"| {preview} | {summary.verifier_level or 'n/a'} | "
@@ -2407,6 +3002,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--assistant-top-k", type=int, default=DEFAULT_ASSISTANT_TOP_K)
     parser.add_argument("--assistant-runs", type=int, default=2)
+    parser.add_argument(
+        "--diagnostic-grounded-answer",
+        action="store_true",
+        help=(
+            "Run the direct MCP grounded_answer diagnostic after the portal assistant. "
+            "Off by default; its output is never the accepted external answer."
+        ),
+    )
     parser.add_argument("--graph-min-entities", type=int, default=DEFAULT_GRAPH_MIN_ENTITIES)
     parser.add_argument("--graph-min-relations", type=int, default=DEFAULT_GRAPH_MIN_RELATIONS)
     parser.add_argument("--graph-min-documents", type=int, default=DEFAULT_GRAPH_MIN_DOCUMENTS)
@@ -2434,6 +3037,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--assistant-require-all", default="")
     parser.add_argument("--assistant-forbid-any", default="")
+    parser.add_argument(
+        "--external-agent-session",
+        help=(
+            "Session of the independent OpenCode agent for the exact assay question. "
+            "Set prompt.metadata.ironragTraceId to the MCP trace ID; metadata is invisible to the model."
+        ),
+    )
     parser.add_argument("--expected-search-top-label")
     parser.add_argument("--max-tool-latency-ms", type=int)
     parser.add_argument("--max-completed-ms", type=int)
@@ -2740,6 +3350,17 @@ def _probe_runtime(
     )
 
 
+def _probe_optional_grounded_answer(
+    session: CurlSession,
+    args: argparse.Namespace,
+    token: str | None,
+    contract: AnswerProbeContract,
+) -> tuple[CurlSample | None, GroundedAnswerSummary | None]:
+    if not getattr(args, "diagnostic_grounded_answer", False):
+        return None, None
+    return _probe_grounded_answer(session, token, contract)
+
+
 def _run_probe_surfaces(
     session: CurlSession,
     args: argparse.Namespace,
@@ -2777,11 +3398,11 @@ def _run_probe_surfaces(
     community_sample, community_summary = _probe_communities(
         session, token, catalog.catalog_ref, args.graph_limit
     )
-    grounded_sample, grounded_summary = _probe_grounded_answer(
-        session, token, answer_contract
-    )
     assistant_summaries = _probe_assistant_runs(
         session, args, answer_contract
+    )
+    grounded_sample, grounded_summary = _probe_optional_grounded_answer(
+        session, args, token, answer_contract
     )
     runtime = _probe_runtime(
         session, token, _first_runtime_execution_id(assistant_summaries)
@@ -2868,6 +3489,8 @@ def _gate_thresholds(args: argparse.Namespace) -> GateThresholds:
 def _probe_gate_checks(
     execution: ProbeExecution,
     args: argparse.Namespace,
+    external_answer: NativeAgentTerminal | None = None,
+    external_provenance: AgentProvenance | None = None,
 ) -> list[GateCheck]:
     summaries = execution.summaries
     return build_gate_checks(
@@ -2887,6 +3510,9 @@ def _probe_gate_checks(
             assistant_forbid_any=parse_csv_terms(args.assistant_forbid_any),
             expected_search_top_label=args.expected_search_top_label,
             tool_samples=_tool_samples(execution.samples),
+            external_agent_answer=external_answer,
+            external_agent_provenance=external_provenance,
+            diagnostic_grounded_answer=getattr(args, "diagnostic_grounded_answer", False),
         ),
         _gate_thresholds(args),
     )
@@ -2903,8 +3529,12 @@ def _report_output_path(args: argparse.Namespace) -> pathlib.Path:
     return output_directory / f"agent-surface-profile-{timestamp}.md"
 
 
-def _finish_probe(execution: ProbeExecution, args: argparse.Namespace) -> int:
-    gate_checks = _probe_gate_checks(execution, args)
+def _finish_probe(execution: ProbeExecution, args: argparse.Namespace,
+                  external_answer: NativeAgentTerminal | None = None,
+                  external_provenance: AgentProvenance | None = None) -> int:
+    gate_checks = _probe_gate_checks(
+        execution, args, external_answer, external_provenance
+    )
     output_path = _report_output_path(args)
     render_report(
         output_path,
@@ -2928,15 +3558,45 @@ def _finish_probe(execution: ProbeExecution, args: argparse.Namespace) -> int:
 def run_probe(argv: list[str]) -> int:
     args = parse_args(argv)
     probe_inputs = resolve_probe_inputs(args)
-    session = CurlSession(args.base_url)
     try:
-        execution = _run_probe_surfaces(session, args, probe_inputs)
-        return _finish_probe(execution, args)
+        if not args.external_agent_session:
+            raise RuntimeError("external agent session is required")
+        if not probe_inputs.question or not probe_inputs.question.strip():
+            raise RuntimeError("external agent capture requires an exact question")
+        session = CurlSession(args.base_url)
+        try:
+            session.login(args.login, probe_inputs.password)
+            release = read_release_identity(session)
+            if not probe_inputs.mcp_token:
+                raise RuntimeError(
+                    "external agent bearer actor is required; portal cookie cannot substitute"
+                )
+            # The portal cookie and the external bearer are distinct identities.
+            # The audit actor must match the bearer, never the portal cookie.
+            portal_actor = read_expected_actor(session, None)
+            external_actor = read_expected_actor(session, probe_inputs.mcp_token)
+            portal_library = read_authorized_portal_library(session, None, args.library_id)
+            external_library = read_authorized_portal_library(
+                session, probe_inputs.mcp_token, args.library_id
+            )
+            if portal_library != external_library:
+                raise RuntimeError("portal and external library scope mismatch")
+            terminal = capture_native_agent_terminal(
+                args.external_agent_session, probe_inputs.question, args.base_url, release
+            )
+            provenance = verify_agent_provenance(
+                session, terminal, portal_actor, external_actor, portal_library, release,
+                args.external_agent_session,
+            )
+            execution = _run_probe_surfaces(session, args, probe_inputs)
+            if read_release_identity(session) != release:
+                raise RuntimeError("service release identity changed during the probe")
+            return _finish_probe(execution, args, terminal, provenance)
+        finally:
+            session.cleanup()
     except (RuntimeError, TimeoutError, urllib_error.URLError) as exc:
         print(f"agent surface probe failed: {exc}", file=sys.stderr)
         return 1
-    finally:
-        session.cleanup()
 
 
 def main(argv: list[str]) -> int:

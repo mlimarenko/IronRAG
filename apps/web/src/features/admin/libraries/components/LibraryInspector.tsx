@@ -1,40 +1,34 @@
-import { Archive, Download, ExternalLink, LoaderCircle, Settings2, Upload } from 'lucide-react'
-import { useState, type FormEvent } from 'react'
+import { CheckboxField, Field, Select, Textarea, TextField } from '@/components/ui'
+import { Download, FileText, LoaderCircle, Upload } from 'lucide-react'
+import { useMemo, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import type {
-  CatalogLibraryResponse,
-  IngestJobListPageResponse,
-  IngestJobResponse,
-  RetrievalConfig,
-} from '@/shared/api/generated'
-import { errorMessage } from '@/shared/lib/errorMessage'
+import { LibraryBindingsLink } from '@/app/LibraryState'
+import type { IngestJobListPageResponse, IngestJobResponse } from '@/shared/api/generated'
+import { useDiscardChanges } from '@/shared/hooks/useDiscardChanges'
+import { useFormErrors } from '@/shared/hooks/useFormErrors'
+import { ruleText, validateWebRules, type WebRuleValues } from '@/shared/lib/webIngestPatterns'
+import { WebIngestRuleFields } from '@/shared/WebIngestRuleFields'
 import { humanizeToken, libraryLifecycleStateLabel } from '@/shared/lib/enumLabels'
-import { Badge, Button, Modal } from '@/shared/ui'
+import { Badge, Button, ErrorState, LoadingState, Modal } from '@/shared/ui'
 import { useLibraryInspectorQueries } from '@/features/admin/libraries/api/useLibrariesAdmin'
 import {
   adaptLibrarySettings,
-  CHUNKING_TEMPLATES,
   type AdminLibraryRow,
   type LibrarySettingsDraft,
 } from '@/features/admin/libraries/model/librariesAdapter'
 
 type LibraryInspectorProps = {
   row: AdminLibraryRow
-  open: boolean
   saving: boolean
-  deleting: boolean
-  onOpenChange: (open: boolean) => void
+  deletingId: string | null
+  onClose: () => void
+  fallbackFocus?: () => HTMLElement | null
   onOpenDocuments: (row: AdminLibraryRow) => Promise<void>
-  onConfigureAi: (row: AdminLibraryRow) => void
   onBackup: (row: AdminLibraryRow) => void
   onRestore: (row: AdminLibraryRow) => void
-  onDelete: (row: AdminLibraryRow) => Promise<void>
-  onSave: (
-    libraryId: string,
-    draft: LibrarySettingsDraft,
-    current: CatalogLibraryResponse,
-  ) => Promise<void>
+  onDelete: (row: AdminLibraryRow) => void
+  onSave: (libraryId: string, draft: LibrarySettingsDraft) => Promise<void>
 }
 
 function latestConnectorJob(page: IngestJobListPageResponse | undefined): IngestJobResponse | null {
@@ -127,255 +121,241 @@ function ConnectorHealth({
   )
 }
 
+type SettingsFields = {
+  draft: Omit<LibrarySettingsDraft, 'webIngestPolicy'>
+  values: WebRuleValues
+}
+
+function sameFields<T extends object>(a: T, b: T) {
+  return (Object.keys(a) as (keyof T)[]).every((key) => a[key] === b[key])
+}
+
 function SettingsForm({
   formId,
-  library,
-  retrieval,
+  fields: { draft, values },
+  policy,
+  onChange,
+  disabled,
   onSave,
-  onConfigureAi,
 }: Readonly<{
   formId: string
-  library: CatalogLibraryResponse
-  retrieval: RetrievalConfig
+  fields: SettingsFields
+  policy: LibrarySettingsDraft['webIngestPolicy']
+  onChange: (fields: SettingsFields) => void
+  disabled: boolean
   onSave: (draft: LibrarySettingsDraft) => Promise<void>
-  onConfigureAi: () => void
 }>) {
   const { t } = useTranslation()
-  const [draft, setDraft] = useState<LibrarySettingsDraft>(() =>
-    adaptLibrarySettings(library, retrieval),
+  const { rules, errors } = useMemo(() => validateWebRules(values, policy, true), [values, policy])
+  const { form, showErrors, reportErrors } = useFormErrors()
+
+  const patchDraft = <K extends keyof typeof draft>(key: K, value: (typeof draft)[K]) =>
+    onChange({ draft: { ...draft, [key]: value }, values })
+
+  const required = (key: 'displayName' | 'slug' | 'textSearchConfig') => (
+    <TextField
+      key={key}
+      label={t(`admin.libraries.settings.${key}`)}
+      value={draft[key]}
+      required
+      error={showErrors && !draft[key].trim() ? t('common.requiredField') : undefined}
+      onChange={(event) => patchDraft(key, event.target.value)}
+    />
   )
 
-  const patchDraft = <K extends keyof LibrarySettingsDraft>(
-    key: K,
-    value: LibrarySettingsDraft[K],
-  ) => setDraft((current) => ({ ...current, [key]: value }))
-
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
+  const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!draft.displayName.trim() || !draft.slug.trim() || !draft.textSearchConfig.trim()) {
-      toast.error(t('admin.libraries.settings.requiredFields'))
-      return
+    if (
+      !rules ||
+      !draft.displayName.trim() ||
+      !draft.slug.trim() ||
+      !draft.textSearchConfig.trim()
+    ) {
+      return reportErrors()
     }
-    await onSave(draft)
+    void onSave({ ...draft, webIngestPolicy: rules })
   }
 
   return (
-    <form id={formId} className="library-settings-form" onSubmit={submit}>
-      <div className="form-section">
+    <form
+      ref={form}
+      id={formId}
+      className="library-settings-form"
+      inert={disabled}
+      noValidate
+      onSubmit={submit}
+    >
+      <section>
         <h3>{t('admin.libraries.settings.catalogTitle')}</h3>
         <div className="field-grid">
-          <label className="field">
-            <span>{t('admin.libraries.settings.displayName')}</span>
-            <input
-              className="input"
-              value={draft.displayName}
-              onChange={(event) => patchDraft('displayName', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span>{t('admin.libraries.settings.slug')}</span>
-            <input
-              className="input"
-              value={draft.slug}
-              onChange={(event) => patchDraft('slug', event.target.value)}
-            />
-          </label>
-          <label className="field field--wide">
-            <span>{t('admin.libraries.settings.description')}</span>
-            <textarea
-              className="input"
-              value={draft.description}
-              onChange={(event) => patchDraft('description', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span>{t('admin.libraries.settings.lifecycle')}</span>
-            <select
-              className="input"
-              value={draft.lifecycleState}
-              onChange={(event) =>
-                patchDraft('lifecycleState', event.target.value as 'active' | 'archived')
-              }
-            >
-              <option value="active">{libraryLifecycleStateLabel('active', t)}</option>
-              <option value="archived">{libraryLifecycleStateLabel('archived', t)}</option>
-            </select>
-          </label>
-          <label className="field">
-            <span>{t('admin.libraries.settings.chunkingTemplate')}</span>
-            <select className="input" value={draft.chunkingTemplate} disabled>
-              {CHUNKING_TEMPLATES.map((template) => (
-                <option key={template} value={template}>
-                  {t(`admin.libraries.settings.chunkingTemplates.${template}`, {
-                    defaultValue: humanizeToken(template),
-                  })}
-                </option>
-              ))}
-            </select>
-            <small className="field-hint">{t('admin.libraries.settings.chunkingReadonly')}</small>
-          </label>
-          <label className="field field--wide">
-            <span>{t('admin.libraries.settings.extractionPrompt')}</span>
-            <textarea
-              className="input"
-              value={draft.extractionPrompt}
-              onChange={(event) => patchDraft('extractionPrompt', event.target.value)}
-            />
-          </label>
-          <label className="settings-checkbox field--wide">
-            <input
-              type="checkbox"
-              aria-label={t('admin.mcp.includeDocumentHint')}
-              checked={draft.includeDocumentHintInMcpAnswers}
-              onChange={(event) =>
-                patchDraft('includeDocumentHintInMcpAnswers', event.target.checked)
-              }
-            />
-            <span>
-              <strong>{t('admin.mcp.includeDocumentHint')}</strong>
-              <small>{t('admin.mcp.includeDocumentHintHelp')}</small>
-            </span>
-          </label>
+          {required('displayName')}
+          {required('slug')}
+          <Field label={t('admin.libraries.settings.lifecycle')} className="field--wide">
+            {(control) => (
+              <Select
+                {...control}
+                value={draft.lifecycleState}
+                options={(['active', 'archived'] as const).map((value) => ({
+                  value,
+                  label: libraryLifecycleStateLabel(value, t),
+                }))}
+                onValueChange={(value) => patchDraft('lifecycleState', value)}
+              />
+            )}
+          </Field>
+          {(['description', 'extractionPrompt'] as const).map((key) => (
+            <Field key={key} label={t(`admin.libraries.settings.${key}`)}>
+              {(control) => (
+                <Textarea
+                  {...control}
+                  value={draft[key]}
+                  onChange={(event) => patchDraft(key, event.target.value)}
+                />
+              )}
+            </Field>
+          ))}
         </div>
-      </div>
-      <div className="form-section">
+        <CheckboxField
+          label={t('admin.mcp.includeDocumentHint')}
+          description={t('admin.mcp.includeDocumentHintHelp')}
+          checked={draft.includeDocumentHintInMcpAnswers}
+          onChange={(checked) => patchDraft('includeDocumentHintInMcpAnswers', checked)}
+        />
+      </section>
+      <section>
         <h3>{t('admin.libraries.settings.processingTitle')}</h3>
         <div className="field-grid">
-          <div className="field">
+          <div className="library-vision">
             <strong>{t('admin.libraries.settings.visionRequired')}</strong>
-            <p className="text-muted-foreground">{t('admin.libraries.settings.visionHelp')}</p>
-            <Button type="button" variant="ghost" onClick={onConfigureAi}>
-              <Settings2 size={16} />
-              {t('admin.libraries.settings.configureExtractText')}
-            </Button>
+            <p>{t('admin.libraries.settings.visionHelp')}</p>
           </div>
-          <label className="field">
-            <span>{t('admin.libraries.settings.textSearchConfig')}</span>
-            <input
-              className="input code-input"
-              value={draft.textSearchConfig}
-              onChange={(event) => patchDraft('textSearchConfig', event.target.value)}
-            />
-          </label>
+          {required('textSearchConfig')}
         </div>
-      </div>
-      <div className="form-section">
+      </section>
+      <section>
         <h3>{t('admin.libraries.settings.webIngestTitle')}</h3>
-        <p className="library-settings-hint">{t('admin.libraries.settings.patternsHint')}</p>
-        <div className="field-grid">
-          <label className="field">
-            <span>{t('admin.libraries.settings.crawlAllowPatterns')}</span>
-            <textarea
-              className="input code-input"
-              value={draft.crawlAllowPatterns}
-              onChange={(event) => patchDraft('crawlAllowPatterns', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span>{t('admin.libraries.settings.crawlBlockPatterns')}</span>
-            <textarea
-              className="input code-input"
-              value={draft.crawlBlockPatterns}
-              onChange={(event) => patchDraft('crawlBlockPatterns', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span>{t('admin.libraries.settings.materializationAllowPatterns')}</span>
-            <textarea
-              className="input code-input"
-              value={draft.materializationAllowPatterns}
-              onChange={(event) => patchDraft('materializationAllowPatterns', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span>{t('admin.libraries.settings.materializationBlockPatterns')}</span>
-            <textarea
-              className="input code-input"
-              value={draft.materializationBlockPatterns}
-              onChange={(event) => patchDraft('materializationBlockPatterns', event.target.value)}
-            />
-          </label>
-        </div>
-      </div>
+        <WebIngestRuleFields
+          groups={['crawl', 'materialization']}
+          values={values}
+          error={(field) => {
+            const error = errors[field]
+            return showErrors && error
+              ? t(`documents.patternError.${error.code}`, { line: error.line })
+              : undefined
+          }}
+          onChange={(patch) => onChange({ draft, values: { ...values, ...patch } })}
+        />
+      </section>
     </form>
   )
 }
 
 export function LibraryInspector({
   row,
-  open,
   saving,
-  deleting,
-  onOpenChange,
+  deletingId,
+  onClose,
+  fallbackFocus,
   onOpenDocuments,
-  onConfigureAi,
   onBackup,
   onRestore,
   onDelete,
   onSave,
 }: Readonly<LibraryInspectorProps>) {
   const { t, i18n } = useTranslation()
-  const queries = useLibraryInspectorQueries(row.id, open)
+  const deleting = deletingId === row.id
+  const queries = useLibraryInspectorQueries(row.id)
   const formId = `library-settings-${row.id}`
-  const loading = queries.library.isLoading || queries.retrieval.isLoading
-  const failed = queries.library.isError || queries.retrieval.isError
+  const { library, retrieval } = queries
+  const [edits, setEdits] = useState<SettingsFields | null>(null)
+  const loading = !library.isFetchedAfterMount || !retrieval.isFetchedAfterMount
+  const saved = useMemo(() => {
+    if (
+      loading ||
+      library.isError ||
+      retrieval.isError ||
+      !library.data ||
+      library.data.id !== row.id ||
+      library.data.workspaceId !== row.workspace.id ||
+      !retrieval.data
+    )
+      return null
+    const { webIngestPolicy, ...draft } = adaptLibrarySettings(library.data, retrieval.data)
+    return { draft, values: ruleText(webIngestPolicy), webIngestPolicy }
+  }, [
+    loading,
+    library.isError,
+    library.data,
+    retrieval.isError,
+    retrieval.data,
+    row.id,
+    row.workspace.id,
+  ])
+  const dirty =
+    edits !== null &&
+    (!saved || !sameFields(edits.draft, saved.draft) || !sameFields(edits.values, saved.values))
+  if (edits && !dirty) setEdits(null)
+  const blocked = !saved || !dirty || deleting || saving
+
+  const { requestExit, requestClose, confirmation } = useDiscardChanges(
+    dirty,
+    t('admin.libraries.settings.discardConfirm', { name: row.displayName }),
+    onClose,
+  )
 
   const save = async (draft: LibrarySettingsDraft) => {
-    if (!queries.library.data) return
+    if (blocked) return
     try {
-      await onSave(row.id, draft, queries.library.data)
+      await onSave(row.id, draft)
+      setEdits((current) => (current === edits ? null : current))
       toast.success(t('admin.libraries.settings.saveSuccess'))
-    } catch (error: unknown) {
-      toast.error(errorMessage(error, t('admin.libraries.settings.saveFailed')))
+    } catch {
+      toast.error(t('admin.libraries.settings.saveFailed'))
     }
-  }
-
-  const remove = async () => {
-    if (!window.confirm(t('admin.libraries.settings.deleteConfirm', { name: row.displayName }))) {
-      return
-    }
-    await onDelete(row)
   }
 
   return (
     <Modal
-      open={open}
-      onOpenChange={onOpenChange}
+      open
+      onOpenChange={requestClose}
+      fallbackFocus={fallbackFocus}
+      dismissible={!saving}
       title={row.displayName}
       description={`${row.workspace.displayName} · ${row.slug}`}
       wide
       footer={
         <>
-          <Button variant="danger" disabled={deleting || saving} onClick={remove}>
-            {deleting && <LoaderCircle className="spin" size={14} />}
-            {t('common.delete')}
-          </Button>
-          <Button disabled={deleting || saving} onClick={() => onOpenChange(false)}>
-            {t('common.close')}
-          </Button>
           <Button
-            variant="primary"
-            type="submit"
-            form={formId}
-            disabled={loading || failed || deleting || saving}
+            className="me-auto"
+            disabled={saving || (deletingId !== null && !deleting)}
+            aria-disabled={deleting}
+            aria-busy={deleting}
+            onClick={() => {
+              if (!deleting) onDelete(row)
+            }}
           >
+            {deleting && <LoaderCircle className="spin" size={14} aria-hidden="true" />}
+            {t(deleting ? 'admin.libraries.deleting' : 'common.delete')}
+          </Button>
+          <Button disabled={saving} onClick={requestClose}>
+            {t(deleting ? 'common.close' : 'common.cancel')}
+          </Button>
+          <Button variant="default" type="submit" form={formId} disabled={blocked}>
             {saving && <LoaderCircle className="spin" size={14} />}
             {t('common.save')}
           </Button>
         </>
       }
     >
+      {confirmation}
       <div className="library-inspector-grid max-md:grid-cols-1!">
         <ConnectorHealth queries={queries} locale={i18n.language} />
-        <div className="snapshot-actions">
-          <Button onClick={() => onOpenDocuments(row)}>
-            <ExternalLink size={14} />
-            {t('admin.libraries.openDocuments')}
+        <div className="snapshot-actions" inert={deleting || saving}>
+          <Button onClick={() => requestExit(() => void onOpenDocuments(row))}>
+            <FileText size={15} aria-hidden="true" />
+            {t('nav.goToDocuments')}
           </Button>
-          <Button onClick={() => onConfigureAi(row)}>
-            <Settings2 size={14} />
-            {t('admin.libraries.configureAi')}
-          </Button>
+          <LibraryBindingsLink libraryId={row.id} beforeNavigate={requestExit} />
           <Button onClick={() => onBackup(row)}>
             <Download size={14} />
             {t('admin.snapshot.export')}
@@ -384,31 +364,24 @@ export function LibraryInspector({
             <Upload size={14} />
             {t('admin.snapshot.import')}
           </Button>
-          <Button onClick={() => onBackup(row)}>
-            <Archive size={14} />
-            {t('admin.libraries.snapshot.exportWorkspace')}
-          </Button>
         </div>
       </div>
-      {loading && (
-        <div className="library-inspector-state">
-          <LoaderCircle className="spin" size={18} />
-          {t('common.loading')}
-        </div>
-      )}
-      {failed && (
-        <div className="library-inspector-state library-inspector-state--error" role="alert">
-          {t('admin.libraries.settings.loadFailed')}
-        </div>
-      )}
-      {queries.library.data && queries.retrieval.data && (
+      {loading ? (
+        <LoadingState />
+      ) : !saved ? (
+        <ErrorState
+          title={t('admin.libraries.settings.loadFailed')}
+          retrying={library.isFetching || retrieval.isFetching}
+          onRetry={() => void Promise.all([library.refetch(), retrieval.refetch()])}
+        />
+      ) : (
         <SettingsForm
-          key={row.id}
           formId={formId}
-          library={queries.library.data}
-          retrieval={queries.retrieval.data}
+          fields={edits ?? saved}
+          policy={saved.webIngestPolicy}
+          disabled={deleting || saving}
+          onChange={setEdits}
           onSave={save}
-          onConfigureAi={() => onConfigureAi(row)}
         />
       )}
     </Modal>

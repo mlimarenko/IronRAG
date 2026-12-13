@@ -7,33 +7,23 @@ use super::HTML_LINK_LIMIT;
 use super::media::element_or_ancestor_hidden;
 use super::rendering::{normalize_whitespace, normalized_text_from_element, parse_selector};
 
-pub(super) fn extract_title(document: &Html) -> Option<String> {
-    let title_selector = parse_selector("title");
-    if let Some(selector) = title_selector
-        && let Some(element) = document.select(&selector).next()
-    {
-        let text = normalized_text_from_element(element);
-        if !text.is_empty() {
-            return Some(text);
-        }
-    }
-
-    const META_TITLE_SELECTORS: [&str; 3] =
-        [r#"meta[property="og:title"]"#, r#"meta[name="twitter:title"]"#, r#"meta[name="title"]"#];
-    for query in META_TITLE_SELECTORS {
-        let Some(selector) = parse_selector(query) else {
-            continue;
-        };
-        if let Some(content) =
-            document.select(&selector).find_map(|element| element.value().attr("content"))
-        {
-            let normalized = normalize_whitespace(content);
-            if !normalized.is_empty() {
-                return Some(normalized);
-            }
-        }
-    }
-    None
+pub(super) fn page_title(document: &Html) -> Option<String> {
+    let title = parse_selector("title")
+        .and_then(|selector| document.select(&selector).next())
+        .map(normalized_text_from_element)
+        .filter(|text| !text.is_empty());
+    title.or_else(|| {
+        [r#"meta[property="og:title"]"#, r#"meta[name="twitter:title"]"#, r#"meta[name="title"]"#]
+            .iter()
+            .filter_map(|query| {
+                let selector = parse_selector(query)?;
+                document
+                    .select(&selector)
+                    .find_map(|element| element.value().attr("content"))
+                    .map(normalize_whitespace)
+            })
+            .find(|text| !text.is_empty())
+    })
 }
 
 pub(super) fn collect_outbound_links(root: ElementRef<'_>) -> Vec<String> {

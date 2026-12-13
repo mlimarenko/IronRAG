@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import type { TFunction } from 'i18next'
 
 import i18n from '@/shared/i18n'
-import { formatCost } from '@/shared/format'
+import { formatCost, formatUnpricedCalls, unpricedCallsLabelForms } from '@/shared/format'
 import {
   deriveLibraryFacetSearch,
   deriveLibrarySearch,
@@ -12,20 +12,17 @@ import {
 const t = i18n.t.bind(i18n) as unknown as TFunction
 
 describe('shared grid NULL label search', () => {
-  it.each(['cost', 'documents', 'calls'] as const)(
-    'round-trips the rendered NULL token in %s',
-    (column) => {
-      expect(deriveLibraryFacetSearch(column, t('dataGrid.nullValue'), 'en', t)).toEqual({
-        unavailable: true,
-      })
-    },
-  )
+  it.each(['cost', 'calls'] as const)('round-trips the rendered NULL token in %s', (column) => {
+    expect(deriveLibraryFacetSearch(column, t('dataGrid.nullValue'), 'en', t)).toEqual({
+      unavailable: true,
+    })
+  })
   it('round-trips the rendered NULL token globally', () => {
     expect(deriveLibrarySearch(t('dataGrid.nullValue'), 'en', t).hints).toEqual({
       unavailable: true,
     })
   })
-  it.each(['queue', 'library', 'workspace', 'readiness', 'lifecycle'] as const)(
+  it.each(['documents', 'queue', 'library', 'workspace', 'readiness', 'lifecycle'] as const)(
     'does not widen %s',
     (column) => {
       expect(deriveLibraryFacetSearch(column, t('dataGrid.nullValue'), 'en', t)).toBeNull()
@@ -50,7 +47,7 @@ function partialLabel(
       costCoverage: 'partial',
     },
     i18n.t('common.costUnknown'),
-    i18n.t('documents.unpriced'),
+    (count) => formatUnpricedCalls(count, i18n.getFixedT(locale), locale),
     locale,
   )
 }
@@ -67,7 +64,7 @@ function completeLabel(amount: string, currencyCode: string, locale: 'en' | 'ru'
       costCoverage: 'complete',
     },
     i18n.t('common.costUnknown'),
-    i18n.t('documents.unpriced'),
+    (count) => formatUnpricedCalls(count, i18n.getFixedT(locale), locale),
     locale,
   )
 }
@@ -123,7 +120,7 @@ describe('library search derivation', () => {
 
   it('derives a partial cost constraint from an RU partial label with grouping', () => {
     const label = partialLabel('1234.56', 'EUR', 7, 'ru')
-    expect(deriveLibrarySearch(label, 'ru', t).hints).toEqual({
+    expect(deriveLibrarySearch(label, 'ru', i18n.getFixedT('ru')).hints).toEqual({
       costs: [
         { amount: '1234.56', currencyCode: 'EUR', coverage: 'partial', unpricedCallCount: 7 },
       ],
@@ -151,24 +148,79 @@ describe('library search derivation', () => {
     })
   })
 
-  it('derives a partial constraint from the unpriced label alone', () => {
-    expect(deriveLibrarySearch(i18n.t('documents.unpriced'), 'en', t).hints).toEqual({
+  it('derives a partial constraint from a bare unpriced-label form', () => {
+    expect(deriveLibrarySearch(unpricedCallsLabelForms(t, 'en')[0]!, 'en', t).hints).toEqual({
       costs: [{ coverage: 'partial' }],
     })
   })
 
   it('derives a partial constraint and the printed count from "3 <unpriced>"', () => {
-    const term = `3 ${i18n.t('documents.unpriced')}`
+    const term = formatUnpricedCalls(3, t, 'en')
+    expect(term).toBe('3 unpriced calls')
     expect(deriveLibrarySearch(term, 'en', t).hints).toEqual({
       costs: [{ coverage: 'partial', unpricedCallCount: 3 }],
     })
+  })
+
+  it('reads the printed count through its locale group separators', () => {
+    for (const locale of ['en', 'ru'] as const) {
+      const translate = i18n.getFixedT(locale)
+      const term = formatUnpricedCalls(12_567, translate, locale)
+      expect(deriveLibrarySearch(term, locale, translate).hints).toEqual({
+        costs: [{ coverage: 'partial', unpricedCallCount: 12_567 }],
+      })
+      expect(
+        deriveLibraryFacetSearch(
+          'cost',
+          partialLabel('1.23', 'USD', 12_567, locale),
+          locale,
+          translate,
+        ),
+      ).toEqual({
+        costs: [
+          { amount: '1.23', currencyCode: 'USD', coverage: 'partial', unpricedCallCount: 12_567 },
+        ],
+      })
+    }
+  })
+
+  it('accepts a grouped count alone after the separator but not stray text or digits', () => {
+    expect(deriveLibrarySearch('≥ USD 1.23 · 12,567', 'en', t).hints).toEqual({
+      costs: [
+        { amount: '1.23', currencyCode: 'USD', coverage: 'partial', unpricedCallCount: 12_567 },
+      ],
+    })
+    for (const tail of ['x567', '12,567x', '12,5678', '1,23', '12.3', '-3']) {
+      expect(deriveLibrarySearch(`≥ USD 1.23 · ${tail}`, 'en', t).hints).toBeNull()
+    }
+  })
+
+  it('derives the count from every grammatical form the label prints', () => {
+    for (const [count, locale] of [
+      [1, 'en'],
+      [2, 'en'],
+      [21, 'en'],
+      [171, 'en'],
+      [1, 'ru'],
+      [2, 'ru'],
+      [5, 'ru'],
+      [11, 'ru'],
+      [21, 'ru'],
+      [171, 'ru'],
+    ] as const) {
+      const translate = i18n.getFixedT(locale)
+      const term = formatUnpricedCalls(count, translate, locale)
+      expect(deriveLibrarySearch(term, locale, translate).hints).toEqual({
+        costs: [{ coverage: 'partial', unpricedCallCount: count }],
+      })
+    }
   })
 
   it('rejects a malformed partial term that is not a displayed label fragment', () => {
     // The formatter prints `≥ <amount> · <count> <unpricedLabel>`; a term that
     // drops the separator neither spells the count nor matches any displayed
     // fragment, so it derives nothing rather than selecting every partial row.
-    const term = `\u2265 1.23 ${i18n.t('documents.unpriced')}`
+    const term = `\u2265 1.23 ${unpricedCallsLabelForms(t, 'en').at(-1)!}`
     expect(deriveLibrarySearch(term, 'en', t).hints).toBeNull()
   })
 
@@ -177,7 +229,7 @@ describe('library search derivation', () => {
     expect(deriveLibrarySearch('unpriced', 'en', t).hints).toEqual({
       costs: [{ coverage: 'partial' }],
     })
-    expect(deriveLibrarySearch(i18n.t('documents.unpriced'), 'en', t).hints).toEqual({
+    expect(deriveLibrarySearch(unpricedCallsLabelForms(t, 'en').at(-1)!, 'en', t).hints).toEqual({
       costs: [{ coverage: 'partial' }],
     })
     // Prose that merely contains the label is not a fragment of it.
@@ -260,9 +312,7 @@ describe('library facet-local search derivation', () => {
     const translate = i18n.getFixedT(locale)
     for (const key of ['common.notAvailable', 'dataGrid.nullValue'] as const) {
       const raw = translate(key)
-      expect(deriveLibraryFacetSearch('documents', raw, locale, translate)).toEqual({
-        unavailable: true,
-      })
+      expect(deriveLibraryFacetSearch('documents', raw, locale, translate)).toBeNull()
       expect(deriveLibraryFacetSearch('calls', raw, locale, translate)).toEqual({
         unavailable: true,
       })
@@ -279,11 +329,7 @@ describe('library facet-local search derivation', () => {
     expect(deriveLibraryFacetSearch('cost', 'Cost unknown', 'en', t)).toEqual({
       unavailable: true,
     })
-    // The not-available label belongs to documents/calls, not the cost column.
     expect(deriveLibraryFacetSearch('cost', 'Not available', 'en', t)).toBeNull()
-    expect(deriveLibraryFacetSearch('documents', 'Not available', 'en', t)).toEqual({
-      unavailable: true,
-    })
   })
 
   it('derives a typed partial cost constraint inside the cost column', () => {

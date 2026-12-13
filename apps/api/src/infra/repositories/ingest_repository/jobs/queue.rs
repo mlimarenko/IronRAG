@@ -235,6 +235,46 @@ pub async fn list_active_ingest_queue(
     .await
 }
 
+/// Terminal ingest activity in one recent window, grouped by library.
+///
+/// The queue list only carries active jobs, so the Libraries activity strip
+/// needs one aggregate read for finished and failed work. `completed_seconds`
+/// feeds a volume-weighted average: per-library medians cannot be combined
+/// into a truthful global median without shipping every duration.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct IngestTerminalWindowRow {
+    pub workspace_id: Uuid,
+    pub library_id: Uuid,
+    pub completed: i64,
+    pub failed: i64,
+    pub completed_seconds: f64,
+}
+
+pub async fn summarize_ingest_terminal_window(
+    postgres: &PgPool,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<IngestTerminalWindowRow>, sqlx::Error> {
+    sqlx::query_as::<_, IngestTerminalWindowRow>(
+        "select
+             workspace_id,
+             library_id,
+             count(*) filter (where queue_state = 'completed')::bigint as completed,
+             count(*) filter (where queue_state = 'failed')::bigint as failed,
+             coalesce(
+                 sum(extract(epoch from (completed_at - queued_at)))
+                     filter (where queue_state = 'completed'),
+                 0
+             )::float8 as completed_seconds
+         from ingest_job
+         where completed_at >= $1
+           and queue_state in ('completed', 'failed')
+         group by workspace_id, library_id",
+    )
+    .bind(since)
+    .fetch_all(postgres)
+    .await
+}
+
 pub async fn move_queued_ingest_job(
     postgres: &PgPool,
     job_id: Uuid,

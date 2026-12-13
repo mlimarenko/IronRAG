@@ -82,8 +82,10 @@ fn failed_reservations_are_settled_neither_paid_nor_free() {
     // and no proof of either a dispatch or a zero charge.
     let counts = counts(0, 0, 2, 0);
 
-    assert_eq!(counts.measured_cost(Decimal::ZERO), None);
-    assert_eq!(counts.coverage(), Some(CostCoverageStatus::Unknown));
+    assert_eq!(
+        lifecycle_cost_fields(counts, Decimal::ZERO, None),
+        (None, None, Some(CostCoverageStatus::Unknown))
+    );
     assert_eq!(counts.provider_call_count, 0);
     assert_eq!(counts.failed_provider_call_count, 2);
     assert_eq!(counts.stage_status(), "failed");
@@ -95,28 +97,30 @@ fn priced_success_with_an_unresolved_reservation_is_partial_not_unknown() {
     // count is not comparable with the completed count as a denominator.
     let counts = counts(1, 1, 1, 0);
 
-    assert_eq!(counts.coverage(), Some(CostCoverageStatus::Partial));
-    assert_eq!(counts.measured_cost(dec("0.4000")), Some(dec("0.4000")));
+    assert_eq!(
+        lifecycle_cost_fields(counts, dec("0.4000"), Some("USD")),
+        (Some(dec("0.4000")), Some("USD".to_string()), Some(CostCoverageStatus::Partial))
+    );
 }
 
 #[test]
-fn priced_zero_with_an_unresolved_reservation_is_partial() {
+fn priced_zero_with_an_unresolved_reservation_does_not_prove_a_free_scope() {
     let counts = counts(1, 1, 1, 0);
 
     assert_eq!(
-        counts.measured_cost(Decimal::ZERO),
-        Some(Decimal::ZERO),
-        "a priced call keeps its genuine zero even with an unresolved sibling"
+        lifecycle_cost_fields(counts, Decimal::ZERO, Some("USD")),
+        (None, None, Some(CostCoverageStatus::Unknown))
     );
-    assert_eq!(counts.coverage(), Some(CostCoverageStatus::Partial));
 }
 
 #[test]
 fn an_open_reservation_keeps_its_stage_running_and_uncovered() {
     let counts = counts(0, 0, 0, 1);
 
-    assert_eq!(counts.measured_cost(Decimal::ZERO), None);
-    assert_eq!(counts.coverage(), Some(CostCoverageStatus::Unknown));
+    assert_eq!(
+        lifecycle_cost_fields(counts, Decimal::ZERO, None),
+        (None, None, Some(CostCoverageStatus::Unknown))
+    );
     assert_eq!(counts.stage_status(), "running");
 }
 
@@ -129,6 +133,7 @@ fn pipeline_billing_merges_call_kinds_that_share_pipeline_stage() {
             call_kind: "graph_extract".to_string(),
             stage_cost: dec("0.1000"),
             currency_code: Some("USD".to_string()),
+            mixed_currency: false,
             provider_kind: Some("provider-alpha".to_string()),
             model_name: Some("alpha-chat-large".to_string()),
             stage_started_at: Some(utc("2026-05-12T10:00:00Z")),
@@ -144,6 +149,7 @@ fn pipeline_billing_merges_call_kinds_that_share_pipeline_stage() {
             call_kind: "graph_extract".to_string(),
             stage_cost: dec("0.2500"),
             currency_code: Some("USD".to_string()),
+            mixed_currency: false,
             provider_kind: Some("provider-beta".to_string()),
             model_name: Some("alpha-embedding-large".to_string()),
             stage_started_at: Some(utc("2026-05-12T10:00:03Z")),
@@ -173,7 +179,15 @@ fn pipeline_billing_merges_call_kinds_that_share_pipeline_stage() {
     assert_eq!(per_stage[0].elapsed_ms, Some(7000));
     assert_eq!(per_stage[0].call_counts.provider_call_count, 7);
     assert_eq!(per_stage[0].call_counts.priced_provider_call_count, 7);
-    assert_eq!(per_stage[0].call_counts.coverage(), Some(CostCoverageStatus::Complete));
+    assert_eq!(
+        lifecycle_cost_fields(
+            per_stage[0].call_counts,
+            per_stage[0].cost,
+            per_stage[0].currency.as_deref()
+        )
+        .2,
+        Some(CostCoverageStatus::Complete)
+    );
 }
 
 #[test]
@@ -184,6 +198,7 @@ fn pipeline_billing_rejects_mixed_currencies_before_summing() {
         call_kind: "graph_extract".to_string(),
         stage_cost: dec("0.1000"),
         currency_code: Some("USD".to_string()),
+        mixed_currency: false,
         provider_kind: Some("provider-alpha".to_string()),
         model_name: Some("alpha-chat-large".to_string()),
         stage_started_at: Some(utc("2026-05-12T10:00:00Z")),
@@ -198,6 +213,9 @@ fn pipeline_billing_rejects_mixed_currencies_before_summing() {
     eur.stage_cost = dec("0.2000");
     eur.currency_code = Some("EUR".to_string());
 
+    let mut mixed = usd.clone();
+    mixed.mixed_currency = true;
+    assert!(aggregate_pipeline_billing(&[mixed]).is_err());
     let error = aggregate_pipeline_billing(&[usd, eur])
         .expect_err("unlike currencies must never be combined into one document total");
 
@@ -212,6 +230,7 @@ fn pipeline_billing_keeps_zero_cost_provider_calls_visible() {
         call_kind: "embed_chunk".to_string(),
         stage_cost: Decimal::ZERO,
         currency_code: Some("USD".to_string()),
+        mixed_currency: false,
         provider_kind: Some("provider-alpha".to_string()),
         model_name: Some("alpha-embedding-large".to_string()),
         stage_started_at: Some(utc("2026-05-12T10:00:00Z")),
@@ -232,11 +251,17 @@ fn pipeline_billing_keeps_zero_cost_provider_calls_visible() {
     assert_eq!(per_stage.len(), 1);
     assert_eq!(per_stage[0].stage_name, "embed_chunk");
     assert_eq!(per_stage[0].cost, Decimal::ZERO);
-    assert_eq!(per_stage[0].call_counts.measured_cost(per_stage[0].cost), Some(Decimal::ZERO));
+    assert_eq!(
+        lifecycle_cost_fields(
+            per_stage[0].call_counts,
+            per_stage[0].cost,
+            per_stage[0].currency.as_deref()
+        ),
+        (Some(Decimal::ZERO), Some("USD".to_string()), Some(CostCoverageStatus::Complete))
+    );
     assert_eq!(per_stage[0].model_name.as_deref(), Some("alpha-embedding-large"));
     assert_eq!(per_stage[0].elapsed_ms, Some(60000));
     assert_eq!(per_stage[0].call_counts.provider_call_count, 3);
-    assert_eq!(per_stage[0].call_counts.coverage(), Some(CostCoverageStatus::Complete));
 }
 
 #[test]
@@ -247,6 +272,7 @@ fn pipeline_billing_keeps_unpriced_calls_observable_without_a_zero_price() {
         call_kind: "embed_chunk".to_string(),
         stage_cost: Decimal::ZERO,
         currency_code: None,
+        mixed_currency: false,
         provider_kind: None,
         model_name: None,
         stage_started_at: Some(utc("2026-05-12T10:00:00Z")),
@@ -262,8 +288,10 @@ fn pipeline_billing_keeps_unpriced_calls_observable_without_a_zero_price() {
         aggregate_pipeline_billing(&rows).expect("single-currency billing rows should aggregate");
 
     assert_eq!(billing.currency, None);
-    assert_eq!(billing.call_counts.measured_cost(billing.total), None);
-    assert_eq!(billing.call_counts.coverage(), Some(CostCoverageStatus::Unknown));
+    assert_eq!(
+        lifecycle_cost_fields(billing.call_counts, billing.total, billing.currency.as_deref()),
+        (None, None, Some(CostCoverageStatus::Unknown))
+    );
     assert_eq!(billing.call_counts.provider_call_count, 4);
     assert_eq!(billing.call_counts.unpriced_provider_call_count, 4);
 }
@@ -278,6 +306,7 @@ fn document_level_stage_billing_keeps_hidden_attempt_costs_observable() {
             call_kind: "graph_extract".to_string(),
             stage_cost: dec("0.0100"),
             currency_code: Some("USD".to_string()),
+            mixed_currency: false,
             provider_kind: Some("provider-alpha".to_string()),
             model_name: Some("alpha-chat-large".to_string()),
             stage_started_at: Some(utc("2026-05-12T10:00:00Z")),
@@ -293,6 +322,7 @@ fn document_level_stage_billing_keeps_hidden_attempt_costs_observable() {
             call_kind: "embed_chunk".to_string(),
             stage_cost: dec("0.1200"),
             currency_code: Some("USD".to_string()),
+            mixed_currency: false,
             provider_kind: Some("provider-beta".to_string()),
             model_name: Some("beta-embedding-large".to_string()),
             stage_started_at: Some(utc("2026-05-12T10:00:02Z")),
@@ -308,6 +338,7 @@ fn document_level_stage_billing_keeps_hidden_attempt_costs_observable() {
             call_kind: "graph_extract".to_string(),
             stage_cost: dec("0.3400"),
             currency_code: Some("USD".to_string()),
+            mixed_currency: false,
             provider_kind: Some("provider-alpha".to_string()),
             model_name: Some("alpha-chat-large".to_string()),
             stage_started_at: Some(utc("2026-05-12T10:00:05Z")),
@@ -342,6 +373,7 @@ fn pipeline_billing_ignores_query_call_kinds_for_document_pipeline_stages() {
         call_kind: "query_answer".to_string(),
         stage_cost: dec("1.5000"),
         currency_code: Some("USD".to_string()),
+        mixed_currency: false,
         provider_kind: Some("provider-alpha".to_string()),
         model_name: Some("alpha-chat-large".to_string()),
         stage_started_at: Some(utc("2026-05-12T10:00:00Z")),
@@ -368,6 +400,7 @@ fn pipeline_billing_keeps_document_stage_cost_when_attempt_link_is_absent() {
         call_kind: "graph_extract".to_string(),
         stage_cost: dec("0.2500"),
         currency_code: Some("USD".to_string()),
+        mixed_currency: false,
         provider_kind: Some("provider-alpha".to_string()),
         model_name: Some("alpha-chat-large".to_string()),
         stage_started_at: Some(utc("2026-05-12T10:00:00Z")),
@@ -401,6 +434,7 @@ fn pipeline_billing_keeps_retry_attempt_stage_costs_isolated() {
             call_kind: "embed_chunk".to_string(),
             stage_cost: dec("0.1000"),
             currency_code: Some("USD".to_string()),
+            mixed_currency: false,
             provider_kind: Some("provider-alpha".to_string()),
             model_name: Some("alpha-embedding-large".to_string()),
             stage_started_at: Some(utc("2026-05-12T10:00:00Z")),
@@ -416,6 +450,7 @@ fn pipeline_billing_keeps_retry_attempt_stage_costs_isolated() {
             call_kind: "embed_chunk".to_string(),
             stage_cost: dec("0.2000"),
             currency_code: Some("USD".to_string()),
+            mixed_currency: false,
             provider_kind: Some("provider-alpha".to_string()),
             model_name: Some("alpha-embedding-large".to_string()),
             stage_started_at: Some(utc("2026-05-12T10:05:00Z")),

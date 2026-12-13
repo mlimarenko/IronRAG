@@ -16,10 +16,12 @@ export function isWebBoundaryPolicy(value: string): value is WebBoundaryPolicy {
 
 export function normalizeWebIngestSeedUrlInput(value: string): string | null {
   const trimmed = value.trim()
-  if (!trimmed) return null
+  if (!trimmed || (/^[a-z][\w+.-]*:\/\//i.test(trimmed) && !/^https?:\/\//i.test(trimmed)))
+    return null
   const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
   try {
-    return new URL(candidate).toString()
+    const url = new URL(candidate)
+    return url.username || url.password ? null : url.toString()
   } catch {
     return null
   }

@@ -1,11 +1,13 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ScopeSwitcherContext } from '@/app/scope-switcher-context'
-import { GraphPreparationError } from '@/shared/api/knowledge'
+import { GraphPreparationError, type GraphTopologyProgress } from '@/shared/api/knowledge'
 import i18n from '@/shared/i18n'
+import { chooseOption } from '@/shared/test/chooseOption'
 import GraphPage from './GraphPage'
 
 const mocks = vi.hoisted(() => ({
@@ -132,23 +134,78 @@ describe('GraphPage', () => {
     mocks.getDocument.mockResolvedValue({})
   })
 
-  it('shows node progress reported from the stream meta frame', async () => {
-    mocks.getSummary.mockResolvedValue({ ...readySummary, nodeCount: 0, latestGeneration: null })
-    mocks.getGraphTopology.mockImplementation(
-      async (_libraryId: string, options: { onProgress?: (progress: unknown) => void }) => {
-        options.onProgress?.({
-          nodesLoaded: 3,
-          edgesLoaded: 1,
-          expectedNodes: 10,
-          expectedEdges: 4,
-        })
-        return await new Promise(() => undefined)
-      },
+  it('explains partial coverage and links to all uncovered ready documents', async () => {
+    mocks.getSummary.mockResolvedValue({
+      ...readySummary,
+      graphStatus: 'partial',
+      documentCountsByStatus: { ready: 350, queued: 17 },
+      graphReadyDocumentCount: 348,
+      graphSparseDocumentCount: 1,
+    })
+    renderGraph()
+    expect(await screen.findByText(/graph covers 348 of 350 ready documents/)).toBeInTheDocument()
+    expect(
+      screen.getByRole('link', { name: 'Review documents with missing relationships (2)' }),
+    ).toHaveAttribute('href', '/documents?status=graphgap')
+    expect(screen.getByTestId('graph-canvas')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['ready', 'Ready'],
+    ['stale', 'Stale'],
+  ])('shows stream progress separately from the %s snapshot status', async (status, badge) => {
+    let resolve!: (value: typeof topology) => void
+    mocks.getSummary.mockResolvedValue({ ...readySummary, graphStatus: status })
+    mocks.getGraphTopology.mockImplementationOnce(
+      () =>
+        new Promise((complete) => {
+          resolve = complete
+        }),
     )
 
     renderGraph()
 
-    expect(await screen.findByText(/3 \/ 10 nodes/)).toBeInTheDocument()
+    expect(await screen.findByText(badge)).toBeInTheDocument()
+    expect(screen.getByText('Loading graph')).toBeInTheDocument()
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+
+    const report = mocks.getGraphTopology.mock.calls[0]![1].onProgress as (
+      progress: GraphTopologyProgress,
+    ) => void
+    const received = { nodesLoaded: 2, edgesLoaded: 0, expectedNodes: 2, expectedEdges: 1 }
+    act(() => report(received))
+    expect(screen.getByText('2 / 2 nodes')).toBeInTheDocument()
+    expect(screen.getByText('0 / 1 edges')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar')).toHaveValue((2 / 3) * 100)
+
+    act(() => report({ ...received, edgesLoaded: 1 }))
+    expect(screen.getByText('Verifying graph snapshot')).toBeInTheDocument()
+    expect(screen.queryByTestId('graph-canvas')).not.toBeInTheDocument()
+
+    await act(async () => resolve(topology))
+    expect(screen.getByTestId('graph-canvas')).toHaveTextContent('Pipeline')
+    expect(screen.getByText(badge)).toBeInTheDocument()
+    expect(screen.queryByText('Verifying graph snapshot')).not.toBeInTheDocument()
+  })
+
+  it('draws the complete snapshot without claiming readiness before the library status arrives', async () => {
+    let resolveSummary!: (summary: typeof readySummary & { graphStatus: 'stale' }) => void
+    mocks.getSummary.mockImplementationOnce(
+      () =>
+        new Promise((complete) => {
+          resolveSummary = complete
+        }),
+    )
+    renderGraph()
+
+    expect(await screen.findByTestId('graph-canvas')).toHaveTextContent('Pipeline')
+    expect(screen.queryByText('Ready', { exact: true })).not.toBeInTheDocument()
+    expect(screen.queryByText('2 nodes', { exact: true })).not.toBeInTheDocument()
+
+    await act(async () => resolveSummary({ ...readySummary, graphStatus: 'stale' }))
+    expect(await screen.findByText('Stale', { exact: true })).toBeInTheDocument()
+    expect(screen.getByTestId('graph-canvas')).toHaveTextContent('Pipeline')
+    expect(mocks.getGraphTopology).toHaveBeenCalledOnce()
   })
 
   it('aborts the previous library request and the active request on unmount', async () => {
@@ -190,9 +247,11 @@ describe('GraphPage', () => {
   })
 
   it('shows a terminal preparation error and retries only on request', async () => {
+    mocks.getSummary.mockResolvedValue({ ...readySummary, graphStatus: 'stale' })
     mocks.getGraphTopology.mockRejectedValueOnce(new GraphPreparationError('expired'))
     renderGraph()
     expect(await screen.findByRole('alert')).toHaveTextContent('Graph preparation expired')
+    expect(await screen.findByText('Stale')).toBeInTheDocument()
     expect(mocks.getGraphTopology).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(await screen.findByTestId('graph-canvas')).toHaveTextContent('Pipeline')
@@ -238,7 +297,7 @@ describe('GraphPage', () => {
     const canvas = await screen.findByTestId('graph-canvas')
     expect(canvas).toHaveAttribute('data-layout', 'force')
 
-    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'hubs' } })
+    await chooseOption(userEvent.setup(), screen.getByRole('combobox', { name: 'Layout' }), 'Hubs')
     expect(canvas).toHaveAttribute('data-layout', 'hubs')
   })
 
@@ -254,6 +313,10 @@ describe('GraphPage', () => {
     const { container } = renderGraph()
 
     expect(await screen.findByText('No connections yet')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Go to Documents' })).toHaveAttribute(
+      'href',
+      '/documents',
+    )
     // A checkmark beside "nothing here yet" reads as "all good" on a screen
     // that has nothing to show.
     const card = container.querySelector('.state-card')

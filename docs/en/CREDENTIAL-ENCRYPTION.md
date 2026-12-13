@@ -1,67 +1,52 @@
-<div align="center">
+# Credential encryption and key rotation
 
-# Credential encryption operations
+IronRAG stores AI account credentials, outbound webhook signing secrets and
+webhook custom-header values, and issued service-identity secrets in
+authenticated, row-bound `ironrag:enc:v3` envelopes. The master key must be kept
+outside PostgreSQL and backed up separately.
 
-### Mandatory encryption and master-key rotation
+The API and workers require `IRONRAG_CREDENTIAL_MASTER_KEY` at startup. They
+read v3 records using the active or configured previous keys. An unknown key
+ID or another format causes a read error.
 
-[Overview](./README.md) | [Russian](../ru/CREDENTIAL-ENCRYPTION.md) | [Webhooks](./WEBHOOK.md) | [AI bindings](./AI-BINDINGS.md)
-
-</div>
-
-## Safety model
-
-IronRAG stores AI account credentials, outbound webhook signing secrets, and
-webhook custom-header values in authenticated, row-bound `ironrag:enc:v3`
-envelopes. The master key must be kept outside PostgreSQL and backed up
-separately.
-
-Credential encryption is **mandatory and always on**:
-
-- `IRONRAG_CREDENTIAL_MASTER_KEY` and its keyring are required. The API and
-  workers **refuse to start** without a valid key (fail closed); there is no
-  disabled or read-only mode.
-- Every stored credential is a v3 envelope. A stored value that is not a v3 envelope
-  fails closed: it is rejected on read and reported as invalid by the migration
-  inventory rather than decrypted.
-- Reads succeed for the active v3 key and any configured previous v3 keys. An
-  unknown v3 key ID fails closed.
-
-`install.sh` generates a master key when it creates a fresh `.env`, and
-adds one to an existing `.env` without the key. Docker Compose and
-Helm require the key to be supplied (inline or through an external Secret).
+`install.sh` generates a master key when it creates a fresh `.env`, and adds one
+to an existing `.env` without the key. Docker Compose and Helm require the key to
+be supplied (inline or through an external Secret). A key added to an existing
+`.env` cannot decrypt values written before it existed: rewrap them with the key
+that created them, or set those values again.
 
 ## Helm rollout behavior
 
-For chart-rendered ConfigMaps and Secrets, checksum annotations automatically
-restart API, worker, and startup pods whenever their runtime environment
-changes.
+Chart-rendered ConfigMaps and Secrets carry checksum annotations, so API, worker,
+and startup pods restart whenever their runtime environment changes.
 
 Helm cannot checksum a Secret named by `runtimeSecret.existingSecret`, so a
-non-empty `runtimeSecret.restartNonce` is required with it. Change the nonce on
-every external Secret update. Reusing the nonce leaves running pods on their old
-environment even if the external Secret object has changed.
+non-empty `runtimeSecret.restartNonce` (up to 128 characters) is required with
+it. Change the nonce on every external Secret update. Reusing the nonce leaves
+running pods on their old environment even if the external Secret object has
+changed.
 
 ```yaml
 runtimeSecret:
   existingSecret: ironrag-runtime-production
-  restartNonce: "credential-rotation-phase-1-2026-07-10"
+  restartNonce: "rotation-step-1"
 ```
-
-Use a new nonce for each key-rotation phase.
 
 ## Three-phase master-key rotation
 
+Encode 32 random bytes per key in standard Base64 with padding.
 Key IDs contain 1-32 lowercase letters, digits, `.`, `_`, or `-` and start with
-an alphanumeric character. `IRONRAG_CREDENTIAL_PREVIOUS_MASTER_KEYS` accepts up
-to eight unique `id=padded-standard-base64-key` entries with no whitespace,
-strictly sorted by key ID. A previous entry is decrypt/rewrap-only.
+a lowercase letter or digit. When `IRONRAG_CREDENTIAL_MASTER_KEY_ID` is unset,
+the active ID is `default`. `IRONRAG_CREDENTIAL_PREVIOUS_MASTER_KEYS` accepts up
+to eight unique `id=padded-standard-base64-key` entries separated by commas without spaces,
+strictly ascending by key ID and never equal to the active ID. A previous entry
+is decrypt/rewrap-only.
 
 Assume `key-2026-01` is active and `key-2026-07` is the new key.
 
 ### Phase 1: distribute the new key without switching
 
-Keep the old key active. Put the new key in the previous-key map and roll this
-bridging keyring to every API and worker:
+Keep the old key active. Distribute both keys to every API and worker:
 
 ```env
 IRONRAG_CREDENTIAL_MASTER_KEY_ID=key-2026-01
@@ -69,9 +54,7 @@ IRONRAG_CREDENTIAL_MASTER_KEY=<old-key>
 IRONRAG_CREDENTIAL_PREVIOUS_MASTER_KEYS=key-2026-07=<new-key>
 ```
 
-Verify every replica has restarted successfully before proceeding. Although
-the setting is named `previous`, using it for the new key in this phase is what
-makes the next rolling overlap safe.
+Wait for every replica to restart so it can read data written with the new key.
 
 ### Phase 2: switch the active key
 
@@ -83,13 +66,19 @@ IRONRAG_CREDENTIAL_MASTER_KEY=<new-key>
 IRONRAG_CREDENTIAL_PREVIOUS_MASTER_KEYS=key-2026-01=<old-key>
 ```
 
-During this rollout, old-config replicas can decrypt new-key writes because
-they received the new key in phase 1. New-config replicas can decrypt old-key
-writes through the previous-key map.
+Verify that all replicas have restarted with the new active key.
 
 ### Phase 3: rewrap, verify, and retire
 
-Run the dry/apply/dry migration sequence. Remove the old key only after:
+Run the dry/apply/dry sequence:
+
+```sh
+ironrag-maintenance migrate credential-secrets
+ironrag-maintenance migrate credential-secrets --apply
+ironrag-maintenance migrate credential-secrets
+```
+
+Remove the old key only after:
 
 - the final inventory reports no remaining old-key rows;
 - every API and worker uses the new active key;

@@ -1,5 +1,5 @@
 use super::{
-    DeletedDocumentGraphCleanup, apply_document_hint_to_active_revision, build_document_list_entry,
+    DeletedDocumentGraphCleanup, build_document_list_entry, document_hint_matches,
     next_document_list_cursor,
 };
 use crate::{
@@ -223,20 +223,17 @@ fn effective_summary_revision_requires_exact_scoped_publication() {
 }
 
 #[test]
-fn document_hint_patch_detail_roundtrip_uses_updated_active_revision_hint() {
+fn document_hint_confirmation_requires_the_committed_revision_and_hint() {
     let revision_id = Uuid::now_v7();
     let mut summary = document_summary_with_active_revision(revision_id);
-
-    apply_document_hint_to_active_revision(
-        &mut summary,
-        revision_id,
-        Some("customer-contract.pdf".to_string()),
-    );
-
-    assert_eq!(
-        summary.active_revision.and_then(|revision| revision.document_hint),
-        Some("customer-contract.pdf".to_string())
-    );
+    assert!(document_hint_matches(&summary, revision_id, None));
+    let hint = Some("customer-contract.pdf");
+    summary.active_revision.as_mut().unwrap().document_hint = hint.map(str::to_owned);
+    assert!(document_hint_matches(&summary, revision_id, hint));
+    assert!(!document_hint_matches(&summary, revision_id, None));
+    assert!(!document_hint_matches(&summary, Uuid::now_v7(), hint));
+    summary.active_revision = None;
+    assert!(!document_hint_matches(&summary, revision_id, None));
 }
 
 #[test]

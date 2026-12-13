@@ -359,9 +359,12 @@ async fn desired_identity(
     let (projection_version, topology_generation) =
         match (status.as_deref(), projection, generation, nodes, edges) {
             (None, None, None, None, None) => (1, 0),
-            (Some("ready"), Some(p), Some(g), Some(n), Some(e))
+            (Some("ready" | "stale"), Some(p), Some(g), Some(n), Some(e))
                 if p > 0 && g > 0 && n >= 0 && e >= 0 =>
             {
+                // A stale snapshot is still a complete, internally consistent
+                // projection from an earlier source generation. The workbench
+                // marks it stale instead of refusing to show the graph.
                 (p, g)
             }
             (Some("empty"), Some(p), Some(g), Some(0), Some(0)) if p > 0 && g > 0 => (p, g),
@@ -380,7 +383,7 @@ const CURRENT_SQL: &str = "select exists(select 1 from catalog_library l left jo
          where l.id=$1 and l.workspace_id=$2 and l.source_truth_version=$3 and \
          ((s.library_id is null and $4=1 and $5=0) or \
           (s.projection_version=$4 and s.topology_generation=$5 and $4>0 and $5>0 and \
-           ((s.graph_status='ready' and s.node_count>=0 and s.edge_count>=0) or \
+           ((s.graph_status in ('ready','stale') and s.node_count>=0 and s.edge_count>=0) or \
             (s.graph_status='empty' and s.node_count=0 and s.edge_count=0)))))";
 
 pub async fn identity_is_current(
@@ -395,6 +398,34 @@ pub async fn identity_is_current(
         .bind(identity.topology_generation)
         .fetch_one(pool)
         .await
+}
+
+/// Whether the preparation identity names the stored stale snapshot.
+///
+/// A stale snapshot is a complete, internally consistent projection from an
+/// earlier source generation. Read surfaces serve it with an explicit stale
+/// marker, so its topology artifact may be built without the published
+/// currentness gate that owning sources must pass.
+pub async fn stale_snapshot_identity(
+    pool: &PgPool,
+    identity: &GraphTopologyIdentity,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "select exists(
+             select 1 from runtime_graph_snapshot
+              where library_id = $1
+                and graph_status = 'stale'
+                and projection_version = $2
+                and topology_generation = $3
+                and node_count >= 0
+                and edge_count >= 0
+         )",
+    )
+    .bind(identity.library_id)
+    .bind(identity.projection_version)
+    .bind(identity.topology_generation)
+    .fetch_one(pool)
+    .await
 }
 
 async fn save(

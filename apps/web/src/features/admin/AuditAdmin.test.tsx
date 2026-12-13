@@ -4,6 +4,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import i18n from '@/shared/i18n'
+import { chooseOption } from '@/shared/test/chooseOption'
 import type { AuditGridColumnId } from '@/shared/api'
 import type { AuditEvent } from './audit/model'
 import AuditAdmin from './AuditAdmin'
@@ -147,11 +148,11 @@ describe('AuditAdmin', () => {
   it('retries after a load failure', async () => {
     const user = userEvent.setup()
     mocks.error = new Error('audit backend failed')
-    mocks.data = { items: [], nextCursor: null, total: 0 }
     renderAudit()
 
-    expect(screen.getByRole('alert')).toHaveTextContent('audit backend failed')
-    expect(screen.getByText('audit backend failed')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('Failed to load audit events')
+    expect(screen.queryByText('audit backend failed')).toBeNull()
+    expect(screen.getByRole('button', { name: /Export/ })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: 'Try again' }))
     expect(mocks.refetch).toHaveBeenCalledTimes(1)
   })
@@ -166,11 +167,14 @@ describe('AuditAdmin', () => {
   })
   it('preserves both surface filters when clicks precede a navigation render', async () => {
     const { router } = renderAudit('workspaceId=workspace-1')
-    await userEvent
-      .setup()
-      .click(within(screen.getByRole('columnheader', { name: /Source/i })).getByRole('button'))
-    const rest = screen.getByRole('menuitemcheckbox', { name: 'rest' })
-    const mcp = screen.getByRole('menuitemcheckbox', { name: 'mcp' })
+    await userEvent.setup().click(
+      within(screen.getByRole('columnheader', { name: /Source/i })).getByRole('button', {
+        name: /Values in Source/,
+      }),
+    )
+    const sourceFilter = screen.getByRole('dialog', { name: 'Source' })
+    const rest = within(sourceFilter).getByRole('checkbox', { name: /^rest/ })
+    const mcp = within(sourceFilter).getByRole('checkbox', { name: /^mcp/ })
     act(() => {
       rest.click()
       mcp.click()
@@ -179,8 +183,8 @@ describe('AuditAdmin', () => {
     expect(JSON.parse(params.get('filters')!)).toEqual({ surface: ['string:rest', 'string:mcp'] })
     expect(params.get('workspaceId')).toBe('workspace-1')
     expect(mocks.latestScope?.filters).toEqual({ surfaceKind: ['rest', 'mcp'] })
-    expect(rest).toHaveAttribute('aria-checked', 'true')
-    expect(mcp).toHaveAttribute('aria-checked', 'true')
+    expect(within(sourceFilter).getByRole('checkbox', { name: /^rest/ })).toBeChecked()
+    expect(within(sourceFilter).getByRole('checkbox', { name: /^mcp/ })).toBeChecked()
   })
 
   it('renders authorized assistant model, exact cost and call counts with unavailable fallbacks', () => {
@@ -277,10 +281,28 @@ describe('AuditAdmin', () => {
     renderAudit()
 
     for (const label of ['Actor', 'Action', 'Source', 'Result', 'Time']) {
+      const column = screen.getByRole('columnheader', { name: new RegExp(label) })
       expect(
-        screen.getByRole('button', { name: `Column ${label}: sort and filter` }),
-      ).toBeInTheDocument()
+        within(column).getByRole('button', { name: new RegExp(`${label}: Sort`) }),
+      ).toBeVisible()
+      expect(within(column).getByRole('button', { name: `Values in ${label}` })).toBeVisible()
     }
+  })
+
+  it('counts rows actually returned before a cursor and resets it on browser Back', async () => {
+    const user = userEvent.setup()
+    mocks.data = { items: [loginEvent, failureEvent], nextCursor: 'more', total: 4 }
+    const { router } = renderAudit()
+    await act(() => router.navigate('/admin/audit?workspaceId=workspace-1'))
+    expect(screen.getByText('1–2 of 4')).toBeVisible()
+    mocks.data = { ...mocks.data, nextCursor: null }
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    expect(mocks.latestCursor).toBe('more')
+    expect(screen.getByText('3–4 of 4')).toBeVisible()
+    await act(() => router.navigate(-1))
+    expect(mocks.latestScope).toMatchObject({ workspaceId: '' })
+    expect(mocks.latestCursor).toBeNull()
+    expect(screen.getByText('1–2 of 4')).toBeVisible()
   })
 
   it('blocks old cursors and export while a replacement sort page is pending', async () => {
@@ -291,16 +313,17 @@ describe('AuditAdmin', () => {
     await user.click(next)
     expect(mocks.latestCursor).toBe('old-created-at-cursor')
 
-    await user.click(screen.getByRole('button', { name: 'Column Action: sort and filter' }))
     mocks.isPlaceholderData = true
-    await user.click(screen.getByRole('menuitem', { name: /ascending/i }))
+    await user.click(
+      within(screen.getByRole('columnheader', { name: /Action/ })).getAllByRole('button')[0]!,
+    )
     expect(mocks.latestScope).toMatchObject({ sort: { columnId: 'action', direction: 'asc' } })
     expect(mocks.latestCursor).toBeNull()
     expect(next).toHaveAttribute('aria-disabled', 'true')
     await user.click(next)
     expect(mocks.latestCursor).toBeNull()
     expect(screen.getByRole('button', { name: /Export/ })).toBeDisabled()
-    expect(screen.getByRole('table')).toHaveAttribute('aria-busy', 'true')
+    expect(screen.getByRole('table').closest('.data-grid')).toHaveAttribute('aria-busy', 'true')
 
     mocks.isPlaceholderData = false
     mocks.data.nextCursor = 'new-action-cursor'
@@ -326,14 +349,28 @@ describe('AuditAdmin', () => {
     expect(mocks.latestCursor).toBeNull()
   })
 
-  it('forwards the workspace/library scope and the internal switch', async () => {
+  it('clears the dependent library when switching workspaces and restores both on Back', async () => {
     const user = userEvent.setup()
-    renderAudit('workspaceId=workspace-1')
-
-    expect(mocks.latestScope).toMatchObject({ workspaceId: 'workspace-1' })
-
+    const { router } = renderAudit('workspaceId=workspace-1&libraryId=library-1&q=login')
+    const workspace = screen.getByRole('combobox', { name: 'Workspace' })
+    const library = screen.getByRole('combobox', { name: 'Library' })
+    await act(() => router.navigate('/admin/audit?workspaceId=workspace-1&q=login'))
+    await chooseOption(user, library, 'Library One')
+    expect(mocks.latestScope).toMatchObject({ libraryId: 'library-1' })
+    await chooseOption(user, workspace, 'Workspace Two')
+    expect(mocks.latestScope).toMatchObject({
+      workspaceId: 'workspace-2',
+      libraryId: '',
+      search: 'login',
+    })
+    expect(library).toHaveTextContent('All libraries')
+    await act(() => router.navigate(-1))
+    expect(workspace).toHaveTextContent('Workspace One')
+    expect(library).toHaveTextContent('Library One')
+    await chooseOption(user, workspace, 'All workspaces')
+    expect(router.state.location.search).toBe('?q=login')
     await user.click(screen.getByText('Show internal details'))
-    expect(mocks.latestScope).toMatchObject({ internal: true })
+    expect(mocks.latestScope).toMatchObject({ workspaceId: '', libraryId: '', internal: true })
   })
 
   it('offers the export only when there is something to export', () => {

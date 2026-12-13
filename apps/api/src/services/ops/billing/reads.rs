@@ -221,18 +221,17 @@ impl BillingService {
         if freshness == CostRollupFreshness::Reconciling {
             return Ok(DocumentCostList { cost_rollup_freshness: freshness, items: Vec::new() });
         }
-        let mut seen_documents = HashSet::with_capacity(snapshot.rows.len());
         let items: Vec<DocumentCostSummary> = snapshot
             .rows
             .into_iter()
             .map(|r| {
-                if !seen_documents.insert(r.document_id) {
+                if r.mixed_currency {
                     return Err(mixed_currency_billing_scope("document", r.document_id));
                 }
                 let (total_cost, currency_code, cost_coverage) = measured_scope_cost(
                     r.derived_cost_present,
                     r.total_cost.unwrap_or(Decimal::ZERO),
-                    r.currency_code.as_deref().unwrap_or_default(),
+                    r.currency_code.as_deref(),
                     r.provider_call_count,
                     r.unpriced_provider_call_count,
                 );
@@ -320,12 +319,12 @@ impl BillingService {
             return Ok(reconciling_library_summary());
         }
         match snapshot.rows.as_slice() {
-            [r] => {
+            [r] if !r.mixed_currency => {
                 let (total_cost, currency_code, cost_coverage) = measured_scope_cost(
                     // A derived row exists by construction: this row *is* one.
                     true,
                     r.total_cost,
-                    &r.currency_code,
+                    r.currency_code.as_deref(),
                     r.provider_call_count,
                     r.unpriced_provider_call_count,
                 );
@@ -383,12 +382,12 @@ impl BillingService {
             return Ok(reconciling_workspace_summary());
         }
         match snapshot.rows.as_slice() {
-            [r] => {
+            [r] if !r.mixed_currency => {
                 let (total_cost, currency_code, cost_coverage) = measured_scope_cost(
                     // A derived row exists by construction: this row *is* one.
                     true,
                     r.total_cost,
-                    &r.currency_code,
+                    r.currency_code.as_deref(),
                     r.provider_call_count,
                     r.unpriced_provider_call_count,
                 );

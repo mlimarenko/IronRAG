@@ -219,7 +219,7 @@ pub struct CreateModelCatalogCommand {
     pub context_window: Option<i32>,
     pub max_output_tokens: Option<i32>,
     pub metadata_json: serde_json::Value,
-    pub pricing: ModelPricing,
+    pub pricing: Option<ModelPricing>,
 }
 
 #[derive(Debug, Clone)]
@@ -230,7 +230,7 @@ pub struct UpdateModelCatalogCommand {
     pub context_window: Option<i32>,
     pub max_output_tokens: Option<i32>,
     pub metadata_json: Option<serde_json::Value>,
-    pub pricing: ModelPricing,
+    pub pricing: Option<ModelPricing>,
 }
 
 #[derive(Debug, Clone)]

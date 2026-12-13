@@ -85,6 +85,40 @@ describe('adminApi', () => {
     })
   })
 
+  it('reads a model card without HTTP cache and validates its pricing', async () => {
+    const model = {
+      id: 'model-1',
+      providerCatalogId: 'provider-1',
+      modelName: 'Model One',
+      lifecycleState: 'active',
+      allowedBindingPurposes: ['query_answer'],
+      availabilityState: 'available',
+      availableAccountIds: [],
+      metadataJson: {},
+      contextWindow: null,
+      maxOutputTokens: null,
+      pricing: {
+        currencyCode: 'USD',
+        inputPricePer1m: '0',
+        cachedInputPricePer1m: null,
+        cacheWriteInputPricePer1m: '0',
+        outputPricePer1m: '2',
+      },
+    }
+    const getAiModel = vi
+      .spyOn(Ai, 'getAiModel')
+      .mockResolvedValueOnce({ data: model } as never)
+      .mockResolvedValueOnce({
+        data: { ...model, pricing: { ...model.pricing, cachedInputPricePer1m: undefined } },
+      } as never)
+
+    await expect(adminApi.getModel('model-1')).resolves.toEqual(model)
+    expect(getAiModel).toHaveBeenCalledWith({ path: { modelId: 'model-1' }, cache: 'no-store' })
+    await expect(adminApi.getModel('model-1')).rejects.toThrow(
+      'pricing.cachedInputPricePer1m must be present',
+    )
+  })
+
   it('validates model catalog response shapes before exposing them to the UI', () => {
     expect(() => parseModelCatalogResponse({})).toThrow('Model catalog response must be an array')
     expect(() =>
@@ -99,45 +133,59 @@ describe('adminApi', () => {
     ).toThrow('Model catalog entry model-1 has invalid availableAccountIds')
   })
 
-  it('rejects model catalog entries without the required pricing object', () => {
-    expect(() =>
-      parseModelCatalogResponse([
-        {
-          id: 'model-1',
-          availabilityState: 'available',
-          availableAccountIds: [],
-        },
-      ]),
-    ).toThrow('Model catalog entry model-1.pricing must be an object')
-  })
-
-  it.each([
-    'currencyCode',
-    'inputPricePer1m',
-    'cachedInputPricePer1m',
-    'cacheWriteInputPricePer1m',
-    'outputPricePer1m',
-  ])('rejects model pricing without required field %s', (fieldName) => {
-    const pricing: Record<string, unknown> = {
+  it('accepts absent and null pricing and requires both nullable cache rates', () => {
+    const model = { id: 'model-1', availabilityState: 'available', availableAccountIds: [] }
+    const fullPricing = {
       currencyCode: 'USD',
-      inputPricePer1m: '0.20',
-      cachedInputPricePer1m: '0.10',
-      cacheWriteInputPricePer1m: '0.20',
-      outputPricePer1m: '1.20',
+      inputPricePer1m: '0',
+      cachedInputPricePer1m: '0',
+      cacheWriteInputPricePer1m: '0',
+      outputPricePer1m: '0',
     }
-    delete pricing[fieldName]
-
+    const entries = [model, { ...model, pricing: null }, { ...model, pricing: fullPricing }]
+    expect(parseModelCatalogResponse(entries)).toEqual(entries)
     expect(() =>
       parseModelCatalogResponse([
         {
-          id: 'model-1',
-          availabilityState: 'available',
-          availableAccountIds: [],
-          pricing,
+          ...model,
+          pricing: { ...fullPricing, cacheWriteInputPricePer1m: undefined },
         },
       ]),
-    ).toThrow(`Model catalog entry model-1.pricing.${fieldName}`)
+    ).toThrow('pricing.cacheWriteInputPricePer1m must be present')
+    expect(() =>
+      parseModelCatalogResponse([
+        {
+          ...model,
+          pricing: { ...fullPricing, cacheWriteInputPricePer1m: '-1' },
+        },
+      ]),
+    ).toThrow('pricing.cacheWriteInputPricePer1m')
   })
+
+  it.each(['currencyCode', 'inputPricePer1m', 'outputPricePer1m'])(
+    'rejects model pricing without required field %s',
+    (fieldName) => {
+      const pricing: Record<string, unknown> = {
+        currencyCode: 'USD',
+        inputPricePer1m: '0.20',
+        cachedInputPricePer1m: '0.10',
+        cacheWriteInputPricePer1m: '0.20',
+        outputPricePer1m: '1.20',
+      }
+      delete pricing[fieldName]
+
+      expect(() =>
+        parseModelCatalogResponse([
+          {
+            id: 'model-1',
+            availabilityState: 'available',
+            availableAccountIds: [],
+            pricing,
+          },
+        ]),
+      ).toThrow(`Model catalog entry model-1.pricing.${fieldName}`)
+    },
+  )
 
   it('rejects malformed long-context pricing before model edit forms can consume it', () => {
     const model = {
