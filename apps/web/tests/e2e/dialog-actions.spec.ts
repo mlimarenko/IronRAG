@@ -9,7 +9,16 @@ import type {
 import type { AiMockConfig } from '../../src/shared/api/mocks/e2e'
 import { catalogLibrary } from '../../src/shared/api/mocks/fixtures/catalog-library'
 import { BINDING_PURPOSES } from '../../src/features/admin/model/aiConfig'
-import { chooseOption, contrast, failDeletes, openMockedApp, watchBrowserIssues } from './mock-app'
+import {
+  chooseOption,
+  contrast,
+  failDeletes,
+  openInstanceCatalog,
+  openLibraryBindings,
+  openMockedApp,
+  waitForRouteData,
+  watchBrowserIssues,
+} from './mock-app'
 
 const PROVIDER_ID = 'provider-mock'
 const ACCOUNT_ID = 'account-mock'
@@ -141,7 +150,7 @@ for (const [width, theme] of [
   }, testInfo) => {
     const issues = watchBrowserIssues(page, { readOnly: true })
     await setView(page, width, 900, theme, 'en')
-    await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+    await openLibraryBindings(page, {
       authenticated: true,
       telemetryConsent: 'denied',
       ai: {
@@ -251,7 +260,7 @@ for (const { width, theme } of [
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
     await setView(page, width, 844, theme, 'en')
-    await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+    await openLibraryBindings(page, {
       authenticated: true,
       ai: {
         ...ai,
@@ -417,7 +426,7 @@ for (const { width, theme, locale } of [
     page,
   }) => {
     await setView(page, width, width === 390 ? 844 : 1000, theme, locale)
-    await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+    await openLibraryBindings(page, {
       authenticated: true,
       ai: {
         ...ai,
@@ -556,7 +565,7 @@ for (const { width, theme, locale } of [
 test('focuses the visible required provider before the model name', async ({ page }) => {
   const issues = watchBrowserIssues(page, { readOnly: true })
   await setView(page, 320, 800, 'dark', 'en')
-  await openMockedApp(page, '/admin/ai?scope=instance&section=catalog', {
+  await openInstanceCatalog(page, {
     authenticated: true,
     telemetryConsent: 'denied',
     ai,
@@ -586,7 +595,7 @@ for (const width of [320, 1440]) {
         page,
       }) => {
         await setView(page, width, width === 320 ? 800 : 1000, theme, locale)
-        await openMockedApp(page, '/admin/ai?scope=instance&section=catalog', {
+        await openInstanceCatalog(page, {
           authenticated: true,
           ai: { ...ai, models: [{ ...model, pricing: null }] },
         })
@@ -732,7 +741,7 @@ for (const width of [320, 1440]) {
 
 test('keeps dialog actions in the footer and reachable on a tall viewport', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1440 })
-  await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+  await openLibraryBindings(page, {
     authenticated: true,
     ai,
   })
@@ -776,7 +785,7 @@ test('model picker uses the common searchable table and numeric column sort', as
   page,
 }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+  await openLibraryBindings(page, {
     authenticated: true,
     ai: {
       ...ai,
@@ -813,7 +822,7 @@ test('model picker uses the common searchable table and numeric column sort', as
 
 test('keeps dialog actions reachable at a narrow viewport', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+  await openLibraryBindings(page, {
     authenticated: true,
     ai,
   })
@@ -846,7 +855,7 @@ test('keeps dialog actions reachable at a narrow viewport', async ({ page }) => 
 
 test('reaches the dialog actions with the keyboard', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1440 })
-  await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+  await openLibraryBindings(page, {
     authenticated: true,
     ai,
   })
@@ -887,7 +896,7 @@ for (const locale of ['en', 'ru'] as const) {
         },
         { theme, locale },
       )
-      await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+      await openLibraryBindings(page, {
         authenticated: true,
         telemetryConsent: 'denied',
         ai,
@@ -928,7 +937,7 @@ for (const locale of ['en', 'ru'] as const) {
         (language) => localStorage.setItem('ironrag.v1.locale', language),
         locale,
       )
-      await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+      await openLibraryBindings(page, {
         authenticated: true,
         ai: {
           ...ai,
@@ -1037,7 +1046,7 @@ for (const width of [1440, 390]) {
         },
       },
     }
-    await openMockedApp(page, '/admin/ai?scope=library&section=bindings', {
+    await openLibraryBindings(page, {
       authenticated: true,
       ai: {
         ...ai,
@@ -1113,7 +1122,11 @@ for (const width of [320, 1440]) {
           name: `${ru ? 'Повторить удаление' : 'Retry deletion'} · ${notifier.displayName}`,
         })
         await expect(retry).toBeVisible()
-        await page.reload()
+        await waitForRouteData(
+          page,
+          () => page.reload(),
+          (url) => /^\/v1\/webhooks\/workspaces\/[^/]+\/subscriptions$/.test(url.pathname),
+        )
         await expect(page.getByText(ru ? 'Ожидает удаления' : 'Deletion pending')).toBeVisible()
         await expect(page.getByText(ru ? 'На паузе' : 'Paused', { exact: true })).toHaveCount(1)
         const edit = ru ? 'Изменить' : 'Edit'

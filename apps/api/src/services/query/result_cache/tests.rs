@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use anyhow::{Context, Result};
 use redis::AsyncCommands as _;
 
@@ -434,66 +432,58 @@ async fn stale_reader_cannot_delete_replaced_redis_winner() -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
+#[path = "../../../../build.rs"]
+mod answer_build;
+
 #[test]
-fn answer_runtime_fingerprint_covers_deterministic_answer_builders() {
-    let paths =
-        ANSWER_RUNTIME_FINGERPRINT_SOURCES.iter().map(|(path, _)| *path).collect::<Vec<_>>();
-    let unique_paths = paths.iter().copied().collect::<BTreeSet<_>>();
-    assert_eq!(paths.len(), unique_paths.len());
-    for required in [
-        "agent_loop/compaction.rs",
-        "domains/query.rs",
-        "domains/query_ir.rs",
-        "completion_policy.rs",
-        "execution/answer/mod.rs",
-        "execution/answer/context_rendering.rs",
-        "execution/answer/deterministic.rs",
-        "execution/answer/procedure_intent.rs",
-        "execution/answer/procedure_parsing.rs",
-        "execution/answer/procedure_projection.rs",
-        "execution/answer/procedure_selection.rs",
-        "execution/answer/prompt.rs",
-        "execution/answer/setup_configuration.rs",
-        "execution/answer/setup_literals.rs",
-        "execution/answer/source_slice.rs",
-        "execution/answer/source_unit_focus.rs",
-        "execution/answer/source_unit_inventory.rs",
-        "execution/answer/structural_identifiers.rs",
-        "execution/answer/structured_list.rs",
-        "execution/answer/version_changes.rs",
-        "execution/consolidation/focus.rs",
-        "execution/consolidation/mod.rs",
-        "execution/consolidation/orchestration.rs",
-        "execution/consolidation/selection.rs",
-        "execution/endpoint_answer.rs",
-        "execution/endpoint_chunk_answer.rs",
-        "execution/focused_document_answer.rs",
-        "execution/fusion.rs",
-        "execution/question_intent.rs",
-        "execution/retrieval_plan.rs",
-        "execution/semantic_rerank.rs",
-        "execution/source_context/budgeting.rs",
-        "execution/source_context/candidates.rs",
-        "execution/source_context/companions.rs",
-        "execution/source_context/loading.rs",
-        "execution/source_context/mod.rs",
-        "execution/source_context/orchestration.rs",
-        "execution/source_context/rendering.rs",
-        "execution/source_context/selection.rs",
-        "execution/source_context/source_slice.rs",
-        "execution/source_context/types.rs",
-        "execution/technical_answer.rs",
-        "execution/technical_literal_focus.rs",
-        "execution/technical_url_answer.rs",
-        "execution/verification.rs",
-        "execution/verification_claims.rs",
-        "execution/verification_policy.rs",
-        "execution/verification_support.rs",
-        "i18n/mod.rs",
-    ] {
-        assert!(
-            unique_paths.contains(required),
-            "answer result cache fingerprint must include {required}"
-        );
+fn answer_runtime_uses_collected_sources() -> Result<()> {
+    let mut files = Vec::new();
+    for root in answer_build::ANSWER_SOURCE_ROOTS {
+        answer_build::collect_answer_sources(
+            std::path::Path::new(root),
+            &mut files,
+            &mut Vec::new(),
+        )?;
     }
+    files.sort();
+    assert_eq!(
+        answer_build::answer_sources_fingerprint(&files)?,
+        env!("IRONRAG_ANSWER_SOURCES_FINGERPRINT")
+    );
+    let mut input = base_input(8);
+    input.answer_runtime_fingerprint = answer_runtime_fingerprint();
+    assert_ne!(cache_key(&input), cache_key(&base_input(8)));
+    Ok(())
+}
+
+#[test]
+fn answer_source_collection_tracks_production_changes_and_ignores_test_modules() -> Result<()> {
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("execution");
+    fs::create_dir_all(root.join("tests"))?;
+    fs::write(root.join("answer.rs"), "first")?;
+    fs::write(root.join("answer_tests.rs"), "test")?;
+    fs::write(root.join("tests/case.rs"), "test")?;
+    let collect = || -> Result<_> {
+        let mut files = Vec::new();
+        let mut directives = Vec::new();
+        answer_build::collect_answer_sources(&root, &mut files, &mut directives)?;
+        files.sort();
+        Ok((files, String::from_utf8(directives)?))
+    };
+    let (files, directives) = collect()?;
+    assert_eq!(files, vec![root.join("answer.rs")]);
+    assert!(directives.contains(&format!("cargo:rerun-if-changed={}", root.display())));
+    assert!(directives.contains(&format!("cargo:rerun-if-changed={}", files[0].display())));
+    let baseline = answer_build::answer_sources_fingerprint(&files)?;
+    fs::write(root.join("answer_tests.rs"), "changed")?;
+    assert_eq!(baseline, answer_build::answer_sources_fingerprint(&collect()?.0)?);
+    fs::write(root.join("answer.rs"), "changed")?;
+    assert_ne!(baseline, answer_build::answer_sources_fingerprint(&collect()?.0)?);
+    fs::write(root.join("new.rs"), "new")?;
+    assert_ne!(files, collect()?.0);
+    Ok(())
 }

@@ -28,6 +28,23 @@ class AnswerSurfaceTests(unittest.TestCase):
     def statuses(self, checks):
         return {check.label: check.status for check in checks}
 
+    def test_document_windows_share_identity_across_surfaces_without_collapsing_ranges(self):
+        first = {
+            "documentId": "00000000-0000-4000-8000-000000000022",
+            "revisionId": "00000000-0000-4000-8000-000000000023",
+            "sliceStartOffset": 0, "sliceEndOffset": 2, "excerpt": "Да",
+        }
+        windows = [first, {**first, "sliceStartOffset": 8, "sliceEndOffset": 10}]
+        ui = {"documentWindowReferences": windows}
+        compact = [{"kind": "document_window", **row} for row in reversed(windows)]
+        assistant = profile.summarize_assistant_turn_artifacts(ui)
+        mcp = profile.summarize_grounded_answer({
+            "responseProfile": "compact", "referenceSummary": {"references": compact},
+        })
+        self.assertEqual(profile.total_reference_count(ui), 2)
+        self.assertEqual(len(assistant.references), 2)
+        self.assertEqual(assistant.references, mcp.references)
+
     def test_same_text_rule_on_both_surfaces(self):
         for text, required, forbidden in [
             ("3, 4, 7", "pass", "pass"),
@@ -151,6 +168,45 @@ class NativeTerminalTests(unittest.TestCase):
             with self.subTest(rows=rows, question=question), self.assertRaises(RuntimeError):
                 profile.extract_native_agent_terminal(rows, question, ("configured",), ("configured",))
 
+    def code_mode(self, calls, *, ran=1, completed=2, status="completed", name="execute"):
+        return {"id": "c", "type": "assistant", "finish": "tool-calls",
+                "time": {"created": 1},
+                "content": [{"type": "tool", "name": name,
+                             "state": {"status": status, "metadata": {"toolCalls": calls}},
+                             "time": {"ran": ran, "completed": completed}}]}
+
+    def test_code_mode_completed_call_counts_once(self):
+        completed = {"tool": "configured.search_documents", "status": "completed", "input": {}}
+        messages = [self.user, self.code_mode([completed]), self.terminal, self.idle]
+        result = profile.extract_native_agent_terminal(
+            messages, "question", ("configured",), ("configured",))
+        self.assertEqual(result.tool_windows, ((1, 2),))
+        for rows in (
+            [self.user, self.code_mode([{**completed, "status": "error"}]), self.terminal, self.idle],
+            [self.user, self.code_mode([{**completed, "tool": "other.search_documents"}]), self.terminal, self.idle],
+            [self.user, self.code_mode([{**completed, "tool": "configured_search_documents"}]), self.terminal, self.idle],
+            [self.user, self.code_mode([{**completed, "tool": "configured."}]), self.terminal, self.idle],
+            [self.user, self.code_mode([completed, completed]), self.terminal, self.idle],
+            [self.user, self.code_mode([]), self.terminal, self.idle],
+            [self.user, self.code_mode([completed], status="running"), self.terminal, self.idle],
+            [self.user, self.code_mode([completed], name="search"), self.terminal, self.idle],
+            [self.user, self.code_mode([completed], ran=0), self.terminal, self.idle],
+            [self.user, self.code_mode([completed], completed=3), self.terminal, self.idle],
+            [self.user, {"id": "c", "type": "assistant", "finish": "tool-calls",
+                         "time": {"created": 1},
+                         "content": [{"type": "tool", "name": "execute",
+                                      "state": {"status": "completed"},
+                                      "time": {"ran": 1, "completed": 2}}]},
+             self.terminal, self.idle],
+            [self.user, {"id": "c", "type": "assistant", "finish": "tool-calls",
+                         "time": {"created": 1},
+                         "content": [{"type": "text", "text": "configured.search_documents completed"}]},
+             self.terminal, self.idle],
+        ):
+            with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, "invocation missing"):
+                profile.extract_native_agent_terminal(
+                    rows, "question", ("configured",), ("configured",))
+
     def test_release_identity_requires_all_fields(self):
         release = {"service": "ironrag-api", "version": "rc1", "environment": "prod", "deploymentId": "id"}
         session = SimpleNamespace(request_json=lambda *args: SimpleNamespace(status_code=200, payload=release))
@@ -224,6 +280,9 @@ class NativeTerminalTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[1].args[0], ["otel-analyze", "trace", "a" * 32, "--json"])
         full = [self.user, self.tool, {**self.terminal, "content": [{"type": "text", "text": "3, 4, 7"}]}, self.idle]
         self.assertEqual(run_case(full, trace)[0]["external_agent.required_terms"], "pass")
+        code_mode = self.code_mode([{"tool": "configured.search_documents", "status": "completed"}])
+        code_rows = [self.user, code_mode, {**self.terminal, "content": [{"type": "text", "text": "3, 4, 7"}]}, self.idle]
+        self.assertEqual(run_case(code_rows, trace)[0]["external_agent.required_terms"], "pass")
         for bad, code in [
             ({**trace, "traceId": "b" * 32}, 0),
             ({**trace, "spans": [{**span, "startTimeUnixNano": 3_900_000, "endTimeUnixNano": 4_000_000}]}, 0),

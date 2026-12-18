@@ -324,9 +324,17 @@ pub(super) fn salient_source_excerpt_for(
     keywords: &[String],
     max_chars: usize,
 ) -> Option<String> {
+    let normalized_keywords = normalized_excerpt_keywords(keywords);
+    // Scoring decides whether this passage is relevant, not which adjacent
+    // lines to delete when the whole passage fits.
+    if content.chars().count() <= max_chars {
+        return content
+            .lines()
+            .any(|line| source_local_evidence_line_score(line, &normalized_keywords) > 0)
+            .then(|| content.to_owned());
+    }
     let repaired = repair_technical_layout_noise(content);
     let lines = excerpt_source_lines(&repaired, max_chars, false)?;
-    let normalized_keywords = normalized_excerpt_keywords(keywords);
     let scored = score_salient_excerpt_lines(&lines, &normalized_keywords);
     let selected = select_excerpt_line_indexes(
         &lines,
@@ -420,7 +428,7 @@ fn source_local_salience_score(line: &str) -> usize {
         + usize::from(line_has_compact_fact_surface(line)).saturating_mul(1)
 }
 
-fn line_has_list_marker_surface(line: &str) -> bool {
+pub(super) fn line_has_list_marker_surface(line: &str) -> bool {
     let trimmed = line.trim_start();
     if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
         return true;

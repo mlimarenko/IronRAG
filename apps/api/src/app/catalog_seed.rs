@@ -496,12 +496,12 @@ const OPENAI_BOOTSTRAP_PRESETS: &[BootstrapPreset] = &[
 // Haiku carries the cheap text purposes and Opus/Sonnet the answer and agent
 // work; every model in the seeded set can serve every native purpose.
 const ANTHROPIC_BOOTSTRAP_PRESETS: &[BootstrapPreset] = &[
-    preset(BindingPurpose::ExtractText, "claude-haiku-4-5-20251001"),
-    preset(BindingPurpose::QueryCompile, "claude-haiku-4-5-20251001"),
-    preset(BindingPurpose::QueryRerank, "claude-haiku-4-5-20251001"),
-    preset(BindingPurpose::GraphEntityType, "claude-haiku-4-5-20251001"),
-    preset(BindingPurpose::QueryAnswer, "claude-opus-5"),
-    preset(BindingPurpose::Agent, "claude-sonnet-5"),
+    preset(BindingPurpose::ExtractText, "claude-haiku-5-5"),
+    preset(BindingPurpose::QueryCompile, "claude-haiku-5-5"),
+    preset(BindingPurpose::QueryRerank, "claude-haiku-5-5"),
+    preset(BindingPurpose::GraphEntityType, "claude-haiku-5-5"),
+    preset(BindingPurpose::QueryAnswer, "claude-opus-5-5"),
+    preset(BindingPurpose::Agent, "claude-sonnet-5-5"),
 ];
 
 const MINIMAX_BOOTSTRAP_PRESETS: &[BootstrapPreset] = &[
@@ -552,35 +552,16 @@ const fn openai_tiered_chat(
     )
 }
 
-// Standard USD per million tokens: https://platform.openai.com/docs/pricing
+// Standard USD per million tokens (2026-12-14): https://platform.openai.com/docs/pricing
 const OPENAI_MODELS: &[ModelSeed] = &[
-    openai_tiered_chat("gpt-6-astra", ["10", "1", "12.5", "50"], ["20", "2", "75"]),
-    openai_tiered_chat("gpt-6-sol", ["2", "0.2", "2.5", "10"], ["4", "0.4", "15"]),
+    openai_tiered_chat("gpt-6.3-astra", ["8", "0.4", "10", "40"], ["16", "0.8", "60"]),
+    openai_tiered_chat("gpt-6.2-sol", ["2", "0.1", "2.5", "10"], ["4", "0.2", "15"]),
+    openai_tiered_chat("gpt-6.1-terra", ["1", "0.05", "1.25", "5"], ["2", "0.1", "7.5"]),
     openai_tiered_chat("gpt-6-luna", ["0.1", "0.01", "0.125", "0.5"], ["0.2", "0.02", "0.75"]),
-    openai_tiered_chat("gpt-5.6-sol", ["5", "0.5", "6.25", "30"], ["10", "1", "45"]),
-    openai_tiered_chat("gpt-5.6-terra", ["2", "0.2", "2.5", "12"], ["4", "0.4", "18"]),
-    openai_tiered_chat("gpt-5.6-luna", ["0.2", "0.02", "0.25", "1.2"], ["0.4", "0.04", "1.8"]),
-    // Cyber bills at the frontier rate with no long-context tier. The vendor
-    // publishes no context ceiling for it, so the seed records none rather
-    // than inventing one.
-    ModelSeed::chat(
-        "gpt-5.6-cyber",
-        TEXT_AND_IMAGE,
-        None,
-        None,
-        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        PricingSeed {
-            input: Some("12.5"),
-            cached_input: Some("1.25"),
-            cache_write_input: Some("15.625"),
-            output: Some("75"),
-            long_context: None,
-        },
-    ),
     ModelSeed::chat(
         "gpt-5.4-mini",
         TEXT_AND_IMAGE,
-        None,
+        Some(400_000),
         None,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
         PricingSeed::with_cached("0.75", "0.075", "4.5"),
@@ -588,7 +569,7 @@ const OPENAI_MODELS: &[ModelSeed] = &[
     ModelSeed::chat(
         "gpt-5.4-nano",
         TEXT_AND_IMAGE,
-        None,
+        Some(400_000),
         None,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
         PricingSeed::with_cached("0.2", "0.02", "1.25"),
@@ -597,10 +578,9 @@ const OPENAI_MODELS: &[ModelSeed] = &[
     ModelSeed::embedding("text-embedding-3-small", 1536, &[BindingPurpose::EmbedChunk], "0.02"),
 ];
 
-// Anthropic bills prompt-cache reads at 0.1x input and cache writes at
-// 1.25x input across the family, except Fable 5.1 whose cache read is 0.025x.
-// The vendor also offers a 1-hour cache write at 2x input; the catalog carries
-// a single cache-write rate, so it records the 5-minute one.
+// Anthropic bills prompt-cache writes at 1.25x input (5-minute TTL) across
+// the family; cache reads are 0.025x on Fable 5.2, 0.05x on Opus/Sonnet 5.5,
+// and 0.1x on Haiku 5.5 (which also switches to a long-context tier >100K).
 const fn anthropic_pricing(
     input: &'static str,
     cached_input: &'static str,
@@ -616,16 +596,27 @@ const fn anthropic_pricing(
     }
 }
 
-const FABLE_PRICES: PricingSeed = anthropic_pricing("10", "0.25", "12.5", "50");
-const OPUS_PRICES: PricingSeed = anthropic_pricing("5", "0.5", "6.25", "25");
-const SONNET_PRICES: PricingSeed = anthropic_pricing("2", "0.2", "2.5", "10");
-const HAIKU_PRICES: PricingSeed = anthropic_pricing("1", "0.1", "1.25", "5");
+const FABLE_PRICES: PricingSeed = anthropic_pricing("8", "0.2", "10", "40");
+const OPUS_PRICES: PricingSeed = anthropic_pricing("4", "0.2", "5", "20");
+const SONNET_PRICES: PricingSeed = anthropic_pricing("2", "0.1", "2.5", "10");
+const HAIKU_PRICES: PricingSeed = PricingSeed {
+    input: Some("0.1"),
+    cached_input: Some("0.01"),
+    cache_write_input: Some("0.125"),
+    output: Some("0.5"),
+    long_context: Some(LongContextSeed {
+        threshold_tokens: 100_000,
+        input: "0.5",
+        cached_input: "0.05",
+        output: "2.5",
+    }),
+};
 
 const ANTHROPIC_MODELS: &[ModelSeed] = &[
-    ModelSeed::native_multimodal_chat("claude-fable-5-1", 1_000_000, 128_000, FABLE_PRICES),
-    ModelSeed::native_multimodal_chat("claude-opus-5", 1_000_000, 128_000, OPUS_PRICES),
-    ModelSeed::native_multimodal_chat("claude-sonnet-5", 1_000_000, 128_000, SONNET_PRICES),
-    ModelSeed::native_multimodal_chat("claude-haiku-4-5-20251001", 200_000, 64_000, HAIKU_PRICES),
+    ModelSeed::native_multimodal_chat("claude-fable-5-2", 1_000_000, 128_000, FABLE_PRICES),
+    ModelSeed::native_multimodal_chat("claude-opus-5-5", 1_000_000, 128_000, OPUS_PRICES),
+    ModelSeed::native_multimodal_chat("claude-sonnet-5-5", 1_000_000, 128_000, SONNET_PRICES),
+    ModelSeed::native_multimodal_chat("claude-haiku-5-5", 1_000_000, 128_000, HAIKU_PRICES),
 ];
 
 // Direct Gemini API models, read 2026-09-17 from
@@ -985,20 +976,28 @@ const fn router_chat(
 // ingest.
 const OPENROUTER_MODELS: &[ModelSeed] = &[
     router_chat(
-        "openai/gpt-6-astra",
+        "openai/gpt-6.3-astra",
         1_050_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "10",
-        "50",
+        "8",
+        "40",
     ),
     router_chat(
-        "openai/gpt-6-sol",
+        "openai/gpt-6.2-sol",
         1_050_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
         "2",
         "10",
+    ),
+    router_chat(
+        "openai/gpt-6.1-terra",
+        1_050_000,
+        TEXT_AND_IMAGE,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        "1",
+        "5",
     ),
     router_chat(
         "openai/gpt-6-luna",
@@ -1009,14 +1008,6 @@ const OPENROUTER_MODELS: &[ModelSeed] = &[
         "0.5",
     ),
     router_chat(
-        "openai/gpt-5.6-sol",
-        1_050_000,
-        TEXT_AND_IMAGE,
-        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "2",
-        "10",
-    ),
-    router_chat(
         "openai/gpt-5.4-mini",
         400_000,
         TEXT_AND_IMAGE,
@@ -1025,23 +1016,31 @@ const OPENROUTER_MODELS: &[ModelSeed] = &[
         "4.5",
     ),
     router_chat(
-        "anthropic/claude-fable-5.1",
+        "openai/gpt-5.4-nano",
+        400_000,
+        TEXT_AND_IMAGE,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        "0.2",
+        "1.25",
+    ),
+    router_chat(
+        "anthropic/claude-fable-5.2",
         1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "10",
-        "50",
+        "8",
+        "40",
     ),
     router_chat(
-        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-5.5",
         1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "5",
-        "25",
+        "4",
+        "20",
     ),
     router_chat(
-        "anthropic/claude-sonnet-5",
+        "anthropic/claude-sonnet-5.5",
         1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
@@ -1049,12 +1048,12 @@ const OPENROUTER_MODELS: &[ModelSeed] = &[
         "10",
     ),
     router_chat(
-        "anthropic/claude-haiku-4.5",
-        200_000,
+        "anthropic/claude-haiku-5.5",
+        1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "1",
-        "5",
+        "0.1",
+        "0.5",
     ),
     router_chat(
         "google/gemini-3.1-pro-preview",
@@ -1065,36 +1064,52 @@ const OPENROUTER_MODELS: &[ModelSeed] = &[
         "12",
     ),
     router_chat(
-        "google/gemini-3.6-flash",
+        "google/gemini-3.8-flash",
         1_048_576,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "0.75",
-        "3.75",
+        "0.825",
+        "4.125",
     ),
     router_chat(
-        "deepseek/deepseek-v4.1-flash",
+        "google/gemini-3.5-flash-lite",
         1_048_576,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
         "0.3",
-        "1.2",
+        "2.5",
+    ),
+    router_chat(
+        "deepseek/deepseek-v4.1-flash-1214",
+        1_048_576,
+        TEXT_AND_IMAGE,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        "0.1",
+        "0.4",
     ),
     router_chat(
         "deepseek/deepseek-v4-pro-0813",
         1_048_576,
         TEXT,
         OPENAI_COMPATIBLE_TEXT_PURPOSES,
-        "1.32",
-        "3.96",
+        "0.55",
+        "2",
     ),
     router_chat(
-        "qwen/qwen3.8-max-0902",
+        "qwen/qwen4-max",
         1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "2",
-        "6",
+        "1.425",
+        "4.275",
+    ),
+    router_chat(
+        "qwen/qwen4-35b-a3b",
+        1_048_576,
+        TEXT_AND_IMAGE,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        "0.024",
+        "0.144",
     ),
     router_chat(
         "qwen/qwen3.8-flash",
@@ -1113,7 +1128,7 @@ const OPENROUTER_MODELS: &[ModelSeed] = &[
         "1.2",
     ),
     router_chat(
-        "x-ai/grok-4.6",
+        "x-ai/grok-4.7",
         500_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
@@ -1150,161 +1165,185 @@ const OPENROUTER_MODELS: &[ModelSeed] = &[
 // gap.
 const ROUTERAI_MODELS: &[ModelSeed] = &[
     router_chat(
-        "openai/gpt-6-astra",
+        "openai/gpt-6.3-astra",
         1_050_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "1094.25",
-        "5471.26",
+        "861.05",
+        "4305.27",
     ),
     router_chat(
-        "openai/gpt-6-sol",
+        "openai/gpt-6.2-sol",
         1_050_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "219.29",
-        "1096.44",
+        "215.26",
+        "1076.32",
+    ),
+    router_chat(
+        "openai/gpt-6.1-terra",
+        1_050_000,
+        TEXT_AND_IMAGE,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        "107.63",
+        "538.16",
     ),
     router_chat(
         "openai/gpt-6-luna",
         1_050_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "10.96",
-        "54.82",
-    ),
-    router_chat(
-        "openai/gpt-5.6-sol",
-        1_050_000,
-        TEXT_AND_IMAGE,
-        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "218.85",
-        "1094.25",
+        "10.76",
+        "53.82",
     ),
     router_chat(
         "openai/gpt-5.4-mini",
         400_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "82.07",
-        "492.41",
+        "80.72",
+        "484.34",
     ),
     router_chat(
-        "anthropic/claude-fable-5.1",
+        "openai/gpt-5.4-nano",
+        400_000,
+        TEXT_AND_IMAGE,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        "22.60",
+        "141.27",
+    ),
+    router_chat(
+        "anthropic/claude-fable-5.2",
         1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "1258.39",
-        "6291.95",
+        "861.05",
+        "4305.27",
     ),
     router_chat(
-        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-5.5",
         1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "547.13",
-        "2735.63",
+        "430.53",
+        "2152.64",
     ),
     router_chat(
-        "anthropic/claude-sonnet-5",
+        "anthropic/claude-sonnet-5.5",
         1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "218.85",
-        "1094.25",
+        "215.26",
+        "1076.32",
     ),
     router_chat(
-        "anthropic/claude-haiku-4.5",
-        200_000,
+        "anthropic/claude-haiku-5.5",
+        1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "109.43",
-        "547.13",
+        "10.76",
+        "53.82",
     ),
     router_chat(
         "google/gemini-3.1-pro-preview",
         1_048_576,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "218.85",
-        "1313.10",
+        "215.26",
+        "1291.58",
     ),
     router_chat(
-        "google/gemini-3.6-flash",
+        "google/gemini-3.8-flash",
         1_048_576,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "82.07",
-        "410.34",
+        "80.72",
+        "403.62",
     ),
     router_chat(
-        "deepseek/deepseek-v4.1-flash",
+        "google/gemini-3.5-flash-lite",
         1_048_576,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "18.06",
-        "72.22",
+        "32.29",
+        "269.08",
+    ),
+    router_chat(
+        "deepseek/deepseek-v4.1-flash-1214",
+        1_048_576,
+        TEXT_AND_IMAGE,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        "2.73486377",
+        "68.3715942",
     ),
     router_chat(
         "deepseek/deepseek-v4-pro-0813",
         1_048_576,
         TEXT,
         OPENAI_COMPATIBLE_TEXT_PURPOSES,
-        "101.11",
-        "303.33",
+        "82.88",
+        "301.37",
     ),
     router_chat(
-        "qwen/qwen3.8-max-0902",
+        "qwen/qwen4-max",
         1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "218.85",
-        "656.55",
+        "153.38",
+        "460.13",
+    ),
+    router_chat(
+        "qwen/qwen4-35b-a3b",
+        1_048_576,
+        TEXT_AND_IMAGE,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        "3.62",
+        "21.70",
     ),
     router_chat(
         "qwen/qwen3.8-flash",
         1_000_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "16.41",
-        "51.43",
+        "16.14",
+        "54.58",
     ),
     router_chat(
         "minimax/minimax-m3",
         1_048_576,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "25.17",
-        "105.05",
+        "30.14",
+        "118.40",
     ),
     router_chat(
-        "x-ai/grok-4.6",
+        "x-ai/grok-4.7",
         500_000,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "218.85",
-        "656.55",
+        "215.26",
+        "645.79",
     ),
     router_chat(
         "mistralai/mistral-large-2512",
         262_144,
         TEXT_AND_IMAGE,
         OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
-        "54.71",
-        "164.14",
+        "53.82",
+        "161.45",
     ),
     // Roubles per 1M input tokens, live from the router's listing.
     ModelSeed::embedding(
         "openai/text-embedding-3-large",
         3072,
         &[BindingPurpose::EmbedChunk],
-        "14.23",
+        "13.99",
     ),
     ModelSeed::embedding(
         "openai/text-embedding-3-small",
         1536,
         &[BindingPurpose::EmbedChunk],
-        "2.19",
+        "2.15",
     ),
 ];
 
@@ -1313,6 +1352,20 @@ const ROUTERAI_MODELS: &[ModelSeed] = &[
 // declared operator-supplied. Context windows come from the vendor's per-tier
 // limits; output ceilings are not published, so the rows record none.
 const QWEN_MODELS: &[ModelSeed] = &[
+    ModelSeed::chat(
+        "qwen4-max",
+        TEXT_AND_IMAGE,
+        Some(1_000_000),
+        None,
+        OPENAI_COMPATIBLE_MULTIMODAL_PURPOSES,
+        PricingSeed {
+            input: Some("1.5"),
+            cached_input: Some("0.075"),
+            cache_write_input: Some("1.875"),
+            output: Some("4.5"),
+            long_context: None,
+        },
+    ),
     router_chat(
         "qwen3.8-max",
         1_000_000,
@@ -1489,7 +1542,7 @@ const TYPESAFE_MODELS: &[ModelSeed] = &[ModelSeed {
     binding_purposes: TYPESAFE_JEV_PURPOSES,
     // TypeSafe Jev publishes no per-token rate.
     pricing: PricingSeed::unpriced(),
-    lifecycle_state: "preview",
+    lifecycle_state: "active",
 }];
 
 const TYPESAFE_PROVIDER: ProviderSeed = ProviderSeed {
@@ -1549,7 +1602,7 @@ const TYPESAFE_PROVIDER: ProviderSeed = ProviderSeed {
             reason: TYPESAFE_DECISION_ONLY,
         },
     ],
-    lifecycle_state: "preview",
+    lifecycle_state: "active",
 };
 
 /// Ordered relevance levels of the rerank `Score` question, lowest to highest.
@@ -2558,7 +2611,7 @@ mod tests {
         assert_eq!(listed_pricing_currency_for("routerai"), "RUB");
         assert_eq!(
             model_rows().filter(|row| row.provider.kind == "routerai").count(),
-            20,
+            23,
             "RouterAI must seed a priced chat set and its two embedding ids, and those rows carry RUB"
         );
     }
@@ -2614,14 +2667,14 @@ mod tests {
 
     fn assert_luna_carries_its_long_context_tier() {
         let luna = model_rows()
-            .find(|row| row.model.model_name == "gpt-5.6-luna")
+            .find(|row| row.model.model_name == "gpt-6-luna")
             .expect("luna seed")
             .model
             .pricing;
         let tier = luna.long_context.expect("luna has a long-context tier");
         assert_eq!(tier.threshold_tokens, 272_000);
-        assert_eq!((luna.input, luna.output), (Some("0.2"), Some("1.2")));
-        assert_eq!((tier.input, tier.output), ("0.4", "1.8"));
+        assert_eq!((luna.input, luna.output), (Some("0.1"), Some("0.5")));
+        assert_eq!((tier.input, tier.output), ("0.2", "0.75"));
     }
 
     #[test]
@@ -2977,20 +3030,20 @@ mod tests {
     fn openai_manifest_refreshes_the_frontier_generation_and_long_context_tiers() {
         let openai = provider_seed("openai").expect("openai seed must exist");
         for (name, short, long) in [
-            ("gpt-6-astra", ("10", "1", "12.5", "50"), ("20", "2", "75")),
-            ("gpt-6-sol", ("2", "0.2", "2.5", "10"), ("4", "0.4", "15")),
+            ("gpt-6.3-astra", ("8", "0.4", "10", "40"), ("16", "0.8", "60")),
+            ("gpt-6.2-sol", ("2", "0.1", "2.5", "10"), ("4", "0.2", "15")),
+            ("gpt-6.1-terra", ("1", "0.05", "1.25", "5"), ("2", "0.1", "7.5")),
             ("gpt-6-luna", ("0.1", "0.01", "0.125", "0.5"), ("0.2", "0.02", "0.75")),
-            ("gpt-5.6-sol", ("5", "0.5", "6.25", "30"), ("10", "1", "45")),
         ] {
             assert_openai_tier_model(openai, name, short, long);
         }
-        let cyber = openai_model(openai, "gpt-5.6-cyber").pricing;
-        assert_eq!(
-            (cyber.input, cyber.cached_input, cyber.cache_write_input, cyber.output),
-            (Some("12.5"), Some("1.25"), Some("15.625"), Some("75"))
-        );
-        assert!(cyber.long_context.is_none());
-        assert!(openai.models.iter().any(|model| model.model_name == "gpt-5.4-mini"));
+        assert!(openai.models.iter().all(|model| !model.model_name.starts_with("gpt-5.6-")));
+        let mini = openai_model(openai, "gpt-5.4-mini");
+        assert_eq!(mini.context_window, Some(400_000));
+        assert_eq!((mini.pricing.input, mini.pricing.output), (Some("0.75"), Some("4.5")));
+        let nano = openai_model(openai, "gpt-5.4-nano");
+        assert_eq!(nano.context_window, Some(400_000));
+        assert_eq!((nano.pricing.input, nano.pricing.output), (Some("0.2"), Some("1.25")));
     }
 
     fn openai_model<'a>(openai: &'a ProviderSeed, name: &str) -> &'a ModelSeed {
@@ -3034,49 +3087,74 @@ mod tests {
         let ids = anthropic.models.iter().map(|model| model.model_name).collect::<Vec<_>>();
         assert_eq!(
             ids,
-            ["claude-fable-5-1", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5-20251001"]
+            ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
         );
         assert!(!ids.contains(&"claude-opus-4-8"), "retired Opus id must not be seeded");
-        assert!(!ids.contains(&"claude-fable-5"), "the fable-5 alias is superseded by fable-5-1");
+        assert!(!ids.contains(&"claude-fable-5"), "the fable-5 alias is superseded by fable-5-2");
 
         let fable = anthropic
             .models
             .iter()
-            .find(|model| model.model_name == "claude-fable-5-1")
-            .expect("fable-5-1 seed");
-        // Fable 5.1 is the cache-read exception: 0.025x input, not the family's
-        // 0.1x.
-        assert_eq!(fable.pricing.cached_input, Some("0.25"));
+            .find(|model| model.model_name == "claude-fable-5-2")
+            .expect("fable-5-2 seed");
+        // Fable 5.2 cache reads are 0.025x input.
+        assert_eq!(fable.pricing.cached_input, Some("0.2"));
         assert_eq!(fable.context_window, Some(1_000_000));
+
+        let opus = anthropic
+            .models
+            .iter()
+            .find(|model| model.model_name == "claude-opus-5-5")
+            .expect("opus-5-5 seed");
+        assert_eq!(opus.pricing.cached_input, Some("0.2"));
+
+        let sonnet = anthropic
+            .models
+            .iter()
+            .find(|model| model.model_name == "claude-sonnet-5-5")
+            .expect("sonnet-5-5 seed");
+        assert_eq!(sonnet.pricing.cached_input, Some("0.1"));
 
         let haiku = anthropic
             .models
             .iter()
-            .find(|model| model.model_name == "claude-haiku-4-5-20251001")
-            .expect("haiku seed");
-        assert_eq!((haiku.context_window, haiku.max_output_tokens), (Some(200_000), Some(64_000)));
+            .find(|model| model.model_name == "claude-haiku-5-5")
+            .expect("haiku-5-5 seed");
+        assert_eq!(
+            (haiku.context_window, haiku.max_output_tokens),
+            (Some(1_000_000), Some(128_000))
+        );
+        let haiku_tier = haiku.pricing.long_context.expect("haiku-5-5 has a 100K long-context tier");
+        assert_eq!(haiku_tier.threshold_tokens, 100_000);
+        assert_eq!(
+            (haiku_tier.input, haiku_tier.cached_input, haiku_tier.output),
+            ("0.5", "0.05", "2.5")
+        );
     }
 
     #[test]
     fn router_manifests_seed_a_priced_chat_set_in_their_listing_currency() {
         let expected = [
-            "openai/gpt-6-astra",
-            "openai/gpt-6-sol",
+            "openai/gpt-6.3-astra",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.1-terra",
             "openai/gpt-6-luna",
-            "openai/gpt-5.6-sol",
             "openai/gpt-5.4-mini",
-            "anthropic/claude-fable-5.1",
-            "anthropic/claude-opus-5",
-            "anthropic/claude-sonnet-5",
-            "anthropic/claude-haiku-4.5",
+            "openai/gpt-5.4-nano",
+            "anthropic/claude-fable-5.2",
+            "anthropic/claude-opus-5.5",
+            "anthropic/claude-sonnet-5.5",
+            "anthropic/claude-haiku-5.5",
             "google/gemini-3.1-pro-preview",
-            "google/gemini-3.6-flash",
-            "deepseek/deepseek-v4.1-flash",
+            "google/gemini-3.8-flash",
+            "google/gemini-3.5-flash-lite",
+            "deepseek/deepseek-v4.1-flash-1214",
             "deepseek/deepseek-v4-pro-0813",
-            "qwen/qwen3.8-max-0902",
+            "qwen/qwen4-max",
+            "qwen/qwen4-35b-a3b",
             "qwen/qwen3.8-flash",
             "minimax/minimax-m3",
-            "x-ai/grok-4.6",
+            "x-ai/grok-4.7",
             "mistralai/mistral-large-2512",
         ];
         for (kind, currency) in [("openrouter", "USD"), ("routerai", "RUB")] {
@@ -3110,6 +3188,18 @@ mod tests {
                 provider_profile(provider)["modelDiscovery"]["listedPricingCurrency"].as_str(),
                 Some(currency),
                 "{kind} currency"
+            );
+            let flash = chat
+                .iter()
+                .find(|model| model.model_name == "deepseek/deepseek-v4.1-flash-1214")
+                .unwrap();
+            let prices = match kind {
+                "openrouter" => ("0.1", "0.4"),
+                _ => ("2.73486377", "68.3715942"),
+            };
+            assert_eq!(
+                (flash.pricing.input, flash.pricing.output),
+                (Some(prices.0), Some(prices.1))
             );
         }
         // Both routers list the OpenAI embedding ids with prices, so each
@@ -3154,8 +3244,8 @@ mod tests {
                 .map(|model| (model.model_name, model.pricing.input))
                 .collect::<Vec<_>>(),
             [
-                ("openai/text-embedding-3-large", Some("14.23")),
-                ("openai/text-embedding-3-small", Some("2.19"))
+                ("openai/text-embedding-3-large", Some("13.99")),
+                ("openai/text-embedding-3-small", Some("2.15"))
             ]
         );
     }
@@ -3179,6 +3269,7 @@ mod tests {
         assert_eq!(
             qwen.models.iter().map(|model| model.model_name).collect::<Vec<_>>(),
             [
+                "qwen4-max",
                 "qwen3.8-max",
                 "qwen3.8-flash",
                 "qwen3.7-plus",
@@ -3347,12 +3438,12 @@ mod tests {
         assert_typesafe_jev_declared_gaps(provider, &parsed);
     }
 
-    /// The seed's own row: a preview decision runtime with no bootstrap
+    /// The seed's own row: an active decision runtime with no bootstrap
     /// preset, so it cannot touch an existing deployment's runtime.
     fn assert_typesafe_jev_identity(provider: &ProviderSeed) {
         assert_eq!(provider.display_name, "TypeSafe Jev");
         assert_eq!(provider.api_style, "typesafe_system_one");
-        assert_eq!(provider.lifecycle_state, "preview");
+        assert_eq!(provider.lifecycle_state, "active");
         assert_eq!(provider.default_base_url, Some("https://api.typesafe.ai"));
         assert!(
             provider.bootstrap_presets.is_empty(),
@@ -3415,7 +3506,7 @@ mod tests {
         assert_eq!(provider.models.len(), 1, "TypeSafe seeds exactly its one decision model");
         let model = &provider.models[0];
         assert_eq!(model.model_name, "jev-latest");
-        assert_eq!(model.lifecycle_state, "preview");
+        assert_eq!(model.lifecycle_state, "active");
         assert_eq!(
             model.binding_purposes.iter().map(|purpose| purpose.as_str()).collect::<Vec<_>>(),
             ["graph_entity_type", "query_rerank"],

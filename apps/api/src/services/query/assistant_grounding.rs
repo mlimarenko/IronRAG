@@ -81,6 +81,9 @@ const MCP_TOOL_RESULT_PREFIX: &str = "[MCP tool result: ";
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AssistantGroundingDocumentReference {
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub(crate) exact_chunk_window: Option<crate::mcp_types::McpExactChunkWindow>,
     pub(crate) document_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) revision_id: Option<Uuid>,

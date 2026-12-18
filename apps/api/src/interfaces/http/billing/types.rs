@@ -11,14 +11,15 @@ use crate::{
 pub(super) const DEFAULT_PAGE_LIMIT: u32 = 50;
 pub(super) const MAX_PAGE_LIMIT: u32 = 500;
 
-/// Reuse a cursor only on the endpoint that issued it. `limit` defaults
-/// to 50 and is capped at 500. Set `includeTotal=true` to request a count.
 #[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
 pub struct BillingPageQuery {
+    /// Pass `nextCursor` from the previous page of the same endpoint and resource.
     pub cursor: Option<String>,
+    /// Rows per page. Defaults to 50. The server clamps the value to 1–500.
     pub limit: Option<u32>,
+    /// Request the total row count, not the sum of charges. Defaults to false.
     pub include_total: Option<bool>,
 }
 

@@ -161,11 +161,13 @@ html {
   font-size: 100%;
 }
 body {
+  --ui-text-size: 0.875rem;
+  --ui-text-leading: calc(20 / 14);
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font-size: 0.875rem;
-  line-height: 1.5;
+  font-size: var(--ui-text-size);
+  line-height: var(--ui-text-leading);
   overflow-wrap: anywhere;
 }
 @layer base {
@@ -184,6 +186,8 @@ body {
     text-decoration: none;
   }
 }
+[data-sonner-toaster]:focus-visible [data-front='true'],
+[data-sonner-toast]:focus-visible,
 button:focus-visible,
 .pui-button:focus-visible,
 a:focus-visible,

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::integrations::llm::ChatMessage;
+use crate::{domains::billing::BillingExecutionRef, integrations::llm::ChatMessage};
 
 /// Messages sent to the model, its response, tool calls and reported usage
 /// for one iteration.
@@ -33,8 +33,8 @@ pub struct LlmIterationDebug {
     pub duration_ms: Option<u64>,
     /// Runtime IDs of child executions started by tools in this iteration.
     pub child_runtime_execution_ids: Vec<Uuid>,
-    /// Use these query IDs, not `childRuntimeExecutionIds`, to fetch a child
-    /// execution's details or `llm-context`.
+    /// Query IDs paired with `childRuntimeExecutionIds` in call order. Includes
+    /// clarifications and rejected answers. Use query IDs to fetch details and costs.
     pub child_query_execution_ids: Vec<Uuid>,
 }
 
@@ -43,6 +43,15 @@ pub struct LlmIterationDebug {
 pub struct ResponseToolCallDebug {
     pub id: String,
     pub name: String,
+    /// Earlier query reused by this tool without starting a new execution.
+    pub replayed_query_execution_id: Option<Uuid>,
+    /// For a failed `grounded_answer`, whether the server admitted a child
+    /// before the error. Null means not recorded or not applicable.
+    pub child_started_before_error: Option<bool>,
+    /// Billing owners of `search_documents` or `read_document` sends, including
+    /// failed or unconfirmed attempts. `[]` means no new send; `null` means
+    /// not recorded or not applicable.
+    pub billing_executions: Option<Vec<BillingExecutionRef>>,
     /// Effective arguments executed after server-side defaults and
     /// scope guards were applied.
     pub arguments_json: String,
@@ -257,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn persisted_snapshot_tolerates_retired_usage_and_stop_reason_values() {
+    fn historical_snapshot_keeps_usage_and_unknown_tool_billing() {
         let mut snapshot = fake_snapshot(Uuid::now_v7());
         let mut iteration = fake_iteration(1);
         iteration.usage = serde_json::json!({
@@ -277,6 +286,12 @@ mod tests {
         });
         let mut stored = serde_json::to_value(snapshot).expect("serialize stored snapshot");
         stored["agentLoop"]["stoppedReason"] = serde_json::json!("retired_tool_failure_reason");
+        stored["iterations"][0]["responseToolCalls"] = serde_json::json!([{
+            "id": "read",
+            "name": "read_document",
+            "argumentsJson": "{}",
+            "isError": false
+        }]);
 
         let restored: LlmContextSnapshot =
             serde_json::from_value(stored).expect("load historical snapshot");
@@ -285,6 +300,7 @@ mod tests {
             restored.iterations[0].usage["answer_kind"],
             "ordered_source_slice_identity_fallback",
         );
+        assert_eq!(restored.iterations[0].response_tool_calls[0].billing_executions, None);
         assert_eq!(
             restored.agent_loop.expect("agent loop metadata").stopped_reason,
             AgentStopReason::Unknown,

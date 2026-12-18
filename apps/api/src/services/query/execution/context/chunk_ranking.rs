@@ -35,9 +35,9 @@ pub(super) fn order_bounded_context_chunks<'a>(
         ir: Some(query_ir),
         chunks,
         keywords,
-        pagination_requested: false,
         max_total_chunks: chunks.len(),
-        max_chunks_per_document: MAX_CHUNKS_PER_DOCUMENT,
+        max_chunks_per_group: MAX_CHUNKS_PER_DOCUMENT,
+        group_by_revision: false,
     });
     let mut ordered = Vec::<&RuntimeMatchedChunk>::with_capacity(chunks.len());
     let mut seen = HashSet::<Uuid>::with_capacity(chunks.len());

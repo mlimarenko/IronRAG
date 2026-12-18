@@ -369,12 +369,13 @@ fn chunk_references(seed: u128, execution_id: Uuid, count: usize) -> Vec<Assista
             execution_id,
             chunk_id: deterministic_id(seed, offset(100, index)),
             revision_id: None,
-            rank: rank(index),
-            score: score(index),
+            rank: Some(rank(index)),
+            score: Some(score(index)),
             document_id: None,
             document_title: None,
             section_path: Vec::new(),
             excerpt: None,
+            source_access: None,
         })
         .collect()
 }

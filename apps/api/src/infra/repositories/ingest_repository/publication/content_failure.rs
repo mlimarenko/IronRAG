@@ -163,7 +163,7 @@ pub async fn fail_content_ingest_attempt(
 ) -> anyhow::Result<FailContentIngestAttemptOutcome> {
     let mut transaction = postgres.begin().await.context("begin content-ingest failure")?;
     let observed_source_truth_version =
-        lock_exclusive_vector_mutation_source(&mut transaction, input.library_id).await?;
+        lock_revision_vector_mutation_source(&mut transaction, input.library_id).await?;
 
     let (job, attempt) =
         match lock_failed_content_authority(&mut transaction, input, observed_source_truth_version)

@@ -385,122 +385,70 @@ impl PgDocumentStore {
         .context("failed to list tail knowledge chunks by revision")
     }
 
-    pub(super) async fn list_head_source_unit_blocks_by_revision_impl(
+    pub(super) async fn list_source_unit_blocks_by_revision_impl(
         &self,
         revision_id: Uuid,
+        direction: SourceSliceDirection,
         limit: usize,
         temporal_start: Option<DateTime<Utc>>,
         temporal_end: Option<DateTime<Utc>>,
         release_marker_required: bool,
     ) -> anyhow::Result<Vec<KnowledgeStructuredBlockRow>> {
-        if limit == 0 {
+        if limit == 0 || temporal_start.zip(temporal_end).is_some_and(|(start, end)| start >= end) {
             return Ok(Vec::new());
         }
-        let temporal_start_iso = temporal_start.map(|value| value.to_rfc3339());
-        let temporal_end_iso = temporal_end.map(|value| value.to_rfc3339());
-        sqlx::query_as::<_, KnowledgeStructuredBlockRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT {STRUCTURED_BLOCK_COLUMNS}
-             FROM knowledge_structured_block
-             CROSS JOIN LATERAL (
-               SELECT CASE
-                 WHEN $3::text IS NULL AND $4::text IS NULL THEN NULL
-                 ELSE substring(normalized_text FROM $7)
-               END AS occurred_iso
-             ) temporal
-             WHERE revision_id = $1
-               AND block_kind = 'source_unit'
-               AND EXISTS (
-                 SELECT 1
-                 FROM knowledge_structured_revision r
-                 WHERE r.revision_id = knowledge_structured_block.revision_id
-                   AND r.workspace_id = knowledge_structured_block.workspace_id
-                   AND r.library_id = knowledge_structured_block.library_id
-                   AND r.document_id = knowledge_structured_block.document_id
-                   AND r.preparation_state = 'prepared'
-               )
-               AND (NOT $5 OR normalized_text ~ $6)
-               AND (
-                 ($3::text IS NULL AND $4::text IS NULL)
-                 OR (
-                   temporal.occurred_iso IS NOT NULL
-                   AND ($3::text IS NULL OR temporal.occurred_iso >= $3)
-                   AND ($4::text IS NULL OR temporal.occurred_iso <= $4)
-                 )
-               )
-             ORDER BY ordinal ASC, block_id ASC
-             LIMIT $2"
-        )))
-        .bind(revision_id)
-        .bind(limit_i64(limit))
-        .bind(temporal_start_iso)
-        .bind(temporal_end_iso)
-        .bind(release_marker_required)
-        .bind(SOURCE_UNIT_RELEASE_MARKER_REGEX)
-        .bind(SOURCE_UNIT_OCCURRED_AT_REGEX)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list head source-unit structured blocks by revision")
-    }
-
-    pub(super) async fn list_tail_source_unit_blocks_by_revision_impl(
-        &self,
-        revision_id: Uuid,
-        limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
-        release_marker_required: bool,
-    ) -> anyhow::Result<Vec<KnowledgeStructuredBlockRow>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let temporal_start_iso = temporal_start.map(|value| value.to_rfc3339());
-        let temporal_end_iso = temporal_end.map(|value| value.to_rfc3339());
+        let order = match direction {
+            SourceSliceDirection::Head | SourceSliceDirection::All => "ASC",
+            SourceSliceDirection::Tail => "DESC",
+        };
+        // PostgreSQL would round a fractional second up to the exclusive end.
+        // Compare [UTC seconds, nanoseconds] and let timestamptz handle only the offset.
+        let event_key =
+            |at: DateTime<Utc>| [at.timestamp(), i64::from(at.timestamp_subsec_nanos())];
         sqlx::query_as::<_, KnowledgeStructuredBlockRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {STRUCTURED_BLOCK_COLUMNS}
              FROM (
-               SELECT *
-               FROM knowledge_structured_block
+               SELECT b.*
+               FROM knowledge_structured_block b
+               CROSS JOIN LATERAL regexp_match(
+                 CASE WHEN $3::bigint[] IS NOT NULL OR $4::bigint[] IS NOT NULL THEN b.text END,
+                 $7
+               ) header(parts)
                CROSS JOIN LATERAL (
-                 SELECT CASE
-                   WHEN $3::text IS NULL AND $4::text IS NULL THEN NULL
-                   ELSE substring(normalized_text FROM $7)
-                 END AS occurred_iso
+                 SELECT CASE WHEN pg_input_is_valid(parts[1] || parts[3], 'timestamptz')
+                   THEN ARRAY[extract(epoch FROM (parts[1] || parts[3])::timestamptz)::bigint,
+                              rpad(coalesce(parts[2], ''), 9, '0')::bigint]
+                 END AS event_key
                ) temporal
-               WHERE revision_id = $1
-                 AND block_kind = 'source_unit'
+               WHERE b.revision_id = $1
+                 AND b.block_kind = 'source_unit'
                  AND EXISTS (
                    SELECT 1
                    FROM knowledge_structured_revision r
-                   WHERE r.revision_id = knowledge_structured_block.revision_id
-                     AND r.workspace_id = knowledge_structured_block.workspace_id
-                     AND r.library_id = knowledge_structured_block.library_id
-                     AND r.document_id = knowledge_structured_block.document_id
+                   WHERE r.revision_id = b.revision_id
+                     AND r.workspace_id = b.workspace_id
+                     AND r.library_id = b.library_id
+                     AND r.document_id = b.document_id
                      AND r.preparation_state = 'prepared'
                  )
-                 AND (NOT $5 OR normalized_text ~ $6)
-                 AND (
-                   ($3::text IS NULL AND $4::text IS NULL)
-                   OR (
-                     temporal.occurred_iso IS NOT NULL
-                     AND ($3::text IS NULL OR temporal.occurred_iso >= $3)
-                     AND ($4::text IS NULL OR temporal.occurred_iso <= $4)
-                   )
-                 )
-               ORDER BY ordinal DESC, block_id DESC
+                 AND (NOT $5 OR b.normalized_text ~ $6)
+                 AND ($3 IS NULL OR temporal.event_key >= $3)
+                 AND ($4 IS NULL OR temporal.event_key < $4)
+               ORDER BY b.ordinal {order}, b.block_id {order}
                LIMIT $2
              ) block
              ORDER BY ordinal ASC, block_id ASC"
         )))
         .bind(revision_id)
         .bind(limit_i64(limit))
-        .bind(temporal_start_iso)
-        .bind(temporal_end_iso)
+        .bind(temporal_start.map(event_key))
+        .bind(temporal_end.map(event_key))
         .bind(release_marker_required)
         .bind(SOURCE_UNIT_RELEASE_MARKER_REGEX)
         .bind(SOURCE_UNIT_OCCURRED_AT_REGEX)
         .fetch_all(&self.pool)
         .await
-        .context("failed to list tail source-unit structured blocks by revision")
+        .context("failed to list source-unit structured blocks by revision")
     }
 
     pub(super) async fn get_chunk_impl(
@@ -528,8 +476,8 @@ impl PgDocumentStore {
         .context("failed to get knowledge chunk by id")
     }
 
-    pub(super) async fn list_chunks_by_ids_impl(
-        &self,
+    pub(crate) async fn list_prepared_chunks_by_ids<'e>(
+        executor: impl sqlx::Executor<'e, Database = Postgres>,
         chunk_ids: &[Uuid],
     ) -> anyhow::Result<Vec<KnowledgeChunkRow>> {
         if chunk_ids.is_empty() {
@@ -548,10 +496,10 @@ impl PgDocumentStore {
                      AND r.document_id = knowledge_chunk.document_id
                      AND r.preparation_state = 'prepared'
                )
-             ORDER BY chunk_id ASC"
+              ORDER BY chunk_id ASC"
         )))
         .bind(chunk_ids)
-        .fetch_all(&self.pool)
+        .fetch_all(executor)
         .await
         .context("failed to list knowledge chunks by ids")
     }
@@ -565,19 +513,23 @@ impl PgDocumentStore {
         }
         sqlx::query_as::<_, crate::infra::knowledge_rows::KnowledgeChunkReferenceMetadataRow>(
             sqlx::AssertSqlSafe(
-                "SELECT chunk_id, document_id, revision_id, section_path, heading_trail
-                 FROM knowledge_chunk
-                 WHERE chunk_id = ANY($1)
-                   AND EXISTS (
-                       SELECT 1
-                       FROM knowledge_structured_revision r
-                       WHERE r.revision_id = knowledge_chunk.revision_id
-                         AND r.workspace_id = knowledge_chunk.workspace_id
-                         AND r.library_id = knowledge_chunk.library_id
-                         AND r.document_id = knowledge_chunk.document_id
-                         AND r.preparation_state = 'prepared'
-                   )
-                 ORDER BY chunk_id ASC",
+                "SELECT c.chunk_id, c.workspace_id, c.library_id, c.document_id, c.revision_id,
+                        c.section_path, c.heading_trail, coalesce(d.title, r.title) AS document_title,
+                        r.content_source_kind::text AS content_source_kind, r.source_uri, r.storage_key
+                 FROM knowledge_chunk c
+                 JOIN knowledge_structured_revision prepared
+                   ON prepared.revision_id = c.revision_id AND prepared.document_id = c.document_id
+                  AND prepared.workspace_id = c.workspace_id AND prepared.library_id = c.library_id
+                  AND prepared.preparation_state = 'prepared'
+                 JOIN content_revision r
+                   ON r.id = c.revision_id AND r.document_id = c.document_id
+                  AND r.workspace_id = c.workspace_id AND r.library_id = c.library_id
+                 JOIN knowledge_document d
+                   ON d.document_id = c.document_id AND d.workspace_id = c.workspace_id
+                  AND d.library_id = c.library_id AND d.document_state <> 'deleted'
+                  AND d.deleted_at IS NULL
+                 WHERE c.chunk_id = ANY($1)
+                 ORDER BY c.chunk_id ASC",
             ),
         )
         .bind(chunk_ids)

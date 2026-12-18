@@ -3,10 +3,7 @@ use super::{
     read::{canonical_read_window, effective_read_start_offset},
     search::{chunk_search_query_variants, search_document_hit_order},
 };
-use crate::{
-    mcp_types::{McpDocumentHit, McpReadMode, McpReadabilityState},
-    shared::versioning::dotted_version_key,
-};
+use crate::mcp_types::{McpDocumentHit, McpReadMode, McpReadabilityState};
 use ironrag_contracts::documents::DocumentReadiness;
 use uuid::Uuid;
 
@@ -127,9 +124,4 @@ fn chunk_search_query_variants_preserve_only_the_normalized_query() {
         vec!["exact service releases"]
     );
     assert!(chunk_search_query_variants("   ").is_empty());
-}
-
-#[test]
-fn search_hit_order_uses_dotted_version_key() {
-    assert_eq!(dotted_version_key("Alpha Suite Version 2.10.3 Notes"), Some([2, 10, 3, 0]));
 }

@@ -53,11 +53,10 @@ use crate::{
                 AnswerCompletionAssessment, AnswerCompletionContract,
                 GroundedAnswerCompletionEnvelope, GroundedSequenceBudget,
             },
-            provider_billing::QueryProviderExecutionContext,
             service::{
                 CreateConversationCommand, ExecuteConversationTurnCommand,
                 ExternalConversationTurn, GroundedAnswerOrigin, QUERY_CONVERSATION_TITLE_LIMIT,
-                QueryTurnExecutionResult,
+                QueryTurnExecutionResult, UiToolInvocation,
             },
         },
     },
@@ -93,17 +92,15 @@ const fn grounded_answer_conversation_routing(
     }
 }
 
-fn grounded_runtime_parent(
+fn grounded_ui_invocation(
     surface: RuntimeSurfaceKind,
-    parent: Option<QueryProviderExecutionContext>,
+    ui: Option<&UiToolInvocation>,
     workspace_id: Uuid,
     library_id: Uuid,
-) -> Result<Option<Uuid>, ApiError> {
-    match (surface, parent) {
-        (RuntimeSurfaceKind::Ui, Some(parent))
-            if parent.workspace_id == workspace_id && parent.library_id == library_id =>
-        {
-            Ok(Some(parent.runtime_execution_id))
+) -> Result<Option<&UiToolInvocation>, ApiError> {
+    match (surface, ui) {
+        (RuntimeSurfaceKind::Ui, Some(call)) if call.matches_library(workspace_id, library_id) => {
+            Ok(Some(call))
         }
         (RuntimeSurfaceKind::Mcp, None) => Ok(None),
         _ => Err(ApiError::Conflict(
@@ -118,18 +115,10 @@ async fn grounded_origin<'a>(
     required_scope: Option<&'a RequiredFinancialScope>,
     workspace_id: Uuid,
     library_id: Uuid,
-) -> Result<(Option<repair::GuardedRepair<'a>>, GroundedAnswerOrigin), ApiError> {
-    let parent = grounded_runtime_parent(
-        context.surface_kind,
-        context.ui_query_parent,
-        workspace_id,
-        library_id,
-    )?;
+) -> Result<(Option<repair::GuardedRepair<'a>>, GroundedAnswerOrigin<'a>), ApiError> {
+    let ui = grounded_ui_invocation(context.surface_kind, context.ui, workspace_id, library_id)?;
     let Some(scope) = required_scope else {
-        return Ok((
-            None,
-            parent.map_or(GroundedAnswerOrigin::Primary, GroundedAnswerOrigin::UiChild),
-        ));
+        return Ok((None, ui.map_or(GroundedAnswerOrigin::Primary, GroundedAnswerOrigin::UiChild)));
     };
     let repair = repair::GuardedRepair::new(context, scope, workspace_id, library_id, request)?;
     let origin = repair.authorize(request.sequence_attempt).await?;
@@ -265,7 +254,7 @@ async fn grounded_answer(context: ToolCallContext<'_>, arguments: &Value) -> Mcp
         context.surface_kind,
         attempt,
     );
-    let McpToolCallOutput { result, meta } =
+    let McpToolCallOutput { result, meta, .. } =
         crate::services::query::telemetry::with_grounded_attempt(
             attempt,
             execute_grounded_answer(context, request, required_scope.as_ref()),
@@ -274,7 +263,7 @@ async fn grounded_answer(context: ToolCallContext<'_>, arguments: &Value) -> Mcp
     observation.complete(!result.is_error);
     let allow_follow_up = required_scope.is_none() || meta.is_some();
     let result = apply_grounded_answer_sequence_budget(result, attempt, allow_follow_up);
-    McpToolCallOutput { result, meta }
+    McpToolCallOutput { meta, ..result.into() }
 }
 
 async fn execute_grounded_answer(
@@ -392,7 +381,7 @@ async fn execute_grounded_answer(
     } else {
         None
     };
-    McpToolCallOutput { result, meta }
+    McpToolCallOutput { meta, ..result.into() }
 }
 
 fn apply_grounded_answer_sequence_budget(
@@ -506,23 +495,14 @@ fn grounded_answer_result(
     let query_language = query_ir.language;
     let execution_detail = crate::interfaces::http::query::map_turn_execution_response(outcome);
 
-    let mut result = grounded_answer_tool_result_with_profile_and_completion(
+    grounded_answer_tool_result_with_profile_and_completion(
         &answer_text,
         &execution_detail,
         response_profile,
         compact_reference_limit,
         &completion,
-    );
-    attach_grounded_answer_query_language(&mut result, query_language);
-    result
-}
-
-fn attach_grounded_answer_query_language(result: &mut McpToolResult, language: QueryLanguage) {
-    let previous_content = result.structured_content.clone();
-    if let Some(structured_content) = result.structured_content.as_object_mut() {
-        structured_content.insert("queryLanguage".to_string(), json!(language));
-    }
-    resync_tool_result_text(result, &previous_content);
+        query_language,
+    )
 }
 
 async fn enforce_transient_conversation_retention(

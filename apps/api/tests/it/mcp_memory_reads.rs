@@ -12,6 +12,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -62,26 +63,11 @@ fn knowledge_document_command(
     }
 }
 
-struct KnowledgeRevisionSeed<'a> {
-    workspace_id: Uuid,
-    library_id: Uuid,
-    document_id: Uuid,
-    revision_id: Uuid,
-    external_key: &'a str,
-    status: &'a str,
-    extracted_text: Option<&'a str>,
-}
-
-fn knowledge_revision_command(seed: KnowledgeRevisionSeed<'_>) -> CreateKnowledgeRevisionCommand {
-    let KnowledgeRevisionSeed {
-        workspace_id,
-        library_id,
-        document_id,
-        revision_id,
-        external_key,
-        status,
-        extracted_text,
-    } = seed;
+fn knowledge_revision_command(
+    revision: &content_revision_repository::ContentRevisionRow,
+    status: &str,
+    extracted_text: Option<&str>,
+) -> CreateKnowledgeRevisionCommand {
     let has_readable_text = extracted_text.is_some();
     let text_state = if has_readable_text {
         "text_readable"
@@ -91,24 +77,24 @@ fn knowledge_revision_command(seed: KnowledgeRevisionSeed<'_>) -> CreateKnowledg
         "extracting_text"
     };
     CreateKnowledgeRevisionCommand {
-        revision_id,
-        document_id,
-        workspace_id,
-        library_id,
-        title: Some(external_key.to_string()),
-        source_uri: Some(format!("{external_key}.txt")),
-        mime_type: "text/plain".to_string(),
-        checksum: format!("sha256:{}", "7".repeat(64)),
-        byte_size: i64::try_from(extracted_text.unwrap_or_default().len()).unwrap_or(i64::MAX),
+        revision_id: revision.id,
+        document_id: revision.document_id,
+        workspace_id: revision.workspace_id,
+        library_id: revision.library_id,
+        title: revision.title.clone(),
+        source_uri: revision.source_uri.clone(),
+        mime_type: revision.mime_type.clone(),
+        checksum: revision.checksum.clone(),
+        byte_size: revision.byte_size,
         normalized_text: extracted_text.map(ToString::to_string),
-        text_checksum: extracted_text.map(|_| "sha256:mcp-read-text".to_string()),
+        text_checksum: extracted_text.map(crate::content_lifecycle_support::fixture_checksum),
         text_state: text_state.to_string(),
         text_readable_at: has_readable_text.then(Utc::now),
-        revision_number: 1,
+        revision_number: i64::from(revision.revision_number),
         revision_state: "active".to_string(),
-        revision_kind: "upload".to_string(),
-        storage_ref: None,
-        document_hint: None,
+        revision_kind: revision.content_source_kind.clone(),
+        storage_ref: revision.storage_key.clone(),
+        document_hint: revision.document_hint.clone(),
         vector_state: "accepted".to_string(),
         vector_ready_at: None,
         graph_state: "accepted".to_string(),
@@ -130,9 +116,7 @@ fn assert_full_readable_response(
     assert_eq!(structured["readabilityState"], json!("readable"));
     assert_eq!(
         structured["statusReason"],
-        json!(
-            "document text is readable, but structured preparation and graph extraction are still processing"
-        )
+        json!("document text is readable, but vector search is unavailable")
     );
     assert_eq!(structured["content"], json!(content));
     assert_eq!(structured["totalContentLength"], json!(content.chars().count()));
@@ -285,8 +269,27 @@ impl McpReadFixture {
         status: &str,
         extracted_text: Option<&str>,
         mime_type: &str,
-        storage_ref: Option<&str>,
+        original: Option<&[u8]>,
     ) -> anyhow::Result<(Uuid, Uuid)> {
+        let bytes = original.unwrap_or_else(|| extracted_text.unwrap_or_default().as_bytes());
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let byte_size = i64::try_from(bytes.len())?;
+        let storage_key = if let Some(source) = original {
+            Some(
+                self.state
+                    .content_storage
+                    .persist_revision_source(
+                        self.workspace_id,
+                        self.library_id,
+                        external_key,
+                        &checksum,
+                        source,
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
         let document = content_document_repository::create_document(
             &self.state.persistence.postgres,
             &content_document_repository::NewContentDocument {
@@ -312,15 +315,14 @@ impl McpReadFixture {
                 revision_number: 1,
                 parent_revision_id: None,
                 content_source_kind: "upload",
-                checksum: &format!("sha256:{}", "7".repeat(64)),
+                checksum: &checksum,
                 mime_type,
-                byte_size: i64::try_from(extracted_text.unwrap_or_default().len())
-                    .unwrap_or(i64::MAX),
+                byte_size,
                 title: Some(external_key),
                 language_code: None,
                 source_uri: Some(&format!("{external_key}.txt")),
                 document_hint: None,
-                storage_key: storage_ref,
+                storage_key: storage_key.as_deref(),
                 created_by_principal_id: None,
             },
             &format!("{external_key}.txt"),
@@ -336,10 +338,6 @@ impl McpReadFixture {
         )
         .await?;
 
-        // `read_document` resolves the document through `document_store`, i.e.
-        // the knowledge plane. This fixture only ever wrote content-plane rows
-        // and discarded the three arguments below, so every read answered
-        // "document not found".
         self.state
             .application_services
             .knowledge
@@ -359,23 +357,7 @@ impl McpReadFixture {
             .knowledge
             .write_revision(
                 &self.state,
-                // Text becomes readable the moment extraction succeeds, even
-                // when a later stage is still running or has failed — that
-                // independence is what several tests here exist to pin down.
-                {
-                    let mut command = knowledge_revision_command(KnowledgeRevisionSeed {
-                        workspace_id: self.workspace_id,
-                        library_id: self.library_id,
-                        document_id: document.id,
-                        revision_id: revision.id,
-                        external_key,
-                        status,
-                        extracted_text,
-                    });
-                    command.mime_type = mime_type.to_string();
-                    command.storage_ref = storage_ref.map(ToString::to_string);
-                    command
-                },
+                knowledge_revision_command(&revision, status, extracted_text),
             )
             .await
             .with_context(|| format!("failed to write knowledge revision for {external_key}"))?;

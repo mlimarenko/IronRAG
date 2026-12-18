@@ -218,7 +218,7 @@ fn assemble_bounded_context_keeps_late_structured_source_context_literals() {
 fn build_answer_prompt_prioritizes_library_context() {
     let prompt = build_answer_prompt(
         "What documents mention IronRAG?",
-        "Library summary\n- Documents in library: 12\n\nRecent documents\n- 2026-03-30T22:15:00Z — spec.md (text/markdown; pipeline ready; graph ready)",
+        "Library summary\n- Documents in library: 12",
         None,
         None,
     );
@@ -302,21 +302,72 @@ Trailing note";
 }
 
 #[test]
+fn focused_excerpt_keeps_the_matching_line_when_neighbors_overflow() {
+    let target = "status: shipped";
+    let content = format!("{}\n{target}\nnext", "я".repeat(90));
+    let excerpt = focused_excerpt_for(&content, &["shipped".into()], 32);
+    assert!(excerpt.contains(target), "{excerpt}");
+    assert!(excerpt.trim_end_matches("...").chars().count() <= 32);
+}
+
+#[test]
+fn focused_excerpt_keeps_a_late_keyword_in_its_original_spelling() {
+    let content = format!("{} 🚂Станция: Нижняя {}", "İ".repeat(80), "ю".repeat(80));
+    let excerpt = focused_excerpt_for(&content, &["станция".into()], 28);
+    assert!(excerpt.contains("Станция"), "{excerpt}");
+    let source = excerpt.trim_end_matches("...");
+    assert!(content.contains(source));
+    assert!(source.chars().count() <= 28);
+}
+
+#[test]
+fn focused_excerpt_prefers_a_complete_name_over_a_prefix() {
+    for boundary in [" ", "\n"] {
+        let content =
+            format!("max_capacity_old = 0; {}{boundary}max_capacity = 14", "…".repeat(90));
+        let excerpt = focused_excerpt_for(&content, &["max_capacity".into()], 32);
+        assert!(excerpt.contains("max_capacity = 14"), "{excerpt}");
+    }
+}
+
+#[test]
+fn focused_excerpt_spends_a_small_budget_on_a_match_that_fits() {
+    for word in ["сум", "İİİ"] {
+        let terms = ["version_number".into(), word.to_lowercase()];
+        for text in [
+            format!("version_number\n{word}"),
+            format!("version_number {word}"),
+            format!("{word} version_number"),
+        ] {
+            assert_eq!(focused_excerpt_for(&text, &terms, 0), "");
+            assert_eq!(focused_excerpt_for(&text, &terms, 3).trim_end_matches("..."), word);
+        }
+    }
+}
+
+#[test]
+fn focused_excerpt_keeps_only_whole_literals_at_both_edges() {
+    let text = "https://example.test/left/data GET /v1/status /profiles/archive";
+    let window = super::super::chunk_support::focused_window(text, &["status".into()], 32);
+    assert_eq!(window.literal_source(), "GET /v1/status");
+    assert!(window.display().ends_with("..."));
+
+    let fallback = focused_excerpt_for("  first\nsecond ", &["absent".into()], 6);
+    assert_eq!(fallback, "first\n...");
+}
+
+#[test]
 fn assemble_answer_context_excludes_volatile_ingest_metadata_for_mcp_ui_parity() {
     // Constitution §16 — direct MCP `grounded_answer` calls and UI-agent
     // `grounded_answer` tool calls must share the same deterministic
     // prompt for the same query and evidence. Live ingest metadata
     // (recent uploads, pipeline_state churn, mutating preview excerpts)
     // MUST NOT enter this prompt — it would drift between back-to-back
-    // tool calls during active ingestion. Diagnostic recent-documents
-    // data is still surfaced to the UI via
-    // `RuntimeStructuredQueryLibrarySummary`, but it never reaches the
-    // LLM answer step.
+    // tool calls during active ingestion. The prompt contains only the
+    // stable library summary and retrieved evidence.
     let summary = RuntimeQueryLibrarySummary {
         document_count: 12,
         graph_ready_count: 8,
-        processing_count: 3,
-        failed_count: 1,
         graph_status: "partial",
     };
     let retrieved_documents = vec![RuntimeRetrievedDocumentBrief {
@@ -331,15 +382,6 @@ fn assemble_answer_context_excludes_volatile_ingest_metadata_for_mcp_ui_parity()
         "Context\n[document] spec.md: IronRAG",
         false,
     );
-    let churned_summary =
-        RuntimeQueryLibrarySummary { processing_count: 0, failed_count: 9, ..summary.clone() };
-    let context_after_queue_churn = assemble_answer_context(
-        &churned_summary,
-        &retrieved_documents,
-        Some("Exact technical literals\n- URLs: `http://demo.local:8080/wsdl`"),
-        "Context\n[document] spec.md: IronRAG",
-        false,
-    );
 
     assert!(context.contains("Context\n[document] spec.md: IronRAG"));
     assert!(context.contains("Library summary\n- Documents in library: 12"));
@@ -349,10 +391,6 @@ fn assemble_answer_context_excludes_volatile_ingest_metadata_for_mcp_ui_parity()
     assert!(context.contains("- Graph coverage status: partial"));
     assert!(context.contains("Retrieved document briefs"));
     assert!(context.contains("Exact technical literals\n- URLs: `http://demo.local:8080/wsdl`"));
-    assert_eq!(
-        context, context_after_queue_churn,
-        "queue/attempt churn must not alter the deterministic answer prompt",
-    );
     // Anti-regression: the answer prompt must NOT inject the live
     // recent-uploads block, which is the primary MCP-UI parity
     // violator under active ingestion.
@@ -365,8 +403,6 @@ fn assemble_answer_context_can_prioritize_graph_context_before_document_briefs()
     let summary = RuntimeQueryLibrarySummary {
         document_count: 12,
         graph_ready_count: 8,
-        processing_count: 0,
-        failed_count: 0,
         graph_status: "current",
     };
     let retrieved_documents = vec![RuntimeRetrievedDocumentBrief {

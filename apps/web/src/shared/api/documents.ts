@@ -255,13 +255,12 @@ export const documentsApi = {
    * backend executes a second unbounded `COUNT(*)` when it is set and
    * can be omitted when a caller only needs to walk the cursor chain.
    */
-  list: (params: DocumentListParams): Promise<DocumentListPageResponse> => {
-    const query = documentListQuery(params)
-
-    return Content.listContentDocuments({ path: { libraryId: params.libraryId }, query }).then(
-      (result): DocumentListPageResponse => unwrap(result),
-    )
-  },
+  list: (params: DocumentListParams, signal?: AbortSignal): Promise<DocumentListPageResponse> =>
+    Content.listContentDocuments({
+      path: { libraryId: params.libraryId },
+      query: documentListQuery(params),
+      ...(signal ? { signal } : {}),
+    }).then((result): DocumentListPageResponse => unwrap(result)),
   /**
    * Distinct values of one grid column, keyset-paginated on the canonical
    * value. The server self-excludes the column's own filter and applies every
@@ -295,8 +294,11 @@ export const documentsApi = {
       })
       .then((result) => unwrap(result))
   },
-  delete: (documentId: string) =>
-    Content.deleteContentDocument({ path: { documentId } }).then((result) => {
+  delete: (documentId: string, idempotencyKey: string) =>
+    Content.deleteContentDocument({
+      path: { documentId },
+      headers: { 'Idempotency-Key': idempotencyKey },
+    }).then((result) => {
       unwrap(result)
     }),
   updateDocumentHint: async (
@@ -375,8 +377,13 @@ export const documentsApi = {
         documentHint: revision.document_hint ?? null,
       },
     }).then((result): CreateContentRevisionResponse => unwrap(result)),
-  replace: (documentId: string, file: File): Promise<CreateContentRevisionResponse> => {
+  replace: (
+    documentId: string,
+    file: File,
+    idempotencyKey: string,
+  ): Promise<CreateContentRevisionResponse> => {
     const body = new FormData()
+    body.append('idempotency_key', idempotencyKey)
     body.append('file', file, file.name)
 
     return generatedClient

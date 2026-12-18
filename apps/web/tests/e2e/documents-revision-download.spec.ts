@@ -180,23 +180,62 @@ test('each revision row control is keyboard reachable and activatable with a dis
   await issues.assertClean()
 })
 
-test('shows the localized fallback message for an unavailable revision, never raw backend text', async ({
-  page,
-}) => {
-  // The mocked 404 is an intentional /v1/ error response, so this test does
-  // not call `issues.assertClean()` — that helper treats every /v1/ >=400
-  // response as a hard failure, which is exactly what this scenario needs to
-  // trigger.
-  await openRevisionsTab(page, true)
+for (const theme of ['light', 'dark'] as const) {
+  for (const width of [1440, 320]) {
+    test(`shows the localized revision download error beside the revision and recovers on manual retry in ${theme} at ${width}px`, async ({
+      page,
+    }) => {
+      // The mocked 404 is an intentional /v1/ error response, so this test does
+      // not call `issues.assertClean()` — that helper treats every /v1/ >=400
+      // response as a hard failure, which is exactly what this scenario needs
+      // to trigger.
+      await page.setViewportSize({ width, height: width === 320 ? 812 : 900 })
+      await page.addInitScript((value) => {
+        localStorage.setItem('ironrag.v1.locale', 'en')
+        localStorage.setItem('ironrag.v1.theme', JSON.stringify(value))
+      }, theme)
+      await openRevisionsTab(page, true)
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
 
-  const unavailableButton = page.getByRole('button', { name: 'Download revision 2' })
-  await expect(unavailableButton).toBeVisible()
-  await unavailableButton.click()
+      const revisionButton = page.getByRole('button', { name: 'Download revision 2' })
+      const row = page.locator('.revision-list > div').filter({ has: revisionButton })
+      await expect(revisionButton).toBeVisible()
+      await revisionButton.click()
 
-  const toast = page.locator('[data-sonner-toast]')
-  await expect(toast).toContainText('Failed to download this revision', { timeout: 10_000 })
-  await expect(toast).not.toContainText('CANARY-RAW-BACKEND-DETAIL-DO-NOT-DISPLAY')
-})
+      const alert = row.locator('[role="alert"]')
+      await expect(alert).toHaveText(
+        'Could not download the file. Check access to the document, then try again.',
+      )
+      await expect(alert).not.toContainText('CANARY-RAW-BACKEND-DETAIL-DO-NOT-DISPLAY')
+      expect(
+        await alert.evaluate((element) => element.parentElement?.matches('.revision-list > div')),
+      ).toBe(true)
+      const alertId = await alert.getAttribute('id')
+      expect(alertId).toBe(`revision-download-error-${REVISION_2_ID}`)
+      await expect(revisionButton).toHaveAttribute('aria-describedby', alertId!)
+      const [rowBox, alertBox] = await Promise.all([row.boundingBox(), alert.boundingBox()])
+      expect(rowBox).not.toBeNull()
+      expect(alertBox).not.toBeNull()
+      expect(alertBox!.width).toBeGreaterThanOrEqual(rowBox!.width - 1)
+      expect(alertBox!.x).toBeGreaterThanOrEqual(0)
+      expect(alertBox!.x + alertBox!.width).toBeLessThanOrEqual(width + 1)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+        width,
+      )
+
+      // Recover through the same manual action after repairing the mock fixture.
+      await page.evaluate(() => {
+        const documents = window.__IRONRAG_E2E_MOCKS__?.documents
+        if (documents) delete documents.unavailableRevisionId
+      })
+      const download = await triggerDownload(page, () => revisionButton.click())
+      expect(download.filename).toBe('handbook (v2).txt')
+      expect(download.text).toBe(CURRENT_BODY)
+      await expect(alert).toHaveCount(0)
+      await expect(revisionButton).not.toHaveAttribute('aria-describedby', /.+/)
+    })
+  }
+}
 
 test('captures the revisions list at desktop and a constrained viewport', async ({ page }) => {
   const issues = watchBrowserIssues(page)

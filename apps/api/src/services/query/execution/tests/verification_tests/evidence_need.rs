@@ -231,6 +231,25 @@ fn completion_and_current_state_dated_chunks_require_semantic_confirmation() {
 }
 
 #[test]
+fn utc_record_header_does_not_add_a_second_date_to_a_local_timestamp() {
+    let mut chunk = runtime_chunk(
+        "[unit_ordinal=0 occurred_at=2026-03-07T19:00:00Z] fields: timestamp=2026-03-08T00:00:00+05:00; event=Start",
+    );
+    chunk.chunk_kind = Some("source_unit".into());
+    let ambiguous = |chunk: &RuntimeMatchedChunk| {
+        verification_with_evidence_need(EvidenceNeed::Date, "Start", std::slice::from_ref(chunk))
+            .warnings
+            .iter()
+            .any(|w| w.code == "evidence_temporal_ambiguity")
+    };
+    assert!(!ambiguous(&chunk));
+    chunk.source_text.push_str("; deadline=2026-03-09");
+    assert!(ambiguous(&chunk));
+    chunk.source_text = "[unit_ordinal=0 occurred_at=2026-03-07T19:00:00Z] fields: timestamp=2026-03-08T00:00:01+05:00".into();
+    assert!(ambiguous(&chunk));
+}
+
+#[test]
 fn two_distinct_dates_in_one_document_report_temporal_ambiguity() {
     let document_id = Uuid::now_v7();
     let chunks = vec![

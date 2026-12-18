@@ -48,7 +48,7 @@ pub(super) async fn augment_with_source_coverage_chunks(
     let started = std::time::Instant::now();
     let mut seen_chunk_ids = chunks.iter().map(|chunk| chunk.chunk_id).collect::<HashSet<_>>();
     let mut coverage_rank = 0_usize;
-    let coverage_rows_by_revision = load_source_coverage_rows_by_revision(
+    let mut coverage_rows_by_revision = load_source_coverage_rows_by_revision(
         inputs.state,
         &coverage_plan,
         inputs.document_index,
@@ -58,7 +58,7 @@ pub(super) async fn augment_with_source_coverage_chunks(
     for (document_id, chunk_limit) in coverage_plan {
         append_source_coverage_document(
             &inputs,
-            &coverage_rows_by_revision,
+            &mut coverage_rows_by_revision,
             document_id,
             chunk_limit,
             SourceCoverageAppendTargets {
@@ -108,7 +108,7 @@ fn log_source_coverage_augmented(
 
 fn append_source_coverage_document(
     inputs: &SourceCoverageInputs<'_>,
-    coverage_rows_by_revision: &HashMap<Uuid, Vec<KnowledgeChunkRow>>,
+    coverage_rows_by_revision: &mut HashMap<Uuid, Vec<KnowledgeChunkRow>>,
     document_id: Uuid,
     chunk_limit: usize,
     targets: SourceCoverageAppendTargets<'_>,
@@ -119,11 +119,11 @@ fn append_source_coverage_document(
     let Some(revision_id) = current_document_revision_id(document) else {
         return;
     };
-    let Some(rows) = coverage_rows_by_revision.get(&revision_id) else {
+    let Some(rows) = coverage_rows_by_revision.remove(&revision_id) else {
         return;
     };
     append_source_coverage_chunks(
-        select_source_coverage_chunk_rows(rows.clone(), chunk_limit, inputs.plan_keywords),
+        select_source_coverage_chunk_rows(rows, chunk_limit, inputs.plan_keywords, inputs.query_ir),
         inputs.document_index,
         inputs.plan_keywords,
         targets.seen_chunk_ids,
@@ -215,7 +215,7 @@ async fn load_source_coverage_rows_by_revision(
             revision_ids.push(revision_id);
         }
     }
-    let focused_by_revision =
+    let mut focused_by_revision =
         load_source_coverage_matching_terms(state, &revision_ids, plan_keywords).await?;
 
     let mut rows_by_revision = HashMap::new();
@@ -238,8 +238,8 @@ async fn load_source_coverage_rows_by_revision(
                 format!("failed to load source coverage tail for revision {revision_id}")
             })?;
         extend_unique_source_coverage_rows(&mut rows, tail_rows);
-        if let Some(focused_rows) = focused_by_revision.get(&revision_id) {
-            extend_unique_source_coverage_rows(&mut rows, focused_rows.clone());
+        if let Some(focused_rows) = focused_by_revision.remove(&revision_id) {
+            extend_unique_source_coverage_rows(&mut rows, focused_rows);
         }
         rows_by_revision.insert(revision_id, rows);
     }
@@ -395,7 +395,13 @@ pub(super) fn select_source_coverage_chunk_rows(
     mut rows: Vec<KnowledgeChunkRow>,
     limit: usize,
     plan_keywords: &[String],
+    query_ir: &QueryIR,
 ) -> Vec<KnowledgeChunkRow> {
+    if let Some((start, end)) = query_ir.resolved_event_window() {
+        rows.retain(|row| {
+            super::super::chunk_support::row_matches_temporal_bounds(row, start, end)
+        });
+    }
     if rows.len() <= limit {
         return rows;
     }
@@ -405,7 +411,11 @@ pub(super) fn select_source_coverage_chunk_rows(
 
     let mut selected = source_coverage_anchor_indices(&rows, limit, plan_keywords);
     fill_source_coverage_indices(&mut selected, rows.len(), limit);
-    selected.into_iter().take(limit).filter_map(|index| rows.get(index).cloned()).collect()
+    rows.into_iter()
+        .enumerate()
+        .filter_map(|(index, row)| selected.contains(&index).then_some(row))
+        .take(limit)
+        .collect()
 }
 
 fn source_coverage_anchor_indices(
@@ -470,9 +480,8 @@ fn source_coverage_focus_row_score(row: &KnowledgeChunkRow, plan_keywords: &[Str
         return 0;
     }
     let haystack = format!("{}\n{}", row.content_text, row.normalized_text).to_lowercase();
-    let technical_score = technical_chunk_selection_score(&haystack, plan_keywords, false)
-        .try_into()
-        .unwrap_or(0_usize);
+    let technical_score =
+        technical_chunk_selection_score(&haystack, plan_keywords).try_into().unwrap_or(0_usize);
     technical_score
         + plan_keywords
             .iter()

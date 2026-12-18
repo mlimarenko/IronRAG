@@ -29,7 +29,7 @@ use ironrag_backend::{
 // rather than derived because a bootstrap that silently seeds fewer rows than
 // the release intended is exactly the state this test exists to catch.
 const SEEDED_PROVIDER_COUNT: i64 = 12;
-const SEEDED_MODEL_COUNT: i64 = 76;
+const SEEDED_MODEL_COUNT: i64 = 80;
 
 struct BootstrapStackFixture {
     state: AppState,
@@ -99,8 +99,7 @@ async fn fresh_startup_bootstraps_postgres_catalog_and_knowledge_plane() -> Resu
         // The seed retires its own rows that the manifest no longer lists by
         // marking them deprecated. A fresh database has none, so a deprecated
         // row here would mean the retirement step hit a row the manifest still
-        // carries. Manifest rows keep their declared state (`jev-latest` ships
-        // as `preview`).
+        // carries. Manifest rows keep their declared state.
         let deprecated_models = sqlx::query_scalar::<_, i64>(
             "select count(*)::bigint from ai_model_catalog where lifecycle_state = 'deprecated'",
         )
@@ -135,6 +134,20 @@ async fn fresh_startup_bootstraps_postgres_catalog_and_knowledge_plane() -> Resu
             vec!["RUB".to_string(), "USD".to_string()],
             "each router row must carry the currency its listing quotes"
         );
+        let flash_rows = sqlx::query_scalar::<_, i64>(
+            "select count(*)::bigint
+             from ai_model_catalog model
+             join ai_provider_catalog provider on provider.id = model.provider_catalog_id
+             where model.model_name = 'deepseek/deepseek-v4.1-flash-1214'
+               and model.lifecycle_state = 'active'
+               and ((provider.provider_kind = 'openrouter' and model.currency_code = 'USD'
+                     and model.input_price_per_1m = 0.1 and model.output_price_per_1m = 0.4)
+                 or (provider.provider_kind = 'routerai' and model.currency_code = 'RUB'
+                     and model.input_price_per_1m = 2.73486377 and model.output_price_per_1m = 68.3715942))",
+        )
+        .fetch_one(&fixture.state.persistence.postgres)
+        .await?;
+        assert_eq!(flash_rows, 2, "both routers must seed the current Flash revision and rates");
         // Pricing lives on the model row; the bootstrap default models must
         // carry real vendor rates so a fresh stack never reports paid usage
         // as costless.
@@ -143,7 +156,7 @@ async fn fresh_startup_bootstraps_postgres_catalog_and_knowledge_plane() -> Resu
              from ai_model_catalog model
              join ai_provider_catalog provider on provider.id = model.provider_catalog_id
              where provider.provider_kind = 'openai'
-               and model.model_name in ('gpt-5.4-nano', 'gpt-5.6-luna', 'text-embedding-3-large')
+               and model.model_name in ('gpt-5.4-nano', 'gpt-6-luna', 'text-embedding-3-large')
                and model.input_price_per_1m > 0",
         )
         .fetch_one(&fixture.state.persistence.postgres)

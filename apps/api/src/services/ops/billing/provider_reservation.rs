@@ -32,7 +32,7 @@ pub(crate) struct ProviderCallReservation {
 
 enum ProviderCallRecovery {
     PreResponse { terminal_state: &'static str },
-    ResponseObserved { usage_json: serde_json::Value },
+    ResponseObserved { provider_call_id: Uuid, usage_json: serde_json::Value },
 }
 
 pub(crate) type QueryProviderCallCompletionTask = tokio::task::JoinHandle<Result<(), ApiError>>;
@@ -328,9 +328,10 @@ impl ProviderCallReservation {
     ) -> Result<Self, ApiError> {
         let (expected_binding_purpose, call_kind) = ingest_call_kind(binding)?;
         Self::validate_binding(binding, expected_binding_purpose, workspace_id, library_id)?;
-        // An unknown attempt must be refused before any dispatch, as the
-        // reservation insert used to prove. The admission owner would otherwise
-        // report an attribution refusal instead of the native not-found.
+        #[cfg(feature = "test-support")]
+        if crate::shared::cancellation::IngestVectorFault::Reserve.take(attempt_id) {
+            return Err(ApiError::internal_with_log(sqlx::Error::PoolTimedOut, "internal"));
+        }
         let attempt = crate::infra::repositories::ingest_repository::get_ingest_attempt_by_id(
             &state.persistence.postgres,
             attempt_id,
@@ -419,31 +420,10 @@ impl ProviderCallReservation {
         &mut self,
         usage_json: &serde_json::Value,
     ) -> Result<(), ApiError> {
-        let Some(provider_call_id) = self.scope.current_send_id() else {
-            // No physical send was admitted, so there is no row to settle.
-            self.recovery = None;
+        if self.recovery.is_none() || self.scope.current_send_id().is_none() {
             return Ok(());
-        };
-        let capture_usage = match self.recovery.as_ref() {
-            None => return Ok(()),
-            Some(ProviderCallRecovery::ResponseObserved { usage_json: observed_usage })
-                if observed_usage != usage_json =>
-            {
-                return Err(ApiError::Conflict(format!(
-                    "provider call {provider_call_id} cannot be completed with two different usage payloads"
-                )));
-            }
-            Some(ProviderCallRecovery::PreResponse { .. }) => true,
-            Some(ProviderCallRecovery::ResponseObserved { .. }) => false,
-        };
-        if capture_usage {
-            // Own the exact response usage before the first fallible
-            // completion attempt. From this point onward, cancellation or a
-            // transient database failure must retry completion and may never
-            // downgrade the paid response to a no-usage failure.
-            self.recovery =
-                Some(ProviderCallRecovery::ResponseObserved { usage_json: usage_json.clone() });
         }
+        let provider_call_id = self.observe_response_usage(usage_json)?;
         self.state
             .application_services
             .billing
@@ -454,6 +434,62 @@ impl ProviderCallReservation {
             )
             .await?;
         self.recovery = None;
+        Ok(())
+    }
+
+    /// Pin the physical send that returned the response before the first await.
+    /// A transport retry has a different row from the logical call's first send.
+    pub(crate) fn observe_response_usage(
+        &mut self,
+        usage_json: &serde_json::Value,
+    ) -> Result<Uuid, ApiError> {
+        let provider_call_id = self.scope.current_send_id().ok_or_else(|| {
+            ApiError::Conflict("provider response has no admitted send".to_string())
+        })?;
+        match self.recovery.as_ref() {
+            None => {
+                return Err(ApiError::Conflict(format!(
+                    "provider call {provider_call_id} was already settled"
+                )));
+            }
+            Some(ProviderCallRecovery::ResponseObserved {
+                provider_call_id: id,
+                usage_json: observed,
+            }) if *id != provider_call_id || observed != usage_json => {
+                return Err(ApiError::Conflict(format!(
+                    "provider call {provider_call_id} cannot be completed with two different usage payloads"
+                )));
+            }
+            Some(ProviderCallRecovery::ResponseObserved { .. }) => {}
+            Some(ProviderCallRecovery::PreResponse { .. }) => {
+                self.recovery = Some(ProviderCallRecovery::ResponseObserved {
+                    provider_call_id,
+                    usage_json: usage_json.clone(),
+                });
+            }
+        }
+        Ok(provider_call_id)
+    }
+
+    pub(crate) async fn commit_with_result(
+        &mut self,
+        transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), ApiError> {
+        let Some(ProviderCallRecovery::ResponseObserved { provider_call_id, usage_json }) =
+            self.recovery.as_ref()
+        else {
+            return Err(ApiError::Conflict("no provider response to commit".to_string()));
+        };
+        let billing = &self.state.application_services.billing;
+        let call = billing
+            .commit_provider_call_completion(transaction, *provider_call_id, usage_json)
+            .await?;
+        #[cfg(feature = "test-support")]
+        if crate::infra::repositories::billing_repository::take_lost_commit_ack(*provider_call_id) {
+            return Err(ApiError::Conflict("synthetic lost result commit acknowledgement".into()));
+        }
+        self.recovery = None;
+        billing.defer_completed_provider_call_rollup(&self.state, call);
         Ok(())
     }
 
@@ -497,7 +533,7 @@ impl Drop for ProviderCallReservation {
             return;
         };
         let terminal_state = match recovery {
-            ProviderCallRecovery::ResponseObserved { usage_json } => {
+            ProviderCallRecovery::ResponseObserved { provider_call_id, usage_json } => {
                 spawn_known_usage_completion_reconciliation(
                     &self.state,
                     provider_call_id,

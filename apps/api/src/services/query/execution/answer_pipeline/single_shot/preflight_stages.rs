@@ -4,7 +4,8 @@ use super::super::coverage::{
 };
 use super::super::evidence_reproduction::answer_reproduces_evidence;
 use super::super::literal_coverage::{
-    answer_generation_question, answer_needs_literal_revision, requires_no_evidence_candidate,
+    answer_generation_question, answer_needs_literal_revision, is_fenced_language_hint,
+    requires_no_evidence_candidate,
 };
 use super::super::literal_revision::{
     LiteralRevisionAttempt, LiteralRevisionPath, revise_answer_literals_if_needed,
@@ -13,7 +14,7 @@ use super::super::output_boundary::{enforce_hard_output_boundary, preflight_grap
 use super::super::preflight::{PreflightAnswerCandidate, persist_failed_answer_snapshot};
 use super::super::selected_answer::{SelectedAnswerContext, finish_selected_answer};
 use super::super::verification::verify_generated_answer;
-use super::super::{AnswerGenerationStage, RuntimeAnswerQueryResult};
+use super::super::{AnswerGenerationStage, AnswerVerificationStage, RuntimeAnswerQueryResult};
 use super::logging::{
     log_preflight_single_shot_accepted, log_preflight_single_shot_canonical_attempt,
     log_preflight_single_shot_done, log_preflight_single_shot_error,
@@ -160,13 +161,15 @@ async fn finish_preflight_single_shot(
         persist_failed_answer_snapshot(state, answer.snapshot_context).await;
         return Err(error);
     }
-    if single_shot_answer_is_acceptable(
-        &verification_stage.generation.answer,
-        &verification_stage,
-        prepared.structured.retrieved_documents.len(),
-        &prepared.query_ir,
-        &preflight.prompt_context,
-    ) {
+    if !has_formal_blocker(&verification_stage.verification)
+        && single_shot_answer_is_acceptable(
+            &verification_stage.generation.answer,
+            &verification_stage,
+            prepared.structured.retrieved_documents.len(),
+            &prepared.query_ir,
+            &preflight.prompt_context,
+        )
+    {
         log_preflight_single_shot_accepted(
             execution_id,
             verification_stage.verification.state,
@@ -239,6 +242,36 @@ async fn build_no_evidence_candidate(
     Ok(PreflightAnswerCandidate { verification_stage })
 }
 
+/// A second draft can lose the code fence around quoted fragments. Keep the
+/// original formatting only if the nonempty lines still agree byte for byte.
+fn lost_code_fence(previous: &str, current: &AnswerVerificationStage) -> bool {
+    if !current.verification.warnings.iter().any(|warning| warning.code == "intent_mismatch") {
+        return false;
+    }
+    let Some((hint, body)) = previous
+        .trim()
+        .strip_prefix("```")
+        .and_then(|block| block.strip_suffix("```"))
+        .and_then(|block| block.split_once('\n'))
+    else {
+        return false;
+    };
+    if !body.ends_with('\n')
+        || body.contains('`')
+        || (!hint.trim().is_empty() && !is_fenced_language_hint(hint.trim()))
+    {
+        return false;
+    }
+    let lines = body.lines().filter(|line| !line.is_empty());
+    if !lines.clone().eq(current.generation.answer.lines().filter(|line| !line.is_empty())) {
+        return false;
+    }
+    current.generation.primary_answer_chunks.iter().any(|chunk| {
+        let mut source = chunk.source_text.lines();
+        lines.clone().all(|line| source.any(|candidate| candidate == line))
+    })
+}
+
 async fn select_preflight_candidate(
     execution_id: uuid::Uuid,
     question: &str,
@@ -249,8 +282,9 @@ async fn select_preflight_candidate(
         return Ok(candidate);
     };
     let previous = previous.verification_stage.generation;
-    if !answer_needs_literal_revision(&candidate.verification_stage)
-        || previous.answer == candidate.verification_stage.generation.answer
+    let current = &candidate.verification_stage;
+    if previous.answer == current.generation.answer
+        || !(answer_needs_literal_revision(current) || lost_code_fence(&previous.answer, current))
         || answer_reproduces_evidence(&previous.answer, &previous.prompt_context)
     {
         return Ok(candidate);
@@ -269,14 +303,175 @@ async fn select_preflight_candidate(
     tracing::info!(
         %execution_id,
         stage = "answer.preflight_kept_earlier_draft",
-        "preflight introduced an unsupported literal; earlier draft cleared formal verification"
+        "earlier draft cleared formal verification against preflight evidence"
     );
     Ok(PreflightAnswerCandidate { verification_stage })
 }
 
-/// Finalizes the fixed-evidence answer: runs the preflight single-shot attempt,
-/// supplies the deterministic no-evidence candidate when nothing survived, then
-/// verifies and persists the winning candidate.
+#[derive(Debug)]
+enum FastPathReuseOutcome {
+    Accepted(Box<AnswerVerificationStage>),
+    NeedsLiteralRevision(Box<AnswerVerificationStage>),
+    NotReusable,
+}
+
+fn preflight_generation_from_fast_path(
+    answer: &PreflightAnswer<'_, '_>,
+    previous: &PreflightAnswerCandidate,
+) -> AnswerGenerationStage {
+    let prepared = answer.prepared;
+    let preflight = answer.preflight;
+    AnswerGenerationStage {
+        intent_profile: prepared.structured.intent_profile.clone(),
+        primary_answer_chunks: preflight.primary_answer_chunks.clone(),
+        authoritative_evidence: preflight.authoritative_evidence.clone(),
+        assistant_grounding: preflight_graph_grounding(prepared, &preflight.prompt_context),
+        answer: previous.verification_stage.generation.answer.clone(),
+        usage_json: previous.verification_stage.generation.usage_json.clone(),
+        prompt_context: preflight.prompt_context.clone(),
+        query_ir: prepared.query_ir.clone(),
+    }
+}
+
+async fn evaluate_fast_path_draft_against_preflight(
+    execution_id: uuid::Uuid,
+    effective_question: &str,
+    retrieved_document_count: usize,
+    previous_answer: &str,
+    generation: AnswerGenerationStage,
+) -> anyhow::Result<FastPathReuseOutcome> {
+    if previous_answer.trim().is_empty()
+        || answer_reproduces_evidence(previous_answer, &generation.prompt_context)
+    {
+        return Ok(FastPathReuseOutcome::NotReusable);
+    }
+    let query_ir = generation.query_ir.clone();
+    let prompt_context = generation.prompt_context.clone();
+    let reverified = verify_generated_answer(execution_id, effective_question, generation).await?;
+    if !has_formal_blocker(&reverified.verification)
+        && single_shot_answer_is_acceptable(
+            &reverified.generation.answer,
+            &reverified,
+            retrieved_document_count,
+            &query_ir,
+            &prompt_context,
+        )
+    {
+        return Ok(FastPathReuseOutcome::Accepted(Box::new(reverified)));
+    }
+    if answer_needs_literal_revision(&reverified) {
+        return Ok(FastPathReuseOutcome::NeedsLiteralRevision(Box::new(reverified)));
+    }
+    Ok(FastPathReuseOutcome::NotReusable)
+}
+
+async fn try_reuse_fast_path_candidate(
+    answer: &PreflightAnswer<'_, '_>,
+    previous: Option<&PreflightAnswerCandidate>,
+    provider_calls: &mut Vec<crate::agent_runtime::tasks::query_answer::QueryProviderCall>,
+) -> anyhow::Result<Option<RuntimeAnswerQueryResult>> {
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    if answer.preflight.prompt_context.trim().is_empty() {
+        return Ok(None);
+    }
+    let state = answer.request.state;
+    let execution_context = answer.request.execution_context;
+    let execution_id = execution_context.query_execution_id;
+    let retrieved_document_count = answer.prepared.structured.retrieved_documents.len();
+    let generation = preflight_generation_from_fast_path(answer, previous);
+    let reverified = match evaluate_fast_path_draft_against_preflight(
+        execution_id,
+        answer.request.effective_question,
+        retrieved_document_count,
+        &previous.verification_stage.generation.answer,
+        generation,
+    )
+    .await?
+    {
+        FastPathReuseOutcome::Accepted(stage) => *stage,
+        FastPathReuseOutcome::NeedsLiteralRevision(mut stage) => {
+            let mut revision_debug = Vec::new();
+            let revision_result = revise_answer_literals_if_needed(
+                LiteralRevisionAttempt {
+                    state,
+                    execution_context,
+                    revision_question: answer_generation_question(
+                        answer.request.effective_question,
+                        answer.request.user_question,
+                    ),
+                    verification_question: answer.request.effective_question,
+                    conversation_history: answer.request.conversation_history_messages,
+                    path: LiteralRevisionPath::AnswerPreflight,
+                },
+                &mut stage,
+                provider_calls,
+                &mut revision_debug,
+            )
+            .await;
+            if !revision_debug.is_empty() {
+                answer.snapshot_context.record_iterations(revision_debug)?;
+            }
+            if let Err(error) = revision_result {
+                persist_failed_answer_snapshot(state, answer.snapshot_context).await;
+                return Err(error);
+            }
+            if has_formal_blocker(&stage.verification)
+                || !single_shot_answer_is_acceptable(
+                    &stage.generation.answer,
+                    &stage,
+                    retrieved_document_count,
+                    &answer.prepared.query_ir,
+                    &answer.preflight.prompt_context,
+                )
+            {
+                return Ok(None);
+            }
+            *stage
+        }
+        FastPathReuseOutcome::NotReusable => return Ok(None),
+    };
+    if let Err(error) = super::refuse_over_budget_evidence(
+        execution_id,
+        "answer.preflight_reuse_evidence_limits",
+        &answer.preflight.primary_answer_chunks,
+        &answer.preflight.authoritative_evidence,
+        &reverified.generation.assistant_grounding,
+    ) {
+        return Err(error);
+    }
+    tracing::info!(
+        stage = "answer.preflight_reused_fast_path_draft",
+        %execution_id,
+        verify_state = ?reverified.verification.state,
+        "reused fast-path grounded answer after preflight verification without regeneration"
+    );
+    let selected = finish_selected_answer(
+        SelectedAnswerContext {
+            state,
+            execution: execution_context,
+            question: answer.request.effective_question,
+            conversation_history: answer.request.conversation_history_messages,
+            snapshot: answer.snapshot_context,
+            retrieval_degradations: &answer.prepared.structured.diagnostics.retrieval_degradations,
+            bounded_selection: answer
+                .preflight
+                .evidence_selection_bounded
+                .then_some(answer.preflight.evidence_selection_measurement),
+            candidate_relationships: &answer.prepared.structured.graph_relation_references,
+        },
+        reverified,
+        provider_calls,
+    )
+    .await?;
+    Ok(Some(selected))
+}
+
+/// Finalizes the fixed-evidence answer: reuses a verified fast-path candidate
+/// when possible, otherwise runs the preflight single-shot attempt, supplies the
+/// deterministic no-evidence candidate when nothing survived, then verifies and
+/// persists the winning candidate.
 pub(super) async fn finalize_preflight_answer(
     answer: &PreflightAnswer<'_, '_>,
     mut carry: PreflightCarry,
@@ -284,6 +479,12 @@ pub(super) async fn finalize_preflight_answer(
 ) -> anyhow::Result<RuntimeAnswerQueryResult> {
     let state = answer.request.state;
     let execution_id = answer.request.execution_context.query_execution_id;
+    if let Some(selected) =
+        Box::pin(try_reuse_fast_path_candidate(answer, carry.candidate.as_ref(), provider_calls))
+            .await?
+    {
+        return Ok(selected);
+    }
     match Box::pin(run_preflight_single_shot(answer, provider_calls)).await? {
         PreflightSingleShot::Accepted(result) => return Ok(*result),
         PreflightSingleShot::Candidate(candidate) => {

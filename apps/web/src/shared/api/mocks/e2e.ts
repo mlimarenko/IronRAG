@@ -8,6 +8,7 @@ import type {
   AdminLibraryFacetValue,
   AdminLibrarySearchHints,
   AsyncOperationDetailResponse,
+  BatchCancelResponse,
   BatchDocumentOperationAcceptedResponse,
   CatalogLibraryResponse,
   IngestQueueItemResponse,
@@ -25,6 +26,7 @@ import type {
   DocumentListPageResponse,
   DeploymentReadinessSnapshot,
   GetLibraryDashboardResponse,
+  KnowledgeEntityDetailResponse,
   LibraryCostSummary,
   ListQuerySessionsResponse,
   GetIamSessionResponse,
@@ -120,7 +122,8 @@ export type DocumentsMockConfig = {
   }
   textConflict?: { currentHint: string | null }
   reprocessFailure?: { status: number; body: Record<string, unknown> }
-  batchReprocess?: {
+  batchCancel?: BatchCancelResponse
+  batchOperation?: {
     accepted: BatchDocumentOperationAcceptedResponse
     operation: AsyncOperationDetailResponse
   }
@@ -152,6 +155,7 @@ export type AiMockConfig = {
 
 export type BrowserMockConfig = {
   graphNdjson?: string
+  graphEntity?: KnowledgeEntityDetailResponse
   libraries?: CatalogLibraryResponse[]
   /** Full authorized catalog when the shell should expose only a smaller sample. */
   catalogLibraries?: CatalogLibraryResponse[]
@@ -184,7 +188,7 @@ export type BrowserMockConfig = {
   webIngest?: { run: WebIngestRun; pages: WebDiscoveredPage[] }
   ai?: AiMockConfig
   queryConversations?: Record<string, AssistantHydratedConversation>
-  querySessionCreateUnavailable?: boolean
+  querySessionCreation?: 'unavailable' | AssistantSessionListItem
   querySessions?: AssistantSessionListItem[]
   queryTurn?:
     | {
@@ -373,7 +377,7 @@ function documentIdScopeError(query: URLSearchParams) {
 function createDocumentsHandlers(documents: DocumentsMockConfig | undefined): HttpHandler[] {
   if (!documents) return []
   const libraryId = documents.libraryId ?? LIBRARY_ID
-  const batchReprocess = documents.batchReprocess
+  const { batchCancel, batchOperation } = documents
   const reprocessFailure = documents.reprocessFailure
   const textConflict = documents.textConflict
   const currentRevision = () => {
@@ -392,13 +396,19 @@ function createDocumentsHandlers(documents: DocumentsMockConfig | undefined): Ht
           ),
         ]
       : []),
-    ...(batchReprocess
+    ...(batchCancel
+      ? [http.post('/v1/content/documents/batch-cancel', () => HttpResponse.json(batchCancel))]
+      : []),
+    ...(batchOperation
       ? [
-          http.post('/v1/content/documents/batch-reprocess', () =>
-            HttpResponse.json(batchReprocess.accepted, { status: 202 }),
+          http.post(
+            batchOperation.operation.operationKind === 'batch_delete_documents'
+              ? '/v1/content/documents/batch-delete'
+              : '/v1/content/documents/batch-reprocess',
+            () => HttpResponse.json(batchOperation.accepted, { status: 202 }),
           ),
-          http.get(`/v1/ops/operations/${batchReprocess.operation.id}`, () =>
-            HttpResponse.json(batchReprocess.operation),
+          http.get(`/v1/ops/operations/${batchOperation.operation.id}`, () =>
+            HttpResponse.json(batchOperation.operation),
           ),
         ]
       : []),
@@ -1373,21 +1383,32 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
   })
 
   return [
+    http.get('/v1/knowledge/libraries/:libraryId/summary', ({ params }) =>
+      HttpResponse.json({
+        libraryId: params.libraryId,
+        graphStatus: dashboard.graph.status,
+        documentCountsByStatus: { ready: dashboard.documentMetrics.ready },
+        graphReadyDocumentCount: dashboard.documentMetrics.graphReady,
+        graphSparseDocumentCount: dashboard.documentMetrics.graphSparse,
+        typedFactDocumentCount: dashboard.graph.typedFactDocumentCount,
+        nodeCount: dashboard.graph.nodeCount,
+        edgeCount: dashboard.graph.edgeCount,
+        updatedAt: dashboard.graph.updatedAt,
+      }),
+    ),
     ...(config.graphNdjson
       ? [
-          http.get('/v1/knowledge/libraries/:libraryId/summary', ({ params }) =>
-            HttpResponse.json({
-              libraryId: params.libraryId,
-              graphStatus: dashboard.graph.status,
-              documentCountsByStatus: { ready: dashboard.documentMetrics.ready },
-              graphReadyDocumentCount: dashboard.documentMetrics.graphReady,
-              graphSparseDocumentCount: dashboard.documentMetrics.graphSparse,
-              typedFactDocumentCount: dashboard.graph.typedFactDocumentCount,
-              nodeCount: dashboard.graph.nodeCount,
-              edgeCount: dashboard.graph.edgeCount,
-              updatedAt: dashboard.graph.updatedAt,
-            }),
-          ),
+          http.get('/v1/knowledge/libraries/:libraryId/entities/:entityId', ({ params }) => {
+            const detail = config.graphEntity
+            if (
+              detail &&
+              detail.entity.entityId === params.entityId &&
+              detail.entity.libraryId === params.libraryId
+            ) {
+              return HttpResponse.json(detail)
+            }
+            return new HttpResponse(null, { status: 404 })
+          }),
           http.post('/v1/knowledge/libraries/:libraryId/graph/preparations', ({ params }) =>
             HttpResponse.json({
               id: 'mock-preparation',
@@ -1569,16 +1590,30 @@ export function createBrowserMockHandlers(config: BrowserMockConfig = {}): HttpH
         total: querySessions.length,
       } satisfies ListQuerySessionsResponse),
     ),
-    ...(config.querySessionCreateUnavailable
-      ? [
-          http.post('/v1/query/libraries/:libraryId/sessions', () =>
-            HttpResponse.json(
-              { type: 'about:blank', title: 'Service unavailable', status: 503 },
-              { status: 503, headers: { 'Content-Type': 'application/problem+json' } },
-            ),
-          ),
-        ]
-      : []),
+    http.post('/v1/query/libraries/:libraryId/sessions', ({ params }) => {
+      if (config.querySessionCreation === 'unavailable') {
+        return HttpResponse.json(
+          { type: 'about:blank', title: 'Service unavailable', status: 503 },
+          { status: 503, headers: { 'Content-Type': 'application/problem+json' } },
+        )
+      }
+      const now = new Date().toISOString()
+      const libraryId = String(params.libraryId)
+      const created = config.querySessionCreation ?? {
+        conversationState: 'active',
+        createdAt: now,
+        id: crypto.randomUUID(),
+        libraryId,
+        title: '',
+        turnCount: 0,
+        updatedAt: now,
+        workspaceId:
+          catalog?.find((library) => library.id === libraryId)?.workspaceId ?? WORKSPACE_ID,
+      }
+      querySessions.unshift(created)
+      queryConversations[created.id] = { session: created, messages: [] }
+      return HttpResponse.json(created, { status: 201 })
+    }),
     http.patch('/v1/query/sessions/:sessionId', async ({ params, request }) => {
       const sessionId = String(params.sessionId)
       const current = querySessions.find((session) => session.id === sessionId)

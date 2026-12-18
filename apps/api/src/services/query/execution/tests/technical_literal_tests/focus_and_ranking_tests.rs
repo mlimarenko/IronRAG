@@ -89,7 +89,9 @@ fn build_exact_technical_literals_section_prefers_question_matched_window_per_do
 #[test]
 fn build_exact_technical_literals_section_balances_documents_before_second_same_doc_chunk() {
     let rewards_document_id = Uuid::now_v7();
+    let rewards_revision_id = Uuid::now_v7();
     let checkout_document_id = Uuid::now_v7();
+    let checkout_revision_id = Uuid::now_v7();
     let section = build_exact_technical_literals_section(
             "If an agent needs the current Checkout Server status and separately the Rewards Service account list, which two endpoints are needed?",
             &query_ir_with_act_scope_and_target_types(
@@ -100,7 +102,7 @@ fn build_exact_technical_literals_section_balances_documents_before_second_same_
             &[
                 RuntimeMatchedChunk {
                     chunk_id: Uuid::now_v7(),
-                    revision_id: Uuid::now_v7(),
+                    revision_id: rewards_revision_id,
                     chunk_index: 0,
                     chunk_kind: None,
                     document_id: rewards_document_id,
@@ -112,7 +114,7 @@ fn build_exact_technical_literals_section_balances_documents_before_second_same_
                 },
                 RuntimeMatchedChunk {
                     chunk_id: Uuid::now_v7(),
-                    revision_id: Uuid::now_v7(),
+                    revision_id: rewards_revision_id,
                     chunk_index: 0,
                     chunk_kind: None,
                     document_id: rewards_document_id,
@@ -124,7 +126,7 @@ fn build_exact_technical_literals_section_balances_documents_before_second_same_
                 },
                 RuntimeMatchedChunk {
                     chunk_id: Uuid::now_v7(),
-                    revision_id: Uuid::now_v7(),
+                    revision_id: rewards_revision_id,
                     chunk_index: 0,
                     chunk_kind: None,
                     document_id: rewards_document_id,
@@ -136,7 +138,7 @@ fn build_exact_technical_literals_section_balances_documents_before_second_same_
                 },
                 RuntimeMatchedChunk {
                     chunk_id: Uuid::now_v7(),
-                    revision_id: Uuid::now_v7(),
+                    revision_id: checkout_revision_id,
                     chunk_index: 0,
                     chunk_kind: None,
                     document_id: checkout_document_id,
@@ -157,13 +159,14 @@ fn build_exact_technical_literals_section_balances_documents_before_second_same_
 #[test]
 fn build_exact_technical_literals_section_picks_best_matching_chunk_within_document() {
     let cash_document_id = Uuid::now_v7();
+    let cash_revision_id = Uuid::now_v7();
     let section = build_exact_technical_literals_section(
         "Which endpoint returns the current Checkout Server status?",
         &query_ir_with_literals_and_target_types(["current status checkout server"], ["endpoint"]),
         &[
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id: cash_revision_id,
                 chunk_index: 0,
                 chunk_kind: None,
                 document_id: cash_document_id,
@@ -175,7 +178,7 @@ fn build_exact_technical_literals_section_picks_best_matching_chunk_within_docum
             },
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id: cash_revision_id,
                 chunk_index: 0,
                 chunk_kind: None,
                 document_id: cash_document_id,
@@ -200,10 +203,12 @@ fn build_exact_technical_literals_section_picks_best_matching_chunk_within_docum
 #[test]
 fn build_exact_technical_literals_section_prefers_document_local_clause_in_multi_doc_question() {
     let checkout_document_id = Uuid::now_v7();
+    let checkout_revision_id = Uuid::now_v7();
     let rewards_document_id = Uuid::now_v7();
+    let rewards_revision_id = Uuid::now_v7();
     let checkout_list = RuntimeMatchedChunk {
         chunk_id: Uuid::now_v7(),
-        revision_id: Uuid::now_v7(),
+        revision_id: checkout_revision_id,
         chunk_index: 0,
         chunk_kind: None,
         document_id: checkout_document_id,
@@ -215,7 +220,7 @@ fn build_exact_technical_literals_section_prefers_document_local_clause_in_multi
     };
     let checkout_system_info = RuntimeMatchedChunk {
         chunk_id: Uuid::now_v7(),
-        revision_id: Uuid::now_v7(),
+        revision_id: checkout_revision_id,
         chunk_index: 0,
         chunk_kind: None,
         document_id: checkout_document_id,
@@ -230,7 +235,7 @@ fn build_exact_technical_literals_section_prefers_document_local_clause_in_multi
     };
     let rewards_bypage = RuntimeMatchedChunk {
         chunk_id: Uuid::now_v7(),
-        revision_id: Uuid::now_v7(),
+        revision_id: rewards_revision_id,
         chunk_index: 0,
         chunk_kind: None,
         document_id: rewards_document_id,
@@ -244,7 +249,7 @@ fn build_exact_technical_literals_section_prefers_document_local_clause_in_multi
     };
     let rewards_accounts = RuntimeMatchedChunk {
         chunk_id: Uuid::now_v7(),
-        revision_id: Uuid::now_v7(),
+        revision_id: rewards_revision_id,
         chunk_index: 0,
         chunk_kind: None,
         document_id: rewards_document_id,
@@ -280,10 +285,11 @@ fn build_exact_technical_literals_section_prefers_document_local_clause_in_multi
 fn build_exact_technical_literals_section_prefers_cash_current_info_clause_over_generic_cash_list()
 {
     let checkout_document_id = Uuid::now_v7();
+    let checkout_revision_id = Uuid::now_v7();
     let rewards_document_id = Uuid::now_v7();
     let checkout_clients = RuntimeMatchedChunk {
         chunk_id: Uuid::now_v7(),
-        revision_id: Uuid::now_v7(),
+        revision_id: checkout_revision_id,
         chunk_index: 0,
         chunk_kind: None,
         document_id: checkout_document_id,
@@ -298,7 +304,7 @@ fn build_exact_technical_literals_section_prefers_cash_current_info_clause_over_
     };
     let checkout_system_info = RuntimeMatchedChunk {
         chunk_id: Uuid::now_v7(),
-        revision_id: Uuid::now_v7(),
+        revision_id: checkout_revision_id,
         chunk_index: 0,
         chunk_kind: None,
         document_id: checkout_document_id,

@@ -477,11 +477,12 @@ async fn dashboard_metrics_keep_one_snapshot_across_concurrent_graph_publication
             .create_leased_attempt(transitioning_job.id, "snapshot-transitioning", 50)
             .await?;
 
-        let before = content_document_list_repository::aggregate_library_document_metrics(
+        let before = content_document_list_repository::load_library_dashboard_snapshot(
             &fixture.pool,
             fixture.library_id,
         )
-        .await?;
+        .await?
+        .metrics;
         assert_eq!(before.total, 2);
         assert_eq!(before.ready, 1);
         assert_eq!(before.processing, 1);
@@ -492,10 +493,13 @@ async fn dashboard_metrics_keep_one_snapshot_across_concurrent_graph_publication
         let (release_reader_tx, release_reader_rx) = tokio::sync::oneshot::channel();
         let reader_pool = fixture.pool.clone();
         let library_id = fixture.library_id;
+        let cache = std::sync::Arc::new(repositories::GraphProjectionCountsCache::default());
+        let reader_cache = cache.clone();
         let reader = tokio::spawn(async move {
-            content_document_list_repository::load_library_dashboard_snapshot_after_status_read_for_test(
+            content_document_list_repository::load_library_summary_snapshot_after_status_read_for_test(
                 &reader_pool,
                 library_id,
+                &reader_cache,
                 async move {
                     let _ = status_read_tx.send(());
                     let _ = release_reader_rx.await;
@@ -542,12 +546,22 @@ async fn dashboard_metrics_keep_one_snapshot_across_concurrent_graph_publication
         .await?;
         assert_eq!(completed.rows_affected(), 1, "fixture must complete exactly one job");
 
+        let after = content_document_list_repository::load_library_summary_snapshot(
+            &fixture.pool,
+            fixture.library_id,
+            &cache,
+        )
+        .await?;
+        assert_eq!(after.graph_counts.node_count, 2);
+        let after = after.dashboard;
         let _ = release_reader_tx.send(());
         let during_publication =
             tokio::time::timeout(std::time::Duration::from_secs(5), reader)
                 .await
                 .context("dashboard metrics remained blocked after releasing the snapshot hook")?
                 .context("dashboard metrics snapshot task panicked")??;
+        assert_eq!(during_publication.graph_counts, Default::default());
+        let during_publication = during_publication.dashboard;
         assert_eq!(during_publication.metrics.total, 2);
         assert_eq!(during_publication.metrics.ready, 1);
         assert_eq!(during_publication.metrics.processing, 1);
@@ -562,11 +576,6 @@ async fn dashboard_metrics_keep_one_snapshot_across_concurrent_graph_publication
         );
         assert_eq!(during_publication.typed_fact_document_count, 0);
 
-        let after = content_document_list_repository::load_library_dashboard_snapshot(
-            &fixture.pool,
-            fixture.library_id,
-        )
-        .await?;
         assert_eq!(after.metrics.total, 2);
         assert_eq!(after.metrics.ready, 2);
         assert_eq!(after.metrics.processing, 0);
@@ -599,20 +608,121 @@ async fn dashboard_metrics_do_not_reacquire_the_pool_inside_their_snapshot() -> 
             .connect(&fixture.database.database_url)
             .await
             .context("failed to connect single-connection graph coverage pool")?;
-        let metrics = tokio::time::timeout(
+        let cache = repositories::GraphProjectionCountsCache::default();
+        let summary = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            content_document_list_repository::aggregate_library_document_metrics(
+            content_document_list_repository::load_library_summary_snapshot(
                 &single_connection_pool,
                 fixture.library_id,
+                &cache,
             ),
         )
         .await
         .context("dashboard metrics self-deadlocked on a single-connection pool")??;
+        assert_eq!(summary.graph_counts.node_count, 1);
+        assert_eq!(summary.graph_counts.edge_count, 0);
+        assert_eq!(summary.graph_counts.relation_count, 0);
+        let metrics = summary.dashboard.metrics;
         assert_eq!(metrics.total, 1);
         assert_eq!(metrics.ready, 1);
         assert_eq!(metrics.graph_ready, 1);
         assert_eq!(metrics.graph_sparse, 0);
         single_connection_pool.close().await;
+        Ok(())
+    }
+    .await;
+
+    fixture.cleanup().await?;
+    result
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+#[ignore = "requires local postgres service"]
+async fn query_library_context_metrics_share_one_snapshot_across_concurrent_graph_publication()
+-> Result<()> {
+    let fixture = GraphCoverageFixture::create().await?;
+
+    let result = async {
+        let stable = fixture.create_renderable_revision("context-stable", "active").await?;
+        fixture.set_graph_state(stable.revision_id, "ready").await?;
+        let transitioning =
+            fixture.create_renderable_revision("context-transitioning", "active").await?;
+        fixture.set_graph_state(transitioning.revision_id, "ready").await?;
+        let transitioning_job =
+            fixture.create_job(transitioning, "leased", "context-transitioning").await?;
+        let _transitioning_attempt =
+            fixture.create_leased_attempt(transitioning_job.id, "context-transitioning", 50).await?;
+
+        let (status_read_tx, status_read_rx) = tokio::sync::oneshot::channel();
+        let (release_reader_tx, release_reader_rx) = tokio::sync::oneshot::channel();
+        let reader_pool = fixture.pool.clone();
+        let library_id = fixture.library_id;
+        let reader = tokio::spawn(async move {
+            content_document_list_repository::load_query_library_context_metrics_after_status_read_for_test(
+                &reader_pool,
+                library_id,
+                async move {
+                    let _ = status_read_tx.send(());
+                    let _ = release_reader_rx.await;
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), status_read_rx)
+            .await
+            .context("query context metrics did not pause after its status read")?
+            .context("query context metrics dropped its pause signal")?;
+
+        fixture.create_document_node(stable.document_id, "Context stable document").await?;
+        fixture
+            .create_document_node(transitioning.document_id, "Context transitioned document")
+            .await?;
+        fixture.publish_snapshot(2).await?;
+        let completed = sqlx::query(
+            "update ingest_job
+             set queue_state = 'completed', completed_at = now()
+             where id = $1",
+        )
+        .bind(transitioning_job.id)
+        .execute(&fixture.pool)
+        .await?;
+        assert_eq!(completed.rows_affected(), 1, "fixture must complete exactly one job");
+
+        let _ = release_reader_tx.send(());
+        let during = tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+            .await
+            .context("query context metrics did not complete after release")?
+            .context("query context metrics task panicked")??;
+        assert_eq!(during.total, 2);
+        assert_eq!(
+            during.ready, 1,
+            "the status view must stay on the snapshot established before the concurrent change"
+        );
+        assert_eq!(
+            during.processing, 1,
+            "in-flight context count must stay on the pre-publication snapshot"
+        );
+        assert_eq!(during.queued, 0);
+        assert_eq!(during.failed, 0);
+        assert_eq!(during.canceled, 0);
+        assert_eq!(
+            during.graph_ready, 0,
+            "graph readiness must be read from the same snapshot as the status counts"
+        );
+        assert_eq!(during.graph_sparse, 1);
+
+        let after = content_document_list_repository::load_query_library_context_metrics(
+            &fixture.pool,
+            fixture.library_id,
+        )
+        .await?;
+        assert_eq!(after.total, 2);
+        assert_eq!(after.ready, 2);
+        assert_eq!(after.processing, 0);
+        assert_eq!(after.graph_ready, 2);
+        assert_eq!(after.graph_sparse, 0);
         Ok(())
     }
     .await;
@@ -663,11 +773,12 @@ async fn stale_document_node_cannot_compensate_for_missing_ready_document() -> R
             .await?;
         assert_eq!(graph_ready, 1, "only the projected ready document belongs in the numerator");
 
-        let metrics = content_document_list_repository::aggregate_library_document_metrics(
+        let metrics = content_document_list_repository::load_library_dashboard_snapshot(
             &fixture.pool,
             fixture.library_id,
         )
-        .await?;
+        .await?
+        .metrics;
         assert_eq!(metrics.total, 2);
         assert_eq!(metrics.ready, 2);
         assert_eq!(metrics.graph_ready, 1);
@@ -708,11 +819,12 @@ async fn graph_coverage_requires_evidence_from_the_exact_readable_revision() -> 
             "a document node evidenced only by the prior revision must remain graph-sparse",
         );
         let stale_metrics =
-            content_document_list_repository::aggregate_library_document_metrics(
+            content_document_list_repository::load_library_dashboard_snapshot(
                 &fixture.pool,
                 fixture.library_id,
             )
-            .await?;
+            .await?
+            .metrics;
         assert_eq!(stale_metrics.ready, 1);
         assert_eq!(stale_metrics.graph_ready, 0);
         assert_eq!(stale_metrics.graph_sparse, 1);
@@ -751,11 +863,12 @@ async fn graph_coverage_requires_evidence_from_the_exact_readable_revision() -> 
             .await?;
         assert_eq!(current_count, 1);
         let current_metrics =
-            content_document_list_repository::aggregate_library_document_metrics(
+            content_document_list_repository::load_library_dashboard_snapshot(
                 &fixture.pool,
                 fixture.library_id,
             )
-            .await?;
+            .await?
+            .metrics;
         assert_eq!(current_metrics.graph_ready, 1);
         assert_eq!(current_metrics.graph_sparse, 0);
 
@@ -959,11 +1072,12 @@ async fn graph_publication_computes_exact_ten_percent_and_excludes_active_reproc
             graph_ready, 2,
             "readable failed refreshes remain represented while active retries are excluded"
         );
-        let metrics = content_document_list_repository::aggregate_library_document_metrics(
+        let metrics = content_document_list_repository::load_library_dashboard_snapshot(
             &fixture.pool,
             fixture.library_id,
         )
-        .await?;
+        .await?
+        .metrics;
         assert_eq!(metrics.total, 10);
         assert_eq!(metrics.ready, 9);
         assert_eq!(metrics.processing, 1);
@@ -1011,11 +1125,12 @@ async fn graph_coverage_filters_match_the_dashboard_counters() -> Result<()> {
             fixture.library_id,
         )
         .await?;
-        let metrics = content_document_list_repository::aggregate_library_document_metrics(
+        let metrics = content_document_list_repository::load_library_dashboard_snapshot(
             &fixture.pool,
             fixture.library_id,
         )
-        .await?;
+        .await?
+        .metrics;
 
         assert_eq!(graph_ready, vec![covered.document_id]);
         assert_eq!(
@@ -1070,11 +1185,12 @@ async fn degraded_graph_revision_with_exact_projection_evidence_stays_sparse() -
             "a degraded graph is not full coverage even with exact projection evidence"
         );
 
-        let metrics = content_document_list_repository::aggregate_library_document_metrics(
+        let metrics = content_document_list_repository::load_library_dashboard_snapshot(
             &fixture.pool,
             fixture.library_id,
         )
-        .await?;
+        .await?
+        .metrics;
         assert_eq!(metrics.ready, 1);
         assert_eq!(metrics.graph_ready, 0);
         assert_eq!(metrics.graph_sparse, 1, "capable but partial coverage is sparse");

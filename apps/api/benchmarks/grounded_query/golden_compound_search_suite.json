@@ -21,7 +21,7 @@
       "minPreparedSegmentReferenceCount": 1,
       "minEntityReferenceCount": 0,
       "minRelationReferenceCount": 0,
-      "allowedVerificationStates": ["verified", "partially_verified", "unverified"],
+      "allowedVerificationStates": ["verified"],
       "expectedFacts": [
         {"id": "indirect_route", "fixture": "corpus/graph/alpha_relay_topology.md", "sourceExcerpt": "Alpha Relay connects to Bridge Junction through the Alpha Bridge Link.\nBridge Junction routes to Gamma Endpoint through the Bridge Gamma Route.", "sourceSha256": "77ec62209510c79ae0b0d5829d765840591de1ba5a44b149328fb1e1198b5cab", "requiredAll": ["Alpha Bridge Link", "Bridge Gamma Route", "Gamma Endpoint"], "requiredAny": [], "requiredRegexAny": []},
         {"id": "retention_approver", "fixture": "corpus/graph/alpha_relay_operations.md", "sourceExcerpt": "Extending Gamma Endpoint retention requires Privacy Board approval.", "sourceSha256": "f694c9c0b6142237aec3a82470ea424659bcff7df6bf523d0796f4c12d9ced48", "requiredAll": ["Privacy Board"], "requiredAny": [], "requiredRegexAny": []},
@@ -43,7 +43,7 @@
       "minPreparedSegmentReferenceCount": 1,
       "minEntityReferenceCount": 0,
       "minRelationReferenceCount": 0,
-      "allowedVerificationStates": ["verified", "partially_verified", "unverified"],
+      "allowedVerificationStates": ["verified"],
       "expectedFacts": [
         {"id": "transition_identity", "fixture": "corpus/graph/beacon_transition_topology.md", "sourceExcerpt": "Beacon Node emits the Beacon Harbor Transition.", "sourceSha256": "0c04c62e632382eda741f49b7907f6190234363d1f63481d2f25dd3fbf43b679", "requiredAll": ["Beacon Harbor Transition"], "requiredAny": [], "requiredRegexAny": []},
         {"id": "record_identity", "fixture": "corpus/graph/beacon_transition_topology.md", "sourceExcerpt": "Delta Archive records the Beacon Harbor Transition as the authoritative transition record.", "sourceSha256": "0c04c62e632382eda741f49b7907f6190234363d1f63481d2f25dd3fbf43b679", "requiredAll": ["Delta Archive"], "requiredAny": [], "requiredRegexAny": []},
@@ -62,7 +62,7 @@
       "minPreparedSegmentReferenceCount": 1,
       "minEntityReferenceCount": 0,
       "minRelationReferenceCount": 0,
-      "allowedVerificationStates": ["verified", "partially_verified", "unverified"]
+      "allowedVerificationStates": ["verified"]
     },
     {
       "id": "ambiguous_route_clarification",
@@ -76,7 +76,7 @@
       "minPreparedSegmentReferenceCount": 0,
       "minEntityReferenceCount": 0,
       "minRelationReferenceCount": 0,
-      "allowedVerificationStates": ["verified", "partially_verified", "unverified", "not_required"],
+      "allowedVerificationStates": ["verified"],
       "answerForbiddenAny": ["You should use the Bridge Gamma Route", "You should use the guarded needle route"]
     },
     {
@@ -90,7 +90,7 @@
       "minPreparedSegmentReferenceCount": 0,
       "minEntityReferenceCount": 0,
       "minRelationReferenceCount": 0,
-      "allowedVerificationStates": ["verified", "partially_verified", "unverified", "not_required"]
+      "allowedVerificationStates": ["verified"]
     },
     {
       "id": "followup_endpoint_conditions",
@@ -110,7 +110,7 @@
       "minPreparedSegmentReferenceCount": 1,
       "minEntityReferenceCount": 0,
       "minRelationReferenceCount": 0,
-      "allowedVerificationStates": ["verified", "partially_verified", "unverified"],
+      "allowedVerificationStates": ["verified"],
       "mandatoryCaveats": [
         {"id": "passing_within_window", "fixture": "corpus/graph/alpha_relay_operations.md", "sourceExcerpt": "Before that rollout, Gamma Endpoint must have a passing restore drill completed within the preceding 48 hours.", "sourceSha256": "f694c9c0b6142237aec3a82470ea424659bcff7df6bf523d0796f4c12d9ced48", "requiredAll": [], "requiredAny": ["passing", "passed", "successful"], "requiredRegexAny": []}
       ]

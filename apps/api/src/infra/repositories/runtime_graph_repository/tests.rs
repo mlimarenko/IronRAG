@@ -205,6 +205,30 @@ fn evidence_literal_search_queries_ignore_lexical_prose_regardless_of_shape() {
 }
 
 #[test]
+fn evidence_literal_search_queries_skip_unselective_single_alphabetic_words() {
+    let queries = runtime_graph_evidence_literal_search_queries(&[
+        literal_evidence_query("Botron"),
+        literal_evidence_query("IronRAG"),
+        literal_evidence_query("IRG-505"),
+        literal_evidence_query("runtime_graph_snapshot"),
+        literal_evidence_query("v0.6.7"),
+        literal_evidence_query("Botron architecture"),
+    ]);
+
+    assert!(!queries.contains(&"botron".to_string()));
+    assert!(!queries.contains(&"ironrag".to_string()));
+    assert_eq!(
+        queries,
+        vec![
+            "irg-505".to_string(),
+            "runtime_graph_snapshot".to_string(),
+            "v0.6.7".to_string(),
+            "botron architecture".to_string(),
+        ]
+    );
+}
+
+#[test]
 fn graph_evidence_text_search_bounds_per_query_candidates_under_fanout() {
     assert_eq!(runtime_graph_evidence_per_query_candidate_limit(72, 0), 0);
     assert_eq!(runtime_graph_evidence_per_query_candidate_limit(72, 1), 72);

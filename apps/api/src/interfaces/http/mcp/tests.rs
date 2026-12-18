@@ -191,7 +191,7 @@ fn auth_context(principal: u128, token: u128) -> AuthContext {
         principal_id: Uuid::from_u128(principal),
         parent_principal_id: None,
         workspace_id: None,
-        token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken),
+        token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
         scopes: Vec::new(),
         grants: Vec::new(),
         workspace_memberships: Vec::new(),

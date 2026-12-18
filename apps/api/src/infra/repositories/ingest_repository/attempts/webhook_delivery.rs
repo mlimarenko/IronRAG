@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::super::jobs::lock_job_parent_library;
+
 /// Defers a webhook queue job until the delivery lease can be reclaimed.
 ///
 /// This is intentionally not the generic retry-budget path: a duplicate
@@ -17,6 +19,9 @@ pub async fn defer_webhook_delivery_in_flight(
     retry_at: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     let mut transaction = postgres.begin().await?;
+    let Some(library_id) = lock_job_parent_library(&mut transaction, job_id).await? else {
+        return Ok(false);
+    };
     let owns_job = sqlx::query_scalar::<_, Uuid>(
         "select id
          from ingest_job
@@ -24,10 +29,12 @@ pub async fn defer_webhook_delivery_in_flight(
            and job_kind = 'webhook_delivery'::ingest_job_kind
            and queue_state = 'leased'
            and queue_lease_token = $2
+           and library_id = $3
          for update",
     )
     .bind(job_id)
     .bind(expected_queue_lease_token)
+    .bind(library_id)
     .fetch_optional(&mut *transaction)
     .await?;
     if owns_job.is_none() {

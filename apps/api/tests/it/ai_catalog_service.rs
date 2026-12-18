@@ -306,21 +306,7 @@ async fn capture_reasoning_payload(
 #[ignore = "requires isolated postgres service; provider HTTP is local and synthetic"]
 async fn selected_reasoning_binding_roundtrips_to_real_gateway_payload() -> Result<()> {
     let fixture = DecisionCatalogFixture::create().await?;
-    // Private-provider loopback URLs target the Docker host, not this test's
-    // container. Use this process's routed interface; UDP connect sends no packet.
-    let route_probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    route_probe.connect("192.0.2.1:9")?;
-    let host = route_probe.local_addr()?.ip();
-    anyhow::ensure!(!host.is_loopback() && !host.is_unspecified(), "fixture needs a routed IP");
-    let listener = tokio::net::TcpListener::bind((host, 0)).await?;
-    let base_url = format!("http://{}", listener.local_addr()?);
-    assert_eq!(
-        ironrag_backend::shared::provider_base_url::resolve_runtime_provider_base_url(
-            true, &base_url
-        ),
-        base_url,
-        "provider transport must not redirect the in-process fixture to a Docker host"
-    );
+    let (listener, base_url) = crate::provider_listener::bind().await?;
     let (sender, mut bodies) = tokio::sync::mpsc::channel(4);
     let discovery_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let discovery_counter = discovery_calls.clone();

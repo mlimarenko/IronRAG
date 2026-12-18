@@ -1,5 +1,7 @@
-use super::rendering::{join_record_fields, split_record_fields};
+use super::rendering::{record_field_separator, split_record_fields};
 use super::*;
+
+const FIELDS_MARKER: &str = "fields: ";
 
 /// Splits over-budget rendered record source units into multiple source-unit
 /// blocks while keeping the record grammar owned by this module.
@@ -68,7 +70,6 @@ fn split_record_unit_segments(
     normalized_text: &str,
     max_chars: usize,
 ) -> Vec<RecordUnitSegment> {
-    const FIELDS_MARKER: &str = "fields: ";
     let Some((header, fields_body)) = text.split_once(FIELDS_MARKER) else {
         return vec![RecordUnitSegment {
             text: text.to_string(),
@@ -93,104 +94,62 @@ fn split_record_unit_segments(
         }];
     }
 
-    let mut segments = Vec::<RecordUnitSegment>::new();
-    let mut current_fields = Vec::<&str>::new();
-    let mut current_normalized_fields = Vec::<&str>::new();
-
-    for (field, normalized_field) in fields.iter().zip(normalized_fields.iter()) {
-        if current_fields.is_empty() {
-            current_fields.push(field);
-            current_normalized_fields.push(normalized_field);
-            continue;
-        }
-
-        let projected = render_record_unit_segment_text(header, &current_fields, Some(field));
-        if projected.chars().count() > max_chars {
-            push_record_unit_segment(
-                &mut segments,
-                header,
-                normalized_header,
-                &mut current_fields,
-                &mut current_normalized_fields,
-            );
-        }
-        current_fields.push(field);
-        current_normalized_fields.push(normalized_field);
-    }
-
-    push_record_unit_segment(
-        &mut segments,
-        header,
-        normalized_header,
-        &mut current_fields,
-        &mut current_normalized_fields,
-    );
-
-    if segments.is_empty() {
-        vec![RecordUnitSegment {
-            text: text.to_string(),
-            normalized_text: normalized_text.to_string(),
-        }]
-    } else {
-        segments
-    }
-}
-
-fn push_record_unit_segment(
-    out: &mut Vec<RecordUnitSegment>,
-    header: &str,
-    normalized_header: &str,
-    fields: &mut Vec<&str>,
-    normalized_fields: &mut Vec<&str>,
-) {
-    if fields.is_empty() && normalized_fields.is_empty() {
-        return;
-    }
-    out.push(RecordUnitSegment {
-        text: render_record_unit_segment_text(header, fields, None),
+    let segment = |range: std::ops::Range<usize>| RecordUnitSegment {
+        text: render_record_unit_segment_text(header, &fields[range.clone()]),
         normalized_text: render_record_unit_segment_text(
             normalized_header,
-            normalized_fields,
-            None,
+            &normalized_fields[range],
         ),
-    });
-    fields.clear();
-    normalized_fields.clear();
+    };
+    let mut segments = Vec::new();
+    let header_chars = header.chars().count() + FIELDS_MARKER.len();
+    let mut start = 0;
+    let mut field_chars = 0;
+    let mut multiline = false;
+    for (index, field) in fields.iter().enumerate() {
+        let chars = field.chars().count();
+        let has_newline = field.contains('\n');
+        // A multiline field changes every separator in its segment.
+        let separators = (index - start) * record_field_separator(multiline || has_newline).len();
+        if index > start && header_chars + field_chars + chars + separators > max_chars {
+            segments.push(segment(start..index));
+            start = index;
+            field_chars = 0;
+            multiline = false;
+        }
+        field_chars += chars;
+        multiline |= has_newline;
+    }
+    segments.push(segment(start..fields.len()));
+    segments
 }
 
-fn render_record_unit_segment_text(
-    header: &str,
-    fields: &[&str],
-    next_field: Option<&str>,
-) -> String {
-    const FIELDS_MARKER: &str = "fields: ";
-    let mut rendered = String::with_capacity(header.len().saturating_add(16));
-    rendered.push_str(header);
-    rendered.push_str(FIELDS_MARKER);
-    let owned_fields = fields.iter().map(|field| (*field).to_string()).collect::<Vec<_>>();
-    rendered.push_str(&join_record_fields(&owned_fields));
-    if let Some(field) = next_field {
-        if !fields.is_empty() {
-            rendered.push_str(
-                if fields.iter().any(|field| field.contains('\n')) || field.contains('\n') {
-                    "\n;\n"
-                } else {
-                    "; "
-                },
-            );
-        }
-        rendered.push_str(field);
-    }
-    rendered
+fn render_record_unit_segment_text(header: &str, fields: &[&str]) -> String {
+    let separator = record_field_separator(fields.iter().any(|field| field.contains('\n')));
+    format!("{header}{FIELDS_MARKER}{}", fields.join(separator))
+}
+
+#[test]
+fn multiline_field_changes_all_separators_at_character_boundary() {
+    let source = "[unit_ordinal=0] fields: a=ж\n;\nb=д\n;\nc=в\n# примечание";
+    let normalized = source.replace('ж', "Ж");
+    let segments = split_record_unit_segments(source, &normalized, source.chars().count() - 1);
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].normalized_text, "[unit_ordinal=0] fields: a=Ж; b=д");
+    assert_eq!(segments[1].text, "[unit_ordinal=0] fields: c=в\n# примечание");
+    assert!(segments.iter().all(|segment| is_record_unit_excerpt(source, &segment.text)));
+    let exact = split_record_unit_segments(source, &normalized, source.chars().count());
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].text, source);
 }
 
 /// Verifies a generated record segment against its covering source unit.
 /// Only a repeated header and contiguous, verbatim fields are accepted.
 pub(crate) fn is_record_unit_excerpt(source: &str, excerpt: &str) -> bool {
-    let Some((header, fields)) = source.trim().split_once("fields: ") else {
+    let Some((header, fields)) = source.trim().split_once(FIELDS_MARKER) else {
         return false;
     };
-    let Some((excerpt_header, excerpt_fields)) = excerpt.trim().split_once("fields: ") else {
+    let Some((excerpt_header, excerpt_fields)) = excerpt.trim().split_once(FIELDS_MARKER) else {
         return false;
     };
     if header != excerpt_header {
@@ -233,7 +192,6 @@ fn prepare_focused_excerpt<'text>(
     focus_terms: &[String],
     max_chars: usize,
 ) -> Option<FocusedExcerptFields<'text>> {
-    const FIELDS_MARKER: &str = "fields: ";
     if trimmed.is_empty() || max_chars == 0 {
         return None;
     }
@@ -329,9 +287,7 @@ fn render_record_unit_excerpt_text(
     fields: &[&str],
     selected: &BTreeSet<usize>,
 ) -> String {
-    const FIELDS_MARKER: &str = "fields: ";
     let selected_fields =
         selected.iter().filter_map(|index| fields.get(*index).copied()).collect::<Vec<_>>();
-    render_record_unit_segment_text(header, &selected_fields, None)
-        .replace(&format!("{FIELDS_MARKER}{FIELDS_MARKER}"), FIELDS_MARKER)
+    render_record_unit_segment_text(header, &selected_fields)
 }

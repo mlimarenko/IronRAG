@@ -316,7 +316,14 @@ async fn handle_job_outcome(state: &Arc<AppState>, outcome: IngestJobOutcome) {
                 ?error,
                 "ingest job failed",
             );
-            fail_ingest_job(state, outcome.job_id, &outcome.worker_id, &error).await;
+            fail_ingest_job(
+                state,
+                outcome.job_id,
+                &outcome.worker_id,
+                &outcome.queue_lease_token,
+                &error,
+            )
+            .await;
         }
     }
 }

@@ -1,4 +1,7 @@
+use super::super::mutation::map_admission_database_error;
 use super::*;
+use crate::infra::repositories::content_mutation_repository::{self, SourceWrite};
+use crate::shared::extraction::record_jsonl::extract_chunk_temporal_bounds;
 
 /// A reprocess source resolved for admission, together with the guard that
 /// reclaims its freshly-persisted blob if admission never commits. `guard` is
@@ -49,6 +52,20 @@ fn record_stream_reprocess_file_name(revision: &ContentRevision) -> String {
     format!("{normalized_stem}.jsonl")
 }
 
+fn reprocess_record_unit(block_id: Uuid, ordinal: i32, text: &str) -> serde_json::Value {
+    let mut record = serde_json::json!({
+        "id": block_id.to_string(),
+        "kind": StructuredBlockKind::SourceUnit.as_str(),
+        "ordinal": ordinal,
+        "text": text,
+    });
+    // The next extraction reads timestamp values, not headers quoted inside `text`.
+    if let Some((at, _)) = text.lines().next().and_then(extract_chunk_temporal_bounds) {
+        record["occurred_at"] = at.to_rfc3339().into();
+    }
+    record
+}
+
 impl ContentService {
     pub async fn resolve_revision_storage_key(
         &self,
@@ -86,6 +103,16 @@ impl ContentService {
             &file_name,
             &revision.checksum,
         );
+        // A staged file can disappear on cancellation until the revision owns it.
+        let transaction = content_mutation_repository::begin_source_write(
+            &state.persistence.postgres,
+            revision.workspace_id,
+            revision.library_id,
+            &storage_key,
+            SourceWrite::Admission,
+        )
+        .await
+        .map_err(map_admission_database_error)?;
         let exists = state
             .content_storage
             .has_revision_source(&storage_key)
@@ -96,14 +123,14 @@ impl ContentService {
         }
 
         let storage_update = content_revision_repository::update_revision_storage_key(
-            &state.persistence.postgres,
-            revision_id,
-            Some(&storage_key),
+            transaction,
+            &revision,
+            &storage_key,
         )
         .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+        .map_err(map_admission_database_error)?;
         match storage_update {
-            content_revision_repository::UpdateRevisionStorageKeyOutcome::Updated(_) => {}
+            content_revision_repository::UpdateRevisionStorageKeyOutcome::Updated => {}
             content_revision_repository::UpdateRevisionStorageKeyOutcome::RevisionNotFound => {
                 return Err(ApiError::resource_not_found("revision", revision_id));
             }
@@ -238,12 +265,7 @@ impl ContentService {
             if text.is_empty() {
                 continue;
             }
-            let payload = serde_json::json!({
-                "id": block.block_id.to_string(),
-                "kind": StructuredBlockKind::SourceUnit.as_str(),
-                "ordinal": block.ordinal,
-                "text": text,
-            });
+            let payload = reprocess_record_unit(block.block_id, block.ordinal, text);
             let line = serde_json::to_string(&payload)
                 .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
             lines.push(line);
@@ -296,9 +318,14 @@ impl ContentService {
             file_name,
             checksum,
         );
-        let guard =
-            PersistedRevisionSourceGuard::arm(state, workspace_id, library_id, storage_key.clone())
-                .await?;
+        let guard = PersistedRevisionSourceGuard::arm(
+            state,
+            workspace_id,
+            library_id,
+            storage_key.clone(),
+            SourceWrite::Admission,
+        )
+        .await?;
         let persisted_storage_key = state
             .content_storage
             .persist_revision_source(workspace_id, library_id, file_name, checksum, file_bytes)
@@ -435,5 +462,32 @@ impl ContentService {
             }
         };
         Ok(super::super::AppendableDocumentSource { raw_bytes, replacement })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::extraction::record_jsonl::extract_record_jsonl;
+
+    #[test]
+    fn derived_record_stream_preserves_event_time_without_dating_quoted_text() {
+        let derived_bounds = |text| {
+            let record = reprocess_record_unit(Uuid::now_v7(), 1, text);
+            assert_eq!(record["text"], text);
+            let bytes = serde_json::to_vec(&record).unwrap();
+            let output = extract_record_jsonl(&bytes).unwrap();
+            extract_chunk_temporal_bounds(&output.content_text)
+        };
+        let timed = "[unit_id=42 occurred_at=2026-03-01T01:00:00.123+01:00] fields: body=example";
+        let at =
+            DateTime::parse_from_rfc3339("2026-03-01T00:00:00.123Z").unwrap().with_timezone(&Utc);
+        assert_eq!(derived_bounds(timed), Some((at, at)));
+        assert_eq!(
+            derived_bounds(
+                "[unit_ordinal=0] fields: body=example\n[occurred_at=2026-03-01T00:00:00Z]"
+            ),
+            None
+        );
     }
 }

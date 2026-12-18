@@ -102,6 +102,10 @@ class SourceItemRef:
     Adapters without dependent kinds leave it unset.
     """
 
+    @property
+    def identity(self) -> tuple[str, str, str]:
+        return self.kind, self.item_id, self.external_key
+
 
 @dataclass(frozen=True)
 class SourceItem:
@@ -221,9 +225,26 @@ class SourceFetchDelete:
 
 @dataclass(frozen=True)
 class SourceFetchDeferred:
-    """The source cannot make an authoritative decision in this sweep."""
+    """No write is authorized by this read."""
 
     reason: str
+    recheck_ref: SourceItemRef | None = None
+    """A fresh REQUIRED snapshot the orchestrator can confirm with one more read."""
+
+    def recheck_for(self, ref: SourceItemRef) -> SourceItemRef | None:
+        fresh = self.recheck_ref
+        if (
+            fresh is not None
+            and ref.materialization_enforcement is SourceMaterializationEnforcement.REQUIRED
+            and fresh.materialization_enforcement is ref.materialization_enforcement
+            and fresh.identity == ref.identity
+            and fresh.dependents_token == ref.dependents_token
+            and ref.change_token
+            and fresh.change_token
+            and fresh.change_token != ref.change_token
+        ):
+            return fresh
+        return None
 
 
 type SourceFetchResult = SourceFetchMaterialized | SourceFetchDelete | SourceFetchDeferred

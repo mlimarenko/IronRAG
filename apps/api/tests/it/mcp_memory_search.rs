@@ -835,6 +835,16 @@ async fn authorized_search_spans_multiple_libraries_and_returns_stable_scope_ids
                 &["beacon-signal delta", "beacon-signal epsilon"],
             )
             .await?;
+        sqlx::query(
+            "update knowledge_revision
+             set graph_state = case when revision_id = $1 then 'ready' else 'graph_degraded' end,
+                 graph_ready_at = now()
+             where revision_id in ($1, $2)",
+        )
+        .bind(primary_revision_id)
+        .bind(secondary_revision_id)
+        .execute(&fixture.state.persistence.postgres)
+        .await?;
 
         let response = fixture
             .mcp_tool_call(
@@ -893,6 +903,22 @@ async fn authorized_search_spans_multiple_libraries_and_returns_stable_scope_ids
         );
         assert!(primary_hit["score"].as_f64().is_some_and(|score| score > 0.0));
         assert!(secondary_hit["score"].as_f64().is_some_and(|score| score > 0.0));
+        for (hit, id, expected) in [
+            (primary_hit, primary_document_id, "graph_ready"),
+            (secondary_hit, secondary_document_id, "graph_sparse"),
+        ] {
+            let detail = fixture
+                .state
+                .application_services
+                .content
+                .get_document(&fixture.state, id)
+                .await?
+                .readiness_summary
+                .context("missing readiness")?;
+            assert_eq!(hit["readinessKind"], expected);
+            assert_eq!(hit["readinessKind"], detail.readiness_kind.as_str());
+            assert_eq!(hit["graphCoverageKind"], detail.graph_coverage_kind);
+        }
 
         Ok(())
     }
@@ -1374,13 +1400,16 @@ async fn processing_documents_with_extracted_text_surface_as_readable_hits() -> 
         assert_eq!(hit["graphCoverageKind"], json!("empty"));
         assert_eq!(
             hit["statusReason"],
-            json!("document text is readable, but structured preparation and graph extraction are still processing"),
+            json!("document text is readable, but graph coverage is unavailable"),
         );
         assert_eq!(hit["excerptKind"], json!("document_content"));
         assert_eq!(hit["excerpt"], json!(passage));
         assert_eq!(hit["excerptStartOffset"], json!(prefix.chars().count()));
         assert_eq!(hit["suggestedStartOffset"], hit["excerptStartOffset"]);
-        assert_eq!(hit["excerptEndOffset"], json!(prefix.chars().count() + passage.chars().count()));
+        assert_eq!(
+            hit["excerptEndOffset"],
+            json!(prefix.chars().count() + passage.chars().count())
+        );
         let read = fixture
             .mcp_tool_call(
                 &token,
@@ -1400,6 +1429,57 @@ async fn processing_documents_with_extracted_text_surface_as_readable_hits() -> 
     }
     .await;
 
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis services"]
+async fn search_hint_reaches_a_matching_line_when_chunk_layout_differs() -> anyhow::Result<()> {
+    let fixture = Box::pin(McpSearchFixture::create(Settings::from_env()?)).await?;
+    let result = async {
+        let token = fixture.bearer_token(&["documents:read"], "search-line-hint").await?;
+        let prefix = "введение\n".repeat(450);
+        let passage = "  refresh_interval = {\n    seconds = 30\n  }";
+        let canonical = format!("{prefix}{passage}\n{}", "приложение\n".repeat(350));
+        let (document, revision) = fixture
+            .create_document_state(
+                fixture.primary_library_id,
+                "schedule",
+                "ready",
+                Some(&canonical),
+                &["refresh_interval = {\n\nseconds = 30\n\n}"],
+            )
+            .await?;
+        let search = fixture
+            .mcp_tool_call(
+                &token,
+                "search_documents",
+                json!({"query": "refresh_interval", "libraries": [fixture.primary_library_ref]}),
+            )
+            .await?;
+        let hit = &search["result"]["structuredContent"]["hits"][0];
+        assert_eq!(hit["documentId"], json!(document));
+        assert_eq!(hit["latestRevisionId"], json!(revision));
+        assert!(hit["excerpt"].is_null());
+        assert_eq!(hit["suggestedStartOffset"], json!(prefix.chars().count()));
+        let read = fixture
+            .mcp_tool_call(
+                &token,
+                "read_document",
+                json!({
+                    "documentId": hit["documentId"],
+                    "expectedRevisionId": hit["latestRevisionId"],
+                    "mode": "excerpt",
+                    "startOffset": hit["suggestedStartOffset"],
+                    "length": passage.chars().count()
+                }),
+            )
+            .await?;
+        assert_eq!(read["result"]["structuredContent"]["content"], json!(passage));
+        Ok(())
+    }
+    .await;
     fixture.cleanup().await?;
     result
 }
@@ -1564,7 +1644,7 @@ async fn extracted_text_matches_are_searchable_without_chunk_rows_and_after_grap
         assert_eq!(ready_hit["graphCoverageKind"], json!("empty"));
         assert_eq!(
             ready_hit["statusReason"],
-            json!("document text is readable, but structured preparation and graph extraction are still processing"),
+            json!("document text is readable, but graph coverage is unavailable"),
         );
         assert!(
             ready_hit["excerpt"]
@@ -1572,7 +1652,8 @@ async fn extracted_text_matches_are_searchable_without_chunk_rows_and_after_grap
                 .is_some_and(|excerpt| excerpt.contains("search-direct-anchor"))
         );
         assert_eq!(ready_hit["excerptKind"], json!("document_content"));
-        let start = ready_hit["excerptStartOffset"].as_u64().context("missing block start")? as usize;
+        let start =
+            ready_hit["excerptStartOffset"].as_u64().context("missing block start")? as usize;
         let end = ready_hit["excerptEndOffset"].as_u64().context("missing block end")? as usize;
         assert_eq!(
             ready_hit["excerpt"],
@@ -1589,10 +1670,18 @@ async fn extracted_text_matches_are_searchable_without_chunk_rows_and_after_grap
         assert_eq!(failed_hit["graphCoverageKind"], json!("failed"));
         assert_eq!(
             failed_hit["statusReason"],
-            json!(
-                "document text is readable, but structured preparation and graph extraction are still processing"
-            ),
+            json!("document text is readable, but graph extraction failed"),
         );
+        let failed_read = fixture
+            .mcp_tool_call(
+                &token,
+                "read_document",
+                json!({"documentId": failed_document_id, "expectedRevisionId": failed_revision_id}),
+            )
+            .await?;
+        let read = &failed_read["result"]["structuredContent"];
+        assert_eq!(read["readabilityState"], "readable");
+        assert_eq!(read["statusReason"], failed_hit["statusReason"]);
         assert!(
             failed_hit["excerpt"]
                 .as_str()
@@ -1622,9 +1711,7 @@ async fn extracted_text_matches_are_searchable_without_chunk_rows_and_after_grap
             .find(|hit| hit["documentId"] == json!(ready_document_id))
             .context("accent-folded direct-text hit missing")?;
         assert!(
-            diacritic_hit["excerpt"]
-                .as_str()
-                .is_some_and(|excerpt| excerpt.contains("Résumé")),
+            diacritic_hit["excerpt"].as_str().is_some_and(|excerpt| excerpt.contains("Résumé")),
             "accent-folded search did not preserve the source glyphs: {diacritic_hit}",
         );
 
@@ -1729,6 +1816,79 @@ async fn search_documents_preserves_lexical_hits_with_complete_vector_inventory(
     }
     .await;
 
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis"]
+async fn search_and_read_limit_ordered_evidence_to_the_revision_owner() -> anyhow::Result<()> {
+    let fixture = Box::pin(McpSearchFixture::create(Settings::from_env()?)).await?;
+    let result = async {
+        let token = fixture.bearer_token(&["documents:read"], "revision-evidence").await?;
+        let library = fixture.primary_library_id;
+        let (document, revision) = fixture
+            .create_document_state(library, "beacon", "ready", Some("beacon"), &["beacon"])
+            .await?;
+        let (other, _) = fixture
+            .create_document_state(fixture.secondary_library_id, "other", "ready", Some("other"), &[])
+            .await?;
+        // Five rows disagree with the owner. The next three precede smaller
+        // UUIDs; ties across both stores must be broken by evidence ID.
+        let mut ids = (0..24).map(|_| Uuid::now_v7()).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.rotate_right(8);
+        sqlx::query(
+            "with samples as (
+                select id, n, case when n <= 2 then $1::uuid else $2::uuid end as doc,
+                       case when n between 3 and 4 then $7::uuid else $5::uuid end as lib,
+                       now() - case when n <= 8 then interval '1 minute' else interval '0' end as ts
+                from unnest($3::uuid[]) with ordinality as x(id, n)
+             ), stored as (
+                insert into knowledge_evidence
+                  (evidence_id, workspace_id, library_id, document_id, revision_id, extraction_method,
+                   evidence_state, freshness_generation, created_at, updated_at)
+                select id, case when n = 5 then uuidv7() else $4::uuid end, lib, doc, $6,
+                       'test', 'active', 0, ts, ts from samples where n % 2 = 1
+             )
+             insert into runtime_graph_evidence
+               (id, library_id, document_id, revision_id, target_kind, target_id,
+                evidence_identity_key, evidence_text, created_at)
+             select id, lib, doc, $6, 'node', id, id::text, 'beacon', ts from samples where n % 2 = 0",
+        )
+        .bind(other)
+        .bind(document)
+        .bind(&ids)
+        .bind(fixture.workspace_id)
+        .bind(library)
+        .bind(revision)
+        .bind(fixture.secondary_library_id)
+        .execute(&fixture.state.persistence.postgres)
+        .await?;
+
+        let owner = fixture.state.document_store.get_revision(revision).await?.context("revision")?;
+        let all = fixture.state.graph_store.list_evidence_by_revision((&owner).into(), None).await?;
+        let expected = &ids[5..];
+        assert_eq!(all.iter().map(|row| row.evidence_id).collect::<Vec<_>>(), expected);
+
+        let search = fixture.mcp_tool_call(&token, "search_documents", json!({
+            "query": "beacon", "libraries": [fixture.primary_library_ref], "includeReferences": true
+        })).await?;
+        let read = fixture.mcp_tool_call(&token, "read_document", json!({
+            "documentId": document, "expectedRevisionId": revision, "includeReferences": true
+        })).await?;
+        let hit = &search["result"]["structuredContent"]["hits"][0];
+        for (payload, limit) in [(hit, 8), (&read["result"]["structuredContent"], 16)] {
+            assert_eq!(payload["latestRevisionId"], json!(revision));
+            let refs = payload["evidenceReferences"].as_array().context("missing evidence")?;
+            assert_eq!(refs.len(), limit);
+            for (index, reference) in refs.iter().enumerate() {
+                assert_eq!(reference["evidenceId"], json!(expected[index]));
+                assert_eq!(reference["rank"], json!(index + 1));
+            }
+        }
+        Ok(())
+    }.await;
     fixture.cleanup().await?;
     result
 }

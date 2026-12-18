@@ -151,10 +151,10 @@ fn source_slice_unit(ordinal: i32, source_text: &str) -> RuntimeMatchedChunk {
         document_id: Uuid::now_v7(),
         revision_id: Uuid::now_v7(),
         chunk_index: ordinal,
-        chunk_kind: Some("metadata_block".to_string()),
+        chunk_kind: Some(super::super::SOURCE_UNIT_CHUNK_KIND.to_string()),
         document_label: "records.jsonl".to_string(),
         excerpt: source_text.to_string(),
-        score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
+        score_kind: crate::services::query::execution::RuntimeChunkScoreKind::OrderedSourceSlice,
         score: Some(3.0),
         source_text: source_text.to_string(),
     }
@@ -225,13 +225,9 @@ fn runtime_graph_node(
 }
 
 fn graph_index_with_nodes(nodes: Vec<RuntimeGraphQueryNodeRow>) -> QueryGraphIndex {
-    let node_positions =
-        nodes.iter().enumerate().map(|(position, node)| (node.id, position)).collect();
-    QueryGraphIndex::new(
-        std::sync::Arc::new(ActiveRuntimeGraphProjection { nodes, edges: Vec::new() }),
-        node_positions,
-        Default::default(),
-    )
+    QueryGraphIndex::from_projection(std::sync::Arc::new(
+        ActiveRuntimeGraphProjection::from_unfiltered_parts(nodes, Vec::new()),
+    ))
 }
 
 #[path = "context_tests/bounded_context.rs"]

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{Connection as _, PgConnection, PgPool};
 use uuid::Uuid;
 
 use ironrag_backend::{
@@ -12,6 +12,7 @@ use ironrag_backend::{
     },
     services::{
         catalog_service::{CreateLibraryCommand, CreateWorkspaceCommand},
+        content::service::UploadInlineDocumentCommand,
         knowledge::service::{
             CreateKnowledgeDocumentCommand, CreateKnowledgeRevisionCommand,
             PromoteKnowledgeDocumentCommand,
@@ -19,7 +20,8 @@ use ironrag_backend::{
         maintenance::{
             gc::{self as maintenance_gc, GcSupersededVectorsOptions},
             lease::{
-                self as maintenance_lease, LeaseError, MaintenanceClass, MaintenanceRunState, Scope,
+                self as maintenance_lease, Completion, LeaseError, MaintenanceClass,
+                MaintenanceRunState, Scope,
             },
             scheduler as maintenance_scheduler,
         },
@@ -94,6 +96,258 @@ async fn attach_runtime_graph_gc_bundle_entity(
     .bind(library_id)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+async fn select_after_graph_evidence_changes(
+    fixture: &KnowledgeLifecycleFixture,
+    cursor: &serde_json::Value,
+) -> Result<()> {
+    let pool = &fixture.state.persistence.postgres;
+    let library_id = fixture.library_id;
+    let node_id = Uuid::now_v7();
+    insert_runtime_graph_gc_zombie_node(pool, library_id, node_id).await?;
+    let version = catalog_repository::get_library_source_truth_version(pool, library_id).await?;
+    for add_support in [true, false] {
+        let mut publisher =
+            repositories::acquire_runtime_library_graph_lock(pool, library_id).await?;
+        let pid = sqlx::query_scalar::<_, i32>("select pg_backend_pid()")
+            .fetch_one(&mut *publisher)
+            .await?;
+        let batch = maintenance_gc::run_runtime_graph_scheduler_batch_with_budget_for_test(
+            &fixture.state,
+            library_id,
+            Some(cursor),
+            4,
+        );
+        let publish = async move {
+            crate::postgres_activity::wait_for_blocked_query(pool, pid, "pg_advisory_xact_lock")
+                .await?;
+            let statement = if add_support {
+                "insert into runtime_graph_evidence
+             (library_id, evidence_identity_key, target_kind, target_id, evidence_text)
+             values ($1, 'gc-concurrent-evidence', 'node', $2, 'new support')"
+            } else {
+                "delete from runtime_graph_evidence where library_id = $1 and target_id = $2"
+            };
+            let changed = sqlx::query(statement)
+                .bind(library_id)
+                .bind(node_id)
+                .execute(&mut *publisher)
+                .await?;
+            assert_eq!(changed.rows_affected(), 1);
+            publisher.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, published) = tokio::join!(batch, publish);
+        published?;
+        assert_eq!(
+            catalog_repository::get_library_source_truth_version(pool, library_id).await?,
+            version
+        );
+        assert_eq!(result?.nodes_removed, if add_support { 0 } else { 1 });
+        let retained = sqlx::query_scalar::<_, bool>(
+            "select exists(select from runtime_graph_node where id = $1)",
+        )
+        .bind(node_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(retained, add_support);
+    }
+    Ok(())
+}
+
+async fn race_graph_selection_with_admission(
+    fixture: &KnowledgeLifecycleFixture,
+    cursor: &serde_json::Value,
+    node_id: Uuid,
+) -> Result<()> {
+    let pool = &fixture.state.persistence.postgres;
+    for admit in [false, true] {
+        let mut writer = pool.begin().await?;
+        sqlx::query("lock table runtime_graph_evidence in access exclusive mode")
+            .execute(&mut *writer)
+            .await?;
+        let pid =
+            sqlx::query_scalar::<_, i32>("select pg_backend_pid()").fetch_one(&mut *writer).await?;
+        let batch = maintenance_gc::run_runtime_graph_scheduler_batch_with_budget_for_test(
+            &fixture.state,
+            fixture.library_id,
+            Some(cursor),
+            4,
+        );
+        let change = async move {
+            crate::postgres_activity::wait_for_blocked_query(pool, pid, "runtime_graph_evidence")
+                .await?;
+            sqlx::query("select id from catalog_library where id = $1 for no key update nowait")
+                .bind(fixture.library_id)
+                .fetch_one(&mut *writer)
+                .await?;
+            if admit {
+                sqlx::query(
+                    "insert into ingest_job (workspace_id, library_id, job_kind, queue_state, priority)
+                     values ($1, $2, 'graph_refresh', 'queued', 100)",
+                )
+                .bind(fixture.workspace_id)
+                .bind(fixture.library_id)
+                .execute(&mut *writer)
+                .await?;
+            } else {
+                sqlx::query(
+                    "update catalog_library set source_truth_version = source_truth_version + 1
+                     where id = $1",
+                )
+                .bind(fixture.library_id)
+                .execute(&mut *writer)
+                .await?;
+            }
+            writer.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, changed) = tokio::join!(batch, change);
+        changed.context("admission must finish before the evidence scan resumes")?;
+        let error = result.expect_err("changed selection must not return a cursor");
+        assert_eq!(error.code(), if admit { "active_ingest" } else { "library_busy" });
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select from runtime_graph_node where id = $1)",
+            )
+            .bind(node_id)
+            .fetch_one(pool)
+            .await?
+        );
+    }
+    Ok(())
+}
+
+async fn race_graph_selection_with_committed_admission(
+    fixture: &KnowledgeLifecycleFixture,
+    cursor: &serde_json::Value,
+    node_id: Uuid,
+) -> Result<()> {
+    let pool = &fixture.state.persistence.postgres;
+    let version_before =
+        catalog_repository::get_library_source_truth_version(pool, fixture.library_id).await?;
+    let mut barrier = pool.begin().await?;
+    sqlx::query("lock table runtime_graph_evidence in access exclusive mode")
+        .execute(&mut *barrier)
+        .await?;
+    let barrier_pid =
+        sqlx::query_scalar::<_, i32>("select pg_backend_pid()").fetch_one(&mut *barrier).await?;
+    let batch = maintenance_gc::run_runtime_graph_scheduler_batch_with_budget_for_test(
+        &fixture.state,
+        fixture.library_id,
+        Some(cursor),
+        4,
+    );
+    let admit = async move {
+        let scanning_pid = crate::postgres_activity::wait_for_blocked_query(
+            pool,
+            barrier_pid,
+            "runtime_graph_evidence",
+        )
+        .await?;
+        let admission = fixture
+            .state
+            .application_services
+            .content
+            .upload_inline_document(
+                &fixture.state,
+                UploadInlineDocumentCommand {
+                    enrichment_scope: None,
+                    workspace_id: fixture.workspace_id,
+                    library_id: fixture.library_id,
+                    external_key: Some(format!("runtime-graph-gc-admission-{}", Uuid::now_v7())),
+                    idempotency_key: None,
+                    requested_by_principal_id: None,
+                    request_surface: "rest".to_owned(),
+                    source_identity: None,
+                    file_name: "runtime-graph-gc-admission.txt".to_owned(),
+                    title: None,
+                    document_hint: None,
+                    mime_type: Some("text/plain".to_owned()),
+                    file_bytes: b"admitted while the graph selection waits\n".to_vec(),
+                    parent_external_key: None,
+                },
+            )
+            .await
+            .context("admission must commit while the graph selection waits")?;
+        let mutation_id = admission.mutation.mutation.id;
+        let job_id = admission.mutation.job_id.context("admission queued no ingest job")?;
+        // A separate connection sees only committed mutations.
+        let mut observer = PgConnection::connect_with(&pool.connect_options()).await?;
+        let visible = sqlx::query_as::<_, (String, Uuid, Uuid)>(
+            "select mutation_state::text, workspace_id, library_id
+             from content_mutation where id = $1",
+        )
+        .bind(mutation_id)
+        .fetch_optional(&mut observer)
+        .await?;
+        observer.close().await?;
+        assert_eq!(
+            visible,
+            Some(("accepted".to_owned(), fixture.workspace_id, fixture.library_id)),
+            "the committed admission must be visible before the barrier is released",
+        );
+        assert_eq!(
+            crate::postgres_activity::wait_for_blocked_query(
+                pool,
+                barrier_pid,
+                "runtime_graph_evidence",
+            )
+            .await?,
+            scanning_pid,
+            "the graph selection must still wait while the mutation is visible",
+        );
+        barrier.commit().await?;
+        Ok::<_, anyhow::Error>((mutation_id, job_id))
+    };
+    let (result, admitted) = tokio::join!(batch, admit);
+    let (mutation_id, job_id) = admitted?;
+    let error = result.expect_err("a committed admission must make graph GC defer");
+    assert_eq!(error.code(), "active_ingest");
+    assert!(
+        catalog_repository::get_library_source_truth_version(pool, fixture.library_id).await?
+            > version_before,
+        "the admitted mutation must advance the library source generation",
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "select exists(select from runtime_graph_node where id = $1)"
+        )
+        .bind(node_id)
+        .fetch_one(pool)
+        .await?,
+        "a deferred graph GC must not delete the candidate node",
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "select mutation_state::text from content_mutation where id = $1",
+        )
+        .bind(mutation_id)
+        .fetch_one(pool)
+        .await?,
+        "accepted",
+        "the deferred graph GC must leave the committed mutation untouched",
+    );
+    sqlx::query("delete from ingest_job where id = $1").bind(job_id).execute(pool).await?;
+    let resumed = maintenance_gc::run_runtime_graph_scheduler_batch_with_budget_for_test(
+        &fixture.state,
+        fixture.library_id,
+        Some(cursor),
+        4,
+    )
+    .await?;
+    assert_eq!(resumed.nodes_removed, 1, "the deferred node must stay a GC candidate");
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "select exists(select from runtime_graph_node where id = $1)"
+        )
+        .bind(node_id)
+        .fetch_one(pool)
+        .await?,
+        "the resumed graph GC must remove the retained zombie node",
+    );
     Ok(())
 }
 
@@ -449,8 +703,10 @@ async fn runtime_graph_scheduler_enforces_physical_budget_and_replays_lost_curso
             pool,
             leased.id,
             "runtime-graph-scheduler-b",
-            first_batch.physical_rows_removed + replay.physical_rows_removed,
-            0,
+            Completion::Succeeded {
+                rows_removed: first_batch.physical_rows_removed + replay.physical_rows_removed,
+                bytes_reclaimed: 0,
+            },
             std::time::Duration::from_secs(60),
         )
         .await?;
@@ -480,27 +736,42 @@ async fn runtime_graph_scheduler_enforces_physical_budget_and_replays_lost_curso
         assert_eq!(current_vectors.len(), 1);
         assert_eq!(current_vectors[0].embedding_model_key, embedding_profile_key);
 
-        sqlx::query(
-            "update maintenance_job_run
-             set state = 'pending', owner_node = null, heartbeat_at = null,
-                 attempts = 0, error_code = null, error_text = null,
-                 last_started_at = null,
-                 next_due_at = now()
-             where class = 'gc.runtime-graph'
-               and scope_kind = 'library'
-               and scope_id = $1",
-        )
-        .bind(fixture.library_id)
-        .execute(pool)
-        .await?;
-        let before_busy_scheduler = maintenance_lease::load(
-            pool,
-            MaintenanceClass::GcRuntimeGraph,
-            Scope::Library(fixture.library_id),
-        )
-        .await?
-        .context("runtime graph lease disappeared before busy scheduler witness")?;
+        let make_due = async || {
+            sqlx::query("update maintenance_job_run set next_due_at = now() where id = $1")
+                .bind(leased.id)
+                .execute(pool)
+                .await
+        };
+        let acquire = async || {
+            make_due().await?;
+            maintenance_lease::acquire_next_due(
+                pool,
+                MaintenanceClass::GcRuntimeGraph,
+                "retry-owner",
+                maintenance_lease::AcquirePreference::InFlight,
+                std::time::Duration::from_secs(3600),
+            )
+            .await?
+            .context("expected a pending retry")
+        };
+        let fail = async || {
+            maintenance_lease::fail(
+                pool,
+                acquire().await?.id,
+                "retry-owner",
+                "graph",
+                "graph write failed",
+                maintenance_lease::DEFAULT_MAX_ATTEMPTS,
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        };
+        assert!(matches!(fail().await?, maintenance_lease::FailOutcome::Retry { attempts: 1, .. }));
+        make_due().await?;
+        let before_busy_scheduler =
+            load_library_runtime_graph_row(pool, fixture.library_id).await?;
 
+        select_after_graph_evidence_changes(&fixture, &node_phase).await?;
         let admission_blocked_node = Uuid::from_u128(1_200);
         insert_runtime_graph_gc_zombie_node(pool, fixture.library_id, admission_blocked_node)
             .await?;
@@ -548,8 +819,9 @@ async fn runtime_graph_scheduler_enforces_physical_budget_and_replays_lost_curso
         assert_eq!(after_busy_scheduler.attempts, before_busy_scheduler.attempts);
         assert!(after_busy_scheduler.owner_node.is_none());
         assert!(after_busy_scheduler.heartbeat_at.is_none());
-        assert!(after_busy_scheduler.error_code.is_none());
-        assert!(after_busy_scheduler.error_text.is_none());
+        assert_eq!(after_busy_scheduler.error_code.as_deref(), Some("graph"));
+        assert_eq!(after_busy_scheduler.error_text.as_deref(), Some("graph write failed"));
+        assert_eq!(after_busy_scheduler.cursor_json, before_busy_scheduler.cursor_json);
         assert_eq!(
             after_busy_scheduler.rows_removed_total,
             before_busy_scheduler.rows_removed_total,
@@ -584,8 +856,82 @@ async fn runtime_graph_scheduler_enforces_physical_budget_and_replays_lost_curso
         .fetch_one(pool)
         .await?;
         assert_eq!(committed_job, 1);
+        make_due().await?;
+        maintenance_scheduler::process_runtime_graph_class_once_for_test(
+            &fixture.state,
+            "runtime-graph-scheduler-active",
+        )
+        .await;
+        let active = load_library_runtime_graph_row(pool, fixture.library_id).await?;
+        assert_eq!(active.state, MaintenanceRunState::Pending);
+        assert_eq!(active.attempts, 1);
+        assert_eq!(active.error_code, after_busy_scheduler.error_code);
+        assert_eq!(active.error_text, after_busy_scheduler.error_text);
+        assert!(active.last_completed_at > after_busy_scheduler.last_completed_at);
+        assert!(active.owner_node.is_none() && active.heartbeat_at.is_none());
+        sqlx::query("delete from ingest_job where id = $1")
+            .bind(admitted_job_id)
+            .execute(pool)
+            .await?;
+        let retry = acquire().await?;
+        let stale = maintenance_lease::complete(
+            pool,
+            retry.id,
+            "runtime-graph-scheduler-active",
+            Completion::Deferred,
+            maintenance_scheduler::ACTIVE_INGEST_RETRY,
+        )
+        .await;
+        assert!(matches!(stale, Err(LeaseError::LostOwnership { .. })));
+        maintenance_lease::complete(
+            pool,
+            retry.id,
+            "retry-owner",
+            Completion::Succeeded { rows_removed: 0, bytes_reclaimed: 0 },
+            std::time::Duration::from_secs(60),
+        )
+        .await?;
+        let healthy = load_library_runtime_graph_row(pool, fixture.library_id).await?;
+        assert_eq!(healthy.attempts, 0);
+        assert!(healthy.error_code.is_none() && healthy.error_text.is_none());
+        race_graph_selection_with_admission(&fixture, &node_phase, admission_blocked_node).await?;
+        for attempts in 1..maintenance_lease::DEFAULT_MAX_ATTEMPTS {
+            assert!(matches!(
+                fail().await?,
+                maintenance_lease::FailOutcome::Retry { attempts: count, .. } if count == attempts
+            ));
+            make_due().await?;
+            maintenance_scheduler::process_runtime_graph_class_once_for_test(
+                &fixture.state,
+                "runtime-graph-scheduler-active",
+            )
+            .await;
+        }
+        assert_eq!(
+            fail().await?,
+            maintenance_lease::FailOutcome::DeadLetter {
+                attempts: maintenance_lease::DEFAULT_MAX_ATTEMPTS,
+            }
+        );
 
         Ok(())
+    }
+    .await;
+
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis"]
+async fn runtime_graph_gc_defers_to_admission_committed_during_evidence_scan() -> Result<()> {
+    let fixture = KnowledgeLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let node_phase = serde_json::json!({"version": 1, "phase": "zombie_nodes"});
+        let node_id = Uuid::now_v7();
+        insert_runtime_graph_gc_zombie_node(pool, fixture.library_id, node_id).await?;
+        race_graph_selection_with_committed_admission(&fixture, &node_phase, node_id).await
     }
     .await;
 
@@ -2801,7 +3147,7 @@ async fn postgres_gc_reclaims_vectors_of_soft_deleted_documents() -> Result<()> 
 async fn refused_inline_revision_vector_delete_is_observable_and_gc_backstopped() -> Result<()> {
     use std::sync::{Arc, Mutex};
 
-    use ironrag_backend::shared::cancellation::revision_chunk_vector_delete_fault;
+    use ironrag_backend::shared::cancellation::IngestVectorFault;
     use tracing::field::{Field, Visit};
     use tracing::{Event, Level, Subscriber};
     use tracing_subscriber::Layer;
@@ -2933,7 +3279,7 @@ async fn refused_inline_revision_vector_delete_is_observable_and_gc_backstopped(
             tracing_subscriber::registry().with(EventCollector { events: Arc::clone(&captured) });
         let guard = tracing::subscriber::set_default(subscriber);
 
-        revision_chunk_vector_delete_fault::install(revision_id);
+        IngestVectorFault::Delete.install(revision_id);
         let deleted = fixture
             .state
             .application_services
@@ -4106,8 +4452,7 @@ async fn postgres_gc_removes_only_superseded_vectors() -> Result<()> {
             &fixture.state.persistence.postgres,
             leased.id,
             "scheduler-a",
-            1,
-            0,
+            Completion::Succeeded { rows_removed: 1, bytes_reclaimed: 0 },
             std::time::Duration::from_secs(60),
         )
         .await;

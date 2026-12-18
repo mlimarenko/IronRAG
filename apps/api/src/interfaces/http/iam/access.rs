@@ -12,8 +12,8 @@ use super::*;
     params(("userId" = uuid::Uuid, Path, description = "User principal id whose access is read")),
     responses(
         (status = 200, description = "Workspace and library grants with the current `ETag` header", body = UserAccessResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not a system administrator"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "User not found"),
     ),
 )]
@@ -86,8 +86,8 @@ async fn verify_user_access_revision(
     responses(
         (status = 200, description = "Updated grants with the new `ETag` header", body = UserAccessResponse),
         (status = 400, description = "Invalid permission kind for a resource"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not a system administrator"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "User, workspace or library not found"),
         (status = 409, description = "The optional `If-Match` header did not match the current access ETag; re-fetch with GET and retry"),
     ),

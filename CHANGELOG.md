@@ -1,5 +1,99 @@
 # Changelog
 
+## 0.6.7
+
+### Added
+
+- The Documents table supports personal column settings: show or hide columns,
+  reorder, pin, resize and reset them.
+- `count_word_occurrences` can return matching documents page by page with
+  `limit` and `continuationToken`. Each page repeats totals for the authorized
+  scope, and `matchingDocuments` is exact when `complete` is `true`.
+- Account setup can select TypeSafe Jev, and the seeded AI model catalog includes
+  newer OpenAI, Anthropic, Google, DeepSeek and RouterAI models and prices,
+  including DeepSeek V4.1 Flash revision 1214.
+- Graph nodes can be selected from the keyboard with arrow keys and Home/End
+  without moving focus over the canvas.
+
+### Fixed
+
+- Grounded answers check exact values, field parameters, counts, quotes, event
+  times and boundaries, row order, array elements, links, Markdown and graph
+  fragments and HTTP request pairs against original source text and the selected
+  revision. They keep confirmed citations and adjacent source lines within the
+  answer budget and distinguish answer, link and search failures in HTTP and MCP.
+- Date and time questions honor explicit UTC offsets, JSONL event times, time
+  window boundaries and chronological order instead of treating equivalent
+  calendar dates as ambiguous.
+- Word counts use original UTF-8 source text for text files and structured
+  records, and extracted text for HTML, office, PDF and images. They count before
+  hyphenation or layout repair and require a full-source check before reporting
+  exact totals.
+- The semantic verifier distinguishes a supported incomplete excerpt from a
+  refusal: supported answers with undetermined completeness remain visible
+  without claiming `factual_ready`, and strict mode no longer replaces them with
+  a generic refusal. Closing quotation marks and a trailing document citation
+  stay with the sentence they support.
+- Original images are verified against their stored checksum and byte size in
+  one bounded read before serving or vision recognition, and a partial object is
+  never returned as the full original. Image questions deliver the verified
+  original revision to the model as an attachment instead of base64 text, and
+  answers report requested values and document text without claiming that the
+  original image matches the transcription.
+- Strict verification still requires complete evidence for `factual_ready`;
+  saved verdicts, count witnesses and source access remain bound to the checked
+  revision.
+- Assistant turn costs include child `grounded_answer` executions, tool searches
+  and image descriptions, with references for each contributing provider call.
+- Document admission, publication and graph maintenance use separate locks and
+  fences: protected source writes stay unavailable during visibility changes and
+  deletion, intake no longer waits behind expensive graph cleanup or unrelated
+  library work, graph reads stay consistent across visibility changes, graph
+  cleanup rechecks selected candidates, and worker shutdown releases rebuild
+  locks.
+- Published text becomes readable during background graph rebuilds; interrupted
+  enrichment resumes after publication and retries reuse saved vectors for the
+  active profile. Concurrent vector manifest creation for one profile is
+  serialized.
+- Library summaries report node, edge and relation-type counts from the readable
+  graph, report zero when no graph is readable, and mark stale graphs as
+  incomplete when only current-source elements are counted.
+- The Documents table keeps selection, focus and page controls across bulk
+  actions and narrow screens; dates, prices and short values stay on one line.
+  Graph and document panels keep list data and action errors visible while
+  refreshes load, and navigation returns to Documents when overview counts are
+  incomplete.
+- Administration sections load on demand, browser tab titles and graph controls
+  are localized, and the footer fits touch screens.
+- Deferred or skipped maintenance runs retain the prior error count and
+  last-success timestamp; only a successful run clears errors.
+- Connector state volumes use an OS file lock before SQLite opens, independent
+  of PID liveness. Connector retries respect provider deadlines, reject
+  redirects, do not retry named ingest-job execution, and stop receipt polling
+  after a published child revision.
+- Compose reset preserves an edited `.env` and custom port, validates effective
+  configuration and volumes, and requires matching project and volume labels.
+
+### Changed
+
+- Search and navigation controls behave consistently across tables, the graph
+  workbench and conversation history.
+- Provider policy is applied during query compilation, and MCP publication and
+  link checks use one snapshot selected by document and revision without loading
+  candidate cards.
+- Unused large trigram and chunk indexes are removed.
+
+### Performance
+
+- Grounded-answer preparation shares one repeatable-read snapshot for library
+  summary and recent documents, skips unused recent-document loads, coalesces
+  concurrent provider client setup, batches profile source-context reads, runs up
+  to four lexical searches concurrently, uses scoped GIN search above row
+  thresholds and avoids trigram scans for single-letter words.
+- Graph operations count nodes and edges in one query, overlap graph loading with
+  vector preparation, parallelize bulk projection loads, precompute staged
+  support counts, add covering indexes and accumulate rebuild data in memory.
+
 ## 0.6.6
 
 ### Added

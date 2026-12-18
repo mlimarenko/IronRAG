@@ -175,6 +175,7 @@ mod word_count_scope_tests {
             workspace_id: Some(workspace_id),
             token_kind: crate::interfaces::http::auth::AuthTokenKind::Principal(
                 crate::domains::iam::PrincipalKind::ApiToken,
+                1,
             ),
             scopes: vec!["document_read".to_string()],
             grants: vec![crate::interfaces::http::auth::AuthGrant {
@@ -257,8 +258,67 @@ pub(crate) async fn count_word_occurrences(
     state: &AppState,
     library_ref: &str,
     word: &crate::infra::repositories::content_document_list_repository::ExactWord,
+    limit: Option<u64>,
+    continuation: Option<&str>,
     portal_query_execution_id: Option<Uuid>,
 ) -> Result<McpWordCountResponse, ApiError> {
+    use crate::mcp_types::MAX_WORD_COUNT_PAGE_SIZE;
+
+    let limit = limit.unwrap_or(MAX_WORD_COUNT_PAGE_SIZE);
+    if !(1..=MAX_WORD_COUNT_PAGE_SIZE).contains(&limit) {
+        return Err(ApiError::invalid_mcp_tool_call("invalid word count evidence limit"));
+    }
+    let invalid =
+        || ApiError::invalid_continuation_token("invalid or stale word count continuation");
+    let start = match continuation {
+        None => 0,
+        Some(token) => token
+            .split_once('.')
+            .filter(|(index, digest)| {
+                index.len() <= 20
+                    && index.bytes().all(|b| b.is_ascii_digit())
+                    && digest.len() == 64
+                    && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .and_then(|(index, _)| index.parse::<u64>().ok())
+            .filter(|index| *index > 0)
+            .ok_or_else(invalid)?,
+    };
+    let end = start.checked_add(limit).ok_or_else(invalid)?;
+    let (library, mut page) = scan_word_count(auth, state, library_ref, word, start..end).await?;
+    if let Some(token) = continuation
+        && (page.evidence.is_empty()
+            || page.witness.as_ref().is_none_or(|w| w.continuation(start) != token))
+    {
+        return Err(invalid());
+    }
+    let next = start + page.evidence.len() as u64;
+    if let Some(witness) = &page.witness
+        && page.exact_matching_documents().is_some_and(|matching| next < matching)
+    {
+        page.continuation_token = Some(witness.continuation(next));
+    }
+    // Bind partial counts too, before any result reaches a portal transcript.
+    if let Some(execution_id) = portal_query_execution_id {
+        record_execution_count_scope_binding(
+            state,
+            execution_id,
+            library.workspace_id,
+            library.id,
+            &count_scope_binding(auth, library.workspace_id, library.id),
+        )
+        .await?;
+    }
+    Ok(page)
+}
+
+async fn scan_word_count(
+    auth: &AuthContext,
+    state: &AppState,
+    library_ref: &str,
+    word: &crate::infra::repositories::content_document_list_repository::ExactWord,
+    evidence_range: std::ops::Range<u64>,
+) -> Result<(catalog_repository::CatalogLibraryRow, McpWordCountResponse), ApiError> {
     use crate::infra::repositories::content_document_list_repository::count_exact_word;
 
     auth.require_any_scope(POLICY_MCP_MEMORY_READ)?;
@@ -270,12 +330,32 @@ pub(crate) async fn count_word_occurrences(
     if ids.as_ref().is_some_and(|ids| ids.len() > 10_000) {
         return Err(ApiError::knowledge_not_ready("authorized document scope exceeds count limit"));
     }
+    let evidence_offset = evidence_range.start;
     let result = count_exact_word(
         &state.persistence.postgres,
         library.workspace_id,
         library.id,
         ids.as_deref(),
         word,
+        evidence_range,
+        |source| async move {
+            crate::services::content::storage::validate_revision_storage_key(
+                library.workspace_id,
+                library.id,
+                &source.storage_key,
+            )
+            .ok()?;
+            state
+                .content_storage
+                .read_verified_revision_source(
+                    &source.storage_key,
+                    &source.checksum,
+                    source.byte_size,
+                )
+                .await
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        },
     )
     .await
     .map_err(|error| match error {
@@ -284,24 +364,12 @@ pub(crate) async fn count_word_occurrences(
         }
         error => ApiError::internal_with_log(error, "word count failed"),
     })?;
-    // The private binding is recorded before the payload can become model
-    // input or durable transcript. This runs for complete and partial counts
-    // alike; a direct MCP session has no portal execution to bind.
-    if let Some(execution_id) = portal_query_execution_id {
-        record_execution_count_scope_binding(
-            state,
-            execution_id,
-            library.workspace_id,
-            library.id,
-            &count_scope_binding(auth, library.workspace_id, library.id),
-        )
-        .await?;
-    }
-    Ok(McpWordCountResponse {
+    let page = McpWordCountResponse {
         library: library_ref.to_owned(),
         word: word.literal().to_owned(),
         complete: result.incomplete_documents == 0,
         total: result.total,
+        matching_documents: result.matching_documents,
         countable_documents: result.countable_documents,
         incomplete_documents: result.incomplete_documents,
         document_grants_only: ids.is_some(),
@@ -316,6 +384,8 @@ pub(crate) async fn count_word_occurrences(
                 count: item.count,
             })
             .collect(),
+        evidence_offset,
+        continuation_token: None,
         evidence_truncated: result.evidence_truncated,
         witness: result.snapshot_digest.map(|snapshot_digest| McpWordCountWitness {
             principal_id: auth.principal_id,
@@ -326,7 +396,8 @@ pub(crate) async fn count_word_occurrences(
             snapshot_digest,
             source_truth_version: result.source_truth_version,
         }),
-    })
+    };
+    Ok((library, page))
 }
 
 /// Reauthorize and compare the entire active scope and current readable text.
@@ -341,19 +412,28 @@ pub(crate) async fn word_count_witness_is_current(
     library_ref: &str,
     observation: &McpWordCountResponse,
 ) -> Result<bool, ApiError> {
-    let (Some(witness), Some(total)) = (&observation.witness, observation.exact_total()) else {
+    let (Some(witness), Some(total), Some(matching_documents)) =
+        (&observation.witness, observation.exact_total(), observation.exact_matching_documents())
+    else {
         return Ok(false);
     };
     let word = crate::infra::repositories::content_document_list_repository::ExactWord::parse(
         &witness.word,
     )
     .map_err(ApiError::invalid_mcp_tool_call)?;
-    let current = count_word_occurrences(auth, state, library_ref, &word, None).await?;
+    if observation.evidence_offset != 0 {
+        return Ok(false);
+    }
+    let (_, current) =
+        scan_word_count(auth, state, library_ref, &word, 0..observation.evidence.len() as u64)
+            .await?;
     Ok(current.witness.as_ref() == Some(witness)
         && current.exact_total() == Some(total)
+        && current.exact_matching_documents() == Some(matching_documents)
         && current.countable_documents == observation.countable_documents
         && current.document_grants_only == observation.document_grants_only
-        && current.evidence.starts_with(&observation.evidence))
+        && current.evidence == observation.evidence
+        && current.evidence_truncated == observation.evidence_truncated)
 }
 
 pub(crate) fn word_count_scope_matches(

@@ -451,8 +451,8 @@ pub async fn any_effective_binding_model_supports_purpose(
 ///
 /// The lateral selection preserves the defined precedence and tie-breakers:
 /// library, workspace, instance; then `updated_at desc, id desc`.
-pub async fn list_effective_runtime_bindings(
-    postgres: &PgPool,
+pub async fn list_effective_runtime_bindings<'e>(
+    postgres: impl sqlx::Executor<'e, Database = Postgres>,
     library_id: Uuid,
     binding_purposes: &[String],
 ) -> Result<Vec<EffectiveRuntimeBindingRow>, sqlx::Error> {

@@ -4,10 +4,10 @@ use uuid::Uuid;
 use super::identity::{content_request_identity, visibility_request_identity};
 use super::{
     AdmissionError, AdmissionFailpoint, AdmissionOutcome, ContentAdmissionBundle,
-    ContentAdmissionRequest, ContentAdmissionTarget, NewJob, NewMutation, RevisionAdmission,
-    begin_request_admission, check_failpoint, find_mutation_for_update, fingerprint,
-    idempotency_scope, insert_job, insert_mutation, load_job, load_operation_by_subject,
-    lock_library,
+    ContentAdmissionRequest, ContentAdmissionTarget, DocumentTarget, NewJob, NewMutation,
+    RevisionAdmission, begin_request_admission, check_failpoint, find_mutation_for_update,
+    fingerprint, idempotency_scope, insert_job, insert_mutation, load_job,
+    load_operation_by_subject, lock_document_admission,
 };
 use crate::domains::content::{DocumentHintBase, derive_document_role};
 use crate::infra::repositories::{
@@ -56,7 +56,13 @@ pub async fn admit_visibility_intent_with_failpoint(
     let digest = fingerprint(&identity)?;
     let scope = idempotency_scope(request.workspace_id, request.requested_by_principal_id);
     let mut transaction = begin_request_admission(postgres).await?;
-    lock_library(&mut transaction, request.workspace_id, request.library_id).await?;
+    lock_document_admission(
+        &mut transaction,
+        request.workspace_id,
+        request.library_id,
+        DocumentTarget::Existing(request.document_id),
+    )
+    .await?;
     // Compare immutable identity before taking any foreign mutation/document lock.
     let existing = find_mutation_for_update(
         &mut transaction,
@@ -286,11 +292,24 @@ pub async fn admit_content_with_failpoint(
     request: &ContentAdmissionRequest,
     failpoint: Option<AdmissionFailpoint>,
 ) -> Result<AdmissionOutcome<ContentAdmissionBundle>, AdmissionError> {
-    admit_content_request(postgres, request, AdmissionSource::Direct, failpoint).await
+    let transaction = begin_request_admission(postgres).await?;
+    admit_content_request(transaction, request, AdmissionSource::Direct, failpoint).await
+}
+
+impl ContentAdmissionRequest {
+    fn mutation_key<'a>(&'a self, scope: &'a str) -> super::MutationKey<'a> {
+        super::MutationKey {
+            workspace_id: self.workspace_id,
+            principal_id: self.requested_by_principal_id,
+            scope,
+            surface: &self.request_surface,
+            key: self.idempotency_key.as_deref(),
+        }
+    }
 }
 
 pub(crate) async fn admit_content_request(
-    postgres: &sqlx::PgPool,
+    mut transaction: Transaction<'_, Postgres>,
     request: &ContentAdmissionRequest,
     source: AdmissionSource<'_>,
     failpoint: Option<AdmissionFailpoint>,
@@ -298,7 +317,17 @@ pub(crate) async fn admit_content_request(
     if let AdmissionSource::StagedUpload(bytes) = source {
         verify_staged_upload(request, bytes)?;
     }
-    let mut transaction = begin_request_admission(postgres).await?;
+    let scope = idempotency_scope(request.workspace_id, request.requested_by_principal_id);
+    let target = match &request.target {
+        ContentAdmissionTarget::Existing { document_id } => DocumentTarget::Existing(*document_id),
+        ContentAdmissionTarget::New { external_key, .. } => DocumentTarget::Create {
+            external_key: external_key.as_deref(),
+            key: request.mutation_key(&scope),
+            page: None,
+        },
+    };
+    lock_document_admission(&mut transaction, request.workspace_id, request.library_id, target)
+        .await?;
     let outcome =
         admit_content_in_transaction(&mut transaction, request, source, failpoint).await?;
     transaction.commit().await?;
@@ -325,7 +354,7 @@ fn verify_staged_upload(
     Ok(())
 }
 
-/// Web capture admits each page under the same transaction as its parent lock.
+/// The request or its enclosing web capture already locked the active library.
 pub(super) async fn admit_content_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     request: &ContentAdmissionRequest,
@@ -338,18 +367,8 @@ pub(super) async fn admit_content_in_transaction(
     }
     let request = &normalized;
     let scope = idempotency_scope(request.workspace_id, request.requested_by_principal_id);
-    lock_library(transaction, request.workspace_id, request.library_id).await?;
-    let existing_owner = find_mutation_for_update(
-        transaction,
-        super::MutationKey {
-            workspace_id: request.workspace_id,
-            principal_id: request.requested_by_principal_id,
-            scope: &scope,
-            surface: &request.request_surface,
-            key: request.idempotency_key.as_deref(),
-        },
-    )
-    .await?;
+    let existing_owner =
+        find_mutation_for_update(transaction, request.mutation_key(&scope)).await?;
     let intent_identity = load_payload_intent_identity(transaction, request).await?;
     if let Some(identity) = intent_identity.as_ref()
         && request
@@ -814,7 +833,13 @@ pub(crate) async fn update_document_hint(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(AdmissionError::TargetDocumentNotFound { document_id })?;
-    lock_library(&mut tx, workspace_id, library_id).await?;
+    lock_document_admission(
+        &mut tx,
+        workspace_id,
+        library_id,
+        DocumentTarget::Existing(document_id),
+    )
+    .await?;
     let head = content_document_head_repository::get_document_head_for_update_with_executor(
         &mut *tx,
         document_id,

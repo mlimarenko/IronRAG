@@ -41,10 +41,11 @@ use crate::{
     interfaces::http::{
         auth::AuthContext,
         authorization::{
-            POLICY_QUERY_READ, POLICY_QUERY_RUN, ensure_live_query_count_scope_visible,
-            ensure_query_count_scope_visible, filter_query_conversation_detail_for_count_scope,
-            load_library_and_authorize, load_query_execution_and_authorize,
-            load_query_session_and_authorize,
+            POLICY_QUERY_READ, POLICY_QUERY_RUN, ensure_live_query_admitted_search_visible,
+            ensure_live_query_count_scope_visible, ensure_query_count_scope_visible,
+            ensure_query_execution_admitted_search_visible,
+            filter_query_conversation_detail_for_visible_executions, load_library_and_authorize,
+            load_query_execution_and_authorize, load_query_session_and_authorize,
         },
         router_support::ApiError,
     },
@@ -210,20 +211,25 @@ pub async fn list_sessions(
     Path(library_id): Path<Uuid>,
 ) -> Result<Json<QuerySessionListResponse>, ApiError> {
     let span = tracing::Span::current();
-    let _ = load_library_and_authorize(&auth, &state, library_id, POLICY_QUERY_READ).await?;
+    let library = load_library_and_authorize(&auth, &state, library_id, POLICY_QUERY_READ).await?;
     let conversations =
         state.application_services.query.list_conversations(&state, library_id).await?;
     let mut items = Vec::with_capacity(conversations.len());
+    let counts = state
+        .application_services
+        .query
+        .visible_turn_counts(
+            &state,
+            &auth,
+            library.workspace_id,
+            library_id,
+            &conversations.iter().map(|session| session.id).collect::<Vec<_>>(),
+            POLICY_QUERY_READ,
+        )
+        .await?;
     for conversation in conversations {
-        let turn_count = state
-            .application_services
-            .query
-            .count_conversation_turns(&state, conversation.id)
-            .await?;
-        items.push(map_session_list_item_with_turn_count(
-            conversation,
-            usize::try_from(turn_count).unwrap_or(usize::MAX),
-        ));
+        let turn_count = counts.get(&conversation.id).copied().unwrap_or_default();
+        items.push(map_session_list_item_with_turn_count(conversation, turn_count));
     }
     span.record("item_count", items.len());
     let total = i64::try_from(items.len()).unwrap_or(i64::MAX);
@@ -343,7 +349,8 @@ pub async fn list_session_turns(
     let span = tracing::Span::current();
     load_query_session_and_authorize(&auth, &state, session_id, POLICY_QUERY_READ).await?;
     let detail = state.application_services.query.get_conversation(&state, session_id).await?;
-    let detail = filter_query_conversation_detail_for_count_scope(&auth, &state, detail).await?;
+    let detail =
+        filter_query_conversation_detail_for_visible_executions(&auth, &state, detail).await?;
     let items: Vec<_> = detail.turns.into_iter().map(map_turn).collect();
     span.record("item_count", items.len());
     let total = i64::try_from(items.len()).unwrap_or(i64::MAX);
@@ -379,12 +386,21 @@ pub async fn get_session_turn(
     State(state): State<AppState>,
     Path((session_id, turn_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ironrag_contracts::assistant::AssistantTurn>, ApiError> {
-    load_query_session_and_authorize(&auth, &state, session_id, POLICY_QUERY_READ).await?;
+    let session =
+        load_query_session_and_authorize(&auth, &state, session_id, POLICY_QUERY_READ).await?;
     let turn = state.application_services.query.get_turn(&state, session_id, turn_id).await?;
-    if let Some(execution_id) = turn.execution_id
-        && !execution_count_scope_is_visible(&auth, &state, execution_id).await?
-    {
-        return Err(ApiError::resource_not_found("query_turn", turn_id));
+    if let Some(execution_id) = turn.execution_id {
+        if !execution_count_scope_is_visible(&auth, &state, execution_id).await? {
+            return Err(ApiError::resource_not_found("query_turn", turn_id));
+        }
+        ensure_query_execution_admitted_search_visible(
+            &auth,
+            &state,
+            session.workspace_id,
+            session.library_id,
+            execution_id,
+        )
+        .await?;
     }
     Ok(Json(map_turn(turn)))
 }
@@ -417,7 +433,8 @@ pub async fn get_session(
 ) -> Result<Json<ironrag_contracts::assistant::AssistantHydratedConversation>, ApiError> {
     let _ = load_query_session_and_authorize(&auth, &state, session_id, POLICY_QUERY_READ).await?;
     let detail = state.application_services.query.get_conversation(&state, session_id).await?;
-    let detail = filter_query_conversation_detail_for_count_scope(&auth, &state, detail).await?;
+    let detail =
+        filter_query_conversation_detail_for_visible_executions(&auth, &state, detail).await?;
     Ok(Json(map_session_detail(&state, detail).await?))
 }
 
@@ -469,6 +486,14 @@ pub async fn create_session_turn(
         outcome.execution.library_id,
     )
     .await?;
+    ensure_live_query_admitted_search_visible(
+        &auth,
+        &state,
+        outcome.execution.id,
+        outcome.execution.workspace_id,
+        outcome.execution.library_id,
+    )
+    .await?;
     Ok(Json(map_ui_turn_execution_response(outcome)).into_response())
 }
 
@@ -505,6 +530,14 @@ pub async fn get_execution(
     load_query_execution_and_authorize(&auth, &state, execution_id, POLICY_QUERY_READ).await?;
     let detail = state.application_services.query.get_execution(&state, execution_id).await?;
     ensure_query_count_scope_visible(&auth, &state, execution_id).await?;
+    ensure_query_execution_admitted_search_visible(
+        &auth,
+        &state,
+        detail.execution.workspace_id,
+        detail.execution.library_id,
+        execution_id,
+    )
+    .await?;
     Ok(Json(map_execution_detail(detail)))
 }
 
@@ -534,7 +567,8 @@ pub async fn get_execution_llm_context(
     State(state): State<AppState>,
     Path(execution_id): Path<Uuid>,
 ) -> Result<Json<crate::services::query::llm_context_debug::LlmContextSnapshot>, ApiError> {
-    load_query_execution_and_authorize(&auth, &state, execution_id, POLICY_QUERY_READ).await?;
+    let execution =
+        load_query_execution_and_authorize(&auth, &state, execution_id, POLICY_QUERY_READ).await?;
     state.application_services.query.get_execution(&state, execution_id).await?;
     let snapshot = crate::services::query::llm_context_debug::load_snapshot(
         &state.persistence.postgres,
@@ -544,6 +578,14 @@ pub async fn get_execution_llm_context(
     .map_err(|error| ApiError::internal_with_log(error, "internal"))?
     .ok_or_else(|| ApiError::resource_not_found("llm_context_snapshot", execution_id))?;
     ensure_query_count_scope_visible(&auth, &state, execution_id).await?;
+    ensure_query_execution_admitted_search_visible(
+        &auth,
+        &state,
+        execution.workspace_id,
+        execution.library_id,
+        execution_id,
+    )
+    .await?;
     Ok(Json(snapshot))
 }
 

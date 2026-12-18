@@ -95,35 +95,28 @@ pub(super) fn snapshot_entry_digest(path: String, bytes: &[u8]) -> SnapshotEntry
     }
 }
 
-/// What the `content_revision` rows folded for one encoded blob path say about
-/// its bytes.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct BlobPathExpectation {
-    /// Distinct digest segments (the prefix before the first `-` of the storage
-    /// key's last `/`-separated component) across every row that encodes here.
-    segments: BTreeSet<String>,
-    /// Distinct checksums that parse as exactly `sha256:` + 64 lowercase hex.
-    comparable: BTreeSet<String>,
+#[derive(Default)]
+pub(super) struct BlobExpectations {
+    /// Only keys with a comparable checksum appear here. One disagreement
+    /// rules out verification even if a later revision matches the key.
+    checksums_match: BTreeMap<String, bool>,
 }
 
-impl BlobPathExpectation {
-    /// The digest the byte contract proves for this blob, when it is proven:
-    /// every row names the same storage-key segment, that segment is itself 64
-    /// lowercase hex, and every comparable checksum names it too. A second row
-    /// with a differing comparable checksum, or a row deriving a different
-    /// segment, leaves the contract unproven rather than guessing.
-    pub(super) fn proven_digest(&self) -> Option<&str> {
-        if self.segments.len() != 1 {
-            return None;
-        }
-        let segment = self.segments.iter().next()?;
-        if !is_lowercase_sha256_hex(segment) {
-            return None;
-        }
-        if self.comparable.is_empty() || !self.comparable.iter().all(|value| value == segment) {
-            return None;
-        }
-        Some(segment)
+impl BlobExpectations {
+    pub(super) fn record(&mut self, storage_key: &str, checksum: &str) {
+        let Some(digest) = comparable_sha256_digest(checksum) else {
+            return;
+        };
+        let matches = storage_key_segment(storage_key) == Some(digest);
+        self.checksums_match
+            .entry(storage_key.to_owned())
+            .and_modify(|all_match| *all_match &= matches)
+            .or_insert(matches);
+    }
+
+    pub(super) fn proven_digest<'a>(&self, storage_key: &'a str) -> Option<&'a str> {
+        storage_key_segment(storage_key)
+            .filter(|_| self.checksums_match.get(storage_key) == Some(&true))
     }
 }
 
@@ -152,28 +145,6 @@ pub(super) fn storage_key_segment(storage_key: &str) -> Option<&str> {
     file_name.split_once('-').map(|(segment, _)| segment)
 }
 
-/// Folds `(storage_key, checksum)` pairs from `content_revision` rows into
-/// `expectations`, the per-encoded-path expectation the byte check later reads.
-/// The caller streams NDJSON and folds each line as it arrives, so no
-/// `(storage_key, checksum)` buffer is ever retained and the whole
-/// `content_revision` table cannot grow memory use. The blob path is never
-/// decoded backwards — `encode_blob_path` is lossy — so the fold goes from
-/// candidate storage keys to their encoded form, exactly as the exporter does.
-pub(super) fn fold_content_revision_blob_expectations<'a>(
-    expectations: &mut BTreeMap<String, BlobPathExpectation>,
-    rows: impl IntoIterator<Item = (&'a str, &'a str)>,
-) {
-    for (storage_key, checksum) in rows {
-        let expectation = expectations.entry(encode_blob_path(storage_key)).or_default();
-        if let Some(segment) = storage_key_segment(storage_key) {
-            expectation.segments.insert(segment.to_string());
-        }
-        if let Some(digest) = comparable_sha256_digest(checksum) {
-            expectation.comparable.insert(digest.to_string());
-        }
-    }
-}
-
 /// Verifies every observed blob against the `content_revision` byte contract.
 ///
 /// A contract-proven blob whose bytes disagree aborts the import before the
@@ -183,12 +154,12 @@ pub(super) fn fold_content_revision_blob_expectations<'a>(
 /// checksum together still passes.
 pub(super) fn verify_snapshot_blobs(
     observed: &SnapshotInventory,
-    expectations: &BTreeMap<String, BlobPathExpectation>,
+    expectations: &BlobExpectations,
 ) -> anyhow::Result<SnapshotBlobVerification> {
     let mut verification = SnapshotBlobVerification::default();
     for blob in &observed.blobs {
-        let encoded = blob.path.strip_prefix("blobs/").unwrap_or(&blob.path);
-        match expectations.get(encoded).and_then(BlobPathExpectation::proven_digest) {
+        let key = blob.path.strip_prefix("blobs/").context("missing blob path prefix")?;
+        match expectations.proven_digest(key) {
             Some(expected) if blob.sha256 == expected => verification.verified += 1,
             Some(expected) => {
                 return Err(anyhow!(
@@ -282,7 +253,7 @@ pub(super) async fn prevalidate_snapshot_archive_with_limits(
     let mut terminal_summary: Option<SnapshotSummary> = None;
     let mut decompressed_bytes = manifest_size;
     // Folded line by line as the NDJSON parts stream past; never buffered.
-    let mut blob_expectations: BTreeMap<String, BlobPathExpectation> = BTreeMap::new();
+    let mut blob_expectations = BlobExpectations::default();
     let mut content_closure = SnapshotContentClosure::default();
     while let Some(entry) = entries.next().await {
         let mut entry = entry.context("read snapshot prevalidation entry")?;
@@ -414,7 +385,7 @@ pub(super) async fn validate_ndjson_entry<R>(
     path: &str,
     table: &str,
     declared_size: u64,
-    blob_expectations: &mut BTreeMap<String, BlobPathExpectation>,
+    blob_expectations: &mut BlobExpectations,
     content_closure: &mut SnapshotContentClosure,
 ) -> anyhow::Result<(u64, SnapshotEntryDigest)>
 where
@@ -461,10 +432,6 @@ where
     ))
 }
 
-/// Counts one NDJSON row and, for `content_revision`, folds its
-/// `storage_key`/`checksum` pair into `blob_expectations` so prevalidation can
-/// later verify blob bytes. The line is parsed once for both purposes and the
-/// pair is never retained beyond this call.
 pub(super) fn validate_snapshot_recognition_policy(row: &serde_json::Value) -> anyhow::Result<()> {
     let policy = row
         .get("recognition_policy")
@@ -479,7 +446,7 @@ fn record_ndjson_line(
     line: &[u8],
     table: &str,
     rows: &mut u64,
-    blob_expectations: &mut BTreeMap<String, BlobPathExpectation>,
+    blob_expectations: &mut BlobExpectations,
     content_closure: &mut SnapshotContentClosure,
 ) -> anyhow::Result<()> {
     let Some(value) = parse_ndjson_line(line)? else {
@@ -496,10 +463,7 @@ fn record_ndjson_line(
             value.get("checksum").and_then(serde_json::Value::as_str),
         )
     {
-        fold_content_revision_blob_expectations(
-            blob_expectations,
-            std::iter::once((storage_key, checksum)),
-        );
+        blob_expectations.record(storage_key, checksum);
     }
     Ok(())
 }

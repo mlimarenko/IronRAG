@@ -37,11 +37,8 @@
 //! same gate, including `next_due_at` for full passes and retries. Fencing
 //! on the start retains generation changes that land during a lease.
 //!
-//! `ActiveIngest` is treated as a soft retry signal — the (class,
-//! scope) pair is re-queued with a short backoff and `attempts` is NOT
-//! incremented, so a library with continuously-in-flight ingest never
-//! drifts into dead-letter just because the sweeper could not get the
-//! advisory lock.
+//! A skipped dispatch preserves the last error and attempt count. Only a
+//! successful dispatch clears them; only a failure consumes a retry.
 
 mod billing;
 mod db_pool;
@@ -1074,7 +1071,7 @@ async fn handle_outcome(
             }
         }
         DispatchOutcome::Skipped { reason } => {
-            if requeue_active_ingest(&context, reason).await {
+            if requeue_skipped(&context, reason).await {
                 observation.outcome = GcRunOutcome::from_skip_reason(reason);
                 observation.skip_reason = Some(reason);
             } else {
@@ -1128,8 +1125,10 @@ async fn complete_sweep(
         context.pool,
         context.run.id,
         context.owner_node,
-        detail.rows_removed,
-        detail.bytes_reclaimed,
+        lease::Completion::Succeeded {
+            rows_removed: detail.rows_removed,
+            bytes_reclaimed: detail.bytes_reclaimed,
+        },
         next_interval,
     )
     .await
@@ -1145,17 +1144,12 @@ async fn complete_sweep(
     }
 }
 
-/// Soft re-queue. Returns `true` when the durable lease completion succeeded.
-async fn requeue_active_ingest(context: &SweepContext<'_>, reason: GcSkipReason) -> bool {
-    // Re-queue WITHOUT touching attempts — this is not a real
-    // failure. `complete` resets attempts; pass a short backoff as the
-    // row's `next_due_at` so the busy library is checked again soon.
+async fn requeue_skipped(context: &SweepContext<'_>, reason: GcSkipReason) -> bool {
     match lease::complete(
         context.pool,
         context.run.id,
         context.owner_node,
-        0,
-        0,
+        lease::Completion::Deferred,
         ACTIVE_INGEST_RETRY,
     )
     .await

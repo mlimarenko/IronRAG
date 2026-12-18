@@ -2570,6 +2570,18 @@ async fn seed_grid_document(
     mime_type: Option<&str>,
     byte_size: i64,
 ) -> anyhow::Result<Uuid> {
+    seed_grid_document_with_source(pool, fixture, key, file_name, mime_type, byte_size, None).await
+}
+
+async fn seed_grid_document_with_source(
+    pool: &PgPool,
+    fixture: &ContentRepositoryFixture,
+    key: &str,
+    file_name: &str,
+    mime_type: Option<&str>,
+    byte_size: i64,
+    source: Option<&[u8]>,
+) -> anyhow::Result<Uuid> {
     let document = content_document_repository::create_document(
         pool,
         &NewContentDocument {
@@ -2597,14 +2609,24 @@ async fn seed_grid_document(
                     revision_number: 1,
                     parent_revision_id: None,
                     content_source_kind: "upload",
-                    checksum: &format!("sha256:{}", hex::encode(Sha256::digest(key.as_bytes()))),
+                    checksum: &format!(
+                        "sha256:{}",
+                        hex::encode(Sha256::digest(source.unwrap_or(key.as_bytes())))
+                    ),
                     mime_type,
-                    byte_size,
+                    byte_size: match source {
+                        Some(source) => i64::try_from(source.len())?,
+                        None => byte_size,
+                    },
                     title: Some(file_name),
                     language_code: Some("en"),
                     source_uri: None,
                     document_hint: None,
-                    storage_key: Some(key),
+                    storage_key: if source.is_some() && mime_type == "text/plain" {
+                        None
+                    } else {
+                        Some(key)
+                    },
                     created_by_principal_id: Some(fixture.principal_id),
                 },
                 file_name,
@@ -2674,6 +2696,63 @@ async fn seed_grid_readable_revision(pool: &PgPool, revision_id: Uuid) -> anyhow
     Ok(())
 }
 
+async fn prepare_word_count_revision(
+    pool: &PgPool,
+    revision_id: Uuid,
+    text: &str,
+    source_format: &str,
+) -> anyhow::Result<()> {
+    sqlx::query("update knowledge_revision set normalized_text = $2 where revision_id = $1")
+        .bind(revision_id)
+        .bind(text)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "insert into knowledge_structured_revision (
+            revision_id, workspace_id, library_id, document_id, preparation_state,
+            normalization_profile, source_format, block_count, chunk_count,
+            typed_fact_count, outline_json, prepared_at, updated_at
+         ) select id, workspace_id, library_id, document_id, 'prepared',
+            'fixture-v1', $2, 0, 0, 0, '[]'::jsonb, now(), now()
+           from content_revision where id = $1",
+    )
+    .bind(revision_id)
+    .bind(source_format)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn seed_word_count_document(
+    pool: &PgPool,
+    fixture: &ContentRepositoryFixture,
+    key: &str,
+    file_name: &str,
+    text: &str,
+    pdf: bool,
+) -> anyhow::Result<Uuid> {
+    let pdf_source = format!("%PDF-1.7\n{key}\n");
+    let source = if pdf { pdf_source.as_bytes() } else { text.as_bytes() };
+    let document_id = seed_grid_document_with_source(
+        pool,
+        fixture,
+        key,
+        file_name,
+        Some(if pdf { "application/pdf" } else { "text/plain" }),
+        0,
+        Some(source),
+    )
+    .await?;
+    let revision_id: Uuid =
+        sqlx::query_scalar("select revision_id from knowledge_revision where document_id = $1")
+            .bind(document_id)
+            .fetch_one(pool)
+            .await?;
+    prepare_word_count_revision(pool, revision_id, text, if pdf { "pdf" } else { "text_like" })
+        .await?;
+    Ok(document_id)
+}
+
 #[tokio::test]
 #[ignore = "requires local postgres service"]
 async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
@@ -2681,20 +2760,12 @@ async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
     let (pool, temp_database) = connect_postgres(&settings).await?;
     let fixture = ContentRepositoryFixture::create(&pool).await?;
     let result = async {
-        let a =
-            seed_grid_document(&pool, &fixture, "word-a", "a.txt", Some("text/plain"), 1).await?;
-        let b =
-            seed_grid_document(&pool, &fixture, "word-b", "b.txt", Some("text/plain"), 1).await?;
-        for (id, text) in [(a, "Zevrin zevrin ZEVRIN Zevrins"), (b, "Zevrin Zevrin Zevrin Zevrin")]
-        {
-            sqlx::query(
-                "update knowledge_revision set normalized_text = $2 where document_id = $1",
-            )
-            .bind(id)
-            .bind(text)
-            .execute(&pool)
-            .await?;
-        }
+        let a = seed_word_count_document(
+            &pool, &fixture, "word-a", "a.txt", "Zevrin zevrin ZEVRIN Zevrins", false,
+        ).await?;
+        let b = seed_word_count_document(
+            &pool, &fixture, "word-b", "b.pdf", "Zevrin Zevrin Zevrin Zevrin", true,
+        ).await?;
         let word = content_document_list_repository::ExactWord::parse("Zevrin")
             .map_err(anyhow::Error::msg)?;
         macro_rules! count {
@@ -2705,26 +2776,27 @@ async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
                     fixture.library_id,
                     $ids,
                     &word,
+                    0..u64::MAX,
+                    |_| async { panic!("unexpected structured source") },
                 )
                 .await?
             };
         }
         let all = count!(None);
         assert_eq!(all.total, Some(7));
+        assert_eq!(all.matching_documents, Some(2));
         assert_eq!(all.evidence.len(), 2);
         assert!(all.evidence.iter().all(|row| row.title_unique_in_scope));
         let a_before = count!(Some(&[a]));
         assert_eq!(a_before.total, Some(3));
+        assert_eq!(a_before.matching_documents, Some(1));
         assert!(a_before.evidence.iter().all(|row| row.title_unique_in_scope));
-        let duplicate_title =
-            seed_grid_document(&pool, &fixture, "word-c", "a.txt", Some("text/plain"), 1).await?;
-        sqlx::query("update knowledge_revision set normalized_text = $2 where document_id = $1")
-            .bind(duplicate_title)
-            .bind("No match here")
-            .execute(&pool)
-            .await?;
+        let duplicate_title = seed_word_count_document(
+            &pool, &fixture, "word-c", "a.txt", "No match here", false,
+        ).await?;
         let duplicated_title = count!(Some(&[a, duplicate_title]));
         assert_eq!(duplicated_title.total, Some(3));
+        assert_eq!(duplicated_title.matching_documents, Some(1));
         assert_eq!(duplicated_title.evidence.len(), 1);
         assert_eq!(duplicated_title.evidence[0].document_title.as_deref(), Some("a.txt"));
         assert!(
@@ -2735,21 +2807,29 @@ async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
         assert_eq!(all.evidence.iter().find(|row| row.document_id == a).unwrap().count, 3);
         assert_eq!(all.evidence.iter().find(|row| row.document_id == b).unwrap().count, 4);
         assert_eq!(count!(Some(&[])).total, Some(0));
+        assert_eq!(count!(Some(&[])).matching_documents, Some(0));
         let absent = content_document_list_repository::ExactWord::parse("absent")
             .map_err(anyhow::Error::msg)?;
         let zero_before = content_document_list_repository::count_exact_word(
             &pool, fixture.workspace_id, fixture.library_id, None, &absent,
+            0..u64::MAX,
+            |_| async { panic!("unexpected structured source") },
         ).await?;
         assert_eq!(zero_before.total, Some(0));
+        assert_eq!(zero_before.matching_documents, Some(0));
         sqlx::query("update knowledge_revision set normalized_text = normalized_text || ' changed' where document_id = $1")
             .bind(b).execute(&pool).await?;
         let zero_after = content_document_list_repository::count_exact_word(
             &pool, fixture.workspace_id, fixture.library_id, None, &absent,
+            0..u64::MAX,
+            |_| async { panic!("unexpected structured source") },
         ).await?;
         assert_eq!(zero_after.total, Some(0));
+        assert_eq!(zero_after.matching_documents, Some(0));
         assert_ne!(zero_before.snapshot_digest, zero_after.snapshot_digest);
         assert_eq!(a_before.snapshot_digest, count!(Some(&[a])).snapshot_digest);
         let replacement_text = "Zevrin zevrin zevrin";
+        let replacement_source = b"%PDF-1.7\nreplacement\n";
         let replacement = create_imported_fixture_revision(
             &pool,
             &NewContentRevision {
@@ -2760,25 +2840,21 @@ async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
                 revision_number: 2,
                 parent_revision_id: Some(predecessor),
                 content_source_kind: "upload",
-                checksum: &format!("sha256:{}", hex::encode(Sha256::digest(replacement_text))),
-                mime_type: "text/plain",
-                byte_size: i64::try_from(replacement_text.len())?,
-                title: Some("new.txt"),
+                checksum: &format!("sha256:{}", hex::encode(Sha256::digest(replacement_source))),
+                mime_type: "application/pdf",
+                byte_size: i64::try_from(replacement_source.len())?,
+                title: Some("new.pdf"),
                 language_code: None,
                 source_uri: None,
                 document_hint: None,
-                storage_key: Some("new.txt"),
+                storage_key: Some("new.pdf"),
                 created_by_principal_id: Some(fixture.principal_id),
             },
-            "new.txt",
+            "new.pdf",
         )
         .await?;
         seed_grid_readable_revision(&pool, replacement.id).await?;
-        sqlx::query("update knowledge_revision set normalized_text = $2 where revision_id = $1")
-            .bind(replacement.id)
-            .bind(replacement_text)
-            .execute(&pool)
-            .await?;
+        prepare_word_count_revision(&pool, replacement.id, replacement_text, "pdf").await?;
         content_document_head_repository::upsert_document_head(
             &pool,
             &NewContentDocumentHead {
@@ -2793,6 +2869,7 @@ async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
         .await?;
         let after = count!(Some(&[a]));
         assert_eq!(after.total, a_before.total);
+        assert_eq!(after.matching_documents, Some(1));
         assert_ne!(after.snapshot_digest, a_before.snapshot_digest);
         assert_eq!(after.evidence[0].revision_id, replacement.id);
         sqlx::query("update knowledge_revision set normalized_text = $2 where revision_id = $1")
@@ -2803,6 +2880,7 @@ async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
         let changed_text = count!(Some(&[a]));
         assert_eq!(changed_text.evidence[0].revision_id, replacement.id);
         assert_eq!(changed_text.total, Some(4));
+        assert_eq!(changed_text.matching_documents, Some(1));
         assert!(changed_text.source_truth_version > after.source_truth_version);
         assert_ne!(changed_text.snapshot_digest, after.snapshot_digest);
         assert!(
@@ -2813,14 +2891,18 @@ async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
             .await?
             .context("count fixture document was not retired")?;
         assert_eq!(count!(None).total, Some(4));
+        assert_eq!(count!(None).matching_documents, Some(1));
         assert_eq!(count!(Some(&[b])).total, Some(0));
+        assert_eq!(count!(Some(&[b])).matching_documents, Some(0));
         let pending =
             seed_grid_document(&pool, &fixture, "pending", "pending.txt", None, 0).await?;
         let incomplete = count!(None);
         assert_eq!(incomplete.total, None);
+        assert_eq!(incomplete.matching_documents, None);
         assert!(incomplete.snapshot_digest.is_none());
         assert_eq!(incomplete.incomplete_documents, 1);
         assert_eq!(count!(Some(&[pending])).total, None);
+        assert_eq!(count!(Some(&[pending])).matching_documents, None);
         sqlx::query(
             "update content_document_head set readable_revision_id = null where document_id = $1",
         )
@@ -2829,7 +2911,73 @@ async fn exact_word_count_uses_authorized_current_text() -> anyhow::Result<()> {
         .await?;
         let stale = count!(Some(&[a]));
         assert_eq!(stale.total, None);
+        assert_eq!(stale.matching_documents, None);
         assert!(stale.evidence.is_empty());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    pool.close().await;
+    temp_database.drop().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service"]
+async fn exact_word_count_counts_matching_documents_before_evidence_truncation()
+-> anyhow::Result<()> {
+    let settings = Settings::from_env()?;
+    let (pool, temp_database) = connect_postgres(&settings).await?;
+    let fixture = ContentRepositoryFixture::create(&pool).await?;
+    let result = async {
+        let mut document_ids = Vec::new();
+        for index in 0..101 {
+            document_ids.push(
+                seed_word_count_document(
+                    &pool,
+                    &fixture,
+                    &format!("word-many-{index}"),
+                    &format!("{index}.txt"),
+                    "Zevrin",
+                    false,
+                )
+                .await?,
+            );
+        }
+        document_ids.sort_unstable();
+        let word = content_document_list_repository::ExactWord::parse("Zevrin")
+            .map_err(anyhow::Error::msg)?;
+        let count = |range| {
+            content_document_list_repository::count_exact_word(
+                &pool,
+                fixture.workspace_id,
+                fixture.library_id,
+                None,
+                &word,
+                range,
+                |_| async { panic!("unexpected structured source") },
+            )
+        };
+        let all = count(0..101).await?;
+        assert_eq!(all.total, Some(101));
+        assert_eq!(all.matching_documents, Some(101));
+        assert_eq!(all.incomplete_documents, 0);
+        assert_eq!(all.countable_documents, 101);
+        assert_eq!(all.evidence.len(), 101);
+        assert!(!all.evidence_truncated);
+        assert!(all.snapshot_digest.is_some());
+        let evidence_ids: Vec<Uuid> = all.evidence.iter().map(|row| row.document_id).collect();
+        assert_eq!(evidence_ids.as_slice(), document_ids.as_slice());
+        assert!(all.evidence.iter().all(|row| row.count == 1));
+
+        for range in [0..0, 0..100, 100..101] {
+            let page = count(range.start as u64..range.end as u64).await?;
+            assert!(page.evidence_truncated);
+            assert_eq!(page.total, all.total);
+            assert_eq!(page.matching_documents, all.matching_documents);
+            assert_eq!(page.snapshot_digest, all.snapshot_digest);
+            let ids = page.evidence.iter().map(|row| row.document_id).collect::<Vec<_>>();
+            assert_eq!(ids, document_ids[range]);
+        }
         Ok::<_, anyhow::Error>(())
     }
     .await;

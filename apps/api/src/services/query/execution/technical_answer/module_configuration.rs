@@ -275,10 +275,7 @@ fn collect_visible_parameter_rows(
     limit: usize,
 ) -> Vec<String> {
     collect_visible_parameter_rows_from_sources(
-        chunks
-            .iter()
-            .enumerate()
-            .map(|(rank, chunk)| (rank, runtime_chunk_text(chunk).to_string())),
+        chunks.iter().enumerate().map(|(rank, chunk)| (rank, runtime_chunk_text(chunk))),
         focus_terms,
         limit,
     )
@@ -293,10 +290,8 @@ pub(super) fn collect_visible_parameter_rows_with_structured_blocks(
     let chunk_document_ids =
         chunks.iter().map(|chunk| chunk.document_id).collect::<std::collections::BTreeSet<_>>();
     let block_rank_offset = chunks.len().saturating_add(1);
-    let chunk_sources = chunks
-        .iter()
-        .enumerate()
-        .map(|(rank, chunk)| (rank, runtime_chunk_text(chunk).to_string()));
+    let chunk_sources =
+        chunks.iter().enumerate().map(|(rank, chunk)| (rank, runtime_chunk_text(chunk)));
     let block_sources = blocks
         .iter()
         .filter(|block| {
@@ -304,11 +299,10 @@ pub(super) fn collect_visible_parameter_rows_with_structured_blocks(
         })
         .flat_map(|block| {
             let block_rank = block_rank_offset.saturating_add(block.ordinal.max(0) as usize);
-            let mut texts = vec![(block_rank, block.text.clone())];
-            if block.normalized_text != block.text {
-                texts.push((block_rank.saturating_add(1), block.normalized_text.clone()));
-            }
-            texts
+            std::iter::once((block_rank, block.text.as_str())).chain(
+                (block.normalized_text != block.text)
+                    .then_some((block_rank.saturating_add(1), block.normalized_text.as_str())),
+            )
         });
     collect_visible_parameter_rows_from_sources(
         chunk_sources.chain(block_sources),
@@ -317,8 +311,8 @@ pub(super) fn collect_visible_parameter_rows_with_structured_blocks(
     )
 }
 
-fn collect_visible_parameter_rows_from_sources(
-    sources: impl IntoIterator<Item = (usize, String)>,
+fn collect_visible_parameter_rows_from_sources<'a>(
+    sources: impl IntoIterator<Item = (usize, &'a str)>,
     focus_terms: &[&str],
     limit: usize,
 ) -> Vec<String> {
@@ -513,7 +507,7 @@ fn render_parameter_bullet(row: &str) -> String {
 }
 
 fn runtime_chunk_text(chunk: &RuntimeMatchedChunk) -> &str {
-    if chunk.source_text.trim().is_empty() { &chunk.excerpt } else { &chunk.source_text }
+    &chunk.source_text
 }
 
 #[cfg(test)]

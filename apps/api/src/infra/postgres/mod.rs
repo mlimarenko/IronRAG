@@ -29,3 +29,7 @@ const CURRENT_LIBRARY_READY_CHUNKS_SQL: &str = "
 
 const PUBLISHED_VECTOR_CHANNEL_SQL: &str =
     "current_revision.vector_state = 'ready' and current_revision.vector_ready_at is not null";
+
+/// Graph reads and source invalidation must agree on which readable revisions contribute.
+pub(crate) const GRAPH_LANE_READINESS: &str =
+    "current_revision.graph_state in ('ready', 'graph_degraded')";

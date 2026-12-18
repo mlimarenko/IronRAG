@@ -1,5 +1,6 @@
 mod attempts;
 mod jobs;
+pub(crate) mod preparation;
 mod publication;
 mod stage_events;
 mod units;

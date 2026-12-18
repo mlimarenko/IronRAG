@@ -13,6 +13,7 @@ use crate::domains::query_ir::{
 };
 
 use super::*;
+use crate::services::query::provider_billing::QueryProviderExecutionContext;
 
 #[test]
 fn grounded_runtime_parent_uses_server_ui_scope_only() {
@@ -22,24 +23,24 @@ fn grounded_runtime_parent_uses_server_ui_scope_only() {
         query_execution_id: Uuid::from_u128(3),
         runtime_execution_id: Uuid::from_u128(4),
     };
-    let select = |surface, supplied_parent, workspace, library| {
-        grounded_runtime_parent(surface, supplied_parent, workspace, library)
-    };
+    let call = UiToolInvocation::new(parent);
+    let select = grounded_ui_invocation;
     assert_eq!(
-        select(RuntimeSurfaceKind::Ui, Some(parent), parent.workspace_id, parent.library_id)
-            .expect("same-scope UI child"),
+        select(RuntimeSurfaceKind::Ui, Some(&call), parent.workspace_id, parent.library_id)
+            .expect("same-scope UI child")
+            .map(|call| call.parent.runtime_execution_id),
         Some(parent.runtime_execution_id)
     );
-    assert_eq!(
+    assert!(
         select(RuntimeSurfaceKind::Mcp, None, parent.workspace_id, parent.library_id)
-            .expect("external MCP starts its own execution"),
-        None
+            .expect("external MCP starts its own execution")
+            .is_none()
     );
     for (surface, supplied, workspace, library) in [
         (RuntimeSurfaceKind::Ui, None, parent.workspace_id, parent.library_id),
-        (RuntimeSurfaceKind::Ui, Some(parent), Uuid::from_u128(5), parent.library_id),
-        (RuntimeSurfaceKind::Ui, Some(parent), parent.workspace_id, Uuid::from_u128(6)),
-        (RuntimeSurfaceKind::Mcp, Some(parent), parent.workspace_id, parent.library_id),
+        (RuntimeSurfaceKind::Ui, Some(&call), Uuid::from_u128(5), parent.library_id),
+        (RuntimeSurfaceKind::Ui, Some(&call), parent.workspace_id, Uuid::from_u128(6)),
+        (RuntimeSurfaceKind::Mcp, Some(&call), parent.workspace_id, parent.library_id),
     ] {
         assert!(matches!(
             select(surface, supplied, workspace, library),
@@ -128,10 +129,20 @@ fn sequence_budget_keeps_text_and_structured_surface_in_sync() {
 fn query_language_reaches_both_result_representations() {
     let detail = sample_execution_detail(ExecutionDetailIds::sequential(1202));
     let body = "The source establishes this.";
-    let mut result = grounded_answer_tool_result(body, &detail);
-    attach_grounded_answer_query_language(&mut result, QueryLanguage::Ru);
-    assert_eq!(result.structured_content["queryLanguage"], json!("ru"));
-    assert_eq!(visible_text_payload(&result, body), result.structured_content);
+    for profile in
+        [McpGroundedAnswerResponseProfile::Full, McpGroundedAnswerResponseProfile::Compact]
+    {
+        let result = grounded_answer_tool_result_with_profile_and_completion(
+            body,
+            &detail,
+            profile,
+            None,
+            &AnswerCompletionAssessment::complete(),
+            QueryLanguage::Ru,
+        );
+        assert_eq!(result.structured_content["queryLanguage"], json!("ru"));
+        assert_eq!(visible_text_payload(&result, body), result.structured_content);
+    }
 }
 
 /// The JSON payload a text-only client sees after the human message prefix.
@@ -264,19 +275,6 @@ fn prepared_grounded_answer_keeps_debug_and_fresh_turn_defaults_distinct() {
         }))
         .is_err()
     );
-}
-
-#[test]
-fn grounded_answer_carries_the_explicit_typed_query_language() {
-    let mut result = McpToolResult {
-        content: Vec::new(),
-        structured_content: json!({"answerBody": "Synthetic answer."}),
-        is_error: false,
-    };
-
-    attach_grounded_answer_query_language(&mut result, QueryLanguage::Ru);
-
-    assert_eq!(result.structured_content["queryLanguage"], json!("ru"));
 }
 
 #[test]
@@ -722,6 +720,7 @@ fn must_preserve_spans_requires_authorized_cited_source_match_and_question_relev
                 response_classification: SemanticResponseClassification::FactualAnswer,
                 units: vec![SemanticUnitVerdict {
                     word_count_claims: Vec::new(),
+                    word_document_count_claims: Vec::new(),
                     unit_id: "u1".to_string(),
                     support: SemanticClaimSupport::Supported,
                     asserts_document_absence: false,
@@ -1096,6 +1095,7 @@ fn semantic_full_and_compact_keep_aggregate_outcome_and_checked_visible_identity
                 .enumerate()
                 .map(|(index, unit)| SemanticUnitVerdict {
                     word_count_claims: Vec::new(),
+                    word_document_count_claims: Vec::new(),
                     unit_id: unit.unit_id.clone(),
                     support: if index == 9 {
                         SemanticClaimSupport::Contradicted
@@ -1384,12 +1384,13 @@ fn compact_profile_bounds_large_reference_payloads() {
             execution_id: detail.execution.id,
             chunk_id: Uuid::from_u128(1_000 + index as u128),
             revision_id: None,
-            rank: index + 1,
-            score: 1.0 / f64::from(index + 1),
+            rank: Some(index + 1),
+            score: Some(1.0 / f64::from(index + 1)),
             document_id: None,
             document_title: None,
             section_path: Vec::new(),
             excerpt: None,
+            source_access: None,
         })
         .collect();
 
@@ -1631,6 +1632,7 @@ fn omitted_limitation_stays_non_ready_and_never_leaks_source_into_preserve_spans
                 response_classification: SemanticResponseClassification::FactualAnswer,
                 units: vec![SemanticUnitVerdict {
                     word_count_claims: Vec::new(),
+                    word_document_count_claims: Vec::new(),
                     unit_id: "u1".to_string(),
                     support: SemanticClaimSupport::Supported,
                     asserts_document_absence: false,
@@ -1787,12 +1789,13 @@ fn sample_execution_detail(ids: ExecutionDetailIds) -> AssistantExecutionDetail 
             execution_id,
             chunk_id,
             revision_id: None,
-            rank: 1,
-            score: 0.91,
+            rank: Some(1),
+            score: Some(0.91),
             document_id: None,
             document_title: None,
             section_path: Vec::new(),
             excerpt: None,
+            source_access: None,
         }],
         prepared_segment_references: vec![AssistantPreparedSegmentReference {
             execution_id,

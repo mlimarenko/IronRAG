@@ -784,9 +784,9 @@ async fn load_visibility_intent_replacement(
 async fn bind_reprocess_visibility(
     state: &AppState,
     intent_id: Uuid,
+    expected: ironrag_contracts::documents::ReplacementIdentity,
     metadata: &mut RevisionAdmission,
 ) -> Result<(), ApiError> {
-    let expected = load_visibility_intent_replacement(state, intent_id).await?;
     let matches = if metadata.base_revision_id.is_some() {
         metadata
             .replacement
@@ -832,12 +832,11 @@ async fn admit_stored_reprocess(
     let source = observed_retry.map_or(AdmissionSource::Direct, |observed_mutation_id| {
         AdmissionSource::Retry { observed_mutation_id }
     });
-    let admission =
-        state.application_services.content.admit_revision_mutation(state, command, source).await?;
-    if let Some(mut guard) = staged_blob_guard {
-        guard.disarm();
-    }
-    Ok(admission)
+    state
+        .application_services
+        .content
+        .admit_revision_mutation(state, command, source, staged_blob_guard)
+        .await
 }
 
 /// Reprocess the readable revision or an existing stored source. Only batch
@@ -878,16 +877,32 @@ pub async fn reprocess_single_document(
             "content admission head integrity failure",
         )
     })?;
-    let Some(active_revision) = active_revision else {
-        // A single reprocess cannot adopt an independent visibility intent; only
-        // the bounded batch repair may bind the head's existing obligation.
-        if head.visibility_intent_id.is_some() && admission.parent_id.is_none() {
-            return Err(ApiError::VisibilityIntentRequired(format!(
-                "document {document_id} requires a visibility intent"
-            )));
+    // Load the immutable descriptor before staging can reserve the last pool slot.
+    // Admission rechecks the intent and base under the document lock.
+    let binding = if let Some(intent_id) = head.visibility_intent_id {
+        match active_revision.as_ref() {
+            None if admission.parent_id.is_none() => {
+                return Err(ApiError::VisibilityIntentRequired(format!(
+                    "document {document_id} requires a visibility intent"
+                )));
+            }
+            Some(active)
+                if head.active_revision_id != Some(active.id)
+                    || head.readable_revision_id != Some(active.id) =>
+            {
+                return Err(ApiError::VisibilityIntentSuperseded(
+                    "the published revision changed before retry admission".to_owned(),
+                ));
+            }
+            _ => {}
         }
+        Some((intent_id, load_visibility_intent_replacement(state, intent_id).await?))
+    } else {
+        None
+    };
+    let Some(active_revision) = active_revision else {
         for revision in
-            state.application_services.content.list_stored_revisions(state, document_id).await?
+            state.application_services.content.list_revisions(state, document_id).await?
         {
             let Some(resolved) = state
                 .application_services
@@ -898,8 +913,8 @@ pub async fn reprocess_single_document(
                 continue;
             };
             let mut metadata = build_reprocess_revision_metadata(&revision, resolved.source);
-            if let Some(intent_id) = head.visibility_intent_id {
-                bind_reprocess_visibility(state, intent_id, &mut metadata).await?;
+            if let Some((intent_id, expected)) = binding {
+                bind_reprocess_visibility(state, intent_id, expected, &mut metadata).await?;
             }
             // Publish the permitted text and vectors first. Graph repair can
             // enrich the readable revision without holding this worker slot.
@@ -917,7 +932,7 @@ pub async fn reprocess_single_document(
     // processes the approved bytes; changing content needs a new intent.
     let staged_blob_guard: Option<PersistedRevisionSourceGuard>;
     let mut reprocess_metadata = if active_revision.content_source_kind == "web_page"
-        && head.visibility_intent_id.is_none()
+        && binding.is_none()
     {
         let source_uri = active_revision.source_uri.as_deref().ok_or_else(|| {
             ApiError::BadRequest("web-captured document has no source_uri to re-fetch".to_string())
@@ -939,18 +954,9 @@ pub async fn reprocess_single_document(
         staged_blob_guard = resolved.guard;
         build_reprocess_revision_metadata(&active_revision, resolved.source)
     };
-    // Admission rechecks this base against the current revision under the
-    // document lock, including a visibility intent arriving after the read.
     reprocess_metadata.base_revision_id = Some(active_revision.id);
-    if let Some(intent_id) = head.visibility_intent_id {
-        if head.active_revision_id != Some(active_revision.id)
-            || head.readable_revision_id != Some(active_revision.id)
-        {
-            return Err(ApiError::VisibilityIntentSuperseded(
-                "the published revision changed before retry admission".to_owned(),
-            ));
-        }
-        bind_reprocess_visibility(state, intent_id, &mut reprocess_metadata).await?;
+    if let Some((intent_id, expected)) = binding {
+        bind_reprocess_visibility(state, intent_id, expected, &mut reprocess_metadata).await?;
         // Admission checks the current intent and base together. Do not cancel
         // a connector replacement that arrived while preparing this retry.
         let command = admission.into_command(&document, reprocess_metadata, None);

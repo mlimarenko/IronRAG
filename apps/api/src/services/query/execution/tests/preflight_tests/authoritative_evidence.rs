@@ -287,14 +287,16 @@ fn preflight_context_keeps_graph_evidence_alongside_literal_document_scope() {
          Evidence: Rare calibration service listens on port `3201` from `calibration.ini`.\n\
          document_id={rare_document_id}"
     );
-    let graph_lines =
-        build_preflight_graph_evidence_context_lines(&[SelectedGraphContextLine::passage(
-            format!(
-                "[graph-evidence target=\"Rare calibration service\" kind=\"configuration\"]\n\
+    let graph_lines = [SelectedGraphContextLine::passage(
+        format!(
+            "[graph-evidence target=\"Rare calibration service\" kind=\"configuration\"]\n\
                  {evidence}"
-            ),
-            evidence,
-        )]);
+        ),
+        evidence,
+        rare_document_id,
+        Uuid::now_v7(),
+        None,
+    )];
     let context = build_authoritative_answer_context(
         question,
         &ir,
@@ -443,4 +445,82 @@ fn evidence_preflight_answer_uses_literal_scoped_evidence_for_parameter_question
 
     assert!(answer.answer.contains("`pageNumber`"), "{answer:?}");
     assert!(!answer.answer.contains("inventory"), "{answer:?}");
+}
+
+#[test]
+fn section_focus_restricts_conflict_detection_to_the_named_file() {
+    let question = "Which endpoint does the lookup in client.ts, section Routes, use?";
+    let mut ir = query_ir_with_act_scope_and_target_types(
+        QueryAct::RetrieveValue,
+        QueryScope::SingleDocument,
+        ["configuration_file", "primary_heading", "value"],
+    );
+    ir.document_focus = Some(DocumentHint { hint: "client.ts, section Routes".into() });
+    ir.literal_constraints = vec![
+        LiteralSpan { text: "client.ts".into(), kind: LiteralKind::Path },
+        LiteralSpan { text: "lookup".into(), kind: LiteralKind::Identifier },
+    ];
+    let (document, revision) = (Uuid::now_v7(), Uuid::now_v7());
+    let (other, other_revision) = (Uuid::now_v7(), Uuid::now_v7());
+    let chunks = [RuntimeMatchedChunk {
+        chunk_id: Uuid::now_v7(),
+        revision_id: revision,
+        chunk_index: 0,
+        chunk_kind: None,
+        document_id: document,
+        document_label: "client.ts".into(),
+        excerpt: "/system/info".into(),
+        score_kind: RuntimeChunkScoreKind::Relevance,
+        score: Some(0.99),
+        source_text: "function lookup() { return fetch('/system/info'); }".into(),
+    }];
+    let profile =
+        QueryIntentProfile { exact_literal_technical: true, ..QueryIntentProfile::default() };
+    for (doc, rev, conflict) in [(other, other_revision, false), (document, revision, true)] {
+        let group = format!("endpoint:{}", Uuid::now_v7());
+        let mut evidence = AuthoritativeAnswerEvidence {
+            bundle: None,
+            chunk_rows: vec![],
+            structured_blocks: vec![],
+            technical_facts: vec![],
+        };
+        for (id, version) in [(document, revision), (other, other_revision)] {
+            evidence.chunk_rows.push(sample_chunk_row(Uuid::now_v7(), id, version));
+            evidence.structured_blocks.push(sample_structured_block_row(
+                Uuid::now_v7(),
+                id,
+                version,
+            ));
+        }
+        for value in ["/system/info", "/system/status"] {
+            let mut fact = sample_technical_fact_row(Uuid::now_v7(), doc, rev);
+            fact.normalized_value_text = value.into();
+            fact.normalized_value_exact = value.into();
+            fact.normalized_value_json = json!(value);
+            fact.display_value = value.into();
+            fact.conflict_group_id = Some(group.clone());
+            evidence.technical_facts.push(fact);
+        }
+        let filtered =
+            build_preflight_authoritative_evidence(question, &ir, &profile, &evidence, &chunks);
+        assert_eq!(filtered.chunk_rows.len(), 1);
+        assert_eq!(filtered.chunk_rows[0].document_id, document);
+        assert_eq!(filtered.structured_blocks.len(), 1);
+        assert_eq!(filtered.structured_blocks[0].document_id, document);
+        assert_eq!(filtered.technical_facts.len(), if conflict { 2 } else { 0 });
+        let verification =
+            verify_answer_against_authoritative_evidence(AnswerVerificationRequest {
+                question,
+                answer: "Use `/system/info`.",
+                intent_profile: &profile,
+                evidence: &filtered,
+                chunks: &chunks,
+                assistant_grounding: &Default::default(),
+            });
+        assert_eq!(verification.state == QueryVerificationState::Conflicting, conflict);
+        assert_eq!(
+            verification.warnings.iter().any(|w| w.code == "conflicting_evidence"),
+            conflict
+        );
+    }
 }

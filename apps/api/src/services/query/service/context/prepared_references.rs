@@ -10,6 +10,10 @@ use crate::infra::repositories::{
     query_repository,
 };
 use crate::services::content::source_access::{ContentSourceInputs, describe_content_source};
+use crate::services::query::execution::{
+    document_focus_values, explicit_literal_document_target_ids, query_ir_focus_document_id,
+    retain_prepared_support,
+};
 
 use super::bundle_references::{
     augment_fact_rank_refs_from_chunk_support, derive_block_rank_refs, derive_fact_rank_refs,
@@ -85,7 +89,7 @@ pub(crate) async fn load_execution_prepared_reference_context(
     // intermittent knowledge-store error must not turn a succeeded turn into a
     // 500. Fail-soft to an empty vec and log so references degrade but the
     // answer still reaches the user.
-    let technical_fact_rows =
+    let mut technical_fact_rows =
         if fact_rank_refs.is_empty() && bundle.bundle.selected_fact_ids.is_empty() {
             Vec::new()
         } else {
@@ -100,7 +104,7 @@ pub(crate) async fn load_execution_prepared_reference_context(
         };
     let block_rank_refs =
         derive_block_rank_refs(bundle, &evidence_rows, &technical_fact_rows, &chunk_rows);
-    let structured_block_rows = if block_rank_refs.is_empty() {
+    let mut structured_block_rows = if block_rank_refs.is_empty() {
         Vec::new()
     } else {
         let ids: Vec<Uuid> = block_rank_refs.keys().copied().collect();
@@ -112,8 +116,46 @@ pub(crate) async fn load_execution_prepared_reference_context(
             }
         }
     };
+    let ir = query_ir_from_bundle_diagnostics(&bundle.bundle.assembly_diagnostics);
+    retain_prepared_support(
+        ir.as_ref(),
+        &chunk_rows,
+        &mut structured_block_rows,
+        &mut technical_fact_rows,
+    );
+    let document_ids = structured_block_rows
+        .iter()
+        .map(|row| row.document_id)
+        .chain(chunk_rows.iter().map(|row| row.document_id))
+        .chain(technical_fact_rows.iter().map(|row| row.document_id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let documents = if document_ids.is_empty() {
+        Vec::new()
+    } else {
+        state.document_store.list_documents_by_ids(&document_ids).await.unwrap_or_default()
+    };
+    if let Some(ir) = ir.as_ref() {
+        let explicit_targets = explicit_literal_document_target_ids(
+            ir,
+            documents.iter().flat_map(document_focus_values),
+        );
+        let focus = match explicit_targets.len() {
+            0 => query_ir_focus_document_id(ir, documents.iter().flat_map(document_focus_values)),
+            1 => {
+                structured_block_rows.retain(|row| explicit_targets.contains(&row.document_id));
+                explicit_targets.first().copied()
+            }
+            _ => None,
+        };
+        if let Some(focus) = focus {
+            technical_fact_rows.retain(|row| row.document_id == focus);
+        }
+    }
+    let doc_titles = documents.into_iter().map(|doc| (doc.document_id, doc.title)).collect();
     let segment_revision_info =
-        load_prepared_segment_revision_info(state, &structured_block_rows).await;
+        load_prepared_segment_revision_info(state, &structured_block_rows, &doc_titles).await;
     let assistant_document_references =
         assistant_document_references_from_diagnostics(&bundle.bundle.assembly_diagnostics);
 
@@ -289,32 +331,18 @@ pub(crate) fn query_ir_from_bundle_diagnostics(
 async fn load_prepared_segment_revision_info(
     state: &AppState,
     blocks: &[crate::infra::knowledge_rows::KnowledgeStructuredBlockRow],
+    doc_titles: &HashMap<Uuid, Option<String>>,
 ) -> HashMap<Uuid, PreparedSegmentRevisionInfo> {
     if blocks.is_empty() {
         return HashMap::new();
     }
 
-    let document_ids = blocks
-        .iter()
-        .map(|block| block.document_id)
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
     let revision_ids = blocks
         .iter()
         .map(|block| block.revision_id)
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-
-    let doc_titles: HashMap<Uuid, Option<String>> = state
-        .document_store
-        .list_documents_by_ids(&document_ids)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|document| (document.document_id, document.title))
-        .collect();
 
     let library_ids = blocks
         .iter()

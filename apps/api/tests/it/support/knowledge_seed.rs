@@ -1,17 +1,14 @@
 //! Seeding a knowledge chunk, shared by the suites that need one.
-//!
-//! Two suites were writing the same twenty-line `CreateKnowledgeChunkCommand`
-//! with different fixtures around it. The command is the product's contract for
-//! what a ready chunk looks like, so it belongs in one place: when a required
-//! field is added, one call site has to change, not every suite that ever
-//! seeded a chunk.
 
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use ironrag_backend::{
-    app::state::AppState, infra::repositories::content_chunk_repository::NewContentChunkProjection,
-    services::knowledge::service::CreateKnowledgeChunkCommand,
+    app::state::AppState,
+    infra::{
+        knowledge_rows::KnowledgeChunkRow,
+        repositories::content_chunk_repository::NewContentChunkProjection,
+    },
 };
 
 /// Identifies the chunk `write_ready_chunk` seeds inside one revision.
@@ -65,38 +62,32 @@ pub(crate) async fn write_ready_chunk(state: &AppState, seed: ReadyChunkSeed<'_>
         seed;
     let chunk_id = Uuid::now_v7();
     state
-        .application_services
-        .knowledge
-        .write_chunk(
-            state,
-            CreateKnowledgeChunkCommand {
-                chunk_id,
-                workspace_id,
-                library_id,
-                document_id,
-                revision_id,
-                chunk_index,
-                chunk_kind: None,
-                content_text: text.to_string(),
-                normalized_text: text.to_string(),
-                span_start: None,
-                span_end: None,
-                token_count: Some(
-                    i32::try_from(text.split_whitespace().count()).unwrap_or(i32::MAX),
-                ),
-                support_block_ids: Vec::new(),
-                section_path: Vec::new(),
-                heading_trail: Vec::new(),
-                literal_digest: None,
-                chunk_state: "ready".to_string(),
-                text_generation: Some(1),
-                vector_generation: Some(1),
-                quality_score: None,
-                window_text: None,
-                occurred_at: None,
-                occurred_until: None,
-            },
-        )
+        .document_store
+        .upsert_chunk(&KnowledgeChunkRow {
+            chunk_id,
+            workspace_id,
+            library_id,
+            document_id,
+            revision_id,
+            chunk_index,
+            chunk_kind: None,
+            content_text: text.to_string(),
+            normalized_text: text.to_string(),
+            span_start: None,
+            span_end: None,
+            token_count: Some(i32::try_from(text.split_whitespace().count()).unwrap_or(i32::MAX)),
+            support_block_ids: Vec::new(),
+            section_path: Vec::new(),
+            heading_trail: Vec::new(),
+            literal_digest: None,
+            chunk_state: "ready".to_string(),
+            text_generation: Some(1),
+            vector_generation: Some(1),
+            quality_score: None,
+            window_text: None,
+            occurred_at: None,
+            occurred_until: None,
+        })
         .await
         .context("failed to write knowledge chunk")?;
     Ok(chunk_id)

@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ironrag_backend::{
     domains::billing::CostCoverageStatus,
@@ -8,6 +8,7 @@ use ironrag_backend::{
         ChatRequest, ChatResponse, EmbeddingBatchRequest, EmbeddingBatchResponse, VisionRequest,
         VisionResponse,
     },
+    shared::cancellation::IngestVectorFault,
 };
 use rust_decimal::Decimal;
 use tokio::sync::Notify;
@@ -25,6 +26,7 @@ enum Outcome {
 }
 
 /// One mock admission the real transport would perform for a mocked gateway.
+#[derive(Clone, Copy)]
 struct MockSendAdmission<'a> {
     workspace_id: Uuid,
     library_id: Uuid,
@@ -456,17 +458,48 @@ async fn knowledge_search_embedding_profile_rejection_retains_paid_usage() -> Re
 /// accounting checks cover every real dispatch instead of one whole revision.
 const BATCH_TEST_CHUNK_COUNT: usize = 65;
 
+/// One recorded physical embedding batch: its durable provider-call id and the
+/// exact chunk texts it sent.
+struct RecordedBatchCall {
+    id: Uuid,
+    inputs: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchFault {
+    None,
+    SecondReservation,
+    SecondRequest,
+    RetryThenLoseCommitAck,
+    WrongDimensions,
+}
+
 struct IngestBatchGateway {
     pool: PgPool,
     workspace_id: Uuid,
     library_id: Uuid,
-    attempt_id: Uuid,
+    attempt_id: std::sync::Mutex<Uuid>,
     binding_id: Uuid,
     provider_catalog_id: Uuid,
     model_catalog_id: Uuid,
-    calls: std::sync::Mutex<Vec<Uuid>>,
-    fail_second: bool,
+    calls: std::sync::Mutex<Vec<RecordedBatchCall>>,
+    fault: BatchFault,
     dimensions: usize,
+    /// The sequential dimension-learning path must settle a batch before the
+    /// next dispatch starts. Parallel batches deliberately overlap.
+    assert_previous_settled: bool,
+    block_remainder: AtomicBool,
+    entered: Notify,
+}
+
+impl IngestBatchGateway {
+    fn call_ids(&self) -> Vec<Uuid> {
+        self.calls.lock().unwrap().iter().map(|call| call.id).collect()
+    }
+
+    fn recorded_inputs(&self) -> Vec<Vec<String>> {
+        self.calls.lock().unwrap().iter().map(|call| call.inputs.clone()).collect()
+    }
 }
 
 #[async_trait]
@@ -484,25 +517,31 @@ impl LlmGateway for IngestBatchGateway {
     }
 
     async fn embed_many(&self, request: EmbeddingBatchRequest) -> Result<EmbeddingBatchResponse> {
-        admit_mock_send(
-            &self.pool,
-            MockSendAdmission {
-                workspace_id: self.workspace_id,
-                library_id: self.library_id,
-                owning_execution_kind: "ingest_attempt",
-                owning_execution_id: self.attempt_id,
-                call_kind: "embed_chunk",
-                binding_id: self.binding_id,
-                provider_catalog_id: self.provider_catalog_id,
-                model_catalog_id: self.model_catalog_id,
-                model_name: &request.model_name,
-            },
-        )
-        .await?;
-        let id = Uuid::parse_str(
-            &ironrag_backend::observability::current_provider_call_id()
-                .context("batch must carry its reserved provider-call ID")?,
-        )?;
+        let attempt_id = *self.attempt_id.lock().unwrap();
+        let send = MockSendAdmission {
+            workspace_id: self.workspace_id,
+            library_id: self.library_id,
+            owning_execution_kind: "ingest_attempt",
+            owning_execution_id: attempt_id,
+            call_kind: "embed_chunk",
+            binding_id: self.binding_id,
+            provider_catalog_id: self.provider_catalog_id,
+            model_catalog_id: self.model_catalog_id,
+            model_name: &request.model_name,
+        };
+        let mut id = admit_mock_send(&self.pool, send).await?;
+        assert_eq!(
+            ironrag_backend::observability::current_provider_call_id().as_deref(),
+            Some(id.to_string().as_str()),
+        );
+        if self.fault == BatchFault::RetryThenLoseCommitAck {
+            assert!(
+                billing_repository::finish_provider_call_without_usage(&self.pool, id, "failed")
+                    .await?
+            );
+            id = admit_mock_send(&self.pool, send).await?;
+            billing_repository::arm_lost_commit_ack(id);
+        }
         let started: bool = sqlx::query_scalar(
             "select exists(select 1 from billing_provider_call
              where id=$1 and workspace_id=$2 and library_id=$3
@@ -512,12 +551,14 @@ impl LlmGateway for IngestBatchGateway {
         .bind(id)
         .bind(self.workspace_id)
         .bind(self.library_id)
-        .bind(self.attempt_id)
+        .bind(attempt_id)
         .fetch_one(&self.pool)
         .await?;
         assert!(started, "the exact batch reservation must precede provider dispatch");
-        let previous = self.calls.lock().unwrap().last().copied();
-        if let Some(previous) = previous {
+        let previous = self.calls.lock().unwrap().last().map(|call| call.id);
+        if self.assert_previous_settled
+            && let Some(previous) = previous
+        {
             let completed: bool = sqlx::query_scalar(
                 "select exists(select 1 from billing_provider_call
                  where id=$1 and call_state='completed')",
@@ -537,20 +578,27 @@ impl LlmGateway for IngestBatchGateway {
         }
         let ordinal = {
             let mut calls = self.calls.lock().unwrap();
-            calls.push(id);
+            calls.push(RecordedBatchCall { id, inputs: request.inputs.clone() });
             calls.len()
         };
-        if self.fail_second && ordinal == 2 {
+        if self.fault == BatchFault::SecondRequest && ordinal == 2 {
             return Err(ironrag_backend::integrations::retry::ProviderCallError::protocol(
                 "synthetic batch failure",
             )
             .into());
         }
+        if self.fault == BatchFault::SecondReservation && ordinal == 1 {
+            IngestVectorFault::Reserve.install(attempt_id);
+        }
+        if request.inputs.len() == 1 && self.block_remainder.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+        }
         let tokens = if ordinal == 1 { 17 } else { 29 };
         Ok(EmbeddingBatchResponse {
             provider_kind: request.provider_kind.clone(),
             model_name: request.model_name.clone(),
-            dimensions: self.dimensions,
+            dimensions: self.dimensions + usize::from(self.fault == BatchFault::WrongDimensions),
             embeddings: vec![vec![0.5; self.dimensions]; request.inputs.len()],
             usage_json: json!({"prompt_tokens": tokens, "total_tokens": tokens}),
         })
@@ -559,59 +607,18 @@ impl LlmGateway for IngestBatchGateway {
 
 async fn prepare_ingest_batch_fixture(
     fixture: &mut KnowledgeSearchHttpFixture,
-    fail_second: bool,
-) -> Result<(SearchSeedIds, Uuid, i64, Arc<IngestBatchGateway>)> {
-    let ids = SearchSeedIds::new();
-    seed_search_document_chunk(
-        &fixture.state,
+    chunk_count: usize,
+    parallelism: usize,
+    fault: BatchFault,
+) -> Result<(Uuid, Uuid, Uuid, i64, Arc<IngestBatchGateway>)> {
+    let seed = crate::ingest_publication::seed_published_embedding_revision(
+        &fixture.state.persistence.postgres,
         fixture.workspace_id,
         fixture.library_id,
-        &ids,
-        Utc::now(),
+        chunk_count,
     )
     .await?;
-    let template = fixture
-        .state
-        .document_store
-        .list_chunks_by_revision(ids.revision_id)
-        .await?
-        .into_iter()
-        .next()
-        .context("seed chunk")?;
-    for index in 1..BATCH_TEST_CHUNK_COUNT {
-        let mut chunk = template.clone();
-        chunk.chunk_id = Uuid::now_v7();
-        chunk.chunk_index = index as i32;
-        chunk.content_text = format!("batch evidence {index}");
-        chunk.normalized_text = chunk.content_text.clone();
-        fixture.state.document_store.upsert_chunk(&chunk).await?;
-    }
-    let job_id = Uuid::now_v7();
-    let attempt_id = Uuid::now_v7();
-    sqlx::query(
-        "insert into ingest_job
-         (id, workspace_id, library_id, knowledge_revision_id, job_kind, queue_state,
-          queue_leased_at, queue_lease_token, queue_lease_owner)
-         values ($1,$2,$3,$4,'content_mutation','leased',now(),$5,'batch-test')",
-    )
-    .bind(job_id)
-    .bind(fixture.workspace_id)
-    .bind(fixture.library_id)
-    .bind(ids.revision_id)
-    .bind(format!("batch-lease-{job_id}"))
-    .execute(&fixture.state.persistence.postgres)
-    .await?;
-    sqlx::query(
-        "insert into ingest_attempt (id,job_id,attempt_number,attempt_state,lease_token,heartbeat_at)
-         values ($1,$2,1,'leased',$3,now())",
-    ).bind(attempt_id).bind(job_id).bind(format!("batch-attempt-{attempt_id}"))
-    .execute(&fixture.state.persistence.postgres).await?;
-    let source_version = repositories::get_library_source_truth_version(
-        &fixture.state.persistence.postgres,
-        fixture.library_id,
-    )
-    .await?;
-    fixture.state.settings.ingestion_embedding_parallelism = 1;
+    fixture.state.settings.ingestion_embedding_parallelism = parallelism;
     let binding = fixture
         .state
         .application_services
@@ -630,39 +637,53 @@ async fn prepare_ingest_batch_fixture(
         pool: fixture.state.persistence.postgres.clone(),
         workspace_id: fixture.workspace_id,
         library_id: fixture.library_id,
-        attempt_id,
+        attempt_id: std::sync::Mutex::new(seed.attempt_id),
         binding_id: binding.binding_id,
         provider_catalog_id: binding.provider_catalog_id,
         model_catalog_id: binding.model_catalog_id,
         calls: std::sync::Mutex::new(Vec::new()),
-        fail_second,
+        fault,
         dimensions,
+        assert_previous_settled: parallelism == 1,
+        block_remainder: AtomicBool::new(false),
+        entered: Notify::new(),
     });
     fixture.state.llm_gateway = gateway.clone();
-    Ok((ids, attempt_id, source_version, gateway))
+    Ok((seed.revision_id, seed.attempt_id, seed.job_id, seed.source_truth_version, gateway))
 }
 
-async fn run_ingest_batch_case(fail_second: bool, refuse_reservation: bool) -> Result<()> {
+async fn run_ingest_batch_case(fault: BatchFault, refuse_reservation: bool) -> Result<()> {
     use ironrag_backend::services::query::search::EmbedRevisionChunksInput;
     use tokio_util::sync::CancellationToken;
 
     let mut fixture = Box::pin(KnowledgeSearchHttpFixture::create_with_sources(false)).await?;
     let result = async {
-        let (ids, attempt_id, source_version, gateway) =
-            prepare_ingest_batch_fixture(&mut fixture, fail_second).await?;
+        let (revision_id, attempt_id, _job_id, source_version, gateway) =
+            prepare_ingest_batch_fixture(
+                &mut fixture,
+                BATCH_TEST_CHUNK_COUNT,
+                1,
+                fault,
+            )
+            .await?;
         let submitted_attempt = if refuse_reservation { Uuid::now_v7() } else { attempt_id };
+        // Settlement owns the only connection while rechecking the embedding profile.
+        let mut state = fixture.state.clone();
+        state.persistence.postgres =
+            crate::postgres_activity::single_connection_pool(&fixture.state.persistence.postgres).await?;
         let cancellation = CancellationToken::new();
-        let result = fixture.state.application_services.search.embed_chunks_for_revision(
+        let result = state.application_services.search.embed_chunks_for_revision(
             EmbedRevisionChunksInput {
-                state: &fixture.state,
+                state: &state,
                 library_id: fixture.library_id,
-                revision_id: ids.revision_id,
+                revision_id,
                 attempt_id: submitted_attempt,
                 vector_write_source_truth_version: source_version,
                 cancellation_token: &cancellation,
             },
         ).await;
-        let calls = gateway.calls.lock().unwrap().clone();
+        state.persistence.postgres.close().await;
+        let calls = gateway.call_ids();
         if refuse_reservation {
             let error = result.expect_err("an unknown attempt must not reserve");
             assert_eq!(error.kind(), "QueryServiceError::NotFound");
@@ -688,7 +709,7 @@ async fn run_ingest_batch_case(fail_second: bool, refuse_reservation: bool) -> R
             "select quantity::bigint from billing_usage where provider_call_id=$1 and usage_kind='prompt_tokens'",
         ).bind(calls[0]).fetch_one(&fixture.state.persistence.postgres).await?;
         assert_eq!(tokens, 17);
-        if fail_second {
+        if fault == BatchFault::SecondRequest {
             let error = result.expect_err("the second batch fails");
             assert_eq!(error.provider_call_id(), Some(calls[1]));
             assert!(error.provider_failure().is_some());
@@ -711,19 +732,349 @@ async fn run_ingest_batch_case(fail_second: bool, refuse_reservation: bool) -> R
 #[tokio::test]
 #[ignore = "requires local postgres with vector extensions and redis"]
 async fn ingest_batch_accounting_reserves_and_settles_each_real_batch() -> Result<()> {
-    Box::pin(run_ingest_batch_case(false, false)).await
+    Box::pin(run_ingest_batch_case(BatchFault::None, false)).await
 }
 
 #[tokio::test]
 #[ignore = "requires local postgres with vector extensions and redis"]
 async fn ingest_batch_accounting_preserves_prior_receipt_and_failed_identity() -> Result<()> {
-    Box::pin(run_ingest_batch_case(true, false)).await
+    Box::pin(run_ingest_batch_case(BatchFault::SecondRequest, false)).await
 }
 
 #[tokio::test]
 #[ignore = "requires local postgres with vector extensions and redis"]
 async fn ingest_batch_accounting_reservation_refusal_never_dispatches() -> Result<()> {
-    Box::pin(run_ingest_batch_case(false, true)).await
+    Box::pin(run_ingest_batch_case(BatchFault::None, true)).await
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with vector extensions and redis"]
+async fn ingest_batch_settles_only_the_reply_even_if_result_commit_is_uncertain_or_rejected()
+-> Result<()> {
+    use ironrag_backend::services::query::search::EmbedRevisionChunksInput;
+    for fault in [BatchFault::RetryThenLoseCommitAck, BatchFault::WrongDimensions] {
+        let mut fixture = Box::pin(KnowledgeSearchHttpFixture::create_with_sources(false)).await?;
+        let result = async {
+            let (revision_id, attempt_id, _, version, gateway) =
+                prepare_ingest_batch_fixture(&mut fixture, 1, 1, fault).await?;
+            let outcome = fixture
+                .state
+                .application_services
+                .search
+                .embed_chunks_for_revision(EmbedRevisionChunksInput {
+                    state: &fixture.state,
+                    library_id: fixture.library_id,
+                    revision_id,
+                    attempt_id,
+                    vector_write_source_truth_version: version,
+                    cancellation_token: &tokio_util::sync::CancellationToken::new(),
+                })
+                .await;
+            let sent = gateway.call_ids();
+            assert_eq!(sent.len(), 1);
+            let rows: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
+                "select c.id, c.call_state::text, u.quantity::bigint
+                 from billing_provider_call c left join billing_usage u
+                   on u.provider_call_id=c.id and u.usage_kind='prompt_tokens'
+                 where c.owning_execution_id=$1 order by c.started_at, c.id",
+            )
+            .bind(attempt_id)
+            .fetch_all(&fixture.state.persistence.postgres)
+            .await?;
+            assert_eq!(rows.last(), Some(&(sent[0], "completed".into(), Some(17))));
+            if fault == BatchFault::RetryThenLoseCommitAck {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].1, "failed");
+                assert_eq!(rows[0].2, None);
+                assert_eq!(outcome?.chunks_embedded, 1);
+                assert_eq!(count_revision_vectors(&fixture, revision_id).await?, 1);
+            } else {
+                assert_eq!(rows.len(), 1);
+                assert!(outcome.is_err());
+                assert_eq!(count_revision_vectors(&fixture, revision_id).await?, 0);
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        fixture.cleanup().await?;
+        result?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with vector extensions and redis"]
+async fn ingest_batch_reuses_committed_vectors_after_reservation_or_coverage_read_failure()
+-> Result<()> {
+    check_batch_recovery(BatchFault::SecondReservation).await?;
+    check_batch_recovery(BatchFault::None).await
+}
+
+async fn check_batch_recovery(fault: BatchFault) -> Result<()> {
+    use ironrag_backend::services::query::{
+        error::QueryServiceError, search::EmbedRevisionChunksInput,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let mut fixture = Box::pin(KnowledgeSearchHttpFixture::create_with_sources(false)).await?;
+    let result = async {
+        let (revision_id, attempt_id, job_id, version, gateway) =
+            prepare_ingest_batch_fixture(&mut fixture, BATCH_TEST_CHUNK_COUNT, 1, fault).await?;
+        let token = CancellationToken::new();
+        let embed = |attempt_id| {
+            fixture.state.application_services.search.embed_chunks_for_revision(
+                EmbedRevisionChunksInput {
+                    state: &fixture.state,
+                    library_id: fixture.library_id,
+                    revision_id,
+                    attempt_id,
+                    vector_write_source_truth_version: version,
+                    cancellation_token: &token,
+                },
+            )
+        };
+        let before_second = fault == BatchFault::SecondReservation;
+        if !before_second {
+            IngestVectorFault::Count.install(revision_id);
+        }
+        let error = embed(attempt_id).await.expect_err("cannot publish unverified coverage");
+        if before_second {
+            anyhow::ensure!(matches!(error, QueryServiceError::Internal(_)));
+        } else {
+            anyhow::ensure!(matches!(
+                error,
+                QueryServiceError::Repository(sqlx::Error::PoolTimedOut)
+            ));
+        }
+        let calls = gateway.call_ids();
+        let missing = usize::from(before_second);
+        anyhow::ensure!(calls.len() == 2 - missing);
+        let vectors = count_revision_vectors(&fixture, revision_id).await?;
+        anyhow::ensure!(
+            vectors == BATCH_TEST_CHUNK_COUNT - missing,
+            "failure after {} batches left {vectors} paid vectors",
+            calls.len()
+        );
+        let retry = crate::ingest_publication::resume_published_embedding(
+            &fixture.state.persistence.postgres,
+            job_id,
+            attempt_id,
+        )
+        .await?;
+        *gateway.attempt_id.lock().unwrap() = retry;
+        let outcome = embed(retry).await?;
+        assert_eq!(outcome.chunks_embedded, missing);
+        assert_eq!(outcome.chunks_reused, vectors);
+        assert_eq!(gateway.call_ids().len(), 2);
+        let inputs = gateway.recorded_inputs();
+        assert_eq!(inputs[0].len(), 64);
+        assert_eq!(inputs[1].len(), 1);
+        assert!(!inputs[0].contains(&inputs[1][0]));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+/// Enough chunks for two full parallel batches plus a one-chunk remainder, so
+/// the first parallel response can be persisted while the second is blocked.
+const PARALLEL_BATCH_TEST_CHUNK_COUNT: usize = 129;
+
+/// A paid response is committed with its vectors before a sibling returns, and
+/// an interrupted worker never re-buys the batches it already saved.
+#[tokio::test]
+#[ignore = "requires local postgres with vector extensions and redis"]
+async fn ingest_batch_accounting_keeps_a_settled_batch_while_a_sibling_is_blocked() -> Result<()> {
+    use ironrag_backend::services::query::error::QueryServiceError;
+    use ironrag_backend::services::query::search::EmbedRevisionChunksInput;
+    use tokio_util::sync::CancellationToken;
+
+    let mut fixture = Box::pin(KnowledgeSearchHttpFixture::create_with_sources(false)).await?;
+    let result = async {
+        let (revision_id, attempt_id, job_id, source_version, gateway) =
+            prepare_ingest_batch_fixture(
+                &mut fixture,
+                PARALLEL_BATCH_TEST_CHUNK_COUNT,
+                2,
+                BatchFault::None,
+            )
+            .await?;
+        // The two parallel requests can reach admission in either order.
+        gateway.block_remainder.store(true, Ordering::SeqCst);
+        let cancellation = CancellationToken::new();
+        let library_id = fixture.library_id;
+        let embedding = fixture.state.application_services.search.embed_chunks_for_revision(
+            EmbedRevisionChunksInput {
+                state: &fixture.state,
+                library_id,
+                revision_id,
+                attempt_id,
+                vector_write_source_truth_version: source_version,
+                cancellation_token: &cancellation,
+            },
+        );
+        tokio::pin!(embedding);
+        tokio::select! {
+            outcome = &mut embedding => anyhow::bail!("blocked batch returned early: {outcome:?}"),
+            result = timeout(SEARCH_WAIT_TIMEOUT, async {
+                gateway.entered.notified().await;
+                wait_until_parallel_batch_settled(&fixture, revision_id, gateway.call_ids()[0]).await
+            }) => result??,
+        }
+        let calls = gateway.call_ids();
+        assert_eq!(calls.len(), 3);
+        let inputs = gateway.recorded_inputs();
+        let blocked = inputs.iter().position(|batch| batch.len() == 1).context("missing remainder")?;
+        let settled = (1..3).find(|index| *index != blocked).unwrap();
+        let vectors = count_revision_vectors(&fixture, revision_id).await?;
+        assert_eq!(vectors, 128, "the dimension-learning and second batch are durable");
+        let (second_state, second_tokens): (String, i64) = sqlx::query_as(
+            "select c.call_state::text, u.quantity::bigint
+             from billing_provider_call c
+             join billing_usage u on u.provider_call_id=c.id and u.usage_kind='prompt_tokens'
+             where c.id=$1",
+        )
+        .bind(calls[settled])
+        .fetch_one(&fixture.state.persistence.postgres)
+        .await?;
+        assert_eq!(second_state, "completed");
+        assert_eq!(second_tokens, 29);
+
+        cancellation.cancel();
+        let interrupted = timeout(SEARCH_WAIT_TIMEOUT, embedding).await?;
+        assert!(
+            matches!(interrupted, Err(QueryServiceError::Cancelled)),
+            "an interrupted worker reports cancellation, not a silent success"
+        );
+        wait_until_call_terminal(&fixture, calls[blocked]).await?;
+
+        let retry_attempt = crate::ingest_publication::resume_published_embedding(
+            &fixture.state.persistence.postgres,
+            job_id,
+            attempt_id,
+        )
+        .await?;
+        *gateway.attempt_id.lock().unwrap() = retry_attempt;
+        gateway.block_remainder.store(false, Ordering::SeqCst);
+        let retry = fixture
+            .state
+            .application_services
+            .search
+            .embed_chunks_for_revision(EmbedRevisionChunksInput {
+                state: &fixture.state,
+                library_id: fixture.library_id,
+                revision_id,
+                attempt_id: retry_attempt,
+                vector_write_source_truth_version: source_version,
+                cancellation_token: &CancellationToken::new(),
+            })
+            .await
+            .expect("the missing remainder embeds on retry");
+        assert_eq!(retry.chunks_embedded, 1);
+        assert_eq!(retry.chunks_reused, 128);
+
+        let chunks = fixture.state.document_store.list_chunks_by_revision(revision_id).await?;
+        assert_eq!(chunks.len(), PARALLEL_BATCH_TEST_CHUNK_COUNT);
+        let settled_texts = chunks[..128]
+            .iter()
+            .map(|chunk| chunk.normalized_text.clone())
+            .collect::<BTreeSet<_>>();
+        let dispatched = gateway.recorded_inputs();
+        assert_eq!(dispatched.len(), 4, "only the missing remainder is dispatched on retry");
+        assert_eq!(dispatched[3], vec![chunks[128].normalized_text.clone()]);
+        assert!(
+            dispatched[3].iter().all(|text| !settled_texts.contains(text)),
+            "a settled batch must never be paid for again"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+async fn wait_until_parallel_batch_settled(
+    fixture: &KnowledgeSearchHttpFixture,
+    revision_id: Uuid,
+    learning_call_id: Uuid,
+) -> Result<()> {
+    let deadline = Instant::now() + SEARCH_WAIT_TIMEOUT;
+    loop {
+        let vectors = count_revision_vectors(fixture, revision_id).await?;
+        let settled_learning: bool = sqlx::query_scalar(
+            "select exists(select 1 from billing_provider_call
+             where id=$1 and call_state='completed')",
+        )
+        .bind(learning_call_id)
+        .fetch_one(&fixture.state.persistence.postgres)
+        .await?;
+        if vectors == 128 && settled_learning {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "parallel batch did not settle while its sibling was blocked: vectors={vectors}"
+            );
+        }
+        sleep(SEARCH_POLL_INTERVAL).await;
+    }
+}
+
+async fn count_revision_vectors(
+    fixture: &KnowledgeSearchHttpFixture,
+    revision_id: Uuid,
+) -> Result<usize> {
+    let revision = fixture
+        .state
+        .document_store
+        .get_revision(revision_id)
+        .await?
+        .context("fixture revision")?;
+    let binding = fixture
+        .state
+        .application_services
+        .ai_catalog
+        .resolve_active_runtime_binding(
+            &fixture.state,
+            fixture.library_id,
+            AiBindingPurpose::EmbedChunk,
+        )
+        .await?
+        .context("fixture embedding binding")?;
+    fixture
+        .state
+        .search_store
+        .count_chunk_vectors_by_revision(
+            revision_id,
+            &binding.embedding_execution_profile_key(),
+            KNOWLEDGE_CHUNK_VECTOR_KIND,
+            revision.revision_number,
+        )
+        .await
+        .context("failed to count fixture revision vectors")
+}
+
+async fn wait_until_call_terminal(
+    fixture: &KnowledgeSearchHttpFixture,
+    call_id: Uuid,
+) -> Result<()> {
+    let deadline = Instant::now() + SEARCH_WAIT_TIMEOUT;
+    loop {
+        let state: String =
+            sqlx::query_scalar("select call_state::text from billing_provider_call where id=$1")
+                .bind(call_id)
+                .fetch_one(&fixture.state.persistence.postgres)
+                .await?;
+        if state != "started" {
+            assert!(matches!(state.as_str(), "canceled" | "failed"));
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("blocked provider call {call_id} was not terminalized");
+        }
+        sleep(SEARCH_POLL_INTERVAL).await;
+    }
 }
 
 #[tokio::test]

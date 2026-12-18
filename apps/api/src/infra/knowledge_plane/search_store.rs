@@ -99,6 +99,19 @@ pub trait SearchStore: Send + Sync {
         fence: &VectorWriteFence,
         active_profile_source: &dyn ActiveEmbeddingProfileSource,
     ) -> anyhow::Result<i64>;
+    /// Revision-scoped ingest variant of
+    /// [`Self::upsert_ingest_chunk_vectors_bulk_fenced`] that runs inside a
+    /// caller-owned transaction. The caller commits these vectors atomically
+    /// with the provider-call settlement that paid for them, then owns the
+    /// rollback on every error. The adapter validates the same
+    /// authority/profile fence and never begins or commits the transaction.
+    async fn upsert_ingest_chunk_vectors_bulk_fenced_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        rows: &[KnowledgeChunkVectorRow],
+        fence: &VectorWriteFence,
+        active_profile_source: &dyn ActiveEmbeddingProfileSource,
+    ) -> anyhow::Result<i64>;
     /// Prepare the exact grounded-answer lane once before a chunk-vector rebuild.
     /// This is deliberately separate from deferred bulk writes so relation /
     /// index setup (including any sizing scan) cannot repeat per provider

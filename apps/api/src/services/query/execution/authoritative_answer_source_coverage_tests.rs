@@ -88,13 +88,22 @@ fn low_confidence_short_token_ir() -> QueryIR {
 
 #[test]
 fn untyped_low_confidence_graph_evidence_stays_complete() {
-    let lines = vec![
+    let lines = [
         "[graph-evidence target=\"QX\"] QX alphaFlag = true".to_string(),
         "[graph-evidence target=\"ZZ\"] ZZ betaFlag = true".to_string(),
-    ];
+    ]
+    .map(|text| {
+        crate::services::query::execution::SelectedGraphContextLine::passage(
+            text.clone(),
+            text,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            None,
+        )
+    });
 
     let rendered = render_graph_evidence_context_lines_for_focus(
-        "QX settings",
+        None,
         &lines,
         None,
         &low_confidence_short_token_ir(),
@@ -357,6 +366,41 @@ fn source_coverage_is_enabled_for_bounded_inventory_queries() {
 }
 
 #[test]
+fn coverage_reserves_the_quota_for_events_in_the_requested_window() {
+    let mut ir = exact_literal_query_ir();
+    ir.temporal_constraints.push(crate::domains::query_ir::TemporalConstraint {
+        surface: "2026-03".into(),
+        start: Some("2026-03-01T00:00:00Z".into()),
+        end: Some("2026-04-01T00:00:00Z".into()),
+    });
+    let (start, end) = ir.resolved_event_window().unwrap();
+    let before = start - chrono::TimeDelta::hours(1);
+    let events = [
+        (None, Some(start)),
+        (Some(before), Some(before)),
+        (Some(end), None),
+        (Some(before), Some(start)),
+        (Some(start), None),
+    ];
+    let rows = events
+        .into_iter()
+        .enumerate()
+        .map(|(index, (occurred_at, occurred_until))| KnowledgeChunkRow {
+            occurred_at,
+            occurred_until,
+            ..chunk_row(index as i32, "route_map")
+        })
+        .collect::<Vec<_>>();
+    let keywords = ["route_map".to_string()];
+    let selected = select_source_coverage_chunk_rows(rows.clone(), 2, &keywords, &ir);
+    assert_eq!(selected.iter().map(|row| row.chunk_index).collect::<Vec<_>>(), [3, 4]);
+    let selected = select_source_coverage_chunk_rows(rows.clone(), 8, &keywords, &ir);
+    assert_eq!(selected.len(), 2);
+    ir.temporal_constraints[0].end = None;
+    assert_eq!(select_source_coverage_chunk_rows(rows, 8, &keywords, &ir).len(), 5);
+}
+
+#[test]
 fn source_coverage_selection_keeps_profile_edges_and_middle() {
     let rows = (0..10)
         .map(|index| {
@@ -368,7 +412,7 @@ fn source_coverage_selection_keeps_profile_edges_and_middle() {
         })
         .collect::<Vec<_>>();
 
-    let selected = select_source_coverage_chunk_rows(rows, 8, &[]);
+    let selected = select_source_coverage_chunk_rows(rows, 8, &[], &exact_literal_query_ir());
     let selected_indexes = selected.iter().map(|row| row.chunk_index).collect::<Vec<_>>();
 
     assert!(selected_indexes.contains(&0));
@@ -399,7 +443,7 @@ fn select_source_coverage_chunk_rows_covers_long_document_without_quartile_gap()
         .map(|index| chunk_row(i32::try_from(index).expect("index in i32 range"), "body"))
         .collect::<Vec<_>>();
 
-    let selected = select_source_coverage_chunk_rows(rows, limit, &[]);
+    let selected = select_source_coverage_chunk_rows(rows, limit, &[], &exact_literal_query_ir());
     let mut selected_indexes = selected.iter().map(|row| row.chunk_index).collect::<Vec<_>>();
     selected_indexes.sort();
 
@@ -448,7 +492,8 @@ fn source_coverage_selection_prioritizes_focused_keyword_rows() {
         .collect::<Vec<_>>();
     let plan_keywords = vec!["RATE_LIMIT_REQUESTS".to_string()];
 
-    let selected = select_source_coverage_chunk_rows(rows, 8, &plan_keywords);
+    let selected =
+        select_source_coverage_chunk_rows(rows, 8, &plan_keywords, &exact_literal_query_ir());
     let selected_indexes = selected.iter().map(|row| row.chunk_index).collect::<Vec<_>>();
 
     assert!(
@@ -472,7 +517,8 @@ fn source_coverage_selection_prefers_late_structural_anchor_rows() {
     let plan_keywords =
         vec!["cloudwatch".to_string(), "cpu".to_string(), "CPUUtilization".to_string()];
 
-    let selected = select_source_coverage_chunk_rows(rows, 8, &plan_keywords);
+    let selected =
+        select_source_coverage_chunk_rows(rows, 8, &plan_keywords, &exact_literal_query_ir());
     let selected_indexes = selected.iter().map(|row| row.chunk_index).collect::<Vec<_>>();
 
     assert!(

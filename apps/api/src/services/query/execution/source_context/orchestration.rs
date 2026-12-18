@@ -133,11 +133,6 @@ pub(crate) async fn augment_structured_source_context(
     {
         seed_document_head_source_context_anchors(&mut candidates);
     }
-    // T2: source-slice loader now honours `temporal_constraints` via the
-    // storage substring filter on `occurred_at=ISO` headers, so we no longer
-    // skip the slice path when bounds are present. Tail-N inside a
-    // bounded window now returns the chronological tail within the
-    // window instead of the unconditional tail of the file.
     let (slice_temporal_start, slice_temporal_end) =
         query_ir.map_or((None, None), |ir| ir.resolved_temporal_bounds());
     if let Some(slice) = query_ir.and_then(|ir| ir.source_slice.as_ref())

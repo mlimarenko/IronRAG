@@ -1,16 +1,19 @@
+use super::super::technical_answer_identity::contains_exact_identifier;
 use super::context_probes::{split_identifier_subtokens, trim_structural_literal_token};
 use super::literal_coverage::{
     EVIDENCE_LITERAL_RESTORATION_LIMIT, answer_needs_literal_revision,
     literal_revision_can_replace_answer, literal_revision_targets,
 };
-use super::output_boundary::{
-    enforce_hard_output_boundary, literal_revision_context, merge_generation_usage,
-};
+use super::output_boundary::{enforce_hard_output_boundary, literal_revision_context};
 use super::preflight::structural_question_tokens;
 use super::verification::verify_generated_answer;
 use super::{
     AnswerVerificationStage, AppState, ChatMessage, HashMap, HashSet, KnowledgeDocumentRow,
     QueryIR, RuntimeMatchedChunk, Uuid,
+};
+use crate::services::query::{
+    agent_loop::{LiteralRevisionRequest, merge_usage_into, run_literal_revision_turn},
+    execution::semantic_verification::has_formal_blocker,
 };
 use anyhow::Context as _;
 
@@ -18,10 +21,11 @@ use anyhow::Context as _;
 pub(super) const ANSWER_CANDIDATE_KIND_DOCUMENT: &str = "document";
 pub(super) const CLARIFICATION_LABEL_MAX_CHARS: usize = 120;
 
-pub(crate) fn declared_subject_literal_revision_targets(
+pub(super) fn declared_subject_literal_revision_targets(
     answer: &str,
     query_ir: &QueryIR,
     grounded_context: &str,
+    fidelity: bool,
 ) -> Vec<String> {
     let subject_token_sequences = declared_subject_token_sequences(query_ir);
     if subject_token_sequences.is_empty() {
@@ -33,8 +37,12 @@ pub(crate) fn declared_subject_literal_revision_targets(
             |identifier| declared_identifier_matches_subject(identifier, &subject_token_sequences),
             usize::MAX,
         );
-    if declared.iter().any(|identifier| answer.contains(identifier)) {
-        return Vec::new();
+    // Omission alone warrants a rewrite only if no declared subject was named.
+    // During a fidelity correction preserve every subject already named.
+    let present = declared.iter().filter(|name| contains_exact_identifier(answer, name));
+    let mut present = present.peekable();
+    if present.peek().is_some() {
+        return if fidelity { present.cloned().collect() } else { Vec::new() };
     }
     declared.into_iter().take(EVIDENCE_LITERAL_RESTORATION_LIMIT).collect()
 }
@@ -70,64 +78,45 @@ fn declared_identifier_matches_subject(
         })
 }
 
-pub(super) fn literal_fidelity_revision_request<'a>(
-    library_id: Uuid,
-    user_question: &'a str,
-    conversation_history: &'a [ChatMessage],
-    original_answer: &'a str,
-    unsupported_literals: &'a [String],
-    grounded_context: &'a str,
-) -> crate::services::query::agent_loop::LiteralRevisionRequest<'a> {
-    crate::services::query::agent_loop::LiteralRevisionRequest::Fidelity {
-        library_id,
-        user_question,
-        conversation_history,
-        original_answer,
-        unsupported_literals,
-        grounded_context,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LiteralRevisionPath {
     FastPath,
     AnswerPreflight,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct LiteralRevisionTelemetry {
-    pub(super) start_stage: &'static str,
-    pub(super) boundary_stage: &'static str,
-    pub(super) rejected_stage: &'static str,
-    pub(super) error_stage: &'static str,
-    pub(super) restoration_start_stage: &'static str,
-    pub(super) restoration_boundary_stage: &'static str,
-    pub(super) restoration_rejected_stage: &'static str,
-    pub(super) restoration_error_stage: &'static str,
+struct LiteralRevisionTelemetry {
+    start_stage: &'static str,
+    boundary_stage: &'static str,
+    rejected_stage: &'static str,
+    error_stage: &'static str,
 }
 
 impl LiteralRevisionPath {
-    const fn telemetry(self) -> LiteralRevisionTelemetry {
-        match self {
-            Self::FastPath => LiteralRevisionTelemetry {
+    const fn telemetry(self, fidelity: bool) -> LiteralRevisionTelemetry {
+        match (self, fidelity) {
+            (Self::FastPath, true) => LiteralRevisionTelemetry {
                 start_stage: "answer.single_shot_literal_revision_start",
                 boundary_stage: "answer.single_shot_literal_revision",
                 rejected_stage: "answer.single_shot_literal_revision_rejected",
                 error_stage: "answer.single_shot_literal_revision_error",
-                restoration_start_stage: "answer.single_shot_compound_literal_revision_start",
-                restoration_boundary_stage: "answer.single_shot_compound_literal_revision",
-                restoration_rejected_stage: "answer.single_shot_compound_literal_revision_rejected",
-                restoration_error_stage: "answer.single_shot_compound_literal_revision_error",
             },
-            Self::AnswerPreflight => LiteralRevisionTelemetry {
+            (Self::FastPath, false) => LiteralRevisionTelemetry {
+                start_stage: "answer.single_shot_compound_literal_revision_start",
+                boundary_stage: "answer.single_shot_compound_literal_revision",
+                rejected_stage: "answer.single_shot_compound_literal_revision_rejected",
+                error_stage: "answer.single_shot_compound_literal_revision_error",
+            },
+            (Self::AnswerPreflight, true) => LiteralRevisionTelemetry {
                 start_stage: "answer.preflight_single_shot_literal_revision_start",
                 boundary_stage: "answer.preflight_single_shot_literal_revision",
                 rejected_stage: "answer.preflight_single_shot_literal_revision_rejected",
                 error_stage: "answer.preflight_single_shot_literal_revision_error",
-                restoration_start_stage: "answer.preflight_single_shot_compound_literal_revision_start",
-                restoration_boundary_stage: "answer.preflight_single_shot_compound_literal_revision",
-                restoration_rejected_stage: "answer.preflight_single_shot_compound_literal_revision_rejected",
-                restoration_error_stage: "answer.preflight_single_shot_compound_literal_revision_error",
+            },
+            (Self::AnswerPreflight, false) => LiteralRevisionTelemetry {
+                start_stage: "answer.preflight_single_shot_compound_literal_revision_start",
+                boundary_stage: "answer.preflight_single_shot_compound_literal_revision",
+                rejected_stage: "answer.preflight_single_shot_compound_literal_revision_rejected",
+                error_stage: "answer.preflight_single_shot_compound_literal_revision_error",
             },
         }
     }
@@ -149,192 +138,117 @@ pub(super) async fn revise_answer_literals_if_needed(
     provider_calls: &mut Vec<crate::agent_runtime::tasks::query_answer::QueryProviderCall>,
     debug_iterations: &mut Vec<crate::services::query::llm_context_debug::LlmIterationDebug>,
 ) -> anyhow::Result<()> {
-    let telemetry = context.path.telemetry();
     let revision_context = literal_revision_context(&verification_stage.generation);
-    let mut outputs =
-        LiteralRevisionOutputs { verification_stage, provider_calls, debug_iterations };
-    apply_literal_fidelity_revision(&context, &mut outputs, telemetry, &revision_context).await?;
-    apply_literal_restoration_revision(&context, &mut outputs, telemetry, &revision_context)
-        .await?;
-    Ok(())
-}
-
-/// The mutable verification outputs every literal-revision step rewrites.
-struct LiteralRevisionOutputs<'a> {
-    verification_stage: &'a mut AnswerVerificationStage,
-    provider_calls: &'a mut Vec<crate::agent_runtime::tasks::query_answer::QueryProviderCall>,
-    debug_iterations: &'a mut Vec<crate::services::query::llm_context_debug::LlmIterationDebug>,
-}
-
-/// Revises the answer over its grounded evidence when the verifier flagged
-/// unsupported literals.
-async fn apply_literal_fidelity_revision(
-    context: &LiteralRevisionAttempt<'_>,
-    outputs: &mut LiteralRevisionOutputs<'_>,
-    telemetry: LiteralRevisionTelemetry,
-    revision_context: &str,
-) -> anyhow::Result<()> {
     let execution_id = context.execution_context.query_execution_id;
-    if !answer_needs_literal_revision(outputs.verification_stage) {
+    let original_answer = &verification_stage.generation.answer;
+    let fidelity = answer_needs_literal_revision(verification_stage);
+    let required = declared_subject_literal_revision_targets(
+        original_answer,
+        &verification_stage.generation.query_ir,
+        &revision_context,
+        fidelity,
+    );
+    if !fidelity && required.is_empty() {
         return Ok(());
     }
-    log_literal_fidelity_start(
-        telemetry.start_stage,
-        execution_id,
-        outputs.verification_stage.verification.unsupported_literals.len(),
+    // Both corrections must see the same evidence. A second whole-answer rewrite
+    // can restore an identifier at the cost of reintroducing unsupported literals.
+    let telemetry = context.path.telemetry(fidelity);
+    let unsupported = literal_revision_targets(
+        original_answer,
+        &verification_stage.verification.unsupported_literals,
     );
-    let revision_targets = literal_revision_targets(
-        &outputs.verification_stage.generation.answer,
-        &outputs.verification_stage.verification.unsupported_literals,
+    tracing::info!(
+        stage = telemetry.start_stage,
+        %execution_id,
+        unsupported_literals = unsupported.len(),
+        restoration_targets = required.len(),
+        "revising literals against selected evidence"
     );
-    let revision = crate::services::query::agent_loop::run_literal_revision_turn(
-        context.state,
-        context.execution_context,
-        literal_fidelity_revision_request(
-            context.execution_context.library_id,
-            context.revision_question,
-            context.conversation_history,
-            &outputs.verification_stage.generation.answer,
-            &revision_targets,
-            revision_context,
-        ),
-    )
-    .await;
-    match revision {
-        Ok(revision) => {
-            let (accepted, revision_chars) = apply_literal_revision_result(
-                context,
-                outputs,
-                telemetry.boundary_stage,
-                revision,
-                &[],
-            )
-            .await?;
-            if !accepted {
-                log_literal_fidelity_rejected(
-                    telemetry.rejected_stage,
-                    execution_id,
-                    &outputs.verification_stage.generation.answer,
-                    revision_chars,
-                );
-            }
-        }
-        Err(error) => {
-            log_literal_fidelity_failed(telemetry.error_stage, execution_id, error);
-        }
-    }
-    Ok(())
-}
-
-/// Restoration targets are the declared identifiers of the question's own
-/// subject that the answer dropped entirely. Nothing else earns a second
-/// full-answer generation: this stage rewrites the whole answer, so it
-/// trades content it keeps for content it restores.
-async fn apply_literal_restoration_revision(
-    context: &LiteralRevisionAttempt<'_>,
-    outputs: &mut LiteralRevisionOutputs<'_>,
-    telemetry: LiteralRevisionTelemetry,
-    revision_context: &str,
-) -> anyhow::Result<()> {
-    let execution_id = context.execution_context.query_execution_id;
-    let restoration_targets = declared_subject_literal_revision_targets(
-        &outputs.verification_stage.generation.answer,
-        &outputs.verification_stage.generation.query_ir,
-        revision_context,
-    );
-    if restoration_targets.is_empty() {
-        return Ok(());
-    }
-    log_literal_restoration_start(
-        telemetry.restoration_start_stage,
-        execution_id,
-        restoration_targets.len(),
-    );
-    let revision = crate::services::query::agent_loop::run_literal_revision_turn(
-        context.state,
-        context.execution_context,
-        crate::services::query::agent_loop::LiteralRevisionRequest::InventoryCoverage {
+    let request = if fidelity {
+        LiteralRevisionRequest::Fidelity {
             library_id: context.execution_context.library_id,
             user_question: context.revision_question,
             conversation_history: context.conversation_history,
-            original_answer: &outputs.verification_stage.generation.answer,
-            required_literals: &restoration_targets,
-            revision_context,
-        },
+            original_answer,
+            unsupported_literals: &unsupported,
+            required_literals: &required,
+            grounded_context: &revision_context,
+        }
+    } else {
+        LiteralRevisionRequest::InventoryCoverage {
+            library_id: context.execution_context.library_id,
+            user_question: context.revision_question,
+            conversation_history: context.conversation_history,
+            original_answer,
+            required_literals: &required,
+            revision_context: &revision_context,
+        }
+    };
+    let revision = match run_literal_revision_turn(
+        context.state,
+        context.execution_context,
+        request,
     )
-    .await;
-    match revision {
-        Ok(revision) => {
-            let (accepted, revision_chars) = apply_literal_revision_result(
-                context,
-                outputs,
-                telemetry.restoration_boundary_stage,
-                revision,
-                &restoration_targets,
-            )
-            .await?;
-            if !accepted {
-                log_literal_restoration_rejected(
-                    telemetry.restoration_rejected_stage,
-                    execution_id,
-                    &outputs.verification_stage.generation.answer,
-                    revision_chars,
-                    restoration_targets.len(),
-                );
-            }
-        }
+    .await
+    {
+        Ok(revision) => revision,
         Err(error) => {
-            log_literal_restoration_failed(telemetry.restoration_error_stage, execution_id, error);
+            tracing::warn!(stage = telemetry.error_stage, %execution_id, ?error, "literal revision failed");
+            return Ok(());
         }
+    };
+    provider_calls.extend(revision.provider_calls);
+    debug_iterations.extend(revision.debug_iterations);
+    merge_usage_into(&mut verification_stage.generation.usage_json, &revision.usage_json);
+    let answer = enforce_hard_output_boundary(
+        execution_id,
+        telemetry.boundary_stage,
+        &verification_stage.generation.query_ir,
+        revision.answer,
+    );
+    let revision_chars = answer.chars().count();
+    if !accept_literal_revision(
+        execution_id,
+        context.verification_question,
+        verification_stage,
+        answer,
+        &required,
+    )
+    .await?
+    {
+        tracing::warn!(
+            stage = telemetry.rejected_stage,
+            %execution_id,
+            draft_chars = verification_stage.generation.answer.chars().count(),
+            revision_chars,
+            restoration_targets = required.len(),
+            "literal revision did not meet the acceptance criteria"
+        );
     }
     Ok(())
 }
 
-async fn apply_literal_revision_result(
-    context: &LiteralRevisionAttempt<'_>,
-    outputs: &mut LiteralRevisionOutputs<'_>,
-    boundary_stage: &'static str,
-    revision: crate::services::query::agent_loop::AgentTurnResult,
+pub(super) async fn accept_literal_revision(
+    execution_id: Uuid,
+    question: &str,
+    stage: &mut AnswerVerificationStage,
+    answer: String,
     required_literals: &[String],
-) -> anyhow::Result<(bool, usize)> {
-    let crate::services::query::agent_loop::AgentTurnResult {
-        answer,
-        usage_json: revision_usage,
-        provider_calls: revision_provider_calls,
-        debug_iterations: revision_debug_iterations,
-        ..
-    } = revision;
-    let revision_chars = answer.chars().count();
-    outputs.provider_calls.extend(revision_provider_calls);
-    outputs.debug_iterations.extend(revision_debug_iterations);
-    let usage_json = merge_generation_usage(
-        outputs.verification_stage.generation.usage_json.clone(),
-        &revision_usage,
-    );
-    let revision_answer = enforce_hard_output_boundary(
-        context.execution_context.query_execution_id,
-        boundary_stage,
-        &outputs.verification_stage.generation.query_ir,
-        answer,
-    );
-    let accepted = literal_revision_can_replace_answer(
-        &outputs.verification_stage.generation.answer,
-        &revision_answer,
-    ) && required_literals.iter().all(|literal| revision_answer.contains(literal));
-    if !accepted {
-        return Ok((false, revision_chars));
+) -> anyhow::Result<bool> {
+    if !literal_revision_can_replace_answer(&stage.generation.answer, &answer)
+        || !required_literals.iter().all(|literal| contains_exact_identifier(&answer, literal))
+    {
+        return Ok(false);
     }
-
-    let mut generation = outputs.verification_stage.generation.clone();
-    generation.answer = revision_answer;
-    generation.usage_json = usage_json;
-    *outputs.verification_stage = verify_generated_answer(
-        context.execution_context.query_execution_id,
-        context.verification_question,
-        generation,
-    )
-    .await?;
-    Ok((true, revision_chars))
+    let mut generation = stage.generation.clone();
+    generation.answer = answer;
+    let revised = verify_generated_answer(execution_id, question, generation).await?;
+    if has_formal_blocker(&revised.verification) {
+        return Ok(false);
+    }
+    *stage = revised;
+    Ok(true)
 }
 
 pub(crate) fn contains_label_mention(haystack: &str, label: &str) -> bool {
@@ -578,78 +492,4 @@ pub(super) fn structural_literal_focus_prefix_match(
             && split_identifier_subtokens(token)
                 .iter()
                 .any(|part| keyword.split(|ch: char| !ch.is_alphanumeric()).any(|kw| kw == part))
-}
-
-fn log_literal_fidelity_start(
-    stage: &'static str,
-    execution_id: Uuid,
-    unsupported_literals: usize,
-) {
-    tracing::info!(
-        stage,
-        %execution_id,
-        unsupported_literals,
-        "answer needs literal-fidelity revision over its grounded evidence"
-    );
-}
-
-fn log_literal_fidelity_rejected(
-    stage: &'static str,
-    execution_id: Uuid,
-    draft_answer: &str,
-    revision_chars: usize,
-) {
-    tracing::warn!(
-        stage,
-        %execution_id,
-        draft_chars = draft_answer.chars().count(),
-        revision_chars,
-        "literal-fidelity revision did not preserve the answer shape"
-    );
-}
-
-fn log_literal_fidelity_failed<E: std::fmt::Debug>(
-    stage: &'static str,
-    execution_id: Uuid,
-    error: E,
-) {
-    tracing::warn!(stage, %execution_id, ?error, "literal-fidelity revision failed");
-}
-
-fn log_literal_restoration_start(
-    stage: &'static str,
-    execution_id: Uuid,
-    restoration_targets: usize,
-) {
-    tracing::info!(
-        stage,
-        %execution_id,
-        restoration_targets,
-        "answer needs evidence-backed literal restoration"
-    );
-}
-
-fn log_literal_restoration_rejected(
-    stage: &'static str,
-    execution_id: Uuid,
-    draft_answer: &str,
-    revision_chars: usize,
-    restoration_targets: usize,
-) {
-    tracing::warn!(
-        stage,
-        %execution_id,
-        draft_chars = draft_answer.chars().count(),
-        revision_chars,
-        restoration_targets,
-        "literal revision did not preserve every required evidence literal"
-    );
-}
-
-fn log_literal_restoration_failed<E: std::fmt::Debug>(
-    stage: &'static str,
-    execution_id: Uuid,
-    error: E,
-) {
-    tracing::warn!(stage, %execution_id, ?error, "evidence-backed literal restoration failed");
 }

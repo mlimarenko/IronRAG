@@ -36,6 +36,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .config import BaseConnectorSettings
 from .ironrag import (
     DocumentResource,
     OperationHandle,
@@ -44,6 +45,7 @@ from .ironrag import (
     VisibilityIntentReceipt,
     VisibilityIntentRequest,
 )
+from .pidfile import PidfileLock
 
 # A null scope on an older REQUIRED replacement does not prove omission.
 OMITTED_SCOPE = "omitted"
@@ -370,7 +372,27 @@ class StateStore:
         ON dependent_membership(kind, item_id, ironrag_library_id);
     """
 
+    @classmethod
+    def open_writer(cls, settings: BaseConnectorSettings, source: str) -> StateStore:
+        """Lock before opening SQLite: startup can migrate the state database."""
+        path = settings.pidfile_path or settings.state_db_path.with_name(
+            f"ironrag-connector-{source}.pid"
+        )
+        db = settings.state_db_path.resolve()
+        if path.resolve() in {db.with_name(db.name + s) for s in ("", "-wal", "-shm", "-journal")}:
+            raise ValueError("PIDFILE_PATH must not point at SQLite state files")
+        lock = PidfileLock(path)
+        lock.acquire()
+        try:
+            store = cls(settings.state_db_path)
+        except BaseException:
+            lock.release()
+            raise
+        store._writer = lock
+        return store
+
     def __init__(self, db_path: Path) -> None:
+        self._writer: PidfileLock | None = None
         self._db_path = db_path
         self._lock = threading.Lock()
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -389,7 +411,7 @@ class StateStore:
             self._upgrade_document_location_ownership()
             self._upgrade_empty_fetch_scope()
             self._upgrade_source_delete_cache()
-        except Exception:
+        except BaseException:
             self._conn.close()
             raise
 
@@ -606,7 +628,11 @@ class StateStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            try:
+                self._conn.close()
+            finally:
+                if self._writer is not None:
+                    self._writer.release()
 
     @contextmanager
     def _cursor(self) -> Iterator[sqlite3.Cursor]:

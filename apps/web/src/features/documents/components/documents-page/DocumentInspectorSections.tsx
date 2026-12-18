@@ -88,6 +88,11 @@ export function RevisionsSection({
           <Button
             size="icon"
             variant="ghost"
+            aria-describedby={
+              controller.operationErrors?.[`download:${revision.id}`]
+                ? `revision-download-error-${revision.id}`
+                : undefined
+            }
             onClick={() =>
               void controller.download({
                 id: revision.id,
@@ -98,6 +103,15 @@ export function RevisionsSection({
           >
             <Download size={14} />
           </Button>
+          {controller.operationErrors?.[`download:${revision.id}`] && (
+            <p
+              id={`revision-download-error-${revision.id}`}
+              className="pui-field__error"
+              role="alert"
+            >
+              {controller.operationErrors[`download:${revision.id}`]}
+            </p>
+          )}
         </div>
       ))}
     </div>

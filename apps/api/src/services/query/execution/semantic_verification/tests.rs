@@ -94,8 +94,19 @@ fn request_schema_binds_identifiers_and_server_rejects_invalid_coverage() -> Tes
     let input = prepared("First assertion. Second assertion.")?;
     let other = prepared("A different assertion.")?;
     let schema = response_json_schema(&input);
-    let ids =
-        schema["properties"]["units"]["items"]["properties"]["unitId"]["enum"].as_array().unwrap();
+    let variants = schema["properties"]["units"]["items"]["anyOf"].as_array().unwrap();
+    assert_eq!(variants.len(), 2);
+    let factual = &variants[0]["properties"];
+    let ungrounded = &variants[1]["properties"];
+    assert_eq!(factual["support"]["enum"], json!(["supported", "contradicted", "mixed"]));
+    assert_eq!(factual["evidence"]["minItems"], 1);
+    assert_eq!(
+        ungrounded["support"]["enum"],
+        json!(["insufficient_evidence", "no_factual_claims"])
+    );
+    assert_eq!(ungrounded["evidence"]["minItems"], 0);
+    assert_eq!(factual["unitId"], ungrounded["unitId"]);
+    let ids = factual["unitId"]["enum"].as_array().unwrap();
     assert_eq!(ids.len(), input.units().len());
     for unit in input.units() {
         assert!(ids.contains(&json!(unit.unit_id)));
@@ -106,14 +117,8 @@ fn request_schema_binds_identifiers_and_server_rejects_invalid_coverage() -> Tes
     assert!(!ids.contains(&json!(other.units()[0].unit_id)));
     let handles =
         schema["$defs"]["passageRef"]["properties"]["passageId"]["enum"].as_array().unwrap();
-    assert_eq!(
-        schema["properties"]["units"]["items"]["properties"]["evidence"]["items"]["$ref"],
-        json!("#/$defs/passageRef")
-    );
-    assert_eq!(
-        schema["properties"]["units"]["items"]["properties"]["mustPreservePassages"]["items"]["$ref"],
-        json!("#/$defs/passageRef")
-    );
+    assert_eq!(factual["evidence"]["items"]["$ref"], json!("#/$defs/passageRef"));
+    assert_eq!(factual["mustPreservePassages"]["items"]["$ref"], json!("#/$defs/passageRef"));
     assert_eq!(
         schema["properties"]["missingCaveats"]["items"]["properties"]["evidence"]["items"]["$ref"],
         json!("#/$defs/passageRef")
@@ -172,6 +177,16 @@ fn sentence_level_units_isolate_each_assertion() -> TestResult {
     assert_eq!(input.units().len(), 3);
     assert_eq!(input.units().iter().map(|unit| unit.text.as_str()).collect::<String>(), answer);
     assert!(input.units()[2].text.contains("distributed memory"));
+    Ok(())
+}
+
+#[test]
+fn quoted_sentence_and_trailing_citation_stay_in_one_unit() -> TestResult {
+    let answer = "RAMP: HB-390; DOCK: VK-118. The document text reads “RAMP: HB-390” and “DOCK: VK-118.” (`019f8aa9-27cc-7583-8c6d-d4c6dd4a5aa0@01a28438-f8b5-756a-a721-54284f384f81`)";
+    let input = prepared(answer)?;
+    assert_eq!(input.units().len(), 2);
+    assert_eq!(input.units().iter().map(|unit| unit.text.as_str()).collect::<String>(), answer);
+    assert!(input.units()[1].text.contains("DOCK: VK-118.” (`019f8aa9"));
     Ok(())
 }
 
@@ -446,6 +461,13 @@ fn mixed_and_contradicted_unit_support_are_not_aggregated_as_supported() -> Test
         return Err("expected completed".into());
     };
     assert_eq!(assessment.claim_support, SemanticClaimSupport::Mixed);
+    let mut abstention = value.clone();
+    abstention["responseClassification"] = json!("correct_source_bounded_abstention");
+    abstention["completeness"] = json!("undetermined");
+    assert_eq!(
+        parse(&input, &abstention).err(),
+        Some(SemanticValidationError::IncoherentAssessment)
+    );
     value["units"][1]["support"] = json!("contradicted");
     value["units"][1]["evidence"] = json!([passage(&input)]);
     let SemanticVerificationOutcome::Completed { assessment } = parse(&input, &value)?.outcome
@@ -534,30 +556,44 @@ fn correct_bounded_abstention_needs_complete_scope_and_does_not_verify_missing_f
     );
     assert_eq!(assessment.completeness, SemanticCompleteness::Undetermined);
 
-    // The provider can label this exact shape as a factual answer. Strict
-    // visibility would then replace a fully supported body with a refusal, so
-    // the server owns the classification the contract already prescribes.
-    let mut mislabelled = excerpt_abstention.clone();
+    let mut mislabelled = excerpt_abstention;
     mislabelled["responseClassification"] = json!("factual_answer");
-    let report = parse(&excerpt, &mislabelled)?;
-    let SemanticVerificationOutcome::Completed { assessment } = report.outcome else {
-        return Err("expected completed".into());
-    };
-    assert_eq!(
-        assessment.response_classification,
-        SemanticResponseClassification::CorrectSourceBoundedAbstention
-    );
+    let mut report = parse(&excerpt, &mislabelled)?;
+    policy::preserve_strict_excerpt_answer(&mut report);
+    assert!(is_bounded_abstention(&report));
 
     // A whole-document source keeps the factual label: completeness may be
     // undetermined there without turning the answer into an excerpt abstention.
     let mut complete_document = response(&full);
     complete_document["completeness"] = json!("undetermined");
     complete_document["units"][0]["assertsDocumentAbsence"] = json!(false);
-    let report = parse(&full, &complete_document)?;
+    let mut report = parse(&full, &complete_document)?;
+    policy::preserve_strict_excerpt_answer(&mut report);
     let SemanticVerificationOutcome::Completed { assessment } = report.outcome else {
         return Err("expected completed".into());
     };
     assert_eq!(assessment.response_classification, SemanticResponseClassification::FactualAnswer);
+    Ok(())
+}
+
+#[test]
+fn supported_events_with_unknown_coverage_are_not_an_abstention() -> TestResult {
+    let input = prepare(
+        "Which events happened on this local day?",
+        "00:00:00 Seal removed.\n10:06:00 Cart checked.",
+        vec![source("00:00:00 Seal removed.\n10:06:00 Cart checked.")],
+    )?;
+    let mut value = response(&input);
+    assert_eq!(input.units().len(), 2);
+    value["units"][1]["evidence"][0]["passageId"] = json!(input.passages()[1].handle);
+    value["completeness"] = json!("undetermined");
+    let report = parse(&input, &value)?;
+    let SemanticVerificationOutcome::Completed { assessment } = &report.outcome else {
+        return Err("expected completed".into());
+    };
+    assert_eq!(assessment.response_classification, SemanticResponseClassification::FactualAnswer);
+    assert_eq!(assessment.completeness, SemanticCompleteness::Undetermined);
+    assert!(!is_bounded_abstention(&report));
     Ok(())
 }
 
@@ -577,6 +613,7 @@ fn recorded_validation_keeps_the_stored_factual_label() -> TestResult {
             .iter()
             .map(|unit| SemanticUnitVerdict {
                 word_count_claims: Vec::new(),
+                word_document_count_claims: Vec::new(),
                 unit_id: unit.unit_id.clone(),
                 support: SemanticClaimSupport::Supported,
                 asserts_document_absence: false,
@@ -1051,6 +1088,33 @@ fn provider_link_spans_and_authoritative_ids_are_rejected_including_caveats() ->
 }
 
 #[test]
+fn citations_keep_numbered_steps_urls_and_dotted_keys_intact() -> TestResult {
+    let text = concat!(
+        "1. Open https://docs.example.org/api.json?view=full.\n",
+        "  2. Read `service.name` from `~/.app/config.toml`. ",
+        "Use 1.5 seconds.\n",
+        "3.\nNot part of the marker.",
+    );
+    let input = prepare("Q", "Read `service.name`.", vec![source(text)])?;
+    let passages =
+        input.passages().iter().map(|p| text[p.span.start..p.span.end].trim()).collect::<Vec<_>>();
+    assert_eq!(
+        passages,
+        [
+            "1. Open https://docs.example.org/api.json?view=full.",
+            "2. Read `service.name` from `~/.app/config.toml`.",
+            "Use 1.5 seconds.",
+            "3.",
+            "Not part of the marker.",
+        ]
+    );
+    let report = parse(&input, &response(&input))?;
+    let summary = attach_semantic_verification(json!({}), Some(&report))?;
+    assert_eq!(persisted_semantic_verification(&summary)?, Some(report));
+    Ok(())
+}
+
+#[test]
 fn passages_partition_each_source_and_stay_bounded() -> TestResult {
     for text in ["a.\n".repeat(400), "日".repeat(200)] {
         let input = prepare("Q", "A candidate answer.", vec![source(&text)])?;
@@ -1263,7 +1327,7 @@ fn declared_passage_requires_supported_or_mixed_support() -> TestResult {
 fn response_schema_exposes_declared_verbatim_passages() -> TestResult {
     let input = prepared("First assertion. Second assertion.")?;
     let schema = response_json_schema(&input);
-    let unit = &schema["properties"]["units"]["items"];
+    let unit = &schema["properties"]["units"]["items"]["anyOf"][0];
     let property = &unit["properties"]["mustPreservePassages"];
     assert_eq!(property["type"], json!("array"));
     assert_eq!(property["items"]["$ref"], json!("#/$defs/passageRef"));
@@ -1316,9 +1380,7 @@ fn public_report_wire_omits_declarations_and_legacy_reads_empty() -> TestResult 
     assert!(legacy.required_verbatim.is_empty());
     let stored = attach_semantic_verification(json!({}), Some(&report))?;
     assert_eq!(persisted_semantic_verification(&stored)?, Some(report));
-    let mut public = stored.clone();
-    redact_verbatim_passages(&mut public);
-    assert_eq!(public, json!({"semanticVerification": wire}));
+    assert_eq!(stored["semanticVerification"], wire);
     let mut tampered = stored;
     tampered["semanticRequiredVerbatim"][0]["sourceId"] = json!("foreign source");
     assert!(persisted_semantic_verification(&tampered).is_err());
@@ -1343,5 +1405,629 @@ fn declared_passages_exceeding_the_delivery_budget_fail_closed() -> TestResult {
         value["units"][index]["mustPreservePassages"] = json!(handles);
     }
     assert_eq!(parse(&input, &value).err(), Some(SemanticValidationError::AssessmentTooLarge));
+    Ok(())
+}
+
+fn clarification_prepared() -> Result<PreparedSemanticVerification, SemanticPreparationError> {
+    prepare_with_clarifications(
+        "Which route should I use? The user requires the fastest route.",
+        "Use Route A.",
+        vec![source("Route A is the fastest route. Route B is the safer route.")],
+        vec![SemanticClarification {
+            clarification_id: "c0".to_string(),
+            child_query_execution_id: Uuid::from_u128(70),
+            question: "Which route should I use?".to_string(),
+            candidates: vec![
+                SemanticClarificationCandidate {
+                    candidate_id: "c0_0".to_string(),
+                    label: "Route A".to_string(),
+                    kind: "document".to_string(),
+                },
+                SemanticClarificationCandidate {
+                    candidate_id: "c0_1".to_string(),
+                    label: "Route B".to_string(),
+                    kind: "document".to_string(),
+                },
+            ],
+        }],
+    )
+}
+
+fn parse_with_clarifications(
+    input: &PreparedSemanticVerification,
+    value: &Value,
+) -> Result<
+    (
+        ironrag_contracts::assistant::semantic_verification::SemanticVerificationReport,
+        Vec<ClarificationResolution>,
+    ),
+    SemanticValidationError,
+> {
+    input.parse_response_with_clarifications(
+        StructuredSemanticOutput {
+            json: &value.to_string(),
+            status: SemanticOutputStatus::Complete,
+            output_tokens: Some(200),
+        },
+        11,
+        Some(Uuid::from_u128(9)),
+    )
+}
+
+fn selection_value(
+    input: &PreparedSemanticVerification,
+    unit_index: usize,
+    confirmed: bool,
+) -> Value {
+    let unit = &input.units()[unit_index];
+    json!({
+        "criterionContextSha256": input.question_sha256(),
+        "selectionUnitId": unit.unit_id.clone(),
+        "confirmed": confirmed
+    })
+}
+
+#[test]
+fn child_clarification_is_bound_and_resolved_explicitly() -> TestResult {
+    let input = clarification_prepared()?;
+    assert_eq!(input.request_json()["clarifications"][0]["clarificationId"], "c0");
+    assert_eq!(input.request_json()["clarifications"][0]["candidates"][0]["candidateId"], "c0_0");
+    let schema = response_json_schema(&input);
+    assert_eq!(schema["properties"]["clarificationResolutions"]["minItems"], 1);
+    assert!(schema["required"].as_array().unwrap().contains(&json!("clarificationResolutions")));
+
+    let mut value = response(&input);
+    value["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "user_criterion",
+        "candidateId": "c0_1",
+        "selection": selection_value(&input, 0, true),
+        "evidence": []
+    }]);
+    assert_eq!(
+        parse_with_clarifications(&input, &value).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let passage = &input.passages()[0].handle;
+    value["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "source_applicability",
+        "candidateId": "c0_0",
+        "selection": selection_value(&input, 0, true),
+        "evidence": [{"passageId": passage}]
+    }]);
+    let (_, resolutions) = parse_with_clarifications(&input, &value)?;
+    let ClarificationDecision::Resolved {
+        candidate_index,
+        basis: ClarificationBasis::SourceApplicability { evidence, confirmation },
+    } = &resolutions[0].decision
+    else {
+        panic!("source applicability");
+    };
+    assert_eq!(*candidate_index, 0);
+    assert_eq!(evidence.len(), 1);
+    assert!(confirmation.confirmed);
+    assert_eq!(confirmation.criterion_context, input.question);
+    assert_eq!(confirmation.unit_id, input.units()[0].unit_id);
+    assert_eq!(confirmation.unit_quote, input.units()[0].text);
+
+    // The source names Route A as fastest; selecting Route B with that passage
+    // or with irrelevant evidence must not resolve the ambiguity.
+    for (candidate, passage) in [
+        ("c0_1", &input.passages()[0].handle),
+        ("c0_1", &input.passages()[1].handle),
+        ("c0_0", &input.passages()[1].handle),
+    ] {
+        value["clarificationResolutions"] = json!([{
+            "clarificationId": "c0",
+            "decision": "source_applicability",
+            "candidateId": candidate,
+            "selection": selection_value(&input, 0, true),
+            "evidence": [{"passageId": passage}]
+        }]);
+        assert_eq!(
+            parse_with_clarifications(&input, &value).err(),
+            Some(SemanticValidationError::InvalidClarificationDecision)
+        );
+    }
+
+    value["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "source_applicability",
+        "candidateId": "c0_0",
+        "selection": selection_value(&input, 0, false),
+        "evidence": [{"passageId": passage}]
+    }]);
+    assert_eq!(
+        parse_with_clarifications(&input, &value).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let mut partial_context = response(&input);
+    partial_context["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "source_applicability",
+        "candidateId": "c0_0",
+        "selection": selection_value(&input, 0, true),
+        "evidence": [{"passageId": passage}]
+    }]);
+    partial_context["clarificationResolutions"][0]["selection"]["criterionContextSha256"] =
+        json!(super::answer_hash("fastest"));
+    assert_eq!(
+        parse_with_clarifications(&input, &partial_context).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let mut missing_selection = response(&input);
+    missing_selection["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "source_applicability",
+        "candidateId": "c0_0",
+        "evidence": [{"passageId": passage}]
+    }]);
+    assert!(parse_with_clarifications(&input, &missing_selection).is_err());
+
+    value["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "unresolved",
+        "candidateId": null,
+        "selection": null,
+        "evidence": []
+    }]);
+    let (_, resolutions) = parse_with_clarifications(&input, &value)?;
+    assert_eq!(resolutions[0].decision, ClarificationDecision::Unresolved);
+
+    let missing = response(&input);
+    assert_eq!(
+        parse_with_clarifications(&input, &missing).err(),
+        Some(SemanticValidationError::InvalidClarificationCoverage)
+    );
+    let mut foreign = response(&input);
+    foreign["clarificationResolutions"] = json!([{
+        "clarificationId": "c9",
+        "decision": "unresolved",
+        "candidateId": null,
+        "selection": null,
+        "evidence": []
+    }]);
+    assert_eq!(
+        parse_with_clarifications(&input, &foreign).err(),
+        Some(SemanticValidationError::InvalidClarificationCoverage)
+    );
+    let mut no_evidence = response(&input);
+    no_evidence["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "source_applicability",
+        "candidateId": "c0_0",
+        "selection": selection_value(&input, 0, true),
+        "evidence": []
+    }]);
+    assert_eq!(
+        parse_with_clarifications(&input, &no_evidence).err(),
+        Some(SemanticValidationError::MissingEvidence)
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_schema_omits_unsupported_conditional_keywords() -> TestResult {
+    let input = clarification_prepared()?;
+    let schema = response_json_schema(&input);
+    fn assert_absent(value: &Value, path: &str) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    assert!(!matches!(key.as_str(), "allOf" | "if" | "then"), "{path}.{key}");
+                    assert_absent(child, &format!("{path}.{key}"));
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    assert_absent(child, &format!("{path}[{index}]"));
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    assert_absent(&schema, "schema");
+    Ok(())
+}
+
+#[test]
+fn four_selections_reference_large_context_without_echoing_it() -> TestResult {
+    let question = "Which route should I use?".to_owned() + &"x".repeat(2_000 - 25);
+    let answer = "Route A ".to_owned() + &"x".repeat(15_000 - 8);
+    let clarifications = (0..4)
+        .map(|index| SemanticClarification {
+            clarification_id: format!("c{index}"),
+            child_query_execution_id: Uuid::from_u128(100 + index),
+            question: "Which route should I use?".into(),
+            candidates: vec![
+                SemanticClarificationCandidate {
+                    candidate_id: format!("c{index}_0"),
+                    label: "Route A".into(),
+                    kind: "document".into(),
+                },
+                SemanticClarificationCandidate {
+                    candidate_id: format!("c{index}_1"),
+                    label: "Route B".into(),
+                    kind: "document".into(),
+                },
+            ],
+        })
+        .collect();
+    let input = prepare_with_clarifications(
+        &question,
+        &answer,
+        vec![source("Route A is available.")],
+        clarifications,
+    )?;
+    let passage = &input.passages()[0].handle;
+    let mut value = response(&input);
+    value["clarificationResolutions"] = Value::Array(
+        (0..4)
+            .map(|index| {
+                json!({
+                    "clarificationId": format!("c{index}"),
+                    "decision": "source_applicability",
+                    "candidateId": format!("c{index}_0"),
+                    "selection": selection_value(&input, 0, true),
+                    "evidence": [{"passageId": passage}]
+                })
+            })
+            .collect(),
+    );
+    assert!(value.to_string().len() <= MAX_OUTPUT_UTF8_BYTES);
+    let (_, resolutions) = parse_with_clarifications(&input, &value)?;
+    assert_eq!(resolutions.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn explicit_user_choice_binds_a_normal_sentence_not_the_whole_answer() -> TestResult {
+    let clarifications = clarification_prepared()?.clarifications.clone();
+    let input = prepare_with_clarifications(
+        "Which route should I use? I prefer Route A.",
+        "Use Route A; it is available.",
+        vec![source("Route A is available. Route B is the safer route.")],
+        clarifications.clone(),
+    )?;
+    let mut value = response(&input);
+    value["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "user_criterion",
+        "candidateId": "c0_0",
+        "selection": selection_value(&input, 0, true),
+        "evidence": []
+    }]);
+    let (_, resolutions) = parse_with_clarifications(&input, &value)?;
+    assert_eq!(
+        resolutions[0].decision,
+        ClarificationDecision::Resolved {
+            candidate_index: 0,
+            basis: ClarificationBasis::UserCriterion {
+                confirmation: SelectionConfirmation {
+                    criterion_context: input.question.clone(),
+                    unit_id: input.units()[0].unit_id.clone(),
+                    unit_quote: input.units()[0].text.clone(),
+                    confirmed: true,
+                },
+            },
+        }
+    );
+
+    let mut substituted = value.clone();
+    substituted["clarificationResolutions"][0]["candidateId"] = json!("c0_1");
+    assert_eq!(
+        parse_with_clarifications(&input, &substituted).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let mut partial_context = value.clone();
+    partial_context["clarificationResolutions"][0]["selection"]["criterionContextSha256"] =
+        json!(super::answer_hash("I prefer Route A."));
+    assert_eq!(
+        parse_with_clarifications(&input, &partial_context).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let mut abbreviated_unit = value.clone();
+    abbreviated_unit["clarificationResolutions"][0]["selection"]["selectionUnitId"] =
+        json!("not-a-prepared-unit");
+    assert_eq!(
+        parse_with_clarifications(&input, &abbreviated_unit).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let mut unconfirmed = value.clone();
+    unconfirmed["clarificationResolutions"][0]["selection"]["confirmed"] = json!(false);
+    assert_eq!(
+        parse_with_clarifications(&input, &unconfirmed).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let mismatch = prepare_with_clarifications(
+        "Which route should I use? I prefer Route A.",
+        "Use Route B; it is safer.",
+        vec![source("Route A is available. Route B is the safer route.")],
+        clarifications.clone(),
+    )?;
+    let mut mismatch_response = response(&mismatch);
+    mismatch_response["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "user_criterion",
+        "candidateId": "c0_0",
+        "selection": selection_value(&mismatch, 0, true),
+        "evidence": []
+    }]);
+    assert_eq!(
+        parse_with_clarifications(&mismatch, &mismatch_response).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let ambiguous = prepare_with_clarifications(
+        "Which route, Route A or Route B, should I use?",
+        "Use Route A; it is available.",
+        vec![source("Route A is available. Route B is the safer route.")],
+        clarifications,
+    )?;
+    let mut ambiguous_response = response(&ambiguous);
+    ambiguous_response["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "user_criterion",
+        "candidateId": "c0_0",
+        "selection": selection_value(&ambiguous, 0, true),
+        "evidence": []
+    }]);
+    assert_eq!(
+        parse_with_clarifications(&ambiguous, &ambiguous_response).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+    Ok(())
+}
+
+#[test]
+fn negated_user_selection_fragment_is_not_a_choice() -> TestResult {
+    let clarifications = clarification_prepared()?.clarifications.clone();
+    let input = prepare_with_clarifications(
+        "Do not use Route A. Which route should I use?",
+        "Route A is open.",
+        vec![source("Route A is open. Route B is open.")],
+        clarifications,
+    )?;
+    let mut value = response(&input);
+    value["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "user_criterion",
+        "candidateId": "c0_0",
+        "selection": selection_value(&input, 0, false),
+        "evidence": []
+    }]);
+    assert_eq!(
+        parse_with_clarifications(&input, &value).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let mut fragment = response(&input);
+    fragment["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "user_criterion",
+        "candidateId": "c0_0",
+        "selection": selection_value(&input, 0, true),
+        "evidence": []
+    }]);
+    fragment["clarificationResolutions"][0]["selection"]["criterionContextSha256"] =
+        json!(super::answer_hash("Which route should I use?"));
+    assert_eq!(
+        parse_with_clarifications(&input, &fragment).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_supported_unit_does_not_cancel_confirmed_selection() -> TestResult {
+    let input = prepare_with_clarifications(
+        "Which route should I use? I prefer Route A.",
+        "Use Route A. Route B is slower.",
+        vec![source("Route A is available. Route B is slower.")],
+        clarification_prepared()?.clarifications,
+    )?;
+    let mut value = response(&input);
+    value["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "user_criterion",
+        "candidateId": "c0_0",
+        "selection": selection_value(&input, 0, true),
+        "evidence": []
+    }]);
+    let (_, resolutions) = parse_with_clarifications(&input, &value)?;
+    assert!(matches!(
+        resolutions[0].decision,
+        ClarificationDecision::Resolved { candidate_index: 0, .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn overlapping_full_labels_do_not_create_false_ambiguity() -> TestResult {
+    let clarifications = vec![SemanticClarification {
+        clarification_id: "c0".into(),
+        child_query_execution_id: Uuid::from_u128(70),
+        question: "Which route should I use?".into(),
+        candidates: vec![
+            SemanticClarificationCandidate {
+                candidate_id: "c0_0".into(),
+                label: "Route A".into(),
+                kind: "document".into(),
+            },
+            SemanticClarificationCandidate {
+                candidate_id: "c0_1".into(),
+                label: "Route AB".into(),
+                kind: "document".into(),
+            },
+        ],
+    }];
+    let input = prepare_with_clarifications(
+        "Which route should I use? I prefer Route AB.",
+        "Use Route AB.",
+        vec![source("Route AB is available.")],
+        clarifications.clone(),
+    )?;
+    let mut value = response(&input);
+    value["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "user_criterion",
+        "candidateId": "c0_1",
+        "selection": selection_value(&input, 0, true),
+        "evidence": []
+    }]);
+    let (_, resolutions) = parse_with_clarifications(&input, &value)?;
+    assert!(matches!(
+        resolutions[0].decision,
+        ClarificationDecision::Resolved { candidate_index: 1, .. }
+    ));
+
+    let both_in_question = prepare_with_clarifications(
+        "Do you mean Route A or Route AB? I prefer Route AB.",
+        "Use Route AB.",
+        vec![source("Route AB is available.")],
+        clarifications.clone(),
+    )?;
+    let mut question_response = response(&both_in_question);
+    question_response["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "user_criterion",
+        "candidateId": "c0_1",
+        "selection": selection_value(&both_in_question, 0, true),
+        "evidence": []
+    }]);
+    assert_eq!(
+        parse_with_clarifications(&both_in_question, &question_response).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let both_in_unit = prepare_with_clarifications(
+        "Which route should I use? I prefer Route AB.",
+        "Use Route A and Route AB.",
+        vec![source("Route AB is available.")],
+        clarifications,
+    )?;
+    let mut unit_response = response(&both_in_unit);
+    unit_response["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "user_criterion",
+        "candidateId": "c0_1",
+        "selection": selection_value(&both_in_unit, 0, true),
+        "evidence": []
+    }]);
+    assert_eq!(
+        parse_with_clarifications(&both_in_unit, &unit_response).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+    Ok(())
+}
+
+#[test]
+fn excluded_candidate_availability_does_not_confirm_selection() -> TestResult {
+    let clarifications = clarification_prepared()?.clarifications.clone();
+    let input = prepare_with_clarifications(
+        "Which route should I use? The user requires the fastest route.",
+        "Route B is open.",
+        vec![source("Route B is open, but is not the fastest route.")],
+        clarifications,
+    )?;
+    let passage = &input.passages()[0].handle;
+    let mut value = response(&input);
+    value["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "source_applicability",
+        "candidateId": "c0_1",
+        "selection": selection_value(&input, 0, false),
+        "evidence": [{"passageId": passage}]
+    }]);
+    assert_eq!(
+        parse_with_clarifications(&input, &value).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+
+    let mut fragment = response(&input);
+    fragment["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "source_applicability",
+        "candidateId": "c0_1",
+        "selection": selection_value(&input, 0, true),
+        "evidence": [{"passageId": passage}]
+    }]);
+    fragment["clarificationResolutions"][0]["selection"]["criterionContextSha256"] =
+        json!(super::answer_hash("fastest"));
+    assert_eq!(
+        parse_with_clarifications(&input, &fragment).err(),
+        Some(SemanticValidationError::InvalidClarificationDecision)
+    );
+    Ok(())
+}
+
+#[test]
+fn confirmed_selection_binds_full_context_and_exact_unit() -> TestResult {
+    let input = prepare_with_clarifications(
+        "Which route should I use? The user requires the fastest route.",
+        "Use Route A because it is the fastest route.",
+        vec![source("Route A is the fastest route.")],
+        clarification_prepared()?.clarifications,
+    )?;
+    let passage = &input.passages()[0].handle;
+    let mut value = response(&input);
+    value["clarificationResolutions"] = json!([{
+        "clarificationId": "c0",
+        "decision": "source_applicability",
+        "candidateId": "c0_0",
+        "selection": selection_value(&input, 0, true),
+        "evidence": [{"passageId": passage}]
+    }]);
+    let (_, resolutions) = parse_with_clarifications(&input, &value)?;
+    let ClarificationDecision::Resolved {
+        candidate_index,
+        basis: ClarificationBasis::SourceApplicability { evidence, confirmation },
+    } = &resolutions[0].decision
+    else {
+        panic!("confirmed source applicability");
+    };
+    assert_eq!(*candidate_index, 0);
+    assert_eq!(evidence.len(), 1);
+    assert!(confirmation.confirmed);
+    assert_eq!(confirmation.criterion_context, input.question);
+    assert_eq!(confirmation.unit_quote, "Use Route A because it is the fastest route.");
+    Ok(())
+}
+
+#[test]
+fn clarification_wire_requires_exact_presence() -> TestResult {
+    let plain = prepare("Question?", "Answer.", vec![source("Answer.")])?;
+    let mut value = response(&plain);
+    value["clarificationResolutions"] = json!([]);
+    assert!(parse_with_clarifications(&plain, &value).is_err());
+    value["clarificationResolutions"] = Value::Null;
+    assert!(parse_with_clarifications(&plain, &value).is_err());
+
+    let input = clarification_prepared()?;
+    let mut value = response(&input);
+    let resolution = json!({
+        "clarificationId": "c0",
+        "decision": "unresolved",
+        "candidateId": null,
+        "selection": null,
+        "evidence": []
+    });
+    value["clarificationResolutions"] = json!([resolution]);
+    assert!(parse_with_clarifications(&input, &value).is_ok());
+    for key in ["candidateId", "selection", "evidence"] {
+        let mut missing = value.clone();
+        missing["clarificationResolutions"][0].as_object_mut().unwrap().remove(key);
+        assert!(parse_with_clarifications(&input, &missing).is_err(), "{key}");
+    }
+    value["clarificationResolutions"] = Value::Null;
+    assert!(parse_with_clarifications(&input, &value).is_err());
     Ok(())
 }

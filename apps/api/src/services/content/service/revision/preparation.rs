@@ -158,14 +158,14 @@ impl ContentService {
         let pending_chunks = build_pending_chunks(&prepared, &normalized_text, cancellation_token)?;
         let projected_chunks = build_projected_chunks(&revision, &pending_chunks, revision_id);
         ensure_not_cancelled(cancellation_token)?;
-        let structured_artifact = state
-            .document_store
-            .replace_structured_revision_artifact_fenced(
+        let structured_artifact = cancellation_token
+            .run_until_cancelled(state.document_store.replace_structured_revision_artifact_fenced(
                 authority,
                 &structured_revision_row,
                 &structured_block_rows,
-            )
+            ))
             .await
+            .ok_or(ContentServiceError::Cancelled)?
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         if matches!(structured_artifact, IngestAttemptMutationOutcome::AuthorityLost) {
             return Ok(IngestAttemptMutationOutcome::AuthorityLost);
@@ -203,13 +203,14 @@ impl ContentService {
             invalidate_library_embedding_profile_inventory(revision.library_id);
         }
         ensure_not_cancelled(cancellation_token)?;
-        let created_chunks = content_chunk_repository::replace_chunks_with_projection_fenced(
-            &state.persistence.postgres,
-            authority,
-            &projected_chunks,
-        )
-        .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+        let created_chunks = cancellation_token
+            .run_until_cancelled(content_chunk_repository::replace_chunks_with_projection_fenced(
+                &state.persistence.postgres,
+                authority,
+                &projected_chunks,
+            ))
+            .await
+            .ok_or(ContentServiceError::Cancelled)??;
         let created_chunks = match created_chunks {
             IngestAttemptMutationOutcome::Applied(chunks) => chunks,
             IngestAttemptMutationOutcome::AuthorityLost => {
@@ -225,10 +226,14 @@ impl ContentService {
             now,
             cancellation_token,
         )?;
-        let facts = state
-            .document_store
-            .replace_technical_facts_fenced(authority, &technical_fact_rows)
+        let facts = cancellation_token
+            .run_until_cancelled(
+                state
+                    .document_store
+                    .replace_technical_facts_fenced(authority, &technical_fact_rows),
+            )
             .await
+            .ok_or(ContentServiceError::Cancelled)?
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         if matches!(facts, IngestAttemptMutationOutcome::AuthorityLost) {
             return Ok(IngestAttemptMutationOutcome::AuthorityLost);
@@ -325,7 +330,8 @@ fn build_pending_chunks(
     cancellation_token: &CancellationToken,
 ) -> Result<Vec<PendingChunkInsert>, ContentServiceError> {
     let mut pending_chunks = Vec::with_capacity(prepared.chunk_windows.len());
-    for chunk in &prepared.chunk_windows {
+    let revision_chars = normalized_text.chars().count();
+    for (chunk, event_bounds) in prepared.chunks_with_event_bounds() {
         ensure_not_cancelled(cancellation_token)?;
         let span = chunk
             .runtime_provenance
@@ -336,27 +342,13 @@ fn build_pending_chunks(
             .span();
         if span.start_offset < 0
             || span.end_offset < span.start_offset
-            || usize::try_from(span.end_offset)
-                .ok()
-                .is_none_or(|end| end > normalized_text.chars().count())
+            || usize::try_from(span.end_offset).ok().is_none_or(|end| end > revision_chars)
         {
             return Err(ContentServiceError::StateConflict {
                 message: "prepared chunk source range is outside the normalized revision".into(),
             });
         }
-        // Shared temporal-bounds extraction. JSONL chats stamp every
-        // record with `occurred_at=ISO`; the helper aggregates MIN/MAX
-        // across all records that landed in this chunk so retrieval
-        // can hard-filter by `[t_start, t_end)` without parsing chunk
-        // text at query time. Non-temporal sources (PDF/image/markdown)
-        // return None and the columns stay NULL.
-        let (occurred_at, occurred_until): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
-            match crate::shared::extraction::record_jsonl::extract_chunk_temporal_bounds(
-                &chunk.normalized_text,
-            ) {
-                Some((min, max)) => (Some(min), Some(max)),
-                None => (None, None),
-            };
+        let (occurred_at, occurred_until) = event_bounds.unzip();
         pending_chunks.push(PendingChunkInsert {
             chunk_index: chunk.chunk_index,
             start_offset: span.start_offset,

@@ -3,6 +3,8 @@
 //! Requires the same local PostgreSQL/pgvector service as the other ignored
 //! repository tests. Values are synthetic and never logged.
 
+use crate::temp_postgres_database::TempPostgresDatabase;
+
 use anyhow::{Context as _, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ironrag_backend::{
@@ -14,47 +16,15 @@ use ironrag_backend::{
     services::webhook::custom_headers,
     shared::secret_encryption::{CredentialCipher, SecretPurpose},
 };
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
-
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base_url: &str) -> Result<Self> {
-        let admin_url = replace_database_name(base_url, "postgres")?;
-        let name = format!("credential_encryption_{}", Uuid::now_v7().simple());
-        let admin = PgPoolOptions::new().max_connections(1).connect(&admin_url).await?;
-        terminate_connections(&admin, &name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{name}\"")))
-            .execute(&admin)
-            .await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("create database \"{name}\"")))
-            .execute(&admin)
-            .await?;
-        admin.close().await;
-        Ok(Self { database_url: replace_database_name(base_url, &name)?, name, admin_url })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin = PgPoolOptions::new().max_connections(1).connect(&self.admin_url).await?;
-        terminate_connections(&admin, &self.name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin)
-            .await?;
-        admin.close().await;
-        Ok(())
-    }
-}
 
 #[tokio::test]
 #[ignore = "requires local postgres service"]
 async fn previous_key_v3_rows_rewrap_once_to_active_v3() -> Result<()> {
     let settings = Settings::from_env()?;
-    let temp_database = TempDatabase::create(&settings.database_url).await?;
+    let temp_database =
+        TempPostgresDatabase::create(&settings.database_url, "credential_encryption").await?;
     let pool = PgPoolOptions::new().max_connections(2).connect(&temp_database.database_url).await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     seed_clean_v1_ai_catalog(&pool).await?;
@@ -363,28 +333,4 @@ async fn previous_key_v3_rows_rewrap_once_to_active_v3() -> Result<()> {
 
     pool.close().await;
     temp_database.drop().await
-}
-
-fn replace_database_name(url: &str, database_name: &str) -> Result<String> {
-    let (base, query) =
-        url.split_once('?').map_or((url, None), |(base, query)| (base, Some(query)));
-    let slash = base.rfind('/').context("database URL must contain a database name")?;
-    let mut replaced = format!("{}{database_name}", &base[..=slash]);
-    if let Some(query) = query {
-        replaced.push('?');
-        replaced.push_str(query);
-    }
-    Ok(replaced)
-}
-
-async fn terminate_connections(admin: &PgPool, database_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid)
-         from pg_stat_activity
-         where datname = $1 and pid <> pg_backend_pid()",
-    )
-    .bind(database_name)
-    .execute(admin)
-    .await?;
-    Ok(())
 }

@@ -6,16 +6,14 @@ use uuid::Uuid;
 use crate::{
     app::state::AppState,
     domains::query_ir::{
-        LiteralKind, QueryAct, QueryIR, QueryScope, QueryTargetKind, SourceSliceDirection,
-        SourceSliceFilter, SourceSliceSpec,
+        LiteralKind, QueryAct, QueryIR, QueryScope, QueryTargetKind, SourceSliceFilter,
+        SourceSliceSpec,
     },
     infra::{
         knowledge_plane::LexicalQueryOrigin,
         knowledge_rows::{KnowledgeChunkRow, KnowledgeDocumentRow, KnowledgeStructuredBlockRow},
     },
-    shared::extraction::{
-        record_jsonl::focused_record_unit_excerpt, text_render::repair_technical_layout_noise,
-    },
+    shared::extraction::record_jsonl::focused_record_unit_excerpt,
 };
 
 use super::{
@@ -24,10 +22,7 @@ use super::{
     retrieve::{
         current_document_revision_id, excerpt_for, focused_excerpt_for, map_chunk_hit, score_value,
     },
-    source_excerpt::{
-        line_has_key_value_literal_surface, source_local_evidence_line_score,
-        structured_literal_excerpt_for, structured_literal_line_score,
-    },
+    source_excerpt::{line_has_key_value_literal_surface, structured_literal_excerpt_for},
     source_focus_selection::SourceFocusLimits,
     source_profile::{
         SOURCE_PROFILE_CHUNK_KIND, is_record_stream_source_profile_row,
@@ -58,7 +53,7 @@ pub(crate) use budgeting::{
     source_slice_context_budget_chars, source_slice_context_top_k, source_slice_requested_count,
     structured_source_context_top_k, structured_source_context_top_k_for_chunks,
 };
-pub(crate) use candidates::{document_overview_openings, overview_evidence_anchor_ranks};
+pub(crate) use candidates::{EvidenceLookup, document_overview_openings, evidence_anchor_ranks};
 pub(crate) use orchestration::{
     StructuredSourceContextAugmentRequest, augment_structured_source_context,
 };

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::domains::query_ir::QueryIR;
+use crate::domains::query_ir::{LiteralKind, QueryAct, QueryIR, literal_text_is_identifier_shaped};
 use crate::services::query::text_match::normalized_alnum_tokens;
 
 use super::{
@@ -11,6 +11,20 @@ use super::{
 
 const TYPED_FOCUS_MIN_TOKEN_CHARS: usize = 2;
 const RETRIEVAL_FOCUS_MIN_TOKEN_CHARS: usize = 3;
+
+pub(super) fn matches_row_identifier(ir: &QueryIR, chunk: &RuntimeMatchedChunk) -> bool {
+    ir.act == QueryAct::RetrieveValue
+        && ir.source_slice.is_none()
+        && chunk.chunk_kind.as_deref() == Some("table_row")
+        && ir.literal_constraints.iter().any(|literal| {
+            literal.kind == LiteralKind::Identifier
+                && literal_text_is_identifier_shaped(&literal.text)
+                && chunk
+                    .source_text
+                    .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+                    .any(|token| token.trim_matches('.').eq_ignore_ascii_case(&literal.text))
+        })
+}
 
 /// Selects the single table row best identified by question literals and cell values.
 ///

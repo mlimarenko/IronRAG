@@ -18,7 +18,7 @@
       "question": "Which formats are explicitly listed under test in the PDF smoke fixture?",
       "searchQuery": "PDF smoke fixture expected formats PDF DOCX PPTX PNG JPG",
       "expectedDocumentsContains": [
-        "upload_smoke_fixture"
+        "upload_smoke_fixture.pdf"
       ],
       "searchRequiredAll": [
         "PDF",
@@ -52,7 +52,7 @@
       "question": "Which downstream states are expected in the DOCX smoke fixture?",
       "searchQuery": "DOCX smoke fixture downstream states text ready vector ready graph ready",
       "expectedDocumentsContains": [
-        "upload_smoke_fixture"
+        "upload_smoke_fixture.docx"
       ],
       "searchRequiredAll": [
         "text ready",
@@ -82,7 +82,7 @@
       "question": "What report name appears in the runtime PDF upload check?",
       "searchQuery": "runtime PDF upload check quarterly graph report",
       "expectedDocumentsContains": [
-        "runtime_upload_check"
+        "runtime_upload_check.pdf"
       ],
       "searchRequiredAll": [
         "Quarterly graph report"
@@ -107,7 +107,7 @@
       "question": "What does the runtime DOCX upload check validate?",
       "searchQuery": "runtime DOCX upload check primary pipeline validation",
       "expectedDocumentsContains": [
-        "runtime_upload_check"
+        "runtime_upload_check.docx"
       ],
       "searchRequiredAll": [
         "Primary pipeline validation"
@@ -135,7 +135,7 @@
       "question": "What is the title of the runtime PPTX upload check slide deck?",
       "searchQuery": "runtime PPTX upload check slide deck title",
       "expectedDocumentsContains": [
-        "runtime_upload_check"
+        "runtime_upload_check.pptx"
       ],
       "searchRequiredAll": [
         "Runtime PPTX upload check"

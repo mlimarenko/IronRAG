@@ -1,19 +1,7 @@
 use super::*;
 
-/// Writes a batch of per-dim vector rows into the shared `knowledge_*_vector_d*`
-/// shard, guarded by a savepoint + bounded deadlock/contention retry
-/// (Workstream R / R2 + in-transaction R3).
-///
-/// Parallel restores into the same shared shard race for the same pages and
-/// hit deadlocks (`40P01`); the lazy `CREATE ... IF NOT EXISTS` for a brand-new
-/// dim can also race two sessions on the catalog insert. Both abort the
-/// statement — and, unguarded, the whole restore transaction. We run the shard
-/// create + insert inside a SAVEPOINT (`tx.begin()`), so on a retryable
-/// contention we roll back to the savepoint (leaving the outer transaction and
-/// its tx-scoped `session_replication_role = 'replica'` intact) and replay the
-/// same in-memory rows. `ON CONFLICT (key) DO NOTHING` makes only exact
-/// physical-key replay idempotent; a different key for the same logical vector
-/// still reaches the logical unique index and fails closed.
+/// Preflight created every declared shard. Retry only the contended batch
+/// inside a savepoint; a conflicting logical identity still fails the restore.
 pub(super) async fn insert_pg_vector_rows_bulk(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     relation_name: &str,
@@ -85,7 +73,6 @@ pub(super) async fn insert_pg_vector_rows_bulk_once(
     count: usize,
     payload: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    ensure_pg_vector_relation(tx, relation_name, dim).await?;
     let relation = quote_pg_identifier(relation_name)?;
     let storage = PgVectorStorage::for_dim(dim);
     let cast_type = storage.cast_type();
@@ -173,158 +160,6 @@ pub(super) async fn insert_pg_vector_rows_bulk_once(
     .execute(&mut **tx)
     .await
     .with_context(|| format!("refresh vector manifest row counts for {relation_name}"))?;
-    Ok(())
-}
-
-pub(super) async fn ensure_pg_vector_relation(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    relation_name: &str,
-    dim: u64,
-) -> anyhow::Result<()> {
-    let relation = quote_pg_identifier(relation_name)?;
-    let storage = PgVectorStorage::for_dim(dim);
-    let dim = checked_vector_dim_i32(dim)?;
-    let embedding_type = storage.column_type(dim);
-    let (id_column, extra_column, identity_columns) =
-        if is_per_dim_chunk_vector_collection_name(relation_name) {
-            (
-                "chunk_id",
-                Some("revision_id"),
-                "chunk_id uuid not null,
-                 revision_id uuid not null",
-            )
-        } else {
-            ("entity_id", None, "entity_id uuid not null")
-        };
-    let event_columns = if extra_column.is_some() {
-        ",
-         occurred_at timestamptz,
-         occurred_until timestamptz"
-    } else {
-        ""
-    };
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE TABLE IF NOT EXISTS {relation} (
-            key text primary key,
-            vector_id uuid not null,
-            workspace_id uuid not null,
-            library_id uuid not null,
-            {identity_columns},
-            embedding_model_key text not null,
-            vector_kind text not null,
-            dimensions integer not null check (dimensions = {dim}),
-            embedding {embedding_type} not null,
-            freshness_generation bigint not null,
-            created_at timestamptz not null{event_columns}
-        )"
-    )))
-    .execute(&mut **tx)
-    .await
-    .with_context(|| format!("create vector relation {relation_name}"))?;
-    ensure_pg_vector_relation_indexes(tx, relation_name, id_column, extra_column, storage, dim)
-        .await?;
-    // Runtime-created shards get their library cascade here; the schema
-    // baseline cannot declare a foreign key for a table it never creates.
-    ensure_vector_relation_library_cascade(tx, relation_name).await?;
-    Ok(())
-}
-
-pub(super) async fn ensure_pg_vector_relation_indexes(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    relation_name: &str,
-    id_column: &str,
-    extra_column: Option<&str>,
-    storage: PgVectorStorage,
-    dim: i32,
-) -> anyhow::Result<()> {
-    let relation = quote_pg_identifier(relation_name)?;
-    let logical_identity_sql =
-        pg_vector_logical_identity_index_sql(relation_name, id_column, extra_column)?;
-    sqlx::query(sqlx::AssertSqlSafe(logical_identity_sql))
-        .execute(&mut **tx)
-        .await
-        .with_context(|| format!("create logical identity index on {relation_name}"))?;
-
-    let lane_idx = quote_pg_identifier(&format!("{relation_name}_lane_idx"))?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE INDEX IF NOT EXISTS {lane_idx}
-         ON {relation} (library_id, embedding_model_key, vector_kind)"
-    )))
-    .execute(&mut **tx)
-    .await
-    .with_context(|| format!("create lane index on {relation_name}"))?;
-
-    let id_idx = quote_pg_identifier(&format!("{relation_name}_{id_column}_idx"))?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE INDEX IF NOT EXISTS {id_idx} ON {relation} ({id_column})"
-    )))
-    .execute(&mut **tx)
-    .await
-    .with_context(|| format!("create id index on {relation_name}"))?;
-
-    if let Some(extra_column) = extra_column {
-        let extra_idx = quote_pg_identifier(&format!("{relation_name}_{extra_column}_idx"))?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "CREATE INDEX IF NOT EXISTS {extra_idx} ON {relation} ({extra_column})"
-        )))
-        .execute(&mut **tx)
-        .await
-        .with_context(|| format!("create extra index on {relation_name}"))?;
-    }
-    ensure_pg_vector_relation_hnsw_index(tx, relation_name, storage, dim).await?;
-    Ok(())
-}
-
-pub(super) fn pg_vector_logical_identity_index_sql(
-    relation_name: &str,
-    id_column: &str,
-    extra_column: Option<&str>,
-) -> anyhow::Result<String> {
-    let relation = quote_pg_identifier(relation_name)?;
-    let logical_key_idx =
-        quote_pg_identifier(&format!("{relation_name}{PG_VECTOR_LOGICAL_KEY_INDEX_SUFFIX}"))?;
-    let id_column = quote_pg_identifier(id_column)?;
-    let logical_identity_columns = match extra_column {
-        Some(extra_column) => format!(
-            "library_id, {id_column}, {}, embedding_model_key, vector_kind, freshness_generation",
-            quote_pg_identifier(extra_column)?,
-        ),
-        None => format!(
-            "library_id, {id_column}, embedding_model_key, vector_kind, freshness_generation"
-        ),
-    };
-    Ok(format!(
-        "create unique index if not exists {logical_key_idx} on {relation} ({logical_identity_columns})"
-    ))
-}
-
-pub(super) async fn ensure_pg_vector_relation_hnsw_index(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    relation_name: &str,
-    storage: PgVectorStorage,
-    dim: i32,
-) -> anyhow::Result<()> {
-    let relation = quote_pg_identifier(relation_name)?;
-    let hnsw_idx = quote_pg_identifier(&format!("{relation_name}_hnsw"))?;
-    let row_count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*)::bigint FROM {relation}"
-    )))
-    .fetch_one(&mut **tx)
-    .await
-    .with_context(|| format!("count vector rows in {relation_name} for HNSW sizing"))?;
-    let row_count = u64::try_from(row_count).context("negative vector shard row count")?;
-    let params = pg_hnsw_index_params(row_count, dim, storage)?;
-    let ops = storage.cosine_ops();
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE INDEX IF NOT EXISTS {hnsw_idx}
-         ON {relation} USING hnsw (embedding {ops})
-         WITH (m = {m}, ef_construction = {ef_construction})",
-        m = params.m,
-        ef_construction = params.ef_construction
-    )))
-    .execute(&mut **tx)
-    .await
-    .with_context(|| format!("create HNSW index on {relation_name}"))?;
     Ok(())
 }
 

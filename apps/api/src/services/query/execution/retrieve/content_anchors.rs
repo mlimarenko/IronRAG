@@ -240,15 +240,26 @@ pub(super) fn push_content_anchor_sequence(
     }
 }
 
+pub(super) const CONTENT_ANCHOR_FULL_INDEX_MAX_DOCUMENTS: usize = 64;
+
 pub(super) fn content_anchor_revision_ids(
     document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
     targeted_document_ids: &BTreeSet<Uuid>,
+    primary_document_ids: &BTreeSet<Uuid>,
 ) -> Vec<Uuid> {
+    let restrict_to_primary = targeted_document_ids.is_empty()
+        && !primary_document_ids.is_empty()
+        && document_index.len() > CONTENT_ANCHOR_FULL_INDEX_MAX_DOCUMENTS;
     let mut revision_ids = document_index
         .values()
         .filter(|document| {
-            targeted_document_ids.is_empty()
-                || targeted_document_ids.contains(&document.document_id)
+            if !targeted_document_ids.is_empty() {
+                targeted_document_ids.contains(&document.document_id)
+            } else if restrict_to_primary {
+                primary_document_ids.contains(&document.document_id)
+            } else {
+                true
+            }
         })
         .filter_map(|document| {
             current_document_revision_id(document).map(|id| (document.document_id, id))
@@ -325,6 +336,7 @@ pub(super) async fn load_content_anchor_chunks(
     context: RetrievalLaneContext<'_>,
     query_ir: Option<&QueryIR>,
     targeted_document_ids: &BTreeSet<Uuid>,
+    primary_document_ids: &BTreeSet<Uuid>,
 ) -> anyhow::Result<Vec<RuntimeMatchedChunk>> {
     let RetrievalLaneContext {
         state,
@@ -341,7 +353,8 @@ pub(super) async fn load_content_anchor_chunks(
     if model.is_empty() {
         return Ok(Vec::new());
     }
-    let revision_ids = content_anchor_revision_ids(document_index, targeted_document_ids);
+    let revision_ids =
+        content_anchor_revision_ids(document_index, targeted_document_ids, primary_document_ids);
     if revision_ids.is_empty() {
         return Ok(Vec::new());
     }

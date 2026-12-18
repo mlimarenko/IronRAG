@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -8,8 +8,10 @@ import {
   iamSessionResolve,
   iamSessionResolveLibrary,
   opsLibraryDashboard,
+  shellViewerFixture,
 } from '@/shared/api/mocks/fixtures'
 import { DASHBOARD_POLL_INTERVAL_MS } from '@/features/dashboard/model/dashboardPolling'
+import { readTelemetryConsentState } from '@/shared/lib/telemetry/consent'
 import { server } from '@/shared/api/mocks/server'
 import App from './App'
 
@@ -18,20 +20,17 @@ import App from './App'
 // real generated client, and MSW answering an actual request. Only the session
 // resolve is mocked, because it is the one call that runs before the query
 // client exists and it is what decides when the authenticated tree mounts.
-const { authApiMock } = vi.hoisted(() => ({
-  authApiMock: {
-    resolveSession: vi.fn(),
-    login: vi.fn(),
-    logout: vi.fn(),
-    bootstrapSetup: vi.fn(),
-    getIamBootstrap: vi.fn(),
-  },
+const { resolveSessionMock } = vi.hoisted(() => ({
+  resolveSessionMock: vi.fn(),
 }))
 
-vi.mock('@/shared/api', async (importOriginal) => ({
-  ...(await importOriginal<typeof SharedApi>()),
-  authApi: authApiMock,
-}))
+vi.mock('@/shared/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof SharedApi>()
+  return {
+    ...actual,
+    authApi: { ...actual.authApi, resolveSession: resolveSessionMock },
+  }
+})
 
 // The settle poll is the app's only recovery path for a stalled dashboard
 // query. Every assertion here has to land before its first tick, or a screen
@@ -81,9 +80,7 @@ describe('cold load with the dashboard as the landing route', () => {
         }),
       ),
     )
-    authApiMock.resolveSession.mockResolvedValue(
-      iamSessionResolve([iamSessionResolveLibrary('library-1')]),
-    )
+    resolveSessionMock.mockResolvedValue(iamSessionResolve([iamSessionResolveLibrary('library-1')]))
 
     render(<App />)
 
@@ -102,5 +99,14 @@ describe('cold load with the dashboard as the landing route', () => {
     // banner it feeds proves the whole commit's queries survived — not only the
     // one screen that happens to re-arm itself.
     await screen.findByText(/Update available/, undefined, { timeout: BEFORE_FIRST_POLL_MS })
+    // TelemetryConsentBridge is a sibling Suspense boundary; await its real
+    // preference load so its lazy import cannot finish after cleanup.
+    await waitFor(() =>
+      expect(readTelemetryConsentState()).toMatchObject({
+        principalId: shellViewerFixture.principalId,
+        status: 'ready',
+        consent: 'unset',
+      }),
+    )
   })
 })

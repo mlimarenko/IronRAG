@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, expect, it, vi } from 'vitest'
 import i18n from '@/shared/i18n'
@@ -98,33 +98,44 @@ it('waits for the selected model and never replaces its current rate with a stal
 })
 
 it('sends null when saving an unpriced model and preserves an explicit zero', async () => {
-  const user = userEvent.setup()
   render(<ModelsSection models={[model]} providers={[]} />)
-  await user.click(screen.getByRole('button', { name: /Edit: Model/ }))
+  fireEvent.click(screen.getByRole('button', { name: /Edit: Model/ }))
   let dialog = screen.getByRole('dialog')
   expect(within(dialog).getByRole('checkbox', { name: 'Pricing' })).not.toBeChecked()
-  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
   await waitFor(() =>
     expect(mutations.modelUpdate.mutateAsync).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'm', body: expect.objectContaining({ pricing: null }) }),
     ),
   )
-  await user.click(screen.getByRole('button', { name: /Edit: Model/ }))
+  fireEvent.click(screen.getByRole('button', { name: /Edit: Model/ }))
   dialog = screen.getByRole('dialog')
-  await user.click(within(dialog).getByRole('checkbox', { name: 'Pricing' }))
+  fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Pricing' }))
   const input = within(dialog).getByRole('textbox', { name: 'Input price per 1M' })
+  expect(input).toBeEnabled()
+  expect(input).not.toHaveAttribute('readonly')
   expect(input).toBeInvalid()
-  await user.type(input, '0.000000001')
+  fireEvent.change(input, { target: { value: '0.000000001' } })
+  expect(input).toHaveValue('0.000000001')
   expect(input).toBeInvalid()
-  await user.clear(input)
-  await user.click(within(dialog).getByRole('checkbox', { name: 'Long-context pricing' }))
+  fireEvent.change(input, { target: { value: '' } })
+  fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Long-context pricing' }))
   const threshold = within(dialog).getByRole('spinbutton', { name: 'Threshold tokens' })
-  await user.type(threshold, '0')
+  expect(threshold).toBeEnabled()
+  expect(threshold).not.toHaveAttribute('readonly')
+  fireEvent.change(threshold, { target: { value: '0' } })
+  expect(threshold).toHaveValue(0)
   expect(threshold).toBeInvalid()
-  await user.click(within(dialog).getByRole('checkbox', { name: 'Long-context pricing' }))
-  await user.type(within(dialog).getByRole('textbox', { name: 'Input price per 1M' }), '0')
-  await user.type(within(dialog).getByRole('textbox', { name: 'Output price per 1M' }), '0')
-  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Long-context pricing' }))
+  const inputPrice = within(dialog).getByRole('textbox', { name: 'Input price per 1M' })
+  expect(inputPrice).toBeEnabled()
+  expect(inputPrice).not.toHaveAttribute('readonly')
+  fireEvent.change(inputPrice, { target: { value: '0' } })
+  const outputPrice = within(dialog).getByRole('textbox', { name: 'Output price per 1M' })
+  expect(outputPrice).toBeEnabled()
+  expect(outputPrice).not.toHaveAttribute('readonly')
+  fireEvent.change(outputPrice, { target: { value: '0' } })
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
   await waitFor(() =>
     expect(mutations.modelUpdate.mutateAsync).toHaveBeenLastCalledWith(
       expect.objectContaining({

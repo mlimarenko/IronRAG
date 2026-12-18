@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 use crate::services::query::latest_versions::prefixed_semver_like_literal_at;
 use uuid::Uuid;
@@ -215,6 +215,14 @@ fn numeric_claim_at(
     cursor: usize,
     ch: char,
 ) -> Option<(usize, FormalExactClaim)> {
+    if ch == '-'
+        && let Some(value) = numeric_parameter_default(token, cursor)
+    {
+        return Some((
+            cursor + 1 + value.len(),
+            FormalExactClaim::new(value, numeric_claim_kind(value)?),
+        ));
+    }
     if !numeric_literal_starts_at(token, bytes, cursor, ch) {
         return None;
     }
@@ -223,6 +231,26 @@ fn numeric_claim_at(
     let candidate = numeric_claim_candidate(token, cursor, end)?;
     let kind = numeric_claim_kind(candidate)?;
     Some((end, FormalExactClaim::new(candidate, kind)))
+}
+
+/// In `${NAME:-42}` the dash belongs to the operator. A negative default
+/// has its own sign, as in `${NAME:--42}`.
+pub(super) fn numeric_parameter_default(text: &str, dash: usize) -> Option<&str> {
+    if text.as_bytes().get(dash) != Some(&b'-') {
+        return None;
+    }
+    let head = text[..dash].strip_suffix(':')?;
+    let prefix = head.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let name = &head[prefix.len()..];
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || prefix.strip_suffix("${")?.ends_with(['$', '\\'])
+    {
+        return None;
+    }
+    let rest = &text[dash + 1..];
+    let end = numeric_literal_end(rest.as_bytes(), 0);
+    let value = &rest[..end];
+    (rest[end..].starts_with('}') && is_exact_numeric_literal(value)).then_some(value)
 }
 
 fn numeric_literal_end(bytes: &[u8], mut cursor: usize) -> usize {
@@ -368,59 +396,52 @@ fn utf8_char_len(first_byte: u8) -> usize {
     }
 }
 
-pub(super) fn normalize_boundary_verification_text(value: &str) -> String {
-    let mut normalized = String::new();
+pub(super) fn decoded_verification_text(value: &str) -> Cow<'_, str> {
+    if value.contains(['&', '\\']) {
+        Cow::Owned(decoded_verification_chars(value).collect())
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+fn decoded_verification_chars(value: &str) -> impl Iterator<Item = char> + '_ {
     let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
+    std::iter::from_fn(move || {
+        let ch = chars.next()?;
         if ch == '&'
             && let Some(decoded) = decode_html_entity(&mut chars)
         {
-            normalized.extend(decoded.to_lowercase());
-            continue;
+            return Some(decoded);
         }
+        if ch == '\\' && chars.peek().is_some_and(|&c| is_markdown_escaped_literal_punctuation(c)) {
+            return chars.next();
+        }
+        Some(ch)
+    })
+}
+
+pub(super) fn normalize_boundary_verification_text(value: &str) -> String {
+    let mut normalized = String::new();
+    for ch in decoded_verification_chars(value) {
         if ch.is_whitespace() {
-            if !normalized.ends_with(' ') {
+            if !normalized.is_empty() && !normalized.ends_with(' ') {
                 normalized.push(' ');
             }
-            continue;
+        } else {
+            normalized.extend(ch.to_lowercase());
         }
-        if ch == '\\'
-            && let Some(next) = chars.peek().copied()
-            && is_markdown_escaped_literal_punctuation(next)
-            && let Some(escaped) = chars.next()
-        {
-            normalized.extend(escaped.to_lowercase());
-            continue;
-        }
-        normalized.extend(ch.to_lowercase());
     }
-    normalized.trim().to_string()
+    if normalized.ends_with(' ') {
+        normalized.pop();
+    }
+    normalized
 }
 
 pub(super) fn normalize_verification_literal(value: &str) -> String {
-    let mut normalized = String::new();
-    let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '&'
-            && let Some(decoded) = decode_html_entity(&mut chars)
-        {
-            normalized.extend(decoded.to_lowercase());
-            continue;
-        }
-        if ch.is_whitespace() {
-            continue;
-        }
-        if ch == '\\'
-            && let Some(next) = chars.peek().copied()
-            && is_markdown_escaped_literal_punctuation(next)
-            && let Some(escaped) = chars.next()
-        {
-            normalized.extend(escaped.to_lowercase());
-            continue;
-        }
-        normalized.extend(ch.to_lowercase());
-    }
-    normalized
+    decoded_verification_chars(value)
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn decode_html_entity<I>(chars: &mut std::iter::Peekable<I>) -> Option<char>

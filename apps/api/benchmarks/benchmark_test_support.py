@@ -12,6 +12,7 @@ REPOSITORY_ROOT = pathlib.Path(__file__).resolve().parents[3]
 # One fixed instant for every fixture timestamp: two documents a contract
 # test compares must not differ by when each of them was built.
 FIXTURE_TIMESTAMP = "2026-08-26T00:00:00+00:00"
+FIXTURE_CONVERSATION_ID = "00000000-0000-4000-8000-000000000002"
 
 
 def load_benchmark_module(name: str, filename: str) -> ModuleType:
@@ -30,12 +31,12 @@ def canonical_execution_detail(
     *,
     with_chunk: bool = False,
     execution_id: str = "00000000-0000-4000-8000-000000000001",
+    conversation_id: str = FIXTURE_CONVERSATION_ID,
     question: str = "question",
     workspace_id: str = "00000000-0000-4000-8000-000000000007",
     library_id: str = "00000000-0000-4000-8000-000000000008",
     answer_disposition: str = "factual_ready",
 ) -> dict:
-    conversation_id = "00000000-0000-4000-8000-000000000002"
     context_bundle_id = "00000000-0000-4000-8000-000000000003"
     runtime_execution_id = "00000000-0000-4000-8000-000000000004"
     response_turn_id = "00000000-0000-4000-8000-000000000005"
@@ -109,6 +110,7 @@ def canonical_execution_detail(
         },
         "chunkReferences": chunk_references,
         "preparedSegmentReferences": [],
+        "documentWindowReferences": [],
         "technicalFactReferences": [],
         "entityReferences": [],
         "relationReferences": [],

@@ -16,7 +16,7 @@ use temp_postgres_database::TempPostgresDatabase;
 use ironrag_backend::{
     app::{config::Settings, seed_clean_v1_ai_catalog, state::AppState},
     infra::{
-        knowledge_rows::KnowledgeDocumentRow,
+        knowledge_rows::{KnowledgeDocumentRow, KnowledgeTechnicalFactRow},
         repositories::{self, content_document_repository, iam_repository},
     },
     interfaces::http::{
@@ -612,23 +612,94 @@ impl McpKnowledgeFixture {
     }
 
     async fn upsert_graph_snapshot(&self, projection_version: i64) -> Result<()> {
-        repositories::upsert_runtime_graph_snapshot(
-            &self.state.persistence.postgres,
-            repositories::RuntimeGraphSnapshotInput {
-                library_id: self.library_id,
-                graph_status: "ready",
-                projection_version,
-                build_epoch: Uuid::now_v7(),
-                node_count: 4,
-                edge_count: 3,
-                provenance_coverage_percent: Some(100.0),
-                last_error_message: None,
-            },
-            true,
-        )
-        .await
-        .context("failed to upsert runtime graph snapshot")?;
+        let build_epoch = Uuid::now_v7();
+        for graph_status in ["building", "ready"] {
+            repositories::upsert_runtime_graph_snapshot(
+                &self.state.persistence.postgres,
+                repositories::RuntimeGraphSnapshotInput {
+                    library_id: self.library_id,
+                    graph_status,
+                    projection_version,
+                    build_epoch,
+                    node_count: 4,
+                    edge_count: 3,
+                    provenance_coverage_percent: Some(100.0),
+                    last_error_message: None,
+                },
+                true,
+            )
+            .await?
+            .with_context(|| {
+                format!("graph snapshot rejected {graph_status} for {projection_version}")
+            })?;
+        }
         Ok(())
+    }
+
+    async fn document_reference_views(
+        &self,
+        token: &str,
+        document_id: Uuid,
+        include_references: bool,
+    ) -> Result<Vec<Value>> {
+        let read = self.read_reference_view(token, document_id, include_references).await?;
+        let hit = self.search_reference_view(token, document_id, include_references).await?;
+        Ok(vec![read, hit])
+    }
+
+    async fn read_reference_view(
+        &self,
+        token: &str,
+        document_id: Uuid,
+        include_references: bool,
+    ) -> Result<Value> {
+        let read = self
+            .mcp_call(
+                token,
+                "tools/call",
+                json!({
+                    "name": "read_document",
+                    "arguments": {
+                        "documentId": document_id,
+                        "mode": "full",
+                        "includeReferences": include_references,
+                    },
+                }),
+            )
+            .await?;
+        assert_eq!(read["result"]["isError"], json!(false), "{read:#}");
+        Ok(read["result"]["structuredContent"].clone())
+    }
+
+    async fn search_reference_view(
+        &self,
+        token: &str,
+        document_id: Uuid,
+        include_references: bool,
+    ) -> Result<Value> {
+        let search = self
+            .mcp_call(
+                token,
+                "tools/call",
+                json!({
+                    "name": "search_documents",
+                    "arguments": {
+                        "query": "Shared async operation proof",
+                        "libraries": [self.library_ref.clone()],
+                        "limit": 5,
+                        "includeReferences": include_references,
+                    },
+                }),
+            )
+            .await?;
+        assert_eq!(search["result"]["isError"], json!(false), "{search:#}");
+        search["result"]["structuredContent"]["hits"]
+            .as_array()
+            .context("search hits missing")?
+            .iter()
+            .find(|hit| hit["documentId"] == json!(document_id))
+            .cloned()
+            .context("uploaded document missing from search")
     }
 }
 
@@ -873,6 +944,36 @@ async fn graph_tools_return_ranked_coherent_subgraphs_instead_of_orphaned_slices
             topology["result"]["structuredContent"]["truncation"]["totalRelations"],
             json!(3)
         );
+        assert_eq!(
+            topology["result"]["structuredContent"]["truncation"]["entitiesTruncated"],
+            json!(true)
+        );
+        assert_eq!(
+            topology["result"]["structuredContent"]["truncation"]["relationsTruncated"],
+            json!(true)
+        );
+
+        let full_topology = fixture
+            .mcp_call(
+                &token,
+                "tools/call",
+                json!({
+                    "name": "get_graph_topology",
+                    "arguments": {
+                        "library": fixture.library_ref.clone(),
+                        "limit": 10,
+                    },
+                }),
+            )
+            .await?;
+        assert_eq!(full_topology["result"]["isError"], json!(false));
+        let full = &full_topology["result"]["structuredContent"];
+        assert_eq!(full["entities"].as_array().context("entities must be an array")?.len(), 4);
+        assert_eq!(full["relations"].as_array().context("relations must be an array")?.len(), 3);
+        assert_eq!(full["truncation"]["totalEntities"], json!(4));
+        assert_eq!(full["truncation"]["totalRelations"], json!(3));
+        assert_eq!(full["truncation"]["entitiesTruncated"], json!(false));
+        assert_eq!(full["truncation"]["relationsTruncated"], json!(false));
 
         let list_relations = fixture
             .mcp_call(
@@ -1035,7 +1136,24 @@ async fn upload_status_and_grounded_search_read_share_authoritative_knowledge_tr
 
         let mut uploaded_search = json!({});
         let mut uploaded_hit = None;
+        // Operation readiness publishes text first. Start semantic lookup only
+        // after enrichment, so the inventory and generation see the same commit.
+        let postgres = &fixture.state.persistence.postgres;
+        let revision_id: Uuid = serde_json::from_value(readable_revision_id.clone())?;
         for _attempt in 0..60 {
+            let enriched: bool = sqlx::query_scalar(
+                "select exists (select 1 from content_current_revision
+                 where document_id = $1 and revision_id = $2 and vector_state = 'ready'
+                   and graph_state in ('ready', 'graph_degraded'))",
+            )
+            .bind(receipt_document_id)
+            .bind(revision_id)
+            .fetch_one(postgres)
+            .await?;
+            if !enriched {
+                sleep(Duration::from_millis(250)).await;
+                continue;
+            }
             let response = fixture
                 .mcp_call(
                     &token,
@@ -1190,6 +1308,269 @@ async fn upload_status_and_grounded_search_read_share_authoritative_knowledge_tr
         let title_hit =
             title_hit.context("metadata title search must include the uploaded document")?;
         check_navigation_hit(title_hit, "Upload Proof")?;
+
+        let chunk_id: Uuid = serde_json::from_value(uploaded_hit_chunk_refs[0]["chunkId"].clone())?;
+        assert!(uploaded_chunk_refs.iter().any(|reference| reference["chunkId"] == json!(chunk_id)));
+        let nodes = fixture.create_graph_nodes(7).await?;
+        let edges = fixture.create_graph_edges(7, &nodes).await?;
+        sqlx::query(
+            "update runtime_graph_node set node_type = 'document', document_id = $2,
+             canonical_key = 'document:' || $2::uuid::text where id = $1",
+        )
+        .bind(nodes.hidden)
+        .bind(receipt_document_id)
+        .execute(postgres)
+        .await?;
+        let foreign = fixture.insert_graph_document("mcp-foreign-evidence", "Foreign evidence").await?;
+        let foreign_revision: Uuid = sqlx::query_scalar(
+            "select revision_id from content_current_revision where document_id = $1",
+        )
+        .bind(foreign.document_id)
+        .fetch_one(postgres)
+        .await?;
+        let mut runtime_evidence_ids = Vec::new();
+        for (kind, target, document, revision, chunk, key) in [
+            ("node", nodes.hidden, receipt_document_id, revision_id, Some(chunk_id), "document"),
+            ("edge", edges.hidden, receipt_document_id, revision_id, Some(chunk_id), "mentions"),
+            ("node", nodes.top, receipt_document_id, revision_id, Some(chunk_id), "node-1"),
+            ("node", nodes.top, receipt_document_id, revision_id, Some(chunk_id), "node-2"),
+            ("edge", edges.top, receipt_document_id, revision_id, Some(chunk_id), "edge-1"),
+            ("edge", edges.top, receipt_document_id, revision_id, Some(chunk_id), "edge-2"),
+            ("node", nodes.second, foreign.document_id, foreign_revision, None, "foreign-node"),
+            ("edge", edges.second, foreign.document_id, foreign_revision, None, "foreign-edge"),
+        ] {
+            let evidence = repositories::create_runtime_graph_evidence(
+                postgres,
+                repositories::CreateRuntimeGraphEvidenceInput {
+                    library_id: fixture.library_id,
+                    target_kind: kind,
+                    target_id: target,
+                    document_id: Some(document),
+                    revision_id: Some(revision),
+                    activated_by_attempt_id: None,
+                    chunk_id: chunk,
+                    source_file_name: None,
+                    page_ref: None,
+                    evidence_text: "MCP graph reference evidence",
+                    confidence_score: Some(0.9),
+                    evidence_context_key: key,
+                },
+            )
+            .await?;
+            if document == receipt_document_id {
+                runtime_evidence_ids.push(evidence.id);
+            }
+        }
+        fixture.upsert_graph_snapshot(7).await?;
+        let auxiliary_counts: (i64, i64) = sqlx::query_as(
+            "select (select count(*) from knowledge_chunk_entity_mention),
+                    (select count(*) from knowledge_evidence_relation_support)",
+        )
+        .fetch_one(postgres)
+        .await?;
+        assert_eq!(auxiliary_counts, (0, 0));
+        let check_references = |views: Vec<Value>, entities: &[Uuid], relations: &[Uuid]| {
+            for view in views {
+                for (field, id_field, expected) in [
+                    ("entityReferences", "entityId", entities),
+                    ("relationReferences", "relationId", relations),
+                ] {
+                    let ids: Vec<Value> = view[field]
+                        .as_array()
+                        .map(|items| items.iter().map(|item| item[id_field].clone()).collect())
+                        .unwrap_or_default();
+                    assert_eq!(ids, expected.iter().map(|id| json!(id)).collect::<Vec<_>>(), "{view:#}");
+                }
+            }
+        };
+        let active_views = fixture.document_reference_views(&token, receipt_document_id, true).await?;
+        let check_evidence = |views: &[Value]| -> Result<()> {
+            for view in views {
+                let evidence = view["evidenceReferences"].as_array().context("missing evidence references")?;
+                for id in &runtime_evidence_ids {
+                    assert!(evidence.iter().any(|reference| reference["evidenceId"] == json!(id)));
+                }
+            }
+            Ok(())
+        };
+        check_evidence(&active_views)?;
+        check_references(active_views, &[nodes.top], &[edges.top]);
+        check_references(
+            fixture.document_reference_views(&token, receipt_document_id, false).await?,
+            &[],
+            &[],
+        );
+        // Republish the same version between document hydration and the final
+        // read, first for read_document, then for search_documents.
+        let cache = &fixture.state.runtime_graph_projection_cache;
+        let first = cache.pause_next_graph_read(fixture.library_id).await;
+        let republish = async {
+            let mut gate = Some(first);
+            for (from, to) in [(nodes.top, nodes.third), (nodes.third, nodes.top)] {
+                let (reached, release) = gate.take().context("missing graph read gate")?;
+                tokio::time::timeout(Duration::from_secs(10), reached).await??;
+                let moved = sqlx::query(
+                    "update runtime_graph_evidence set target_id = $1
+                     where target_kind = 'node' and target_id = $2 and revision_id = $3",
+                )
+                .bind(to)
+                .bind(from)
+                .bind(revision_id)
+                .execute(postgres)
+                .await?;
+                assert_eq!(moved.rows_affected(), 2);
+                sqlx::query(
+                    "update knowledge_revision set graph_state = 'ready', graph_ready_at = now(),
+                         vector_state = case when $2 then 'failed' else 'ready' end,
+                         vector_ready_at = case when $2 then null else now() end
+                     where revision_id = $1",
+                )
+                .bind(revision_id)
+                .bind(to == nodes.third)
+                .execute(postgres)
+                .await?;
+                let now = chrono::Utc::now();
+                let facts = (0..17)
+                    .map(|index| {
+                        let value = format!("/{to}/{index}");
+                        KnowledgeTechnicalFactRow {
+                            fact_id: Uuid::now_v7(),
+                            workspace_id: fixture.workspace_id,
+                            library_id: fixture.library_id,
+                            document_id: receipt_document_id,
+                            revision_id,
+                            fact_kind: "endpoint_path".into(),
+                            normalized_value_text: value.clone(),
+                            normalized_value_exact: value.clone(),
+                            normalized_value_json: json!(value),
+                            display_value: value,
+                            qualifiers_json: json!({}),
+                            support_block_ids: vec![],
+                            support_chunk_ids: if index == 0 { vec![chunk_id] } else { vec![] },
+                            confidence: Some(f64::from(index) / 16.0),
+                            extraction_kind: "parser_first".into(),
+                            conflict_group_id: None,
+                            created_at: now,
+                            updated_at: now,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                fixture.state.document_store.replace_technical_facts(revision_id, &facts).await?;
+                sqlx::query("update knowledge_chunk set chunk_index = $2 where chunk_id = $1")
+                    .bind(chunk_id)
+                    .bind(if to == nodes.third { 7 } else { 0 })
+                    .execute(postgres)
+                    .await?;
+                fixture.upsert_graph_snapshot(7).await?;
+                if to == nodes.third {
+                    gate = Some(cache.pause_next_graph_read(fixture.library_id).await);
+                }
+                release.send(()).map_err(|()| anyhow!("graph reader dropped"))?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (mut views, ()) = tokio::try_join!(
+            fixture.document_reference_views(&token, receipt_document_id, true),
+            republish,
+        )?;
+        check_evidence(&views)?;
+        for (view, target, limit) in [(&views[0], nodes.third, 16), (&views[1], nodes.top, 8)] {
+            let facts = view["technicalFactReferences"].as_array().context("missing current facts")?;
+            assert_eq!(facts.len(), limit);
+            assert_eq!(facts[0]["canonicalValue"], format!("/{target}/0"));
+            assert_eq!(facts[0]["inclusionReason"], "chunk_supported_fact");
+            assert_eq!(facts[0]["score"], 0.0);
+            assert_eq!(facts[1]["canonicalValue"], format!("/{target}/16"));
+            assert_eq!(facts[1]["inclusionReason"], "revision_fact");
+            assert_eq!(facts[limit - 1]["rank"], limit);
+        }
+        assert!(views[0]["chunkReferences"].as_array().context("missing current chunks")?
+            .iter().any(|chunk| chunk["chunkId"] == json!(chunk_id) && chunk["rank"] == 8));
+        assert_eq!(views[0]["readinessKind"], "readable");
+        assert_eq!(views[0]["graphCoverageKind"], "empty");
+        assert_eq!(views[0]["statusReason"], "document text is readable, but vector indexing failed");
+        assert_eq!(views[1]["readinessKind"], "graph_ready");
+        assert_eq!(views[1]["graphCoverageKind"], "graph_ready");
+        assert!(views[1].get("statusReason").is_none());
+        check_references(vec![views.remove(0)], &[nodes.third], &[]);
+        check_references(views, &[nodes.top], &[edges.top]);
+        for view in fixture.document_reference_views(&token, receipt_document_id, false).await? {
+            for field in ["technicalFactReferences", "chunkReferences", "statusReason"] {
+                assert!(view.get(field).is_none(), "{field} should be absent");
+            }
+        }
+        sqlx::query("update runtime_graph_snapshot set graph_status = 'stale' where library_id = $1")
+            .bind(fixture.library_id)
+            .execute(postgres)
+            .await?;
+        let stale_views = fixture.document_reference_views(&token, receipt_document_id, true).await?;
+        check_evidence(&stale_views)?;
+        check_references(stale_views, &[], &[]);
+        fixture.upsert_graph_snapshot(7).await?;
+        // Only the opposite endpoint has lost its current evidence.
+        let replacement: Uuid = sqlx::query_scalar(
+            "insert into content_revision (
+                document_id, workspace_id, library_id, revision_number, parent_revision_id,
+                content_source_kind, checksum, mime_type, byte_size, title, admission_identity
+             ) select document_id, workspace_id, library_id, revision_number + 1, id,
+                      content_source_kind, checksum, mime_type, byte_size, title, admission_identity
+               from content_revision where id = $1 returning id",
+        )
+        .bind(foreign_revision)
+        .fetch_one(postgres)
+        .await?;
+        crate::content_lifecycle_support::seed_readable_revision_projection(
+            postgres, foreign.document_id, replacement, "mcp-foreign-evidence.md",
+        )
+        .await?;
+        check_references(
+            fixture.document_reference_views(&token, receipt_document_id, true).await?,
+            &[nodes.top],
+            &[],
+        );
+        sqlx::query("update runtime_graph_snapshot set projection_version = 8 where library_id = $1")
+            .bind(fixture.library_id)
+            .execute(postgres)
+            .await?;
+        let inactive_views = fixture.document_reference_views(&token, receipt_document_id, true).await?;
+        check_evidence(&inactive_views)?;
+        check_references(inactive_views, &[], &[]);
+
+        let (reached, release) = cache.pause_next_graph_read(fixture.library_id).await;
+        let remove_match = async {
+            tokio::time::timeout(Duration::from_secs(10), reached).await??;
+            let removed = sqlx::query("delete from knowledge_chunk where chunk_id = $1")
+                .bind(chunk_id)
+                .execute(postgres)
+                .await?;
+            assert_eq!(removed.rows_affected(), 1);
+            release.send(()).map_err(|()| anyhow!("search reader dropped"))
+        };
+        let (hit, ()) = tokio::try_join!(
+            fixture.search_reference_view(&token, receipt_document_id, true),
+            remove_match,
+        )?;
+        assert_eq!(hit["latestRevisionId"], readable_revision_id);
+        assert!(hit["chunkReferences"].as_array().is_none_or(|chunks|
+            chunks.iter().all(|chunk| chunk["chunkId"] != json!(chunk_id))));
+        assert_eq!(hit["technicalFactReferences"][0]["inclusionReason"], "revision_fact");
+        // The fact still has a support ID, but it no longer matches a returned chunk.
+        assert_eq!(hit["technicalFactReferences"][0]["canonicalValue"], format!("/{}/0", nodes.top));
+        assert!(hit.get("evidenceReferences").is_none());
+        assert!(hit.get("statusReason").is_none());
+        for include in [false, true] {
+            let read = fixture.read_reference_view(&token, receipt_document_id, include).await?;
+            assert_eq!(read["readinessKind"], "graph_ready");
+            assert!(read.get("statusReason").is_none());
+            assert_eq!(read.get("technicalFactReferences").is_some(), include);
+        }
+        fixture.state.document_store.replace_technical_facts(revision_id, &[]).await?;
+        for include in [false, true] {
+            let read = fixture.read_reference_view(&token, receipt_document_id, include).await?;
+            assert!(read.get("technicalFactReferences").is_none());
+            assert_eq!(read["statusReason"],
+                "document text is readable, but normalized technical facts and graph evidence are not available yet");
+        }
 
         Ok(())
     }

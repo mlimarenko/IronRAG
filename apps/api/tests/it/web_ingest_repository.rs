@@ -12,12 +12,13 @@ use ironrag_backend::{
         admission_repository, catalog_repository, content_mutation_repository, iam_repository,
         ingest_repository,
         ingest_repository::{
-            NewWebDiscoveredPage, UpdateWebIngestRun,
-            get_web_discovered_page_by_run_and_normalized_url, get_web_run_counts,
+            NewWebDiscoveredPage, get_web_discovered_page_by_run_and_normalized_url,
+            get_web_run_counts,
         },
         ops_repository::{self, FanOutSettleGuard},
     },
     services::maintenance::repair::{FanOutRepairCohort, count_fan_out_candidates},
+    shared::web::ingest::WebRunState,
 };
 
 struct WebIngestRepositoryFixture {
@@ -144,8 +145,10 @@ impl WebIngestRepositoryFixture {
         )
         .await?
         .into_bundle();
-        // These repository cases manually supply their observed pages. Keep the
-        // canonical seed but exclude it from the in-flight settlement inventory.
+        // Recursive cases supply their own pages. Single-page runs use the seed.
+        if seed.mode == "single_page" {
+            return Ok(bundle.run);
+        }
         sqlx::query(
             "update content_web_discovered_page set candidate_state = 'excluded',
                      classification_reason = 'outside_boundary_policy' where id = $1",
@@ -188,7 +191,8 @@ impl WebIngestRepositoryFixture {
             },
         )
         .await
-        .with_context(|| format!("failed to create web discovered page {}", seed.normalized_url))?;
+        .with_context(|| format!("failed to create web discovered page {}", seed.normalized_url))?
+        .context("run closed before page discovery")?;
         Ok(page.id)
     }
 
@@ -247,10 +251,12 @@ impl WebIngestRepositoryFixture {
             )
             .await?
             .context("single-page fixture seed missing")?;
-            let page = ingest_repository::update_web_discovered_page(
+            let page = ingest_repository::assign_web_discovered_page(
                 pool,
                 seed.id,
-                &ingest_repository::UpdateWebDiscoveredPage {
+                &seed.candidate_state,
+                seed.snapshot_storage_key.as_deref(),
+                &ingest_repository::AssignWebDiscoveredPage {
                     final_url: Some(&external_key),
                     preferred_url: Some(&external_key),
                     host_classification: Some("same_host"),
@@ -259,11 +265,11 @@ impl WebIngestRepositoryFixture {
                     classification_detail: None,
                     content_type: Some("text/plain"),
                     http_status: Some(200),
-                    snapshot_storage_key: Some(&request.storage_key),
-                    updated_at: None,
+                    snapshot_storage_key: &request.storage_key,
                     document_id: Some(document.id),
                     result_revision_id: Some(revision.id),
                     mutation_item_id: Some(mutation_item.id),
+                    updated_at: None,
                 },
             )
             .await?
@@ -296,7 +302,8 @@ impl WebIngestRepositoryFixture {
             },
         )
         .await
-        .with_context(|| format!("failed to create materialized page {suffix}"))?;
+        .with_context(|| format!("failed to create materialized page {suffix}"))?
+        .context("run closed before page materialization")?;
         Ok((page.id, mutation_item.id))
     }
 }
@@ -423,6 +430,10 @@ async fn web_materialization_child_identity_replays_without_rebinding_parent() -
         assert_eq!(
             first.revision.as_ref().map(|revision| revision.id),
             replay.revision.as_ref().map(|revision| revision.id)
+        );
+        assert_eq!(
+            replay.revision.as_ref().and_then(|revision| revision.storage_key.as_deref()),
+            Some(request.storage_key.as_str()),
         );
         // The crawl can admit another page after all currently known pages finish.
         sqlx::query(
@@ -609,28 +620,13 @@ async fn web_ingest_run_repository_enforces_constraints_and_keeps_settings_immut
             )
             .await?;
 
-        let updated = ingest_repository::update_web_ingest_run(
-            &pool,
-            run.id,
-            &UpdateWebIngestRun {
-                run_state: "processing",
-                completed_at: None,
-                failure_code: None,
-                cancel_requested_at: None,
-            },
-        )
-        .await
-        .context("failed to update web ingest run")?
-        .context("missing updated web ingest run")?;
+        ingest_repository::advance_web_ingest_run(&pool, run.id, WebRunState::Processing).await?;
+        ingest_repository::advance_web_ingest_run(&pool, run.id, WebRunState::Discovering).await?;
         let reloaded = ingest_repository::get_web_ingest_run_by_id(&pool, run.id)
             .await
             .context("failed to reload web ingest run")?
             .context("missing reloaded web ingest run")?;
 
-        assert_eq!(updated.mode, "recursive_crawl");
-        assert_eq!(updated.boundary_policy, "allow_external");
-        assert_eq!(updated.max_depth, 3);
-        assert_eq!(updated.max_pages, 25);
         assert_eq!(reloaded.seed_url, "https://example.com/seed");
         assert_eq!(reloaded.normalized_seed_url, "https://example.com/seed");
         assert_eq!(reloaded.mode, "recursive_crawl");
@@ -709,6 +705,7 @@ async fn web_discovered_page_repository_allows_authoritative_duplicates_and_roll
                 },
             )
             .await?;
+        ingest_repository::advance_web_ingest_run(&pool, run.id, WebRunState::Discovering).await?;
 
         fixture
             .create_page(
@@ -831,9 +828,7 @@ async fn web_discovered_page_repository_allows_authoritative_duplicates_and_roll
             )
             .await?;
 
-        let duplicate_alias = ingest_repository::create_web_discovered_page(
-            &pool,
-            &NewWebDiscoveredPage {
+        let alias = NewWebDiscoveredPage {
                 id: Uuid::now_v7(),
                 run_id: run.id,
                 discovered_url: Some("https://example.com/duplicate-alias"),
@@ -844,7 +839,7 @@ async fn web_discovered_page_repository_allows_authoritative_duplicates_and_roll
                 referrer_candidate_id: None,
                 host_classification: "same_host",
                 candidate_state: "duplicate",
-                classification_reason: Some("duplicate_\u{63}anonical_url"),
+                classification_reason: Some("duplicate_canonical_url"),
                 classification_detail: None,
                 content_type: Some("text/html"),
                 http_status: Some(200),
@@ -854,10 +849,33 @@ async fn web_discovered_page_repository_allows_authoritative_duplicates_and_roll
                 document_id: None,
                 result_revision_id: None,
                 mutation_item_id: None,
-            },
-        )
-        .await
+        };
+        let duplicate_alias = ingest_repository::create_web_discovered_page(&pool, &alias)
+        .await?
         .context("duplicate preferred URL alias should persist")?;
+        let mut handoff = pool.begin().await?;
+        let pid = sqlx::query_scalar(
+            "update content_web_ingest_run set run_state='processing' where id=$1 returning pg_backend_pid()",
+        )
+        .bind(run.id)
+        .fetch_one(&mut *handoff)
+        .await?;
+        let late = NewWebDiscoveredPage {
+            id: Uuid::now_v7(),
+            normalized_url: "https://example.com/late",
+            candidate_state: "eligible",
+            ..alias
+        };
+        let publish = async {
+            crate::postgres_activity::wait_for_blocked_query(&pool, pid, "insert into content_web_discovered_page").await?;
+            handoff.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (inserted, published) = tokio::join!(
+            ingest_repository::create_web_discovered_page(&pool, &late), publish,
+        );
+        published?;
+        assert!(inserted?.is_none(), "late discovery escaped the handoff");
 
         let counts =
             get_web_run_counts(&pool, run.id).await.context("failed to load web run counts")?;
@@ -921,24 +939,59 @@ async fn web_ingest_run_repository_persists_cancellation_markers() -> anyhow::Re
             .with_ymd_and_hms(2026, 1, 2, 3, 4, 5)
             .single()
             .context("invalid cancel-request fixture timestamp")?;
-        let completed_at = Utc
-            .with_ymd_and_hms(2026, 1, 2, 3, 5, 0)
-            .single()
-            .context("invalid completion fixture timestamp")?;
-
-        let canceled = ingest_repository::update_web_ingest_run(
-            &pool,
-            run.id,
-            &UpdateWebIngestRun {
-                run_state: "canceled",
-                completed_at: Some(completed_at),
-                failure_code: None,
-                cancel_requested_at: Some(cancel_requested_at),
-            },
+        let job: Uuid = sqlx::query_scalar("select id from ingest_job where mutation_id=$1")
+            .bind(run.mutation_id)
+            .fetch_one(&pool)
+            .await?;
+        assert!(ingest_repository::pause_ingest_job(&pool, job).await?.is_some());
+        sqlx::query(
+            "alter table ops_async_operation add constraint refuse_cancellation
+             check (status <> 'canceled') not valid",
         )
-        .await
-        .context("failed to persist canceled web ingest run")?
-        .context("missing canceled web ingest run")?;
+        .execute(&pool)
+        .await?;
+        let error =
+            ingest_repository::request_web_run_cancellation(&pool, run.id, cancel_requested_at)
+                .await
+                .expect_err("the operation must reject cancellation");
+        assert_eq!(
+            error
+                .downcast_ref::<sqlx::Error>()
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(|db| db.constraint()),
+            Some("refuse_cancellation"),
+        );
+        let unchanged: bool = sqlx::query_scalar(
+            "select r.run_state='accepted' and m.mutation_state='accepted' and o.status='accepted'
+                and r.completed_at is null and m.completed_at is null and o.completed_at is null
+                and r.cancel_requested_at is null and j.queue_state='paused'
+             from content_web_ingest_run r join content_mutation m on m.id=r.mutation_id
+             join ingest_job j on j.mutation_id=m.id
+             join ops_async_operation o on o.id=r.async_operation_id where r.id=$1",
+        )
+        .bind(run.id)
+        .fetch_one(&pool)
+        .await?;
+        assert!(unchanged, "failed operation update partially closed the run");
+        sqlx::query("alter table ops_async_operation drop constraint refuse_cancellation")
+            .execute(&pool)
+            .await?;
+        ingest_repository::request_web_run_cancellation(&pool, run.id, cancel_requested_at).await?;
+        let canceled = ingest_repository::get_ingest_job_by_id(&pool, job)
+            .await?
+            .context("missing discovery job")?;
+        assert_eq!(canceled.queue_state, "canceled");
+        ingest_repository::advance_web_ingest_run(&pool, run.id, WebRunState::Processing).await?;
+        ingest_repository::request_web_run_cancellation(&pool, run.id, Utc::now()).await?;
+        assert!(
+            !ingest_repository::finalize_web_ingest_run(
+                &pool,
+                &run,
+                Utc::now(),
+                Some("web_discovery_failed"),
+            )
+            .await?
+        );
         let reloaded_by_id = ingest_repository::get_web_ingest_run_by_id(&pool, run.id)
             .await
             .context("failed to reload canceled web ingest run by id")?
@@ -949,14 +1002,58 @@ async fn web_ingest_run_repository_persists_cancellation_markers() -> anyhow::Re
                 .context("failed to reload canceled web ingest run by mutation")?
                 .context("missing canceled web ingest run by mutation")?;
 
-        assert_eq!(canceled.run_state, "canceled");
-        assert_eq!(canceled.cancel_requested_at, Some(cancel_requested_at));
-        assert_eq!(canceled.completed_at, Some(completed_at));
+        assert_eq!(reloaded_by_id.run_state, "canceled");
         assert_eq!(reloaded_by_id.cancel_requested_at, Some(cancel_requested_at));
-        assert_eq!(reloaded_by_id.completed_at, Some(completed_at));
+        assert_eq!(reloaded_by_id.completed_at, Some(cancel_requested_at));
         assert_eq!(reloaded_by_mutation.id, run.id);
         assert_eq!(reloaded_by_mutation.run_state, "canceled");
+        let statuses: (String, String) = sqlx::query_as(
+            "select m.mutation_state::text, o.status::text
+             from content_web_ingest_run r join content_mutation m on m.id=r.mutation_id
+             join ops_async_operation o on o.id=r.async_operation_id
+             where r.id=$1 and m.completed_at=r.completed_at and o.completed_at=r.completed_at",
+        )
+        .bind(run.id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(statuses, ("canceled".into(), "canceled".into()));
 
+        let pending = fixture
+            .create_run(
+                &pool,
+                WebRunSeed {
+                    suffix: "cancel-with-item",
+                    mode: "single_page",
+                    boundary_policy: "same_host",
+                    max_depth: 0,
+                    max_pages: 1,
+                },
+            )
+            .await?;
+        ingest_repository::advance_web_ingest_run(&pool, pending.id, WebRunState::Processing)
+            .await?;
+        let (page, item) = fixture
+            .create_materialized_page(&pool, pending.id, pending.mutation_id, "handoff", "pending")
+            .await?;
+        ingest_repository::request_web_run_cancellation(&pool, pending.id, cancel_requested_at)
+            .await?;
+        ingest_repository::request_web_run_cancellation(&pool, pending.id, Utc::now()).await?;
+        let held: bool = sqlx::query_scalar(
+            "select r.cancel_requested_at=$3 and r.run_state='processing' and o.status='processing'
+                    and p.candidate_state='materialized' and p.snapshot_storage_key is not null
+                    and i.item_state='pending' and child.queue_state='queued'
+             from content_web_ingest_run r join ops_async_operation o on o.id=r.async_operation_id
+             join content_web_discovered_page p on p.run_id=r.id
+             join content_mutation_item i on i.id=p.mutation_item_id
+             join ingest_job child on child.mutation_item_id=i.id
+             where p.id=$1 and i.id=$2",
+        )
+        .bind(page)
+        .bind(item)
+        .bind(cancel_requested_at)
+        .fetch_one(&pool)
+        .await?;
+        assert!(held, "cancellation lost its marker or preempted the accepted content item");
         Ok(())
     }
     .await;
@@ -989,21 +1086,20 @@ async fn web_page_settlement_waits_for_its_exact_mutation_item_before_completing
                 },
             )
             .await?;
-        ingest_repository::update_web_ingest_run(
-            &pool,
-            run.id,
-            &UpdateWebIngestRun {
-                run_state: "processing",
-                completed_at: None,
-                failure_code: None,
-                cancel_requested_at: None,
-            },
-        )
-        .await
-        .context("failed to start settlement run")?;
+        ingest_repository::advance_web_ingest_run(&pool, run.id, WebRunState::Processing).await?;
         let (page_id, mutation_item_id) = fixture
             .create_materialized_page(&pool, run.id, run.mutation_id, "pending", "pending")
             .await?;
+        assert!(
+            !ingest_repository::finalize_web_ingest_run(
+                &pool,
+                &run,
+                Utc::now(),
+                Some("web_discovery_failed"),
+            )
+            .await?,
+            "discovery failure must not preempt the committed item"
+        );
         let observed = get_web_run_counts(&pool, run.id).await?;
         assert_eq!(observed.discovered, 1, "single-page run must materialize its canonical seed");
         assert_eq!(observed.excluded, 0, "successful seed must not retain a fabricated exclusion");
@@ -1011,26 +1107,14 @@ async fn web_page_settlement_waits_for_its_exact_mutation_item_before_completing
         let linked_page = ingest_repository::get_web_discovered_page_by_id(&pool, page_id)
             .await?
             .context("linked settlement page disappeared")?;
-        ingest_repository::update_web_discovered_page(
-            &pool,
-            page_id,
-            &ingest_repository::UpdateWebDiscoveredPage {
-                final_url: linked_page.final_url.as_deref(),
-                preferred_url: linked_page.preferred_url.as_deref(),
-                host_classification: Some(linked_page.host_classification.as_str()),
-                candidate_state: "materialized",
-                classification_reason: linked_page.classification_reason.as_deref(),
-                classification_detail: linked_page.classification_detail.as_deref(),
-                content_type: linked_page.content_type.as_deref(),
-                http_status: linked_page.http_status,
-                snapshot_storage_key: linked_page.snapshot_storage_key.as_deref(),
-                updated_at: None,
-                document_id: linked_page.document_id,
-                result_revision_id: linked_page.result_revision_id,
-                mutation_item_id: None,
-            },
+        // Recreate a pre-link callback without teaching the production writer to unlink.
+        sqlx::query(
+            "update content_web_discovered_page set mutation_item_id = null,
+                    candidate_state = 'processing' where id = $1",
         )
-        .await?
+        .bind(page_id)
+        .execute(&pool)
+        .await
         .context("settlement page disappeared while simulating pre-link callback")?;
         let pre_link =
             ingest_repository::settle_web_ingest_mutation_item(&pool, mutation_item_id, Utc::now())
@@ -1041,10 +1125,12 @@ async fn web_page_settlement_waits_for_its_exact_mutation_item_before_completing
                 mutation_item_id: observed_item_id,
             } if observed_item_id == mutation_item_id
         ));
-        ingest_repository::update_web_discovered_page(
+        ingest_repository::assign_web_discovered_page(
             &pool,
             page_id,
-            &ingest_repository::UpdateWebDiscoveredPage {
+            "processing",
+            linked_page.snapshot_storage_key.as_deref(),
+            &ingest_repository::AssignWebDiscoveredPage {
                 final_url: linked_page.final_url.as_deref(),
                 preferred_url: linked_page.preferred_url.as_deref(),
                 host_classification: Some(linked_page.host_classification.as_str()),
@@ -1053,11 +1139,14 @@ async fn web_page_settlement_waits_for_its_exact_mutation_item_before_completing
                 classification_detail: linked_page.classification_detail.as_deref(),
                 content_type: linked_page.content_type.as_deref(),
                 http_status: linked_page.http_status,
-                snapshot_storage_key: linked_page.snapshot_storage_key.as_deref(),
-                updated_at: None,
+                snapshot_storage_key: linked_page
+                    .snapshot_storage_key
+                    .as_deref()
+                    .context("settlement page lost its snapshot key")?,
                 document_id: linked_page.document_id,
                 result_revision_id: linked_page.result_revision_id,
                 mutation_item_id: Some(mutation_item_id),
+                updated_at: None,
             },
         )
         .await?
@@ -1170,24 +1259,14 @@ async fn web_page_settlement_handles_terminal_failure_without_first_item_shortcu
                 },
             )
             .await?;
-        ingest_repository::update_web_ingest_run(
-            &pool,
-            run.id,
-            &UpdateWebIngestRun {
-                run_state: "processing",
-                completed_at: None,
-                failure_code: None,
-                cancel_requested_at: None,
-            },
-        )
-        .await
-        .context("failed to start partial settlement run")?;
+        ingest_repository::advance_web_ingest_run(&pool, run.id, WebRunState::Discovering).await?;
         let (applied_page_id, applied_item_id) = fixture
             .create_materialized_page(&pool, run.id, run.mutation_id, "applied-child", "applied")
             .await?;
         let (failed_page_id, failed_item_id) = fixture
             .create_materialized_page(&pool, run.id, run.mutation_id, "failed-child", "pending")
             .await?;
+        ingest_repository::advance_web_ingest_run(&pool, run.id, WebRunState::Processing).await?;
 
         let first =
             ingest_repository::settle_web_ingest_mutation_item(&pool, applied_item_id, Utc::now())
@@ -1242,6 +1321,128 @@ async fn web_page_settlement_handles_terminal_failure_without_first_item_shortcu
                 .await?
                 .context("partial terminal mutation disappeared")?;
         assert_eq!(terminal_mutation.mutation_state, "applied");
+
+        Ok(())
+    }
+    .await;
+
+    fixture.cleanup(&pool).await?;
+    pool.close().await;
+    temp_database.drop().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service"]
+async fn stale_page_transitions_preserve_the_registered_snapshot_key() -> anyhow::Result<()> {
+    let settings =
+        Settings::from_env().context("failed to load settings for web ingest ownership test")?;
+    let (pool, temp_database) = connect_postgres(&settings).await?;
+    let fixture = WebIngestRepositoryFixture::create(&pool).await?;
+
+    let result = async {
+        let run = fixture
+            .create_run(
+                &pool,
+                WebRunSeed {
+                    suffix: "ownership",
+                    mode: "recursive_crawl",
+                    boundary_policy: "same_host",
+                    max_depth: 2,
+                    max_pages: 10,
+                },
+            )
+            .await?;
+        ingest_repository::advance_web_ingest_run(&pool, run.id, WebRunState::Discovering).await?;
+        let url = "https://example.com/owned";
+        let page_id = fixture
+            .create_page(
+                &pool,
+                run.id,
+                DiscoveredPageSeed {
+                    normalized_url: url,
+                    preferred_url: Some(url),
+                    candidate_state: "eligible",
+                    classification_reason: Some("seed_accepted"),
+                },
+            )
+            .await?;
+        let registered_key = "ws/lib/web/owned/registered";
+        let assignment = ingest_repository::AssignWebDiscoveredPage {
+            final_url: Some(url),
+            preferred_url: Some(url),
+            host_classification: Some("same_host"),
+            candidate_state: "eligible",
+            classification_reason: Some("seed_accepted"),
+            classification_detail: None,
+            content_type: None,
+            http_status: None,
+            snapshot_storage_key: registered_key,
+            document_id: None,
+            result_revision_id: None,
+            mutation_item_id: None,
+            updated_at: None,
+        };
+        let assigned = ingest_repository::assign_web_discovered_page(
+            &pool,
+            page_id,
+            "eligible",
+            None,
+            &assignment,
+        )
+        .await?
+        .context("ownership assignment rejected")?;
+        assert_eq!(assigned.snapshot_storage_key.as_deref(), Some(registered_key));
+        let other = ingest_repository::AssignWebDiscoveredPage {
+            snapshot_storage_key: "ws/lib/web/owned/other",
+            ..assignment
+        };
+        for expected in [None, Some(registered_key)] {
+            assert!(
+                ingest_repository::assign_web_discovered_page(
+                    &pool, page_id, "eligible", expected, &other,
+                )
+                .await?
+                .is_none()
+            );
+        }
+
+        let cancel = ingest_repository::TransitionWebDiscoveredPage {
+            final_url: Some(url),
+            preferred_url: Some(url),
+            host_classification: Some("same_host"),
+            candidate_state: "canceled",
+            classification_reason: Some("cancel_requested"),
+            classification_detail: None,
+            content_type: None,
+            http_status: None,
+            updated_at: None,
+        };
+        let canceled =
+            ingest_repository::transition_web_discovered_page(&pool, page_id, "eligible", &cancel)
+                .await?
+                .context("first transition should apply")?;
+        assert_eq!(canceled.candidate_state, "canceled");
+        assert_eq!(
+            canceled.snapshot_storage_key.as_deref(),
+            Some(registered_key),
+            "a transition must not drop the registered key"
+        );
+        let rejected = ingest_repository::transition_web_discovered_page(
+            &pool,
+            page_id,
+            "eligible",
+            &ingest_repository::TransitionWebDiscoveredPage { candidate_state: "failed", ..cancel },
+        )
+        .await?;
+        assert!(rejected.is_none(), "second stale transition must be rejected");
+
+        let stored = ingest_repository::get_web_discovered_page_by_id(&pool, page_id)
+            .await?
+            .context("owned page disappeared")?;
+        assert_eq!(stored.candidate_state, "canceled");
+        assert_eq!(stored.snapshot_storage_key.as_deref(), Some(registered_key));
+        assert_eq!(stored.mutation_item_id, None);
 
         Ok(())
     }

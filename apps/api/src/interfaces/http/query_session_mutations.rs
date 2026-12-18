@@ -63,6 +63,18 @@ pub async fn rename_session(
     let session =
         load_query_session_and_authorize(&auth, &state, session_id, POLICY_QUERY_RUN).await?;
     let allow_manage_all = authorize_session_mutation(&auth, &session)?;
+    let counts = state
+        .application_services
+        .query
+        .visible_turn_counts(
+            &state,
+            &auth,
+            session.workspace_id,
+            session.library_id,
+            &[session.id],
+            POLICY_QUERY_RUN,
+        )
+        .await?;
     let renamed = state
         .application_services
         .query
@@ -84,14 +96,8 @@ pub async fn rename_session(
         "query session renamed",
     )
     .await;
-    // One session representation everywhere: reply with the same camelCase
-    // list item shape the session list uses, including the live turn count.
-    let turn_count =
-        state.application_services.query.count_conversation_turns(&state, renamed.id).await?;
-    Ok(Json(map_session_list_item_with_turn_count(
-        renamed,
-        usize::try_from(turn_count).unwrap_or(usize::MAX),
-    )))
+    let turn_count = counts.get(&renamed.id).copied().unwrap_or_default();
+    Ok(Json(map_session_list_item_with_turn_count(renamed, turn_count)))
 }
 
 #[utoipa::path(
@@ -244,7 +250,7 @@ mod tests {
             principal_id,
             parent_principal_id: None,
             workspace_id: None,
-            token_kind: AuthTokenKind::Principal(PrincipalKind::User),
+            token_kind: AuthTokenKind::Principal(PrincipalKind::User, 1),
             scopes: Vec::new(),
             grants: Vec::new(),
             workspace_memberships: Vec::new(),

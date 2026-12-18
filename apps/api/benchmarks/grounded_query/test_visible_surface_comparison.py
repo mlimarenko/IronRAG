@@ -41,6 +41,15 @@ def uuid_value(number: int) -> str:
     return f"00000000-0000-4000-8000-{number:012d}"
 
 
+def catalog_record() -> dict:
+    return {"documentId": uuid_value(41), "revisionId": REVISION_ID,
+            "fileName": "guide.md", "ambiguousFileName": False}
+
+
+def catalog() -> benchmark.VerifiedCatalog:
+    return benchmark.parse_catalog_documents([catalog_record()])
+
+
 def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -83,7 +92,7 @@ def expected_surface(
     value = {
         "role": comparison.SURFACE_ROLES[surface],
         "execution": execution_for(surface, number, repair_ids=repair_ids),
-        "revisionIds": [REVISION_ID],
+        "verifiedCatalog": [catalog_record()],
         "capture": {
             "kind": comparison.CAPTURE_KINDS[surface],
             "artifactSha256": CAPTURE_SHA256[surface],
@@ -397,13 +406,51 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
             )
         self.assertEqual(result["cases"][0]["status"], "rejected")
 
+    def test_same_chunk_cannot_belong_to_two_trusted_documents(self):
+        case = self.load_case(answerRequiredAll=["answer"])
+        expected = expected_surface("ui", 1)
+        other = {"documentId": uuid_value(98), "revisionId": uuid_value(99)}
+        expected["verifiedCatalog"].append(
+            {**other, "fileName": "second.md", "ambiguousFileName": False}
+        )
+        for status in ("present", "absent"):
+            if status == "absent":
+                expected.update(visibleTextSha256=None, capture=None)
+            manifest = manifest_for(case, {"ui": expected})
+            receipt = receipt_for(case, "ui", expected, visible_status=status)
+            items = receipt["references"]["items"]
+            items.append({**items[0], **other})
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                result = self.compare(Path(directory), manifest, [receipt])
+                self.assertEqual(result["cases"][0]["pairing"]["ui"], "rejected")
+                self.assertIn("same chunk", result["cases"][0]["rejections"][0]["reason"])
+
+    def test_catalog_matches_first_reference_order_including_revision_only_items(self):
+        first = catalog_record()
+        second = {
+            "documentId": uuid_value(98), "revisionId": uuid_value(99),
+            "fileName": "second.md", "ambiguousFileName": False,
+        }
+        chunk = {
+            "kind": "chunk", "id": uuid_value(40), "documentId": first["documentId"],
+            "revisionId": first["revisionId"],
+        }
+        entity = {"kind": "entity", "id": uuid_value(42), "revisionId": second["revisionId"]}
+        trusted = benchmark.parse_catalog_documents([first, second])
+        refs = {"status": "present", "rangesStatus": "absent", "items": [chunk, entity, chunk]}
+        validated = comparison.validate_references(refs, trusted, "references")
+        self.assertIsNone(validated["items"][1]["documentId"])
+        for items in ([chunk], [entity, chunk]):
+            with self.subTest(items=items), self.assertRaisesRegex(ValueError, "canonical projection"):
+                comparison.validate_references({**refs, "items": items}, trusted, "references")
+
     def test_references_validate_each_item(self):
         case = self.load_case(answerRequiredAll=["answer"])
         references = receipt_for(case, "ui", expected_surface("ui", 1))["references"]
         first = references["items"][0]
         second = {**first, "id": uuid_value(42)}
         validated = comparison.validate_references(
-            {**references, "items": [first, second]}, {REVISION_ID}, "receipt.references"
+            {**references, "items": [first, second]}, catalog(), "receipt.references"
         )
         self.assertEqual([item["id"] for item in validated["items"]], [first["id"], second["id"]])
 
@@ -417,7 +464,70 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
         ):
             candidate = {**references, "items": [first, {**second, **changes}]}
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
-                comparison.validate_references(candidate, {REVISION_ID}, "receipt.references")
+                comparison.validate_references(candidate, catalog(), "receipt.references")
+
+    def test_window_identity_uses_document_and_scalar_range_not_chunk_id_or_bytes(self):
+        case = self.load_case(minChunkReferenceCount=1)
+        receipt = receipt_for(case, "external_mcp", expected_surface("external_mcp", 1))
+        window = {
+            "kind": "document_window", "documentId": uuid_value(41), "revisionId": REVISION_ID,
+            "sliceStartOffset": 0, "sliceEndOffset": 6,
+        }
+        refs = {**receipt["references"], "items": [window]}
+        validated = comparison.validate_references(refs, catalog(), "references")
+        self.assertNotIn("id", validated["items"][0])
+        self.assertIsNone(validated["items"][0]["byteStart"])
+        receipt["references"] = validated
+        receipt["verifiedCatalog"] = catalog()
+        evaluation, failures, _, _ = comparison.evaluate_visible_evidence(case, receipt)
+        self.assertEqual(evaluation["documentWindowReferenceCount"], 1)
+        self.assertIn("chunk_references", failures)
+        for change in ({"id": uuid_value(42)}, {"documentId": None}, {"sliceEndOffset": 0}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                comparison.validate_reference_item({**window, **change}, catalog(), "references")
+
+    def test_chunk_minimum_rejects_foreign_document_identity(self) -> None:
+        case = self.load_case(minChunkReferenceCount=1, relevantDocuments=[uuid_value(41)])
+        receipt = receipt_for(case, "external_mcp", expected_surface("external_mcp", 1))
+        foreign = {**receipt["references"]["items"][0], "documentId": uuid_value(99)}
+        with self.assertRaisesRegex(ValueError, "document revision pair"):
+            comparison.validate_references(
+                {**receipt["references"], "items": [foreign]}, catalog(), "references"
+            )
+
+    def test_surface_catalog_scoring_and_pair_validation(self):
+        case = self.load_case(minChunkReferenceCount=2, relevantDocuments=["guide.md"])
+        for surface in comparison.SURFACES:
+            expected = expected_surface(surface, 1)
+            manifest = manifest_for(case, {surface: expected})
+            normalized = comparison.validate_manifest(manifest, {"suiteId": "visible-test"}, {case.case_id: case})
+            manifest_case = normalized["cases"][0]
+            trusted = manifest_case["surfaces"][surface]
+            raw = receipt_for(case, surface, expected)
+            raw["references"]["items"].append(copy.deepcopy(raw["references"]["items"][0]))
+
+            def validate():
+                return comparison.validate_receipt(
+                    raw, manifest=normalized, manifest_case=manifest_case, surface=surface,
+                    expected_surface=trusted, path_name="receipt.json", receipt_sha256="a" * 64,
+                )
+
+            with self.subTest(surface=surface):
+                result = comparison.evaluate_visible_evidence(case, validate())[0]
+                self.assertEqual(result["chunkReferenceCount"], 1)
+                self.assertFalse(result["graphUsagePass"])
+                raw["references"]["items"][1]["id"] = uuid_value(42)
+                self.assertEqual(comparison.evaluate_visible_evidence(case, validate())[0]["chunkReferenceCount"], 2)
+                trusted["verifiedCatalog"] = benchmark.VerifiedCatalog(
+                    list(trusted["verifiedCatalog"].by_id.values()),
+                    ambiguous_name_keys=[benchmark.stable_key("guide.md")],
+                )
+                self.assertEqual(comparison.evaluate_visible_evidence(case, validate())[0]["chunkReferenceCount"], 2)
+                for kind in ("chunk", "document_window", "entity"):
+                    item = {"kind": kind, "documentId": uuid_value(99), "revisionId": REVISION_ID}
+                    item.update({"sliceStartOffset": 0, "sliceEndOffset": 1} if kind == "document_window" else {"id": uuid_value(40)})
+                    with self.assertRaisesRegex(ValueError, "document revision pair"):
+                        comparison.validate_reference_item(item, trusted["verifiedCatalog"], "references")
 
     def test_reference_range_status_covers_all_items(self):
         case = self.load_case(answerRequiredAll=["answer"])
@@ -438,7 +548,7 @@ class VisibleSurfaceComparisonTests(unittest.TestCase):
             with self.subTest(ranges_status=ranges_status, item_count=len(items)), self.assertRaisesRegex(
                 ValueError, reason
             ):
-                comparison.validate_references(candidate, {REVISION_ID}, "receipt.references")
+                comparison.validate_references(candidate, catalog(), "receipt.references")
 
     def test_question_and_case_definition_mismatch_are_rejected(self):
         case = self.load_case(answerRequiredAll=["answer"])
@@ -1902,21 +2012,18 @@ class VisiblePerformanceComparisonTests(unittest.TestCase):
         self.assertEqual(code, 1)
 
     def test_unready_or_error_answer_is_not_a_pair(self):
-        def mark_error(baseline_manifest, baseline_receipts, candidate_manifest, candidate_receipts):
+        def mutate(baseline_manifest, baseline_receipts, candidate_manifest, candidate_receipts):
             for receipt in candidate_receipts:
-                if (receipt["caseId"], receipt["surface"]) == ("performance-00", "ui"):
-                    receipt["readiness"]["isError"] = True
+                if (receipt["caseId"], receipt["surface"]) == ("performance-00", surface):
+                    receipt["readiness"][field] = value
 
-        def mark_clarification(baseline_manifest, baseline_receipts, candidate_manifest, candidate_receipts):
-            for receipt in candidate_receipts:
-                if (receipt["caseId"], receipt["surface"]) == ("performance-00", "external_mcp"):
-                    receipt["readiness"]["clarificationRequired"] = True
-
-        for name, mutate, reason in (
-            ("error", mark_error, "candidate:evidence_gap:readiness.error"),
-            ("clarification", mark_clarification, "candidate:readiness_not_ready"),
+        for surface, field, value, reason in (
+            ("ui", "isError", True, "candidate:evidence_gap:readiness.error"),
+            ("external_mcp", "clarificationRequired", True, "candidate:readiness_not_ready"),
+            ("external_mcp", "answerDisposition", "non_terminal", "candidate:readiness_not_ready"),
+            ("ui", "completionRequired", True, "candidate:readiness_not_ready"),
         ):
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as raw:
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as raw:
                 directory = Path(raw)
                 paths = self.inputs(
                     directory,
@@ -1926,10 +2033,7 @@ class VisiblePerformanceComparisonTests(unittest.TestCase):
                 code, report = self.run_cli(directory, paths)
             performance = report["performance"]
             self.assertEqual(code, 1)
-            pair_id = (
-                "performance-00:ui" if name == "error"
-                else "performance-00:external_mcp"
-            )
+            pair_id = f"performance-00:{surface}"
             pair = next(
                 item for item in performance["pairs"] if item["pairId"] == pair_id
             )

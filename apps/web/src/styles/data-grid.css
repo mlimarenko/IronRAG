@@ -39,10 +39,14 @@
 }
 
 :is(.table-page, .table-page__body) > .data-grid {
-  /* Keep a focused two-line action clear of the sticky header at large text sizes. */
   grid-template-rows: max-content minmax(7rem, 1fr);
   grid-auto-rows: max-content;
   min-block-size: 0;
+}
+
+:is(.table-page, .table-page__body) > .data-grid:has(.pui-data-table__table colgroup) {
+  /* Fixed-width headers can wrap touch controls above the focused row. */
+  grid-template-rows: max-content minmax(11rem, 1fr);
 }
 
 :is(.table-page, .table-page__body) > .data-grid > .pui-data-table {
@@ -60,10 +64,14 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  min-inline-size: min(11.25rem, 80cqi);
+  min-inline-size: 0;
   max-inline-size: min(32rem, 80cqi);
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.data-grid .pui-data-table__table:not(:has(colgroup)) .cell-title {
+  min-inline-size: min(11.25rem, 80cqi);
 }
 
 .data-grid .cell-title strong {

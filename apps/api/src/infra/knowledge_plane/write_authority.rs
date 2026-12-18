@@ -83,12 +83,15 @@ pub enum IngestRevisionExtractArtifact<'a> {
 
 /// Resolves the active embedding execution profile for a library.
 ///
-/// Revision-scoped vector writes invoke this while holding the library row
-/// lock, so an AI-binding mutation either commits before the profile check or
-/// waits until the vector transaction commits.
+/// Use the connection holding the library lock: every other pool connection
+/// may already be waiting for that lock.
 #[async_trait]
 pub trait ActiveEmbeddingProfileSource: Send + Sync {
-    async fn active_embedding_profile_key(&self, library_id: Uuid) -> anyhow::Result<String>;
+    async fn active_embedding_profile_key(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        library_id: Uuid,
+    ) -> anyhow::Result<String>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -49,9 +49,9 @@ use super::{
     AnswerGenerationStage, AnswerVerificationRequest, AnswerVerificationStage,
     PreparedAnswerQueryResult, QueryChunkReferenceSnapshot, QueryVerificationPersistence,
     RuntimeAnswerQueryFailure, RuntimeAnswerQueryResult, RuntimeMatchedChunk,
-    apply_query_execution_library_summary, apply_query_execution_warning, assemble_answer_context,
-    load_query_execution_library_context, render_targeted_evidence_chunk_section,
-    should_prioritize_retrieved_context_for_query, verify_answer_against_authoritative_evidence,
+    apply_query_execution_warning, assemble_answer_context, load_query_execution_library_context,
+    render_targeted_evidence_chunk_section, should_prioritize_retrieved_context_for_query,
+    verify_answer_against_authoritative_evidence,
 };
 
 mod answer_snapshot;
@@ -71,10 +71,15 @@ mod single_shot;
 mod variant_selection;
 mod verification;
 
+pub(crate) use clarification::{
+    ClarificationPromptKind, deterministic_clarification_question,
+    finalize_typed_clarification_verification, render_typed_clarification_answer,
+};
 pub(crate) use deterministic::generate_answer_query;
 pub(crate) use evidence_reproduction::ANSWER_REPRODUCED_EVIDENCE;
 pub(super) use evidence_reproduction::evidence_reproduction_warning;
 pub(crate) use preflight::{PrepareAnswerQueryRequest, prepare_answer_query};
+pub(crate) use selected_answer::enforce_applicable_preserved_spans;
 pub(crate) use single_shot::AnswerQueryRequest;
 pub(crate) use verification::EXACT_WORDING_OMITTED;
 #[cfg(test)]
@@ -92,11 +97,7 @@ use crate::{
     services::query::execution::types::RuntimeRetrievedDocumentBrief,
 };
 #[cfg(test)]
-use clarification::{
-    ClarificationPromptKind, clarification_not_answer_verification,
-    deterministic_clarification_question, disposition_clarification,
-    render_typed_clarification_answer,
-};
+use clarification::{clarification_not_answer_verification, disposition_clarification};
 #[cfg(test)]
 use context_probes::{
     collect_technical_focus_probe_terms, extract_focus_aligned_structural_literals,

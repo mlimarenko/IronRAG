@@ -795,12 +795,17 @@ pub struct RuntimeGraphRebuildExtractionRow {
 pub struct RuntimeGraphRebuildExtractionCursor;
 
 impl RuntimeGraphRebuildExtractionCursor {
+    /// Fetch only ready extractions whose chunks belong to contributing revisions.
+    /// The merge still checks the exact document, revision and publishing attempt.
+    /// Keep the chunk lookup scoped to each revision even for large libraries.
+    ///
     /// # Errors
     /// Returns database errors, including use outside a transaction.
     pub async fn open(
         connection: &mut sqlx::PgConnection,
         library_id: Uuid,
         extraction_version: &str,
+        revision_ids: &[Uuid],
     ) -> Result<Self, sqlx::Error> {
         sqlx::query(
             "declare runtime_graph_rebuild_extractions no scroll cursor without hold for
@@ -811,10 +816,18 @@ impl RuntimeGraphRebuildExtractionCursor {
          from runtime_graph_extraction
          where library_id = $1
            and extraction_version = $2
+           and status = 'ready'
+           and chunk_id in (
+               select chunk.id from unnest($3::uuid[]) as source(revision_id)
+               cross join lateral (
+                   select id from content_chunk where revision_id = source.revision_id offset 0
+               ) chunk
+           )
          order by created_at asc, id asc",
         )
         .bind(library_id)
         .bind(extraction_version)
+        .bind(revision_ids)
         .execute(connection)
         .await?;
         Ok(Self)

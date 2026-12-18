@@ -18,6 +18,7 @@ const PROCESS_CLAIM_MEMORY_PER_JOB_MIB: u64 = 160;
 pub(super) struct IngestJobOutcome {
     pub(super) job_id: Uuid,
     pub(super) worker_id: String,
+    pub(super) queue_lease_token: String,
     pub(super) job_kind: String,
     pub(super) library_id: Uuid,
     pub(super) started_at: Instant,
@@ -75,6 +76,7 @@ pub(super) async fn fill_available_job_slots(
             next_worker_index,
             job,
             queue_lease_owner,
+            queue_lease_token,
             shutdown_cancellation_token,
         );
     }
@@ -131,6 +133,7 @@ fn spawn_claimed_ingest_job(
     next_worker_index: &mut usize,
     job: ingest_repository::IngestJobRow,
     worker_id: String,
+    queue_lease_token: String,
     shutdown_cancellation_token: &CancellationToken,
 ) {
     let started_at = Instant::now();
@@ -150,7 +153,15 @@ fn spawn_claimed_ingest_job(
                 execute_ingest_job(state, &worker_id, job, job_cancellation_token),
             ))
             .await;
-            IngestJobOutcome { job_id, worker_id, job_kind, library_id, started_at, result }
+            IngestJobOutcome {
+                job_id,
+                worker_id,
+                queue_lease_token,
+                job_kind,
+                library_id,
+                started_at,
+                result,
+            }
         }
     });
 }

@@ -36,6 +36,8 @@ mod knowledge_seed;
 mod mcp_tool_call_support;
 #[path = "support/postgres_activity.rs"]
 mod postgres_activity;
+#[path = "support/provider_listener.rs"]
+mod provider_listener;
 #[path = "support/structured_document_fixtures.rs"]
 mod structured_document_fixtures;
 #[path = "support/temp_postgres_database.rs"]

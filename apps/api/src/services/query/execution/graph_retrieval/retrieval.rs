@@ -14,13 +14,7 @@ use super::super::{
     associative_graph_retrieval::associative_edges_for_entities_with_relevance, score_value,
     types::RuntimeVectorSearchContext, vector_retrieval::retrieve_entity_vector_hits,
 };
-use super::{
-    relevance::{
-        GraphQueryRelevanceProfile, graph_relevance_profile, lexical_relationship_hits,
-        query_relevant_entity_hits_with_relevance,
-    },
-    target_profiles::GraphTargetEntityProfile,
-};
+use super::relevance::{GraphQueryRelevance, graph_relevance_profile, lexical_relationship_hits};
 
 struct EntityRetrievalLanes {
     vector_hits: Vec<RuntimeMatchedEntity>,
@@ -74,23 +68,22 @@ pub(crate) struct GraphRetrievalRequest<'a> {
     pub(crate) library_id: Uuid,
     pub(crate) plan: &'a RuntimeQueryPlan,
     pub(crate) query_ir: Option<&'a QueryIR>,
-    pub(crate) target_entity_profiles: &'a [GraphTargetEntityProfile],
     pub(crate) limit: usize,
     pub(crate) question_embedding: &'a [f32],
     pub(crate) vector_search_context: Option<&'a RuntimeVectorSearchContext>,
     pub(crate) graph_index: &'a QueryGraphIndex,
+    pub(crate) prepared_relevance: &'a GraphQueryRelevance<'a>,
 }
 
 /// Inputs for the per-lane entity retrieval helper.
 struct EntityLaneRequest<'a> {
     state: &'a AppState,
     library_id: Uuid,
-    relevance_profile: &'a GraphQueryRelevanceProfile,
-    target_entity_profiles: &'a [GraphTargetEntityProfile],
     limit: usize,
     question_embedding: &'a [f32],
     vector_search_context: Option<&'a RuntimeVectorSearchContext>,
     graph_index: &'a QueryGraphIndex,
+    prepared_relevance: &'a GraphQueryRelevance<'a>,
 }
 
 async fn retrieve_entity_hit_lanes_with_relevance(
@@ -107,12 +100,8 @@ async fn retrieve_entity_hit_lanes_with_relevance(
     .await;
     let (vector_hits, vector_unavailable) = resolve_entity_vector_lane(vector_result)?;
 
-    let lexical_hits = query_relevant_entity_hits_with_relevance(
-        request.relevance_profile,
-        request.target_entity_profiles,
-        request.graph_index,
-        request.limit,
-    );
+    let lexical_hits =
+        request.prepared_relevance.get().await.entity_hits(request.graph_index, request.limit);
     Ok(EntityRetrievalLanes { vector_hits, lexical_hits, vector_unavailable })
 }
 
@@ -124,12 +113,11 @@ pub(crate) async fn retrieve_relationship_hits(
     let lanes = retrieve_entity_hit_lanes_with_relevance(EntityLaneRequest {
         state: request.state,
         library_id: request.library_id,
-        relevance_profile: &relevance_profile,
-        target_entity_profiles: request.target_entity_profiles,
         limit: entity_seed_limit,
         question_embedding: request.question_embedding,
         vector_search_context: request.vector_search_context,
         graph_index: request.graph_index,
+        prepared_relevance: request.prepared_relevance,
     })
     .await?;
     let entity_hits =
@@ -151,12 +139,11 @@ pub(crate) async fn retrieve_local_bundle(
     let lanes = retrieve_entity_hit_lanes_with_relevance(EntityLaneRequest {
         state: request.state,
         library_id: request.library_id,
-        relevance_profile: &relevance_profile,
-        target_entity_profiles: request.target_entity_profiles,
         limit: request.limit,
         question_embedding: request.question_embedding,
         vector_search_context: request.vector_search_context,
         graph_index: request.graph_index,
+        prepared_relevance: request.prepared_relevance,
     })
     .await?;
     let entity_hits =
@@ -206,12 +193,11 @@ pub(crate) async fn retrieve_mixed_graph_bundle(
     let lanes = retrieve_entity_hit_lanes_with_relevance(EntityLaneRequest {
         state: request.state,
         library_id: request.library_id,
-        relevance_profile: &relevance_profile,
-        target_entity_profiles: request.target_entity_profiles,
         limit: entity_seed_limit,
         question_embedding: request.question_embedding,
         vector_search_context: request.vector_search_context,
         graph_index: request.graph_index,
+        prepared_relevance: request.prepared_relevance,
     })
     .await?;
 
@@ -428,11 +414,21 @@ pub(crate) fn score_desc_entities(
     left: &RuntimeMatchedEntity,
     right: &RuntimeMatchedEntity,
 ) -> Ordering {
-    score_value(right.score)
-        .total_cmp(&score_value(left.score))
-        .then_with(|| left.node_type.cmp(&right.node_type))
-        .then_with(|| left.label.cmp(&right.label))
-        .then_with(|| left.node_id.cmp(&right.node_id))
+    compare_entity_rank(
+        (score_value(left.score), &left.node_type, &left.label, left.node_id),
+        (score_value(right.score), &right.node_type, &right.label, right.node_id),
+    )
+}
+
+pub(super) fn compare_entity_rank(
+    left: (f32, &str, &str, Uuid),
+    right: (f32, &str, &str, Uuid),
+) -> Ordering {
+    let (left_score, left_type, left_label, left_id) = left;
+    let (right_score, right_type, right_label, right_id) = right;
+    right_score
+        .total_cmp(&left_score)
+        .then_with(|| (left_type, left_label, left_id).cmp(&(right_type, right_label, right_id)))
 }
 
 pub(crate) fn score_desc_relationships(

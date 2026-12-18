@@ -42,6 +42,48 @@ pub(super) async fn lock_library_vector_plane_data(
     Ok(())
 }
 
+/// Start a library-wide mutation without waiting for the library row while
+/// holding either advisory lock. All observations belong to the successful
+/// attempt; a conflicting row lock causes the entire attempt to be discarded.
+pub(crate) async fn begin_exclusive_vector_mutation(
+    pool: &PgPool,
+    library_id: Uuid,
+    serialize_ai_config: bool,
+) -> anyhow::Result<(Transaction<'_, Postgres>, i64)> {
+    loop {
+        let mut transaction = pool.begin().await.context("begin exclusive vector mutation")?;
+        lock_library_vector_plane_data(&mut transaction, library_id, true).await?;
+        if serialize_ai_config {
+            sqlx::query(
+                "select pg_advisory_xact_lock(hashtextextended('ironrag:ai-config-generation', 0))",
+            )
+            .execute(&mut *transaction)
+            .await
+            .context("serialize vector mutation with AI configuration changes")?;
+        }
+        let source = sqlx::query_scalar::<_, i64>(
+            "select source_truth_version from catalog_library where id = $1 for update nowait",
+        )
+        .bind(library_id)
+        .fetch_optional(&mut *transaction)
+        .await;
+        match source {
+            Ok(Some(version)) => return Ok((transaction, version)),
+            Ok(None) => anyhow::bail!("library disappeared during exclusive vector mutation"),
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+                transaction
+                    .rollback()
+                    .await
+                    .context("release vector mutation locks before wait")?;
+                // A blocking row-lock waiter can itself queue compatible
+                // writers behind the rebuild's lifetime KEY SHARE.
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(error) => return Err(error).context("lock exclusive vector mutation source fence"),
+        }
+    }
+}
+
 pub(super) async fn validate_vector_write_fence(
     transaction: &mut Transaction<'_, Postgres>,
     library_id: Uuid,
@@ -81,7 +123,7 @@ pub(super) async fn validate_vector_write_fence(
             "profile-scoped vector writes require non-advancing ingest authority"
         );
         let active_embedding_profile_key = active_profile_source
-            .active_embedding_profile_key(library_id)
+            .active_embedding_profile_key(transaction, library_id)
             .await
             .context("resolve active embedding profile under vector write fence")?;
         validate_vector_embedding_profile_fence(fence, &active_embedding_profile_key)?;
@@ -194,7 +236,7 @@ async fn validate_revision_scoped_vector_delete_fence(
     expected_source_truth_version: i64,
 ) -> anyhow::Result<i64> {
     let observed_source_truth_version =
-        lock_exclusive_vector_mutation_source(transaction, library_id).await?;
+        lock_revision_vector_mutation_source(transaction, library_id).await?;
     ensure_revision_scoped_vector_delete_source_truth(
         expected_source_truth_version,
         observed_source_truth_version,
@@ -228,13 +270,12 @@ async fn validate_library_global_vector_delete_fence(
     transaction: &mut Transaction<'_, Postgres>,
     library_id: Uuid,
     expected_source_truth_version: i64,
+    observed_source_truth_version: i64,
 ) -> anyhow::Result<i64> {
     anyhow::ensure!(
         expected_source_truth_version > 0,
         "vector delete requires a positive source-truth fence"
     );
-    let observed_source_truth_version =
-        lock_exclusive_vector_mutation_source(transaction, library_id).await?;
     anyhow::ensure!(
         observed_source_truth_version == expected_source_truth_version,
         "library source changed before destructive library-wide vector mutation"
@@ -243,22 +284,24 @@ async fn validate_library_global_vector_delete_fence(
     Ok(observed_source_truth_version)
 }
 
-pub(crate) async fn lock_exclusive_vector_mutation_source(
+pub(crate) async fn lock_revision_vector_mutation_source(
     transaction: &mut Transaction<'_, Postgres>,
     library_id: Uuid,
 ) -> anyhow::Result<i64> {
     lock_library_vector_plane_data(transaction, library_id, true).await?;
-    sqlx::query_scalar::<_, i64>(
-        "select source_truth_version
+    // Revision-scoped mutations only update non-key source fields. NO KEY UPDATE
+    // still serializes source writers and library deletion, without conflicting
+    // with the graph rebuild's lifetime KEY SHARE or its foreign keys.
+    let statement = "select source_truth_version
          from catalog_library
          where id = $1
-         for update",
-    )
-    .bind(library_id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .context("lock destructive vector mutation source fence")?
-    .ok_or_else(|| anyhow::anyhow!("library disappeared during destructive vector mutation"))
+         for no key update";
+    sqlx::query_scalar::<_, i64>(statement)
+        .bind(library_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .context("lock destructive vector mutation source fence")?
+        .ok_or_else(|| anyhow::anyhow!("library disappeared during destructive vector mutation"))
 }
 
 pub(crate) async fn advance_vector_source_truth_version(
@@ -1258,9 +1301,8 @@ async fn initialize_superseded_vector_sweep(
         report.null_head_documents = null_head_documents;
     }
 
-    let mut transaction = pool.begin().await.context("begin vector relation discovery")?;
-    let source_truth_version =
-        lock_exclusive_vector_mutation_source(&mut transaction, library_id).await?;
+    let (mut transaction, source_truth_version) =
+        begin_exclusive_vector_mutation(pool, library_id, false).await?;
     let relation_names = list_physical_vector_relations_in_transaction(
         &mut transaction,
         CHUNK_VECTOR_RELATION_PREFIX,
@@ -1305,8 +1347,7 @@ async fn preview_superseded_vectors(
     relation: &str,
     include_null_head: bool,
 ) -> anyhow::Result<Vec<(Uuid, bool, i64)>> {
-    let mut transaction = pool.begin().await.context("begin superseded vector preview")?;
-    lock_exclusive_vector_mutation_source(&mut transaction, library_id).await?;
+    let (mut transaction, _) = begin_exclusive_vector_mutation(pool, library_id, false).await?;
     ensure_library_head_projection_coherent(&mut transaction, library_id).await?;
     let eligibility_predicate =
         superseded_vector_eligibility_sql().replace("page.", "stored_vector.");
@@ -1370,9 +1411,8 @@ async fn execute_superseded_vector_batch(
     let pool = args.pool;
     let library_id = args.library_id;
     let include_null_head = args.include_null_head;
-    let mut transaction = pool.begin().await.context("begin superseded vector batch")?;
-    let source_truth_version =
-        lock_exclusive_vector_mutation_source(&mut transaction, library_id).await?;
+    let (mut transaction, source_truth_version) =
+        begin_exclusive_vector_mutation(pool, library_id, false).await?;
     if source_truth_version != expected_source_truth_version {
         transaction.commit().await.context("commit superseded-vector cursor reset")?;
         return Ok(SupersededVectorBatchResult::SourceTruthChanged(source_truth_version));
@@ -1766,7 +1806,7 @@ pub(super) async fn delete_chunk_vectors_fenced(
             expected_source_truth_version > 0,
             "attempt-owned vector cleanup requires a positive source-truth fence"
         );
-        let observed = lock_exclusive_vector_mutation_source(&mut transaction, library_id).await?;
+        let observed = lock_revision_vector_mutation_source(&mut transaction, library_id).await?;
         if !lock_latest_leased_ingest_attempt_authority(
             &mut transaction,
             library_id,
@@ -1897,11 +1937,13 @@ pub(crate) async fn delete_entity_vectors_by_library_fenced_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     library_id: Uuid,
     expected_source_truth_version: i64,
+    observed_source_truth_version: i64,
 ) -> anyhow::Result<VectorPlaneDeleteOutcome> {
     let observed_source_truth_version = validate_library_global_vector_delete_fence(
         transaction,
         library_id,
         expected_source_truth_version,
+        observed_source_truth_version,
     )
     .await?;
     let mut deleted = 0_u64;

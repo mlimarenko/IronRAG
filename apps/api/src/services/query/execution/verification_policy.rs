@@ -3,14 +3,16 @@ use std::borrow::Cow;
 use super::answer_pipeline::{
     ANSWER_REPRODUCED_EVIDENCE, EXACT_WORDING_OMITTED, evidence_reproduction_warning,
 };
-use super::types::RuntimeAnswerVerification;
+use super::semantic_verification::{has_formal_blocker, is_bounded_abstention};
+use super::table_summary_answer::{TABLE_AGGREGATE_UNPROVEN, check_table_aggregate_support};
+use super::types::{AnswerGenerationStage, RuntimeAnswerVerification};
 use crate::domains::{
     query::{QueryAnswerDisposition, QueryVerificationState, QueryVerificationWarning},
     query_ir::{QueryLanguage, VerificationLevel},
 };
 use crate::services::query::i18n::deterministic_query_messages;
 
-pub(crate) fn append_evidence_reproduction_warning<'a>(
+fn append_evidence_reproduction_warning<'a>(
     answer: &str,
     evidence: impl IntoIterator<Item = &'a str>,
     verification: &mut RuntimeAnswerVerification,
@@ -60,6 +62,39 @@ pub(crate) enum AnswerVisibilityKind {
     DeterministicStatement,
 }
 
+/// Direct and composed answers share the final checks after all revisions.
+pub(crate) fn finalize_selected_visibility<'a, 'e>(
+    question: &str,
+    level: VerificationLevel,
+    generation: &'a AnswerGenerationStage,
+    verification: &mut RuntimeAnswerVerification,
+    evidence: impl IntoIterator<Item = &'e str>,
+) -> FinalizedAnswerVisibility<'a> {
+    let abstention = !has_formal_blocker(verification)
+        && verification.semantic_verification.as_ref().is_some_and(is_bounded_abstention);
+    if !abstention {
+        check_table_aggregate_support(
+            question,
+            &generation.query_ir,
+            &generation.primary_answer_chunks,
+            verification,
+        );
+        append_evidence_reproduction_warning(&generation.answer, evidence, verification);
+    }
+    finalize_answer_visibility(
+        level,
+        verification.state,
+        &verification.warnings,
+        generation.query_ir.language,
+        &generation.answer,
+        if abstention {
+            AnswerVisibilityKind::DeterministicStatement
+        } else {
+            AnswerVisibilityKind::FactualCandidate
+        },
+    )
+}
+
 /// Finalize the visible body and its typed terminal disposition together.
 ///
 /// Callers persist this disposition and transports consume it verbatim. They
@@ -89,6 +124,14 @@ pub(crate) fn finalize_answer_visibility<'answer>(
             candidate_present,
             QueryAnswerDisposition::Clarification,
         );
+    }
+    if warnings.iter().any(|warning| warning.code == TABLE_AGGREGATE_UNPROVEN) {
+        return FinalizedAnswerVisibility {
+            visible_answer: Cow::Borrowed(
+                deterministic_query_messages(language).strict_verification_failure,
+            ),
+            disposition: QueryAnswerDisposition::SafeFallback,
+        };
     }
     if warnings.iter().any(|warning| warning.code == ANSWER_REPRODUCED_EVIDENCE) {
         // The body is the retrieved evidence, not an answer to the question. No
@@ -179,6 +222,7 @@ pub(crate) fn verification_warning_blocks_factual_readiness(code: &str) -> bool 
             | "no_agent_tool_evidence"
             | "conflicting_evidence"
             | "partial_coverage"
+            | TABLE_AGGREGATE_UNPROVEN
             | "enumeration_coverage_partial"
             | "intent_mismatch"
             | "evidence_need_unmet"

@@ -1,44 +1,37 @@
 use super::*;
 
 #[test]
-fn focused_declaration_context_preserves_the_complete_baseline_context() {
+fn focused_declarations_share_the_budget_with_source_context() {
     let query_ir = general_ir();
-    let baseline = assemble_bounded_context_for_query(BoundedContextQuery {
-        query_ir: &query_ir,
-        question: "Which LedgerBoard state is reported?",
-        entities: &[],
-        relationships: &[],
-        chunks: &[ordinary_chunk("baseline evidence", "baseline evidence remains visible")],
-        graph_evidence_lines: &[],
-        budget_chars: 8192,
-    });
+    let mut baseline =
+        ordinary_chunk("preview", &format!("enabled=true\n{}", "detail ".repeat(100)));
+    baseline.score_kind = RuntimeChunkScoreKind::SourceContext;
     let mut declaration = ordinary_chunk(
         "LedgerBoard declaration",
         "function LedgerBoard() {\n  const state = loadEntries();\n}",
     );
     declaration.score_kind = RuntimeChunkScoreKind::SourceContext;
-
-    assert_eq!(
-        prepend_focused_declaration_context(
-            &query_ir,
-            "Which LedgerBoard state is reported?",
-            baseline.clone(),
-            &[],
-        ),
-        baseline
-    );
-    let augmented = prepend_focused_declaration_context(
-        &query_ir,
-        "Which LedgerBoard state is reported?",
-        baseline.clone(),
-        &[declaration],
-    );
-
-    assert!(augmented.contains("function LedgerBoard()"));
-    assert!(
-        augmented.ends_with(baseline.strip_prefix("Context\n").unwrap_or(baseline.as_str())),
-        "{augmented}"
-    );
+    for (budget_chars, expanded) in [(850, false), (1_024, true)] {
+        let context = assemble_bounded_context_for_query_with_inventory_candidates(
+            BoundedContextInventoryQuery {
+                query_ir: &query_ir,
+                question: "Which LedgerBoard state is reported?",
+                entities: &[],
+                relationships: &[],
+                chunks: std::slice::from_ref(&baseline),
+                graph_evidence_lines: &[],
+                inventory_candidates: &[],
+                focused_document_id: None,
+                fallback_declaration_chunks: std::slice::from_ref(&declaration),
+                budget_chars,
+            },
+        );
+        assert!(context.len() <= budget_chars);
+        assert!(
+            context.find("function LedgerBoard()").unwrap() < context.find("enabled=true").unwrap()
+        );
+        assert_eq!(context.contains("detail "), expanded);
+    }
 }
 
 #[test]
@@ -210,80 +203,37 @@ fn non_enumerative_or_multi_document_inventory_keeps_exactly_the_existing_contex
     let mut other_document = declaration.clone();
     other_document.document_id = second_document_id;
     other_document.document_label = "other.ts".to_string();
-    let fallback_declaration = declaration.clone();
+    let fallback_declaration = ordinary_chunk("fallback marker", "fallback marker");
     let inventory_candidates = vec![declaration, other_document];
     let question = "Describe the selected component.";
     let budget_chars = 512;
     let mut non_enumerative = general_ir();
-    // Describe now triggers the inventory alongside Enumerate, so the
-    // non-triggering arm uses a procedural act instead.
     non_enumerative.act = QueryAct::ConfigureHow;
     non_enumerative.document_focus =
         Some(crate::domains::query_ir::DocumentHint { hint: "guide.md".to_string() });
-    let baseline = prepend_focused_declaration_context(
-        &non_enumerative,
-        question,
-        assemble_bounded_context_for_query(BoundedContextQuery {
-            query_ir: &non_enumerative,
-            question,
-            entities: &[],
-            relationships: &[],
-            chunks: std::slice::from_ref(&baseline_chunk),
-            graph_evidence_lines: &[],
-            budget_chars,
-        }),
-        std::slice::from_ref(&fallback_declaration),
-    );
-
-    assert_eq!(
-        assemble_bounded_context_for_query_with_inventory_candidates(
-            BoundedContextInventoryQuery {
-                query_ir: &non_enumerative,
-                question,
-                entities: &[],
-                relationships: &[],
-                chunks: std::slice::from_ref(&baseline_chunk),
-                graph_evidence_lines: &[],
-                inventory_candidates: &inventory_candidates,
-                focused_document_id: Some(first_document_id),
-                fallback_declaration_chunks: std::slice::from_ref(&fallback_declaration),
-                budget_chars,
-            }
-        ),
-        baseline
-    );
-
     let mut multi_document = general_ir();
     multi_document.scope = QueryScope::MultiDocument;
-    let baseline = prepend_focused_declaration_context(
-        &multi_document,
-        question,
-        assemble_bounded_context_for_query(BoundedContextQuery {
-            query_ir: &multi_document,
-            question,
-            entities: &[],
-            relationships: &[],
-            chunks: std::slice::from_ref(&baseline_chunk),
-            graph_evidence_lines: &[],
-            budget_chars,
-        }),
-        std::slice::from_ref(&fallback_declaration),
-    );
-    assert_eq!(
-        assemble_bounded_context_for_query_with_inventory_candidates(
-            BoundedContextInventoryQuery {
-                query_ir: &multi_document,
-                question,
-                entities: &[],
-                relationships: &[],
-                chunks: std::slice::from_ref(&baseline_chunk),
-                graph_evidence_lines: &[],
-                inventory_candidates: &inventory_candidates,
-                focused_document_id: None,
-                fallback_declaration_chunks: std::slice::from_ref(&fallback_declaration),
-                budget_chars,
-            }
-        ),
-        baseline
-    );
+    for (query_ir, focused_document_id) in
+        [(&non_enumerative, Some(first_document_id)), (&multi_document, None)]
+    {
+        let render = |candidates: &[RuntimeMatchedChunk]| {
+            assemble_bounded_context_for_query_with_inventory_candidates(
+                BoundedContextInventoryQuery {
+                    query_ir,
+                    question,
+                    entities: &[],
+                    relationships: &[],
+                    chunks: std::slice::from_ref(&baseline_chunk),
+                    graph_evidence_lines: &[],
+                    inventory_candidates: candidates,
+                    focused_document_id,
+                    fallback_declaration_chunks: std::slice::from_ref(&fallback_declaration),
+                    budget_chars,
+                },
+            )
+        };
+        let baseline = render(&[]);
+        assert!(baseline.contains("fallback marker") && baseline.contains("baseline evidence"));
+        assert_eq!(render(&inventory_candidates), baseline);
+    }
 }

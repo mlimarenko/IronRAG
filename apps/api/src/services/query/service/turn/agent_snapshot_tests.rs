@@ -25,6 +25,7 @@ fn pre_verification_transcript_has_no_final_body_and_final_snapshot_retains_all_
         evidence_manifest: AgentEvidenceManifest::default(),
         evidence_selection_bounded: None,
         child_query_execution_ids: Vec::new(),
+        child_clarifications: Vec::new(),
         debug_iterations: vec![iteration(1)],
         agent_loop: None,
     };

@@ -3,6 +3,7 @@ use crate::infra::postgres::pg_vector_config::{
     VECTOR_RELATION_LIBRARY_CASCADE_PREDICATE, ensure_vector_relation_library_cascade,
     vector_relation_library_cascade_name,
 };
+use sqlx::Connection as _;
 
 /// Logical vector-manifest lane identity shared by the chunk and entity bulk
 /// upserts and every lane-keyed read: `(dim, library_id, vector_kind,
@@ -39,9 +40,17 @@ impl PgSearchStore {
     }
 
     pub(super) async fn ensure_chunk_vector_relation(&self, dim: u64) -> anyhow::Result<String> {
+        let mut connection = self.pool.acquire().await?;
+        Self::ensure_chunk_vector_relation_on(&mut connection, dim).await
+    }
+
+    pub(crate) async fn ensure_chunk_vector_relation_on(
+        connection: &mut PgConnection,
+        dim: u64,
+    ) -> anyhow::Result<String> {
         let relation_name = vector_relation_name(CHUNK_VECTOR_RELATION_PREFIX, dim)?;
         if Self::vector_relation_objects_exist(
-            &self.pool,
+            &mut *connection,
             &relation_name,
             "chunk_id",
             Some("revision_id"),
@@ -54,7 +63,8 @@ impl PgSearchStore {
         let storage = PgVectorStorage::for_dim(dim);
         let dim = checked_dim_i32(dim)?;
         let embedding_type = storage.column_type(dim);
-        let mut transaction = self.pool.begin().await.context("begin chunk vector relation DDL")?;
+        let mut transaction =
+            connection.begin().await.context("begin chunk vector relation DDL")?;
         sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text, 0))")
             .bind(VECTOR_RELATION_DDL_ADVISORY_LOCK_KEY)
             .execute(&mut *transaction)
@@ -107,8 +117,16 @@ impl PgSearchStore {
     }
 
     pub(super) async fn ensure_entity_vector_relation(&self, dim: u64) -> anyhow::Result<String> {
+        let mut connection = self.pool.acquire().await?;
+        Self::ensure_entity_vector_relation_on(&mut connection, dim).await
+    }
+
+    pub(crate) async fn ensure_entity_vector_relation_on(
+        connection: &mut PgConnection,
+        dim: u64,
+    ) -> anyhow::Result<String> {
         let relation_name = vector_relation_name(ENTITY_VECTOR_RELATION_PREFIX, dim)?;
-        if Self::vector_relation_objects_exist(&self.pool, &relation_name, "entity_id", None)
+        if Self::vector_relation_objects_exist(&mut *connection, &relation_name, "entity_id", None)
             .await?
         {
             return Ok(relation_name);
@@ -118,7 +136,7 @@ impl PgSearchStore {
         let dim = checked_dim_i32(dim)?;
         let embedding_type = storage.column_type(dim);
         let mut transaction =
-            self.pool.begin().await.context("begin entity vector relation DDL")?;
+            connection.begin().await.context("begin entity vector relation DDL")?;
         sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text, 0))")
             .bind(VECTOR_RELATION_DDL_ADVISORY_LOCK_KEY)
             .execute(&mut *transaction)
@@ -162,6 +180,22 @@ impl PgSearchStore {
         Ok(relation_name)
     }
 
+    pub(crate) fn vector_identity_columns(
+        id_column: &str,
+        extra_column: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let quoted_id_column = quote_identifier(id_column)?;
+        Ok(match extra_column {
+            Some(extra_column) => format!(
+                "library_id, {quoted_id_column}, {}, embedding_model_key, vector_kind, freshness_generation",
+                quote_identifier(extra_column)?,
+            ),
+            None => format!(
+                "library_id, {quoted_id_column}, embedding_model_key, vector_kind, freshness_generation"
+            ),
+        })
+    }
+
     async fn ensure_vector_relation_indexes(
         transaction: &mut Transaction<'_, Postgres>,
         relation_name: &str,
@@ -172,15 +206,7 @@ impl PgSearchStore {
     ) -> anyhow::Result<()> {
         let relation = quote_identifier(relation_name)?;
         let quoted_id_column = quote_identifier(id_column)?;
-        let logical_identity_columns = match extra_column {
-            Some(extra_column) => format!(
-                "library_id, {quoted_id_column}, {}, embedding_model_key, vector_kind, freshness_generation",
-                quote_identifier(extra_column)?,
-            ),
-            None => format!(
-                "library_id, {quoted_id_column}, embedding_model_key, vector_kind, freshness_generation"
-            ),
-        };
+        let logical_identity_columns = Self::vector_identity_columns(id_column, extra_column)?;
         let logical_key_index_name = format!("{relation_name}_logical_key");
         let logical_key_index_exists = sqlx::query_scalar::<_, bool>(
             "select to_regclass(format('%I.%I', current_schema(), $1)) is not null",
@@ -296,11 +322,15 @@ impl PgSearchStore {
         embedding_model_key: &str,
         relation_name: &str,
     ) -> anyhow::Result<()> {
+        // The dimension-independent unique index is not the ON CONFLICT arbiter.
+        // Serialize first writers for one profile before either index is probed.
         sqlx::query(
             "insert into knowledge_vector_relation_manifest (
                 library_id, dim, vector_kind, embedding_model_key, relation_name,
                 is_default, row_count, promoted
-             ) values ($1, $2, $3, $4, $5, true, 0, false)
+             )
+             select $1, $2, $3, $4, $5, true, 0, false
+             from pg_advisory_xact_lock(hashtextextended($6::text, 0))
              on conflict (library_id, dim, vector_kind, embedding_model_key)
              do update set relation_name = excluded.relation_name,
                            is_default = true,
@@ -311,6 +341,7 @@ impl PgSearchStore {
         .bind(vector_kind)
         .bind(embedding_model_key)
         .bind(relation_name)
+        .bind(format!("ironrag:vector-manifest:{library_id}:{vector_kind}:{embedding_model_key}"))
         .execute(&mut **transaction)
         .await
         .context("failed to upsert vector relation manifest in vector write transaction")?;
@@ -608,6 +639,64 @@ impl PgSearchStore {
         fence: &VectorWriteFence,
         active_profile_source: Option<&dyn ActiveEmbeddingProfileSource>,
     ) -> anyhow::Result<i64> {
+        let (library_id, dim) = Self::validate_fenced_chunk_vector_batch(rows, fence)?;
+        let relation_name = self.ensure_chunk_vector_relation(dim).await?;
+        let mut transaction = if fence.advance_source_truth_version {
+            begin_exclusive_vector_mutation(&self.pool, library_id, false).await?.0
+        } else {
+            let mut transaction =
+                self.pool.begin().await.context("begin fenced chunk vector write")?;
+            lock_library_vector_plane_data(&mut transaction, library_id, false).await?;
+            transaction
+        };
+        let source_truth_version = Self::write_fenced_chunk_vector_batch(
+            &mut transaction,
+            &relation_name,
+            rows,
+            fence,
+            library_id,
+            dim,
+            active_profile_source,
+        )
+        .await?;
+        transaction.commit().await.context("commit fenced chunk vector write")?;
+        Ok(source_truth_version)
+    }
+
+    /// Revision-scoped ingest write inside a caller-owned transaction, so the
+    /// vectors commit atomically with the provider-call settlement that paid
+    /// for them. The caller must have prepared the dimension relation and must
+    /// own the commit or rollback.
+    pub(super) async fn upsert_chunk_vectors_bulk_fenced_in_transaction(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        rows: &[KnowledgeChunkVectorRow],
+        fence: &VectorWriteFence,
+        active_profile_source: &dyn ActiveEmbeddingProfileSource,
+    ) -> anyhow::Result<i64> {
+        let (library_id, dim) = Self::validate_fenced_chunk_vector_batch(rows, fence)?;
+        anyhow::ensure!(
+            !fence.advance_source_truth_version,
+            "caller-owned ingest vector write must not advance the source fence"
+        );
+        let relation_name = vector_relation_name(CHUNK_VECTOR_RELATION_PREFIX, dim)?;
+        lock_library_vector_plane_data(transaction, library_id, false).await?;
+        Self::write_fenced_chunk_vector_batch(
+            transaction,
+            &relation_name,
+            rows,
+            fence,
+            library_id,
+            dim,
+            Some(active_profile_source),
+        )
+        .await
+    }
+
+    fn validate_fenced_chunk_vector_batch(
+        rows: &[KnowledgeChunkVectorRow],
+        fence: &VectorWriteFence,
+    ) -> anyhow::Result<(Uuid, u64)> {
         let first = rows.first().context("fenced chunk vector batch must not be empty")?;
         validate_exact_embedding_profile_key(&fence.embedding_profile_key)?;
         anyhow::ensure!(
@@ -630,55 +719,52 @@ impl PgSearchStore {
                 "fenced chunk vector batch has mixed dimensions"
             );
         }
-        let relation_name = self.ensure_chunk_vector_relation(dim).await?;
-        let mut transaction = self.pool.begin().await.context("begin fenced chunk vector write")?;
-        lock_library_vector_plane_data(
-            &mut transaction,
-            first.library_id,
-            fence.advance_source_truth_version,
-        )
-        .await?;
-        let observed_source_truth_version = validate_vector_write_fence(
-            &mut transaction,
-            first.library_id,
-            fence,
-            active_profile_source,
-        )
-        .await?;
+        Ok((first.library_id, dim))
+    }
+
+    /// Validate the authority/profile fence, then write the manifest, vectors
+    /// and refreshed count. The caller already holds the library vector-plane
+    /// lock inside `transaction`.
+    async fn write_fenced_chunk_vector_batch(
+        transaction: &mut Transaction<'_, Postgres>,
+        relation_name: &str,
+        rows: &[KnowledgeChunkVectorRow],
+        fence: &VectorWriteFence,
+        library_id: Uuid,
+        dim: u64,
+        active_profile_source: Option<&dyn ActiveEmbeddingProfileSource>,
+    ) -> anyhow::Result<i64> {
+        let first = rows.first().context("fenced chunk vector batch must not be empty")?;
+        let observed_source_truth_version =
+            validate_vector_write_fence(transaction, library_id, fence, active_profile_source)
+                .await?;
         Self::upsert_manifest_in_transaction(
-            &mut transaction,
-            first.library_id,
+            transaction,
+            library_id,
             dim,
             &first.vector_kind,
             &first.embedding_model_key,
-            &relation_name,
+            relation_name,
         )
         .await?;
         let borrowed = rows.iter().collect::<Vec<_>>();
         Self::upsert_chunk_vectors_in_relation_bulk_with_executor(
-            &relation_name,
+            relation_name,
             borrowed.as_slice(),
-            &mut *transaction,
+            &mut **transaction,
         )
         .await?;
         Self::refresh_manifest_count_in_transaction(
-            &mut transaction,
-            &relation_name,
-            first.library_id,
+            transaction,
+            relation_name,
+            library_id,
             checked_dim_i32(dim)?,
             &first.vector_kind,
             &first.embedding_model_key,
         )
         .await?;
-        let source_truth_version = finish_vector_write_fence(
-            &mut transaction,
-            first.library_id,
-            fence,
-            observed_source_truth_version,
-        )
-        .await?;
-        transaction.commit().await.context("commit fenced chunk vector write")?;
-        Ok(source_truth_version)
+        finish_vector_write_fence(transaction, library_id, fence, observed_source_truth_version)
+            .await
     }
 
     pub(super) async fn upsert_entity_vectors_bulk_fenced_immediate(
@@ -709,14 +795,14 @@ impl PgSearchStore {
             );
         }
         let relation_name = self.ensure_entity_vector_relation(dim).await?;
-        let mut transaction =
-            self.pool.begin().await.context("begin fenced entity vector write")?;
-        lock_library_vector_plane_data(
-            &mut transaction,
-            first.library_id,
-            fence.advance_source_truth_version,
-        )
-        .await?;
+        let mut transaction = if fence.advance_source_truth_version {
+            begin_exclusive_vector_mutation(&self.pool, first.library_id, false).await?.0
+        } else {
+            let mut transaction =
+                self.pool.begin().await.context("begin fenced entity vector write")?;
+            lock_library_vector_plane_data(&mut transaction, first.library_id, false).await?;
+            transaction
+        };
         let observed_source_truth_version =
             validate_vector_write_fence(&mut transaction, first.library_id, fence, None).await?;
         Self::upsert_manifest_in_transaction(

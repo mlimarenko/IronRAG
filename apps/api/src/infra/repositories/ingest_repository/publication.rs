@@ -13,10 +13,9 @@ use crate::{
         knowledge_plane::ActiveEmbeddingProfileSource,
         postgres::pg_search_store::{
             advance_vector_source_truth_version, delete_ingest_revision_chunk_vectors,
-            lock_exclusive_vector_mutation_source, validate_ingest_revision_vector_coverage,
+            lock_revision_vector_mutation_source, validate_ingest_revision_vector_coverage,
         },
         repositories::{
-            catalog_repository,
             content_document_head_repository::{self, NewContentDocumentHead},
             content_knowledge_projection_repository::{self, MaterializeKnowledgeDocumentOutcome},
             ingest_repository::NewIngestStageEvent,
@@ -46,10 +45,27 @@ struct PublicationAttemptAuthorityRow {
     failure_message: Option<String>,
 }
 
-/// Proves that the exact revision's structured artifact is complete before a
-/// lifecycle transaction makes it readable. Locking the revision and metadata
-/// keeps direct/operator replacement from racing the family counts through the
-/// publication commit.
+// Text publication and graph refresh advance only non-key fields. Serialize
+// writers and deletion without waiting for a background rebuild's KEY SHARE.
+async fn lock_library_publication_source(
+    transaction: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    library_id: Uuid,
+) -> anyhow::Result<i64> {
+    sqlx::query_scalar(
+        "select source_truth_version
+         from catalog_library
+         where id = $1 and workspace_id = $2
+         for no key update",
+    )
+    .bind(library_id)
+    .bind(workspace_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .context("lock publication source generation")?
+    .context("publication library disappeared")
+}
+
 pub(super) async fn validate_prepared_structured_revision_for_publication(
     transaction: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
@@ -57,7 +73,25 @@ pub(super) async fn validate_prepared_structured_revision_for_publication(
     document_id: Uuid,
     revision_id: Uuid,
 ) -> anyhow::Result<()> {
-    let metadata = sqlx::query_as::<_, (String, i32, i32, i32)>(
+    if let Some(problem) =
+        prepared_revision_problem(transaction, workspace_id, library_id, document_id, revision_id)
+            .await?
+    {
+        anyhow::bail!(problem);
+    }
+    Ok(())
+}
+
+/// Publication and a resumed lease require the same complete artifact. A database
+/// error must abort the transaction, not retire an otherwise valid job.
+pub(super) async fn prepared_revision_problem(
+    transaction: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    document_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    let Some((state, blocks, chunks, facts)) = sqlx::query_as::<_, (String, i32, i32, i32)>(
         "select structured.preparation_state,
                 structured.block_count::int4,
                 structured.chunk_count::int4,
@@ -79,17 +113,16 @@ pub(super) async fn validate_prepared_structured_revision_for_publication(
     .bind(library_id)
     .bind(document_id)
     .fetch_optional(&mut **transaction)
-    .await
-    .context("lock exact structured artifact for publication")?
-    .context("publication structured artifact is missing or outside revision scope")?;
-    anyhow::ensure!(
-        metadata.0 == "prepared",
-        "publication requires a prepared structured artifact"
-    );
-    anyhow::ensure!(
-        metadata.1 >= 0 && metadata.2 >= 0 && metadata.3 >= 0,
-        "publication structured artifact declares negative family counts"
-    );
+    .await?
+    else {
+        return Ok(Some("publication structured artifact is missing or outside revision scope"));
+    };
+    if state != "prepared" {
+        return Ok(Some("publication requires a prepared structured artifact"));
+    }
+    if blocks < 0 || chunks < 0 || facts < 0 {
+        return Ok(Some("publication structured artifact declares negative family counts"));
+    }
 
     let actual_counts = sqlx::query_as::<_, (i64, i64, i64, i64)>(
         "select
@@ -100,16 +133,10 @@ pub(super) async fn validate_prepared_structured_revision_for_publication(
     )
     .bind(revision_id)
     .fetch_one(&mut **transaction)
-    .await
-    .context("count structured artifact families for publication")?;
-    anyhow::ensure!(
-        actual_counts.0 == i64::from(metadata.1)
-            && actual_counts.1 == i64::from(metadata.2)
-            && actual_counts.2 == i64::from(metadata.2)
-            && actual_counts.3 == i64::from(metadata.3),
-        "publication structured artifact family counts do not match metadata"
-    );
-    Ok(())
+    .await?;
+    let expected = (i64::from(blocks), i64::from(chunks), i64::from(chunks), i64::from(facts));
+    Ok((actual_counts != expected)
+        .then_some("publication structured artifact family counts do not match metadata"))
 }
 
 /// Exact identities and source/profile observation required to atomically
@@ -235,22 +262,45 @@ pub enum PublishGraphRefreshSuccessOutcome {
     AuthorityLost { source_truth_version: i64 },
 }
 
+#[derive(Debug)]
+struct GraphSnapshotBusy;
+
+impl std::fmt::Display for GraphSnapshotBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("graph snapshot is being published")
+    }
+}
+
+impl std::error::Error for GraphSnapshotBusy {}
+
 async fn refresh_runtime_graph_provenance_coverage_for_publication(
     transaction: &mut Transaction<'_, Postgres>,
     library_id: Uuid,
     document_id: Uuid,
     revision_id: Uuid,
+    nowait: bool,
 ) -> anyhow::Result<()> {
-    let projection_version = sqlx::query_scalar::<_, i64>(
+    let statement = if nowait {
         "select projection_version
          from runtime_graph_snapshot
          where library_id = $1
-         for update",
-    )
-    .bind(library_id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .context("lock graph snapshot for provenance publication")?;
+         for update nowait"
+    } else {
+        "select projection_version
+         from runtime_graph_snapshot
+         where library_id = $1
+         for update"
+    };
+    let result = sqlx::query_scalar::<_, i64>(statement)
+        .bind(library_id)
+        .fetch_optional(&mut **transaction)
+        .await;
+    let projection_version = match result {
+        Err(sqlx::Error::Database(error)) if nowait && error.code().as_deref() == Some("55P03") => {
+            return Err(GraphSnapshotBusy.into());
+        }
+        result => result.context("lock graph snapshot for provenance publication")?,
+    };
     let Some(projection_version) = projection_version else {
         return Ok(());
     };

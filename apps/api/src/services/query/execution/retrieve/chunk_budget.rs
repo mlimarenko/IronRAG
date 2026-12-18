@@ -1,4 +1,4 @@
-use super::super::source_context::overview_evidence_anchor_ranks;
+use super::super::source_context::evidence_anchor_ranks;
 use super::KnowledgeDocumentRow;
 use super::{
     BTreeSet, CONTENT_ANCHOR_CONTEXT_RESERVATION_LIMIT,
@@ -37,6 +37,7 @@ pub(crate) fn truncate_bundle(
         demoted_document_ids,
         &HashMap::new(),
         &HashMap::new(),
+        &[],
     );
 }
 
@@ -47,6 +48,7 @@ pub(crate) fn truncate_bundle_with_semantic_chunk_ranks(
     demoted_document_ids: &HashSet<Uuid>,
     semantic_chunk_ranks: &HashMap<Uuid, usize>,
     document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
+    graph_lines: &[&super::super::SelectedGraphContextLine],
 ) {
     bundle.entities.truncate(entity_context_top_k(top_k, query_ir));
     bundle.relationships.truncate(top_k);
@@ -57,6 +59,7 @@ pub(crate) fn truncate_bundle_with_semantic_chunk_ranks(
         demoted_document_ids,
         semantic_chunk_ranks,
         document_index,
+        graph_lines,
     );
 }
 
@@ -99,6 +102,7 @@ pub(super) fn truncate_chunks_for_context(
         demoted_document_ids,
         &HashMap::new(),
         &HashMap::new(),
+        &[],
     );
 }
 
@@ -109,17 +113,22 @@ pub(super) fn truncate_chunks_for_context_with_semantic_ranks(
     demoted_document_ids: &HashSet<Uuid>,
     semantic_chunk_ranks: &HashMap<Uuid, usize>,
     document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
+    graph_lines: &[&super::super::SelectedGraphContextLine],
 ) {
     if chunks.len() <= top_k {
         return;
     }
-    let overview_anchors = query_ir
+    let evidence_ranks = query_ir
         .filter(|_| top_k >= 2)
-        .map(|ir| overview_evidence_anchor_ranks(ir, chunks, document_index))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|rank| (rank, chunks[rank].clone()))
-        .collect();
+        .map(|ir| evidence_anchor_ranks(ir, chunks, document_index, graph_lines))
+        .unwrap_or_default();
+    let value_ranks = if query_ir.is_some_and(|ir| ir.act == QueryAct::RetrieveValue) {
+        evidence_ranks.as_slice()
+    } else {
+        &[]
+    };
+    let evidence_anchors =
+        evidence_ranks.iter().map(|&rank| (rank, chunks[rank].clone())).collect();
     let mut indexed = std::mem::take(chunks).into_iter().enumerate().collect::<Vec<_>>();
     // Attached-context documents (image attachments collapsed onto their parent
     // page) sink below every peer/primary chunk so they fill only the residual
@@ -156,7 +165,15 @@ pub(super) fn truncate_chunks_for_context_with_semantic_ranks(
     let reserved_setup_variant_anchors =
         query_ir.map(|ir| setup_variant_anchor_chunks(&indexed, top_k, ir)).unwrap_or_default();
     let reserved_exact_literal_context_anchors = query_ir
-        .map(|ir| reserved_exact_literal_context_chunks(&indexed, top_k, ir))
+        .map(|ir| {
+            reserved_exact_literal_context_chunks(
+                &indexed,
+                top_k,
+                ir,
+                demoted_document_ids,
+                value_ranks,
+            )
+        })
         .unwrap_or_default();
     let mut selected = if let Some(query_ir) = query_ir {
         if query_requests_latest_versions(query_ir) {
@@ -173,20 +190,42 @@ pub(super) fn truncate_chunks_for_context_with_semantic_ranks(
     } else {
         indexed.iter().take(top_k).cloned().collect::<Vec<_>>()
     };
-    // Use a redundant passage, not the last representative of another document
-    // or a protected retrieval lane, to carry a budgeted overview into the prompt.
+    // A lane quota can leave slots empty even below top_k. Complementary
+    // passages replace hits in their own lane, without taking those slots.
+    let compound = value_ranks.len() > 1;
+    let anchor_limit = if compound { selected.len() } else { top_k };
+    // Semantic reranking can put a different passage first than byte admission.
+    let leading_concept_hit = query_ir
+        .filter(|ir| ir.is_concept_enumeration())
+        .and_then(|_| selected.first())
+        .map(|(_, chunk)| chunk.chunk_id);
     ensure_anchor_chunks_retained(
         &mut selected,
-        overview_anchors,
-        top_k,
-        |selected, protected, _| {
-            selected.iter().rposition(|(_, chunk)| {
-                !protected.contains(&chunk.chunk_id)
+        evidence_anchors,
+        anchor_limit,
+        |selected, protected, (_, anchor)| {
+            let eligible = |chunk: &RuntimeMatchedChunk| {
+                Some(chunk.chunk_id) != leading_concept_hit
+                    && !protected.contains(&chunk.chunk_id)
                     && chunk.score_kind.can_yield_overview_slot()
-                    && selected.iter().any(|(_, other)| {
-                        other.document_id == chunk.document_id && other.chunk_id != chunk.chunk_id
-                    })
-            })
+                    && (!compound || chunk.score_kind == anchor.score_kind)
+            };
+            selected
+                .iter()
+                .rposition(|(_, chunk)| {
+                    eligible(chunk)
+                        && ((compound && chunk.document_id == anchor.document_id)
+                            || selected.iter().any(|(_, other)| {
+                                other.document_id == chunk.document_id
+                                    && other.chunk_id != chunk.chunk_id
+                            }))
+                })
+                .or_else(|| {
+                    if !compound {
+                        return None;
+                    }
+                    selected.iter().rposition(|(_, chunk)| eligible(chunk))
+                })
         },
         |_| {},
     );
@@ -198,9 +237,15 @@ pub(super) fn truncate_chunks_for_context_with_semantic_ranks(
     ensure_exact_literal_context_anchors_retained(
         &mut selected,
         reserved_exact_literal_context_anchors,
-        top_k,
+        anchor_limit,
+        value_ranks,
     );
-    ensure_content_anchor_chunks_retained(&mut selected, reserved_content_anchor_chunks, top_k);
+    ensure_content_anchor_chunks_retained(
+        &mut selected,
+        reserved_content_anchor_chunks,
+        top_k,
+        value_ranks,
+    );
     if let Some(anchor) = reserved_versioned_update_runbook_anchor {
         ensure_versioned_update_procedure_runbook_anchor_retained(&mut selected, anchor, top_k);
     }
@@ -301,21 +346,28 @@ pub(super) fn reserved_exact_literal_context_chunks(
     indexed: &[(usize, RuntimeMatchedChunk)],
     top_k: usize,
     query_ir: &QueryIR,
+    demoted_document_ids: &HashSet<Uuid>,
+    value_ranks: &[usize],
 ) -> Vec<(usize, RuntimeMatchedChunk)> {
     if top_k < 2 || !query_ir_requests_exact_literal_context_reservation(query_ir) {
         return Vec::new();
     }
     let focus_terms = exact_literal_context_focus_terms(query_ir);
-    if focus_terms.is_empty() {
-        return Vec::new();
-    }
-
     let limit = EXACT_LITERAL_CONTEXT_RESERVATION_LIMIT.min(top_k.saturating_sub(1));
     let mut scored = indexed
         .iter()
         .filter_map(|(index, chunk)| {
-            let score = exact_literal_context_chunk_score(chunk, &focus_terms)?;
-            Some((score, score_value(chunk.score), *index, chunk.clone()))
+            let exact = !demoted_document_ids.contains(&chunk.document_id)
+                && (value_ranks.contains(index)
+                    || super::super::table_row_identity::matches_row_identifier(query_ir, chunk));
+            let score = if exact {
+                0
+            } else if focus_terms.is_empty() {
+                return None;
+            } else {
+                exact_literal_context_chunk_score(chunk, &focus_terms)?
+            };
+            Some(((exact, score), score_value(chunk.score), *index, chunk.clone()))
         })
         .collect::<Vec<_>>();
     scored.sort_by(|left, right| {

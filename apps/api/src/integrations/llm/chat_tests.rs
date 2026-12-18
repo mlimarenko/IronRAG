@@ -143,18 +143,12 @@ fn test_gateway(
     }
 }
 
-#[tokio::test]
-async fn openai_responses_tool_turn_keeps_wire_identity_and_guarded_chat_refuses_it() {
-    use crate::infra::repositories::ai_repository::{
-        FinancialRequestEnvelope, pricing::envelope_admits_body,
-    };
-    use serde_json::{Value, json};
-
-    let gateway =
-        test_gateway(ProviderBudgetConfig::unlimited(), ProviderBudgetRegistryOptions::default());
-    let mut profile = local_openai_profile();
-    profile["_providerProfile"]["runtime"]["toolProtocol"] = json!("openai_responses");
-    let request = |base_url: String, messages, tools| ToolUseRequest {
+fn local_tool_request(
+    base_url: String,
+    messages: Vec<ChatMessage>,
+    tools: Vec<ChatToolDef>,
+) -> ToolUseRequest {
+    ToolUseRequest {
         provider_kind: "local-openai".into(),
         model_name: "sample-model".into(),
         api_key_override: None,
@@ -164,7 +158,7 @@ async fn openai_responses_tool_turn_keeps_wire_identity_and_guarded_chat_refuses
         max_output_tokens_override: Some(512),
         messages,
         tools,
-        extra_parameters_json: profile.clone(),
+        extra_parameters_json: local_openai_profile(),
         require_tool_call: false,
         dispatch: Some(crate::shared::provider_http::DispatchAuthority::runtime_binding(
             "local-openai",
@@ -174,6 +168,63 @@ async fn openai_responses_tool_turn_keeps_wire_identity_and_guarded_chat_refuses
             base_url,
             None,
         )),
+    }
+}
+
+#[tokio::test]
+async fn both_tool_transports_refuse_images_without_a_portal_caller() {
+    use super::{ToolImage, types_tests::raster_bytes};
+    use crate::{
+        integrations::retry::ProviderCallError, shared::provider_http::ProviderDispatchRefusal,
+    };
+
+    let gateway =
+        test_gateway(ProviderBudgetConfig::unlimited(), ProviderBudgetRegistryOptions::default());
+    let (url, server) = native_chat_test_server("{}").await;
+    for stream in [false, true] {
+        let mut result = ChatMessage::tool_result("call_fixture", "view_document_image", "{}");
+        result.tool_image = Some(
+            ToolImage::new(
+                (uuid::Uuid::now_v7(), uuid::Uuid::now_v7()),
+                "image/png",
+                raster_bytes(image::ImageFormat::Png),
+            )
+            .unwrap(),
+        );
+        let request = local_tool_request(url.clone(), vec![result], vec![]);
+        let outcome = if stream {
+            gateway.generate_with_tools_stream(request, &mut |_| {}).await
+        } else {
+            gateway.generate_with_tools(request).await
+        };
+        let err = outcome.expect_err("an unattached request must never reach the provider");
+        assert!(
+            matches!(
+                err.downcast_ref::<ProviderCallError>()
+                    .and_then(ProviderCallError::admission_error),
+                Some(ProviderBudgetError::Dispatch(ProviderDispatchRefusal::Caller))
+            ),
+            "{err}"
+        );
+        assert!(!server.is_finished());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn openai_responses_tool_turn_keeps_wire_identity_and_guarded_chat_refuses_it() {
+    use crate::infra::repositories::ai_repository::{
+        FinancialRequestEnvelope, pricing::envelope_admits_body,
+    };
+    use serde_json::{Value, json};
+
+    let gateway =
+        test_gateway(ProviderBudgetConfig::unlimited(), ProviderBudgetRegistryOptions::default());
+    let request = |base_url, messages, tools| {
+        let mut request = local_tool_request(base_url, messages, tools);
+        request.extra_parameters_json["_providerProfile"]["runtime"]["toolProtocol"] =
+            json!("openai_responses");
+        request
     };
     let read_body = |bytes: Vec<u8>| {
         let http = String::from_utf8(bytes).expect("HTTP request");

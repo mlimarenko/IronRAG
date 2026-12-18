@@ -2,16 +2,10 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::domains::{
-    content::{
-        ContentDocument, ContentDocumentSummary, ContentMutation, ContentMutationItem,
-        ContentRevision,
-    },
+    content::{ContentDocumentSummary, ContentMutation, ContentMutationItem},
     knowledge::StructuredDocumentRevision,
 };
-use crate::infra::repositories::{
-    admission_repository::RevisionAdmission,
-    ingest_repository::ContentRevisionIngestUnitCompletedArtifact,
-};
+use crate::infra::repositories::admission_repository::RevisionAdmission;
 
 #[derive(Debug, Clone)]
 pub struct CreateDocumentCommand {
@@ -226,22 +220,6 @@ impl ReplaceInlineMutationCommand {
 }
 
 #[derive(Debug, Clone)]
-pub struct MaterializeWebCaptureCommand {
-    pub workspace_id: Uuid,
-    pub library_id: Uuid,
-    pub mutation_id: Uuid,
-    pub requested_by_principal_id: Option<Uuid>,
-    pub final_url: String,
-    pub file_name: String,
-    pub checksum: String,
-    pub mime_type: String,
-    pub byte_size: i64,
-    pub title: Option<String>,
-    pub storage_key: String,
-    pub admitted_html: Option<ContentRevisionIngestUnitCompletedArtifact>,
-}
-
-#[derive(Debug, Clone)]
 pub struct ContentMutationAdmission {
     /// True when this admission was loaded rather than newly committed.
     pub replayed: bool,
@@ -258,32 +236,6 @@ pub struct ContentMutationAdmission {
     /// Exact result revision admission binding; null means explicitly unbound.
     pub visibility_intent_id: Option<Uuid>,
     pub request_fingerprint: Option<String>,
-}
-
-/// Result of `materialize_web_capture`. Content-dedup means a
-/// successful call does NOT necessarily create a new document - when
-/// the fetched body hashes to content that already lives in the
-/// library, the candidate is recorded as a duplicate and the existing
-/// document id is returned. Caller (web-ingest `single_page`) branches
-/// on the variant: `Ingested` -> `candidate_state` = materialized until
-/// the exact mutation item settles to processed, `DuplicateContent` ->
-/// `candidate_state` = duplicate with `classification_reason` =
-/// `duplicate_content`.
-#[derive(Debug, Clone)]
-pub enum MaterializedWebCapture {
-    Ingested {
-        document: ContentDocument,
-        revision: Box<ContentRevision>,
-        mutation_item: ContentMutationItem,
-        job_id: Uuid,
-    },
-    /// Web-ingest fetched a body whose SHA-256 already matches a
-    /// non-deleted document in the library. No new document, revision,
-    /// or ingest job is created. `mutation_item` records the skip
-    /// linked to the `existing_document_id` so the enclosing
-    /// `web_capture` mutation still settles (otherwise the mutation
-    /// would dangle).
-    DuplicateContent { existing_document_id: Uuid, mutation_item: ContentMutationItem },
 }
 
 #[derive(Debug, Clone)]

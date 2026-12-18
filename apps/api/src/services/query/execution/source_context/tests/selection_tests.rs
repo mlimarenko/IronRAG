@@ -20,7 +20,6 @@ fn query_focused_source_rows_select_late_matching_chunk_inside_selected_document
     let selected = select_query_focused_source_rows(
         &rows,
         &["rareneedle".to_string(), "payment".to_string()],
-        false,
         &anchors,
         1,
     );

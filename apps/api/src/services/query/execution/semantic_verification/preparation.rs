@@ -10,8 +10,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
-    MAX_ANSWER_UNITS, MAX_ANSWER_UTF8_BYTES, MAX_EVIDENCE_PASSAGES, MAX_EVIDENCE_UTF8_BYTES,
-    MAX_QUESTION_UTF8_BYTES, MAX_SOURCE_ENTRIES, PreparedSemanticVerification,
+    MAX_ANSWER_UNITS, MAX_ANSWER_UTF8_BYTES, MAX_CAVEAT_UTF8_BYTES, MAX_EVIDENCE_PASSAGES,
+    MAX_EVIDENCE_UTF8_BYTES, MAX_QUESTION_UTF8_BYTES, MAX_SOURCE_ENTRIES,
+    PreparedSemanticVerification, SemanticClarification,
 };
 
 const PASSAGE_WINDOW_UTF8_BYTES: usize = 512;
@@ -93,6 +94,8 @@ pub(crate) enum SemanticPreparationError {
     InvalidCompleteDocumentProof,
     #[error("duplicate source entry")]
     DuplicateSource,
+    #[error("clarification input is invalid")]
+    InvalidClarification,
 }
 
 impl SemanticPreparationError {
@@ -107,7 +110,8 @@ impl SemanticPreparationError {
             | Self::NoEvidence
             | Self::InvalidSource
             | Self::InvalidCompleteDocumentProof
-            | Self::DuplicateSource => None,
+            | Self::DuplicateSource
+            | Self::InvalidClarification => None,
         }
     }
 }
@@ -158,23 +162,57 @@ pub(super) fn source_identity_hash(
     ])
 }
 
-/// Prepare every nonempty line/block of the exact answer. Blank separators are
-/// retained in adjacent spans, so units concatenate to the original bytes with
-/// no uncovered assertion or normalization. Oversized input is refused, not cut.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn prepare(
     question: &str,
     answer: &str,
     authorized_sources: Vec<AuthorizedSemanticSource>,
 ) -> Result<PreparedSemanticVerification, SemanticPreparationError> {
-    prepare_with_word_counts(question, answer, authorized_sources, Vec::new())
+    prepare_with_clarifications(question, answer, authorized_sources, Vec::new())
 }
 
+pub(crate) fn prepare_with_clarifications(
+    question: &str,
+    answer: &str,
+    authorized_sources: Vec<AuthorizedSemanticSource>,
+    clarifications: Vec<SemanticClarification>,
+) -> Result<PreparedSemanticVerification, SemanticPreparationError> {
+    prepare_with_word_counts_and_clarifications(
+        question,
+        answer,
+        authorized_sources,
+        Vec::new(),
+        clarifications,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn prepare_with_word_counts(
     question: &str,
     answer: &str,
     authorized_sources: Vec<AuthorizedSemanticSource>,
-    mut word_counts: Vec<SemanticWordCount>,
+    word_counts: Vec<SemanticWordCount>,
 ) -> Result<PreparedSemanticVerification, SemanticPreparationError> {
+    prepare_with_word_counts_and_clarifications(
+        question,
+        answer,
+        authorized_sources,
+        word_counts,
+        Vec::new(),
+    )
+}
+
+/// Prepare every nonempty line/block of the exact answer. Blank separators are
+/// retained in adjacent spans, so units concatenate to the original bytes with
+/// no uncovered assertion or normalization. Oversized input is refused, not cut.
+pub(super) fn prepare_with_word_counts_and_clarifications(
+    question: &str,
+    answer: &str,
+    authorized_sources: Vec<AuthorizedSemanticSource>,
+    mut word_counts: Vec<SemanticWordCount>,
+    clarifications: Vec<SemanticClarification>,
+) -> Result<PreparedSemanticVerification, SemanticPreparationError> {
+    validate_clarifications(&clarifications)?;
     if answer.len() > MAX_ANSWER_UTF8_BYTES {
         return Err(SemanticPreparationError::AnswerTooLarge(preparation_limit(
             SemanticPreparationBound::AnswerUtf8Bytes,
@@ -201,7 +239,13 @@ pub(super) fn prepare_with_word_counts(
         )));
     }
     let answer_sha256 = sha256(answer.as_bytes());
-    let units = prepare_units(answer, &answer_sha256)?;
+    validate_evidence_bytes(
+        authorized_sources
+            .iter()
+            .filter(|source| !source.text.trim().is_empty())
+            .map(|source| source.text.len()),
+        &word_counts,
+    )?;
     let sources = prepare_sources(authorized_sources)?;
     if sources.is_empty() && word_counts.is_empty() {
         return Err(SemanticPreparationError::NoEvidence);
@@ -210,6 +254,7 @@ pub(super) fn prepare_with_word_counts(
     if word_counts.windows(2).any(|pair| pair[0].evidence_id == pair[1].evidence_id) {
         return Err(SemanticPreparationError::DuplicateSource);
     }
+    let units = prepare_units(answer, &answer_sha256, &word_counts, &sources)?;
     let manifest_sha256 = manifest_sha256(&sources, &word_counts);
     let passages = prepare_passages(&sources);
     Ok(PreparedSemanticVerification {
@@ -220,8 +265,33 @@ pub(super) fn prepare_with_word_counts(
         units,
         sources,
         word_counts,
+        clarifications,
         passages,
     })
+}
+
+fn validate_clarifications(
+    clarifications: &[SemanticClarification],
+) -> Result<(), SemanticPreparationError> {
+    let mut clarification_ids = HashSet::new();
+    let mut candidate_ids = HashSet::new();
+    for clarification in clarifications {
+        if clarification.clarification_id.is_empty()
+            || !clarification_ids.insert(clarification.clarification_id.as_str())
+            || clarification.question.len() > MAX_QUESTION_UTF8_BYTES
+        {
+            return Err(SemanticPreparationError::InvalidClarification);
+        }
+        for candidate in &clarification.candidates {
+            if candidate.candidate_id.is_empty()
+                || !candidate_ids.insert(candidate.candidate_id.as_str())
+                || candidate.label.len() > MAX_CAVEAT_UTF8_BYTES
+            {
+                return Err(SemanticPreparationError::InvalidClarification);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn manifest_sha256(
@@ -261,7 +331,8 @@ pub(crate) fn preparation_failure_report(
         }
         SemanticPreparationError::InvalidSource
         | SemanticPreparationError::InvalidCompleteDocumentProof
-        | SemanticPreparationError::DuplicateSource => {
+        | SemanticPreparationError::DuplicateSource
+        | SemanticPreparationError::InvalidClarification => {
             SemanticVerificationOutcome::Failed { code: SemanticFailureCode::InvalidProvenance }
         }
     };
@@ -300,6 +371,15 @@ fn sentence_spans(answer: &str) -> Vec<SemanticByteSpan> {
             continue;
         }
         let mut end = cursor + ch.len_utf8();
+        if ch != '\n' {
+            while let Some(next) = answer[end..].chars().next() {
+                if matches!(next, '”' | '’' | '"' | '\'' | ')' | ']' | '}' | '»') {
+                    end += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
         while end < answer.len() {
             let next = answer[end..].chars().next().expect("end is a char boundary");
             if next.is_whitespace() {
@@ -330,6 +410,37 @@ fn sentence_spans(answer: &str) -> Vec<SemanticByteSpan> {
     spans
 }
 
+fn is_citation_only_span(text: &str) -> bool {
+    let trimmed = text.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|value| value.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let inner = inner
+        .strip_prefix('`')
+        .and_then(|value| value.strip_suffix('`'))
+        .map(str::trim)
+        .unwrap_or(inner);
+    inner.split_once('@').is_some_and(|(document, revision)| {
+        Uuid::parse_str(document).is_ok() && Uuid::parse_str(revision).is_ok()
+    })
+}
+
+fn merge_trailing_citation_units(answer: &str, spans: &mut Vec<SemanticByteSpan>) {
+    let mut merged: Vec<SemanticByteSpan> = Vec::with_capacity(spans.len());
+    for span in spans.drain(..) {
+        if is_citation_only_span(&answer[span.start..span.end]) {
+            if let Some(previous) = merged.last_mut() {
+                previous.end = span.end;
+                continue;
+            }
+        }
+        merged.push(span);
+    }
+    *spans = merged;
+}
+
 /// Previous paragraph/line grouping, used when a long answer would exceed the
 /// unit cap. It is contiguous and exhaustive like the sentence pass.
 fn line_spans(answer: &str) -> Vec<SemanticByteSpan> {
@@ -354,10 +465,33 @@ fn line_spans(answer: &str) -> Vec<SemanticByteSpan> {
 pub(super) fn prepare_units(
     answer: &str,
     answer_sha256: &str,
+    word_counts: &[SemanticWordCount],
+    sources: &[SemanticSourceEntry],
 ) -> Result<Vec<SemanticAnswerUnit>, SemanticPreparationError> {
     let mut spans = sentence_spans(answer);
+    merge_trailing_citation_units(answer, &mut spans);
     if spans.len() > MAX_ANSWER_UNITS {
         spans = line_spans(answer);
+    } else if !word_counts.is_empty() && spans.len() > 1 {
+        // A typed claim must fit in one unit even when its filename contains
+        // sentence punctuation. Never join across rows or include adjacent prose.
+        let rows: Vec<_> = line_spans(answer)
+            .into_iter()
+            .filter(|row| {
+                super::word_count::is_document_count_line(
+                    &answer[row.start..row.end],
+                    word_counts,
+                    sources,
+                )
+            })
+            .collect();
+        spans.dedup_by(|next, previous| {
+            if rows.iter().any(|row| row.start <= previous.start && next.start < row.end) {
+                previous.end = next.end;
+                return true;
+            }
+            false
+        });
     }
     if spans.len() > MAX_ANSWER_UNITS {
         return Err(SemanticPreparationError::TooManyUnits(preparation_limit(
@@ -383,10 +517,25 @@ pub(super) fn prepare_units(
         .collect())
 }
 
+pub(super) fn validate_evidence_bytes(
+    source_sizes: impl Iterator<Item = usize>,
+    word_counts: &[SemanticWordCount],
+) -> Result<(), SemanticPreparationError> {
+    let bytes = source_sizes
+        .chain(word_counts.iter().map(|count| super::word_count::breakdown_bytes(&count.documents)))
+        .fold(0, usize::saturating_add);
+    if bytes > MAX_EVIDENCE_UTF8_BYTES {
+        return Err(SemanticPreparationError::EvidenceTooLarge(preparation_limit(
+            SemanticPreparationBound::EvidenceUtf8Bytes,
+            bytes,
+        )));
+    }
+    Ok(())
+}
+
 fn prepare_sources(
     authorized_sources: Vec<AuthorizedSemanticSource>,
 ) -> Result<Vec<SemanticSourceEntry>, SemanticPreparationError> {
-    let mut total_bytes = 0usize;
     let mut sources = Vec::with_capacity(authorized_sources.len());
     let mut seen = HashSet::new();
     for source in authorized_sources {
@@ -394,18 +543,6 @@ fn prepare_sources(
         // provenance failure; a set with no usable source becomes NoEvidence.
         if source.text.trim().is_empty() {
             continue;
-        }
-        total_bytes = total_bytes.checked_add(source.text.len()).ok_or_else(|| {
-            SemanticPreparationError::EvidenceTooLarge(preparation_limit(
-                SemanticPreparationBound::EvidenceUtf8Bytes,
-                usize::MAX,
-            ))
-        })?;
-        if total_bytes > MAX_EVIDENCE_UTF8_BYTES {
-            return Err(SemanticPreparationError::EvidenceTooLarge(preparation_limit(
-                SemanticPreparationBound::EvidenceUtf8Bytes,
-                total_bytes,
-            )));
         }
         let entry = prepare_source(source)?;
         if !seen.insert(entry.source_id.clone()) {
@@ -417,12 +554,37 @@ fn prepare_sources(
     Ok(sources)
 }
 
+// Passage boundaries do not affect answer-unit IDs. Citations bind exact byte spans.
+fn evidence_sentence_spans(text: &str) -> Vec<SemanticByteSpan> {
+    let mut spans = sentence_spans(text);
+    spans.dedup_by(|next, previous| {
+        let left = &text[previous.start..previous.end];
+        let right = &text[next.start..next.end];
+        let inside_token = left.ends_with(['.', '?'])
+            && right.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let line_prefix = text[..previous.start].trim_end_matches([' ', '\t']);
+        let numbered_step = (line_prefix.is_empty() || line_prefix.ends_with('\n'))
+            && left
+                .trim_start()
+                .trim_end_matches([' ', '\t'])
+                .strip_suffix('.')
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+        if inside_token || numbered_step {
+            previous.end = next.end;
+            return true;
+        }
+        false
+    });
+    spans
+}
+
 /// Partition every authorized source into bounded, exhaustive, non-overlapping
 /// passage spans. Sentence boundaries are preferred; coarser generic boundaries
 /// keep the total handle count bounded. Concatenated passages reproduce every
 /// source byte exactly once, so the provider never sees duplicated or missing text.
 pub(crate) fn prepare_passages(sources: &[SemanticSourceEntry]) -> Vec<PreparedPassage> {
-    let levels: [fn(&str) -> Vec<SemanticByteSpan>; 3] = [sentence_spans, line_spans, window_spans];
+    let levels: [fn(&str) -> Vec<SemanticByteSpan>; 3] =
+        [evidence_sentence_spans, line_spans, window_spans];
     let mut selected = Vec::new();
     for level in levels {
         selected = sources.iter().map(|source| level(&source.text)).collect();

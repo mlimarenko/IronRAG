@@ -19,10 +19,13 @@ use crate::{
         authorization::{
             POLICY_USAGE_READ, load_library_and_authorize, load_workspace_and_authorize,
         },
+        middleware::benchmark_guard::BENCHMARK_REFUSED,
         router_support::ApiError,
     },
     services::ops::billing::{BillingExecutionPageQuery, LibraryCostSummary, WorkspaceCostSummary},
 };
+
+const COST_ACCESS_REQUIRED: &str = "Authentication or access to costs in this scope is missing";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -39,8 +42,8 @@ pub fn router() -> Router<AppState> {
 
 /// List provider calls for an execution.
 ///
-/// Each call records its model, state and timing. A recorded call does
-/// not by itself confirm a charge.
+/// Includes all call states, newest first. An execution with no calls
+/// returns an empty page. A recorded call does not confirm a charge.
 #[utoipa::path(
     get,
     path = "/v1/billing/executions/{executionKind}/{executionId}/provider-calls",
@@ -53,9 +56,10 @@ pub fn router() -> Router<AppState> {
     ),
     responses(
         (status = 200, description = "Provider calls attributed to the execution", body = BillingProviderCallPage),
-        (status = 400, description = "Invalid cursor"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the execution's library"),
+        (status = 400, description = "Invalid execution kind, ID or pagination parameters"),
+        (status = 401, description = COST_ACCESS_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Execution or its library not found"),
     ),
 )]
 #[tracing::instrument(
@@ -102,8 +106,8 @@ pub async fn list_provider_calls(
 
 /// List billing charges for an execution.
 ///
-/// Each charge links a usage record to its unit price, total and currency.
-/// Set `includeTotal=true` to request a row count.
+/// Lists confirmed charges by usage record, newest first. An empty page
+/// does not establish a zero cost. Check `costCoverage` on the execution.
 #[utoipa::path(
     get,
     path = "/v1/billing/executions/{executionKind}/{executionId}/charges",
@@ -115,10 +119,11 @@ pub async fn list_provider_calls(
         BillingPageQuery,
     ),
     responses(
-        (status = 200, description = "Charges for individual usage records", body = BillingChargePage),
-        (status = 400, description = "Invalid cursor"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the execution's library"),
+        (status = 200, description = "Confirmed charges for individual usage records", body = BillingChargePage),
+        (status = 400, description = "Invalid execution kind, ID or pagination parameters"),
+        (status = 401, description = COST_ACCESS_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Execution or its library not found"),
     ),
 )]
 #[tracing::instrument(
@@ -165,8 +170,9 @@ pub async fn list_charges(
 
 /// Get the cost of an execution.
 ///
-/// `partial` includes only confirmed charges. With `unknown`, `totalCost`
-/// and `currencyCode` are `null`. Mixed currencies return HTTP 409.
+/// Covers one execution, excluding child executions. With `partial`, the
+/// total is a lower bound. With `unknown`, `totalCost` and `currencyCode`
+/// are `null`.
 #[utoipa::path(
     get,
     path = "/v1/billing/executions/{executionKind}/{executionId}",
@@ -178,9 +184,11 @@ pub async fn list_charges(
     ),
     responses(
         (status = 200, description = "Execution cost, pricing coverage and provider call counts", body = BillingExecutionCost),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the execution's library"),
-        (status = 404, description = "No measured provider-call evidence for the execution"),
+        (status = 400, description = "Invalid execution kind or ID"),
+        (status = 401, description = COST_ACCESS_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Execution or its library not found, or no provider call recorded"),
+        (status = 409, description = "The execution has confirmed charges in multiple currencies"),
     ),
 )]
 #[tracing::instrument(
@@ -211,7 +219,6 @@ pub async fn get_execution_cost(
 /// List per-document cost summaries for a library.
 ///
 /// While `costRollupFreshness` is `reconciling`, the page is empty.
-/// Charges in different currencies for the same document return HTTP 409.
 #[utoipa::path(
     get,
     path = "/v1/billing/libraries/{libraryId}/document-costs",
@@ -223,9 +230,11 @@ pub async fn get_execution_cost(
     ),
     responses(
         (status = 200, description = "Page of per-document cost summaries for the library", body = DocumentCostPage),
-        (status = 400, description = "Invalid cursor"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 400, description = "Invalid library ID or pagination parameters"),
+        (status = 401, description = COST_ACCESS_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library not found"),
+        (status = 409, description = "A document or execution has confirmed charges in multiple currencies"),
     ),
 )]
 #[tracing::instrument(
@@ -268,7 +277,6 @@ pub async fn list_library_document_costs(
 /// Get the cost of a library.
 ///
 /// Wait for `costRollupFreshness: current` before reading the total.
-/// Mixed currencies return HTTP 409.
 #[utoipa::path(
     get,
     path = "/v1/billing/libraries/{libraryId}/cost-summary",
@@ -279,8 +287,11 @@ pub async fn list_library_document_costs(
     ),
     responses(
         (status = 200, description = "Aggregated cost summary for the library", body = LibraryCostSummary),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 400, description = "Invalid library ID"),
+        (status = 401, description = COST_ACCESS_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library not found"),
+        (status = 409, description = "The library has confirmed charges in multiple currencies"),
     ),
 )]
 #[tracing::instrument(
@@ -302,8 +313,7 @@ pub async fn get_library_cost_summary(
 
 /// Get the cost of a workspace.
 ///
-/// The summary covers all libraries in the workspace. Confirmed charges
-/// in different currencies cannot be added and return `409`.
+/// The summary covers all libraries in the workspace.
 #[utoipa::path(
     get,
     path = "/v1/billing/workspaces/{workspaceId}/cost-summary",
@@ -314,8 +324,11 @@ pub async fn get_library_cost_summary(
     ),
     responses(
         (status = 200, description = "Aggregated cost summary for the workspace", body = WorkspaceCostSummary),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the workspace"),
+        (status = 400, description = "Invalid workspace ID"),
+        (status = 401, description = COST_ACCESS_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Workspace not found"),
+        (status = 409, description = "The workspace has confirmed charges in multiple currencies"),
     ),
 )]
 #[tracing::instrument(

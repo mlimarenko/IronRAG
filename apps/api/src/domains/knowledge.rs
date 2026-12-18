@@ -64,6 +64,12 @@ pub struct KnowledgeLibraryGeneration {
     pub library_id: Uuid,
     pub generation_kind: String,
     pub generation_state: String,
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub(crate) active_graph_generation: i64,
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub(crate) degraded_state: Option<String>,
     pub source_revision_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
@@ -75,8 +81,14 @@ pub struct KnowledgeLibrarySummary {
     pub library_id: Uuid,
     pub document_counts_by_status: BTreeMap<String, i64>,
     pub graph_status: ironrag_contracts::graph::GraphStatus,
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub(crate) graph_updated_at: Option<DateTime<Utc>>,
     pub node_count: i64,
     pub edge_count: i64,
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub(crate) relation_count: i64,
     pub graph_ready_document_count: i64,
     pub graph_sparse_document_count: i64,
     pub typed_fact_document_count: i64,

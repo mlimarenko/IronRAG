@@ -7,7 +7,7 @@ use crate::{domains::iam::PrincipalKind, infra::repositories::iam_repository::Sy
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthTokenKind {
     Session,
-    Principal(PrincipalKind),
+    Principal(PrincipalKind, i32),
 }
 
 impl AuthTokenKind {
@@ -15,10 +15,10 @@ impl AuthTokenKind {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Session => "session",
-            Self::Principal(PrincipalKind::User) => "user",
-            Self::Principal(PrincipalKind::ApiToken) => "api_token",
-            Self::Principal(PrincipalKind::Worker) => "worker",
-            Self::Principal(PrincipalKind::Bootstrap) => "bootstrap",
+            Self::Principal(PrincipalKind::User, _) => "user",
+            Self::Principal(PrincipalKind::ApiToken, _) => "api_token",
+            Self::Principal(PrincipalKind::Worker, _) => "worker",
+            Self::Principal(PrincipalKind::Bootstrap, _) => "bootstrap",
         }
     }
 

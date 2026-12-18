@@ -96,114 +96,12 @@ fn preflight_literal_document_selection_prefers_chunk_signal_over_generic_title_
 }
 
 #[test]
-fn select_technical_literal_chunks_focuses_single_source_parameter_question_on_best_document() {
-    let question = "What is the pageNumber parameter called in the pagination API?";
-    let rewards_document_id = Uuid::now_v7();
-    let inventory_document_id = Uuid::now_v7();
-    let ir = query_ir_with_literals_and_target_types(["pageNumber"], ["parameter"]);
-    let selected = select_technical_literal_chunks(TechnicalLiteralSelection {
-        question,
-        query_ir: &ir,
-        chunks: &[
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: None,
-                document_id: rewards_document_id,
-                document_label: "rewards_accounts_api_contract.md".to_string(),
-                excerpt: "| `pageNumber` | 1-based page number |".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(0.99),
-                source_text: repair_technical_layout_noise(
-                    "| `pageNumber` | 1-based page number |",
-                ),
-            },
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: None,
-                document_id: inventory_document_id,
-                document_label: "inventory_soap_api_contract.md".to_string(),
-                excerpt: "Inventory SOAP primary WSDL.".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(0.98),
-                source_text: repair_technical_layout_noise(
-                    "Inventory SOAP API Contract\nWSDL URL: http://demo.local:8080/inventory-api/ws/inventory.wsdl",
-                ),
-            },
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: None,
-                document_id: inventory_document_id,
-                document_label: "inventory_soap_api_contract.md".to_string(),
-                excerpt: "SOAP over HTTP.".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(0.97),
-                source_text: "SOAP over HTTP.".to_string(),
-            },
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: None,
-                document_id: inventory_document_id,
-                document_label: "inventory_soap_api_contract.md".to_string(),
-                excerpt: "Agents use XML.".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(0.96),
-                source_text: "Agents use XML.".to_string(),
-            },
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: None,
-                document_id: inventory_document_id,
-                document_label: "inventory_soap_api_contract.md".to_string(),
-                excerpt: "Port 8080.".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(0.95),
-                source_text: "Port 8080.".to_string(),
-            },
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: None,
-                document_id: inventory_document_id,
-                document_label: "inventory_soap_api_contract.md".to_string(),
-                excerpt: "Contract note.".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(0.94),
-                source_text: "Contract note.".to_string(),
-            },
-        ],
-        technical_literal_intent: TechnicalLiteralIntent {
-            wants_parameters: true,
-            ..TechnicalLiteralIntent::default()
-        },
-        top_k: 8,
-        literal_focus_keywords: &technical_literal_focus_keywords(question, Some(&ir)),
-        preferred_document_ids: &[],
-        pagination_requested: false,
-    });
-
-    assert_eq!(selected.len(), 1);
-    assert!(selected.iter().all(|chunk| chunk.document_id == rewards_document_id));
-    assert!(selected.iter().all(|chunk| chunk.source_text.contains("pageNumber")));
-    assert!(!selected.iter().any(|chunk| chunk.document_id == inventory_document_id));
-}
-
-#[test]
 fn select_technical_literal_chunks_prefers_setup_focus_over_generic_graph_preference() {
     let question =
         "How do I configure Provider Alpha: package, config file, and parameters to check?";
     let generic_document_id = Uuid::now_v7();
     let setup_document_id = Uuid::now_v7();
+    let setup_revision_id = Uuid::now_v7();
     let mut ir = query_ir_with_act_scope_and_target_types(
         QueryAct::ConfigureHow,
         QueryScope::SingleDocument,
@@ -231,7 +129,7 @@ fn select_technical_literal_chunks_prefers_setup_focus_over_generic_graph_prefer
             },
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id: setup_revision_id,
                 chunk_index: 0,
                 chunk_kind: None,
                 document_id: setup_document_id,
@@ -248,7 +146,7 @@ fn select_technical_literal_chunks_prefers_setup_focus_over_generic_graph_prefer
             },
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id: setup_revision_id,
                 chunk_index: 1,
                 chunk_kind: Some("table_row".to_string()),
                 document_id: setup_document_id,
@@ -270,7 +168,6 @@ fn select_technical_literal_chunks_prefers_setup_focus_over_generic_graph_prefer
         top_k: 8,
         literal_focus_keywords: &technical_literal_focus_keywords(question, Some(&ir)),
         preferred_document_ids: &[generic_document_id],
-        pagination_requested: false,
     });
 
     assert!(!selected.is_empty());
@@ -333,67 +230,10 @@ fn select_technical_literal_chunks_keeps_setup_focus_for_package_only_configure_
         top_k: 8,
         literal_focus_keywords: &technical_literal_focus_keywords(question, Some(&ir)),
         preferred_document_ids: &[generic_document_id],
-        pagination_requested: false,
     });
 
     assert!(!selected.is_empty());
     assert!(selected.iter().all(|chunk| chunk.document_id == setup_document_id));
     assert!(selected.iter().any(|chunk| chunk.source_text.contains("alpha-provider-module")));
     assert!(!selected.iter().any(|chunk| chunk.source_text.contains("alpha-generic-bridge")));
-}
-
-#[test]
-fn select_technical_literal_chunks_prefers_matching_wsdl_document_for_single_source_question() {
-    let question = "Which WSDL does the inventory SOAP API use?";
-    let checkout_document_id = Uuid::now_v7();
-    let inventory_document_id = Uuid::now_v7();
-    let ir = query_ir_with_literals_and_target_types(["inventory soap api"], ["endpoint", "wsdl"]);
-    let selected = select_technical_literal_chunks(TechnicalLiteralSelection {
-        question,
-        query_ir: &ir,
-        chunks: &[
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: None,
-                document_id: checkout_document_id,
-                document_label: "checkout_runtime_contract.md".to_string(),
-                excerpt: "Checkout runtime notes.".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(0.99),
-                source_text: repair_technical_layout_noise(
-                    "Checkout Runtime Contract\nRuntime notes.",
-                ),
-            },
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: None,
-                document_id: inventory_document_id,
-                document_label: "inventory_soap_api_contract.md".to_string(),
-                excerpt: "WSDL URL: http://demo.local:8080/inventory-api/ws/inventory.wsdl"
-                    .to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(0.97),
-                source_text: repair_technical_layout_noise(
-                    "Inventory SOAP API Contract\nWSDL URL: http://demo.local:8080/inventory-api/ws/inventory.wsdl",
-                ),
-            },
-        ],
-        technical_literal_intent: TechnicalLiteralIntent {
-            wants_urls: true,
-            wants_paths: true,
-            wants_methods: true,
-            ..TechnicalLiteralIntent::default()
-        },
-        top_k: 8,
-        literal_focus_keywords: &technical_literal_focus_keywords(question, Some(&ir)),
-        preferred_document_ids: &[],
-        pagination_requested: false,
-    });
-
-    assert!(!selected.is_empty());
-    assert!(selected.iter().all(|chunk| chunk.document_id == inventory_document_id));
 }

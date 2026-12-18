@@ -4,6 +4,7 @@ use uuid::Uuid;
 use crate::{
     app::state::AppState,
     domains::{query::RuntimeQueryMode, query_ir::QueryIR},
+    services::knowledge::runtime_read::prefetch_graph_projection,
     services::query::{
         planner::{QueryPlanTaskInput, RuntimeQueryPlan, build_task_query_plan},
         provider_billing::QueryProviderExecutionContext,
@@ -25,7 +26,7 @@ use super::super::{
     hyde::generate_hyde_passage,
     retrieve::{
         expanded_candidate_limit, load_document_index, load_graph_index,
-        prepare_runtime_vector_search_context, validate_runtime_vector_search_context,
+        prepare_runtime_vector_search_context, timed_stage, validate_runtime_vector_search_context,
     },
     technical_literals::{TechnicalLiteralIntent, technical_literal_candidate_limit},
     types::{QueryVectorReadiness, RuntimeVectorSearchContext, StructuredQueryPlanningStage},
@@ -52,9 +53,16 @@ pub(crate) async fn plan_structured_query(
     })
     .map_err(|failure| anyhow::anyhow!(failure.summary))?;
     let technical_literal_intent = TechnicalLiteralIntent::default();
-    let prepared_embeddings =
-        Box::pin(compute_question_embeddings(state, execution_context, &plan, question, None))
-            .await?;
+    // Only the embedding branch can fail early: a speculative read must never
+    // cancel an already started provider call or decide which graph gets used.
+    let (prepared_embeddings, ()) = tokio::try_join!(
+        Box::pin(compute_question_embeddings(state, execution_context, &plan, question, None)),
+        Box::pin(async {
+            timed_stage("retrieve.prefetch_graph", prefetch_graph_projection(state, library_id))
+                .await;
+            Ok(())
+        }),
+    )?;
 
     let graph_index_started = std::time::Instant::now();
     let (graph_index, graph_store_unavailable) = match load_graph_index(state, library_id).await {
@@ -62,15 +70,8 @@ pub(crate) async fn plan_structured_query(
         Err(error) if graph_projection_store_unavailable(&error) => {
             tracing::warn!(%library_id, "runtime graph projection store unavailable");
             (
-                super::super::types::QueryGraphIndex::new(
-                    std::sync::Arc::new(
-                        crate::services::knowledge::runtime_read::ActiveRuntimeGraphProjection {
-                            nodes: Vec::new(),
-                            edges: Vec::new(),
-                        },
-                    ),
-                    std::collections::HashMap::new(),
-                    std::collections::HashMap::new(),
+                super::super::types::QueryGraphIndex::from_projection(
+                    crate::services::knowledge::runtime_read::empty_graph_projection(),
                 ),
                 true,
             )
@@ -215,38 +216,44 @@ async fn compute_question_embeddings(
             context
         }
     };
-    let embed_result =
-        match Box::pin(embed_question(state, execution_context, question, &vector_search_context))
-            .await
-        {
-            Ok(result) => result,
-            Err(error) if error.downcast_ref::<EmbeddingProviderUnavailable>().is_some() => {
-                validate_runtime_vector_search_context(state, library_id, &vector_search_context)
-                    .await?;
-                return Ok(PreparedQuestionEmbeddings {
-                    question_embedding: Vec::new(),
-                    vector_readiness: QueryVectorReadiness::ProviderUnavailable,
-                    hyde_embedding: None,
-                    vector_search_context: Some(vector_search_context),
-                });
-            }
-            Err(error) => return Err(error),
-        };
-    validate_prepared_query_embedding(library_id, &vector_search_context, &embed_result)?;
-    let question_embedding = embed_result.embedding.clone();
-    let hyde_embedding = if plan.hyde_recommended {
-        degrade_failed_hyde_embedding(
+    let (embed_result, raw_hyde) = if plan.hyde_recommended {
+        let (embed_res, hyde_res) = tokio::join!(
+            Box::pin(embed_question(state, execution_context, question, &vector_search_context)),
             Box::pin(compute_hyde_embedding(
                 state,
                 execution_context,
                 question,
                 &vector_search_context,
-            ))
-            .await,
-        )?
+            )),
+        );
+        (embed_res, Some(hyde_res))
     } else {
         log_hyde_not_recommended();
-        None
+        (
+            Box::pin(embed_question(state, execution_context, question, &vector_search_context))
+                .await,
+            None,
+        )
+    };
+    let embed_result = match embed_result {
+        Ok(result) => result,
+        Err(error) if error.downcast_ref::<EmbeddingProviderUnavailable>().is_some() => {
+            validate_runtime_vector_search_context(state, library_id, &vector_search_context)
+                .await?;
+            return Ok(PreparedQuestionEmbeddings {
+                question_embedding: Vec::new(),
+                vector_readiness: QueryVectorReadiness::ProviderUnavailable,
+                hyde_embedding: None,
+                vector_search_context: Some(vector_search_context),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    validate_prepared_query_embedding(library_id, &vector_search_context, &embed_result)?;
+    let question_embedding = embed_result.embedding.clone();
+    let hyde_embedding = match raw_hyde {
+        Some(hyde_res) => degrade_failed_hyde_embedding(hyde_res)?,
+        None => None,
     };
     Ok(PreparedQuestionEmbeddings {
         question_embedding,

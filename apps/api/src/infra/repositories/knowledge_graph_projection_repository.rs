@@ -4,7 +4,9 @@ use uuid::Uuid;
 
 use crate::infra::{
     knowledge_plane::VectorPlaneDeleteOutcome,
-    postgres::pg_search_store::delete_entity_vectors_by_library_fenced_in_transaction,
+    postgres::pg_search_store::{
+        begin_exclusive_vector_mutation, delete_entity_vectors_by_library_fenced_in_transaction,
+    },
 };
 
 /// Atomically removes a library's materialized graph and every derived entity
@@ -16,12 +18,13 @@ pub async fn reset_library_materialized_graph_and_vectors(
     library_id: Uuid,
     expected_source_truth_version: i64,
 ) -> anyhow::Result<VectorPlaneDeleteOutcome> {
-    let mut transaction =
-        postgres.begin().await.context("begin atomic graph materialization reset")?;
+    let (mut transaction, observed_source_truth_version) =
+        begin_exclusive_vector_mutation(postgres, library_id, false).await?;
     let vector_outcome = delete_entity_vectors_by_library_fenced_in_transaction(
         &mut transaction,
         library_id,
         expected_source_truth_version,
+        observed_source_truth_version,
     )
     .await
     .context("delete entity vectors under graph materialization reset fence")?;

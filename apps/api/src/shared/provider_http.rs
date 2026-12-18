@@ -2,11 +2,15 @@ use std::{
     collections::VecDeque,
     fmt,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared, WeakShared},
+};
 use reqwest::{
     Client, Method, RequestBuilder, Url,
     header::{HeaderName, HeaderValue},
@@ -205,11 +209,28 @@ struct ProviderHttpCacheKey {
     pool_idle_timeout: Duration,
 }
 
-struct CachedProviderClient {
-    key: ProviderHttpCacheKey,
+#[derive(Clone)]
+struct PreparedClient {
     client: Client,
-    _addresses: Vec<SocketAddr>,
     expires_at: Instant,
+}
+
+type PrepareFuture = BoxFuture<'static, Result<PreparedClient, ProviderHttpError>>;
+type SharedPrepare = Shared<PrepareFuture>;
+
+struct CacheEntry {
+    key: ProviderHttpCacheKey,
+    state: CacheEntryState,
+}
+
+enum CacheEntryState {
+    Ready(PreparedClient),
+    Pending(WeakShared<PrepareFuture>),
+}
+
+enum PrepareAccess {
+    Ready(PreparedClient),
+    Shared(SharedPrepare),
 }
 
 pub struct ProviderHttpTransport {
@@ -217,7 +238,10 @@ pub struct ProviderHttpTransport {
     resolver: Arc<dyn ProviderHostResolver>,
     client_factory: Arc<dyn ProviderHttpClientFactory>,
     literal_client: Client,
-    cache: tokio::sync::Mutex<VecDeque<CachedProviderClient>>,
+    /// One bounded LRU for ready clients and live shared preparations. Entries
+    /// never exceed `cache_capacity`: active pending entries are never evicted,
+    /// and a new key is left uncached when the LRU is full of pending work.
+    cache: Mutex<VecDeque<CacheEntry>>,
 }
 
 impl fmt::Debug for ProviderHttpTransport {
@@ -299,7 +323,7 @@ impl ProviderHttpTransport {
             resolver,
             client_factory,
             literal_client,
-            cache: tokio::sync::Mutex::new(VecDeque::with_capacity(config.cache_capacity)),
+            cache: Mutex::new(VecDeque::with_capacity(config.cache_capacity)),
         })
     }
 
@@ -322,74 +346,145 @@ impl ProviderHttpTransport {
             connect_timeout: self.config.connect_timeout,
             pool_idle_timeout: self.config.pool_idle_timeout,
         };
-        if let Some(client) = self.cached_client(&key).await {
-            return Ok(PreparedProviderTarget { client, origin: target.origin });
+        match self.acquire_preparation(&key, &target, allow_private_network) {
+            PrepareAccess::Ready(prepared) => {
+                Ok(PreparedProviderTarget { client: prepared.client, origin: target.origin })
+            }
+            PrepareAccess::Shared(shared) => {
+                let outcome = shared.clone().await;
+                self.finish_preparation(&key, &shared, &outcome);
+                outcome.map(|prepared| PreparedProviderTarget {
+                    client: prepared.client,
+                    origin: target.origin,
+                })
+            }
         }
-
-        let mut addresses = if let Ok(ip) = target.host.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, target.port)]
-        } else {
-            self.resolver.resolve(&target.host, target.port).await?
-        };
-        addresses.sort_unstable();
-        addresses.dedup();
-        if addresses.is_empty() {
-            return Err(ProviderHttpError::NoAddresses);
-        }
-        if !allow_private_network
-            && let Some(address) = addresses.iter().find(|address| is_non_public_ip(address.ip()))
-        {
-            return Err(ProviderHttpError::NonPublicAddress(address.ip()));
-        }
-
-        let client = if target.host.parse::<IpAddr>().is_ok() {
-            self.literal_client.clone()
-        } else {
-            self.client_factory.build(self.config, Some((&target.host, &addresses)))?
-        };
-        let client = self.insert_or_use_cached(key, client, addresses).await;
-        Ok(PreparedProviderTarget { client, origin: target.origin })
     }
 
-    async fn cached_client(&self, key: &ProviderHttpCacheKey) -> Option<Client> {
-        let now = Instant::now();
-        let mut cache = self.cache.lock().await;
-        cache.retain(|entry| entry.expires_at > now);
-        let position = cache.iter().position(|entry| &entry.key == key)?;
-        let entry = cache.remove(position)?;
-        let client = entry.client.clone();
-        cache.push_back(entry);
-        drop(cache);
-        Some(client)
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, VecDeque<CacheEntry>> {
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    async fn insert_or_use_cached(
+    fn prepare_future(
         &self,
-        key: ProviderHttpCacheKey,
-        client: Client,
-        addresses: Vec<SocketAddr>,
-    ) -> Client {
-        let now = Instant::now();
-        let mut cache = self.cache.lock().await;
-        cache.retain(|entry| entry.expires_at > now);
-        if let Some(position) = cache.iter().position(|entry| entry.key == key)
-            && let Some(entry) = cache.remove(position)
-        {
-            let cached = entry.client.clone();
-            cache.push_back(entry);
-            return cached;
-        }
-        while cache.len() >= self.config.cache_capacity {
-            cache.pop_front();
-        }
-        cache.push_back(CachedProviderClient {
-            key,
-            client: client.clone(),
-            _addresses: addresses,
-            expires_at: now + self.config.cache_ttl,
-        });
-        client
+        target: &ValidatedProviderTarget,
+        allow_private_network: bool,
+    ) -> PrepareFuture {
+        let host = target.host.clone();
+        let port = target.port;
+        let config = self.config;
+        let resolver = Arc::clone(&self.resolver);
+        let client_factory = Arc::clone(&self.client_factory);
+        let literal_client = self.literal_client.clone();
+        Box::pin(async move {
+            let mut addresses = if let Ok(ip) = host.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, port)]
+            } else {
+                resolver.resolve(&host, port).await?
+            };
+            addresses.sort_unstable();
+            addresses.dedup();
+            if addresses.is_empty() {
+                return Err(ProviderHttpError::NoAddresses);
+            }
+            if !allow_private_network
+                && let Some(address) =
+                    addresses.iter().find(|address| is_non_public_ip(address.ip()))
+            {
+                return Err(ProviderHttpError::NonPublicAddress(address.ip()));
+            }
+            let client = if host.parse::<IpAddr>().is_ok() {
+                literal_client
+            } else {
+                client_factory.build(config, Some((&host, &addresses)))?
+            };
+            Ok(PreparedClient { client, expires_at: Instant::now() + config.cache_ttl })
+        })
     }
+
+    fn acquire_preparation(
+        &self,
+        key: &ProviderHttpCacheKey,
+        target: &ValidatedProviderTarget,
+        allow_private_network: bool,
+    ) -> PrepareAccess {
+        let now = Instant::now();
+        let mut cache = self.lock_cache();
+        prune_cache(&mut cache, now);
+        if let Some(position) = cache.iter().position(|entry| &entry.key == key) {
+            match &cache[position].state {
+                CacheEntryState::Ready(prepared) => {
+                    let prepared = prepared.clone();
+                    if let Some(entry) = cache.remove(position) {
+                        cache.push_back(entry);
+                    }
+                    return PrepareAccess::Ready(prepared);
+                }
+                CacheEntryState::Pending(weak) => {
+                    if let Some(shared) = weak.upgrade() {
+                        return PrepareAccess::Shared(shared);
+                    }
+                    cache.remove(position);
+                }
+            }
+        }
+        let shared = self.prepare_future(target, allow_private_network).shared();
+        let weak = shared.downgrade();
+        if let Some(weak) = weak
+            && (cache.len() < self.config.cache_capacity || evict_one_ready(&mut cache))
+        {
+            cache.push_back(CacheEntry { key: key.clone(), state: CacheEntryState::Pending(weak) });
+        }
+        PrepareAccess::Shared(shared)
+    }
+
+    fn finish_preparation(
+        &self,
+        key: &ProviderHttpCacheKey,
+        identity: &SharedPrepare,
+        outcome: &Result<PreparedClient, ProviderHttpError>,
+    ) {
+        let now = Instant::now();
+        let mut cache = self.lock_cache();
+        prune_cache(&mut cache, now);
+        let Some(position) = cache.iter().position(|entry| {
+            entry.key == *key
+                && match &entry.state {
+                    CacheEntryState::Pending(weak) => {
+                        weak.upgrade().is_some_and(|shared| shared.ptr_eq(identity))
+                    }
+                    CacheEntryState::Ready(_) => false,
+                }
+        }) else {
+            return;
+        };
+        cache.remove(position);
+        if let Ok(prepared) = outcome
+            && prepared.expires_at > now
+        {
+            cache.push_back(CacheEntry {
+                key: key.clone(),
+                state: CacheEntryState::Ready(prepared.clone()),
+            });
+        }
+    }
+}
+
+fn prune_cache(cache: &mut VecDeque<CacheEntry>, now: Instant) {
+    cache.retain(|entry| match &entry.state {
+        CacheEntryState::Ready(prepared) => prepared.expires_at > now,
+        CacheEntryState::Pending(weak) => weak.upgrade().is_some(),
+    });
+}
+
+fn evict_one_ready(cache: &mut VecDeque<CacheEntry>) -> bool {
+    let Some(position) =
+        cache.iter().position(|entry| matches!(&entry.state, CacheEntryState::Ready(_)))
+    else {
+        return false;
+    };
+    cache.remove(position);
+    true
 }
 
 struct ValidatedProviderTarget {
@@ -448,14 +543,12 @@ pub const PROVIDER_REQUEST_BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Who authorized one physical provider send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderDispatchAuthority {
-    /// A resolved runtime binding. The only authority for ordinary traffic.
+    /// Only a resolved runtime binding may spend under a required financial scope.
     RuntimeBinding,
     /// The authorized account-creation credential validation, which runs before
     /// any binding or account row exists. Refused under a required incident scope.
     AccountValidation,
-    /// Ordinary-mode vision. The incident envelope is text-only, so this is
-    /// never valid under a configured incident scope; it exists so vision keeps
-    /// working in a runtime with no incident scope and still uses the one path.
+    /// Image descriptions requested by `read_document` in ordinary mode only.
     OrdinaryVision,
 }
 
@@ -535,15 +628,11 @@ pub(crate) fn current_dispatch_caller() -> DispatchCaller {
 /// included in a provider body, a log line or an embedding profile key.
 #[derive(Clone)]
 pub struct ProviderDispatchContext {
-    authority: ProviderDispatchAuthority,
+    binding: DispatchAuthority,
     surface: ProviderSurface,
-    provider_kind: String,
-    provider_catalog_id: Uuid,
-    account_id: Option<Uuid>,
-    model_name: String,
-    base_url: String,
     auth: Option<AttestedCredential>,
     caller: DispatchCaller,
+    pub(crate) agent_images: Vec<(Uuid, Uuid)>,
 }
 
 /// The exact credential header a resolved binding attaches, reduced to its
@@ -558,10 +647,10 @@ impl std::fmt::Debug for ProviderDispatchContext {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProviderDispatchContext")
-            .field("authority", &self.authority)
+            .field("authority", &self.authority())
             .field("surface", &self.surface)
-            .field("provider_kind", &self.provider_kind)
-            .field("model_name", &self.model_name)
+            .field("provider_kind", &self.provider_kind())
+            .field("model_name", &self.model_name())
             .finish_non_exhaustive()
     }
 }
@@ -572,7 +661,7 @@ impl std::fmt::Debug for ProviderDispatchContext {
 /// ResolvedRuntimeBinding`]; provider callers receive it and cannot fabricate it
 /// from request labels because the constructor is crate-visible and the fields
 /// are private.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchAuthority {
     kind: ProviderDispatchAuthority,
     provider_kind: String,
@@ -585,8 +674,7 @@ pub struct DispatchAuthority {
 
 /// The route and credential identity a [`DispatchAuthority`] is issued for.
 ///
-/// Grouped so the three authority constructors share one digest rule without a
-/// positional argument list that grows with every identity field.
+/// Both authority constructors use the same credential digest.
 struct DispatchIdentity {
     provider_kind: String,
     provider_catalog_id: Uuid,
@@ -665,25 +753,10 @@ impl DispatchAuthority {
         )
     }
 
-    /// Ordinary-mode vision authority. Never valid under a configured incident
-    /// scope, because the incident envelope is text-only.
-    pub(crate) fn ordinary_vision(
-        provider_kind: impl Into<String>,
-        model_name: impl Into<String>,
-        base_url: impl Into<String>,
-        credential: Option<&str>,
-    ) -> Self {
-        Self::new(
-            ProviderDispatchAuthority::OrdinaryVision,
-            DispatchIdentity::new(
-                provider_kind,
-                Uuid::nil(),
-                None,
-                model_name,
-                base_url,
-                credential,
-            ),
-        )
+    /// Restrict the resolved binding without changing the identity used for billing.
+    #[must_use]
+    pub(crate) fn into_ordinary_vision(self) -> Self {
+        Self { kind: ProviderDispatchAuthority::OrdinaryVision, ..self }
     }
 
     fn new(kind: ProviderDispatchAuthority, identity: DispatchIdentity) -> Self {
@@ -741,13 +814,8 @@ impl DispatchAuthority {
         auth_header: Option<(HeaderName, String)>,
     ) -> ProviderDispatchContext {
         ProviderDispatchContext {
-            authority: self.kind,
+            binding: self.clone(),
             surface,
-            provider_kind: self.provider_kind.clone(),
-            provider_catalog_id: self.provider_catalog_id,
-            account_id: self.account_id,
-            model_name: self.model_name.clone(),
-            base_url: self.base_url.clone(),
             auth: auth_header.map(|(header, value)| AttestedCredential {
                 header,
                 value_digest: credential_digest(&value),
@@ -756,6 +824,7 @@ impl DispatchAuthority {
             // request label: the authoritative value is the request scope's
             // validated caller.
             caller: current_dispatch_caller(),
+            agent_images: Vec::new(),
         }
     }
 }
@@ -773,9 +842,13 @@ pub(crate) fn credential_fingerprint(value: &str) -> [u8; 32] {
 }
 
 impl ProviderDispatchContext {
+    pub(crate) fn matches_binding(&self, binding: &DispatchAuthority) -> bool {
+        self.surface == ProviderSurface::Chat && self.binding == *binding
+    }
+
     #[must_use]
     pub fn authority(&self) -> ProviderDispatchAuthority {
-        self.authority
+        self.binding.kind()
     }
 
     #[must_use]
@@ -785,22 +858,22 @@ impl ProviderDispatchContext {
 
     #[must_use]
     pub fn provider_kind(&self) -> &str {
-        &self.provider_kind
+        self.binding.provider_kind()
     }
 
     #[must_use]
     pub fn provider_catalog_id(&self) -> Uuid {
-        self.provider_catalog_id
+        self.binding.provider_catalog_id()
     }
 
     #[must_use]
     pub fn account_id(&self) -> Option<Uuid> {
-        self.account_id
+        self.binding.account_id()
     }
 
     #[must_use]
     pub fn model_name(&self) -> &str {
-        &self.model_name
+        self.binding.model_name()
     }
 
     /// The natively authenticated caller this attempt is dispatched for.
@@ -813,7 +886,7 @@ impl ProviderDispatchContext {
     /// issued for. A caller cannot redirect an attested binding elsewhere.
     #[must_use]
     pub fn authorizes_route(&self, endpoint: &Url) -> bool {
-        let Ok(base) = Url::parse(&self.base_url) else {
+        let Ok(base) = Url::parse(self.binding.base_url()) else {
             return false;
         };
         endpoint.scheme() == base.scheme()
@@ -886,9 +959,16 @@ pub struct ProviderDispatchPermit {
 /// usage, which the cost coverage reports as unresolved rather than free.
 pub struct ProviderSendPermit {
     provider_call_id: Uuid,
-    terminator: Option<ProviderSendTerminator>,
+    terminator: ProviderSendTerminator,
+    handoff: Option<ProviderHandoff>,
     armed: bool,
 }
+
+/// Acquires read locks only when the transport is ready to take the request.
+pub(crate) type ProviderHandoff = futures::future::BoxFuture<
+    'static,
+    Result<sqlx::Transaction<'static, sqlx::Postgres>, ProviderDispatchRefusal>,
+>;
 
 /// Terminalizes a send row from a context that has no application state, such
 /// as a dropped transport future. It must never fabricate usage.
@@ -896,8 +976,12 @@ pub type ProviderSendTerminator = Arc<dyn Fn(Uuid, &'static str) + Send + Sync>;
 
 impl ProviderSendPermit {
     #[must_use]
-    pub fn new(provider_call_id: Uuid, terminator: Option<ProviderSendTerminator>) -> Self {
-        Self { provider_call_id, terminator, armed: true }
+    pub(crate) fn new(
+        provider_call_id: Uuid,
+        terminator: ProviderSendTerminator,
+        handoff: Option<ProviderHandoff>,
+    ) -> Self {
+        Self { provider_call_id, terminator, handoff, armed: true }
     }
 
     #[must_use]
@@ -910,9 +994,7 @@ impl ProviderSendPermit {
             return;
         }
         self.armed = false;
-        if let Some(terminator) = &self.terminator {
-            terminator(self.provider_call_id, call_state);
-        }
+        (self.terminator)(self.provider_call_id, call_state);
         provider_send::finish_current_send_row(self.provider_call_id);
     }
 
@@ -1113,21 +1195,48 @@ fn inspect_request_body(
     Ok(value)
 }
 
-/// Sends a prepared provider request under the canonical provider HTTP span.
-///
-/// This is the shared dispatch path for the provider integration requests that
-/// call it — the LLM gateway's chat, embedding and tool-use requests and the
-/// SystemOne decision request — so their tracing attributes
-/// (`provider.http.request`, `provider.operation`,
-/// `http.response.status_code`, trace-context injection) cannot drift apart.
-/// The caller supplies `method`, so a non-POST caller is labelled with its real
-/// HTTP method instead of a hardcoded one. Callers keep their own error mapping;
-/// this function returns the raw transport result.
-///
-/// It is not the only provider HTTP path: the AI-catalog credential-validation
-/// model-list probe dispatches its own `GET` directly, because it maps failures
-/// to credential-validation outcomes rather than provider call errors, so it
-/// deliberately does not route here.
+async fn execute_provider_request(
+    client: Client,
+    mut request: reqwest::Request,
+    handoff: Option<ProviderHandoff>,
+) -> Result<reqwest::Response, ProviderDispatchError> {
+    use http_body_util::BodyExt as _;
+    use tokio::sync::oneshot;
+
+    let Some(lock) = handoff else {
+        return Ok(client.execute(request).await?);
+    };
+    // Hyper asks for the first body frame on a connected transport, after DNS
+    // and TLS. Yield the exact inspected bytes under the read locks; do not hold
+    // them while connecting or waiting for the response.
+    let body = request.body_mut().take().ok_or(ProviderDispatchRefusal::UninspectableBody)?;
+    let bytes = body.collect().await?.to_bytes();
+    request.headers_mut().insert(reqwest::header::CONTENT_LENGTH, bytes.len().into());
+    let (report, mut status) = oneshot::channel();
+    *request.body_mut() = Some(reqwest::Body::wrap_stream(futures::stream::once(async move {
+        let _guard = match lock.await {
+            Ok(guard) => guard,
+            Err(refusal) => {
+                let _ = report.send(Err(refusal.clone()));
+                return Err(refusal);
+            }
+        };
+        // A cancelled or already answered request must not release its body.
+        report.send(Ok(())).map_err(|_| ProviderDispatchRefusal::Attribution)?;
+        Ok(bytes)
+    })));
+    let response = client.execute(request).await;
+    status.close();
+    match status.try_recv() {
+        Ok(Err(refusal)) => Err(refusal.into()),
+        Err(_) if response.as_ref().is_ok_and(|r| r.status().is_success()) => {
+            Err(ProviderDispatchRefusal::Attribution.into())
+        }
+        _ => Ok(response?),
+    }
+}
+
+/// Admits and traces one physical POST. Only the accepted reply can report usage.
 pub async fn send_provider_http_request(
     request: RequestBuilder,
     context: &ProviderDispatchContext,
@@ -1143,18 +1252,29 @@ pub async fn send_provider_http_request(
     if !context.authorizes_credential(&request) {
         return Err(ProviderDispatchRefusal::CredentialMismatch.into());
     }
-    let body = inspect_request_body(&request)?;
-    let evidence =
-        DispatchRequestEvidence { method: request.method(), url: request.url(), body: &body };
     // The admission owner creates the durable send row and debits the counter in
     // one transaction before the first byte leaves, and the permit owns that row
     // for the rest of the transport.
-    let mut permit = admission.admit(context, &evidence).await?;
-    if let Err(refusal) =
-        crate::services::query::provider_billing::authorize_portal_count_dispatch().await
-    {
-        permit.fail_send();
-        return Err(refusal.into());
+    let mut permit = {
+        let body = inspect_request_body(&request)?;
+        let evidence =
+            DispatchRequestEvidence { method: request.method(), url: request.url(), body: &body };
+        admission.admit(context, &evidence).await?
+    };
+    let authorize = crate::services::query::provider_billing::authorize_portal_dispatch(context);
+    match authorize.await {
+        Ok(Some(handoff)) => {
+            let Some(send) = permit.send.as_mut().filter(|send| send.handoff.is_none()) else {
+                permit.fail_send();
+                return Err(ProviderDispatchRefusal::Attribution.into());
+            };
+            send.handoff = Some(handoff);
+        }
+        Ok(None) => {}
+        Err(refusal) => {
+            permit.fail_send();
+            return Err(refusal.into());
+        }
     }
 
     let server_address = request.url().host_str().unwrap_or("unknown").to_owned();
@@ -1171,8 +1291,10 @@ pub async fn send_provider_http_request(
         "provider.call.id" = provider_call_id,
         "http.response.status_code" = tracing::field::Empty,
     );
+    let handoff = permit.send.as_mut().and_then(|send| send.handoff.take());
     let started = std::time::Instant::now();
-    let response = async move { client.execute(request).await }.instrument(span.clone()).await;
+    let response =
+        execute_provider_request(client, request, handoff).instrument(span.clone()).await;
     let outcome = if response.is_ok() { "ok" } else { "error" };
     crate::observability::metrics::record_provider_http_duration(
         context.provider_kind(),
@@ -1189,7 +1311,7 @@ pub async fn send_provider_http_request(
             // No reply reached the caller, so this physical attempt carries no
             // usage and must be terminal before any retry starts.
             permit.fail_send();
-            Err(error.into())
+            Err(error)
         }
     }
 }
@@ -1254,6 +1376,87 @@ mod tests {
         }
     }
 
+    struct ControlledResolver {
+        calls: AtomicUsize,
+        release: tokio::sync::Notify,
+        error: Option<ProviderHttpError>,
+    }
+
+    impl ControlledResolver {
+        fn new(error: Option<ProviderHttpError>) -> Self {
+            Self { calls: AtomicUsize::new(0), release: tokio::sync::Notify::new(), error }
+        }
+    }
+
+    #[async_trait]
+    impl ProviderHostResolver for ControlledResolver {
+        async fn resolve(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<Vec<SocketAddr>, ProviderHttpError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.release.notified().await;
+            match &self.error {
+                Some(error) => Err(error.clone()),
+                None => Ok(public_addresses()),
+            }
+        }
+    }
+
+    struct TimeoutResolver {
+        calls: AtomicUsize,
+        timeout: Duration,
+    }
+
+    #[async_trait]
+    impl ProviderHostResolver for TimeoutResolver {
+        async fn resolve(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<Vec<SocketAddr>, ProviderHttpError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match tokio::time::timeout(self.timeout, std::future::pending::<Vec<SocketAddr>>())
+                .await
+            {
+                Ok(addresses) => Ok(addresses),
+                Err(_) => Err(ProviderHttpError::ResolveTimedOut),
+            }
+        }
+    }
+
+    fn public_addresses() -> Vec<SocketAddr> {
+        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443)]
+    }
+
+    fn test_endpoint(host: &str) -> Url {
+        Url::parse(&format!("https://{host}/v1/models")).expect("test URL")
+    }
+
+    fn test_transport(
+        resolver: Arc<dyn ProviderHostResolver>,
+        config: ProviderHttpTransportConfig,
+    ) -> ProviderHttpTransport {
+        ProviderHttpTransport::try_new_with_dependencies(
+            config,
+            resolver,
+            Arc::new(super::SystemProviderHttpClientFactory),
+        )
+        .expect("transport config should build")
+    }
+
+    fn ready_entry_expiry(transport: &ProviderHttpTransport) -> Instant {
+        transport
+            .lock_cache()
+            .iter()
+            .find_map(|entry| match &entry.state {
+                CacheEntryState::Ready(prepared) => Some(prepared.expires_at),
+                CacheEntryState::Pending(_) => None,
+            })
+            .expect("ready cache entry")
+    }
+
     #[test]
     fn client_build_failure_is_typed_and_never_falls_back() {
         let resolver =
@@ -1274,13 +1477,8 @@ mod tests {
             calls: AtomicUsize::new(0),
             addresses: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)],
         });
-        let transport = ProviderHttpTransport::try_new_with_dependencies(
-            test_config(),
-            resolver,
-            Arc::new(super::SystemProviderHttpClientFactory),
-        )
-        .expect("transport config should build");
-        let endpoint = Url::parse("https://provider.example/v1/models").expect("test URL");
+        let transport = test_transport(resolver, test_config());
+        let endpoint = test_endpoint("provider.example");
 
         let error = transport
             .prepare(&endpoint, false)
@@ -1291,6 +1489,202 @@ mod tests {
             error,
             ProviderHttpError::NonPublicAddress(address) if address.is_loopback()
         ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_prepare_of_same_key_shares_one_resolution() {
+        let resolver = Arc::new(ControlledResolver::new(None));
+        let transport = test_transport(resolver.clone(), test_config());
+        let endpoint = test_endpoint("provider.example");
+        let mut first = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let mut second = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+
+        resolver.release.notify_waiters();
+        assert!(matches!(futures::poll!(first.as_mut()), std::task::Poll::Ready(Ok(_))));
+        assert!(matches!(futures::poll!(second.as_mut()), std::task::Poll::Ready(Ok(_))));
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn different_pending_keys_are_independent_and_bounded() {
+        let resolver = Arc::new(ControlledResolver::new(None));
+        let mut config = test_config();
+        config.cache_capacity = 2;
+        let transport = test_transport(resolver.clone(), config);
+        let a = test_endpoint("a.example");
+        let b = test_endpoint("b.example");
+        let c = test_endpoint("c.example");
+        let mut first = Box::pin(transport.prepare(&a, true));
+        let mut second = Box::pin(transport.prepare(&b, true));
+        let mut third = Box::pin(transport.prepare(&c, true));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(transport.lock_cache().len(), 2);
+
+        resolver.release.notify_waiters();
+        assert!(matches!(futures::poll!(first.as_mut()), std::task::Poll::Ready(Ok(_))));
+        assert!(matches!(futures::poll!(second.as_mut()), std::task::Poll::Ready(Ok(_))));
+        assert!(matches!(futures::poll!(third.as_mut()), std::task::Poll::Ready(Ok(_))));
+        assert!(transport.lock_cache().len() <= 2);
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn failure_is_shared_and_not_cached() {
+        let resolver = Arc::new(ControlledResolver::new(Some(ProviderHttpError::ResolveTimedOut)));
+        let transport = test_transport(resolver.clone(), test_config());
+        let endpoint = test_endpoint("provider.example");
+        let mut first = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let mut second = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+
+        resolver.release.notify_waiters();
+        assert!(matches!(
+            futures::poll!(first.as_mut()),
+            std::task::Poll::Ready(Err(ProviderHttpError::ResolveTimedOut))
+        ));
+        assert!(matches!(
+            futures::poll!(second.as_mut()),
+            std::task::Poll::Ready(Err(ProviderHttpError::ResolveTimedOut))
+        ));
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+        assert!(transport.lock_cache().is_empty());
+
+        let mut retry = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(retry.as_mut()).is_pending());
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+        resolver.release.notify_waiters();
+        assert!(matches!(
+            futures::poll!(retry.as_mut()),
+            std::task::Poll::Ready(Err(ProviderHttpError::ResolveTimedOut))
+        ));
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remaining_waiter_continues_original_resolution_and_timeout() {
+        let resolver = Arc::new(TimeoutResolver {
+            calls: AtomicUsize::new(0),
+            timeout: Duration::from_secs(5),
+        });
+        let transport = test_transport(resolver.clone(), test_config());
+        let endpoint = test_endpoint("provider.example");
+        let mut first = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let mut waiter = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+
+        drop(first);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            futures::poll!(waiter.as_mut()),
+            std::task::Poll::Ready(Err(ProviderHttpError::ResolveTimedOut))
+        ));
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiter_deadline_does_not_restart_shared_resolution() {
+        let resolver = Arc::new(ControlledResolver::new(None));
+        let transport = test_transport(resolver.clone(), test_config());
+        let endpoint = test_endpoint("provider.example");
+        let mut first = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+
+        let timed_out =
+            tokio::time::timeout(Duration::from_secs(5), transport.prepare(&endpoint, true)).await;
+        assert!(timed_out.is_err());
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+        resolver.release.notify_waiters();
+        assert!(matches!(futures::poll!(first.as_mut()), std::task::Poll::Ready(Ok(_))));
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn abandoned_preparation_is_dropped_and_retried() {
+        let resolver = Arc::new(ControlledResolver::new(None));
+        let transport = test_transport(resolver.clone(), test_config());
+        let endpoint = test_endpoint("provider.example");
+        let mut abandoned = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(abandoned.as_mut()).is_pending());
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+        drop(abandoned);
+        assert!(transport.lock_cache().iter().all(|entry| match &entry.state {
+            CacheEntryState::Pending(weak) => weak.upgrade().is_none(),
+            CacheEntryState::Ready(_) => false,
+        }));
+
+        let mut retried = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(retried.as_mut()).is_pending());
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+        resolver.release.notify_waiters();
+        assert!(matches!(futures::poll!(retried.as_mut()), std::task::Poll::Ready(Ok(_))));
+    }
+
+    #[tokio::test]
+    async fn expired_ready_entry_is_removed() {
+        let resolver =
+            Arc::new(StaticResolver { calls: AtomicUsize::new(0), addresses: public_addresses() });
+        let transport = test_transport(resolver.clone(), test_config());
+        let endpoint = test_endpoint("provider.example");
+        let mut first = Box::pin(transport.prepare(&endpoint, true));
+        assert!(matches!(futures::poll!(first.as_mut()), std::task::Poll::Ready(Ok(_))));
+        let mut second = Box::pin(transport.prepare(&endpoint, true));
+        assert!(matches!(futures::poll!(second.as_mut()), std::task::Poll::Ready(Ok(_))));
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+
+        {
+            let mut cache = transport.lock_cache();
+            let entry = cache
+                .iter_mut()
+                .find(|entry| matches!(&entry.state, CacheEntryState::Ready(_)))
+                .expect("ready cache entry");
+            if let CacheEntryState::Ready(prepared) = &mut entry.state {
+                prepared.expires_at = Instant::now() - Duration::from_secs(1);
+            }
+        }
+        let mut third = Box::pin(transport.prepare(&endpoint, true));
+        assert!(matches!(futures::poll!(third.as_mut()), std::task::Poll::Ready(Ok(_))));
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(transport.lock_cache().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delayed_waiter_does_not_reset_cached_expiry() {
+        let resolver = Arc::new(ControlledResolver::new(None));
+        let transport = test_transport(resolver.clone(), test_config());
+        let endpoint = test_endpoint("provider.example");
+        let mut first = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let mut second = Box::pin(transport.prepare(&endpoint, true));
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        resolver.release.notify_waiters();
+        assert!(matches!(futures::poll!(first.as_mut()), std::task::Poll::Ready(Ok(_))));
+
+        let sentinel = Instant::now() + Duration::from_secs(120);
+        {
+            let mut cache = transport.lock_cache();
+            let entry = cache
+                .iter_mut()
+                .find(|entry| matches!(&entry.state, CacheEntryState::Ready(_)))
+                .expect("ready cache entry");
+            if let CacheEntryState::Ready(prepared) = &mut entry.state {
+                prepared.expires_at = sentinel;
+            }
+        }
+        assert!(matches!(futures::poll!(second.as_mut()), std::task::Poll::Ready(Ok(_))));
+        assert_eq!(ready_entry_expiry(&transport), sentinel);
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1466,6 +1860,24 @@ mod dispatch_attestation_tests {
             ProviderSurface::Chat,
             Some((HeaderName::from_static("authorization"), format!("Bearer {key}"))),
         )
+    }
+
+    #[tokio::test]
+    async fn an_image_cannot_leave_a_detached_turn_or_follow_a_changed_binding() {
+        use crate::services::query::provider_billing::authorize_portal_dispatch;
+
+        let mut dispatch = context("key-a");
+        assert!(matches!(authorize_portal_dispatch(&dispatch).await, Ok(None)));
+        dispatch.agent_images.push((Uuid::now_v7(), Uuid::now_v7()));
+        assert!(matches!(
+            authorize_portal_dispatch(&dispatch).await,
+            Err(ProviderDispatchRefusal::Caller)
+        ));
+        assert!(dispatch.matches_binding(&context("key-a").binding));
+        assert!(!dispatch.matches_binding(&context("key-b").binding));
+        let mut replacement = dispatch.binding.clone();
+        replacement.account_id = Some(Uuid::now_v7());
+        assert!(!dispatch.matches_binding(&replacement));
     }
 
     fn built(url: &str, key: &str, body: serde_json::Value) -> reqwest::Request {

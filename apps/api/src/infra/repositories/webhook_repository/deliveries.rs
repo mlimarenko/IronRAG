@@ -10,34 +10,11 @@ pub async fn force_abandon_draining_webhook_deliveries(
     postgres: &PgPool,
     subscription_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
-    let mut transaction = postgres.begin().await?;
-    let draining = sqlx::query_scalar::<_, Uuid>(
-        "select id
-         from webhook_subscription
-         where id = $1
-           and active = false
-           and delete_requested_at is not null
-         for update",
-    )
-    .bind(subscription_id)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    if draining.is_none() {
-        transaction.rollback().await?;
+    let Some((mut transaction, job_ids)) =
+        lock_subscription_queue(postgres, subscription_id, None, true).await?
+    else {
         return Ok(0);
-    }
-
-    let job_ids = sqlx::query_scalar::<_, Uuid>(
-        "select job.id
-         from ingest_job job
-         join webhook_delivery_attempt delivery on delivery.job_id = job.id
-         where delivery.subscription_id = $1
-         order by job.id
-         for update of job",
-    )
-    .bind(subscription_id)
-    .fetch_all(&mut *transaction)
-    .await?;
+    };
     let delivery_ids = sqlx::query_scalar::<_, Uuid>(
         "select id
          from webhook_delivery_attempt

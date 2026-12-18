@@ -108,26 +108,21 @@ impl PgDocumentStore {
             row.preparation_state == "preparing",
             "ingest structured replacement must enter the non-readable preparing state"
         );
-        let mut transaction = self
-            .pool
-            .begin()
-            .await
-            .context("failed to start fenced structured artifact replacement")?;
-        if !lock_ingest_revision_write_authority(&mut transaction, authority).await? {
-            transaction
-                .commit()
-                .await
-                .context("failed to finish preserved stale structured artifact replacement")?;
-            return Ok(IngestAttemptMutationOutcome::AuthorityLost);
+        while let Some((mut write, scope)) = begin_artifact_write(&self.pool, authority).await? {
+            let revision = replace_structured_revision_artifact_in_transaction(
+                &mut write.transaction,
+                scope,
+                row,
+                blocks,
+            )
+            .await?;
+            if let Some(outcome) =
+                write.publish(row.document_id, revision, PreparationChange::BlocksOrFacts).await?
+            {
+                return Ok(outcome);
+            }
         }
-        let persisted_revision =
-            replace_structured_revision_artifact_in_transaction(&mut transaction, row, blocks)
-                .await?;
-        transaction
-            .commit()
-            .await
-            .context("failed to commit fenced structured artifact replacement")?;
-        Ok(IngestAttemptMutationOutcome::Applied(persisted_revision))
+        Ok(IngestAttemptMutationOutcome::AuthorityLost)
     }
     pub(super) async fn replace_structured_revision_artifact_impl(
         &self,
@@ -139,9 +134,15 @@ impl PgDocumentStore {
             .begin()
             .await
             .context("failed to start structured revision artifact replacement")?;
-        let persisted_revision =
-            replace_structured_revision_artifact_in_transaction(&mut transaction, row, blocks)
-                .await?;
+        let scope =
+            lock_artifact_scope(&mut transaction, row.revision_id, ArtifactLock::Wait).await?;
+        let persisted_revision = replace_structured_revision_artifact_in_transaction(
+            &mut transaction,
+            scope,
+            row,
+            blocks,
+        )
+        .await?;
         transaction
             .commit()
             .await
@@ -389,8 +390,9 @@ impl PgDocumentStore {
     ) -> anyhow::Result<Vec<KnowledgeTechnicalFactRow>> {
         let mut transaction =
             self.pool.begin().await.context("failed to start technical fact replacement")?;
+        let scope = lock_artifact_scope(&mut transaction, revision_id, ArtifactLock::Wait).await?;
         let inserted =
-            replace_technical_facts_in_transaction(&mut transaction, revision_id, rows).await?;
+            replace_technical_facts_in_transaction(&mut transaction, scope, rows).await?;
         transaction.commit().await.context("failed to commit technical fact replacement")?;
         Ok(inserted)
     }

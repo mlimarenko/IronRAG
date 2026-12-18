@@ -1,25 +1,9 @@
-//! Compensating guard for a revision-source blob written before admission
-//! commits (IRG-203 SITE-6).
+//! A staged file and its revision share a transaction. The writer holds a
+//! shared library lock against snapshots and an exclusive lock on the object
+//! until commit. A dropped future leaves cleanup armed, even during commit.
 //!
-//! The inline and reprocess paths write the deterministic, checksum-derived
-//! object *before* the admission transaction commits a `content_revision` row
-//! that references it. When the caller future is dropped — a client disconnect,
-//! a proxy abandoning the request, a runtime shutdown — the blob is left with
-//! no referencing revision and nothing deletes it. This guard is armed *before*
-//! the blob write and disarmed only once admission commits; a drop while still
-//! armed best-effort reclaims the orphan.
-//!
-//! Safety against deleting a shared key: the key is derived from the content
-//! checksum, so two concurrent admissions of identical bytes share it. The
-//! guard therefore carries the per-library content storage advisory lock
-//! (`content.library.storage:<library>`) from before the write until admission
-//! commits. Reclamation takes the *same* lock before deciding, so it cannot run
-//! between a concurrent admission's blob write and that admission's commit:
-//! either the reclaimer holds the lock first (the competitor's write happens
-//! after the delete and recreates the object), or the competitor committed
-//! first (the reference check sees the committed row and the object is kept).
-//! A check error is treated as "assume referenced": the object is never deleted
-//! on uncertainty.
+//! Cleanup takes the same locks before checking committed references. If the
+//! check fails, the file stays in storage.
 
 use std::sync::Arc;
 
@@ -32,7 +16,8 @@ use super::super::mutation::map_admission_database_error;
 use crate::{
     app::state::AppState,
     infra::repositories::{
-        admission_repository, content_mutation_repository, content_revision_repository,
+        content_mutation_repository::{self, SourceWrite},
+        content_revision_repository,
     },
     interfaces::http::router_support::ApiError,
     services::content::storage::ContentStorageService,
@@ -48,13 +33,7 @@ use crate::{
 pub(crate) trait StagedRevisionSourceReclaimer: Send + Sync + 'static {
     /// Reclaims `storage_key` only when no committed revision references it.
     ///
-    /// Production holds the per-library content storage advisory lock for the
-    /// whole decision: acquire the lock, probe [`storage_key_is_referenced`],
-    /// delete via [`ContentStorageService::delete_revision_source`] only when
-    /// unreferenced, then release the lock. Returns whether an object was
-    /// removed. Any error leaves the object in place (fail closed).
-    ///
-    /// [`storage_key_is_referenced`]: crate::infra::repositories::content_revision_repository::storage_key_is_referenced
+    /// Returns whether an object was removed.
     async fn reclaim_if_unreferenced(
         &self,
         workspace_id: Uuid,
@@ -63,7 +42,6 @@ pub(crate) trait StagedRevisionSourceReclaimer: Send + Sync + 'static {
     ) -> Result<bool, ApiError>;
 }
 
-/// Production reclaimer: library storage lock plus reference check plus delete.
 struct DatabaseStagedRevisionSourceReclaimer {
     postgres: PgPool,
     storage: ContentStorageService,
@@ -77,32 +55,25 @@ impl StagedRevisionSourceReclaimer for DatabaseStagedRevisionSourceReclaimer {
         library_id: Uuid,
         storage_key: &str,
     ) -> Result<bool, ApiError> {
-        // The advisory lock serializes this decision against every admission
-        // that writes and commits the same content-addressed key: an admission
-        // holds the lock from before its blob write until its commit, so once
-        // we hold the lock no such admission is between those two steps.
-        let storage_lock = content_mutation_repository::acquire_content_library_storage_lock(
+        let mut storage_lock = content_mutation_repository::begin_source_write(
             &self.postgres,
+            workspace_id,
             library_id,
+            storage_key,
+            SourceWrite::Worker,
         )
         .await
-        .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
+        .map_err(|error| ApiError::internal_with_log(error, "lock staged source"))?;
         let referenced =
-            content_revision_repository::storage_key_is_referenced(&self.postgres, storage_key)
+            content_revision_repository::storage_key_is_referenced(&mut storage_lock, storage_key)
                 .await
                 .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
-        if referenced {
-            storage_lock
-                .commit()
+        let deleted = !referenced
+            && self
+                .storage
+                .delete_revision_source(workspace_id, library_id, storage_key)
                 .await
                 .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
-            return Ok(false);
-        }
-        let deleted = self
-            .storage
-            .delete_revision_source(workspace_id, library_id, storage_key)
-            .await
-            .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
         storage_lock
             .commit()
             .await
@@ -111,13 +82,7 @@ impl StagedRevisionSourceReclaimer for DatabaseStagedRevisionSourceReclaimer {
     }
 }
 
-/// Owns a just-started revision-source write and reclaims it on abnormal drop.
-///
-/// Arm with the key and the per-library content storage lock *before* awaiting
-/// the blob write, disarm only after the admission transaction commits. While
-/// armed it holds the advisory lock so a concurrent reclaimer cannot delete the
-/// key mid-write; `disarm` releases the lock and a disarmed guard never touches
-/// storage.
+/// Arm before writing. Disarm only after a durable owner references the file.
 pub(crate) struct PersistedRevisionSourceGuard {
     reclaimer: Option<Arc<dyn StagedRevisionSourceReclaimer>>,
     workspace_id: Uuid,
@@ -135,14 +100,14 @@ impl PersistedRevisionSourceGuard {
         workspace_id: Uuid,
         library_id: Uuid,
         storage_key: String,
+        writer: SourceWrite,
     ) -> Result<Self, ApiError> {
-        let mut storage_lock =
-            admission_repository::begin_request_admission(&state.persistence.postgres)
-                .await
-                .map_err(map_admission_database_error)?;
-        content_mutation_repository::acquire_content_library_storage_lock_in_tx(
-            &mut storage_lock,
+        let storage_lock = content_mutation_repository::begin_source_write(
+            &state.persistence.postgres,
+            workspace_id,
             library_id,
+            &storage_key,
+            writer,
         )
         .await
         .map_err(map_admission_database_error)?;
@@ -177,13 +142,23 @@ impl PersistedRevisionSourceGuard {
         }
     }
 
-    /// Marks the blob as admitted: drop no longer reclaims it, and the
-    /// per-library storage lock is released.
+    pub(crate) fn take_transaction(
+        &mut self,
+        workspace_id: Uuid,
+        library_id: Uuid,
+        key: &str,
+    ) -> Result<Transaction<'static, Postgres>, ApiError> {
+        if workspace_id != self.workspace_id
+            || library_id != self.library_id
+            || key != self.storage_key
+        {
+            return Err(ApiError::Internal);
+        }
+        self.storage_lock.take().ok_or(ApiError::Internal)
+    }
+
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
-        // The transaction carries only the advisory lock and performs no
-        // writes, so dropping it rolls back and releases the lock without an
-        // await; this keeps `disarm` synchronous.
         drop(self.storage_lock.take());
     }
 }
@@ -222,7 +197,7 @@ impl Drop for PersistedRevisionSourceGuard {
             match reclaimer.reclaim_if_unreferenced(workspace_id, library_id, &storage_key).await {
                 Ok(true) => debug!(
                     %storage_key,
-                    "reclaimed orphaned staged revision source under the library storage lock",
+                    "reclaimed orphaned staged revision source",
                 ),
                 Ok(false) => debug!(
                     %storage_key,
@@ -234,7 +209,7 @@ impl Drop for PersistedRevisionSourceGuard {
                     warn!(
                         %storage_key,
                         %error,
-                        "could not verify staged revision source is unreferenced under the library storage lock; leaving the object in place",
+                        "could not reclaim staged revision source; leaving the object in place",
                     );
                 }
             }

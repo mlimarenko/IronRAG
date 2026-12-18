@@ -49,16 +49,13 @@ pub(crate) async fn verify_generated_answer(
 
 /// Whether the verifier flagged a hallucinated literal or an unsupported
 /// canonical evidence claim.
-fn verifier_warning_tripped(verification: &super::super::RuntimeAnswerVerification) -> bool {
-    has_verification_warning(verification, "unsupported_literal")
-        || has_verification_warning(verification, "unsupported_\u{63}anonical_claim")
-}
-
-fn has_verification_warning(
+pub(super) fn verifier_warning_tripped(
     verification: &super::super::RuntimeAnswerVerification,
-    code: &str,
 ) -> bool {
-    verification.warnings.iter().any(|warning| warning.code == code)
+    !verification.unsupported_literals.is_empty()
+        || verification.warnings.iter().any(|warning| {
+            matches!(warning.code.as_str(), "unsupported_literal" | "unsupported_canonical_claim")
+        })
 }
 
 /// Surfaces verification warnings as metadata; the grounded answer body is not
@@ -152,7 +149,7 @@ pub(super) fn append_exact_wording_warning(
     prompt_context: &str,
     verification: &mut super::super::RuntimeAnswerVerification,
 ) {
-    if has_verification_warning(verification, EXACT_WORDING_OMITTED) {
+    if verification.warnings.iter().any(|warning| warning.code == EXACT_WORDING_OMITTED) {
         return;
     }
     let missing = missing_exact_wording_statements(answer, prompt_context);
@@ -233,7 +230,9 @@ pub(crate) fn apply_enumeration_coverage_warning(
     evidence: &super::super::types::AuthoritativeAnswerEvidence,
     verification: &mut super::super::RuntimeAnswerVerification,
 ) {
-    if !matches!(query_ir.act, crate::domains::query_ir::QueryAct::Enumerate) {
+    // A concept list may illustrate an item with a setting. That does not
+    // make every other setting in the evidence part of the requested list.
+    if query_ir.act != QueryAct::Enumerate || query_ir.is_concept_enumeration() {
         return;
     }
     if verification.warnings.iter().any(|warning| warning.code == "enumeration_coverage_partial") {

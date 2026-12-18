@@ -201,6 +201,51 @@ fn missing_bundle_execution_id_does_not_panic_or_emit_dangling_references() {
 }
 
 #[test]
+fn map_chunk_references_preserves_ranked_bundle_values() {
+    let bundle_id = Uuid::now_v7();
+    let execution_id = Uuid::now_v7();
+    let chunk_id = Uuid::now_v7();
+    let bundle = KnowledgeContextBundleReferenceSetRow {
+        bundle: KnowledgeContextBundleRow {
+            bundle_id,
+            workspace_id: Uuid::now_v7(),
+            library_id: Uuid::now_v7(),
+            query_execution_id: Some(execution_id),
+            bundle_state: "ready".to_string(),
+            bundle_strategy: "hybrid".to_string(),
+            requested_mode: "mix".to_string(),
+            resolved_mode: "mix".to_string(),
+            selected_fact_ids: Vec::new(),
+            verification_state: "not_run".to_string(),
+            verification_warnings: json!([]),
+            freshness_snapshot: json!({}),
+            candidate_summary: json!({}),
+            assembly_diagnostics: json!({}),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        },
+        chunk_references: vec![KnowledgeBundleChunkReferenceRow {
+            bundle_id,
+            chunk_id,
+            rank: 3,
+            score: 0.75,
+            inclusion_reason: Some("synthetic".to_string()),
+            created_at: Utc::now(),
+        }],
+        entity_references: Vec::new(),
+        relation_references: Vec::new(),
+        evidence_references: Vec::new(),
+    };
+
+    let mapped = map_chunk_references(&bundle);
+    assert_eq!(mapped.len(), 1);
+    assert_eq!(mapped[0].chunk_id, chunk_id);
+    assert_eq!(mapped[0].rank, Some(3));
+    assert_eq!(mapped[0].score, Some(0.75));
+    assert!(mapped[0].source_access.is_none());
+}
+
+#[test]
 fn seed_chunk_refs_from_answer_context_uses_answer_chunks_as_authoritative_source() {
     let first_chunk_id = Uuid::now_v7();
     let second_chunk_id = Uuid::now_v7();

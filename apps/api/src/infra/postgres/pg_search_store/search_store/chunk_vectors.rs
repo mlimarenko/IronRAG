@@ -48,6 +48,22 @@ impl PgSearchStore {
             .await
     }
 
+    pub(super) async fn upsert_ingest_chunk_vectors_bulk_fenced_in_transaction_impl(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        rows: &[KnowledgeChunkVectorRow],
+        fence: &VectorWriteFence,
+        active_profile_source: &dyn ActiveEmbeddingProfileSource,
+    ) -> anyhow::Result<i64> {
+        self.upsert_chunk_vectors_bulk_fenced_in_transaction(
+            transaction,
+            rows,
+            fence,
+            active_profile_source,
+        )
+        .await
+    }
+
     pub(super) async fn prepare_chunk_vector_rebuild_lane_impl(
         &self,
         library_id: Uuid,
@@ -202,7 +218,7 @@ impl PgSearchStore {
         // accepted delete still succeeds, and the GC sweep stays the backstop.
         // A no-op in production builds.
         #[cfg(feature = "test-support")]
-        if crate::shared::cancellation::revision_chunk_vector_delete_fault::take(revision_id) {
+        if crate::shared::cancellation::IngestVectorFault::Delete.take(revision_id) {
             anyhow::bail!("injected destructive revision vector delete refusal");
         }
         delete_chunk_vectors_fenced(
@@ -296,6 +312,10 @@ impl PgSearchStore {
         vector_kind: &str,
         freshness_generation: i64,
     ) -> anyhow::Result<usize> {
+        #[cfg(feature = "test-support")]
+        if crate::shared::cancellation::IngestVectorFault::Count.take(revision_id) {
+            return Err(sqlx::Error::PoolTimedOut.into());
+        }
         let mut total = 0_i64;
         for relation_name in self.list_vector_relations(CHUNK_VECTOR_RELATION_PREFIX).await? {
             let relation = quote_identifier(&relation_name)?;

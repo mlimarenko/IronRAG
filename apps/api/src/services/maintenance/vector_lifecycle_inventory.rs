@@ -1,17 +1,4 @@
-//! Production collector for the vector-lifecycle `inventory.*` series.
-//!
-//! The bounded read-only probe lives in
-//! `infra::postgres::pg_search_store::vector_inventory`; this module maps its
-//! rows onto the contract's `InventorySnapshot` and adds the durable
-//! last-success timestamp the maintenance lease already owns. No new lifecycle
-//! state is derived here: the probe's categories and the lease's
-//! `last_completed_at` are the only inputs.
-//!
-//! One sample is global: a single read-only classification over every shared
-//! shard, with no per-library identity in the emitted series. Library isolation
-//! stays in operator SQL and structured logs.
-
-use chrono::{DateTime, Utc};
+//! Global vector inventory and the latest successful cleanup across libraries.
 use sqlx::PgPool;
 
 use crate::{
@@ -83,24 +70,17 @@ pub(crate) async fn sample_global_inventory(
     })
 }
 
-/// The durable last-success timestamp for the vector-lifecycle class, in unix
-/// seconds. It is the latest `last_completed_at` across every library scope of
-/// the class — the newest durable completion of ANY library, never a claim that
-/// the whole backlog is drained. A missing row or a NULL `last_completed_at`
-/// yields `None` rather than an invented `0`.
-async fn read_gc_last_success_unix_seconds(pool: &PgPool) -> anyhow::Result<Option<f64>> {
-    // The column is nullable and may have no non-NULL row, so the aggregate is
-    // decoded as `Option<DateTime>`.
-    let decoded: Option<DateTime<Utc>> = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "select max(last_completed_at)
+/// `last_completed_at` also advances on deferral, even before the first success.
+async fn read_gc_last_success_unix_seconds(pool: &PgPool) -> Result<Option<f64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select extract(epoch from max(last_success_at))::double precision
          from maintenance_job_run
          where class = $1
            and scope_kind = 'library'",
     )
     .bind(MaintenanceClass::GcSupersededVectors.as_str())
     .fetch_one(pool)
-    .await?;
-    Ok(decoded.map(|timestamp| timestamp.timestamp() as f64))
+    .await
 }
 
 fn unix_now_seconds() -> f64 {

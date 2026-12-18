@@ -533,6 +533,27 @@ async fn finish_preflight_override(
     .map(Some)
 }
 
+async fn bind_child_prompt(
+    request: &AnswerQueryRequest<'_>,
+    documents: Vec<(uuid::Uuid, Option<uuid::Uuid>)>,
+) -> anyhow::Result<()> {
+    let execution = request.execution_context;
+    if !documents.is_empty() {
+        anyhow::ensure!(
+            crate::infra::repositories::query_repository::record_execution_protected_documents(
+                &request.state.persistence.postgres,
+                execution.query_execution_id,
+                execution.workspace_id,
+                execution.library_id,
+                &documents,
+            )
+            .await?,
+            "child prompt sources are no longer current"
+        );
+    }
+    Ok(())
+}
+
 pub(super) async fn generate_answer_query_after_binding(
     request: AnswerQueryRequest<'_>,
     prepared: PreparedAnswerQueryResult,
@@ -541,6 +562,32 @@ pub(super) async fn generate_answer_query_after_binding(
     let execution_context = request.execution_context;
     let library_id = execution_context.library_id;
     let execution_id = execution_context.query_execution_id;
+    let child = crate::infra::repositories::query_repository::is_portal_tool_child(
+        &request.state.persistence.postgres,
+        execution_id,
+    )
+    .await?;
+    if child {
+        let retrieval = &prepared.structured;
+        bind_child_prompt(
+            &request,
+            retrieval
+                .context_chunks
+                .iter()
+                .chain(&retrieval.technical_literal_chunks)
+                .chain(&retrieval.ordered_source_units)
+                .map(|chunk| (chunk.document_id, Some(chunk.revision_id)))
+                .chain(
+                    retrieval
+                        .graph_evidence_context_lines
+                        .iter()
+                        .filter_map(|line| line.passage_origin())
+                        .map(|(document, revision)| (document, Some(revision))),
+                )
+                .collect(),
+        )
+        .await?;
+    }
     let generation_question =
         answer_generation_question(request.effective_question, request.user_question);
     let query_ir_snapshot = serde_json::to_value(&prepared.query_ir)
@@ -600,6 +647,33 @@ pub(super) async fn generate_answer_query_after_binding(
         &prepared,
     )
     .await?;
+    if child {
+        let evidence = &preflight.authoritative_evidence;
+        bind_child_prompt(
+            &request,
+            preflight
+                .primary_answer_chunks
+                .iter()
+                .map(|row| (row.document_id, Some(row.revision_id)))
+                .chain(
+                    evidence.chunk_rows.iter().map(|row| (row.document_id, Some(row.revision_id))),
+                )
+                .chain(
+                    evidence
+                        .structured_blocks
+                        .iter()
+                        .map(|row| (row.document_id, Some(row.revision_id))),
+                )
+                .chain(
+                    evidence
+                        .technical_facts
+                        .iter()
+                        .map(|row| (row.document_id, Some(row.revision_id))),
+                )
+                .collect(),
+        )
+        .await?;
+    }
     let preflight_elapsed_ms = preflight_started.elapsed().as_millis();
     tracing::info!(
         stage = "answer.preflight_done",

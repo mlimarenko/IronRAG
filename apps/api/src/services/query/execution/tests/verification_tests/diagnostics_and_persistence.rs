@@ -316,7 +316,6 @@ fn apply_query_execution_warning_sets_typed_fields() {
         context_text: None,
         warning: None,
         warning_kind: None,
-        library_summary: None,
     };
     apply_query_execution_warning(
         &mut diagnostics,

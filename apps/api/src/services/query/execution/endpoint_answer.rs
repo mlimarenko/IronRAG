@@ -6,7 +6,10 @@ use crate::services::query::text_match::{near_token_overlap_count, normalized_al
 use crate::{
     domains::query_ir::{EntityRole, QueryIR},
     infra::knowledge_rows::{KnowledgeStructuredBlockRow, KnowledgeTechnicalFactRow},
-    shared::extraction::technical_facts::{TechnicalFactKind, TechnicalFactQualifier},
+    shared::extraction::address_tokens,
+    shared::extraction::technical_facts::{
+        TechnicalFactKind, TechnicalFactQualifier, trim_address_literal,
+    },
     shared::extraction::text_render::repair_technical_layout_noise,
 };
 
@@ -20,11 +23,13 @@ use super::{
     },
     source_profile::SOURCE_PROFILE_CHUNK_KIND,
     technical_answer::document_focus_preference,
+    technical_literal_focus::chunks_by_document,
     technical_literals::{
         technical_chunk_selection_score, technical_keyword_weight,
         technical_literal_focus_keyword_segments, technical_literal_focus_keywords,
     },
     types::RuntimeMatchedChunk,
+    verification_support::matches_request_target,
 };
 
 pub(crate) fn build_multi_document_endpoint_answer_from_facts(
@@ -48,13 +53,7 @@ pub(crate) fn build_multi_document_endpoint_answer_from_facts(
     let question_focus = question_keywords.iter().cloned().collect::<BTreeSet<_>>();
     let subject_focus = endpoint_subject_focus_terms(query_ir);
 
-    let per_document_chunks = chunks_by_document(chunks);
-    let mut ordered_document_ids = Vec::<Uuid>::new();
-    for chunk in chunks {
-        if !ordered_document_ids.contains(&chunk.document_id) {
-            ordered_document_ids.push(chunk.document_id);
-        }
-    }
+    let (ordered_document_ids, per_document_chunks) = chunks_by_document(chunks);
     let document_labels = build_document_labels(chunks);
     let scoped_document_ids = select_multi_document_scope_ids(
         question,
@@ -101,7 +100,7 @@ pub(crate) fn build_multi_document_endpoint_answer_from_facts(
             continue;
         };
         let subject = concise_document_subject_label(document_label);
-        let method = endpoint_method_literal(endpoint_match.fact, evidence);
+        let method = endpoint_method_literal(endpoint_match.fact);
         let endpoint = endpoint_match.fact.display_value.as_str();
         let literal = method
             .map(|method| format!("`{method} {endpoint}`"))
@@ -159,7 +158,7 @@ pub(crate) fn build_single_endpoint_answer_from_facts(
         },
     )?;
 
-    let method = endpoint_method_literal(endpoint_match.fact, evidence);
+    let method = endpoint_method_literal(endpoint_match.fact);
     let endpoint = endpoint_match.fact.display_value.as_str();
     let literal = method
         .map(|method| format!("`{method} {endpoint}`"))
@@ -223,37 +222,31 @@ fn endpoint_fact_has_query_focused_support(
     chunks: &[RuntimeMatchedChunk],
     focus_segments: &[BTreeSet<String>],
 ) -> bool {
-    let endpoint_literal = repair_technical_layout_noise(&fact.display_value).to_lowercase();
-    if endpoint_literal.trim().is_empty() {
+    let endpoint = fact.display_value.trim();
+    if endpoint.is_empty() {
         return false;
     }
 
-    let same_document_chunks = chunks
-        .iter()
-        .filter(|chunk| {
-            chunk.document_id == fact.document_id
-                && chunk.revision_id == fact.revision_id
-                && chunk.chunk_kind.as_deref() != Some(SOURCE_PROFILE_CHUNK_KIND)
-        })
-        .collect::<Vec<_>>();
-    if same_document_chunks.is_empty() {
+    let mut same_document_chunks =
+        chunks.iter().filter(|chunk| chunk.document_id == fact.document_id).peekable();
+    if same_document_chunks.peek().is_none() {
         return fact.support_block_ids.is_empty() && fact.support_chunk_ids.is_empty();
     }
 
-    let endpoint_chunks = same_document_chunks
-        .into_iter()
-        .filter(|chunk| endpoint_support_text(chunk).to_lowercase().contains(&endpoint_literal))
-        .collect::<Vec<_>>();
-    if endpoint_chunks.is_empty() {
-        return false;
-    }
-
-    if focus_segments.is_empty() {
-        return true;
-    }
-
-    let chunk_has_focus = endpoint_chunks.iter().any(|chunk| {
-        let chunk_tokens = normalized_alnum_tokens(&endpoint_support_text(chunk), 3);
+    let chunk_has_focus = same_document_chunks.any(|chunk| {
+        if chunk.revision_id != fact.revision_id
+            || chunk.chunk_kind.as_deref() == Some(SOURCE_PROFILE_CHUNK_KIND)
+            || !chunk
+                .source_text
+                .lines()
+                .flat_map(address_tokens)
+                .map(trim_address_literal)
+                .any(|token| matches_request_target(token, endpoint))
+        {
+            return false;
+        }
+        let chunk_tokens =
+            normalized_alnum_tokens(&repair_technical_layout_noise(&chunk.source_text), 3);
         focus_segments.iter().any(|segment| {
             let required_overlap = segment.len().clamp(1, 2);
             near_token_overlap_count(segment, &chunk_tokens) >= required_overlap
@@ -372,10 +365,6 @@ fn endpoint_block_term_coverage(
     near_token_overlap_count(focus_terms, &block_tokens)
 }
 
-fn endpoint_support_text(chunk: &RuntimeMatchedChunk) -> String {
-    repair_technical_layout_noise(format!("{} {}", chunk.excerpt, chunk.source_text).as_str())
-}
-
 fn endpoint_support_focus_segments(
     query_ir: &QueryIR,
     question_keywords: &[String],
@@ -408,51 +397,21 @@ fn endpoint_subject_focus_terms(query_ir: &QueryIR) -> BTreeSet<String> {
     terms
 }
 
-fn endpoint_method_literal(
-    endpoint_fact: &crate::infra::knowledge_rows::KnowledgeTechnicalFactRow,
-    evidence: &AuthoritativeAnswerEvidence,
-) -> Option<String> {
-    let qualifiers = serde_json::from_value::<Vec<TechnicalFactQualifier>>(
-        endpoint_fact.qualifiers_json.clone(),
-    )
-    .unwrap_or_default();
-    if let Some(method) = qualifiers
-        .iter()
+fn endpoint_method_literal(endpoint_fact: &KnowledgeTechnicalFactRow) -> Option<String> {
+    // A method on another route in this document says nothing about this path.
+    serde_json::from_value::<Vec<TechnicalFactQualifier>>(endpoint_fact.qualifiers_json.clone())
+        .ok()?
+        .into_iter()
         .find(|qualifier| qualifier.key == "method")
-        .map(|qualifier| qualifier.value.clone())
-    {
-        return Some(method);
-    }
-
-    let methods = evidence
-        .technical_facts
-        .iter()
-        .filter(|fact| {
-            fact.document_id == endpoint_fact.document_id
-                && fact.fact_kind.parse::<TechnicalFactKind>().ok()
-                    == Some(TechnicalFactKind::HttpMethod)
-        })
-        .map(|fact| repair_technical_layout_noise(&fact.display_value).to_ascii_uppercase())
-        .collect::<HashSet<_>>();
-
-    (methods.len() == 1).then(|| methods.into_iter().next()).flatten()
+        .map(|qualifier| qualifier.value)
 }
 
-fn chunks_by_document(chunks: &[RuntimeMatchedChunk]) -> HashMap<Uuid, Vec<&RuntimeMatchedChunk>> {
-    let mut per_document_chunks = HashMap::<Uuid, Vec<&RuntimeMatchedChunk>>::new();
-    for chunk in chunks {
-        per_document_chunks.entry(chunk.document_id).or_default().push(chunk);
-    }
-    per_document_chunks
-}
-
-pub(super) fn select_multi_document_scope_ids(
+fn select_multi_document_scope_ids(
     question: &str,
     query_ir: &QueryIR,
     ordered_document_ids: &[Uuid],
     per_document_chunks: &HashMap<Uuid, Vec<&RuntimeMatchedChunk>>,
 ) -> Vec<Uuid> {
-    let pagination_requested = false;
     let focus_segments = technical_literal_focus_keyword_segments(question, Some(query_ir));
     if focus_segments.is_empty() {
         return ordered_document_ids.to_vec();
@@ -463,22 +422,19 @@ pub(super) fn select_multi_document_scope_ids(
     for segment_keywords in focus_segments {
         let best_document = ordered_document_ids
             .iter()
-            .filter_map(|document_id| {
+            .enumerate()
+            .filter_map(|(rank, document_id)| {
                 let document_chunks = per_document_chunks.get(document_id)?;
                 let best_chunk_score = document_chunks
                     .iter()
                     .map(|chunk| {
-                        technical_chunk_selection_score(
-                            &format!("{} {}", chunk.excerpt, chunk.source_text),
-                            &segment_keywords,
-                            pagination_requested,
-                        )
+                        technical_chunk_selection_score(&chunk.source_text, &segment_keywords)
                     })
                     .max()
                     .unwrap_or_default();
                 let document_text = document_chunks
                     .iter()
-                    .map(|chunk| format!("{} {}", chunk.excerpt, chunk.source_text))
+                    .map(|chunk| chunk.source_text.as_str())
                     .collect::<Vec<_>>()
                     .join("\n")
                     .to_lowercase();
@@ -487,22 +443,10 @@ pub(super) fn select_multi_document_scope_ids(
                     .map(|keyword| technical_keyword_weight(&document_text, keyword) as isize)
                     .sum::<isize>();
                 let score = best_chunk_score.max(document_keyword_score);
-                (score > 0).then_some((score, *document_id))
+                (score > 0).then_some((score, std::cmp::Reverse(rank), *document_id))
             })
-            .max_by(|left, right| {
-                left.0.cmp(&right.0).then_with(|| {
-                    let left_index = ordered_document_ids
-                        .iter()
-                        .position(|document_id| document_id == &left.1)
-                        .unwrap_or(usize::MAX);
-                    let right_index = ordered_document_ids
-                        .iter()
-                        .position(|document_id| document_id == &right.1)
-                        .unwrap_or(usize::MAX);
-                    right_index.cmp(&left_index)
-                })
-            });
-        if let Some((_, document_id)) = best_document
+            .max();
+        if let Some((_, _, document_id)) = best_document
             && seen.insert(document_id)
         {
             selected.push(document_id);

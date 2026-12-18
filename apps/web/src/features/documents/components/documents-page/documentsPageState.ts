@@ -2,9 +2,13 @@ import type { TFunction } from 'i18next'
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 
+import {
+  DEFAULT_TABLE_COLUMN_PREFERENCES,
+  parseTableColumnPreferences,
+  type TableColumnPreferences,
+} from '@/components/ui'
 import { getApiProblem } from '@/shared/api'
 import type {
-  AsyncOperationDetail,
   DocumentListSortKey,
   DocumentListSortOrder,
   DocumentIndexingFilter,
@@ -26,6 +30,7 @@ import {
 } from '@/shared/hooks/useTableState'
 import {
   DOCUMENT_GRID_COLUMNS,
+  DOCUMENT_GRID_PREFERENCE_COLUMNS,
   documentFacetDecoders,
   documentsColumnFilters,
 } from '@/features/documents/model/documentsGrid'
@@ -112,24 +117,17 @@ export type UploadQueueItem = {
   errorDiagnosticMessage?: string | undefined
 }
 
-export type BulkRerunState = {
-  kind: 'delete' | 'reprocess'
-  operationId: string
-  total: number
-  completed: number
-  failed: number
-  inFlight: number
-  status: AsyncOperationDetail['status']
-}
-
 export type DocumentsTableState = {
   pageSize: PageSizeOption
   sort: TableSortState<DocumentListSortKey>
 }
 
-export type UpdateSearchParamState = (updates: Record<string, string | null>) => void
+export type UpdateSearchParamState = ReturnType<
+  typeof useDocumentsPageUrlState
+>['updateSearchParamState']
 
 const DOCUMENTS_TABLE_ID = 'documents.list'
+const DOCUMENTS_COLUMNS_TABLE_ID = 'documents.list.columns'
 const DEFAULT_SORT_VALUE: SortValue = 'uploaded_at:desc'
 const DEFAULT_DOCUMENTS_TABLE_STATE: DocumentsTableState = {
   pageSize: DEFAULT_PAGE_SIZE,
@@ -200,6 +198,21 @@ export function useDocumentsTableState(): [
   })
 }
 
+function parseDocumentsColumnPreferences(raw: unknown): TableColumnPreferences {
+  return parseTableColumnPreferences(raw, DOCUMENT_GRID_PREFERENCE_COLUMNS)
+}
+
+export function useDocumentsColumnPreferences(
+  principalId: string,
+): [TableColumnPreferences, Dispatch<SetStateAction<TableColumnPreferences>>] {
+  return useTableState<TableColumnPreferences>({
+    tableId: DOCUMENTS_COLUMNS_TABLE_ID,
+    defaultValue: DEFAULT_TABLE_COLUMN_PREFERENCES,
+    parse: parseDocumentsColumnPreferences,
+    principalId,
+  })
+}
+
 /// What the empty list states. "No documents yet" is the true-empty-library
 /// sentence; a search or a status filter that matched nothing is a different
 /// statement, and an indexing bucket that matched nothing is a third.
@@ -252,10 +265,6 @@ export function parseCost(value: string | undefined | null): number | null {
   return Number.isNaN(parsed) ? null : parsed
 }
 
-export function getErrorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message ? error.message : fallback
-}
-
 export function documentEditConflict(error: unknown) {
   const problem = getApiProblem(error)
   if (problem?.status === 404) return 'changed'
@@ -291,7 +300,7 @@ export function reprocessFailureReason(code: string | null | undefined, t: TFunc
     case 'batch_timeout':
     case 'batch_worker_aborted':
     case 'children_unconfirmed':
-      return t('documents.bulkReprocessUnconfirmed')
+      return t('documents.bulkUnconfirmed')
     default:
       return undefined
   }

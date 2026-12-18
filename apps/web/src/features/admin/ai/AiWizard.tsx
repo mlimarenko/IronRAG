@@ -20,7 +20,7 @@ import { AccountFields, type AccountInput } from './AccountsSection'
 import { AiScopeField, DataBoundary } from './common'
 import { aiScopeLabel } from './labels'
 import { useAiAdminMutations, type useAiAdminData } from './api'
-import { errorText, providerBaseUrlIsEditable, scopeBody } from './utils'
+import { errorText, isProviderSelectableForAccount, providerBaseUrlIsEditable, scopeBody } from './utils'
 
 type AccountMode = 'existing' | 'new'
 
@@ -58,7 +58,8 @@ export function AiWizard({
   const purposeId = useId()
   const heading = useRef<HTMLHeadingElement>(null)
   const providers = data.providers.filter(
-    (entry) => entry.lifecycleState === 'active' && providerServesPurpose(entry, purpose),
+    (entry) =>
+      isProviderSelectableForAccount(entry.lifecycleState) && providerServesPurpose(entry, purpose),
   )
   const accounts = data.availableAccounts.filter(
     (entry) => entry.state === 'active' && providerServesPurpose(entry.provider, purpose),

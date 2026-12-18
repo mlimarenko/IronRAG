@@ -80,6 +80,30 @@ fn document_keyword_coverage_bonus_rewards_concentrated_evidence() {
 }
 
 #[test]
+fn sentence_punctuation_does_not_turn_prose_into_identifiers() {
+    assert_eq!(
+        document_search_exact_anchor_surfaces(
+            "Check links. links.: Details: notes:.: config.yaml. /var/log: .env fe80::. std::"
+        ),
+        ["config.yaml", "/var/log", ".env", "fe80::", "std::"]
+    );
+}
+
+#[test]
+fn identity_phrases_match_whole_tokens_not_prefixes_or_suffixes() {
+    let query = "send cargo to port";
+    let partial = document_row("send_cargo_totals.md");
+    let neutral = document_row("send_cargo_weights.md");
+    let exact = document_row("send_cargo_to_port.md");
+    assert_eq!(document_identity_bonus(&partial, query), document_identity_bonus(&neutral, query));
+    assert!(document_identity_bonus(&exact, query) > document_identity_bonus(&partial, query));
+    assert_eq!(
+        document_identity_bonus(&document_row("resend cargo.md"), query),
+        document_identity_bonus(&document_row("weigh cargo.md"), query)
+    );
+}
+
+#[test]
 fn document_identity_bonus_rewards_specific_title_tokens() {
     let specific = document_row("alpha_matrix_delta_index.yaml");
     let generic = document_row("alpha_matrix.yaml");
@@ -555,6 +579,20 @@ fn focused_search_hit_text_centers_late_structural_anchor() {
     assert!(excerpt.contains("reason_code"), "{excerpt}");
     assert!(excerpt.contains("beta"), "{excerpt}");
     assert!(!excerpt.contains("early_0=value"), "{excerpt}");
+}
+
+#[test]
+fn focused_search_hit_text_maps_expanded_lowercase_to_original_characters() {
+    let terms = ["version_number".into(), "İİİ".to_lowercase()];
+    assert_eq!(focused_search_hit_text("version_number İİİ", &terms, 3), "... İİİ");
+    for prefix in ["İEventCode", "EventCode\u{301}"] {
+        let text = format!("{prefix} {} EventCode = 7 {}", "İ".repeat(120), "ю".repeat(120));
+        let excerpt = focused_search_hit_text(&text, &["eventcode".into()], 24);
+        assert!(excerpt.contains("EventCode = 7"), "{excerpt}");
+        let source = excerpt.trim_start_matches("... ").trim_end_matches(" ...");
+        assert!(text.contains(source));
+        assert!(source.chars().count() <= 24);
+    }
 }
 
 fn document_row(file_name: &str) -> KnowledgeDocumentRow {

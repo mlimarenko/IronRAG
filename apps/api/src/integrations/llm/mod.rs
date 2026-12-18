@@ -15,6 +15,7 @@ pub use gateway::UnifiedGateway;
 pub use openai_responses::OpenAiResponsesReplay;
 pub(crate) use provider::{disable_bounded_answer_reasoning, provider_auth_header_for_binding};
 pub(crate) use request::provider_system_prompt;
+pub(crate) use types::ToolImage;
 pub use types::{
     ChatCompletionStatus, ChatMessage, ChatRequest, ChatRequestSeed, ChatResponse, ChatToolCall,
     ChatToolDef, EmbeddingBatchRequest, EmbeddingBatchResponse, EmbeddingRequest,

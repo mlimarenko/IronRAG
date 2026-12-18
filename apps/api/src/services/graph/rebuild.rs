@@ -28,7 +28,7 @@ use crate::{
     infra::repositories::{
         self, ChunkRow, DocumentRow, RuntimeGraphSnapshotRow, content_chunk_repository,
         content_document_head_repository, content_document_repository, content_revision_repository,
-        runtime_graph_repository::RuntimeGraphRebuildCoordination,
+        runtime_graph_repository::{RuntimeGraphRebuildCoordination, RuntimeGraphRebuildGuard},
     },
     services::{
         graph::backfill::{
@@ -43,12 +43,12 @@ use crate::{
             repair_graph_extraction_normalized_json,
         },
         graph::merge::{
-            GraphMergeOutcome, GraphMergeScope, MergeChunkInput,
+            GraphMergeScope, MergeChunkInput, RebuildGraphStaging,
             merge_chunk_graph_candidates_with_connection,
         },
         graph::projection::{
             GraphProjectionOutcome, GraphProjectionScope, admit_topology_preparation,
-            next_projection_version, project_rebuild_normalized_graph_with_connection,
+            next_projection_version, project_rebuilt_graph,
         },
         graph::service::GraphRebuildRecovery,
         graph::summary::PendingGraphSummaryRefresh,
@@ -65,6 +65,12 @@ struct ReadyGraphDocument {
     revision_id: Uuid,
     activated_by_attempt_id: Option<Uuid>,
     graph_contribution_count: Option<usize>,
+}
+
+impl ReadyGraphDocument {
+    fn contributes(&self) -> bool {
+        self.graph_contribution_count.is_some_and(|count| count > 0)
+    }
 }
 
 #[derive(Debug)]
@@ -101,32 +107,7 @@ pub(crate) async fn rebuild_library_graph(
         }
     };
 
-    let transaction_result = async {
-        let result = rebuild_library_graph_in_transaction(state, library_id, guard.connection()).await?;
-        if matches!(result, RebuildTransactionOutcome::Published(_)) {
-            let published = repositories::get_runtime_graph_snapshot_with_executor(
-                &mut *guard.connection(),
-                library_id,
-            )
-            .await?
-            .ok_or_else(|| GraphServiceError::PersistenceIntegrity {
-                message: "rebuilt graph snapshot is missing".to_owned(),
-            })?;
-            if !repositories::content_fingerprint_repository::graph_projection_is_current_with_executor(
-                &mut *guard.connection(), published.projection_identity(),
-            )
-            .await?
-            {
-                return Err(GraphServiceError::PersistenceIntegrity {
-                    message: "rebuilt graph does not match its published sources and topology".to_owned(),
-                });
-            }
-            // Validate the full evidence set before taking the catalog write lock.
-            guard.advance_source_truth().await?;
-        }
-        Ok(result)
-    }.await;
-    match transaction_result {
+    match rebuild_library_graph_in_transaction(state, library_id, &mut guard).await {
         Ok(RebuildTransactionOutcome::Published(outcome)) => {
             guard.commit().await.context("failed to commit atomic runtime graph rebuild")?;
             admit_topology_preparation(state, library_id).await;
@@ -161,8 +142,9 @@ pub(crate) async fn rebuild_library_graph(
 async fn rebuild_library_graph_in_transaction(
     state: &AppState,
     library_id: Uuid,
-    connection: &mut sqlx::PgConnection,
+    guard: &mut RuntimeGraphRebuildGuard,
 ) -> Result<RebuildTransactionOutcome, GraphServiceError> {
+    let connection = guard.connection();
     let started = std::time::Instant::now();
     tracing::info!(%library_id, phase = "planning", "runtime graph rebuild phase");
     let snapshot =
@@ -179,11 +161,17 @@ async fn rebuild_library_graph_in_transaction(
         &ready_documents,
     )
     .await?;
+    let contributing_revisions: Vec<_> = ready_documents
+        .values()
+        .filter(|document| document.contributes())
+        .map(|document| document.revision_id)
+        .collect();
     let mut extractions =
         repositories::runtime_graph_repository::RuntimeGraphRebuildExtractionCursor::open(
             connection,
             library_id,
             GRAPH_EXTRACTION_VERSION,
+            &contributing_revisions,
         )
         .await
         .context("failed to reload runtime graph extraction records for rebuild")?;
@@ -208,14 +196,14 @@ async fn rebuild_library_graph_in_transaction(
             snapshot.as_ref(),
             &ready_documents,
             coverage,
-            "no graph extraction records matched the current extraction version",
+            "no stored graph extractions were eligible for this rebuild",
         ) {
             return Err(error);
         }
         tracing::info!(%library_id, phase = "projection", elapsed_seconds = started.elapsed().as_secs(), "runtime graph rebuild phase");
-        let projection = project_rebuild_normalized_graph_with_connection(
+        let projection = project_rebuilt_graph(
             state,
-            connection,
+            guard,
             &GraphProjectionScope::new(library_id, projection_version),
         )
         .await?;
@@ -263,32 +251,21 @@ async fn rebuild_library_graph_in_transaction(
     .await
     .context("failed to check rebuilt graph nodes and edges")?;
 
-    if !has_merged_graph {
-        if let Some(error) = empty_rebuild_conflict(
+    if !has_merged_graph
+        && let Some(error) = empty_rebuild_conflict(
             library_id,
             snapshot.as_ref(),
             &ready_documents,
             coverage,
             "the rebuilt graph produced no admitted nodes or edges",
-        ) {
-            return Err(error);
-        }
-        tracing::info!(%library_id, phase = "projection", elapsed_seconds = started.elapsed().as_secs(), "runtime graph rebuild phase");
-        let projection = project_rebuild_normalized_graph_with_connection(
-            state,
-            connection,
-            &GraphProjectionScope::new(library_id, projection_version),
         )
-        .await?;
-        return Ok(RebuildTransactionOutcome::Published(projection));
+    {
+        return Err(error);
     }
 
     let projection_scope = GraphProjectionScope::new(library_id, projection_version);
     tracing::info!(%library_id, phase = "projection", elapsed_seconds = started.elapsed().as_secs(), "runtime graph rebuild phase");
-    let projection =
-        project_rebuild_normalized_graph_with_connection(state, connection, &projection_scope)
-            .await
-            .context("failed to project rebuilt graph")?;
+    let projection = project_rebuilt_graph(state, guard, &projection_scope).await?;
     Ok(RebuildTransactionOutcome::Published(projection))
 }
 
@@ -298,9 +275,24 @@ struct RebuildExtractionCursorContext<'a> {
     started: std::time::Instant,
 }
 
+struct PreparedRebuildExtraction {
+    document: DocumentRow,
+    chunk: ChunkRow,
+    merge_scope: GraphMergeScope,
+    candidates: GraphExtractionCandidateSet,
+    extraction_recovery: Option<crate::domains::graph_quality::ExtractionRecoverySummary>,
+}
+
+struct PreparedRebuildEvidenceChunk {
+    document: DocumentRow,
+    chunk: ChunkRow,
+    scope: GraphMergeScope,
+    targets: Vec<repositories::GraphEvidenceTarget>,
+}
+
 #[expect(
     clippy::cognitive_complexity,
-    reason = "rebuild extraction cursor merges batches, logs progress and advances cursor"
+    reason = "rebuild extraction cursor stages batches, flushes chunk evidence and writes deduplicated nodes and edges"
 )]
 async fn merge_rebuild_extraction_cursor_with_connection(
     state: &AppState,
@@ -310,6 +302,7 @@ async fn merge_rebuild_extraction_cursor_with_connection(
     mut batch: Vec<repositories::RuntimeGraphRebuildExtractionRow>,
 ) -> Result<(), GraphServiceError> {
     let RebuildExtractionCursorContext { scope, ready_documents, started } = *context;
+    let mut staging = RebuildGraphStaging::new(scope.library_id, scope.projection_version);
     let mut batches = 0usize;
     let mut records = 0usize;
     while !batch.is_empty() {
@@ -330,17 +323,66 @@ async fn merge_rebuild_extraction_cursor_with_connection(
         )
         .await
         .context("failed to prefetch rebuild source identities")?;
+        let mut filtered_artifacts = Vec::new();
+        let mut evidence_chunks = Vec::with_capacity(batch_len);
         for record in batch {
             let expected_completion = ready_documents.get(&record.document_id);
-            rebuild_graph_extraction_record_with_connection(
-                state,
-                connection,
-                scope,
-                expected_completion,
-                &identities,
-                record,
+            let Some(prepared) =
+                prepare_rebuild_extraction_record(scope, expected_completion, &identities, record)?
+            else {
+                continue;
+            };
+            let staged = staging.stage_chunk(
+                &state.bulk_ingest_hardening_services.graph_quality_guard,
+                &prepared.merge_scope,
+                MergeChunkInput {
+                    document: &prepared.document,
+                    chunk: &prepared.chunk,
+                    candidates: &prepared.candidates,
+                    extraction_recovery: prepared.extraction_recovery.as_ref(),
+                },
+            );
+            filtered_artifacts.extend(staged.filtered_artifacts);
+            if !staged.evidence_targets.is_empty() {
+                evidence_chunks.push(PreparedRebuildEvidenceChunk {
+                    document: prepared.document,
+                    chunk: prepared.chunk,
+                    scope: prepared.merge_scope,
+                    targets: staged.evidence_targets,
+                });
+            }
+        }
+        if !filtered_artifacts.is_empty() {
+            repositories::bulk_create_runtime_graph_filtered_artifacts_with_executor(
+                &mut *connection,
+                scope.library_id,
+                &filtered_artifacts,
             )
-            .await?;
+            .await
+            .context("failed to persist filtered graph artifacts during rebuild")?;
+        }
+        if !evidence_chunks.is_empty() {
+            let evidence_contexts: Vec<_> = evidence_chunks
+                .iter()
+                .map(|item| repositories::GraphEvidenceChunkContext {
+                    library_id: item.scope.library_id,
+                    document_id: Some(item.document.id),
+                    revision_id: item.scope.revision_id,
+                    activated_by_attempt_id: item.scope.activated_by_attempt_id,
+                    chunk_id: Some(item.chunk.id),
+                    source_file_name: Some(&item.document.external_key),
+                    evidence_text: &item.chunk.content,
+                    confidence_score: None,
+                    targets: &item.targets,
+                })
+                .collect();
+            repositories::bulk_create_runtime_graph_evidence_for_chunks_with_executor(
+                &mut *connection,
+                scope.library_id,
+                &evidence_contexts,
+            )
+            .await
+            .context("failed to persist rebuild chunk graph evidence")?;
         }
         batches += 1;
         records += batch_len;
@@ -352,18 +394,17 @@ async fn merge_rebuild_extraction_cursor_with_connection(
             .await
             .context("failed to fetch runtime graph rebuild extraction")?;
     }
+    staging.flush_to_connection(connection).await?;
     tracing::info!(library_id = %scope.library_id, batches, records, elapsed_seconds = started.elapsed().as_secs(), "runtime graph rebuild merge complete");
     Ok(())
 }
 
-async fn rebuild_graph_extraction_record_with_connection(
-    state: &AppState,
-    connection: &mut sqlx::PgConnection,
+fn prepare_rebuild_extraction_record(
     scope: &GraphMergeScope,
     expected_completion: Option<&ReadyGraphDocument>,
     identities: &repositories::runtime_graph_repository::RuntimeGraphRebuildIdentities,
     record: repositories::runtime_graph_repository::RuntimeGraphRebuildExtractionRow,
-) -> Result<Option<GraphMergeOutcome>, GraphServiceError> {
+) -> Result<Option<PreparedRebuildExtraction>, GraphServiceError> {
     if record.status != ASYNC_OP_STATUS_READY {
         return Ok(None);
     }
@@ -386,7 +427,7 @@ async fn rebuild_graph_extraction_record_with_connection(
     let Some(expected_completion) = expected_completion else {
         return Ok(None);
     };
-    if !expected_completion.graph_contribution_count.is_some_and(|count| count > 0)
+    if !expected_completion.contributes()
         || expected_completion.revision_id != revision_id
         || expected_completion.activated_by_attempt_id
             != extraction_lifecycle.activated_by_attempt_id
@@ -431,23 +472,13 @@ async fn rebuild_graph_extraction_record_with_connection(
     let merge_scope = scope
         .clone()
         .with_lifecycle(Some(revision_id), extraction_lifecycle.activated_by_attempt_id);
-    merge_chunk_graph_candidates_with_connection(
-        connection,
-        &state.bulk_ingest_hardening_services.graph_quality_guard,
-        &merge_scope,
-        MergeChunkInput {
-            document: &document,
-            chunk: &chunk,
-            candidates: &candidates,
-            extraction_recovery: extraction_recovery.as_ref(),
-        },
-    )
-    .await
-    .with_context(|| {
-        format!("failed to rebuild graph knowledge for document {} chunk {}", document.id, chunk.id)
-    })
-    .map(Some)
-    .map_err(Into::into)
+    Ok(Some(PreparedRebuildExtraction {
+        document,
+        chunk,
+        merge_scope,
+        candidates,
+        extraction_recovery,
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -1047,15 +1078,11 @@ fn rebuild_coverage_counts(
         .values()
         .filter(|document| document.graph_contribution_count.is_some())
         .count();
-    let positive = ready_documents
-        .values()
-        .filter(|document| document.graph_contribution_count.is_some_and(|count| count > 0))
-        .count();
+    let positive = ready_documents.values().filter(|document| document.contributes()).count();
     let projected_positive = ready_documents
         .iter()
         .filter(|(document_id, document)| {
-            document.graph_contribution_count.is_some_and(|count| count > 0)
-                && projected_document_ids.contains(document_id)
+            document.contributes() && projected_document_ids.contains(document_id)
         })
         .count();
     RebuildCoverageCounts {

@@ -7,13 +7,32 @@ use crate::infra::knowledge_rows::{
     GraphViewData, GraphViewEdgeWrite, GraphViewNodeWrite, GraphViewWriteError,
     KnowledgeEntityCandidateRow, KnowledgeEntityRow, KnowledgeEvidenceRow,
     KnowledgeGraphTraversalRow, KnowledgeRelationCandidateRow, KnowledgeRelationEvidenceLookupRow,
-    KnowledgeRelationRow, KnowledgeRelationTopologyRow, NewKnowledgeEntity,
+    KnowledgeRelationRow, KnowledgeRelationTopologyRow, KnowledgeRevisionRow, NewKnowledgeEntity,
     NewKnowledgeEntityCandidate, NewKnowledgeEvidence, NewKnowledgeRelation,
     NewKnowledgeRelationCandidate,
 };
 
 /// Shared handle for a [`GraphStore`] adapter.
 pub type GraphStoreRef = Arc<dyn GraphStore>;
+
+#[derive(Clone, Copy)]
+pub struct RevisionEvidenceScope {
+    pub workspace_id: Uuid,
+    pub library_id: Uuid,
+    pub document_id: Uuid,
+    pub revision_id: Uuid,
+}
+
+impl From<&KnowledgeRevisionRow> for RevisionEvidenceScope {
+    fn from(revision: &KnowledgeRevisionRow) -> Self {
+        Self {
+            workspace_id: revision.workspace_id,
+            library_id: revision.library_id,
+            document_id: revision.document_id,
+            revision_id: revision.revision_id,
+        }
+    }
+}
 
 /// Ranking and ownership metadata shared by the structural edge upserts.
 pub struct EdgeRanking {
@@ -109,12 +128,6 @@ pub trait GraphStore: Send + Sync {
         &self,
         revision_id: Uuid,
         chunk_id: Uuid,
-        library_id: Uuid,
-    ) -> anyhow::Result<()>;
-    async fn insert_revision_chunk_edges(
-        &self,
-        revision_id: Uuid,
-        chunk_ids: &[Uuid],
         library_id: Uuid,
     ) -> anyhow::Result<()>;
     /// Returns the number of edges removed (§14.4(b)).
@@ -258,9 +271,12 @@ pub trait GraphStore: Send + Sync {
         &self,
         evidence_ids: &[Uuid],
     ) -> anyhow::Result<Vec<KnowledgeEvidenceRow>>;
+    /// Oldest first, breaking ties by evidence ID across both sources.
+    /// Invalidation needs all rows; MCP requests only the first `limit`.
     async fn list_evidence_by_revision(
         &self,
-        revision_id: Uuid,
+        scope: RevisionEvidenceScope,
+        limit: Option<usize>,
     ) -> anyhow::Result<Vec<KnowledgeEvidenceRow>>;
     async fn list_evidence_by_chunk(
         &self,

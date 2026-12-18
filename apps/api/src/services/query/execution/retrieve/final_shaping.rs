@@ -1,14 +1,14 @@
 use anyhow::Context;
 
+use super::super::chunk_support::row_matches_temporal_bounds;
+use super::super::table_retrieval::{TableSelection, load_table_chunks_for_documents};
+
 use super::{
-    AppState, DIRECT_TABLE_AGGREGATION_CHUNK_LIMIT, DIRECT_TABLE_AGGREGATION_ROW_LIMIT,
-    DIRECT_TABLE_AGGREGATION_SUMMARY_LIMIT, DateTime, FinalChunkShapingRequest, HashSet,
-    MergedCompanionChunks, PostMergeCompanionRequest, RetrievalLane, RetrievalLaneContext,
-    RuntimeMatchedChunk, TABLE_SECTION_SIBLING_CHUNK_LIMIT,
+    AppState, DIRECT_TABLE_AGGREGATION_CHUNK_LIMIT, DIRECT_TABLE_AGGREGATION_ROW_LIMIT, DateTime,
+    FinalChunkShapingRequest, HashSet, MergedCompanionChunks, PostMergeCompanionRequest,
+    RetrievalLane, RetrievalLaneContext, RuntimeMatchedChunk, TABLE_SECTION_SIBLING_CHUNK_LIMIT,
     TABLE_SECTION_SIBLING_LIMIT_PER_SECTION, Utc, Uuid, load_artifact_sibling_source_chunks,
-    load_initial_table_rows_for_documents, load_linked_anchor_context_chunks,
-    load_table_rows_for_documents, load_table_section_sibling_chunks,
-    load_table_summary_chunks_for_documents,
+    load_linked_anchor_context_chunks, load_table_section_sibling_chunks,
     load_versioned_update_procedure_source_local_runbook_chunks, merge_chunks,
     merge_query_ir_focus_chunks_for_query, merge_table_aggregation_chunks,
     merge_versioned_update_procedure_chunks_for_query, query_ir_focus_context_top_k,
@@ -108,7 +108,10 @@ pub(super) async fn apply_temporal_post_filter(
     temporal_start: Option<DateTime<Utc>>,
     temporal_end: Option<DateTime<Utc>>,
 ) -> anyhow::Result<Vec<RuntimeMatchedChunk>> {
-    if temporal_start.is_none() || temporal_end.is_none() || chunks.is_empty() {
+    let Some((start, end)) = temporal_start.zip(temporal_end) else {
+        return Ok(chunks);
+    };
+    if chunks.is_empty() {
         return Ok(chunks);
     }
     let chunk_ids: Vec<Uuid> = chunks.iter().map(|chunk| chunk.chunk_id).collect();
@@ -119,22 +122,7 @@ pub(super) async fn apply_temporal_post_filter(
         .context("failed to look up chunks for temporal post-filter")?;
     let allowed: HashSet<Uuid> = rows
         .into_iter()
-        .filter(|row| {
-            let Some(at) = row.occurred_at else {
-                return false;
-            };
-            if let Some(start) = temporal_start
-                && row.occurred_until.unwrap_or(at) < start
-            {
-                return false;
-            }
-            if let Some(end) = temporal_end
-                && at >= end
-            {
-                return false;
-            }
-            true
-        })
+        .filter(|row| row_matches_temporal_bounds(row, start, end))
         .map(|row| row.chunk_id)
         .collect();
     let before = chunks.len();
@@ -169,46 +157,39 @@ pub(super) async fn apply_final_chunk_shaping(
         apply_temporal_post_filter(state, chunks, temporal_start, temporal_end),
     )
     .await?;
-    if let Some(row_count) = initial_table_row_count {
-        let initial_rows = load_initial_table_rows_for_documents(
-            state,
-            document_index,
-            targeted_document_ids,
-            row_count,
-            plan_keywords,
-        )
-        .await?;
-        chunks = merge_chunks(chunks, initial_rows, limit.max(row_count));
-    }
-    if targeted_table_aggregation {
-        let direct_summary_chunks = timed_stage(
-            "retrieve.table_summary",
-            load_table_summary_chunks_for_documents(
+    let window = temporal_start.zip(temporal_end);
+    if initial_table_row_count.is_some() || targeted_table_aggregation {
+        let selection = TableSelection {
+            initial_rows: initial_table_row_count.unwrap_or_default(),
+            aggregate_rows: if targeted_table_aggregation {
+                DIRECT_TABLE_AGGREGATION_ROW_LIMIT
+            } else {
+                0
+            },
+        };
+        let table = timed_stage(
+            "retrieve.table_chunks",
+            load_table_chunks_for_documents(
                 state,
                 document_index,
                 targeted_document_ids,
-                DIRECT_TABLE_AGGREGATION_SUMMARY_LIMIT,
+                selection,
                 plan_keywords,
+                window,
             ),
         )
         .await?;
-        let direct_row_chunks = timed_stage(
-            "retrieve.table_rows",
-            load_table_rows_for_documents(
-                state,
-                document_index,
-                targeted_document_ids,
-                DIRECT_TABLE_AGGREGATION_ROW_LIMIT,
-                plan_keywords,
-            ),
-        )
-        .await?;
-        chunks = merge_table_aggregation_chunks(
-            chunks,
-            direct_summary_chunks,
-            direct_row_chunks,
-            limit.max(DIRECT_TABLE_AGGREGATION_CHUNK_LIMIT),
-        );
+        if let Some(row_count) = initial_table_row_count {
+            chunks = merge_chunks(chunks, table.initial_rows, limit.max(row_count));
+        }
+        if targeted_table_aggregation {
+            chunks = merge_table_aggregation_chunks(
+                chunks,
+                table.summaries,
+                table.rows,
+                limit.max(DIRECT_TABLE_AGGREGATION_CHUNK_LIMIT),
+            );
+        }
     }
     if query_ir.is_some_and(query_ir_requests_table_section_siblings) {
         let table_section_chunks = timed_stage(
@@ -219,6 +200,7 @@ pub(super) async fn apply_final_chunk_shaping(
                 &chunks,
                 TABLE_SECTION_SIBLING_LIMIT_PER_SECTION,
                 plan_keywords,
+                window,
             ),
         )
         .await?;

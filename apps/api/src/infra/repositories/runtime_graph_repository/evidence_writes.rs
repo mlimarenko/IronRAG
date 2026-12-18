@@ -95,7 +95,7 @@ pub async fn create_runtime_graph_evidence(
              page_ref = excluded.page_ref,
              evidence_text = excluded.evidence_text,
              confidence_score = excluded.confidence_score
-         returning id, library_id, target_kind, target_id, document_id, chunk_id, source_file_name,
+         returning id, library_id, target_kind, target_id, document_id, revision_id, chunk_id, source_file_name,
             page_ref, evidence_text, confidence_score, created_at",
     )
     .bind(Uuid::now_v7())
@@ -238,6 +238,148 @@ where
     .bind(&identity_keys)
     .bind(&target_kinds)
     .bind(&target_ids)
+    .execute(executor)
+    .await
+    .map(|_| ())
+}
+
+/// Bulk-inserts `runtime_graph_evidence` rows across multiple chunks in one
+/// SQL statement while sending each chunk's `evidence_text` once via a CTE.
+///
+/// Deduplicates `evidence_identity_key` across the entire batch (first
+/// occurrence wins) so PostgreSQL's `ON CONFLICT DO UPDATE` never visits the
+/// same conflict key twice in one statement.
+///
+/// # Errors
+/// Returns any `SQLx` error raised while running the batch evidence upsert.
+pub async fn bulk_create_runtime_graph_evidence_for_chunks_with_executor<'e, E>(
+    executor: E,
+    library_id: Uuid,
+    chunks: &[GraphEvidenceChunkContext<'_>],
+) -> Result<(), sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let total_targets: usize = chunks.iter().map(|chunk| chunk.targets.len()).sum();
+    if total_targets == 0 {
+        return Ok(());
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(total_targets);
+    let mut ids = Vec::with_capacity(total_targets);
+    let mut identity_keys = Vec::with_capacity(total_targets);
+    let mut target_kinds = Vec::with_capacity(total_targets);
+    let mut target_ids = Vec::with_capacity(total_targets);
+    let mut target_chunk_indices = Vec::with_capacity(total_targets);
+
+    let mut chunk_indices = Vec::with_capacity(chunks.len());
+    let mut document_ids = Vec::with_capacity(chunks.len());
+    let mut revision_ids = Vec::with_capacity(chunks.len());
+    let mut attempt_ids = Vec::with_capacity(chunks.len());
+    let mut chunk_ids = Vec::with_capacity(chunks.len());
+    let mut source_file_names = Vec::with_capacity(chunks.len());
+    let mut evidence_texts = Vec::with_capacity(chunks.len());
+    let mut confidence_scores = Vec::with_capacity(chunks.len());
+
+    for (raw_idx, chunk) in chunks.iter().enumerate() {
+        if chunk.targets.is_empty() {
+            continue;
+        }
+        let chunk_idx = i32::try_from(raw_idx).map_err(|_| {
+            sqlx::Error::InvalidArgument("too many chunks in evidence batch".into())
+        })?;
+        let mut chunk_has_rows = false;
+        for target in chunk.targets {
+            let identity_key = runtime_graph_evidence_identity_key(
+                RuntimeGraphEvidenceIdentityInput {
+                    target_kind: target.target_kind,
+                    target_id: target.target_id,
+                    document_id: chunk.document_id,
+                    revision_id: chunk.revision_id,
+                    activated_by_attempt_id: chunk.activated_by_attempt_id,
+                    chunk_id: chunk.chunk_id,
+                    page_ref: None,
+                    source_file_name: chunk.source_file_name,
+                },
+                target.evidence_context_key,
+            );
+            if !seen.insert(identity_key.clone()) {
+                continue;
+            }
+            chunk_has_rows = true;
+            ids.push(Uuid::now_v7());
+            identity_keys.push(identity_key);
+            target_kinds.push(target.target_kind.to_string());
+            target_ids.push(target.target_id);
+            target_chunk_indices.push(chunk_idx);
+        }
+        if chunk_has_rows {
+            chunk_indices.push(chunk_idx);
+            document_ids.push(chunk.document_id);
+            revision_ids.push(chunk.revision_id);
+            attempt_ids.push(chunk.activated_by_attempt_id);
+            chunk_ids.push(chunk.chunk_id);
+            source_file_names.push(chunk.source_file_name);
+            evidence_texts.push(chunk.evidence_text);
+            confidence_scores.push(chunk.confidence_score);
+        }
+    }
+
+    if ids.is_empty() {
+        return Ok(());
+    }
+
+    sqlx::query(
+        "with chunk_meta as (
+            select *
+            from unnest(
+                $1::int[], $2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[],
+                $6::text[], $7::text[], $8::double precision[]
+            ) as c(
+                chunk_idx, document_id, revision_id, activated_by_attempt_id,
+                chunk_id, source_file_name, evidence_text, confidence_score
+            )
+         ),
+         targets as (
+            select *
+            from unnest($9::uuid[], $10::text[], $11::text[], $12::uuid[], $13::int[])
+            as t(id, identity_key, target_kind, target_id, chunk_idx)
+         )
+         insert into runtime_graph_evidence (
+            id, library_id, evidence_identity_key, target_kind, target_id,
+            document_id, revision_id, activated_by_attempt_id, chunk_id,
+            source_file_name, page_ref, evidence_text, confidence_score
+         )
+         select
+            t.id, $14::uuid, t.identity_key, t.target_kind, t.target_id,
+            c.document_id, c.revision_id, c.activated_by_attempt_id, c.chunk_id,
+            c.source_file_name, NULL, c.evidence_text, c.confidence_score
+         from targets t
+         join chunk_meta c on c.chunk_idx = t.chunk_idx
+         on conflict (library_id, evidence_identity_key) do update
+         set document_id = excluded.document_id,
+             revision_id = excluded.revision_id,
+             activated_by_attempt_id = excluded.activated_by_attempt_id,
+             chunk_id = excluded.chunk_id,
+             source_file_name = excluded.source_file_name,
+             page_ref = excluded.page_ref,
+             evidence_text = excluded.evidence_text,
+             confidence_score = excluded.confidence_score",
+    )
+    .bind(&chunk_indices)
+    .bind(&document_ids)
+    .bind(&revision_ids)
+    .bind(&attempt_ids)
+    .bind(&chunk_ids)
+    .bind(&source_file_names)
+    .bind(&evidence_texts)
+    .bind(&confidence_scores)
+    .bind(&ids)
+    .bind(&identity_keys)
+    .bind(&target_kinds)
+    .bind(&target_ids)
+    .bind(&target_chunk_indices)
+    .bind(library_id)
     .execute(executor)
     .await
     .map(|_| ())

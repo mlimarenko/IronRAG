@@ -29,7 +29,7 @@ test('uses deployment branding in shell, translations and browser metadata', asy
     )
   }
   await expect.poll(shellFitsAboveConsent).toBe(true)
-  await expect(page).toHaveTitle(displayName)
+  await expect(page).toHaveTitle(`Dashboard | ${displayName}`)
   await expect(page.locator('.sidebar .brand')).toHaveAttribute('aria-label', displayName)
   await expect(page.locator('.sidebar .brand-mark')).toHaveAttribute(
     'src',
@@ -87,6 +87,30 @@ test('uses deployment branding in shell, translations and browser metadata', asy
   await expect(page.getByRole('heading', { level: 1 })).toContainText(displayName)
   await issues.assertClean()
 })
+
+for (const { locale, documents, graph } of [
+  { locale: 'en', documents: 'Documents', graph: 'Graph' },
+  { locale: 'ru', documents: 'Документы', graph: 'Граф' },
+]) {
+  test(`updates the branded tab title when navigating in ${locale}`, async ({ page }) => {
+    await page.addInitScript((value) => localStorage.setItem('ironrag.v1.locale', value), locale)
+    await openMockedApp(page, '/documents', {
+      authenticated: true,
+      branding: { displayName },
+    })
+    await expect(page).toHaveTitle(`${documents} | ${displayName}`)
+    await page.locator('.sidebar').getByRole('link', { name: graph, exact: true }).click()
+    await expect(page).toHaveURL(/\/graph$/)
+    await expect(page).toHaveTitle(`${graph} | ${displayName}`)
+    await page.goBack()
+    await expect(page).toHaveURL(/\/documents(?:\?|$)/)
+    await expect(page.locator('.documents-page')).toBeVisible()
+    await expect(
+      page.getByRole('heading', { level: 1, name: documents, exact: true }),
+    ).toBeVisible()
+    await expect(page).toHaveTitle(`${documents} | ${displayName}`)
+  })
+}
 
 test('uses deployment name and logo on the login screen', async ({ page }) => {
   const issues = watchBrowserIssues(page)

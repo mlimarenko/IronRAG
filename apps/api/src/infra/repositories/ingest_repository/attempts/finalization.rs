@@ -8,7 +8,10 @@ use crate::{
     },
 };
 
-use super::super::jobs::UpdateIngestJob;
+use super::super::jobs::{
+    INGEST_JOB_COLUMNS, INGEST_JOB_UPDATE_ASSIGNMENTS, IngestJobRow, UpdateIngestJob,
+    sync_job_operation,
+};
 use super::rows::{IngestAttemptRow, UpdateIngestAttempt};
 
 /// Terminal runtime states for an attempt that just reached `attempt_state`:
@@ -115,32 +118,34 @@ pub async fn finalize_leased_ingest_attempt_and_update_job(
     lifecycle_event: Option<&WebhookEvent>,
 ) -> Result<Option<IngestAttemptRow>, sqlx::Error> {
     let mut tx = postgres.begin().await?;
-    if let Some(event) = lifecycle_event {
-        let parent_locked = catalog_repository::lock_library_for_lifecycle_event_with_executor(
-            &mut *tx,
-            event.workspace_id,
-            event.library_id,
-        )
-        .await?;
-        if !parent_locked {
-            tx.rollback().await?;
-            return Ok(None);
-        }
-    }
-    // Required queue lock order is parent scope (when present) -> job ->
-    // attempt. Read the attempt identity without locking it, then acquire the
-    // owning job row before any attempt UPDATE. Delete, cancel, recovery, and
-    // webhook handoff paths use the same order.
-    let locked_job_id = sqlx::query_scalar::<_, Uuid>(
-        "select job.id
-         from ingest_attempt attempt
-         join ingest_job job on job.id = attempt.job_id
-         where attempt.id = $1
-           and attempt.attempt_state = 'leased'
-           and job.queue_state = 'leased'
-         for update of job",
+    // Queue-state triggers write the parent even when there is no webhook.
+    let parent = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+        "select job.id, library.workspace_id, library.id
+         from catalog_library library
+         join ingest_job job on job.library_id = library.id and job.workspace_id = library.workspace_id
+         join ingest_attempt attempt on attempt.job_id = job.id
+         where attempt.id = $1 and attempt.attempt_state = 'leased' and job.queue_state = 'leased'
+         for no key update of library",
     )
     .bind(attempt_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((job_id, workspace_id, library_id)) = parent else {
+        return Ok(None);
+    };
+    if lifecycle_event
+        .is_some_and(|event| event.workspace_id != workspace_id || event.library_id != library_id)
+    {
+        return Ok(None);
+    }
+    let locked_job_id = sqlx::query_scalar::<_, Uuid>(
+        "select job.id
+         from ingest_job job
+         where job.id = $1 and job.library_id = $2 and job.queue_state = 'leased'
+         for update of job",
+    )
+    .bind(job_id)
+    .bind(library_id)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(locked_job_id) = locked_job_id else {
@@ -204,12 +209,14 @@ async fn complete_finalized_attempt_job(
     job_input: &UpdateIngestJob,
     lifecycle_event: Option<&WebhookEvent>,
 ) -> Result<bool, sqlx::Error> {
-    let job_result = sqlx::query(sqlx::AssertSqlSafe(format!(
+    let job = sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
         "update ingest_job
-         set {}
+         set {INGEST_JOB_UPDATE_ASSIGNMENTS}
          where id = $1
-           and queue_state = 'leased'",
-        super::super::jobs::INGEST_JOB_UPDATE_ASSIGNMENTS,
+           and queue_state = 'leased'
+           and async_operation_id is not distinct from $4
+           and job_kind = $7::ingest_job_kind
+         returning {INGEST_JOB_COLUMNS}",
     )))
     .bind(finalized_attempt.job_id)
     .bind(job_input.mutation_id)
@@ -223,12 +230,13 @@ async fn complete_finalized_attempt_job(
     .bind(&job_input.dedupe_key)
     .bind(job_input.available_at)
     .bind(job_input.completed_at)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
-    if job_result.rows_affected() == 0 {
+    let Some(job) = job else {
         return Ok(false);
-    }
+    };
+    sync_job_operation(tx, &job, finalized_attempt.failure_code.as_deref()).await?;
 
     if let Some(event) = lifecycle_event {
         webhook_outbox_repository::enqueue_webhook_lifecycle_event_with_executor(&mut **tx, event)
@@ -255,7 +263,9 @@ pub async fn abandon_paused_ingest_attempt(
              failure_code = 'paused_by_operator',
              failure_message = 'Processing was paused from the administration queue',
              retryable = true
-         where id = $1 and attempt_state = 'leased'",
+         where id = $1 and attempt_state = 'leased'
+           and exists (select 1 from ingest_job j
+                       where j.id = ingest_attempt.job_id and j.queue_state = 'paused')",
     )
     .bind(attempt_id)
     .execute(postgres)

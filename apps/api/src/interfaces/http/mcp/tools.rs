@@ -44,26 +44,8 @@ pub(crate) struct ToolCallContext<'a> {
     pub state: &'a AppState,
     pub request_id: &'a str,
     pub surface_kind: RuntimeSurfaceKind,
-    /// The enclosing UI query execution, assigned by the server rather than tool arguments.
-    pub ui_query_parent:
-        Option<crate::services::query::provider_billing::QueryProviderExecutionContext>,
+    pub ui: Option<&'a crate::services::query::service::UiToolInvocation>,
     pub mcp: Option<McpCallContext<'a>>,
-}
-
-impl ToolCallContext<'_> {
-    fn check_document_scope(
-        &self,
-        document_id: uuid::Uuid,
-        workspace_id: uuid::Uuid,
-        library_id: uuid::Uuid,
-    ) -> Result<(), ApiError> {
-        if self.ui_query_parent.is_some_and(|parent| {
-            parent.workspace_id != workspace_id || parent.library_id != library_id
-        }) {
-            return Err(ApiError::resource_not_found("document", document_id));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -722,7 +704,7 @@ pub(super) async fn handle_tools_call(
         state,
         request_id,
         surface_kind: RuntimeSurfaceKind::Mcp,
-        ui_query_parent: None,
+        ui: None,
         mcp: Some(McpCallContext {
             identity: caller_identity,
             reply_deadline,
@@ -831,7 +813,7 @@ pub(crate) async fn call_named_tool<'a>(
         return Some(result.into());
     }
     if let Some(result) = document_image::call_tool(name, context, arguments).await {
-        return Some(result.into());
+        return Some(result);
     }
     if let Some(result) = grounded::call_tool(name, context, arguments).await {
         return Some(result);
@@ -879,7 +861,7 @@ mod tests {
             principal_id: Uuid::nil(),
             parent_principal_id: None,
             workspace_id: None,
-            token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken),
+            token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
             scopes: Vec::new(),
             grants: vec![
                 AuthGrant {
@@ -1249,7 +1231,7 @@ mod tests {
             workspace_id: None,
             // An API token, not a session: the IAM tools must be gated on the
             // resolved admin flag alone.
-            token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken),
+            token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
             scopes: Vec::new(),
             grants,
             workspace_memberships: Vec::new(),

@@ -4,11 +4,13 @@ import type { BrowserMockConfig } from '../../src/shared/api/mocks/e2e'
 
 export function contrast(a: string, b: string) {
   const luminance = (color: string) => {
+    // CSS minification can shorten #ffffff to #fff.
+    const rgb = color.replace(/^#([\da-f])([\da-f])([\da-f])$/i, '#$1$1$2$2$3$3')
     const channels = color.startsWith('#')
-      ? color
-          .slice(1)
-          .match(/[\da-f]{2}/gi)
-          ?.map((channel) => parseInt(channel, 16))
+      ? /^#([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i
+          .exec(rgb)
+          ?.slice(1)
+          .map((channel) => parseInt(channel, 16))
       : color.match(/[\d.]+/g)?.map(Number)
     if (!channels || channels.length !== 3) throw new Error(`Expected opaque RGB: ${color}`)
     const linear = channels.map((channel) => {
@@ -65,7 +67,10 @@ type BrowserIssueLog = {
 
 export function watchBrowserIssues(
   page: Page,
-  { readOnly = false }: { readOnly?: boolean } = {},
+  {
+    readOnly = false,
+    failOnAbortedGet = false,
+  }: { readOnly?: boolean; failOnAbortedGet?: boolean } = {},
 ): BrowserIssueLog {
   const issues: string[] = []
 
@@ -85,14 +90,16 @@ export function watchBrowserIssues(
     // Reloads and TanStack scope cancellation intentionally abort in-flight
     // GETs. Other transport failures (including unknown ones) remain errors.
     const errorText = request.failure()?.errorText ?? ''
-    if (request.method() === 'GET' && errorText === 'net::ERR_ABORTED') return
-    if (new URL(request.url()).pathname.startsWith('/v1/')) {
-      issues.push(`request: ${request.method()} ${request.url()} ${errorText}`)
+    if (!failOnAbortedGet && request.method() === 'GET' && errorText === 'net::ERR_ABORTED') return
+    const path = new URL(request.url()).pathname
+    if (path === '/v1' || path.startsWith('/v1/')) {
+      issues.push(`request: ${request.method()} ${path} ${errorText}`)
     }
   })
   page.on('response', (response) => {
-    if (new URL(response.url()).pathname.startsWith('/v1/') && response.status() >= 400) {
-      issues.push(`response: ${response.status()} ${response.request().method()} ${response.url()}`)
+    const path = new URL(response.url()).pathname
+    if ((path === '/v1' || path.startsWith('/v1/')) && response.status() >= 400) {
+      issues.push(`response: ${response.status()} ${response.request().method()} ${path}`)
     }
   })
 
@@ -136,6 +143,13 @@ export async function selectAssistantConversation(page: Page, title: string) {
   await expect(history).toBeHidden()
 }
 
+export function completedAssistantReply(page: Page) {
+  return page
+    .locator('.message-list .message--assistant')
+    .filter({ has: page.getByRole('button', { name: /^(Copy message|Копировать сообщение)$/ }) })
+    .locator('.message-text')
+}
+
 export async function waitForRouteData(
   page: Page,
   navigate: () => Promise<unknown>,
@@ -171,13 +185,35 @@ export async function loadDocumentGrid(
   navigate: (path: string) => Promise<unknown>,
   indexing: string | null = null,
 ) {
-  const pageSize = new URL(path, 'http://localhost').searchParams.get('pageSize') ?? '50'
+  const params = new URL(path, 'http://localhost').searchParams
+  const pageSize = params.get('pageSize') ?? '50'
+  const snapshot = params.get('snapshotAt')
+  // The unpinned read only sets the clock. Rows mount on the pinned response.
   return waitForRouteData(
     page,
     () => navigate(path),
     (url) =>
       /^\/v1\/content\/libraries\/[^/]+\/documents$/.test(url.pathname) &&
       url.searchParams.get('limit') === pageSize &&
-      url.searchParams.get('indexing') === indexing,
+      url.searchParams.get('indexing') === indexing &&
+      (snapshot
+        ? url.searchParams.get('snapshotAt') === snapshot
+        : !!url.searchParams.get('snapshotAt')),
+  )
+}
+
+export function openLibraryBindings(page: Page, config: BrowserMockConfig) {
+  return waitForRouteData(
+    page,
+    () => openMockedApp(page, '/admin/ai?scope=library&section=bindings', config),
+    (url) => url.pathname === '/v1/ai/bindings' && url.searchParams.get('scopeKind') === 'library',
+  )
+}
+
+export function openInstanceCatalog(page: Page, config: BrowserMockConfig) {
+  return waitForRouteData(
+    page,
+    () => openMockedApp(page, '/admin/ai?scope=instance&section=catalog', config),
+    (url) => url.pathname === '/v1/ai/models',
   )
 }

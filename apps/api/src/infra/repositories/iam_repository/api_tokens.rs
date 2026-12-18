@@ -1,5 +1,28 @@
 use super::*;
 
+pub(crate) async fn request_token_is_active<'e>(
+    executor: impl Executor<'e, Database = Postgres>,
+    principal_id: Uuid,
+    workspace_id: Option<Uuid>,
+    secret_version: i32,
+    lock: bool,
+) -> Result<bool, sqlx::Error> {
+    let query = "select t.principal_id from iam_api_token t
+         join iam_api_token_secret s on s.token_principal_id = t.principal_id
+         where t.principal_id = $1 and t.workspace_id is not distinct from $2
+           and t.status = 'active' and t.revoked_at is null
+           and s.secret_version = $3 and s.revoked_at is null
+           and (t.expires_at is null or t.expires_at > clock_timestamp())";
+    let suffix = if lock { " for share nowait" } else { "" };
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!("{query}{suffix}")))
+        .bind(principal_id)
+        .bind(workspace_id)
+        .bind(secret_version)
+        .fetch_optional(executor)
+        .await?
+        .is_some())
+}
+
 /// Input for creating the shared hashed-token credential principal plus its
 /// `iam_api_token` row. Shared by ordinary API tokens and owner-scoped service
 /// identities so there is a single credential-creation shape.
@@ -213,6 +236,7 @@ pub async fn find_active_api_token_by_secret_hash(
 ) -> Result<Option<AuthenticatedApiTokenRow>, sqlx::Error> {
     sqlx::query_as::<_, AuthenticatedApiTokenRow>(
         "select
+            secret.secret_version,
             principal.id as principal_id,
             principal.principal_kind::text as principal_kind,
             principal.status::text as principal_status,

@@ -199,7 +199,7 @@ async fn workspace_prevalidation_classifies_an_embedded_blob_mismatch_as_an_inva
     let mut part = serde_json::to_vec(&row).unwrap();
     part.push(b'\n');
     let part_path = "postgres/content_revision/part-000001.ndjson";
-    let blob_path = format!("blobs/{}", encode_blob_path(&storage_key));
+    let blob_path = format!("blobs/{storage_key}");
     let library_summary = SnapshotSummary {
         inventory: SnapshotInventory {
             postgres_row_counts: BTreeMap::from([("content_revision".to_string(), 1)]),

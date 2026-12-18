@@ -1,5 +1,6 @@
 import { QueryClientProvider } from '@tanstack/react-query'
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { Toaster } from 'sonner'
 import { AppProvider } from '@/shared/contexts/AppContext'
@@ -8,8 +9,11 @@ import { createAppQueryClient } from '@/shared/api/runtime'
 import { ScreenState } from '@/shared/ui'
 import { AnalyticsConsent } from './AnalyticsConsent'
 import { AppShell } from './AppShell'
+import { getBranding } from './branding'
+import { sectionLabelKeyForPath } from './navigation'
 import { returnToFromLocation } from './returnTo'
 import { PreferencesProvider } from './PreferencesContext'
+import { usePreferences } from './preferences-context'
 import { TelemetryRouteTracker } from './TelemetryRouteTracker'
 import LoginPage from '@/features/auth/LoginPage'
 import DashboardPage from '@/features/dashboard/DashboardPage'
@@ -84,12 +88,58 @@ function LoginRoute() {
   return <LoginPage />
 }
 
+function RouteTitle() {
+  const { pathname } = useLocation()
+  const { t } = useTranslation()
+  const { role } = usePreferences()
+  const { isBootstrapRequired, isBootstrapMode } = useApp()
+  const productName = getBranding().displayName
+  const labelKey = sectionLabelKeyForPath(pathname, {
+    isAdmin: role === 'admin',
+    setup: isBootstrapRequired || isBootstrapMode,
+  })
+  const title = labelKey ? `${t(labelKey)} | ${productName}` : t('notFound.title', { productName })
+
+  useEffect(() => {
+    document.title = title
+  }, [title])
+  return null
+}
+
 function AppRoutes() {
   return (
-    <Routes>
-      <Route path="/login" element={<LoginRoute />} />
-      <Route path="/*" element={<AuthenticatedRoutes />} />
-    </Routes>
+    <>
+      <RouteTitle />
+      <Routes>
+        <Route path="/login" element={<LoginRoute />} />
+        <Route path="/*" element={<AuthenticatedRoutes />} />
+      </Routes>
+    </>
+  )
+}
+
+function bindNotificationEscape(region: HTMLElement | null) {
+  if (!region) return
+  const leave = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape' || !(event.target instanceof HTMLElement)) return
+    event.stopPropagation()
+    // Sonner restores the previous focus on blur. The page keeps its selection.
+    event.target.blur()
+  }
+  region.addEventListener('keydown', leave)
+  return () => region.removeEventListener('keydown', leave)
+}
+
+function Notifications() {
+  const { theme } = usePreferences()
+  const { t } = useTranslation()
+  return (
+    <Toaster
+      ref={bindNotificationEscape}
+      theme={theme}
+      richColors
+      containerAriaLabel={t('common.notifications')}
+    />
   )
 }
 
@@ -109,7 +159,7 @@ export default function App() {
               </div>
               <AnalyticsConsent />
             </div>
-            <Toaster richColors position="bottom-right" />
+            <Notifications />
           </BrowserRouter>
         </PreferencesProvider>
       </AppProvider>

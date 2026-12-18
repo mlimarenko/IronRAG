@@ -45,10 +45,46 @@ struct DeleteMutationItemInput<'a> {
 
 use super::{
     AdmitDocumentCommand, AdmitMutationCommand, ContentMutationAdmission, ContentService,
-    CreateDocumentAdmission, CreateMutationItemCommand, ReconcileFailedIngestMutationCommand,
-    UpdateMutationCommand, UpdateMutationItemCommand, derive_failed_revision_readiness,
-    map_mutation_item_row, map_mutation_row,
+    CreateDocumentAdmission, CreateMutationItemCommand, PersistedRevisionSourceGuard,
+    ReconcileFailedIngestMutationCommand, UpdateMutationCommand, UpdateMutationItemCommand,
+    derive_failed_revision_readiness, map_mutation_item_row, map_mutation_row,
 };
+
+async fn admit_source(
+    state: &AppState,
+    request: &ContentAdmissionRequest,
+    source: AdmissionSource<'_>,
+    mut staged: Option<PersistedRevisionSourceGuard>,
+) -> Result<
+    admission_repository::AdmissionOutcome<admission_repository::ContentAdmissionBundle>,
+    ApiError,
+> {
+    let transaction = match staged.as_mut() {
+        Some(guard) => guard.take_transaction(
+            request.workspace_id,
+            request.library_id,
+            request
+                .revision
+                .as_ref()
+                .and_then(|row| row.storage_key.as_deref())
+                .ok_or(ApiError::Internal)?,
+        )?,
+        None => admission_repository::begin_request_admission(&state.persistence.postgres)
+            .await
+            .map_err(map_admission_database_error)?,
+    };
+    let outcome = admission_repository::admit_content_request(transaction, request, source, None)
+        .await
+        .map_err(map_atomic_admission_error)?;
+    // A replay can return an earlier artifact. Reclaim any unused staged key.
+    if let Some(mut guard) = staged
+        && outcome.bundle().revision.as_ref().and_then(|row| row.storage_key.as_deref())
+            == request.revision.as_ref().and_then(|row| row.storage_key.as_deref())
+    {
+        guard.disarm();
+    }
+    Ok(outcome)
+}
 
 impl ContentService {
     /// Accepts an independent visibility obligation without claiming payload ownership.
@@ -81,7 +117,7 @@ impl ContentService {
         &self,
         state: &AppState,
         command: AdmitDocumentCommand,
-        staged_bytes: Option<&[u8]>,
+        staged: Option<(&[u8], PersistedRevisionSourceGuard)>,
     ) -> Result<CreateDocumentAdmission, ApiError> {
         let request = ContentAdmissionRequest {
             workspace_id: command.workspace_id,
@@ -101,14 +137,11 @@ impl ContentService {
             priority: DEFAULT_JOB_PRIORITY,
             enrichment_scope: command.enrichment_scope,
         };
-        let outcome = admission_repository::admit_content_request(
-            &state.persistence.postgres,
-            &request,
-            staged_bytes.map_or(AdmissionSource::Direct, AdmissionSource::StagedUpload),
-            None,
-        )
-        .await
-        .map_err(map_atomic_admission_error)?;
+        let (source, guard) = match staged {
+            Some((bytes, guard)) => (AdmissionSource::StagedUpload(bytes), Some(guard)),
+            None => (AdmissionSource::Direct, None),
+        };
+        let outcome = admit_source(state, &request, source, guard).await?;
         let replayed = matches!(outcome, admission_repository::AdmissionOutcome::Replayed(_));
         let bundle = outcome.into_bundle();
         let document_id = bundle.document.id;
@@ -148,7 +181,7 @@ impl ContentService {
             };
         }
 
-        self.admit_revision_mutation(state, command, AdmissionSource::Direct).await
+        self.admit_revision_mutation(state, command, AdmissionSource::Direct, None).await
     }
 
     pub(crate) async fn admit_revision_mutation(
@@ -156,6 +189,7 @@ impl ContentService {
         state: &AppState,
         command: AdmitMutationCommand,
         source: AdmissionSource<'_>,
+        staged: Option<PersistedRevisionSourceGuard>,
     ) -> Result<ContentMutationAdmission, ApiError> {
         let revision = command.revision.ok_or_else(|| {
             ApiError::BadRequest(
@@ -176,14 +210,7 @@ impl ContentService {
             priority: DEFAULT_JOB_PRIORITY,
             enrichment_scope: command.enrichment_scope,
         };
-        let outcome = admission_repository::admit_content_request(
-            &state.persistence.postgres,
-            &request,
-            source,
-            None,
-        )
-        .await
-        .map_err(map_atomic_admission_error)?;
+        let outcome = admit_source(state, &request, source, staged).await?;
         let replayed = matches!(outcome, admission_repository::AdmissionOutcome::Replayed(_));
         let bundle = outcome.into_bundle();
         let mut admission = self.get_mutation_admission(state, bundle.mutation.id).await?;

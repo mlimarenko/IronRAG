@@ -1,8 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
 
 mod persistence;
+mod rebuild_staging;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use rebuild_staging::RebuildGraphStaging;
 
 use crate::{
     domains::graph_quality::{ExtractionOutcomeStatus, ExtractionRecoverySummary},
@@ -21,13 +24,7 @@ use persistence::{
     upsert_relation_endpoint_nodes_with_connection,
 };
 
-/// How many per-entity (upsert node + upsert mentions-edge) pipelines we
-/// allow to run in parallel while merging one chunk's extraction output.
-///
-/// 4 is well under the Postgres pool ceiling (worker pool is 40, and a
-/// single job never monopolises more than its own slot), and round-trips
-/// in the pipeline are ON CONFLICT upserts so racing tasks reconcile
-/// through the unique index rather than deadlocking.
+/// Library, projection and lifecycle scope of one chunk merge pass.
 #[derive(Debug, Clone)]
 pub(crate) struct GraphMergeScope {
     pub library_id: uuid::Uuid,
@@ -242,11 +239,11 @@ enum RelationMergeResult {
 /// Bundles the document/chunk rows, candidate set and recovery summary so the
 /// merge entry point stays within the argument budget; every field is read
 /// exactly as before.
-pub(super) struct MergeChunkInput<'a> {
-    pub(super) document: &'a DocumentRow,
-    pub(super) chunk: &'a ChunkRow,
-    pub(super) candidates: &'a GraphExtractionCandidateSet,
-    pub(super) extraction_recovery: Option<&'a ExtractionRecoverySummary>,
+pub(crate) struct MergeChunkInput<'a> {
+    pub(crate) document: &'a DocumentRow,
+    pub(crate) chunk: &'a ChunkRow,
+    pub(crate) candidates: &'a GraphExtractionCandidateSet,
+    pub(crate) extraction_recovery: Option<&'a ExtractionRecoverySummary>,
 }
 
 pub(super) async fn merge_chunk_graph_candidates_with_connection(

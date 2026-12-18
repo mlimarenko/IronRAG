@@ -1,49 +1,20 @@
-# IronRAG routing schema (all supported structural keys are documented here).
-# Unknown structural keys are rejected; keys inside `match` are intentionally
-# open-ended adapter fact names, so use the exact names listed below. A rejected
-# reload keeps the previously valid routing snapshot active.
-#
-# Top-level keys:
-#   default  optional mapping or null; no default. Used when no rule matches.
-#            Both YouTrack kinds are REQUIRED projections, so an intentional
-#            no-match with no default removes every exact-key copy even when
-#            on_missing=ignore. Catalog/config resolution failures are not an
-#            absence decision and preserve the last valid routing snapshot.
-#   rules    optional list; default []. Rules are evaluated in file order and
-#            the first matching rule wins.
-#   policies optional mapping; default {}. Keys are source item kinds. This
-#            connector emits two kinds: "article" (wiki pages) and "issue"
-#            (tasks). They are independent top-level collections, not
-#            parent/child -- an issue never belongs to an article. Any other
-#            kind name is rejected: at start-up the connector refuses to run,
-#            and on hot reload the previous valid file stays active.
-#
-# There are no other keys. Source scope -- project filters, the tag gate and
-# the custom-field allowlist -- is environment configuration in .env; this
-# file decides where an item goes and which per-kind policy it gets,
-# including whether its comments are synced.
+# Set project filters, the required tag and custom fields in .env.
+# The first matching rule wins. Unmatched items go to default.
+# Without a default, a valid no-match removes every exact-key copy of the
+# issue or article, even with on_missing: ignore. Check routes before removing it.
+# A rejected reload keeps the last valid rules. A catalog error is not a no-match.
 
 default:
-  # Required string. This is the canonical IronRAG catalog reference shown as
-  # <workspace-slug>/<library-slug> (the same form used by IronRAG MCP tools).
-  # Use the workspace and library slugs visible in IronRAG. Exactly one "/" is
-  # required; UUIDs and separate workspace keys are not supported.
+  # Use workspace-slug/library-slug, not UUIDs.
   library: default/youtrack-knowledge-base
 
 rules:
-  # "project" is the same match fact on both kinds, so one rule routes an
-  # article and an issue from the same YouTrack project to the same library.
-  # This is the grouping this connector ships with: one library per project,
-  # tasks and articles side by side.
+  # Project rules apply to both articles and issues.
   - description: "Route everything from IRG to its own library"
-    # Required non-empty mapping of adapter fact names to expected YAML values.
-    # Criteria in one match are ANDed. A missing/null fact does not match.
-    # Scalar facts use exact, type-sensitive equality. For a collection fact
-    # (for example "tag" or "custom_field:Assignee"), the expected scalar
-    # must be a member.
+    # All conditions must match. A missing or null value never matches.
+    # Use exact strings. For tags and multi-value fields, specify one member.
     match:
       project: IRG
-    # Required mapping with exactly the required "library" string described above.
     target:
       library: ide/irg
 
@@ -63,8 +34,7 @@ rules:
     target:
       library: ide/review-queue
 
-# Available YouTrack match facts. Every scalar is a string or null when
-# YouTrack omits/hides it; every listed collection is a list, possibly empty.
+# Use the exact names below. Unknown match keys do not match any item.
 #
 # Common to both kinds:
 #   kind                 "article" or "issue" -- use this to write a rule
@@ -85,30 +55,19 @@ rules:
 # "issue" only:
 #   issue_id                       database ID, for example "3-0"
 #   issue_id_readable              readable issue ID, for example "IRG-83"
-#   custom_field:<verbatim name>   one fact for each non-null field admitted by
-#                                  YOUTRACK_CUSTOM_FIELDS. The key preserves
-#                                  spaces, punctuation and case exactly: there
-#                                  are no type/state/priority/assignee aliases,
-#                                  slugification or case folding. Quote the YAML
-#                                  key as shown above. A scalar is a string; a
-#                                  multi-value field is a sorted string list, so
-#                                  one expected scalar uses membership matching.
+#   custom_field:<verbatim name>   non-null field in YOUTRACK_CUSTOM_FIELDS.
+#                                  Quote names and string values such as "true"
+#                                  or "42" so YAML does not change their type.
 
-# Per-kind overrides. Both kind keys are meaningful for this connector. The
-# policies mapping and each kind mapping may be omitted. An individual action
-# may be omitted or null; either inherits the corresponding DEFAULT_POLICY_*
-# environment value. Framework defaults are shown below. No additional policy
-# action values are accepted.
+# Only article and issue are valid policy keys. Omitted or null actions inherit
+# DEFAULT_POLICY_* from the environment. This example overrides duplicate
+# handling for issues: fail reports an error; skip defers the item for another
+# exact-key check. Neither option adopts the conflicting document.
 #
-# include_comments is decided per kind and independently; it has no
-# environment counterpart. true (the default) embeds that kind's comments in
-# the parent document and lets a comment edit advance the parent revision.
-# false never requests that kind's comment endpoint, drops comment-owned
-# attachment descriptors from the projection and, for issues, removes
-# commentsCount from the change token and completeness gate. The value is a
-# strict YAML boolean (true | false), not a quoted string. It hot-reloads with
-# this file: changing it rematerializes every issue, and every article that
-# has comments or comment-owned attachments, on the next sweep.
+# Set include_comments separately for each kind using unquoted true or false.
+# With false the connector skips comment requests, excludes their attachment
+# metadata and ignores the issue comment count. Changing this setting can
+# create new revisions on the next sweep.
 policies:
   article:
     on_new: create                # create | skip; default create
@@ -121,10 +80,4 @@ policies:
     on_changed: replace           # replace | skip; default replace
     on_missing: delete            # delete | ignore; default delete
     include_comments: true        # true | false; default true
-    # Two issues can legitimately render to identical markdown bytes (for
-    # example two near-empty stub tasks in the same project). `skip` never
-    # adopts the conflicting document ID, so one issue would remain
-    # unmaterialized and retry on a later sweep.
-    # Until IronRAG's content-dedup understands per-source item identity
-    # (IRG-81), this connector fails loudly instead of accepting that gap.
     on_duplicate_content: fail    # skip | fail; default skip

@@ -103,36 +103,37 @@ pub(super) fn ensure_exact_literal_context_anchors_retained(
     selected: &mut Vec<(usize, RuntimeMatchedChunk)>,
     anchors: Vec<(usize, RuntimeMatchedChunk)>,
     top_k: usize,
+    value_ranks: &[usize],
 ) {
     ensure_anchor_chunks_retained(
         selected,
         anchors,
         top_k,
-        |selected, protected_anchor_ids, _| {
+        |selected, protected_anchor_ids, (_, anchor)| {
+            let eligible = |rank: &usize, chunk: &RuntimeMatchedChunk| {
+                !protected_anchor_ids.contains(&chunk.chunk_id)
+                    && !value_ranks.contains(rank)
+                    && chunk.score_kind != RuntimeChunkScoreKind::LatestVersion
+                    && (value_ranks.len() < 2
+                        || (chunk.score_kind == anchor.score_kind
+                            && chunk.score_kind.can_yield_overview_slot()))
+            };
             selected
                 .iter()
-                .rposition(|(_, chunk)| {
-                    !protected_anchor_ids.contains(&chunk.chunk_id)
-                        && chunk.score_kind != RuntimeChunkScoreKind::LatestVersion
-                        && structural_literal_inventory_score(chunk) == 0
+                .rposition(|(rank, chunk)| {
+                    eligible(rank, chunk) && structural_literal_inventory_score(chunk) == 0
                 })
                 .or_else(|| {
-                    selected.iter().rposition(|(_, chunk)| {
-                        !protected_anchor_ids.contains(&chunk.chunk_id)
+                    selected.iter().rposition(|(rank, chunk)| {
+                        eligible(rank, chunk)
                             && !matches!(
                                 chunk.score_kind,
-                                RuntimeChunkScoreKind::LatestVersion
-                                    | RuntimeChunkScoreKind::FocusedDocument
+                                RuntimeChunkScoreKind::FocusedDocument
                                     | RuntimeChunkScoreKind::SourceContext
                             )
                     })
                 })
-                .or_else(|| {
-                    selected.iter().rposition(|(_, chunk)| {
-                        !protected_anchor_ids.contains(&chunk.chunk_id)
-                            && chunk.score_kind != RuntimeChunkScoreKind::LatestVersion
-                    })
-                })
+                .or_else(|| selected.iter().rposition(|(rank, chunk)| eligible(rank, chunk)))
         },
         |anchor_chunk_id| {
             tracing::info!(
@@ -148,6 +149,7 @@ pub(super) fn ensure_content_anchor_chunks_retained(
     selected: &mut Vec<(usize, RuntimeMatchedChunk)>,
     anchors: Vec<(usize, RuntimeMatchedChunk)>,
     top_k: usize,
+    value_ranks: &[usize],
 ) {
     ensure_anchor_chunks_retained(
         selected,
@@ -156,8 +158,9 @@ pub(super) fn ensure_content_anchor_chunks_retained(
         |selected, protected_anchor_ids, _| {
             selected
                 .iter()
-                .rposition(|(_, chunk)| {
-                    !protected_anchor_ids.contains(&chunk.chunk_id)
+                .rposition(|(rank, chunk)| {
+                    !value_ranks.contains(rank)
+                        && !protected_anchor_ids.contains(&chunk.chunk_id)
                         && !matches!(
                             chunk.score_kind,
                             RuntimeChunkScoreKind::ContentAnchor
@@ -167,8 +170,9 @@ pub(super) fn ensure_content_anchor_chunks_retained(
                         )
                 })
                 .or_else(|| {
-                    selected.iter().rposition(|(_, chunk)| {
-                        !protected_anchor_ids.contains(&chunk.chunk_id)
+                    selected.iter().rposition(|(rank, chunk)| {
+                        !value_ranks.contains(rank)
+                            && !protected_anchor_ids.contains(&chunk.chunk_id)
                             && chunk.score_kind != RuntimeChunkScoreKind::ContentAnchor
                     })
                 })

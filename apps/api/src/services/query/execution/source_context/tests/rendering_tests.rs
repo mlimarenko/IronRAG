@@ -51,6 +51,24 @@ fn companion_prose_conditions_survive_bounded_context_assembly() {
 }
 
 #[test]
+fn companion_admission_charges_the_same_text_as_the_verifier() {
+    let document_id = Uuid::now_v7();
+    let revision_id = Uuid::now_v7();
+    let documents = HashMap::from([(document_id, document_row(document_id, revision_id))]);
+    for (kind, content, normalized) in [
+        ("code_block", "# time limits\nretry_limit = 5", "time limits\nretry_limit = 5"),
+        ("endpoint_block", "#[route]\npath = /api/items", "[route]\npath = /api/items"),
+        ("table_row", "items | GET | /api/items", "name: items | method: GET | path: /api/items"),
+    ] {
+        let mut row = chunk_row(document_id, revision_id, 2, kind, content);
+        row.normalized_text = normalized.into();
+        let expected = super::super::super::chunk_support::chunk_answer_source_text(&row);
+        let companion = map_companion_chunk(row, 1.0, &documents, &[]).unwrap();
+        assert_eq!(companion.source_text, expected, "{kind}");
+    }
+}
+
+#[test]
 fn structural_source_profile_marker_is_recognized_without_kind() {
     let document_id = Uuid::now_v7();
     let revision_id = Uuid::now_v7();
@@ -266,16 +284,10 @@ fn companions_enrich_duplicate_chunks_with_missing_paths() {
 }
 
 #[test]
-fn map_companion_chunk_drops_orphan_documents_without_heads() {
-    // Contract update mirrors `map_chunk_hit`: companion chunks are
-    // no longer dropped on plain revision-id mismatch — only when
-    // the owning document has both heads null (orphan).
+fn map_companion_chunk_rejects_stale_and_missing_heads() {
     let document_id = Uuid::now_v7();
     let stale_revision_id = Uuid::now_v7();
     let mut orphan = document_row(document_id, Uuid::now_v7());
-    orphan.active_revision_id = None;
-    orphan.readable_revision_id = None;
-    let document_index = HashMap::from([(document_id, orphan)]);
     let row = chunk_row(
         document_id,
         stale_revision_id,
@@ -284,7 +296,9 @@ fn map_companion_chunk_drops_orphan_documents_without_heads() {
         "[source_profile unit_count=3]",
     );
 
-    let mapped = map_companion_chunk(row, 1.0, &document_index, &[]);
-
-    assert!(mapped.is_none());
+    let current = HashMap::from([(document_id, orphan.clone())]);
+    assert!(map_companion_chunk(row.clone(), 1.0, &current, &[]).is_none());
+    orphan.active_revision_id = None;
+    orphan.readable_revision_id = None;
+    assert!(map_companion_chunk(row, 1.0, &HashMap::from([(document_id, orphan)]), &[]).is_none());
 }

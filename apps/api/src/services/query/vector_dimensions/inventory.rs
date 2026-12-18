@@ -184,7 +184,8 @@ pub(crate) async fn ensure_active_embedding_profile_key(
     library_id: Uuid,
     expected_embedding_profile_key: &str,
 ) -> AnyhowResult<()> {
-    let active_embedding_profile_key = load_active_embedding_profile_key(state, library_id).await?;
+    let active_embedding_profile_key =
+        load_active_embedding_profile_key(state, &state.persistence.postgres, library_id).await?;
     validate_active_embedding_profile_key(
         library_id,
         expected_embedding_profile_key,
@@ -192,14 +193,15 @@ pub(crate) async fn ensure_active_embedding_profile_key(
     )
 }
 
-async fn load_active_embedding_profile_key(
+pub(crate) async fn load_active_embedding_profile_key<'e>(
     state: &AppState,
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     library_id: Uuid,
 ) -> AnyhowResult<String> {
     let binding = state
         .application_services
         .ai_catalog
-        .resolve_active_runtime_binding(state, library_id, AiBindingPurpose::EmbedChunk)
+        .resolve_active_runtime_binding_with_executor(state, executor, library_id, AiBindingPurpose::EmbedChunk)
         .await
         .with_context(|| {
             format!("failed to re-resolve active embed_chunk binding for library {library_id}")
@@ -214,8 +216,12 @@ async fn load_active_embedding_profile_key(
 
 #[async_trait]
 impl ActiveEmbeddingProfileSource for AppState {
-    async fn active_embedding_profile_key(&self, library_id: Uuid) -> AnyhowResult<String> {
-        load_active_embedding_profile_key(self, library_id).await
+    async fn active_embedding_profile_key(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        library_id: Uuid,
+    ) -> AnyhowResult<String> {
+        load_active_embedding_profile_key(self, connection, library_id).await
     }
 }
 

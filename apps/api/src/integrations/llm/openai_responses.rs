@@ -25,7 +25,7 @@ impl std::fmt::Debug for OpenAiResponsesReplay {
 pub(super) fn request_body(
     request: &ToolUseRequest,
     resolved: &ResolvedProviderRuntime,
-) -> Result<Vec<u8>> {
+) -> Result<tokio_util::bytes::Bytes> {
     let mut input = Vec::new();
     let mut pending = HashSet::new();
     for message in &request.messages {
@@ -59,6 +59,14 @@ pub(super) fn request_body(
                     bail!("tool result has no matching Responses function call");
                 }
                 let output = message.content.as_deref().context("tool result missing content")?;
+                let output = if let Some(image) = &message.tool_image {
+                    json!([
+                        {"type": "input_text", "text": output},
+                        {"type": "input_image", "image_url": image.data_url()}
+                    ])
+                } else {
+                    json!(output)
+                };
                 input
                     .push(json!({"type": "function_call_output", "call_id": id, "output": output}));
             }
@@ -134,7 +142,7 @@ pub(super) fn request_body(
         }
     }
     obj.entry("service_tier").or_insert(json!("default"));
-    serde_json::to_vec(&body).context("failed to serialize Responses request")
+    super::request::serialize_request_body(&body)
 }
 
 pub(super) fn parse_response(
@@ -397,6 +405,22 @@ mod tests {
             body["input"][4],
             json!({"type":"function_call_output","call_id":"call_1","output":"found"})
         );
+        req.messages.last_mut().unwrap().tool_image = Some(
+            super::super::ToolImage::new(
+                (uuid::Uuid::now_v7(), uuid::Uuid::now_v7()),
+                "image/png",
+                super::super::types_tests::raster_bytes(image::ImageFormat::Png),
+            )
+            .unwrap(),
+        );
+        let body: Value =
+            serde_json::from_slice(&request_body(&req, &resolved()).unwrap()).unwrap();
+        assert_eq!(body["input"][4]["call_id"], "call_1");
+        assert_eq!(body["input"][4]["output"][0], json!({"type":"input_text","text":"found"}));
+        assert_eq!(body["input"][4]["output"][1]["type"], "input_image");
+        super::super::types_tests::assert_png_data_url(&body["input"][4]["output"][1]["image_url"]);
+        req.messages.last_mut().unwrap().tool_call_id = Some("wrong".into());
+        assert!(request_body(&req, &resolved()).is_err());
         req.messages.pop();
         req.messages.push(ChatMessage::tool_result("wrong", "lookup", "found"));
         assert!(request_body(&req, &resolved()).is_err());

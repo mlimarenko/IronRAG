@@ -59,7 +59,7 @@ pub enum MaintenanceClass {
 }
 
 impl MaintenanceClass {
-    /// Stable kebab-case string used in `maintenance_job_run.class`.
+    /// Stored class name used by the scheduler and CLI.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -164,6 +164,7 @@ pub struct MaintenanceJobRun {
     pub last_started_at: Option<DateTime<Utc>>,
     pub heartbeat_at: Option<DateTime<Utc>>,
     pub last_completed_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<DateTime<Utc>>,
     pub rows_removed_total: i64,
     pub bytes_reclaimed_total: i64,
     pub error_code: Option<String>,
@@ -451,38 +452,38 @@ pub async fn update_cursor(
     Ok(())
 }
 
-/// Mark a lease as completed and re-queue for `next_interval`.
-///
-/// `next_interval` becomes the row's `next_due_at`, which is the gate's
-/// time-based re-arm deadline: the scheduler passes the class's
-/// `full_pass_interval` for a finished sweep, so the next `next_due_at` is the
-/// safety full-pass deadline, and `tick_interval` while work remains.
-///
-/// Resets attempts and error state — the row is healthy again. Adds
-/// `rows_removed` and `bytes_reclaimed` to the running totals; pass zero
-/// when the sweeper had nothing to do. Guarded by `state = 'leased' and
-/// owner_node = $owner` so a sweeper whose lease was already reaped and
-/// re-acquired by another node cannot clobber the new occupant's row.
+pub enum Completion {
+    Succeeded { rows_removed: i64, bytes_reclaimed: i64 },
+    Deferred,
+}
+
+/// Release the current owner's lease and schedule the next run. A deferral
+/// advances the cooldown but does not break a streak of failed attempts.
 pub async fn complete(
     pool: &PgPool,
     run_id: Uuid,
     owner_node: &str,
-    rows_removed: i64,
-    bytes_reclaimed: i64,
+    completion: Completion,
     next_interval: Duration,
 ) -> Result<(), LeaseError> {
-    let interval_secs = next_interval.as_secs() as i64;
+    let (rows_removed, bytes_reclaimed, succeeded) = match completion {
+        Completion::Succeeded { rows_removed, bytes_reclaimed } => {
+            (rows_removed, bytes_reclaimed, true)
+        }
+        Completion::Deferred => (0, 0, false),
+    };
     let updated = sqlx::query(
         "update maintenance_job_run \
          set state = 'pending', \
              last_completed_at = now(), \
+             last_success_at = case when $6 then now() else last_success_at end, \
              heartbeat_at = null, \
              owner_node = null, \
              rows_removed_total = rows_removed_total + $2, \
              bytes_reclaimed_total = bytes_reclaimed_total + $3, \
-             attempts = 0, \
-             error_code = null, \
-             error_text = null, \
+             attempts = case when $6 then 0 else attempts end, \
+             error_code = case when $6 then null else error_code end, \
+             error_text = case when $6 then null else error_text end, \
              next_due_at = now() + make_interval(secs => $4::double precision), \
              updated_at = now() \
          where id = $1 and state = 'leased' and owner_node = $5",
@@ -490,8 +491,9 @@ pub async fn complete(
     .bind(run_id)
     .bind(rows_removed)
     .bind(bytes_reclaimed)
-    .bind(interval_secs as f64)
+    .bind(next_interval.as_secs() as f64)
     .bind(owner_node)
+    .bind(succeeded)
     .execute(pool)
     .await?;
     ensure_owned_update(run_id, updated.rows_affected())?;
@@ -597,16 +599,10 @@ pub async fn fail(
     Ok(outcome)
 }
 
-/// Clear a dead-letter mark and return the row to the scheduler.
+/// `ironrag-maintenance lease clear-failure` requeues one dead-lettered job.
 ///
-/// Wired into the operator CLI (`ironrag-maintenance repair clear-failure`)
-/// so a human can resume a class after fixing the root cause.
-///
-/// `last_started_at` is reset to NULL as part of the re-arm: the
-/// changed-library gate in [`acquire_next_due`] schedules a never-started row
-/// unconditionally, so an operator's explicit resume is not swallowed by the
-/// fence until the safety full-pass interval elapses. `last_completed_at`
-/// stays as the operational completion record.
+/// Reset `last_started_at` so [`acquire_next_due`] need not wait for a source
+/// change. Keep `last_completed_at` because requeueing is not a completed run.
 pub async fn clear_dead_letter(
     pool: &PgPool,
     class: MaintenanceClass,

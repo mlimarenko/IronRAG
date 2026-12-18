@@ -82,10 +82,12 @@ pub(crate) async fn publication_item_is_visible(
     .await
 }
 
-/// Current intent remains unresolved until its exact bound item is public.
-/// Callers use alias `h`. Historical policy and revision chronology cannot
-/// discharge the retained current intent; only canonical public membership can.
+/// Only membership in `content_current_revision` resolves the head's intent.
+/// Reuse an unfiltered left join on the document and its owner when present.
 macro_rules! unresolved_head_suppression {
+    (current_revision) => {
+        "h.visibility_intent_id is not null and current_revision.revision_id is null"
+    };
     () => {
         "h.visibility_intent_id is not null and not exists (
          select 1 from content_current_revision current_revision
@@ -94,6 +96,23 @@ macro_rules! unresolved_head_suppression {
     };
 }
 pub(crate) use unresolved_head_suppression;
+
+/// Keep the publication lookup correlated with each selected document.
+/// `offset 0` prevents PostgreSQL from flattening the view into the outer joins.
+/// Select channel columns only after the text publication migration.
+macro_rules! selected_document_revision_join {
+    ($projection:literal) => {
+        concat!(
+            "left join lateral (select ",
+            $projection,
+            " from content_current_revision
+              where document_id = d.id and workspace_id = d.workspace_id and library_id = d.library_id
+              offset 0
+          ) current_revision on true"
+        )
+    };
+}
+pub(crate) use selected_document_revision_join;
 
 macro_rules! null_head_repair_eligibility {
     () => {
@@ -208,19 +227,54 @@ impl ContentDocumentReadSnapshot {
             && self.head.readable_revision_id == other.head.readable_revision_id
             && self.head.visibility_intent_id == other.head.visibility_intent_id
     }
+
+    fn has_same_read(&self, current: &Self) -> bool {
+        self.has_same_publication(current)
+            && self.inspection_revision_id == current.inspection_revision_id
+            && self.inspection_source_file_name == current.inspection_source_file_name
+    }
 }
 
-/// Select publication and the revision the inspector may show in one statement.
-/// The latter can include an admitted source that has not published any text.
-pub(crate) async fn list_document_read_snapshots(
-    postgres: &PgPool,
-    document_ids: &[Uuid],
-) -> Result<Vec<ContentDocumentReadSnapshot>, sqlx::Error> {
-    sqlx::query_as(concat!(
-        "select d.id as document_id, d.workspace_id, d.library_id, d.external_key,
+#[derive(Default, FromRow)]
+pub(crate) struct DocumentChannelStates {
+    pub(crate) vector_state: Option<String>,
+    pub(crate) graph_state: Option<String>,
+    pub(crate) mutation_state: Option<String>,
+    pub(crate) queue_state: Option<String>,
+}
+
+macro_rules! document_channel_columns {
+    () => {
+        "current_revision.vector_state, current_revision.graph_state,
+         mutation.mutation_state::text as mutation_state, job.queue_state, "
+    };
+}
+pub(crate) use document_channel_columns;
+
+macro_rules! document_activity_join {
+    () => {
+        " left join content_mutation_reference ref on ref.id = h.latest_mutation_id
+          left join content_mutation mutation
+            on mutation.id = ref.id and mutation.workspace_id = d.workspace_id
+           and mutation.library_id = d.library_id
+          left join lateral (
+              select queue_state::text as queue_state from ingest_job
+              where mutation_id = mutation.id
+              order by queued_at desc, id desc
+              limit 1
+          ) job on true "
+    };
+}
+pub(crate) use document_activity_join;
+
+// Only readers that return channel status need the mutation and job lookups.
+macro_rules! document_read_snapshots_sql {
+    ($projection:literal, $columns:expr, $joins:expr) => {
+        concat!(
+            "select d.id as document_id, d.workspace_id, d.library_id, d.external_key,
              d.document_state::text as document_state, d.deleted_at, (",
-        unresolved_head_suppression!(),
-        ") as suppressed,
+            unresolved_head_suppression!(current_revision),
+            ") as suppressed,
             current_revision.revision_id as active_revision_id,
             current_revision.revision_id as readable_revision_id,
             h.visibility_intent_id, h.latest_mutation_id,
@@ -229,17 +283,16 @@ pub(crate) async fn list_document_read_snapshots(
             coalesce(h.head_updated_at, d.created_at) as head_updated_at,
             case when current_revision.revision_id is not null
                 then h.document_summary end as document_summary,
-            current_revision.source_file_name,
-            coalesce(current_revision.revision_id, admitted.id) as inspection_revision_id,
+            current_revision.source_file_name, ",
+            $columns,
+            "coalesce(current_revision.revision_id, admitted.id) as inspection_revision_id,
             coalesce(current_revision.source_file_name,
                      admitted.replacement->>'fileName') as inspection_source_file_name
          from content_document d
          left join content_document_head h on h.document_id = d.id
-         left join content_current_revision current_revision
-            on current_revision.document_id = d.id
-           and current_revision.workspace_id = d.workspace_id
-           and current_revision.library_id = d.library_id
-         left join lateral (
+         ",
+            selected_document_revision_join!($projection),
+            " left join lateral (
              select r.id, r.admission_identity->'replacement' as replacement,
                     r.checksum, r.byte_size, r.mime_type
              from content_revision r
@@ -253,25 +306,54 @@ pub(crate) async fn list_document_read_snapshots(
             and admitted.replacement->'byteSize' = to_jsonb(admitted.byte_size)
             and admitted.replacement->>'mimeType' = admitted.mime_type
             and jsonb_typeof(admitted.replacement->'fileName') = 'string'
-            and admitted.replacement->>'fileName' ~ '[^[:space:]]'
-         where d.id = any($1)",
+            and admitted.replacement->>'fileName' ~ '[^[:space:]]' ",
+            $joins,
+            " where d.id = any($1)",
+        )
+    };
+}
+
+/// Select publication and the revision the inspector may show in one statement.
+/// The latter can include an admitted source that has not published any text.
+pub(crate) async fn list_document_read_snapshots(
+    postgres: &PgPool,
+    document_ids: &[Uuid],
+) -> Result<Vec<ContentDocumentReadSnapshot>, sqlx::Error> {
+    sqlx::query_as(document_read_snapshots_sql!("revision_id, source_file_name", "", ""))
+        .bind(document_ids)
+        .fetch_all(postgres)
+        .await
+}
+
+pub(crate) async fn revalidated_document_channels<'e>(
+    postgres: impl Executor<'e, Database = Postgres>,
+    snapshot: &ContentDocumentReadSnapshot,
+) -> Result<Option<DocumentChannelStates>, sqlx::Error> {
+    #[derive(FromRow)]
+    struct CurrentRead {
+        #[sqlx(flatten)]
+        snapshot: ContentDocumentReadSnapshot,
+        #[sqlx(flatten)]
+        channels: DocumentChannelStates,
+    }
+    let current = sqlx::query_as::<_, CurrentRead>(document_read_snapshots_sql!(
+        "revision_id, source_file_name, vector_state, graph_state",
+        document_channel_columns!(),
+        document_activity_join!()
     ))
-    .bind(document_ids)
-    .fetch_all(postgres)
-    .await
+    .bind([snapshot.head.document_id].as_slice())
+    .fetch_optional(postgres)
+    .await?;
+    Ok(current.filter(|row| snapshot.has_same_read(&row.snapshot)).map(|row| row.channels))
 }
 
 pub(crate) async fn document_read_snapshot_is_current(
     postgres: &PgPool,
     snapshot: &ContentDocumentReadSnapshot,
 ) -> Result<bool, sqlx::Error> {
-    Ok(get_document_read_snapshot(postgres, snapshot.head.document_id).await?.is_some_and(
-        |current| {
-            snapshot.has_same_publication(&current)
-                && snapshot.inspection_revision_id == current.inspection_revision_id
-                && snapshot.inspection_source_file_name == current.inspection_source_file_name
-        },
-    ))
+    Ok(get_document_read_snapshot(postgres, snapshot.head.document_id)
+        .await?
+        .is_some_and(|current| snapshot.has_same_read(&current)))
 }
 
 pub(crate) async fn get_document_read_snapshot(

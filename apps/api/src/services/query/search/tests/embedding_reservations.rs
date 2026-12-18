@@ -9,9 +9,8 @@ use crate::integrations::llm::{
     EmbeddingResponse, LlmGateway, VisionRequest, VisionResponse,
 };
 
-use super::super::{
-    embedding::{dispatch_revision_chunk_embedding_batch, embedding_provider_failure},
-    failures::fail_embed_chunks_preserving_partial,
+use super::super::embedding::{
+    dispatch_revision_chunk_embedding_batch, embedding_provider_failure,
 };
 
 #[derive(Default)]
@@ -121,7 +120,7 @@ async fn cancelled_batch_does_not_dispatch() {
 }
 
 #[test]
-fn embedding_provider_identity_survives_anyhow_and_partial_vector_policy() {
+fn embedding_provider_identity_survives_anyhow_context() {
     use crate::integrations::{provider_budget::ProviderBudgetError, retry::ProviderCallError};
     use crate::services::query::error::QueryServiceError;
     use crate::shared::provider_http::ProviderDispatchRefusal;
@@ -138,11 +137,7 @@ fn embedding_provider_identity_survives_anyhow_and_partial_vector_policy() {
         query_error.provider_failure().and_then(|failure| failure.refusal_code()),
         Some("dispatch_authority")
     );
-    assert!(query_error.preserves_partial_vectors());
-    let result = fail_embed_chunks_preserving_partial::<()>(Uuid::from_u128(22), query_error);
-    let error = result.expect_err("partial vector policy returns the original failure");
-    assert_eq!(error.provider_call_id(), Some(id));
-    assert_eq!(error.kind(), "QueryServiceError::ProviderAdmissionRefused");
+    assert_eq!(query_error.kind(), "QueryServiceError::ProviderAdmissionRefused");
 }
 
 #[test]
@@ -153,5 +148,4 @@ fn non_provider_failures_do_not_acquire_provider_identity() {
     let error = QueryServiceError::from(error);
     assert!(matches!(error, QueryServiceError::Internal(_)));
     assert_eq!(error.provider_call_id(), None);
-    assert!(!error.preserves_partial_vectors());
 }

@@ -13,7 +13,7 @@ use crate::{
             IngestAttemptMutationOutcome, IngestRevisionExtractArtifact,
             IngestRevisionWriteAuthority,
         },
-        repositories,
+        repositories::{self, content_document_list_repository::LibrarySummarySnapshot},
     },
     interfaces::http::router_support::ApiError,
     services::query::vector_dimensions::invalidate_library_embedding_profile_inventory,
@@ -105,39 +105,6 @@ pub struct CreateKnowledgeRevisionCommand {
 #[derive(Debug, Clone)]
 pub struct PromoteKnowledgeDocumentCommand {
     pub document_id: Uuid,
-}
-
-#[derive(Debug, Clone)]
-pub struct CreateKnowledgeChunkCommand {
-    pub chunk_id: Uuid,
-    pub workspace_id: Uuid,
-    pub library_id: Uuid,
-    pub document_id: Uuid,
-    pub revision_id: Uuid,
-    pub chunk_index: i32,
-    pub chunk_kind: Option<String>,
-    pub content_text: String,
-    pub normalized_text: String,
-    pub span_start: Option<i32>,
-    pub span_end: Option<i32>,
-    pub token_count: Option<i32>,
-    pub support_block_ids: Vec<Uuid>,
-    pub section_path: Vec<String>,
-    pub heading_trail: Vec<String>,
-    pub literal_digest: Option<String>,
-    pub chunk_state: String,
-    pub text_generation: Option<i64>,
-    pub vector_generation: Option<i64>,
-    pub quality_score: Option<f32>,
-    pub window_text: Option<String>,
-    /// Earliest record timestamp aggregated into this chunk (JSONL ingest
-    /// only; None for non-temporal sources). Sourced from the authoritative
-    /// `record_jsonl::extract_chunk_temporal_bounds` helper at ingest time.
-    pub occurred_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Latest record timestamp aggregated into this chunk. Equals
-    /// `occurred_at` for single-record chunks; None when `occurred_at` is
-    /// None.
-    pub occurred_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Clone, Default)]
@@ -364,111 +331,6 @@ impl KnowledgeService {
         Ok(map_revision_row(row))
     }
 
-    pub async fn write_chunk(
-        &self,
-        state: &AppState,
-        command: CreateKnowledgeChunkCommand,
-    ) -> Result<KnowledgeChunk, ApiError> {
-        let row = state
-            .document_store
-            .upsert_chunk(&crate::infra::knowledge_rows::KnowledgeChunkRow {
-                chunk_id: command.chunk_id,
-                workspace_id: command.workspace_id,
-                library_id: command.library_id,
-                document_id: command.document_id,
-                revision_id: command.revision_id,
-                chunk_index: command.chunk_index,
-                chunk_kind: command.chunk_kind,
-                content_text: command.content_text,
-                normalized_text: command.normalized_text,
-                span_start: command.span_start,
-                span_end: command.span_end,
-                token_count: command.token_count,
-                support_block_ids: command.support_block_ids,
-                section_path: command.section_path,
-                heading_trail: command.heading_trail,
-                literal_digest: command.literal_digest,
-                chunk_state: command.chunk_state,
-                text_generation: command.text_generation,
-                vector_generation: command.vector_generation,
-                quality_score: command.quality_score,
-                window_text: command.window_text.clone(),
-                occurred_at: command.occurred_at,
-                occurred_until: command.occurred_until,
-            })
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        state
-            .graph_store
-            .upsert_revision_chunk_edge(command.revision_id, command.chunk_id, command.library_id)
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        Ok(map_chunk_row(row))
-    }
-
-    pub async fn write_chunks(
-        &self,
-        state: &AppState,
-        commands: Vec<CreateKnowledgeChunkCommand>,
-    ) -> Result<Vec<KnowledgeChunk>, ApiError> {
-        if commands.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let rows = commands
-            .iter()
-            .map(|command| crate::infra::knowledge_rows::KnowledgeChunkRow {
-                chunk_id: command.chunk_id,
-                workspace_id: command.workspace_id,
-                library_id: command.library_id,
-                document_id: command.document_id,
-                revision_id: command.revision_id,
-                chunk_index: command.chunk_index,
-                chunk_kind: command.chunk_kind.clone(),
-                content_text: command.content_text.clone(),
-                normalized_text: command.normalized_text.clone(),
-                span_start: command.span_start,
-                span_end: command.span_end,
-                token_count: command.token_count,
-                support_block_ids: command.support_block_ids.clone(),
-                section_path: command.section_path.clone(),
-                heading_trail: command.heading_trail.clone(),
-                literal_digest: command.literal_digest.clone(),
-                chunk_state: command.chunk_state.clone(),
-                text_generation: command.text_generation,
-                vector_generation: command.vector_generation,
-                quality_score: command.quality_score,
-                window_text: command.window_text.clone(),
-                occurred_at: command.occurred_at,
-                occurred_until: command.occurred_until,
-            })
-            .collect::<Vec<_>>();
-
-        let inserted = state
-            .document_store
-            .insert_chunks(&rows)
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-
-        let mut chunk_ids_by_revision =
-            std::collections::BTreeMap::<Uuid, (Uuid, Vec<Uuid>)>::new();
-        for command in &commands {
-            let entry = chunk_ids_by_revision
-                .entry(command.revision_id)
-                .or_insert_with(|| (command.library_id, Vec::new()));
-            entry.1.push(command.chunk_id);
-        }
-        for (revision_id, (library_id, chunk_ids)) in chunk_ids_by_revision {
-            state
-                .graph_store
-                .insert_revision_chunk_edges(revision_id, &chunk_ids, library_id)
-                .await
-                .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        }
-
-        Ok(inserted.into_iter().map(map_chunk_row).collect())
-    }
-
     pub async fn list_revision_chunks(
         &self,
         state: &AppState,
@@ -622,66 +484,40 @@ impl KnowledgeService {
         state: &AppState,
         library_id: Uuid,
     ) -> Result<KnowledgeLibrarySummary, ApiError> {
-        let (dashboard_snapshot, generations) = tokio::try_join!(
-            async {
-                repositories::content_document_list_repository::load_library_dashboard_snapshot(
-                    &state.persistence.postgres,
-                    library_id,
-                )
-                .await
-                .map_err(|e| ApiError::internal_with_log(e, "internal"))
-            },
+        let (snapshot, generations) = tokio::try_join!(
+            load_library_summary_snapshot(state, library_id),
             self.list_library_generations(state, library_id),
         )?;
 
-        Ok(build_library_summary_from_dashboard_snapshot(
-            library_id,
-            &dashboard_snapshot,
-            generations.into_iter().next(),
-        ))
+        Ok(build_library_summary(library_id, &snapshot, generations.into_iter().next()))
     }
 }
 
-pub(crate) fn build_library_summary_from_dashboard_snapshot(
+pub(crate) async fn load_library_summary_snapshot(
+    state: &AppState,
     library_id: Uuid,
-    dashboard_snapshot: &repositories::content_document_list_repository::LibraryDashboardSnapshot,
-    latest_generation: Option<KnowledgeLibraryGeneration>,
-) -> KnowledgeLibrarySummary {
-    let metrics = &dashboard_snapshot.metrics;
-    let graph_ready_document_count = metrics.graph_ready;
-    let graph_sparse_document_count = metrics.graph_sparse;
-
-    build_library_summary(
+) -> Result<LibrarySummarySnapshot, ApiError> {
+    repositories::content_document_list_repository::load_library_summary_snapshot(
+        &state.persistence.postgres,
         library_id,
-        LibrarySummaryInputs {
-            document_counts_by_status: metrics.status_counts(),
-            graph_ready_document_count,
-            graph_sparse_document_count,
-            typed_fact_document_count: dashboard_snapshot.typed_fact_document_count,
-            graph_snapshot: dashboard_snapshot.graph_snapshot.as_ref(),
-            latest_generation,
-        },
+        &state.runtime_graph_projection_cache.counts,
     )
+    .await
+    .map_err(|e| ApiError::internal_with_log(e, "internal"))
 }
 
-struct LibrarySummaryInputs<'a> {
-    document_counts_by_status: std::collections::BTreeMap<String, i64>,
-    graph_ready_document_count: i64,
-    graph_sparse_document_count: i64,
-    typed_fact_document_count: i64,
-    graph_snapshot: Option<&'a repositories::RuntimeGraphSnapshotRow>,
-    latest_generation: Option<KnowledgeLibraryGeneration>,
-}
-
-fn build_library_summary(
+pub(crate) fn build_library_summary(
     library_id: Uuid,
-    inputs: LibrarySummaryInputs<'_>,
+    snapshot: &LibrarySummarySnapshot,
+    latest_generation: Option<KnowledgeLibraryGeneration>,
 ) -> KnowledgeLibrarySummary {
     use ironrag_contracts::graph::GraphStatus;
-    let graph_status = match inputs.graph_snapshot {
+    let metrics = &snapshot.dashboard.metrics;
+    let graph = snapshot.dashboard.graph_snapshot.as_ref();
+    let graph_status = match graph {
         None => GraphStatus::Empty,
         Some(snapshot) => match snapshot.graph_status.as_str() {
-            "ready" if inputs.graph_sparse_document_count > 0 => GraphStatus::Partial,
+            "ready" if metrics.graph_sparse > 0 => GraphStatus::Partial,
             "ready" => GraphStatus::Ready,
             "empty" => GraphStatus::Empty,
             "stale" => GraphStatus::Stale,
@@ -695,14 +531,16 @@ fn build_library_summary(
     KnowledgeLibrarySummary {
         library_id,
         graph_status,
-        document_counts_by_status: inputs.document_counts_by_status,
-        node_count: inputs.graph_snapshot.map_or(0, |snapshot| i64::from(snapshot.node_count)),
-        edge_count: inputs.graph_snapshot.map_or(0, |snapshot| i64::from(snapshot.edge_count)),
-        graph_ready_document_count: inputs.graph_ready_document_count,
-        graph_sparse_document_count: inputs.graph_sparse_document_count,
-        typed_fact_document_count: inputs.typed_fact_document_count,
-        updated_at: chrono::Utc::now(),
-        latest_generation: inputs.latest_generation,
+        graph_updated_at: graph.map(|row| row.updated_at),
+        document_counts_by_status: metrics.status_counts(),
+        node_count: snapshot.graph_counts.node_count,
+        edge_count: snapshot.graph_counts.edge_count,
+        relation_count: snapshot.graph_counts.relation_count,
+        graph_ready_document_count: metrics.graph_ready,
+        graph_sparse_document_count: metrics.graph_sparse,
+        typed_fact_document_count: snapshot.dashboard.typed_fact_document_count,
+        updated_at: metrics.recomputed_at,
+        latest_generation,
     }
 }
 
@@ -884,7 +722,7 @@ fn map_typed_technical_fact_row(
     })
 }
 
-fn map_library_generation_row(
+pub(crate) fn map_library_generation_row(
     row: crate::infra::knowledge_rows::KnowledgeLibraryGenerationRow,
 ) -> KnowledgeLibraryGeneration {
     let generation_state = if row.active_graph_generation > 0 {
@@ -901,6 +739,8 @@ fn map_library_generation_row(
         library_id: row.library_id,
         generation_kind: "library".to_string(),
         generation_state: generation_state.to_string(),
+        active_graph_generation: row.active_graph_generation,
+        degraded_state: (row.degraded_state != "ready").then_some(row.degraded_state),
         source_revision_id: None,
         created_at: row.updated_at,
         completed_at: None,
@@ -1010,51 +850,74 @@ mod tests {
         ));
     }
 
+    fn summary_snapshot() -> LibrarySummarySnapshot {
+        LibrarySummarySnapshot {
+            dashboard: repositories::content_document_list_repository::LibraryDashboardSnapshot {
+                metrics: ironrag_contracts::documents::LibraryDocumentMetrics {
+                    total: 8,
+                    ready: 1,
+                    processing: 1,
+                    queued: 1,
+                    paused: 1,
+                    failed: 1,
+                    canceled: 1,
+                    pending_materialization: 1,
+                    empty: 1,
+                    graph_ready: 0,
+                    graph_sparse: 1,
+                    readable: 2,
+                    recomputed_at: chrono::Utc::now(),
+                },
+                graph_snapshot: None,
+                typed_fact_document_count: 3,
+                oldest_available_queued_job_at: None,
+            },
+            graph_counts: Default::default(),
+        }
+    }
+
     #[test]
     fn library_summary_reports_measured_typed_fact_document_count() {
-        let summary = build_library_summary(
-            Uuid::nil(),
-            LibrarySummaryInputs {
-                document_counts_by_status: std::collections::BTreeMap::new(),
-                graph_ready_document_count: 0,
-                graph_sparse_document_count: 0,
-                typed_fact_document_count: 3,
-                graph_snapshot: None,
-                latest_generation: None,
-            },
-        );
-
+        let summary = build_library_summary(Uuid::nil(), &summary_snapshot(), None);
         assert_eq!(summary.typed_fact_document_count, 3);
     }
 
     #[test]
     fn library_summary_uses_status_buckets_independent_of_graph_coverage() {
-        let snapshot = repositories::content_document_list_repository::LibraryDashboardSnapshot {
-            metrics: ironrag_contracts::documents::LibraryDocumentMetrics {
-                total: 8,
-                ready: 1,
-                processing: 1,
-                queued: 1,
-                paused: 1,
-                failed: 1,
-                canceled: 1,
-                pending_materialization: 1,
-                empty: 1,
-                graph_ready: 0,
-                graph_sparse: 1,
-                readable: 2,
-                recomputed_at: chrono::Utc::now(),
-            },
-            graph_snapshot: None,
-            typed_fact_document_count: 0,
-            oldest_available_queued_job_at: None,
-        };
-        let summary = build_library_summary_from_dashboard_snapshot(Uuid::nil(), &snapshot, None);
+        let mut snapshot = summary_snapshot();
+        let summary = build_library_summary(Uuid::nil(), &snapshot, None);
         assert_eq!(summary.document_counts_by_status.len(), 8);
         for status in ironrag_contracts::documents::DocumentStatus::ALL {
             assert_eq!(summary.document_counts_by_status.get(status.as_str()), Some(&1));
         }
         assert_eq!(summary.graph_sparse_document_count, 1);
         assert!(!summary.document_counts_by_status.contains_key("graph_sparse"));
+        assert_eq!(summary.graph_updated_at, None);
+
+        let updated_at = chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(1);
+        snapshot.dashboard.graph_snapshot = Some(repositories::RuntimeGraphSnapshotRow {
+            library_id: Uuid::nil(),
+            graph_status: "stale".into(),
+            projection_version: 2,
+            topology_generation: 3,
+            node_count: 1,
+            edge_count: 0,
+            provenance_coverage_percent: None,
+            last_built_at: Some(chrono::DateTime::UNIX_EPOCH),
+            last_error_message: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            updated_at,
+        });
+        snapshot.graph_counts = repositories::RuntimeGraphProjectionCountsRow {
+            node_count: 4,
+            edge_count: 3,
+            relation_count: 2,
+        };
+        let stale = build_library_summary(Uuid::nil(), &snapshot, None);
+        assert_eq!((stale.node_count, stale.edge_count, stale.relation_count), (4, 3, 2));
+        assert_eq!(stale.graph_status, ironrag_contracts::graph::GraphStatus::Stale);
+        assert_eq!(stale.updated_at, snapshot.dashboard.metrics.recomputed_at);
+        assert_eq!(stale.graph_updated_at, Some(updated_at));
+        assert_eq!(stale.document_counts_by_status, summary.document_counts_by_status);
     }
 }

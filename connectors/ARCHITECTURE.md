@@ -1,5 +1,9 @@
 # Connector architecture
 
+[Run a connector](README.md) · [BookStack](#bookstack) ·
+[Git repositories](#git-repositories) · [YouTrack](#youtrack) ·
+[Confluence](#confluence)
+
 ## Framework
 
 The adapter reads the source. The framework routes each item, applies the
@@ -18,7 +22,7 @@ and cursors. A rejected routing reload leaves the last valid rules in effect.
 | Unchanged source token | May skip `fetch` after checking the route, dependent census and readable revision. | Fetch the complete item again, including visibility. |
 | `SourceFetchMaterialized` | Apply `on_new` or `on_changed`. | Honor `on_new` for a missing target. Replace unsafe or outdated copies even under `on_changed=skip`. |
 | `SourceFetchDelete` | Apply `on_missing`. | Remove all exact-key copies even under `on_missing=ignore`. |
-| `SourceFetchDeferred` | Keep content and cursor. | Keep content and cursor. |
+| `SourceFetchDeferred` | Keep content and cursor. | Keep both unless the source offers a [new snapshot to confirm](#fetch-outcomes). |
 
 #### Confirming a `REQUIRED` creation
 
@@ -76,6 +80,13 @@ It matches the operation, workspace, library, mutation and
 alone is not enough: the revision must still own the readable head and the
 old copies must still be unreadable.
 
+If a different revision is readable before the cursor commits, the connector
+checks `GET /v1/content/documents/{documentId}/revisions`. It stops polling
+the old operation only if the published revision is its direct child under
+the same intent and a second check confirms the head and all copies. It keeps
+the original keys and receipts, leaves the cursor unchanged and waits for
+the source observation to change. Matching bytes alone prove no ownership.
+
 Changing the enrichment plan keeps the intent but requires a new payload key.
 For an accepted replacement, the connector first verifies `READY` and ownership
 of the public head. New requests omit `enrichment_scope` for both the default
@@ -111,103 +122,70 @@ The cursor transaction checks the observation, attempt phases, keys, receipts
 and expected copy set. It cannot lock a remote head. IronRAG determines which
 operation owns the readable revision.
 
-The reaper runs only after a complete census: for every primary `kind` the
-adapter declares, the framework walks every IronRAG list page under the
-adapter's external-key prefix and deletes any active document whose
-`(kind, item_id)` was not seen this sweep. `iter_items` finishing normally is
-the adapter's proof that every live primary item was yielded. An adapter that
-loses that proof part-way (an unreadable repository, an unparseable listing
-record) keeps yielding what it can and then raises `IncompleteCensusError`;
-any other exception is a failed enumeration. In both cases the enumerated
-items are still pushed, `SyncReport.census_complete` stays `false`, the
-sweep counts one error and nothing is reaped, because absence from an
-incomplete census is not evidence of deletion. Items an operator excluded by
-configuration are outside the census scope, not missing from it. Every
-adapter must declare `missing_enforcement(kind)` explicitly. `POLICY` follows
-the kind's `on_missing` setting; `REQUIRED` deletes after a complete census
-even when that setting is `ignore`.
+### Cleanup
 
-Dependent kinds (a page's attachments and inline images) are never enumerated;
-they exist only as the `dependents` tuple of a parent fetch. Their lifecycle is
-durable membership, not the sweep's `seen` set. A complete source fetch is the
-proof of its actual dependent set: the orchestrator claims each dependent in
-`dependent_membership` before pushing it, records the parent's census (its
-`change_token` and `dependents_token`) once every dependent is applied, and in
-the same transaction releases the claims that fetch omitted. Released copies
-are deleted only by the completeness-gated dependent reaper, subject to the
-dependent kind's `on_missing`. No remaining claims is not sufficient orphan
-proof while an enumerated legacy owning parent has no census; a shared image
-may still belong to it. A copy another parent claims stays. A dependent the
-server proves is unsupported
-(`content_unsupported`, whether from a failed operation or a synchronous 400
-admission problem) is terminally accounted: it is recorded as an
-enumerated member but not materialized, its claim and any existing server copy
-are kept, and the census settles as usual. A deferred dependent push, or one
-that fails without a server-proven content rejection, records no census, so
-nothing is released. A parent that vanishes (a fetch delete, a webhook delete,
-a required no-route, absence from a complete census) releases its whole set; a
-parent the policy retains keeps it. Adapters bound dependent drift with
-`SourceItemRef.dependents_token`, derived from a per-sweep index that is
-independent of the parent's own token: when a parent's primary token is
-unchanged but its census is absent or recorded at other tokens, the
-orchestrator fetches it anyway, confirms the primary copy without rewriting it,
-and proves the dependent set. A ref without a `dependents_token` is never
-proven and is refetched every sweep.
+Only a normal return from `iter_items` establishes a complete census.
+If a repository is unreadable or a listing record cannot be parsed, the
+adapter yields what it can and then raises `IncompleteCensusError`. This
+or any other enumeration error leaves `census_complete=false`. The connector
+counts one error, finishes the items already queued and skips cleanup.
 
-Dependent settlement is independent of primary success after a validated,
-identity-bound terminal POLICY primary operation failure. The same dependent
-phase applies the actual tuple, never an invented empty census. The typed
-`OrchestrationFailedError` retains the original primary exception, completed
-dependent outcomes, and any dependent-phase exception. Sync counts the primary
-error and actual dependent counters (plus a dependent error if present);
-webhooks still receive an exception. The failed primary cursor stays unchanged
-and historical operations stay failed on later retries. A failed/deferred
-dependent writes no census. Unvalidated failures, incomplete fetches, and
-REQUIRED materializations do not qualify for independent settlement. Neither
-ownership nor the dependent reaper's completeness gate is relaxed.
+After a complete census, the reaper reads every IronRAG list page under each
+primary kind's external-key prefix. For an unseen `(kind, item_id)`, including
+an item excluded by configuration, the adapter's `missing_enforcement(kind)`
+decides what happens. `POLICY` follows `on_missing`; `REQUIRED` deletes all
+exact-key copies even under `ignore`.
 
-The reaper's dependent phase runs after the primary phase and only when
-`SyncReport.dependent_census_complete` is true: the census was complete and
-every enumerated primary that owns copies holds a parent census. A primary
-owns copies once this connector has pushed it (a cursor) or claimed a member
-for it; that is exactly the state in which unclaimed copies can exist —
-copies from a fetch that died before proving its set. An enumerated item this
-connector never pushed and never claimed for
-(unrouted, or one whose only copy is already deleted) cannot own an unclaimed
-dependent, so it does not withhold the phase; withholding on it would leave
-real orphans unreapable for as long as the source keeps listing it. One
-unproven owning parent does withhold the phase for the whole sweep
-(`sync.dependent_census_incomplete`, which names the blocking parents); the
-proving refetch closes that gap on the following sweeps.
+Attachments and inline images come from the parent fetch (`dependents`).
+The orchestrator records each claim in `dependent_membership` before pushing
+the copy. When all dependents are accounted for, one transaction saves the
+parent's `change_token` and `dependents_token` and releases omitted claims.
+A deleted parent releases all claims. A parent retained by policy keeps them.
 
-Webhook-only connectors with dependent kinds run a request-driven background
-worker. Every authenticated, parsed webhook delivery requests the canonical
-`SyncManager.run_once` sweep, even when its handler raises after a dependent
-settlement. The response does not await synchronization. Requests coalesce;
-the worker waits for an active manual sweep and uses the existing completeness
-gate before deleting released copies. Incoming deliveries during a sweep request
-one follow-up; sweep mutations never request more work themselves. There is no
-periodic poller or automatic retry loop for unproven owners in webhook mode.
+If a failed operation or an HTTP 400 admission response reports
+`failureDisposition=content_unsupported`, the dependent still belongs to
+the parent. The connector keeps its claim and any existing copy, records it
+in the census and skips materialization. A deferred push or any other failure
+records no census and releases nothing.
 
-A parent absent from a complete census is forgotten whether or not it was ever
-proven: claims are written before their dependent's push, so a parent can hold
-claims with no census row, and skipping it would leave the copies it claimed
-unreapable. Withdrawing a library the target no longer has
-(`StateStore.delete_by_library`) drops the claims in it and the censuses that
-proved them together, so a narrowed membership is never mistaken for a
-parent's own verdict.
+`SourceItemRef.dependents_token` comes from a separate per-sweep index.
+Even for an unchanged parent, the connector refetches the dependent set if
+the census is missing, either token changed or `dependents_token` is absent.
+It can confirm the primary copy without rewriting it.
+
+After a terminal `POLICY` failure, the connector can still apply the fetched
+dependents if the fetch was complete and the failed operation matches the
+parent. A missing list never counts as an empty one. This exception does not
+apply to `REQUIRED`. `OrchestrationFailedError` carries the parent error,
+completed dependent outcomes and any dependent error. The sweep counts each
+outcome, the webhook fails and the parent cursor stays unchanged. A retry
+does not rewrite the failed operation.
+
+After primary cleanup, every listed parent with a cursor or a claim must
+have a census. One missing census blocks dependent cleanup for the whole
+sweep: an apparently unclaimed image may still belong to that parent.
+`sync.dependent_census_incomplete` identifies the blockers. Otherwise
+`dependent_census_complete` is true and the reaper applies each dependent
+kind's `on_missing` only to copies with no remaining claims.
+
+If a parent disappears from a complete listing, release its claims even if
+it never finished a fetch. When a library disappears, `StateStore.delete_by_library`
+removes its claims and the corresponding censuses together. Losing a library
+does not prove that the parent dropped those attachments.
+
+### Sweep scheduling and timeouts
 
 One process runs one sweep at a time. During a sweep, `POST /sync/run`
 returns HTTP 409 and the scheduler skips its turn. Cancelling a
 sweep stops its item tasks before the next sweep can start.
 
-In `GET /sync/status`, `active.in_flight` includes tasks waiting for a slot
-under `SYNC_CONCURRENCY`. `items_completed` counts attempts, including
-failures. Even when it equals `items_seen`, enumeration may have stopped early.
-`slo_met` is true only if both censuses are complete, no work was deferred,
-no errors, item timeouts or listing failures occurred, and the sweep took at
-most `SYNC_TARGET_DURATION_SECONDS` (default: 7200). Otherwise, check the
-counters in `sync.slo_breached`.
+In [webhook mode](README.md#when-documents-disappear), background cleanup
+uses `SyncManager.run_once` and waits for an active manual sweep. Deliveries
+during a sweep request one follow-up. A sweep never schedules its own retry.
+
+`SYNC_TARGET_DURATION_SECONDS` sets the target for the [sweep report](README.md#check-a-sweep).
+It does not cancel a slow sweep. `items_completed` can equal `items_seen`
+even when enumeration stopped early.
 
 The item timeout starts when a slot opens. `SYNC_ITEM_TIMEOUT_SECONDS` covers
 fetch, push and dependents. On timeout, the connector cancels the task,
@@ -220,81 +198,45 @@ Push, listed-document reap and exact-absence confirmation for the same
 `(kind, item_id)` also share one process-local identity lock. Reaping compares
 the pre-sweep cursor and location evidence before a mutation, so a webhook or
 item push that changes the identity after listing makes the reap defer instead
-of deleting fresh state. This is a single-process guarantee. Supported
-deployments run one replica with `Recreate`, and the server pidfile rejects a
-second process using the same state; the framework does not provide a
-distributed lock for multi-replica operation.
+of deleting fresh state. Run one replica with `Recreate`. The
+[process lock](README.md#state-volume-permissions) does not coordinate replicas
+on different hosts.
 
-The shared HTTP client applies `REQUEST_TIMEOUT_SECONDS` to each IronRAG
-request, including create, revision and delete admission and each operation
-status read, except for two blocking calls that carry their own budget:
-`REVISION_CREATE_TIMEOUT_SECONDS` for a synchronous revision-create POST and
-`EXECUTE_INGEST_JOB_TIMEOUT_SECONDS` for the exact-job execute POST, which runs
-that job's whole ingest pipeline before it answers. There is no separate or
-derived mutation-admission timeout. An
-HTTP request timeout follows the normal item or webhook error path; it is not
-converted into a deferred outcome, and the new source token is not recorded as
-applied. A timed-out admission may still have reached IronRAG, so the timeout
-does not prove that no mutation occurred; the next sweep reconciles the exact
-remote state.
+#### IronRAG requests and timeouts
 
-Accepted revisions and deletes are polled through
-`GET /v1/ops/operations/{id}`. `OPERATION_POLL_INTERVAL_SECONDS` controls the
-poll cadence and `OPERATION_POLL_BUDGET_SECONDS` bounds the whole poll. A
-revision that does not become terminal within that budget is deferred to the
-next sweep without applying the new token. Its dependents wait, and a deferred
-dependent restores the primary cursor to its prior version and records no
-parent census. A delete poll
-timeout propagates as an error and leaves its state available for exact-key
-reconciliation on a later sweep. Sync reports count structurally deferred
-revision outcomes in `deferred`; they do not classify generic request timeouts
-that way.
+The HTTP client uses `REQUEST_TIMEOUT_SECONDS` except for revision admission
+(`REVISION_CREATE_TIMEOUT_SECONDS`) and [executing a named ingest job](README.md#execute-one-admitted-ingest-job)
+(`EXECUTE_INGEST_JOB_TIMEOUT_SECONDS`). Job execution shares the client's
+rate limit but gets only one attempt.
+
+Connection failures before sending (`ConnectError`, `ConnectTimeout`) and
+HTTP 429 share `IRONRAG_RETRY_MAX` retries. Backoff starts at
+`IRONRAG_RETRY_BACKOFF_SECONDS` and doubles per attempt. A 429 can specify
+`Retry-After` instead. `IRONRAG_RETRY_MAX_SLEEP_SECONDS` caps either delay.
+Only 429 pauses other requests from the same client, even on the last attempt.
+
+The client rejects redirects and does not retry 5xx responses or read, write
+and protocol failures. An interrupted write may have reached IronRAG. The
+connector reports the error and checks the remote state on the next sweep
+before advancing the cursor.
+
+For admitted operations the connector reads `GET /v1/ops/operations/{operationId}`
+every `OPERATION_POLL_INTERVAL_SECONDS`. `OPERATION_POLL_BUDGET_SECONDS`
+covers all reads, retries and waits. If this budget expires:
+
+- A creation or revision is `deferred`. The connector keeps its receipt and
+  does not apply the new source token. Dependents wait. A deferred dependent
+  restores the primary cursor and prevents a parent census.
+- A delete counts as an error. The connector retains the location for the
+  next exact-key check.
+
+A request timeout before the poll budget expires counts as an error, not
+`deferred`.
 
 After enumeration, the reaper has `REAPER_LIST_TIMEOUT_SECONDS` to list each
 library and prefix. A timeout or request failure increments `reap_list_failures`
 and skips that list without deleting its documents. A confirmed missing
 library is not a listing failure.
-
-The comparison also includes the routed library, but a cursor is not a
-document-ownership record. `cursor` stores the successfully applied source
-token and current route; `document_location` is the sole durable registry of
-every verified `(source item, library, document)` copy. Before enumeration,
-each sweep snapshots a per-kind scan scope that unions every cursor route with
-every verified location library, plus the corresponding rows as compare-and-set
-evidence. Current routing targets are added during reaping. A cursor-only row
-can therefore nominate a library for exact discovery without claiming a
-document in it.
-
-If routing moves a still-existing item, the new copy is registered without
-forgetting the old location. The reaper can inspect the old library and either
-delete that copy or retain it under `on_missing=ignore`. A failed delete leaves
-its location registered for retry. An exact empty scan clears only the target
-location and a cursor that still points to that library; a cursor already moved
-to a new library is preserved. If either row changed since the pre-sweep
-snapshot, the cleanup defers. If an enumerated item establishes no successful
-route or push target, existing copies are retained for transient fetch and
-routing failures; the typed `REQUIRED` intentional no-route case above is the
-exception.
-
-The cursor's `current_library_id` is scan scope only, not proof of document
-ownership. Only exact-key discovery or a validated create/revision can populate
-`document_location`.
-
-Before a discovered document ID can authorize a no-op, revision or delete, the
-framework validates the requested library and exact canonical external key and
-records that verified location. Required materialization and deletion use the
-same scope across current routing targets, the pre-sweep cursor/location union,
-the current cursor and durable locations. A source ref must also equal
-`adapter.external_key(kind, item_id)` and round-trip through
-`parse_external_key` before routing, fetching or any IronRAG mutation; malformed
-identity therefore cannot redirect a delete.
-
-### Why a Protocol instead of inheritance
-
-`SourceAdapter` is a `typing.Protocol` so adapters can be plain classes
-without imports from the framework's class hierarchy. This keeps the
-framework dependency surface flat (you only import the data shapes you
-return) and makes adapters trivially mockable in tests.
 
 ### SQLite state
 
@@ -313,380 +255,174 @@ atomically, but SQLite does not sync every commit to disk.
   verified set. `dependent_membership` records which parents still reference
   each dependent copy in each library.
 
-### Why per-kind policy
+`cursor.current_library_id` tells the connector where to look. It does not
+identify a document. Only a verified create, revision or exact match on both
+library and external key can add a `document_location`.
 
-Different items derived from the same source have different update
-shapes. Pages: create + replace + delete. Images: create + replace +
-*ignore* on missing (content-addressed; a digest no live page references
-right now may return). Drafts: skip new + skip changed + delete on
-missing (only push when published).
+Before listing items, the connector snapshots each kind's cursor routes and
+locations. Cleanup also checks current routing targets. `REQUIRED` writes and
+deletes check the live cursor and locations as well. If a webhook changes a
+row after the snapshot, cleanup defers rather than deleting the newer copy.
 
-For a dependent kind, `on_missing` governs a copy no proven parent claims:
-one released by a parent's complete fetch, one whose parent vanished, or one
-listed by the dependent phase without a claim. A copy another parent still
-claims is not missing and is never deleted by that policy; `ignore` retains
-the unclaimed copy and its membership stays released.
+Moving a document preserves the old location. Under `POLICY`, `on_missing`
+determines whether to keep that copy. A failed delete leaves the location for
+retry. A scan that confirms absence clears only that location and a cursor
+still pointing there. It cannot remove a cursor that has already moved.
+For dependents, `on_missing=ignore` keeps the unclaimed copy, not the claim.
 
 ### Failure modes
 
 | Symptom | Framework behaviour |
 |---------|---------------------|
-| `iter_items` raises `IncompleteCensusError` after yielding what it could | Enumerated items are pushed, `sync.census_incomplete` names the failed scopes, `census_complete=false`, reaper is **not** run. Next sweep retries. |
-| `iter_items` raises anything else | Same outcome via `sync.enumeration_error`: pushes already started are awaited, reaper is **not** run (would falsely delete unseen items). |
-| `fetch` returns `SourceFetchDeferred` | No IronRAG call or cursor update; the existing target remains eligible for a later stable sweep. A parent's previously proven dependent set is kept as is. |
-| A dependent of a materialized parent is deferred | The primary cursor is restored, no parent census is recorded and nothing is released; the claim the push made stays, so the copy is not reaped. |
-| A parent's complete fetch omits a dependent it claimed before | The claim is released with the census; physical deletion waits for the completeness-gated dependent reaper and follows the dependent kind's `on_missing`. An unproven legacy owner withholds cleanup even without a claim. |
-| An enumerated parent has no parent census at the end of a complete sweep | `dependent_census_complete=false`, `sync.dependent_census_incomplete`; primary kinds are reaped, dependent kinds are not. The orchestrator refetches the parent on the next sweep to prove it. |
-| `fetch` returns `SourceFetchDelete(POLICY)` | The kind's `on_missing` policy decides whether to delete or retain the target. |
-| `fetch` returns `SourceFetchDelete(REQUIRED)` | Every known or exactly discovered target copy must be absent even when `on_missing=ignore`; locations and the materialized cursor are removed only as each absence is established, and a cacheable decision is recorded only after all deletions succeed. A visibility-forced REQUIRED decision also increments `SyncReport.skipped_limited_visibility`, independently of `reaped`/`skipped_empty`: the same decision also lands in one of those counters, but only this one says the visibility gate is what excluded the entity, and a still-limited entity keeps producing the decision on every sweep without another deletion. |
-| A `SourceFetchMaterialized(REQUIRED)` write fails or is deferred | Keep the target and accepted visibility intents. Do not advance the cursor. [Check the receipt or retry the original request](#replacements-and-retries). |
-| Valid routing config has no matching rule or default | `UnroutedError` is intentional. `POLICY` preserves content as `unrouted`; `REQUIRED` establishes exact-key absence even under `on_missing=ignore`. |
-| Route/catalog resolution fails | Existing content and cursor state are preserved; the error is not treated as an intentional no-route decision. |
-| IronRAG 5xx | Raised as `IronRagError`; orchestrator surfaces in `sync.errors` and continues with the next item. |
-| IronRAG polls a failed operation carrying `failureDisposition=content_unsupported` | Counted in `skipped_unsupported` (`sync.item_content_unsupported`), not `errors`; the item stays in the sweep's keep-set, so it is not reaped, but its bytes cannot become ingestible. Every other disposition (`retry_exhausted`, `operational_terminal`), a null or unknown disposition (an older or newer server) and any HTTP problem (401/403/404/409/429/5xx) stays in `errors`; `failureCode` is audit evidence, never the skip decision. |
-| IronRAG rejects an upload admission with HTTP 400 carrying `failureDisposition=content_unsupported` | The synchronous carrier of the same proof, counted in `skipped_unsupported` (`sync.item_content_unsupported`), not `errors`. The extension on any other status (401/403/404/409/429/5xx), a 400 without it, or an unknown value stays in `errors`; a 409 `duplicate_content` keeps its own typed error. The server is not required to emit the extension yet: without it the connector fails closed. |
-| A dependent the server proves unsupported | Terminally accounted in its parent's census: claimed and kept (never reaped because of the terminal outcome), recorded as an enumerated member but not materialized, and the census settles normally so `dependent_census_complete` can become true. Any other dependent failure (including `retry_exhausted`) records no census and withholds the dependent phase. |
-| One of several copy deletions fails | Successfully deleted locations stay removed, failed locations and any still-relevant cursor remain retryable; no authoritative-absence cache is written. |
-| IronRAG 409 duplicate content | `on_duplicate_content=skip` records the cursor but no conflicting document ID or location; `fail` raises. The skipped source remains eligible for a later exact lookup/create attempt. |
-| Source returns HTTP 429 or 5xx | The adapter controls retries and backoff. |
-| Two processes share `STATE_DB_PATH` and its pidfile | The second process cannot acquire the lock and exits. |
+| `sync.census_incomplete` | `IncompleteCensusError` names the failed scopes. Finish queued work and skip cleanup. |
+| `sync.enumeration_error` | Another listing error. Finish queued work and skip cleanup. |
+| `sync.dependent_census_incomplete` | Skip dependent cleanup only. Refetch the affected parents on the next sweep. |
+| A dependent is deferred | Restore the primary cursor. Keep the claim and record no new parent census. |
+| A `REQUIRED` write fails or is deferred | Keep the accepted intents and cursor. [Check the receipt or retry the original request](#replacements-and-retries). |
+| `exclusion=limited_visibility` | Count the decision in `skipped_limited_visibility` as well as `reaped` or `skipped_empty`. A later sweep can count the same exclusion without another deletion. |
+| IronRAG returns 5xx or [runs out of retries](#ironrag-requests-and-timeouts) | Count the item in `errors` and continue. |
+| A failed operation or HTTP 400 on upload admission carries `failureDisposition=content_unsupported` | Keep the item and increment `skipped_unsupported` (`sync.item_content_unsupported`). No other HTTP status qualifies. `failureCode` alone never permits a skip. |
+| One of several deletes fails | Keep the outstanding locations and any relevant cursor. Cache absence only after all deletes succeed. |
+| `409 duplicate_content` on create | `fail` reports an error. `skip` never adopts the conflicting document. Under `POLICY` it saves the cursor without a document ID. Under `REQUIRED` it checks the exact key, defers the item and leaves the cursor unchanged. |
+| Source returns HTTP 429, 502, 503 or 504 | BookStack, Confluence and YouTrack apply their own retry limits and honor `Retry-After`. YouTrack also retries HTTP 500. |
+| `PidfileBusyError` | The service, `--once` and `seed_cursor` take the same [exclusive lock](README.md#state-volume-permissions) before opening SQLite. The second writer exits. |
+
+For a failed operation, a missing or unknown disposition, `retry_exhausted`
+or `operational_terminal` counts as an error.
 
 ### Webhook handlers
 
-The framework does not assume a vendor webhook format. Adapters that
-*do* receive webhooks register one or more `WebhookHandler`s; the
-framework mounts each at `/webhook/{name}`, does bearer-token auth,
-parses JSON, and hands the dict to the handler. The handler is expected
-to translate the payload into one or more `SourceItemRef`s and call
-`Orchestrator.push_ref` on each — same code path as the sync loop.
+In `webhook` and `both` modes, send a JSON object to `POST /webhook/{name}`.
+The connector requires `ADMIN_BEARER_TOKEN` as a bearer token. A configured
+source signature is an additional check, not an alternative to the bearer.
+Malformed JSON or a value other than an object returns HTTP 400 before the
+handler runs. An empty body is treated as `{}`.
 
-This keeps webhooks and periodic sync coherent: a `page_update` webhook
-runs through identical routing + policy + state machinery as the same
-page surfacing on the next sweep.
+The handler uses `Orchestrator.push_ref` for creates and updates and
+`Orchestrator.delete_by_ref` for deletes. A delete event still follows the
+kind's `on_missing` policy, even if the current route no longer resolves.
+On HTTP 202 check `result.action`: the handler can ignore an event.
+[Background cleanup](README.md#when-documents-disappear) runs separately.
 
 ### Adapter responsibilities
 
-Each adapter handles source authentication, retries and pagination. It exposes
-vendor-specific fields such as books or spaces through `routing_facts`.
-The next sweep reconciles unfinished IronRAG writes using the SQLite journal.
+Implement the `SourceAdapter` protocol. The adapter handles source access,
+retries and pagination and exposes routing fields through `routing_facts`.
 
----
+- `parse_external_key(external_key(kind, id))` must return `(kind, id)`.
+  Return `None` for another source's keys. The framework checks both directions
+  before routing, fetching or mutating a document.
+- Derive `change_token` from the source, never the sweep time.
+- Set `SourceFetchDeferred.recheck_ref` only for a new `REQUIRED` snapshot
+  of the same item. Its `change_token` must change and its `dependents_token`
+  must stay the same. Never request a recheck instead of a required deletion.
+- List primary items in `iter_items`. Return dependents with their parent,
+  not as primary items. If the set is incomplete, defer the parent rather
+  than dropping a member. See [cleanup](#cleanup).
+- Use synthetic test data only. Do not copy hostnames, customer names or text
+  from a real corpus.
 
 ## BookStack
 
-### Position in the stack
+Pages keep the key `bookstack:page:<id>` across renames. Attachments use
+`bookstack:attachment:<id>` and inline images use `bookstack:image:<digest>`
+with the first 16 hex digits of the content SHA-256. Shelves, books and chapters
+provide routing context, not separate documents.
 
-```
-┌─────────────────┐  page_create/update/delete   ┌──────────────────────┐
-│   BookStack     │ ───────────────────────────▶ │  bookstack-connector │
-│   (wiki)        │   webhook (HMAC or Bearer)   │   (this service)     │
-└────────┬────────┘                              └──────────┬───────────┘
-         │                                                  │
-         │ /api/pages/{id}/export/markdown                  │ POST /v1/content/libraries/{id}/documents
-         │ /api/pages/{id}                                  │ POST /v1/content/documents/{id}/revisions
-         │                                                  │ DELETE /v1/content/documents/{id}
-         │                                                  │ GET /v1/ops/operations/{id}
-         ▼                                                  ▼
-┌─────────────────┐                              ┌──────────────────────┐
-│   BookStack     │                              │       IronRAG        │
-│   REST API      │                              │   (canonical RAG)    │
-└─────────────────┘                              └──────────────────────┘
-```
+### Authenticated REST
 
-The connector is the **only** component that holds vendor knowledge. IronRAG
-keeps using its existing `content_document.external_key` as the canonical
-identity surface; everything BookStack-flavoured (token format, retry headers,
-event names) is contained here.
+Set `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`. The adapter uses
+`/api/pages` summaries for routing and fetches more context for rules such as
+`shelf`, `shelf_ids` and `tag`. Other routing fields include `page_id`,
+`page_slug`, `name`, `book_id`, `book`, `chapter_id` and `chapter`.
 
-### Event lifecycle
+The page token is `updated_at`. Before listing pages, the adapter reads
+`/api/attachments` and hashes each page's attachment IDs and update times.
+A changed attachment set triggers a fetch even if the page token is unchanged.
+If the index fails, the sweep stops before processing pages or deleting copies.
 
-1. BookStack fires a webhook on page create / update / delete.
-2. Connector authorises the request (HMAC SHA-256 over body **or** Bearer token).
-3. `webhook.parse_event` filters for `page_create | page_update | page_delete`;
-   non-page events return `202 ignored`.
-4. The handler maps the event to a `SourceItemRef` and hands it to the
-   framework orchestrator:
-   - For create/update: `Orchestrator.push_ref` fetches the page export
-     (markdown by default) via BookStack REST, looks up an existing IronRAG
-     document by `external_key = bookstack:page:<id>`, then either creates the
-     document or creates a new revision.
-   - For delete: `Orchestrator.delete_by_ref` looks up the document, calls
-     `DELETE /v1/content/documents/{id}`.
-5. Revisions and deletes are asynchronous on the IronRAG side: the API hands
-   back an operation id which the framework polls to a terminal state via
-   `GET /v1/ops/operations/{id}`. Chunk reuse + the image-checksum gate kick
-   in for revisions (no full re-embed for unchanged content).
+`BOOKSTACK_PAGE_FORMAT` accepts `markdown` (default), `html`, `plaintext` or
+`pdf`. All formats include attachments as dependents. Only the Markdown
+export also supplies inline images. An unreadable attachment or image defers
+the whole page. A successful response with non-image content does too.
+BookStack's own 404 for an uploaded image excludes that image; a 404 for
+the page export applies the page's `on_missing` policy.
 
-Document creation carries no idempotency key. IronRAG can answer with a typed
-duplicate-content 409 naming an existing exact-key or byte-identical document.
-Under `on_duplicate_content=skip`, the connector records the source cursor but
-does not adopt that document ID or write a location; `fail` raises instead.
-Revisions reuse the request key stored in SQLite. Each delete attempt gets a
-fresh UUID. The connector looks up the exact key again to confirm absence.
+`POST /webhook/bookstack` accepts `page_create`, `page_update` and
+`page_delete` with a positive integer `related_item.id`. Other events or
+invalid page IDs return `result.action=ignored`. When `BOOKSTACK_WEBHOOK_SECRET` is set,
+send `X-BookStack-Signature` in addition to the [required bearer](#webhook-handlers).
+Check the page's `on_missing` before relying on a delete notification.
+Removing the page releases its claims; [cleanup](#cleanup) handles its
+attachments and images separately.
 
-### Failure modes and behaviour
+### Guest polling
 
-| Event from BookStack | Outcome on the IronRAG side |
-|----------------------|-----------------------------|
-| `page_update` for an unknown page (404 from `/api/pages/{id}/export`) | Returns `SourceFetchDelete(POLICY)`; `on_missing` decides whether exact-key copies are deleted or retained. |
-| `page_delete` for a page never ingested | Target absence is confirmed; no IronRAG mutation is needed. |
-| `page_delete` for an ingested page with attachments and images | The page copy is deleted and its dependent membership released; attachments and images await the completeness-gated dependent reaper, which follows their kind's `on_missing`. |
-| `/api/attachments` (the per-sweep attachment index) fails | The enumeration fails loud: pages cannot be yielded with an unknown dependent set; nothing is pushed or reaped this sweep. |
-| A page's attachment list, an attachment payload or an inline image download fails during fetch | The page is deferred; its previously proven dependent set is kept. A foreign host answering for an external attachment, and a 2xx that is not an image, are read failures too: only BookStack's own 404 for an upload excludes the image from the set and proves that copy gone. |
-| BookStack returns 429 / 5xx | up to `BOOKSTACK_RETRY_MAX` retries with `Retry-After` honoured |
-| IronRAG returns 4xx | propagated as a typed `IronRagProblemError` (RFC 9457 problem details); FastAPI returns 502 to BookStack so it can retry |
-| Webhook missing/invalid auth | 401 / 403; BookStack admin sees the failure and rotates the secret |
+Set `BOOKSTACK_GUEST_POLLING=true`, `BOOKSTACK_PAGE_FORMAT=html` and
+`RUN_MODE=poll`. Leave BookStack API credentials and webhook settings unset.
+An API authentication failure never switches the connector to guest mode.
 
-### Mapping rules
-
-* **External key** is the only identity surface used:
-  `bookstack:page:<page_id>`. A rename or slug change keeps the same key;
-  IronRAG sees a new revision, not a delete + create.
-* **Dependents token** of a page is the sha256 of its attachments' `id` and
-  `updated_at` from the instance-wide `/api/attachments` index, read once per
-  sweep. A re-uploaded, added or removed attachment moves it and the page is
-  refetched to re-prove its set even when the page itself is unchanged. Inline
-  images are bounded by the page's own `updated_at`: the markdown referencing
-  them changes with the page.
-* **Books / chapters** are not ingested. Their identifiers/slugs are emitted
-  as routing facts when BookStack exposes them.
-* **Routing facts** are summary-first. During a full sweep the adapter emits
-  `page_id`, `page_slug`, `name`, `book_id`, `book`, `chapter_id`, `chapter`,
-  `shelf_ids`, `shelf`, and `tag`. It builds full page context and refreshes
-  the shelf reverse-index only when `routing.yaml` rules require facts missing
-  from the `/api/pages` summary, such as `shelf`, `shelf_ids`, or `tag`.
-* **Format**: `BOOKSTACK_PAGE_FORMAT` defaults to `markdown` because IronRAG's
-  Markdown adapter is the cleanest path; `html`, `plaintext`, and `pdf` are
-  also accepted (the orchestrator forwards the matching MIME type to IronRAG).
-
-### What the connector deliberately does NOT do
-
-* No BookStack-specific sync state outside the framework cursor. Polling,
-  webhook handling, policies, and orphan reaping are owned by the shared
-  connector framework.
-* No vendor-specific logic in IronRAG itself — the IronRAG repo only sees
-  documents and revisions tagged with an external key.
-* No persistence of its own. The mapping `bookstack:page:<id> → IronRAG
-  document_id` is owned by IronRAG (`content_document.external_key`).
-* No HMAC verification of outbound IronRAG signatures (the connector is a
-  sender, not a receiver, of IronRAG webhook events; if you also want to
-  receive `revision.ready` from IronRAG and forward elsewhere, that lives in
-  a separate subscriber service).
-
-### Operational notes
-
-* Sized for low write throughput (typical wiki traffic: dozens of edits per
-  hour). One uvicorn worker is enough for that rate; a reverse-proxy ahead of
-  the connector is mandatory for TLS but optional for load distribution.
-* Logs are structured JSON via structlog; key fields per event include
-  `page_id`, `event_kind`, `external_key`, `action`, and
-  `ironrag_document_id`.
-* Health: `GET /health` returns `status`, the source name in `connector`, and
-  the build stamp in `version`.
-* Routing targets are canonical `<workspace-slug>/<library-slug>` catalog
-  references. The framework resolves them at startup and on a successful
-  `routing.yaml` hot reload, so internal ID changes do not leak into operator
-  configuration. One connector instance may route pages and their dependents
-  across multiple IronRAG libraries and workspaces.
-
-
----
+The adapter follows the public catalog and book contents. Each sweep reads
+the public HTML, images and attachments again: the catalog provides neither
+a change token nor an attachment index. A listed page that returns 404 is
+deferred. Only a later complete listing can establish that it disappeared.
+Unreadable books and rules that require `shelf`, `shelf_ids` or `tag` prevent
+a complete census and block cleanup.
 
 ## Git repositories
 
-### Overview
+`repos.yaml` selects repositories, branches and files. The adapter reloads
+changes at the next sweep. `routing.yaml` maps admitted files to libraries
+using `repo`, `branch`, `path`, `dir`, `ext`, `top_dir`, `repo_url` when
+available, and fields from the repository's `facts` map.
 
-```
-                          repos.yaml                  routing.yaml
-                              │                            │
-                              ▼                            ▼
-git remote / local tree ──► GitReposAdapter ──► ironrag_connector framework ──► IronRAG
-       (git CLI)                                  (routing / state / sync)        HTTP
-```
+1. For a remote, the Git CLI makes a bare clone with `--filter=blob:none`,
+   then fetches `+refs/heads/*:refs/heads/*` with pruning on later sweeps.
+   The per-repository lock protects clone and fetch. Persist
+   `GITREPOS_CLONE_ROOT` (default `./repo-cache`) to reuse clones. For
+   custom SSH ports, mount `/var/lib/ironrag-connector/.ssh/config`.
+   A `local_path` uses local refs without fetching or reading uncommitted edits.
+2. `git ls-tree -r -l -z` lists each branch. The adapter applies `include`,
+   `exclude` and the smaller of `max_file_bytes` and `GITREPOS_MAX_FILE_BYTES`.
+3. The [file ID](src/ironrag_connector/sources/gitrepos/mapping.py) is
+   `<repo>:<branch>:<path>`. Each component is percent-encoded separately.
+   Prefix the ID with `gitrepos:file:` for the external key. For example,
+   `docs` on `main` at `guide/start.md` maps to
+   `gitrepos:file:docs:main:guide%2Fstart.md`.
+4. The change token is the blob SHA. An unrelated commit leaves it unchanged.
+   When a fetch is needed, `git cat-file blob <sha>` reads the listed bytes.
 
-The adapter is the only piece of code that touches git. Everything
-else — the cursor, the per-kind policy, the orphan reaper, the
-HTTP server — is the connector framework.
+### When a file disappears
 
-### Lifecycle of one file
+| Condition | Result |
+|---|---|
+| Clone or fetch fails (`gitrepos.repo.ensure_failed`) | Mark all configured branches of that repository incomplete. |
+| A configured branch is missing or `ls-tree` cannot be parsed (`gitrepos.branch.list_failed`) | Mark that branch incomplete. |
+| A branch or repository is removed from `repos.yaml`, a glob excludes a file, or the file exceeds the size limit | Apply the `file` kind's `on_missing` policy after the next complete sweep. |
+| A path is not UTF-8 | Log `gitrepos.tree.path_not_utf8`. The adapter cannot form a key. |
+| A listed blob cannot be read | Defer the file and retain its copy. |
+| A blob contains a NUL in its first 8000 bytes | Treat it as binary. Remove previously indexed text even under `on_missing=ignore`. |
 
-```
-ensure_repo(spec)              ── clone bare or git fetch --prune for every spec
-   │                              (branches kept in refs/heads/*, mirrored on fetch)
-   │
-   ▼
-list_tree(spec, branch)        ── git ls-tree -r -l -z <ref>
-   │
-   ▼
-yield SourceItemRef            ── change_token = blob sha; item_id = <repo>\0<branch>\0<path>
-   │
-   ▼
-Router.resolve                 ── facts include repo, branch, path, dir, ext, top_dir, facts.*
-   │
-   ▼
-StateStore.get                 ── cursor row keyed on (kind, item_id)
-   │
- ┌─┴─────────────┐
- │               │
-unchanged   change_token advanced (or new row)
- │               │
- ▼               ▼
-noop      fetch(ref) → SourceFetchMaterialized(SourceItem(git cat-file blob <sha>))
-                 │
-                 ▼
-        Orchestrator.push_item
-                 │
-        ┌────────┼────────┐
-        │        │        │
-   not present  present  on 409 duplicate
-        │        │        │
-        ▼        ▼        ▼
-   on_new    on_changed   on_duplicate_content
-        │        │        │
-        ▼        ▼        ▼
-   created   replaced   skipped_duplicate_content
-                 │
-                 ▼
-        StateStore.upsert (cursor; verified location only for an owned doc)
-```
-
-After a complete census the reaper lists IronRAG documents under the
-`gitrepos:file:` prefix and deletes anything not seen during the sweep,
-subject to the `file` kind's `on_missing` policy in `routing.yaml`.
-
-The census unit is one `(repo, branch)` scope. A scope whose clone, fetch or
-tree listing fails is skipped so the other scopes still ship their updates,
-and `iter_items` then raises `IncompleteCensusError` naming every failed
-scope, so that sweep reaps nothing. `git ls-tree` output is parsed against an
-exact grammar; a record that does not fit fails the scope instead of being
-dropped.
-
-Operator admission rules — `include`/`exclude` globs, `max_file_bytes`
-(global and per repo), the repo and branch lists — define the census scope.
-The census is complete over that scope: a previously indexed file that leaves
-it is reaped or retained by `on_missing`, exactly like a file deleted from the
-branch. Only content inside the scope that cannot be represented as text (a
-binary blob) is a `REQUIRED` delete, decided in `fetch()`. A path that is not
-UTF-8 cannot be minted into an external key and so can never have a document;
-it is outside the representable scope and logged.
-
-### External-key layout
-
-```
-gitrepos:file:<repo>:<branch>:<path>
-```
-
-Repo, branch, and path are URL-encoded (RFC 3986 unreserved). Reasons:
-
-1. Colons inside branch names (rare but allowed by git for refs) or
-   inside paths (forbidden by git on the working tree but
-   theoretically possible) would otherwise break parsing.
-2. `parse_external_key` is the round-trip the reaper needs to map an
-   IronRAG document back to a `(kind, item_id)` for cursor cleanup.
-
-### Change-token choice: blob sha
-
-git exposes two natural identities for "this file at this revision":
-
-* **commit sha** — advances on every commit that touches the file.
-* **blob sha** — advances *only* when content actually changes.
-
-A connector that re-shipped a file on every commit would burn the
-embedding / graph pipeline whenever an unrelated commit touched the
-tree (a Makefile bump, a comment-only rebase). We pick blob sha
-deliberately: only real content changes reach IronRAG.
-
-### Why git CLI instead of pygit2 / GitPython
-
-* No native library means a smaller image: `git` is one Alpine package, while
-  `pygit2` brings the libgit2 build chain on top of it.
-* git's own SSH / credential-helper / submodule handling is the
-  authoritative implementation; libgit2 lags on edge cases.
-* Each command is a clean subprocess — no in-process state to
-  pollute, no thread-safety questions for the async sweep.
-
-The trade-off is one fork+exec per `ls-tree` and per `cat-file`.
-For ordinary repositories this is negligible; very large monorepos
-would warrant batching.
-
-### Failure modes
-
-| Symptom                                                  | Behavior                                                                                                                |
-|----------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
-| `git clone` fails (auth, network)                        | `gitrepos.repo.ensure_failed` is logged, every branch of that repo is a failed scope, the other repos are still enumerated and pushed, and the sweep ends with `IncompleteCensusError`: nothing is reaped. |
-| `git fetch` fails on an existing clone                   | Same as clone failure.                                                                                                  |
-| Branch absent from a remote (typo, deleted upstream)     | `gitrepos.branch.list_failed` is logged; that branch is a failed scope and the sweep reaps nothing. Remove the branch from `repos.yaml` to make its files orphans. |
-| Malformed `git ls-tree` record                           | `GitTreeParseError` fails that branch's listing: same as an absent branch.                                              |
-| File larger than `max_file_bytes`                        | `gitrepos.file.skipped_too_large` is logged; the file is outside the admitted scope, so its prior copy follows `on_missing`. |
-| File rejected by `include`/`exclude`                     | Outside the admitted scope; its prior copy follows `on_missing`.                                                        |
-| Path with invalid UTF-8                                  | `gitrepos.tree.path_not_utf8` is logged; no external key can exist for it, so there is nothing to reap.                |
-| Vendor `git@host:` URL with custom port                  | Set up via an ssh config mounted at `/var/lib/ironrag-connector/.ssh/config` (the connector user's home); the connector itself has no custom-port flag. |
-| `repos.yaml` changed while the process is running        | The file is reloaded before the next sweep; include/exclude, repo, branch, and fact changes use the new rules.          |
-| Repo removed from `repos.yaml` after some files shipped  | All files under that repo become orphans on the next clean sweep and are reaped per the `file` `on_missing` policy.     |
-
-### Operational notes
-
-- The clone cache lives under `GITREPOS_CLONE_ROOT` (default
-  `./repo-cache`). Mount a docker volume so clones survive restarts.
-- A remote repo is a bare clone whose branches live in `refs/heads/*`;
-  `ensure_repo` resolves them there and fetches the mirror refspec
-  `+refs/heads/*:refs/heads/*`, because a bare repository has no
-  remote-tracking refspec of its own. A branch absent from the mirror is a
-  missing branch: `head_sha` returns `None` and its tree scope fails.
-- For remote repos the cache uses `--filter=blob:none` partial clones:
-  trees come down with the initial fetch, blob bodies stream on
-  demand at `git cat-file`. This keeps the cache size proportional
-  to *changed* files, not to the full repository history.
-- For local-path repos the connector reads the working tree's
-  current branch tips. If you want the connector to follow a
-  rebase, point it at a checkout you push your branches into; do
-  not point it at a developer's daily working copy where uncommitted
-  changes would be ignored.
-- Sweep concurrency (`SYNC_CONCURRENCY`) is the bound for parallel
-  IronRAG uploads, not for parallel git operations. Git commands
-  per repository are serialized via a per-repo asyncio lock to
-  avoid `git fetch` racing itself.
-
-
----
+Any incomplete branch blocks cleanup for the whole sweep. Other branches
+can still publish updates. If a branch was intentionally deleted upstream,
+remove it from `repos.yaml` to allow cleanup.
 
 ## YouTrack
 
-The connector enumerates knowledge base articles (`article`) before tasks
-(`issue`). Each kind has its own set of source IDs. The connector checks for
-missing IDs only after both enumerations finish successfully.
+YouTrack supports `RUN_MODE=poll` only. The connector lists articles before
+issues and checks for missing IDs separately for each kind, only after both
+lists are complete. A comment, attachment descriptor or issue link belongs
+to its parent's Markdown document. It has no separate IronRAG key.
 
-Comments, attachments and links are part of their canonical parent document.
-They are not separate primary documents and never get a second external key.
-An added or edited safe child changes the parent's composite token and parent
-revision. Deletion or restricted access to a previously indexed child selects
-required parent deletion first; a later stable sweep may create the remaining
-safe projection as a new document.
+Set [comment policies](README.md#youtrack-permissions-and-routing) in
+`routing.yaml`. The adapter reads the active policy during listing and fetch.
+An unknown kind prevents startup or rejects the reload.
 
-Comment sync is decided per kind by the routing policy table:
-`policies.issue.include_comments` and `policies.article.include_comments` in
-`routing.yaml`, both default `true` and independent, with no environment
-counterpart. The framework builds the adapter through the plugin factory after
-routing is loaded and hands it the live `PolicyOverrides` object -- the same
-table the routing reloader replaces in place -- so the adapter resolves
-`for_kind(kind).include_comments` at enumeration and fetch time and follows a
-hot reload without a restart. A `policies` entry for a kind the adapter never
-emits is rejected at start-up and on reload (a rejected reload keeps the
-previous snapshot), so a misspelt kind cannot leave comments silently enabled.
-
-For a disabled kind the adapter never requests that kind's comment endpoint,
-projects no comment section, drops every attachment descriptor whose proven
-owner is a comment (an unprovable owner still fails closed as unknown
-visibility), and for issues hashes `commentsCount` as `null` and skips the
-completeness gate. Flipping the value changes the hashed projection: the next
-sweep rematerializes every issue (`commentsCount` is hashed as `null` versus an
-integer) and every article that had comments or comment-owned attachments; an
-article without either keeps its token because its output is unchanged. Should
-the table change between enumeration and fetch of one item (a reload runs at
-sweep start, so only a webhook-capable source can hit this), comments the ref
-proved indexable are missing from the live projection and the item takes the
-existing tightened-readability path: `SourceFetchDelete(REQUIRED)`, recreated
-by the next sweep under the new token.
+Disabling comments skips that kind's comment endpoint and omits comments
+and their attachments. Unknown attachment ownership still blocks publication.
+For issues, the adapter stops checking the comment count and hashes it as
+`null` instead of an integer. Toggling the setting therefore changes every
+issue token. For articles, it changes only tokens whose inputs change.
 
 ### Stable snapshots
 
@@ -732,37 +468,11 @@ The adapter rechecks each item before writing. Access can still change
 between a YouTrack read and an IronRAG write. Cleanup cannot replace
 authorization at query time.
 
-Enumeration constructs article ancestry from the fully paginated article
-census. During `fetch()`, the adapter follows the current parent chain with the
-minimal descriptor `id,parentArticle(id),visibility($type)`; it does not fetch
-ancestor bodies, users, tags or child collections. Each returned database ID
-must match the requested ancestor, and only an explicit `parentArticle: null`
-marks the root. A missing ancestor, a mismatched or malformed descriptor, an
-unknown access decision or a cycle becomes an unknown access-chain entry and
-selects `SourceFetchDelete(REQUIRED)`. Only a transport or server failure is
-propagated for a later sweep; no ambiguous successful response is treated as a
-readable root.
-
-For issues with comment sync enabled, each stable related snapshot must contain
-exactly `Issue.commentsCount` comments. The count is shape-checked as a
-non-negative integer, included in the parent token and used as a security
-gate: a mismatch means the endpoint did not prove a complete readable comment
-collection and
-requires deletion of the composite target. The article-comments endpoint only
-promises all comments accessible to the caller, and `Article` exposes no
-independent count. Consecutive reads can prove stability there, not
-completeness; full article-comment permission and source/target audience
-admission remain explicit operational prerequisites.
-
-`fetch()` rebuilds the same parent and child projection. Security tightening is
-checked before ordinary drift: a parent that becomes restricted or unreadable,
-an incomplete issue-comment collection, or a previously indexable child that
-becomes restricted, deleted or inaccessible returns
-`SourceFetchDelete(REQUIRED)` immediately. A changed token, route, project
-filter or tag filter with no security tightening returns `SourceFetchDeferred`;
-the existing IronRAG document and cursor remain unchanged for the next sweep.
-This prevents an A -> B -> A race from being recorded as an empty fetch without
-retaining bytes whose readability can no longer be proven.
+The article list supplies the initial ancestry. During `fetch()`, the adapter
+reads `id,parentArticle(id),visibility($type)` for each ancestor again. Only
+`parentArticle: null` marks the root. A missing ancestor, wrong ID, malformed
+descriptor, unknown visibility or cycle requires deletion. Transport and
+server errors leave the decision for a later sweep.
 
 ### Identity and diff
 
@@ -773,234 +483,117 @@ retaining bytes whose readability can no longer be proven.
 | Citation URL   | `<YOUTRACK_BASE_URL>/articles/<idReadable>`  | `<YOUTRACK_BASE_URL>/issue/<idReadable>` |
 | MIME           | `text/markdown`                              | `text/markdown`                       |
 
-The token has the form `youtrack-composite-v<projection-version>:<sha256>`.
-The digest covers the normalized projection: source timestamps and summary,
-safe project/user metadata, allowlisted custom fields, issue `commentsCount`,
-access decisions, comments, attachment metadata and eligible issue links.
-Comments are ordered by `(created, id)`; all other collections also use stable
-identity ordering, so API response order cannot manufacture a revision.
+`youtrack-composite-v<projection-version>:<sha256>` hashes source timestamps,
+summary, project and user metadata, tags, access decisions, related items
+and projection version. Issues also include configured fields and
+`commentsCount`. The digest does not include the parent body itself.
+Comments sort by `(created, id)` so response order does not affect the token.
+Bump the version when field selection, visibility rules or Markdown change.
+This changes every article and issue token.
 
-The projection version is also part of the hashed input. Bump it when the
-admitted projection, its enforcement semantics or the rendered Markdown change:
-the new version changes every article and issue token, including cursors
-written before the versioned prefix existed, and forces one complete
-rematerialization under the current contract.
-
-The Markdown starts with the current summary and source metadata, followed by
-the article content or issue description. Safe custom fields, attachment
-descriptors, eligible links and comments follow in named sections. A rendered
-attachment descriptor carries its name, MIME type, size, source ID and
-created/updated timestamps; its bytes and download URLs never cross the
-boundary. A comment records its stable ID, author login, timestamps, pinned
-state and text. Empty or null content still produces the heading and identity
-block, so clearing a body replaces stale bytes instead of leaving them indexed.
-
-The source summary and citation hint are synchronized inside the Markdown and
-in complete replacement metadata. Omitted optional metadata is normalized from
-the replacement request, never inherited from a restricted old revision.
+The Markdown starts with a heading and source metadata. Issue fields precede
+the description. Attachments, links and comments follow the body. Clearing
+the body leaves the heading and metadata, so the new revision replaces the
+old text. Replacement metadata comes from the current request, not the
+previous revision.
 
 ### Field admission
 
-[`field_contract.py`](src/ironrag_connector/sources/youtrack/field_contract.py)
-lists every requested REST leaf and assigns it to one or more destinations:
-identity, indexed content, indexed metadata, routing, the change token, a
-security gate, or connector-only service logic. The test parses the actual
-projection constants, so a newly requested field fails CI until it receives
-one exact row. There is no wildcard row.
+Each requested REST field needs an exact entry in
+[`field_contract.py`](src/ironrag_connector/sources/youtrack/field_contract.py).
+The contract test checks the actual field selectors. `SourceItemRef.raw`
+keeps only `_ironrag_projection` for access and child comparisons during
+`fetch()`, not the parent body or custom-field values.
 
-`YOUTRACK_CUSTOM_FIELDS` is the only custom-field admission path. The client
-sends each configured name through YouTrack's `customFields` query parameter
-and never requests all project fields. The adapter enforces the same boundary
-on the response: it skips an unconfigured entry before reading or copying its
-value, so that value cannot enter `ref.raw`, Markdown, routing facts or the
-change token. Configured values normalize as null, scalar, identity object or
-sorted list; an unknown shape fails closed.
+The client requests only names from `YOUTRACK_CUSTOM_FIELDS` through
+`customFields`. The adapter discards other fields before reading their values.
+In `routing.yaml`, use the exact name, for example `"custom_field:Product / Area"`.
+There are no aliases. Scalars become strings, lists become sorted lists of strings
+and identity objects use `login`, then `name`, then `id`. A null field adds
+no routing fact. An unexpected shape raises an error.
 
-`SourceItemRef.raw` is not a copy of the vendor response. It contains only the
-normalized `_ironrag_projection` needed to compare access and related-child
-transitions during `fetch()`. Parent bodies, arbitrary response fields and
-custom-field values therefore do not persist in this fetch aid.
-
-Every configured, non-null field may emit one flat routing fact named
-`custom_field:<verbatim YouTrack name>`. The adapter does not publish fixed
-aliases such as `type`, `state`, `priority` or `assignee_login`, and it does not
-slugify or case-fold names. Scalars route as strings; multi-values route as a
-sorted string list. Identity objects select `login`, then `name`, then `id`.
-Routing YAML must quote a key such as `"custom_field:Product / Area"` and use
-the same spelling that appears in `YOUTRACK_CUSTOM_FIELDS`.
-
-The connector intentionally excludes these surfaces:
-
-| Surface | Treatment and reason |
-| ------- | -------------------- |
-| User email, display name and profile data | Omitted; stable IDs and logins cover identity and routing without copying profile data. |
-| Attachment URLs, signed URLs, thumbnails, base64 and binary content | Omitted; only safe name, MIME type, size, source ID and created/updated timestamps are rendered. |
-| Reactions, voters, watchers and work items | Omitted because the corpus does not need their identity and activity data. |
-| Text previews and wikified HTML | Omitted; canonical Markdown/plain text is indexed once. |
-| External integration records | Omitted because their payload and access model are not part of the document contract. |
-| Tag sharing metadata | Omitted. Tag names may gate scope or routing, but tag sharing does not prove parent readability. |
-
-The parent attachment endpoint owns the complete attachment collection,
-including comment-owned attachments. `attachment.comment.id` assigns each
-descriptor exactly once to its comment or to the parent section. Draft,
-removed and restricted descriptors are not rendered; bytes and download URLs
-never cross the connector boundary.
+- Comments include ID, author login, timestamps, pinned state and text.
+  The parent attachment list includes comment attachments. `attachment.comment.id`
+  places each descriptor under its comment or the parent, never both.
+- Each eligible attachment contributes its ID, name, MIME type, size and
+  timestamps. The connector omits drafts, removed or restricted attachments,
+  binary content, thumbnails and download URLs.
+- The connector skips user profiles and email, reactions, voters, watchers,
+  work items, previews, rendered HTML and external integration records.
+  Tag names can affect scope and routing. Tag sharing does not prove access.
 
 ### Scope: project filters and the tag gate
 
-`YOUTRACK_PROJECTS`/`YOUTRACK_EXCLUDE_PROJECTS`/`YOUTRACK_INCLUDE_ARCHIVED_PROJECTS`
-gate both kinds identically -- there is one project scope, not one per kind.
-`YOUTRACK_REQUIRE_TAG`, when set, is ANDed on top: only items (either kind)
-carrying that exact tag sync, independent of project. It is enforced both
-during enumeration and again during `fetch()`'s revalidation, so removing the
-tag from a live item behaves exactly like the item leaving its project scope.
+`YOUTRACK_PROJECTS`, `YOUTRACK_EXCLUDE_PROJECTS` and
+`YOUTRACK_INCLUDE_ARCHIVED_PROJECTS` apply to articles, issues and linked
+issues. If `YOUTRACK_REQUIRE_TAG` is set, each must also carry that exact
+tag. The adapter checks scope during listing and fetch. It omits links to
+out-of-scope issues even when the connector account can read them.
 
-Issue-link targets pass the same project, archive and required-tag scope before
-their readable IDs are rendered. A link to a target outside that scope stays
-out of the indexed parent even when the connector account can read it.
+Use `project_id` for routes that should survive a project rename. `project`
+and `project_short_name` use the current short name; `project_name` uses
+the current display name.
 
 ### Visibility and target audience
 
-The YouTrack API exposes neither tombstones nor an activity cursor for either
-kind. After a complete stable snapshot, the framework compares each kind's
-IDs with its own active documents (`youtrack:article:` / `youtrack:issue:`)
-and reconciles what is missing, independently per kind. `YouTrackAdapter`
-returns `missing_enforcement=REQUIRED` for both kinds, so a parent absent from a
-complete census is deleted even when its configured `on_missing` action is
-`ignore`. The exact-key scan covers the current route, durable and pre-sweep
-historical routes, and every current routing target.
+Verify [source and target permissions](README.md#youtrack-permissions-and-routing)
+before enabling the route. Every parent and every article ancestor must have
+`UnlimitedVisibility`. Project and field permissions still apply.
 
-Every parent must report `UnlimitedVisibility`. YouTrack evaluates that entity
-visibility underneath project permissions; it is not a substitute for `Read
-Project Basic` and the entity-specific read permissions. An article is admitted
-only when every ancestor up to the Knowledge Base root also reports unlimited
-visibility. Limited comments and link targets are omitted. Limited attachments
-lose their descriptive metadata and are omitted; deleted issue comments are
-handled the same way. A missing, malformed or unknown visibility type anywhere
-in the parent chain or related collections requires deletion of the parent
-document rather than guessing public access.
-
-The connector account requires `Read Project Basic`, `Read Article`, `Read
-Article Comment`, `Read Issue` and `Read Issue Comment` for every admitted
-project, as well as visibility of every included attachment descriptor and link
-target. Issue comment reads are checked against `Issue.commentsCount`. Article
-comment reads have no corresponding count and therefore rely on the explicit
-permission/audience admission above; their consecutive snapshots establish
-stability only.
-
-This check is necessary, but it does not prove access equivalence. YouTrack
-project permissions, article ancestors and field-level rules can restrict an
-object whose entity visibility says `UnlimitedVisibility`; IronRAG library IAM
-is a separate system. A production route is admissible only with operator
-evidence that:
-
-```text
-Readers(IronRAG target library) is a subset of Readers(YouTrack projected corpus)
-```
-
-This is a temporal invariant: every target reader must remain authorized for
-every routed object throughout every permitted project/entity ACL transition.
-If an object can be narrowed below the target audience, the route must remain
-disabled until an ACL-aware query-time mapping or another atomic authorization
-boundary exists. `REQUIRED` reconciliation limits stale persistence after a
-poll observes the change; it cannot substitute for that boundary.
-Entity-level visibility must never be treated as evidence that the whole
-project or Knowledge Base corpus is public; reader-set proof is an operational
-admission requirement.
-
-Token revocation, guest fallback, malformed JSON, pagination failure or an
-unstable parent census aborts enumeration and suppresses the reaper. One
-collection failure therefore cannot turn unread source data into mass deletes.
+The adapter omits restricted comments, link targets and attachments, and
+deleted issue comments. Missing, malformed or unknown visibility in the
+parent chain or related collections requires deletion of the parent document.
+When issue comments are enabled, `Issue.commentsCount` must be a nonnegative
+integer and match the number of comments returned. Articles have no independent
+count. Two identical reads cannot prove the account sees every comment.
 
 ### Fetch outcomes
 
 | Result | Meaning |
 | ------ | ------- |
-| `SourceFetchMaterialized(REQUIRED)` | Accept independent denial for every existing exact-key copy, retain historical retirement receipts/locations, then create when genuinely absent or submit an exact bound current-route replacement regardless of `on_changed=skip`. Record the source token only after matching READY/current lineage and historical public denial. |
-| `SourceFetchDelete(REQUIRED)` | Keeping the indexed copy is unsafe, for example after a visibility transition, post-enumeration unreadability or issue-comment count mismatch; delete even when `on_missing=ignore`. A REQUIRED delete decision forced by limited or unknown visibility carries `exclusion=LIMITED_VISIBILITY`; `SyncReport.skipped_limited_visibility` counts that decision once per sweep, independently of the action (`deleted`/`source_absent`/`skipped_missing`) it produced, and a still-limited entity reproduces the decision on every sweep without another deletion. |
-| `SourceFetchDeferred` | The source moved during materialization or cannot be judged consistently; preserve the document and cursor, then retry. |
+| `SourceFetchMaterialized(REQUIRED)` | Recheck the [creation receipt](#confirming-a-required-creation) or [replacement](#replacements-and-retries) before advancing the cursor. An accepted intent keeps the previous revision hidden if publication fails. |
+| `SourceFetchDelete(REQUIRED)` | A listed parent became unreadable, a previously readable child disappeared or became restricted during fetch, or the issue comment count no longer matches. Delete even under `on_missing=ignore`. |
+| `SourceFetchDeferred` | Keep the document and cursor if the item leaves scope, routing changes or the source cannot confirm the snapshot. |
 
-The full reconciliation sweep remains the only deletion authority. YouTrack
-has no complete webhook stream, and an absent item is reaped only after a
-complete enumeration. A public-to-restricted transition visible in the API
-and a previously visible child that disappears from an accessible-only
-collection use `REQUIRED` deletion in the same sweep. A parent that becomes
-unreadable after enumeration does too. An item that leaves a project or tag
-filter is deferred during that fetch and then deleted as a required
-complete-census absence on the next stable sweep.
+If an issue or article changes after listing, the connector can read it
+once more before writing (`orchestrator.fetch_recheck`). Both snapshots must
+identify the same item and have different nonempty `change_token` values.
+The route, policy and `dependents_token` must match. The connector rechecks
+access and related content. A second change defers the item. Loss of access
+still requires deletion.
 
-Both kinds use `materialization_enforcement=REQUIRED`. A failed or deferred
-replacement does not advance the cursor or delete the document. An accepted
-visibility intent keeps the previous revision hidden. On the next sweep the
-connector rereads the source and checks the intent and all copies before
-retrying.
+Only a complete census can establish absence from the listing. For example,
+if an issue lost its required tag during fetch, the next complete sweep
+confirms its absence and removes all exact-key copies. [Single-item runs](README.md#one-youtrack-item)
+skip this cleanup but still recheck access before writing.
 
 ### Request cost and signals
 
-Comment completeness costs requests: two parent census passes are followed by
-at least two reads of each eligible parent's related collections. Issues add a
-link-target request for every non-empty link bucket. `YOUTRACK_PAGE_SIZE`,
-`YOUTRACK_MIN_REQUEST_INTERVAL_SECONDS` and the periodic sync interval must be
-sized from the corpus rather than copied from another connector.
+After the census passes, the connector reads each eligible parent's related
+collections at least twice. Each non-empty issue link bucket adds a request.
+Size `YOUTRACK_PAGE_SIZE`, `YOUTRACK_MIN_REQUEST_INTERVAL_SECONDS` and
+`SYNC_INTERVAL_SECONDS` against the full sweep, not a single page.
 
-The client honors `Retry-After` for 429/5xx responses and emits
-`youtrack.retry` with status, attempt and delay. Production monitoring should
-track sweep duration, source request count by endpoint/status, 429 and retry
-counts, deferred parents, stabilization failures, rendered bytes and comment
-count per parent. `SyncReport.skipped_limited_visibility` counts
-visibility-forced REQUIRED decisions once per sweep, independently of ordinary
-reaps: a still-limited entity reproduces the decision every sweep, even after
-its one deletion. A rise in any of
-these is a capacity or source-churn signal;
-the response is to adjust the interval/throttle or inspect an oversized parent,
-not to weaken the consecutive-read check.
-
-
----
+`rate_limited_responses` counts IronRAG responses, not YouTrack responses.
+Check the source logs for 429 and `youtrack.retry` for retries. A 429 pauses
+other calls to the same source, even if the request has no retries left.
+For slow sweeps, check deferred parents, unstable reads, rendered bytes and
+comment counts before tuning the interval. Keep the consecutive-read check.
 
 ## Confluence
 
-Confluence ships no architecture note of its own. Its adapter follows the same
-shape as BookStack's: pages are enumerated from the REST API, attachments are
-dependents of the page fetch, `external_key` is `confluence:<kind>:<id>`, the
-change token is the page version, and a webhook handler dispatches through the
-same orchestrator the periodic sweep uses. A page's `dependents_token` is
-derived from one `type=attachment` CQL walk per sweep (attachment id and
-version, grouped by `container` page, restricted to the same space scope as
-pages but not to the custom page CQL); an index failure fails the enumeration.
-With `CONFLUENCE_INCLUDE_ATTACHMENTS=false` every page's proven dependent set
-is empty and the index is not read. A page whose attachment list or download
-cannot be read is deferred and keeps its previously proven set, and a download
-that returns no bytes counts as such a read; an attachment over
-`CONFLUENCE_ATTACHMENT_MAX_BYTES` is the deliberate exclusion that leaves an
-attachment out of the proven set.
+The [Confluence connector](deploy/confluence/OPERATIONS.md) uses
+`confluence:<kind>:<id>` for pages and attachments. A page's change token
+tracks its version. Its `dependents_token` tracks attachment IDs and versions
+grouped by `container` page. Once per sweep, the adapter lists `type=attachment`
+in the selected spaces without applying the custom page CQL. An index failure
+stops enumeration.
 
----
-
-## Invariants
-
-These held in one connector's notes and not in another's; they are contract,
-not preference, and they apply to every source.
-
-- **Test data is synthetic.** No vendor hostname, no customer name, no string
-  taken from a real corpus, in fixtures or in tests. The repository is public.
-- **`external_key` must round-trip.** `parse_external_key(external_key(kind, id))`
-  returns `(kind, id)` for every kind a source emits, and returns `None` for a
-  key belonging to another source. The orphan reaper deletes by external key —
-  a key that does not round-trip deletes the wrong document or nothing at all.
-- **`change_token` identifies content, not time.** Git uses the blob sha;
-  vendors that expose a version number use that. A wall-clock timestamp makes
-  every sweep look like a change.
-- **Git is the CLI, not a library binding.** The git source shells out to
-  `git`, which is why its image is the only one carrying `git` and
-  `openssh-client`.
-- **YouTrack is poll-only.** Its Knowledge Base emits no complete lifecycle
-  events, so `RUN_MODE` rejects `webhook` and `both` rather than silently
-  missing deletions.
-- **Primary kinds are proven by the census; dependent kinds by membership.**
-  A kind reached only through a parent (an attachment, an inline image) must
-  not be declared primary: the reaper would delete it for not appearing in
-  `iter_items`. It is reaped instead against the durable claims its parents'
-  complete fetches prove, and only once every enumerated parent is proven.
-  A dependent tuple is the parent's complete set: an adapter that could not
-  read one dependent defers the parent rather than omitting it.
+- `CONFLUENCE_INCLUDE_ATTACHMENTS=false` skips the index and gives every page
+  an empty attachment set. Files over `CONFLUENCE_ATTACHMENT_MAX_BYTES` are
+  excluded when attachments are enabled.
+- An unreadable attachment list, a failed download or an empty download defers
+  the page and preserves its previous set.
+- A page with attachments but no body gets an HTML attachment index.
+  If neither body nor eligible attachments remain, deletion is `REQUIRED`.
+  A missing page instead follows `on_missing`.

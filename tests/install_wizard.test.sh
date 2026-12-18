@@ -446,14 +446,22 @@ check "refused rewrite leaves the file untouched" \
   "$(cmp -s "${WORK}/.expected" "${WORK}/.env" && echo yes)" "yes"
 rm -rf "$WORK"
 
-echo "── integration: fresh .env mints secrets + writes caps ──"
+echo "── integration: fresh .env without openssl ──"
 WORK="$(mktemp -d)"
 cp "${ROOT_DIR}/docker-compose.yml" "${WORK}/docker-compose.yml"
 cp "${ROOT_DIR}/.env.example"      "${WORK}/.env.example"
-run_install "$WORK"
+(
+  command() {
+    if [[ "$1" == -v && "$2" == openssl ]]; then return 1; fi
+    builtin command "$@"
+  }
+  export -f command
+  run_install "$WORK"
+) || fail "offline install without openssl"
 check "fresh .env created" "$([ -f "${WORK}/.env" ] && echo yes)" "yes"
-check "minted pg password" "$([ -n "$(env_get IRONRAG_POSTGRES_PASSWORD "${WORK}/.env")" ] && echo yes)" "yes"
-check "minted boot token"  "$([ -n "$(env_get IRONRAG_BOOTSTRAP_TOKEN "${WORK}/.env")" ] && echo yes)" "yes"
+for name in IRONRAG_POSTGRES_PASSWORD IRONRAG_BOOTSTRAP_TOKEN; do
+  if [[ "$(env_get "$name" "${WORK}/.env")" =~ ^[0-9a-f]{48}$ ]]; then pass; else fail "$name must contain 48 hex digits"; fi
+done
 credential_key="$(env_get IRONRAG_CREDENTIAL_MASTER_KEY "${WORK}/.env")"
 check "minted credential key" "$([ "${#credential_key}" -eq 44 ] && echo yes)" "yes"
 check "caps written fresh"  "$([ -n "$(env_get IRONRAG_DB_MEMORY_LIMIT "${WORK}/.env")" ] && echo yes)" "yes"
@@ -769,11 +777,27 @@ cat >"$WORK/docker" <<'DOCKER'
 set -eu
 case "$*" in
   "compose version") ;;
-  "compose "*" config --quiet")
-    if [ "${SIGNAL_CONFIG:-0}" = 1 ]; then kill -TERM "$PPID"; fi
-    exit "${CONFIG_RC:-0}" ;;
+  "compose "*" config --format json")
+    if [ "${SIGNAL_CONFIG:-0}" = 1 ]; then kill -TERM "$(cat "${TEST_DIR}/pgid")"; fi
+    [ "${CONFIG_RC:-0}" = 0 ] || exit "$CONFIG_RC"
+    count=0
+    [ ! -f "$TEST_DIR/config-count" ] || read -r count <"$TEST_DIR/config-count"
+    count=$((count + 1))
+    echo "$count" >"$TEST_DIR/config-count"
+    if [ "$count" = 3 ]; then
+      if [ "${RESTORE_ENV_FINAL_CONFIG:-0}" = 1 ]; then
+        printf 'IRONRAG_PORT=19222\n' >"$TEST_DIR/.env"
+      fi
+      if [ "${VOLUME_CHANGE_FINAL_CONFIG:-0}" = 1 ]; then
+        : >"$TEST_DIR/volume-changed"
+      fi
+    fi
+    project="${CONFIG_PROJECT:-$COMPOSE_PROJECT_NAME}"
+    printf '{"name":"%s","volumes":{"postgres_data":{"name":"%s"},"content_storage_data":{"name":"%s_content_storage_data"}},"services":{"postgres":{"volumes":[{"type":"volume","source":"%s","target":"/var/lib/postgresql"}]},"startup":{"volumes":[{"type":"volume","source":"content_storage_data","target":"/var/lib/ironrag/content-storage"}]},"backend":{"volumes":[{"type":"volume","source":"content_storage_data","target":"/var/lib/ironrag/content-storage"}]},"worker":{"volumes":[{"type":"volume","source":"content_storage_data","target":"/var/lib/ironrag/content-storage"}]}}}\n' \
+      "$project" "${CONFIG_VOLUME:-${project}_postgres_data}" "$project" "${CONFIG_MOUNT:-postgres_data}" ;;
   "volume ls "*)
     if [ "${LOOKUP_RC:-0}" != 0 ]; then exit "$LOOKUP_RC"; fi
+    if [ -f "$TEST_DIR/volume-changed" ]; then exit 0; fi
     if [ "${VOLUME_GONE:-0}" = 1 ] && [ -s "$LOG" ]; then exit 0; fi
     case "$*" in
       *'project=fixture '*'.volume=postgres_data '*)
@@ -791,8 +815,8 @@ case "$*" in
     if [ "${SIGNAL_INSTALLER_TERM:-0}" = 1 ]; then
       kill -TERM "$(cat "${TEST_DIR}/pgid")"
     fi ;;
-  "compose up "*|"compose restart frontend"|"logs startup") ;;
-  "compose ps -a -q startup") echo startup ;;
+  "compose "*" up "*|"compose "*" restart frontend"|"logs startup") ;;
+  "compose "*" ps -a -q startup") echo startup ;;
   "inspect startup "*) echo 'exited|0|0' ;;
   *) exit 99 ;;
 esac
@@ -804,6 +828,7 @@ deploy_fixture() (
   export COMPOSE_PROJECT_NAME="${TEST_PROJECT:-fixture}" IRONRAG_INSTALL_SKIP_DOWNLOAD=1
   export IRONRAG_INSTALL_SKIP_DEPLOY="${TEST_SKIP_DEPLOY:-0}" IRONRAG_DETECT_CPUS=4 IRONRAG_DETECT_MEM_MIB=8192
   : >"$LOG"
+  rm -f "$WORK/config-count" "$WORK/volume-changed"
   if [ -n "${SIGNAL_FILE:-}" ]; then
     rm -f "$SIGNAL_FILE"
     if [ "${ISOLATE_GROUP:-0}" = 1 ]; then
@@ -837,9 +862,10 @@ check_uncommitted "admin error"
 deploy_fixture --admin-email test@example.test --reset-volumes
 check "missing admin login before reset" "$?" 3
 check_uncommitted "missing admin login"
-SIGNAL_CONFIG=1 deploy_fixture --reset-volumes
+SIGNAL_CONFIG=1 SIGNAL_FILE="$WORK/pgid" deploy_fixture --reset-volumes
 check "interrupted fresh install" "$?" 143
 check_uncommitted TERM
+rm -f "$WORK/pgid"
 CONFIG_RC=1 deploy_fixture --reset-volumes
 check "invalid Compose plan" "$?" 2
 check_uncommitted "Compose error"
@@ -849,13 +875,30 @@ check_uncommitted "volume lookup"
 TEST_VOLUME=other_postgres_data deploy_fixture --reset-volumes
 check "wrong physical volume" "$?" 1
 check_uncommitted "custom volume"
+CONFIG_VOLUME=other_postgres_data deploy_fixture --reset-volumes
+check "resolved custom volume stops reset" "$?" 1
+check_uncommitted "resolved custom volume"
+CONFIG_MOUNT=other_data deploy_fixture --reset-volumes
+check "unexpected data mount stops reset" "$?" 2
+check_uncommitted "unexpected data mount"
+CONFIG_PROJECT=second deploy_fixture --reset-volumes
+check "resolved project does not reset directory project" "$?" 0
+check "resolved project leaves foreign volume alone" "$(cat "$WORK/actions")" pull
+rm -f "$WORK/.env"
 VOLUME_GONE=1 deploy_fixture --reset-volumes
 check "volume list changed during pull" "$?" 1
 check_uncommitted "changed volumes"
-touch "$WORK/docker-compose.override.yml"
+printf 'services: [invalid\n' >"$WORK/docker-compose.override.yml"
 deploy_fixture --reset-volumes
-check "ambiguous volume scope" "$?" 1
+check "invalid override rejected before fresh install" "$?" 1
 check_uncommitted "custom Compose"
+printf 'IRONRAG_PORT=19210\n' >"$WORK/.env"
+cp "$WORK/.env" "$WORK/before"
+deploy_fixture
+check "invalid override rejected before upgrade" "$?" 1
+check "invalid override preserves existing .env" "$(cmp -s "$WORK/before" "$WORK/.env" && echo same)" same
+check "invalid override never deploys" "$(cat "$WORK/actions")" ""
+rm -f "$WORK/.env"
 rm -f "$WORK/docker-compose.override.yml"
 TEST_PROJECT=ironrag deploy_fixture
 check "unlabelled default volume" "$?" 1
@@ -880,6 +923,29 @@ check "concurrent .env creation stops reset" "$?" 1
 check "new .env kept" "$(env_get IRONRAG_PORT "$WORK/.env")" 19001
 check "no volume removal after concurrent edit" "$(cat "$WORK/actions")" pull
 rm -f "$WORK/.env"
+RESTORE_ENV_FINAL_CONFIG=1 deploy_fixture --reset-volumes
+check "restored .env during final config stops apply" "$?" 13
+check "restored .env survives" "$(env_get IRONRAG_PORT "$WORK/.env")" 19222
+check "restored .env prevents volume reset" "$(cat "$WORK/actions")" pull
+rm -f "$WORK/.env"
+VOLUME_CHANGE_FINAL_CONFIG=1 deploy_fixture --reset-volumes
+check "volume ownership changes during final config stop apply" "$?" 13
+check_uncommitted "final volume change"
+printf 'export COMPOSE_FILE="other.yml"\nIRONRAG_PORT=19210\n' >"$WORK/.env"
+cp "$WORK/.env" "$WORK/before"
+deploy_fixture
+check "COMPOSE_FILE in existing .env blocks upgrade" "$?" 1
+check "COMPOSE_FILE preserves existing .env" "$(cmp -s "$WORK/before" "$WORK/.env" && echo same)" same
+check "COMPOSE_FILE prevents deployment" "$(cat "$WORK/actions")" ""
+TEST_SKIP_DEPLOY=1 deploy_fixture
+check "COMPOSE_FILE blocks offline .env replacement" "$?" 1
+check "offline refusal preserves existing .env" "$(cmp -s "$WORK/before" "$WORK/.env" && echo same)" same
+rm -f "$WORK/.env"
+printf 'IRONRAG_PORT=19210\n' >"$WORK/.env"
+RESTORE_ENV_FINAL_CONFIG=1 deploy_fixture
+check "edited existing .env during final config stops apply" "$?" 13
+check "edited existing .env survives" "$(env_get IRONRAG_PORT "$WORK/.env")" 19222
+rm -f "$WORK/.env"
 deploy_fixture --reset-volumes
 check "validated explicit reset succeeds" "$?" 0
 check "only the selected project is reset after pull" "$(cat "$WORK/actions")" $'pull\nvolume rm fixture_postgres_data'
@@ -902,10 +968,8 @@ TEST_PROJECT=ironrag VOLUME_LABELS='' deploy_fixture --reset-volumes
 check "missing inspection output stops reset" "$?" 1
 check_uncommitted "unknown labels"
 TEST_PROJECT=ironrag deploy_fixture --reset-volumes
-check "unlabelled legacy default volume resets" "$?" 0
-check "legacy default reset removes only its volume" "$(cat "$WORK/actions")" $'pull\nvolume rm ironrag_postgres_data'
-check "legacy default reset installs .env" "$(env_get IRONRAG_PORT "$WORK/.env")" 19000
-rm -f "$WORK/.env"
+check "unlabelled default volume cannot be reset" "$?" 1
+check_uncommitted "unlabelled default volume"
 SIGNAL_INSTALLER_TERM=1 SIGNAL_FILE="$WORK/pgid" deploy_fixture --reset-volumes
 check "TERM to installer during volume rm exits 143" "$?" 143
 check "reset applied before deferred exit" "$(cat "$WORK/actions")" $'pull\nvolume rm fixture_postgres_data'

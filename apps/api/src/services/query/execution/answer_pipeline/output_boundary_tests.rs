@@ -73,6 +73,7 @@ fn literal_revision_and_verification_use_graph_statements_not_hints_or_the_promp
         ],
         document_references: vec![
             crate::services::query::assistant_grounding::AssistantGroundingDocumentReference {
+                exact_chunk_window: None,
                 document_id: Uuid::from_u128(1),
                 revision_id: Some(Uuid::from_u128(2)),
                 document_title: "not a passage".into(),

@@ -1,18 +1,24 @@
-use crate::infra::knowledge_plane::{ChunkLexicalQuery, VectorSimilaritySearchInput};
+use crate::infra::knowledge_plane::{
+    ChunkLexicalQuery, RevisionEvidenceScope, VectorSimilaritySearchInput,
+};
 use crate::interfaces::http::router_support::current_embedding_search_guard;
 
 use super::grounding::saturating_rank;
 use super::resolution::SearchEmbeddingResolution;
 use super::*;
 use crate::infra::knowledge_plane::LexicalQueryOrigin;
-use crate::mcp_types::{McpSearchDegradation, McpSearchDegradationReason, McpSearchExcerptKind};
+use crate::infra::postgres::pg_document_store::PgDocumentStore;
+use crate::infra::repositories::content_document_head_repository;
+use crate::mcp_types::{
+    McpExactChunkWindow, McpSearchDegradation, McpSearchDegradationReason, McpSearchExcerptKind,
+};
 use crate::services::query::execution::is_source_profile_chunk_row;
 
 use std::collections::{BTreeSet, HashSet};
 
 const MCP_SEARCH_REVALIDATION_HEADROOM_MULTIPLIER: usize = 3;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, sqlx::FromRow)]
 struct SearchEvidenceScope {
     workspace_id: Uuid,
     library_id: Uuid,
@@ -91,6 +97,7 @@ async fn load_search_library_material(
     library: &VisibleLibraryContext,
     query: &str,
     lexical_limit: usize,
+    ui: Option<&UiToolInvocation>,
 ) -> Result<SearchLibraryMaterial, ApiError> {
     let metadata_hits = content_metadata_search_repository::search_document_metadata_rows(
         &state.persistence.postgres,
@@ -112,7 +119,7 @@ async fn load_search_library_material(
     let lexical_chunk_hits =
         search_chunks_with_query_variants(state, library.library.id, query, lexical_limit).await?;
     let embedding_resolution =
-        resolve_search_embedding_context(state, library.library.id, query).await?;
+        resolve_search_embedding_context(state, library.library.id, query, ui).await?;
     let (vector_chunk_hits, vector_degradation) = match embedding_resolution {
         SearchEmbeddingResolution::Ready(context) => {
             load_vector_search_hits(state, library.library.id, &context, lexical_limit).await?
@@ -475,25 +482,45 @@ fn accumulate_chunk_search_hits<H: ChunkSearchHit>(
         if is_source_profile_chunk_row(chunk) {
             continue;
         }
-        accumulator.merge_chunk_span_anchor(
-            chunk.span_start,
-            hit.material().score,
-            excerpt.read_window_chars,
-        );
         accumulator.merge_chunk_reference(
             chunk.chunk_id,
             saturating_rank(index),
             hit.material().score,
             Some(H::REFERENCE_SOURCE.to_string()),
         );
+        let canonical = revision.normalized_text.as_deref();
+        let source = crate::services::query::execution::semantic_verification::admitted_source_from_chunk_row(chunk);
+        let origin = exact_excerpt_origin(chunk, canonical, &source.text);
         accumulator.populate_document_excerpt(
-            revision.normalized_text.as_deref(),
-            hit.excerpt_text(chunk),
+            canonical,
+            if origin.is_some() { &source.text } else { hit.excerpt_text(chunk) },
             chunk.span_start,
             excerpt.query,
+            origin,
+            excerpt.read_window_chars,
         );
         prepared_evidence_scopes.insert(scope);
     }
+}
+
+// Retrieval normalization may remove markup. Only the exact verifier input
+// at the published offsets can supply a whole chunk to the agent.
+fn exact_excerpt_origin(
+    chunk: &KnowledgeChunkRow,
+    canonical: Option<&str>,
+    source: &str,
+) -> Option<crate::services::mcp::access::types::ExcerptChunkOrigin> {
+    let start = usize::try_from(chunk.span_start?).ok()?;
+    let end = usize::try_from(chunk.span_end?).ok()?;
+    let canonical = canonical?;
+    (chunk.chunk_state == "ready"
+        && !source.is_empty()
+        && end.checked_sub(start)? == source.chars().count()
+        && canonical[canonical.char_indices().nth(start)?.0..].starts_with(source))
+    .then_some(crate::services::mcp::access::types::ExcerptChunkOrigin {
+        chunk_id: chunk.chunk_id,
+        revision_id: chunk.revision_id,
+    })
 }
 
 fn accumulate_lexical_search_hits(
@@ -556,53 +583,72 @@ fn search_hit_context<'a>(
 
 #[derive(sqlx::FromRow)]
 struct CurrentSearchScopeRow {
-    document_id: Uuid,
-    workspace_id: Uuid,
-    library_id: Uuid,
-    readable_revision_id: Option<Uuid>,
+    #[sqlx(flatten)]
+    scope: SearchEvidenceScope,
     is_prepared: bool,
+    current_chunk_ids: Vec<Uuid>,
     external_key: String,
+    #[sqlx(flatten)]
+    channels: content_document_head_repository::DocumentChannelStates,
+    operational_revision_failed: bool,
 }
 
 const CURRENT_SEARCH_SCOPES_SQL: &str = concat!(
-    "select document.id as document_id, document.workspace_id, document.library_id,
+    "select d.id as document_id, d.workspace_id, d.library_id,
         current_revision.revision_id as readable_revision_id,
         (structured_revision.revision_id is not null) as is_prepared,
-        document.external_key
-     from content_document as document
-      left join content_document_head h on h.document_id = document.id
-      left join content_current_revision current_revision
-        on current_revision.document_id = document.id
-       and current_revision.workspace_id = document.workspace_id
-       and current_revision.library_id = document.library_id
-      left join content_revision as revision
-       on revision.id = current_revision.revision_id
-      and revision.document_id = document.id
-      and revision.workspace_id = document.workspace_id
-      and revision.library_id = document.library_id
+        coalesce(chunks.ids, '{}') as current_chunk_ids, d.external_key, ",
+    content_document_head_repository::document_channel_columns!(),
+    "coalesce(active.text_state = 'failed' or active.vector_state = 'failed', false)
+            as operational_revision_failed
+     from content_document d
+      left join content_document_head h on h.document_id = d.id
+      ",
+    content_document_head_repository::selected_document_revision_join!(
+        "revision_id, vector_state, graph_state"
+    ),
+    " left join content_revision as revision
+        on revision.id = current_revision.revision_id
+       and revision.document_id = d.id
+       and revision.workspace_id = d.workspace_id
+       and revision.library_id = d.library_id
      join knowledge_document as knowledge_document
-       on knowledge_document.document_id = document.id
-      and knowledge_document.workspace_id = document.workspace_id
-      and knowledge_document.library_id = document.library_id
+       on knowledge_document.document_id = d.id
+      and knowledge_document.workspace_id = d.workspace_id
+      and knowledge_document.library_id = d.library_id
       and knowledge_document.document_state = 'active'
       and knowledge_document.deleted_at is null
-     left join knowledge_structured_revision as structured_revision
+     left join knowledge_revision active
+       on current_revision.revision_id is null
+      and active.revision_id = knowledge_document.active_revision_id
+      and active.document_id = d.id and active.workspace_id = d.workspace_id
+       and active.library_id = d.library_id ",
+    content_document_head_repository::document_activity_join!(),
+    "left join knowledge_structured_revision as structured_revision
        on structured_revision.revision_id = current_revision.revision_id
-      and structured_revision.document_id = document.id
-      and structured_revision.workspace_id = document.workspace_id
-      and structured_revision.library_id = document.library_id
-      and structured_revision.preparation_state = 'prepared'
-     where document.id = any($1::uuid[])
-        and document.document_state = 'active'
-         and document.deleted_at is null
+       and structured_revision.document_id = d.id
+       and structured_revision.workspace_id = d.workspace_id
+       and structured_revision.library_id = d.library_id
+       and structured_revision.preparation_state = 'prepared'
+     left join (
+         select workspace_id, library_id, document_id, revision_id, array_agg(chunk_id) as ids
+         from knowledge_chunk where chunk_id = any($2::uuid[])
+         group by workspace_id, library_id, document_id, revision_id
+     ) chunks on chunks.revision_id = structured_revision.revision_id
+        and chunks.workspace_id = d.workspace_id and chunks.library_id = d.library_id
+        and chunks.document_id = d.id
+     where d.id = any($1::uuid[])
+        and d.document_state = 'active'
+         and d.deleted_at is null
          and not (",
-    crate::infra::repositories::content_document_head_repository::unresolved_head_suppression!(),
+    content_document_head_repository::unresolved_head_suppression!(current_revision),
     ") and (current_revision.revision_id is null or revision.id is not null)",
 );
 
-async fn load_current_search_scopes(
-    state: &AppState,
+async fn load_current_search_scopes<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     document_ids: impl IntoIterator<Item = Uuid>,
+    chunk_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, CurrentSearchScopeRow>, ApiError> {
     let document_ids =
         document_ids.into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
@@ -611,10 +657,23 @@ async fn load_current_search_scopes(
     }
     let rows = sqlx::query_as::<_, CurrentSearchScopeRow>(CURRENT_SEARCH_SCOPES_SQL)
         .bind(&document_ids)
-        .fetch_all(&state.persistence.postgres)
+        .bind(chunk_ids)
+        .fetch_all(executor)
         .await
         .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
-    Ok(rows.into_iter().map(|row| (row.document_id, row)).collect())
+    Ok(rows.into_iter().map(|row| (row.scope.document_id, row)).collect())
+}
+
+/// Keep candidates only for surviving previews inside the proven span.
+fn exact_window_matches_hit(window: &McpExactChunkWindow, hit: &McpDocumentHit) -> bool {
+    hit.workspace_id == window.workspace_id
+        && hit.library_id == window.library_id
+        && hit.document_id == window.document_id
+        && hit.latest_revision_id == Some(window.revision_id)
+        && hit.chunk_references.iter().any(|chunk| chunk.chunk_id == window.chunk_id)
+        && hit.excerpt_kind == Some(McpSearchExcerptKind::DocumentContent)
+        && hit.excerpt_start_offset.is_some_and(|start| start >= window.start_offset)
+        && hit.excerpt_end_offset.is_some_and(|end| end <= window.end_offset)
 }
 
 fn retain_current_search_hits(
@@ -625,9 +684,7 @@ fn retain_current_search_hits(
     hits.retain(|hit| {
         let hit_scope = SearchEvidenceScope::from_hit(hit);
         current_scopes.get(&hit.document_id).is_some_and(|current| {
-            current.workspace_id == hit.workspace_id
-                && current.library_id == hit.library_id
-                && current.readable_revision_id == hit_scope.readable_revision_id
+            current.scope == hit_scope
                 && (current.is_prepared || !prepared_evidence_scopes.contains(&hit_scope))
                 && (hit.latest_revision_id.is_some()
                     || operational_hit_has_no_content(hit, &current.external_key))
@@ -684,52 +741,27 @@ fn merge_bounded_search_reservoir<T>(
     reservoir.truncate(candidate_cap);
 }
 
-/// Projects one accumulated document into a public search hit, or `None`
-/// when the document is deleted, not readable, or filtered out by
-/// `include_unreadable`. Readiness comes from the knowledge-plane row, so its
-/// absence means the content and knowledge planes disagree about deletion —
-/// a routine convergence state, not an internal error.
-async fn build_search_document_hit(
-    state: &AppState,
-    accumulator: McpDocumentAccumulator,
+fn build_search_document_hit(
+    mut accumulator: McpDocumentAccumulator,
+    current: &CurrentSearchScopeRow,
     include_unreadable: bool,
-) -> Result<Option<McpDocumentHit>, ApiError> {
-    let fused_score = accumulator.fused_score();
-    let chunk_references = accumulator.clone().into_chunk_references();
-    let content_summary =
-        match state.application_services.content.get_document(state, accumulator.document_id).await
-        {
-            Ok(summary) => summary,
-            // A candidate withdrawn during retrieval is not a search failure.
-            Err(ApiError::NotFound(_)) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-    let Some(readiness_summary) = content_summary.readiness_summary else {
-        tracing::warn!(
-            document_id = %accumulator.document_id,
-            library_id = %accumulator.library_id,
-            "search hit has no readiness summary: content and knowledge planes disagree about deletion"
-        );
-        return Ok(None);
-    };
+) -> Option<McpDocumentHit> {
+    if !accumulator_matches_scope(&accumulator, current.scope) {
+        return None;
+    }
+    let readiness_summary = document_readiness(
+        &current.channels,
+        current.scope.readable_revision_id.is_some(),
+        current.operational_revision_failed,
+    );
     let readability_state = readability_state_from_kind(readiness_summary.readiness_kind);
     if !include_unreadable && readability_state != McpReadabilityState::Readable {
-        return Ok(None);
+        return None;
     }
-    let grounding = match accumulator.readable_revision_id {
-        Some(revision_id) => {
-            collect_revision_grounding_references(
-                state,
-                revision_id,
-                &accumulator.chunk_reference_ids(),
-                8,
-            )
-            .await?
-        }
-        None => McpRevisionGroundingReferences::default(),
-    };
+    let fused_score = accumulator.fused_score();
+    let chunk_references = accumulator.take_chunk_references();
     let status_reason = match readability_state {
-        McpReadabilityState::Readable => readable_status_reason(&readiness_summary, &grounding),
+        McpReadabilityState::Readable => None,
         McpReadabilityState::Failed => {
             Some("latest readable revision extraction failed".to_string())
         }
@@ -740,8 +772,8 @@ async fn build_search_document_hit(
             Some("document has no readable revision yet".to_string())
         }
     };
-    let suggested_start_offset = accumulator.read_anchor();
-    Ok(Some(McpDocumentHit {
+    let excerpt_kind = accumulator.excerpt_kind();
+    Some(McpDocumentHit {
         document_id: accumulator.document_id,
         library_id: accumulator.library_id,
         workspace_id: accumulator.workspace_id,
@@ -749,36 +781,104 @@ async fn build_search_document_hit(
         latest_revision_id: accumulator.readable_revision_id,
         score: fused_score,
         excerpt: accumulator.excerpt,
-        excerpt_kind: accumulator.excerpt_kind,
+        excerpt_kind,
         excerpt_start_offset: accumulator.excerpt_start_offset,
         excerpt_end_offset: accumulator.excerpt_end_offset,
-        suggested_start_offset,
+        suggested_start_offset: accumulator.suggested_start_offset,
         readability_state,
         readiness_kind: readiness_summary.readiness_kind.as_str().to_string(),
-        graph_coverage_kind: readiness_summary.graph_coverage_kind.clone(),
+        graph_coverage_kind: readiness_summary.graph_coverage_kind,
         status_reason,
         chunk_references,
-        technical_fact_references: grounding.technical_fact_references,
-        entity_references: grounding.entity_references,
-        relation_references: grounding.relation_references,
-        evidence_references: grounding.evidence_references,
-    }))
+        technical_fact_references: Vec::new(),
+        entity_references: Vec::new(),
+        relation_references: Vec::new(),
+        evidence_references: Vec::new(),
+    })
 }
 
-fn clear_search_reference_evidence(hits: &mut [McpDocumentHit]) {
-    for hit in hits {
-        hit.chunk_references.clear();
-        hit.technical_fact_references.clear();
-        hit.entity_references.clear();
-        hit.relation_references.clear();
-        hit.evidence_references.clear();
+async fn finalize_search_hits(
+    state: &AppState,
+    hits: &mut Vec<McpDocumentHit>,
+    windows: &mut Vec<(McpExactChunkWindow, String)>,
+    prepared_scopes: &HashSet<SearchEvidenceScope>,
+    limit: usize,
+    include_references: bool,
+) -> Result<(), ApiError> {
+    if hits.is_empty() {
+        windows.clear();
+        return Ok(());
     }
+    #[cfg(feature = "test-support")]
+    if include_references || !windows.is_empty() {
+        for hit in hits.iter() {
+            state.runtime_graph_projection_cache.pause_selected_graph_read(hit.library_id).await;
+        }
+    }
+    let chunk_ids = if include_references {
+        hits.iter().flat_map(|hit| hit.chunk_references.iter().map(|r| r.chunk_id)).collect()
+    } else {
+        windows.iter().map(|(window, _)| window.chunk_id).collect::<Vec<_>>()
+    };
+    let mut tx = begin_reference_read(state).await?;
+    let current_scopes =
+        load_current_search_scopes(&mut *tx, hits.iter().map(|hit| hit.document_id), &chunk_ids)
+            .await?;
+    retain_current_search_hits(hits, &current_scopes, prepared_scopes);
+    hits.sort_by(search_document_hit_order);
+    hits.truncate(limit);
+    // Keep search ranks, but never expand an excerpt from a discarded chunk,
+    // even when the caller omitted references from the wire response.
+    for hit in hits.iter_mut() {
+        let current = current_scopes.get(&hit.document_id).ok_or(ApiError::Internal)?;
+        hit.chunk_references.retain(|chunk| current.current_chunk_ids.contains(&chunk.chunk_id));
+    }
+    windows.retain(|(window, _)| hits.iter().any(|hit| exact_window_matches_hit(window, hit)));
+    if !windows.is_empty() {
+        // Only a surviving agent window needs its actual source, never the whole revision.
+        let ids = windows.iter().map(|(window, _)| window.chunk_id).collect::<Vec<_>>();
+        let chunks = PgDocumentStore::list_prepared_chunks_by_ids(&mut *tx, &ids)
+            .await
+            .map_err(|error| ApiError::internal_with_log(error, "search window lookup failed"))?;
+        windows
+            .retain(|(window, text)| chunks.iter().any(|chunk| window.matches_source(chunk, text)));
+    }
+    for hit in hits {
+        let Some(revision_id) = hit.latest_revision_id else {
+            continue;
+        };
+        let current = current_scopes.get(&hit.document_id).ok_or(ApiError::Internal)?;
+        let grounding = readable_document_grounding(
+            &mut tx,
+            RevisionEvidenceScope {
+                workspace_id: hit.workspace_id,
+                library_id: hit.library_id,
+                document_id: hit.document_id,
+                revision_id,
+            },
+            &current.channels,
+            Some(std::mem::take(&mut hit.chunk_references)),
+            8,
+            include_references,
+        )
+        .await?;
+        hit.status_reason = grounding.status_reason;
+        hit.readiness_kind = grounding.readiness.readiness_kind.as_str().to_string();
+        hit.graph_coverage_kind = grounding.readiness.graph_coverage_kind;
+        hit.chunk_references = grounding.references.chunk_references;
+        hit.technical_fact_references = grounding.references.technical_fact_references;
+        hit.entity_references = grounding.references.entity_references;
+        hit.relation_references = grounding.references.relation_references;
+        hit.evidence_references = grounding.references.evidence_references;
+    }
+    tx.commit().await.map_err(|error| ApiError::internal_with_log(error, "internal"))
 }
 
 pub(crate) async fn search_documents(
     auth: &AuthContext,
     state: &AppState,
     request: McpSearchDocumentsRequest,
+    ui: Option<&UiToolInvocation>,
 ) -> Result<McpSearchDocumentsResponse, ApiError> {
     auth.require_any_scope(POLICY_MCP_MEMORY_READ)?;
     let settings = &state.mcp_memory;
@@ -796,9 +896,17 @@ pub(crate) async fn search_documents(
     let requested_library_refs = request.requested_library_refs();
     let libraries =
         resolve_search_libraries(auth, state, requested_library_refs.as_deref()).await?;
+    if let Some(call) = ui
+        && !matches!(libraries.as_slice(), [item] if call.matches_library(item.library.workspace_id, item.library.id))
+    {
+        return Err(ApiError::invalid_mcp_tool_call(
+            "search must stay in the conversation library",
+        ));
+    }
     let library_refs =
         libraries.iter().map(|item| item.descriptor.catalog_ref.clone()).collect::<Vec<_>>();
     let mut hits = Vec::new();
+    let mut exact_chunk_windows = Vec::new();
     let mut degradations = Vec::new();
     let mut all_prepared_evidence_scopes = HashSet::new();
     for library in libraries {
@@ -812,7 +920,7 @@ pub(crate) async fn search_documents(
             chunk_map,
             document_map,
             revision_map,
-        } = load_search_library_material(state, &library, query, lexical_limit).await?;
+        } = load_search_library_material(state, &library, query, lexical_limit, ui).await?;
         if let Some(reason) = vector_degradation {
             degradations.push(McpSearchDegradation {
                 library: library.descriptor.catalog_ref.clone(),
@@ -858,22 +966,49 @@ pub(crate) async fn search_documents(
         );
 
         let mut library_hits = Vec::new();
+        let mut library_windows = Vec::new();
+        let selected_scopes = load_current_search_scopes(
+            &state.persistence.postgres,
+            document_accumulators.keys().copied(),
+            &[],
+        )
+        .await?;
         for accumulator in document_accumulators.into_values() {
-            if let Some(hit) =
-                build_search_document_hit(state, accumulator, include_unreadable).await?
-            {
+            let Some(current) = selected_scopes.get(&accumulator.document_id) else {
+                continue;
+            };
+            let window = accumulator.excerpt_chunk_window;
+            if let Some(hit) = build_search_document_hit(accumulator, current, include_unreadable) {
+                if ui.is_some()
+                    && let Some(window) = window
+                {
+                    library_windows.push(window);
+                }
                 library_hits.push(hit);
             }
         }
         // Do not let a stale high-ranked hit consume this library's bound.
         // A second global validation below closes advances that happen while
         // later libraries are being searched.
-        let current_scopes =
-            load_current_search_scopes(state, library_hits.iter().map(|hit| hit.document_id))
-                .await?;
+        let current_scopes = load_current_search_scopes(
+            &state.persistence.postgres,
+            library_hits.iter().map(|hit| hit.document_id),
+            &[],
+        )
+        .await?;
         retain_current_search_hits(&mut library_hits, &current_scopes, &prepared_evidence_scopes);
         library_hits.sort_by(search_document_hit_order);
         library_hits.truncate(revalidation_candidate_cap);
+        exact_chunk_windows.extend(
+            library_windows.into_iter().filter_map(|window| {
+                if !library_hits.iter().any(|hit| exact_window_matches_hit(&window, hit)) {
+                    return None;
+                }
+                let chunk = chunk_map.get(&window.chunk_id)?;
+                let source = crate::services::query::execution::semantic_verification::admitted_source_from_chunk_row(chunk);
+                Some((window, source.text))
+            }),
+        );
         all_prepared_evidence_scopes.extend(
             library_hits
                 .iter()
@@ -890,22 +1025,16 @@ pub(crate) async fn search_documents(
             hits.iter().map(SearchEvidenceScope::from_hit).collect::<HashSet<_>>();
         all_prepared_evidence_scopes.retain(|scope| retained_scopes.contains(scope));
     }
-    // Every retrieval lane and every asynchronous hydration above used a valid
-    // scope when it ran, but a concurrent publication can advance A to B
-    // between those statements. Re-read the canonical published view only after
-    // every library and await, then reject any hit whose frozen revision/scope
-    // no longer matches. include_unreadable never grants access to an unpublished
-    // revision; body-derived evidence additionally requires a prepared artifact.
-    let current_scopes =
-        load_current_search_scopes(state, hits.iter().map(|hit| hit.document_id)).await?;
-    retain_current_search_hits(&mut hits, &current_scopes, &all_prepared_evidence_scopes);
-    hits.sort_by(search_document_hit_order);
-    hits.truncate(limit);
+    finalize_search_hits(
+        state,
+        &mut hits,
+        &mut exact_chunk_windows,
+        &all_prepared_evidence_scopes,
+        limit,
+        include_references,
+    )
+    .await?;
     ensure_search_outcome_has_evidence(!hits.is_empty(), !degradations.is_empty())?;
-
-    if !include_references {
-        clear_search_reference_evidence(&mut hits);
-    }
 
     Ok(McpSearchDocumentsResponse {
         query: query.to_string(),
@@ -913,6 +1042,7 @@ pub(crate) async fn search_documents(
         libraries: library_refs,
         hits,
         degradations,
+        exact_chunk_windows,
     })
 }
 
@@ -1029,7 +1159,7 @@ mod tests {
         CurrentSearchScopeRow, MCP_SEARCH_REVALIDATION_HEADROOM_MULTIPLIER, SearchEvidenceScope,
         SearchExcerptContext, SearchLaneMaterials, accumulate_lexical_search_hits,
         accumulate_metadata_search_hits, accumulator_accepts_scope,
-        dense_document_ranks_by_best_hit, merge_bounded_search_reservoir,
+        dense_document_ranks_by_best_hit, exact_window_matches_hit, merge_bounded_search_reservoir,
         retain_current_search_hits, search_revalidation_candidate_cap,
     };
     use crate::infra::{
@@ -1039,7 +1169,8 @@ mod tests {
         repositories::content_metadata_search_repository::ContentDocumentMetadataSearchRow,
     };
     use crate::mcp_types::{
-        McpChunkReference, McpDocumentHit, McpReadabilityState, McpSearchExcerptKind,
+        McpChunkReference, McpDocumentHit, McpExactChunkWindow, McpReadabilityState,
+        McpSearchExcerptKind,
     };
     use chrono::Utc;
     use std::collections::{HashMap, HashSet};
@@ -1074,14 +1205,40 @@ mod tests {
         HashMap::from([(
             hit.document_id,
             CurrentSearchScopeRow {
-                document_id: hit.document_id,
-                workspace_id: hit.workspace_id,
-                library_id: hit.library_id,
-                readable_revision_id: None,
+                scope: SearchEvidenceScope::from_hit(hit),
                 is_prepared: false,
+                current_chunk_ids: Vec::new(),
                 external_key: hit.document_title.clone(),
+                channels: Default::default(),
+                operational_revision_failed: false,
             },
         )])
+    }
+
+    #[test]
+    fn exact_window_requires_the_matched_chunk_even_if_the_revision_is_unchanged() {
+        let mut hit = operational_hit();
+        let window = McpExactChunkWindow {
+            workspace_id: hit.workspace_id,
+            library_id: hit.library_id,
+            document_id: hit.document_id,
+            revision_id: Uuid::from_u128(4),
+            chunk_id: Uuid::from_u128(5),
+            start_offset: 0,
+            end_offset: 6,
+        };
+        hit.latest_revision_id = Some(window.revision_id);
+        hit.readability_state = McpReadabilityState::Readable;
+        hit.excerpt_kind = Some(McpSearchExcerptKind::DocumentContent);
+        hit.chunk_references.push(McpChunkReference {
+            chunk_id: window.chunk_id,
+            rank: 1,
+            score: 1.0,
+            inclusion_reason: None,
+        });
+        assert!(exact_window_matches_hit(&window, &hit));
+        hit.chunk_references[0].chunk_id = Uuid::from_u128(6);
+        assert!(!exact_window_matches_hit(&window, &hit));
     }
 
     #[test]
@@ -1091,14 +1248,14 @@ mod tests {
         let mut hits = vec![hit.clone()];
         retain_current_search_hits(&mut hits, &scopes, &HashSet::new());
         assert_eq!(hits.len(), 1);
-        if let Some(scope) = scopes.get_mut(&hit.document_id) {
-            scope.readable_revision_id = Some(Uuid::from_u128(4));
+        if let Some(row) = scopes.get_mut(&hit.document_id) {
+            row.scope.readable_revision_id = Some(Uuid::from_u128(4));
         }
         retain_current_search_hits(&mut hits, &scopes, &HashSet::new());
         assert!(hits.is_empty(), "None-to-Some publication must withdraw stale metadata");
         let mut scopes = current_operational_scope(&hit);
-        if let Some(scope) = scopes.get_mut(&hit.document_id) {
-            scope.library_id = Uuid::from_u128(99);
+        if let Some(row) = scopes.get_mut(&hit.document_id) {
+            row.scope.library_id = Uuid::from_u128(99);
         }
         let mut hits = vec![hit.clone()];
         retain_current_search_hits(&mut hits, &scopes, &HashSet::new());
@@ -1189,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_revision_never_absorbs_stale_body_evidence_from_another_revision() {
+    fn metadata_revision_rejects_stale_chunks_and_accepts_exact_current_markdown() {
         let workspace_id = Uuid::from_u128(1);
         let library_id = Uuid::from_u128(2);
         let document_id = Uuid::from_u128(3);
@@ -1259,6 +1416,7 @@ mod tests {
             superseded_by_revision_id: None,
             created_at: now,
         };
+        let body = format!("# {query}\n\nRésumé");
         let stale_chunk = KnowledgeChunkRow {
             chunk_id: stale_chunk_id,
             workspace_id,
@@ -1267,10 +1425,10 @@ mod tests {
             revision_id: stale_revision_id,
             chunk_index: 0,
             chunk_kind: Some("paragraph".to_string()),
-            content_text: format!("{query} retired-body-only-marker"),
-            normalized_text: format!("{query} retired-body-only-marker"),
+            content_text: body.clone(),
+            normalized_text: format!("{query}\n\nRésumé"),
             span_start: Some(0),
-            span_end: Some(46),
+            span_end: Some(i32::try_from(body.chars().count()).unwrap()),
             token_count: Some(2),
             support_block_ids: Vec::new(),
             section_path: Vec::new(),
@@ -1302,11 +1460,11 @@ mod tests {
         let mut prepared_evidence_scopes = HashSet::new();
         let chunk_map = HashMap::from([(stale_chunk_id, stale_chunk)]);
         let document_map = HashMap::from([(document_id, stale_document)]);
-        let revision_map = HashMap::from([(stale_revision_id, stale_revision)]);
+        let mut revision_map = HashMap::from([(stale_revision_id, stale_revision)]);
         accumulate_lexical_search_hits(
             &mut accumulators,
             &mut prepared_evidence_scopes,
-            &[stale_hit],
+            std::slice::from_ref(&stale_hit),
             SearchLaneMaterials {
                 chunk_map: &chunk_map,
                 document_map: &document_map,
@@ -1321,6 +1479,27 @@ mod tests {
         assert_eq!(accumulator.excerpt, metadata_excerpt);
         assert!(accumulator.chunk_references.is_empty());
         assert!(prepared_evidence_scopes.is_empty());
+
+        accumulators.clear();
+        let chunk = &chunk_map[&stale_chunk_id];
+        let source = crate::services::query::execution::semantic_verification::admitted_source_from_chunk_row(chunk);
+        assert_eq!(source.text, body);
+        assert!(super::exact_excerpt_origin(chunk, Some("different text"), &body).is_none());
+        revision_map.get_mut(&stale_revision_id).unwrap().normalized_text =
+            Some(format!("{body}\n"));
+        accumulate_lexical_search_hits(
+            &mut accumulators,
+            &mut prepared_evidence_scopes,
+            &[stale_hit],
+            SearchLaneMaterials {
+                chunk_map: &chunk_map,
+                document_map: &document_map,
+                revision_map: &revision_map,
+            },
+            SearchExcerptContext { query, read_window_chars: 512 },
+        );
+        let window = accumulators[&document_id].excerpt_chunk_window.unwrap();
+        assert!(window.matches_source(chunk, &body));
     }
 
     #[test]

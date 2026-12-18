@@ -590,6 +590,8 @@ fn map_execution_cost_row(
     );
     Ok(BillingExecutionCost {
         id: row.id,
+        workspace_id: row.workspace_id,
+        library_id: row.library_id,
         owning_execution_kind: parse_execution_owner_kind(&row.owning_execution_kind)
             .ok_or_else(|| format!("unsupported execution kind '{}'", row.owning_execution_kind))?,
         owning_execution_id: row.owning_execution_id,

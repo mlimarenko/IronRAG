@@ -4,7 +4,11 @@ use uuid::Uuid;
 
 use crate::infra::knowledge_plane::{IngestAttemptMutationOutcome, IngestRevisionWriteAuthority};
 
-use super::content_document_repository::lock_document_by_id_with_executor;
+use super::{
+    catalog_repository,
+    content_document_repository::lock_document_by_id_with_executor,
+    ingest_repository::preparation::{PreparationChange, PreparationWrite, lock_unavailable},
+};
 
 const LIST_PREPARED_CHUNKS_BY_REVISION_SQL: &str = "select
         chunk.id,
@@ -276,7 +280,7 @@ pub async fn replace_chunks_with_projection(
     chunks: &[NewContentChunkProjection],
 ) -> Result<Vec<ContentChunkRow>, sqlx::Error> {
     let mut transaction = postgres.begin().await?;
-    let Some((document_id, workspace_id, library_id)) = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+    let Some(scope) = sqlx::query_as::<_, ChunkTarget>(
         "select document_id, workspace_id, library_id
          from content_revision
          where id = $1",
@@ -288,112 +292,125 @@ pub async fn replace_chunks_with_projection(
         transaction.rollback().await?;
         return Err(sqlx::Error::RowNotFound);
     };
-    if !super::catalog_repository::lock_library_for_lifecycle_event_with_executor(
+    if !catalog_repository::lock_library_for_lifecycle_event_with_executor(
         &mut *transaction,
-        workspace_id,
-        library_id,
+        scope.workspace_id,
+        scope.library_id,
     )
     .await?
     {
         transaction.rollback().await?;
         return Err(sqlx::Error::RowNotFound);
     }
+    if lock_chunk_target(&mut transaction, revision_id, ChunkLock::Wait).await? != scope {
+        return Err(sqlx::Error::RowNotFound);
+    }
     let created_chunks = replace_chunks_with_projection_in_transaction(
         &mut transaction,
         revision_id,
-        document_id,
-        workspace_id,
-        library_id,
+        &scope,
         chunks,
     )
     .await?;
-    transaction.commit().await?;
+    PreparationChange::Chunks.commit(transaction, scope.library_id).await?;
     Ok(created_chunks)
 }
 
-/// Production ingest replacement. Authority is checked while the parent,
-/// attempt, revision, and document locks remain held through commit.
 pub async fn replace_chunks_with_projection_fenced(
     postgres: &PgPool,
     authority: IngestRevisionWriteAuthority,
     chunks: &[NewContentChunkProjection],
 ) -> Result<IngestAttemptMutationOutcome<Vec<ContentChunkRow>>, sqlx::Error> {
-    let mut transaction = postgres.begin().await?;
-    if !super::catalog_repository::lock_library_for_lifecycle_event_with_executor(
-        &mut *transaction,
-        authority.workspace_id,
-        authority.library_id,
-    )
-    .await?
-    {
-        transaction.commit().await?;
-        return Ok(IngestAttemptMutationOutcome::AuthorityLost);
+    let IngestRevisionWriteAuthority { workspace_id, library_id, revision_id, .. } = authority;
+    while let Some(mut write) = PreparationWrite::begin(postgres, authority).await? {
+        // Delete and reprocess can hold the document while waiting for our job.
+        let target =
+            match lock_chunk_target(&mut write.transaction, revision_id, ChunkLock::Nowait).await {
+                Ok(target) => target,
+                Err(error) if lock_unavailable(&error) => {
+                    write.transaction.rollback().await?;
+                    wait_for_chunk_target(postgres, revision_id).await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+        if target.workspace_id != workspace_id || target.library_id != library_id {
+            return Err(sqlx::Error::Protocol(
+                "chunk replacement authority does not match its current revision scope".to_string(),
+            ));
+        }
+        let created_chunks = replace_chunks_with_projection_in_transaction(
+            &mut write.transaction,
+            revision_id,
+            &target,
+            chunks,
+        )
+        .await?;
+        if let Some(result) =
+            write.publish(target.document_id, created_chunks, PreparationChange::Chunks).await?
+        {
+            return Ok(result);
+        }
     }
-    if !super::ingest_repository::lock_latest_leased_revision_attempt(
-        &mut transaction,
-        authority.library_id,
-        authority.attempt_id,
-        authority.revision_id,
-    )
-    .await?
-    {
-        transaction.commit().await?;
-        return Ok(IngestAttemptMutationOutcome::AuthorityLost);
+    Ok(IngestAttemptMutationOutcome::AuthorityLost)
+}
+
+enum ChunkLock {
+    Wait,
+    Nowait,
+}
+
+#[derive(FromRow, PartialEq, Eq)]
+struct ChunkTarget {
+    document_id: Uuid,
+    workspace_id: Uuid,
+    library_id: Uuid,
+}
+
+async fn lock_chunk_target(
+    transaction: &mut Transaction<'_, Postgres>,
+    revision_id: Uuid,
+    mode: ChunkLock,
+) -> Result<ChunkTarget, sqlx::Error> {
+    let mut query = QueryBuilder::<Postgres>::new(
+        "select r.document_id, r.workspace_id, r.library_id
+         from content_revision r
+         join content_document d on d.id = r.document_id
+            and d.workspace_id = r.workspace_id and d.library_id = r.library_id
+         where r.id = ",
+    );
+    query.push_bind(revision_id).push(" for no key update of r, d");
+    if matches!(mode, ChunkLock::Nowait) {
+        query.push(" nowait");
     }
-    let created_chunks = replace_chunks_with_projection_in_transaction(
-        &mut transaction,
-        authority.revision_id,
-        chunks.first().map_or(Uuid::nil(), |chunk| chunk.document_id),
-        authority.workspace_id,
-        authority.library_id,
-        chunks,
+    query.build_query_as().fetch_one(&mut **transaction).await
+}
+
+// Autocommit releases each lock before we wait for the next one.
+async fn wait_for_chunk_target(postgres: &PgPool, revision_id: Uuid) -> Result<(), sqlx::Error> {
+    let document = sqlx::query_scalar::<_, Uuid>(
+        "select document_id from content_revision where id = $1 for no key update",
     )
+    .bind(revision_id)
+    .fetch_optional(postgres)
     .await?;
-    transaction.commit().await?;
-    Ok(IngestAttemptMutationOutcome::Applied(created_chunks))
+    if let Some(id) = document {
+        lock_document_by_id_with_executor(postgres, id).await?;
+    }
+    Ok(())
 }
 
 async fn replace_chunks_with_projection_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     revision_id: Uuid,
-    expected_document_id: Uuid,
-    workspace_id: Uuid,
-    library_id: Uuid,
+    target: &ChunkTarget,
     chunks: &[NewContentChunkProjection],
 ) -> Result<Vec<ContentChunkRow>, sqlx::Error> {
-    let Some((document_id, observed_workspace_id, observed_library_id)) =
-        sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-            "select document_id, workspace_id, library_id
-             from content_revision
-             where id = $1
-             for no key update",
-        )
-        .bind(revision_id)
-        .fetch_optional(&mut **transaction)
-        .await?
-    else {
-        return Err(sqlx::Error::RowNotFound);
-    };
-    if observed_workspace_id != workspace_id
-        || observed_library_id != library_id
-        || (expected_document_id != Uuid::nil() && expected_document_id != document_id)
-    {
-        return Err(sqlx::Error::Protocol(
-            "chunk replacement authority does not match its current revision scope".to_string(),
-        ));
-    }
-    let locked_document =
-        lock_document_by_id_with_executor(&mut **transaction, document_id).await?;
-    if locked_document.as_ref().is_none_or(|document| {
-        document.workspace_id != workspace_id || document.library_id != library_id
-    }) {
-        return Err(sqlx::Error::RowNotFound);
-    }
     if chunks.iter().any(|chunk| {
         chunk.revision_id != revision_id
-            || chunk.document_id != document_id
-            || chunk.workspace_id != workspace_id
-            || chunk.library_id != library_id
+            || chunk.document_id != target.document_id
+            || chunk.workspace_id != target.workspace_id
+            || chunk.library_id != target.library_id
             || chunk.start_offset < 0
             || chunk.end_offset < chunk.start_offset
     }) {
@@ -481,11 +498,6 @@ async fn replace_chunks_with_projection_in_transaction(
         builder.build().execute(&mut **transaction).await?;
     }
 
-    super::catalog_repository::touch_library_source_truth_version_with_executor(
-        &mut **transaction,
-        library_id,
-    )
-    .await?;
     created_chunks.sort_by_key(|chunk| chunk.chunk_index);
     Ok(created_chunks)
 }

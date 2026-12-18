@@ -1,8 +1,71 @@
 use super::*;
+use crate::domains::{ingest::IngestJob, ops::OpsAsyncOperationStatus};
+
+fn job_operation_status(job_kind: &str, queue_state: &str) -> Option<OpsAsyncOperationStatus> {
+    // The run, not the discovery job, owns the web import's outcome.
+    if job_kind == "web_discovery" {
+        return None;
+    }
+    Some(match queue_state {
+        "completed" => OpsAsyncOperationStatus::Ready,
+        "failed" => OpsAsyncOperationStatus::Failed,
+        "queued" | "paused" => OpsAsyncOperationStatus::Accepted,
+        _ => OpsAsyncOperationStatus::Processing,
+    })
+}
+
+pub(in super::super) async fn sync_job_operation(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    job: &IngestJobRow,
+    failure_code: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let (Some(id), Some(status)) =
+        (job.async_operation_id, job_operation_status(&job.job_kind, &job.queue_state))
+    else {
+        return Ok(());
+    };
+    let updated = sqlx::query(
+        "update ops_async_operation
+         set status = $4::ops_async_operation_status,
+             completed_at = $5,
+             failure_code = $6,
+             failure_disposition = case when $4 = 'failed' then failure_disposition end
+         where id = $1 and workspace_id = $2 and library_id = $3
+           and subject_kind <> 'content_web_ingest_run'
+           and status in ('accepted', 'processing')",
+    )
+    .bind(id)
+    .bind(job.workspace_id)
+    .bind(job.library_id)
+    .bind(status.as_str())
+    .bind(job.completed_at)
+    .bind(failure_code.filter(|_| status == OpsAsyncOperationStatus::Failed))
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        // A reconciler can finish the operation before the queue retires its job.
+        let terminal = sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from ops_async_operation
+             where id = $1 and workspace_id = $2 and library_id = $3
+               and status not in ('accepted', 'processing'))",
+        )
+        .bind(id)
+        .bind(job.workspace_id)
+        .bind(job.library_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !terminal {
+            return Err(sqlx::Error::Protocol("job operation identity changed".into()));
+        }
+    }
+    Ok(())
+}
 
 pub async fn pause_ingest_job(postgres: &PgPool, job_id: Uuid) -> Result<Option<()>, sqlx::Error> {
-    let mut tx = postgres.begin().await?;
-    let result = sqlx::query(
+    let Some(mut tx) = begin_job_control(postgres, job_id).await? else {
+        return Ok(None);
+    };
+    let job = sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
         "update ingest_job
          set queue_state = 'paused'::ingest_queue_state,
              available_at = now(),
@@ -11,18 +74,20 @@ pub async fn pause_ingest_job(postgres: &PgPool, job_id: Uuid) -> Result<Option<
              queue_lease_owner = null
          where id = $1
            and queue_state in ('queued', 'leased')
-           and completed_at is null",
-    )
+           and completed_at is null
+         returning {INGEST_JOB_COLUMNS}",
+    )))
     .bind(job_id)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    tx.commit().await?;
-    if result.rows_affected() == 0 { Ok(None) } else { Ok(Some(())) }
+    finish_queue_change(tx, job).await.map(|row| row.map(drop))
 }
 
 pub async fn resume_ingest_job(postgres: &PgPool, job_id: Uuid) -> Result<Option<()>, sqlx::Error> {
-    let mut tx = postgres.begin().await?;
-    let result = sqlx::query(
+    let Some(mut tx) = begin_job_control(postgres, job_id).await? else {
+        return Ok(None);
+    };
+    let job = sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
         "update ingest_job
          set queue_state = 'queued'::ingest_queue_state,
              available_at = now(),
@@ -38,13 +103,13 @@ pub async fn resume_ingest_job(postgres: &PgPool, job_id: Uuid) -> Result<Option
                from ingest_attempt a
                where a.job_id = ingest_job.id
                  and a.attempt_state in ('leased', 'running')
-           )",
-    )
+            )
+         returning {INGEST_JOB_COLUMNS}",
+    )))
     .bind(job_id)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    tx.commit().await?;
-    if result.rows_affected() == 0 { Ok(None) } else { Ok(Some(())) }
+    finish_queue_change(tx, job).await.map(|row| row.map(drop))
 }
 
 pub async fn retry_or_requeue_ingest_job(
@@ -54,22 +119,9 @@ pub async fn retry_or_requeue_ingest_job(
     available_at: DateTime<Utc>,
 ) -> Result<Option<IngestJobRow>, sqlx::Error> {
     let stale_seconds = stale_threshold.num_seconds().max(1);
-    let mut tx = postgres.begin().await?;
-    let target = sqlx::query_scalar::<_, Uuid>(
-        "select id
-         from ingest_job
-         where id = $1
-           and queue_state in ('queued', 'paused', 'leased')
-         for update",
-    )
-    .bind(job_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    if target.is_none() {
-        tx.commit().await?;
+    let Some(mut tx) = begin_job_control(postgres, job_id).await? else {
         return Ok(None);
-    }
+    };
 
     let row = sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
         "update ingest_job j
@@ -80,20 +132,13 @@ pub async fn retry_or_requeue_ingest_job(
              queue_lease_token = null,
              queue_lease_owner = null
          where j.id = $1
-           and j.queue_state in ('queued', 'paused', 'leased')
-           and (
-               j.queue_state in ('queued', 'paused')
-               or (
-                   j.queue_state = 'leased'
-                   and coalesce(j.queue_leased_at, j.queued_at)
-                       < now() - make_interval(secs => $2::double precision)
-                   and not exists (
-                       select 1
-                       from ingest_attempt active_attempt
-                       where active_attempt.job_id = j.id
-                         and active_attempt.attempt_state in ('leased', 'running')
-                   )
-               )
+           and j.completed_at is null
+           and (j.queue_state in ('queued', 'paused') or
+                (j.queue_state = 'leased' and coalesce(j.queue_leased_at, j.queued_at)
+                    < now() - make_interval(secs => $2::double precision)))
+           and not exists (
+               select 1 from ingest_attempt a
+               where a.job_id = j.id and a.attempt_state in ('leased', 'running')
            )
          returning
             {INGEST_JOB_COLUMNS}",
@@ -103,28 +148,103 @@ pub async fn retry_or_requeue_ingest_job(
     .bind(available_at)
     .fetch_optional(&mut *tx)
     .await?;
-    tx.commit().await?;
-    Ok(row)
+    finish_queue_change(tx, row).await
 }
 
-pub async fn cancel_ingest_job(postgres: &PgPool, job_id: Uuid) -> Result<u64, sqlx::Error> {
-    let mut tx = postgres.begin().await?;
+async fn finish_queue_change(
+    mut tx: sqlx::Transaction<'_, Postgres>,
+    job: Option<IngestJobRow>,
+) -> Result<Option<IngestJobRow>, sqlx::Error> {
+    if let Some(row) = &job {
+        sync_job_operation(&mut tx, row, None).await?;
+    }
+    tx.commit().await?;
+    Ok(job)
+}
+
+/// An error can reach the dispatcher after an operator or a different lease took over.
+pub async fn fail_claimed_ingest_job(
+    postgres: &PgPool,
+    job_id: Uuid,
+    worker_id: &str,
+    lease_token: &str,
+    failure_code: &str,
+) -> Result<bool, sqlx::Error> {
+    let Some(mut tx) = begin_job_control(postgres, job_id).await? else {
+        return Ok(false);
+    };
+    let job = sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
+        "update ingest_job
+         set queue_state = 'failed', completed_at = now(),
+             queue_leased_at = null, queue_lease_owner = null, queue_lease_token = null
+         where id = $1 and queue_state = 'leased' and completed_at is null
+           and queue_lease_owner = $2 and queue_lease_token = $3
+           and not (job_kind = 'content_mutation' and mutation_item_id is not null)
+           and not exists (
+               select 1 from ingest_attempt a where a.job_id = ingest_job.id
+                 and a.attempt_state in ('leased', 'running')
+           )
+         returning {INGEST_JOB_COLUMNS}",
+    )))
+    .bind(job_id)
+    .bind(worker_id)
+    .bind(lease_token)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(job) = job else {
+        return Ok(false);
+    };
+    sync_job_operation(&mut tx, &job, Some(failure_code)).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn cancel_ingest_job(postgres: &PgPool, job: &IngestJob) -> anyhow::Result<u64> {
+    let Some(mut tx) = begin_job_control(postgres, job.id).await? else {
+        return Ok(0);
+    };
+    let authorized = sqlx::query_scalar::<_, bool>(
+        "select workspace_id = $2 and library_id = $3 and job_kind = $4::ingest_job_kind
+             and async_operation_id is not distinct from $5 and mutation_id is not distinct from $6
+         from ingest_job where id = $1",
+    )
+    .bind(job.id)
+    .bind(job.workspace_id)
+    .bind(job.library_id)
+    .bind(&job.job_kind)
+    .bind(job.async_operation_id)
+    .bind(job.mutation_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !authorized {
+        return Ok(0);
+    }
+    let affected = cancel_queue_jobs(&mut tx, &[job.id]).await?;
+    if affected > 0
+        && matches!(job.job_kind.as_str(), "web_discovery" | "web_materialize_page")
+        && !super::super::web_runs::cancel_web_job(&mut tx, job).await?
+    {
+        tx.rollback().await?;
+        return Ok(0);
+    }
+    tx.commit().await?;
+    Ok(affected)
+}
+
+pub(in super::super) async fn cancel_queue_jobs(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    job_ids: &[Uuid],
+) -> Result<u64, sqlx::Error> {
     let (affected, canceled_attempt_ids) = sqlx::query_as::<_, (i64, Vec<Uuid>)>(
-        "with target_job as materialized (
-             select id from ingest_job
-             WHERE id = $1
-               AND queue_state IN ('queued', 'leased', 'paused')
-               AND completed_at IS NULL
-             for update
-         ),
-         job_canceled as (
+        "with job_canceled as (
              update ingest_job
              set queue_state = 'canceled',
                  completed_at = now(),
                  queue_leased_at = null,
                  queue_lease_token = null,
                  queue_lease_owner = null
-             where id in (select id from target_job)
+             where id = any($1) and queue_state in ('queued', 'leased', 'paused')
+               and completed_at is null
              returning id
          ),
          attempts_canceled AS (
@@ -142,15 +262,15 @@ pub async fn cancel_ingest_job(postgres: &PgPool, job_id: Uuid) -> Result<u64, s
              (select count(*)::bigint from job_canceled),
              coalesce((select array_agg(id) from attempts_canceled), '{}'::uuid[])",
     )
-    .bind(job_id)
-    .fetch_one(&mut *tx)
+    .bind(job_ids)
+    .fetch_one(&mut **tx)
     .await?;
 
     // The attempt rows are already canceled; close the graph-extraction runtime
     // rows they activated in the same transaction.
     for attempt_id in canceled_attempt_ids {
         crate::infra::repositories::runtime_graph_repository::terminalize_runtime_rows_for_attempt(
-            &mut tx,
+            tx,
             attempt_id,
             "canceled",
             "canceled",
@@ -159,9 +279,28 @@ pub async fn cancel_ingest_job(postgres: &PgPool, job_id: Uuid) -> Result<u64, s
         .await?;
     }
 
-    tx.commit().await?;
     u64::try_from(affected)
         .map_err(|_| sqlx::Error::Protocol("negative canceled ingest job count".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_leaves_the_operation_to_the_run_on_every_queue_transition() {
+        for (queue, status) in [
+            ("queued", OpsAsyncOperationStatus::Accepted),
+            ("paused", OpsAsyncOperationStatus::Accepted),
+            ("completed", OpsAsyncOperationStatus::Ready),
+            ("failed", OpsAsyncOperationStatus::Failed),
+        ] {
+            assert_eq!(job_operation_status("web_discovery", queue), None);
+            for kind in ["content_mutation", "graph_refresh", "web_materialize_page"] {
+                assert_eq!(job_operation_status(kind, queue), Some(status), "{kind}: {queue}");
+            }
+        }
+    }
 }
 
 /// Outcome of one stale-lease recovery sweep, split by what it did to each row.
@@ -197,7 +336,8 @@ pub async fn recover_stale_ingest_leases(
     let mut tx = postgres.begin().await?;
     let locked_job_ids = sqlx::query_scalar::<_, Uuid>(
         "select j.id
-         from ingest_job j
+         from catalog_library library
+         join ingest_job j on j.library_id = library.id and j.workspace_id = library.workspace_id
          where exists (
              select 1
              from ingest_attempt a
@@ -212,7 +352,8 @@ pub async fn recover_stale_ingest_leases(
              and coalesce(j.queue_leased_at, j.queued_at)
                  < now() - make_interval(secs => $1::double precision)
          )
-         order by j.id
+         order by library.id, j.id
+         for no key update of library
          for update of j",
     )
     .bind(stale_seconds as f64)
@@ -324,8 +465,12 @@ pub async fn fail_jobs_for_mutation(
 ) -> Result<u64, sqlx::Error> {
     let mut transaction = postgres.begin().await?;
     let (affected, revisions) = sqlx::query_as::<_, (i64, Option<Vec<Uuid>>)>(
-        "with target_jobs as materialized (
-             select j.id from ingest_job j
+        "with parent as materialized (
+             select l.id from catalog_library l join content_mutation_reference m
+               on m.library_id=l.id and m.workspace_id=l.workspace_id
+             where m.id=$1 for no key update of l
+         ), target_jobs as materialized (
+             select j.id from ingest_job j join parent on parent.id=j.library_id
              where j.mutation_id = $1
                and j.queue_state in ('queued', 'leased', 'paused')
              order by j.id
@@ -580,8 +725,12 @@ where
     E: Executor<'e, Database = Postgres>,
 {
     let affected = sqlx::query_scalar::<_, i64>(
-        "with target_jobs as materialized (
-             SELECT j.id FROM ingest_job j
+        "with parent as materialized (
+             select l.id from catalog_library l join content_document d
+               on d.library_id=l.id and d.workspace_id=l.workspace_id
+             where d.id=$1 for no key update of l
+         ), target_jobs as materialized (
+             SELECT j.id FROM ingest_job j join parent on parent.id=j.library_id
              WHERE j.mutation_id IN (
                  SELECT m.id FROM content_mutation m
                  JOIN content_mutation_item mi ON mi.mutation_id = m.id

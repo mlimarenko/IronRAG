@@ -25,6 +25,7 @@ import { GraphCanvas } from './GraphCanvas'
 import { GraphInspector } from './components/GraphInspector'
 import { GraphLayoutPicker } from './components/GraphLayoutPicker'
 import { GraphLegend } from './components/GraphLegend'
+import { GraphNodeSelector } from './components/GraphNodeSelector'
 import { useGraphAdjacency } from './hooks/useGraphAdjacency'
 import { DEFAULT_GRAPH_LAYOUT, GRAPH_EDGE_RENDER_CAP, type GraphLayoutType } from './model/config'
 import { mapGraphTopology } from './model/graphAdapter'
@@ -53,6 +54,8 @@ function useGraphSummary(libraryId: string) {
 }
 
 function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
+  const selectorRef = useRef<HTMLButtonElement>(null)
+  const selectionFromKeyboard = useRef(false)
   const { t } = useTranslation()
   const { locale } = useApp()
   const [searchParams] = useSearchParams()
@@ -133,16 +136,22 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
     fitViewRef.current = fit
   }, [])
 
+  const closeInspector = useCallback(() => {
+    handleSelect(null)
+    if (selectionFromKeyboard.current) selectorRef.current?.focus()
+    selectionFromKeyboard.current = false
+  }, [handleSelect])
+
   useEffect(() => {
     if (!selectedId || filtersOpen) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       event.preventDefault()
-      handleSelect(null)
+      closeInspector()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [filtersOpen, handleSelect, selectedId])
+  }, [closeInspector, filtersOpen, selectedId])
 
   const focusedIds = useMemo(() => {
     if (!focusedNeighborhoodId || !adjacency.nodeById.has(focusedNeighborhoodId)) return null
@@ -184,7 +193,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
   )
   const selectedBasic = selectedId ? (adjacency.nodeById.get(selectedId) ?? null) : null
   const graphStatus = summaryQuery.data?.graphStatus
-  const ready = summaryQuery.data?.documentCountsByStatus.ready ?? 0
+  const ready = summaryQuery.data?.documentCountsByStatus?.ready ?? 0
   const covered = summaryQuery.data?.graphReadyDocumentCount ?? 0
   const showGap = graphStatus === 'partial' && ready > covered
   const nodeCount = summaryQuery.data?.nodeCount ?? nodes.length
@@ -336,6 +345,16 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
                 <span>{t('graph.fit')}</span>
               </Button>
             </Tooltip>
+            <GraphNodeSelector
+              nodes={nodes}
+              hiddenIds={hiddenIds}
+              selectedId={selectedId}
+              buttonRef={selectorRef}
+              onSelect={(id) => {
+                selectionFromKeyboard.current = true
+                handleSelect(id)
+              }}
+            />
           </div>
 
           {legend}
@@ -347,7 +366,10 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
             layout={layout}
             showDenseEdges={showDenseEdges}
             showNoMatch={visibleNodeCount === 0}
-            onSelect={handleSelect}
+            onSelect={(id) => {
+              selectionFromKeyboard.current = false
+              handleSelect(id)
+            }}
             onFitViewReady={handleFitViewReady}
           />
           <GraphInspector
@@ -355,7 +377,7 @@ function GraphWorkbench({ libraryId }: Readonly<{ libraryId: string }>) {
             selectedBasic={selectedBasic}
             adjacency={adjacency}
             neighborhoodFocused={focusedNeighborhoodId === selectedId}
-            onClose={() => handleSelect(null)}
+            onClose={closeInspector}
             onSelectNode={(id) => handleSelect(id)}
             onFocusNeighborhood={(id) => {
               setFocusedNeighborhoodId((current) => (current === id ? null : id))

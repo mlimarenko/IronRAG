@@ -1,6 +1,50 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub(crate) const HTTP_METHODS: [&str; 8] =
+    ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT"];
+
+/// Keep template braces verbatim; URL serialization would percent-encode them.
+pub(crate) fn url_request_target(url: &str) -> Option<&str> {
+    let (_, remainder) = url.trim().split_once("://")?;
+    let target = &remainder[remainder.find(['/', '?', '#'])?..];
+    target.starts_with('/').then_some(target)
+}
+
+pub(crate) fn trim_address_literal(token: &str) -> &str {
+    // A quoted final dot or a closing route parameter belongs to the address.
+    let token = if token.ends_with("/.") || token.ends_with("/..") {
+        token
+    } else {
+        token.strip_suffix('.').unwrap_or(token)
+    };
+    let wrappers = [',', ';', ':', '"', '\'', '`'];
+    let address = token
+        .trim_start_matches(|c| wrappers.contains(&c) || matches!(c, '(' | '['))
+        .trim_end_matches(wrappers);
+    // Keep balanced route parameters and IPv6 brackets. A closing delimiter
+    // outside the address belongs to the surrounding prose.
+    if !address.ends_with([')', ']']) {
+        return address;
+    }
+    let excess = |open: char, close: char| {
+        address.matches(close).count().saturating_sub(address.matches(open).count())
+    };
+    let mut parens = excess('(', ')');
+    let mut brackets = excess('[', ']');
+    address.trim_end_matches(|c| match c {
+        ')' if parens > 0 => {
+            parens -= 1;
+            true
+        }
+        ']' if brackets > 0 => {
+            brackets -= 1;
+            true
+        }
+        _ => wrappers.contains(&c),
+    })
+}
+
 #[derive(
     Debug,
     Clone,
@@ -133,10 +177,7 @@ pub fn normalize_technical_fact_value(
     match fact_kind {
         TechnicalFactKind::HttpMethod => {
             let normalized = compact_technical_literal(raw_value).to_ascii_uppercase();
-            if matches!(
-                normalized.as_str(),
-                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
-            ) {
+            if HTTP_METHODS.contains(&normalized.as_str()) {
                 Some(TechnicalFactValue::Text(normalized))
             } else {
                 None

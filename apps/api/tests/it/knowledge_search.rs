@@ -525,11 +525,23 @@ async fn exact_profile_dimension_claim_is_durable_unique_and_ignores_legacy_keys
             occurred_at: None,
             occurred_until: None,
         };
-        fixture.search_store.upsert_chunk_vector(&first_row).await?;
         let mut same_dimension_row = first_row.clone();
         same_dimension_row.vector_id = Uuid::now_v7();
         same_dimension_row.chunk_id = Uuid::now_v7();
-        fixture.search_store.upsert_chunk_vector(&same_dimension_row).await?;
+        tokio::try_join!(
+            fixture.search_store.upsert_chunk_vector(&first_row),
+            fixture.search_store.upsert_chunk_vector(&same_dimension_row),
+        )?;
+        let persisted = sqlx::query_scalar::<_, i64>(
+            "select row_count from knowledge_vector_relation_manifest
+             where library_id = $1 and vector_kind = $2 and embedding_model_key = $3",
+        )
+        .bind(library_id)
+        .bind(KNOWLEDGE_CHUNK_VECTOR_KIND)
+        .bind(&profile)
+        .fetch_one(&fixture.postgres)
+        .await?;
+        assert_eq!(persisted, 2);
 
         let mut conflicting_row = first_row.clone();
         conflicting_row.vector_id = Uuid::now_v7();
@@ -868,6 +880,288 @@ async fn revision_scoped_vector_delete_survives_unrelated_source_advance() -> Re
         .await?;
         assert_eq!(manifest_count, 0, "the deleted revision manifest lane must reconcile to zero");
         Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service with required extensions"]
+async fn revision_delete_and_neighbor_write_progress_during_scheduled_graph_rebuild() -> Result<()>
+{
+    use repositories::runtime_graph_repository::{
+        RuntimeGraphRebuildCoordination as Policy,
+        RuntimeGraphRebuildGuardAcquireOutcome as Outcome,
+        acquire_runtime_library_graph_rebuild_guard,
+    };
+
+    let fixture = KnowledgeSearchFixture::create().await?;
+    let result = async {
+        let (workspace_id, library_id) =
+            create_empty_vector_test_library(&fixture, "delete-scheduled").await?;
+        let revision_id = Uuid::now_v7();
+        fixture.search_store.upsert_chunk_vector(&KnowledgeChunkVectorRow {
+            vector_id: Uuid::now_v7(), workspace_id, library_id,
+            chunk_id: Uuid::now_v7(), revision_id,
+            embedding_model_key: synthetic_embedding_profile_key(Uuid::now_v7()),
+            vector_kind: KNOWLEDGE_CHUNK_VECTOR_KIND.to_string(),
+            dimensions: 3, vector: vec![0.1, 0.2, 0.3],
+            freshness_generation: 1, created_at: Utc::now(),
+            occurred_at: None, occurred_until: None,
+        }).await?;
+        let source_version =
+            repositories::catalog_repository::get_library_source_truth_version(&fixture.postgres, library_id)
+                .await?;
+        let guard = match acquire_runtime_library_graph_rebuild_guard(
+            &fixture.postgres,
+            library_id,
+            Policy::Scheduled { deadline: Utc::now() + chrono::Duration::seconds(30) },
+        )
+        .await? {
+            Outcome::Acquired(guard) => guard,
+            _ => anyhow::bail!("scheduled rebuild guard unavailable"),
+        };
+        let delete_pool = PgPoolOptions::new().max_connections(1)
+            .connect(&fixture.temp_database.database_url).await?;
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&delete_pool).await?;
+        let store = PgSearchStore { pool: delete_pool.clone() };
+        let mut delete = tokio::spawn(async move {
+            store.delete_chunk_vectors_by_revision_fenced(library_id, revision_id, source_version).await
+        });
+        let completed = timeout(Duration::from_secs(2), &mut delete).await;
+        match completed {
+            Ok(result) => {
+                let outcome = result??;
+                assert_eq!(outcome.deleted, 1);
+                assert!(outcome.source_truth_version > source_version);
+                let profile = synthetic_embedding_profile_key(Uuid::now_v7());
+                timeout(Duration::from_secs(2), fixture.search_store.upsert_chunk_vector(
+                    &KnowledgeChunkVectorRow {
+                        vector_id: Uuid::now_v7(), workspace_id, library_id,
+                        chunk_id: Uuid::now_v7(), revision_id: Uuid::now_v7(),
+                        embedding_model_key: profile,
+                        vector_kind: KNOWLEDGE_CHUNK_VECTOR_KIND.to_string(),
+                        dimensions: 3, vector: vec![0.1, 0.2, 0.3],
+                        freshness_generation: 1, created_at: Utc::now(),
+                        occurred_at: None, occurred_until: None,
+                    },
+                )).await.context("neighbor vector write blocked")??;
+                let deletion_lock = sqlx::query("select id from catalog_library where id=$1 for update nowait")
+                    .bind(library_id).execute(&fixture.postgres).await;
+                assert!(matches!(deletion_lock, Err(sqlx::Error::Database(ref error))
+                    if error.code().as_deref() == Some("55P03")),
+                    "scheduled rebuild must still exclude library deletion");
+                guard.rollback().await?;
+            }
+            Err(_) => {
+                let waiting: bool = sqlx::query_scalar(
+                    "select exists(select 1 from pg_stat_activity where pid=$1
+                     and wait_event_type='Lock' and query ilike '%for update%')"
+                ).bind(pid).fetch_one(&fixture.postgres).await?;
+                let mut neighbor = fixture.postgres.begin().await?;
+                let shared: bool = sqlx::query_scalar(
+                    "select pg_try_advisory_xact_lock_shared(hashtextextended($1::text, 0))"
+                ).bind(format!("{VECTOR_PLANE_DATA_ADVISORY_LOCK_PREFIX}:{library_id}"))
+                    .fetch_one(&mut *neighbor).await?;
+                neighbor.rollback().await?;
+                guard.rollback().await?;
+                delete.await??;
+                anyhow::bail!("revision delete blocked behind scheduled rebuild: row_wait={waiting}, neighbor_shared_available={shared}");
+            }
+        }
+        delete_pool.close().await;
+        Ok(())
+    }.await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service with required extensions"]
+async fn global_vector_mutations_release_advisory_locks_while_scheduled_rebuild_holds_row()
+-> Result<()> {
+    use repositories::runtime_graph_repository::{
+        RuntimeGraphRebuildCoordination as Policy,
+        RuntimeGraphRebuildGuardAcquireOutcome as Outcome,
+        acquire_runtime_library_graph_rebuild_guard,
+    };
+
+    let fixture = KnowledgeSearchFixture::create().await?;
+    let result = async {
+        for operation in ["purge", "promotion", "graph-reset", "chunk-write", "entity-write"] {
+            for stale in [false, true] {
+                let (workspace_id, library_id) =
+                    create_empty_vector_test_library(&fixture, "global-scheduled").await?;
+                let source = repositories::catalog_repository::get_library_source_truth_version(
+                    &fixture.postgres,
+                    library_id,
+                )
+                .await?;
+                let active = synthetic_embedding_profile_key(Uuid::now_v7());
+                let staging = synthetic_staging_profile_key(source, Uuid::now_v7());
+                if operation == "promotion" {
+                    fixture
+                        .search_store
+                        .prepare_chunk_vector_rebuild_lane(library_id, 3, &staging)
+                        .await?;
+                }
+                let guard = match acquire_runtime_library_graph_rebuild_guard(
+                    &fixture.postgres,
+                    library_id,
+                    Policy::Scheduled { deadline: Utc::now() + chrono::Duration::seconds(30) },
+                )
+                .await?
+                {
+                    Outcome::Acquired(guard) => guard,
+                    _ => anyhow::bail!("scheduled rebuild guard unavailable"),
+                };
+                let mut source_writer = if stale {
+                    let mut transaction = fixture.postgres.begin().await?;
+                    sqlx::query("select id from catalog_library where id = $1 for no key update")
+                        .bind(library_id)
+                        .execute(&mut *transaction)
+                        .await?;
+                    Some(transaction)
+                } else {
+                    None
+                };
+                let pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&fixture.temp_database.database_url)
+                    .await?;
+                let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&pool).await?;
+                let store = PgSearchStore { pool: pool.clone() };
+                let operation_name = operation;
+                let worker_pool = pool.clone();
+                let mut blocker = fixture.postgres.begin().await?;
+                sqlx::query("select pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
+                    .bind(format!("{VECTOR_PLANE_DATA_ADVISORY_LOCK_PREFIX}:{library_id}"))
+                    .execute(&mut *blocker)
+                    .await?;
+                let mut task = tokio::spawn(async move {
+                    match operation_name {
+                        "purge" => store
+                            .purge_empty_library_vector_plane(library_id, source)
+                            .await
+                            .map(|_| ()),
+                        "promotion" => store
+                            .promote_staged_vector_rebuild(StagedVectorRebuildPromotion {
+                                library_id,
+                                dimensions: 3,
+                                active_embedding_profile_key: &active,
+                                staging_embedding_model_key: &staging,
+                                expected_source_truth_version: source,
+                                chunk_count: Some(0),
+                                entity_count: None,
+                            })
+                            .await,
+                        "chunk-write" => store
+                            .upsert_chunk_vectors_bulk_fenced(
+                                &[KnowledgeChunkVectorRow {
+                                    vector_id: Uuid::now_v7(),
+                                    workspace_id,
+                                    library_id,
+                                    chunk_id: Uuid::now_v7(),
+                                    revision_id: Uuid::now_v7(),
+                                    embedding_model_key: active.clone(),
+                                    vector_kind: KNOWLEDGE_CHUNK_VECTOR_KIND.to_string(),
+                                    dimensions: 3,
+                                    vector: vec![0.1, 0.2, 0.3],
+                                    freshness_generation: 1,
+                                    created_at: Utc::now(),
+                                    occurred_at: None,
+                                    occurred_until: None,
+                                }],
+                                &VectorWriteFence {
+                                    expected_source_truth_version: source,
+                                    embedding_profile_key: active.clone(),
+                                    ingest_attempt: None,
+                                    advance_source_truth_version: true,
+                                },
+                            )
+                            .await
+                            .map(|_| ()),
+                        "entity-write" => store
+                            .upsert_entity_vectors_bulk_fenced(
+                                &[KnowledgeEntityVectorRow {
+                                    vector_id: Uuid::now_v7(),
+                                    workspace_id,
+                                    library_id,
+                                    entity_id: Uuid::now_v7(),
+                                    embedding_model_key: active.clone(),
+                                    vector_kind: KNOWLEDGE_ENTITY_VECTOR_KIND.to_string(),
+                                    dimensions: 3,
+                                    vector: vec![0.1, 0.2, 0.3],
+                                    freshness_generation: 1,
+                                    created_at: Utc::now(),
+                                }],
+                                &VectorWriteFence {
+                                    expected_source_truth_version: source,
+                                    embedding_profile_key: active.clone(),
+                                    ingest_attempt: None,
+                                    advance_source_truth_version: true,
+                                },
+                            )
+                            .await
+                            .map(|_| ()),
+                        _ => repositories::knowledge_graph_projection_repository::reset_library_materialized_graph_and_vectors(
+                            &worker_pool, library_id, source,
+                        )
+                        .await
+                        .map(|_| ()),
+                    }
+                });
+                crate::postgres_activity::wait_for_backend_lock(
+                    &fixture.postgres,
+                    pid,
+                    "pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+                )
+                .await?;
+                blocker.rollback().await?;
+                assert!(timeout(Duration::from_millis(200), &mut task).await.is_err());
+                let mut probe = fixture.postgres.begin().await?;
+                timeout(Duration::from_secs(2), sqlx::query(
+                    "select pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))",
+                )
+                .bind(format!("{VECTOR_PLANE_DATA_ADVISORY_LOCK_PREFIX}:{library_id}"))
+                .execute(&mut *probe)).await.context("vector lock remained held")??;
+                let config_available: bool = sqlx::query_scalar(
+                    "select pg_try_advisory_xact_lock(hashtextextended('ironrag:ai-config-generation', 0))",
+                )
+                .fetch_one(&mut *probe)
+                .await?;
+                assert!(config_available, "{operation} retained AI-config lock");
+                probe.rollback().await?;
+                if !stale {
+                    timeout(Duration::from_secs(2), fixture.search_store.upsert_chunk_vector(
+                        &KnowledgeChunkVectorRow {
+                            vector_id: Uuid::now_v7(), workspace_id, library_id,
+                            chunk_id: Uuid::now_v7(), revision_id: Uuid::now_v7(),
+                            embedding_model_key: synthetic_embedding_profile_key(Uuid::now_v7()),
+                            vector_kind: KNOWLEDGE_CHUNK_VECTOR_KIND.to_string(),
+                            dimensions: 3, vector: vec![0.1, 0.2, 0.3],
+                            freshness_generation: 1, created_at: Utc::now(),
+                            occurred_at: None, occurred_until: None,
+                        },
+                    )).await.context("neighbor vector write blocked during row contention")??;
+                }
+                if let Some(mut writer) = source_writer.take() {
+                    sqlx::query(
+                        "update catalog_library set source_truth_version = source_truth_version + 1 where id = $1",
+                    )
+                    .bind(library_id)
+                    .execute(&mut *writer)
+                    .await?;
+                    writer.commit().await?;
+                }
+                guard.rollback().await?;
+                let outcome = timeout(Duration::from_secs(5), task).await??;
+                assert_eq!(outcome.is_err(), stale, "{operation}: {outcome:?}");
+                pool.close().await;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
     }
     .await;
     fixture.cleanup().await?;
@@ -2095,7 +2389,22 @@ async fn metadata_filename_search_is_literal_and_orders_versions_from_the_matchi
         )
         .await?;
 
-        for file_name in ["guide-2.0.pdf", "guide-10.0.pdf"] {
+        let ranked = [
+            "guide-4294967295.1.pdf",
+            "guide-2147483648.1.pdf",
+            "guide-10.0.pdf",
+            "guide-4294967296.3-7.2.pdf",
+            "guide-29.08.2019-6.1.pdf",
+            "guide-00000000002.0.0.pdf",
+            "guide-2.0.pdf",
+        ];
+        let unranked = [
+            "guide-10.4294967296.3.pdf",
+            "guide-23.1.2.3.4.pdf",
+            "guide-4294967295.1.2.3.4294967296.pdf",
+            "guide-99999999999999999999.0.pdf",
+        ];
+        for file_name in ranked.into_iter().chain(unranked) {
             seed_metadata_search_document(
                 &fixture.postgres,
                 workspace.id,
@@ -2111,13 +2420,14 @@ async fn metadata_filename_search_is_literal_and_orders_versions_from_the_matchi
             &fixture.postgres,
             library.id,
             "guide",
-            10,
+            u32::try_from(ranked.len() + unranked.len())?,
         )
         .await?;
-        assert_eq!(
-            rows.iter().map(|row| row.matched_text.as_str()).collect::<Vec<_>>(),
-            vec!["guide-10.0.pdf", "guide-2.0.pdf"],
-        );
+        let mut names = rows.iter().map(|row| row.matched_text.as_str()).collect::<Vec<_>>();
+        assert!(names.starts_with(&ranked), "{names:?}");
+        let remainder = &mut names[ranked.len()..];
+        remainder.sort_unstable();
+        assert_eq!(remainder, unranked);
 
         let wildcard_rows =
             repositories::content_metadata_search_repository::search_document_metadata_rows(

@@ -579,19 +579,6 @@ impl ContentService {
         state: &AppState,
         document_id: Uuid,
     ) -> Result<Vec<ContentRevision>, ApiError> {
-        let rows = state
-            .document_store
-            .list_revisions_by_document(document_id)
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        Ok(rows.into_iter().map(map_knowledge_revision_row).collect())
-    }
-
-    pub(crate) async fn list_stored_revisions(
-        &self,
-        state: &AppState,
-        document_id: Uuid,
-    ) -> Result<Vec<ContentRevision>, ApiError> {
         let rows = content_revision_repository::list_revisions_by_document(
             &state.persistence.postgres,
             document_id,

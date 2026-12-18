@@ -237,6 +237,8 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
     rowId,
     columns,
     serviceColumns,
+    columnPreferences,
+    onColumnPreferencesChange,
     selection,
     onOpenRow,
     state,
@@ -402,6 +404,7 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
       id: column.id,
       header: column.label,
       ...(column.align === undefined ? {} : { align: column.align }),
+      ...(column.width === undefined ? {} : { width: column.width }),
       sortable: true,
       cell: (row) => cellContent(column, row),
       filter: filterFor(column),
@@ -410,6 +413,8 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
       id: column.id,
       header: column.label,
       ...(column.align === undefined ? {} : { align: column.align }),
+      ...(column.width === undefined ? {} : { width: column.width }),
+      required: true,
       cell: (row) => <span className="data-grid__service-cell">{column.cell(row)}</span>,
     })),
   ]
@@ -440,6 +445,14 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
     clearAll: t('dataGrid.clearFilters'),
     selectPage: multiple?.headerLabel ?? ariaLabel,
     selectRow: (key) => rowLabels.get(key) ?? key,
+    showColumn: (column) => t('dataGrid.showColumn', { column }),
+    columnWidth: (column) => t('dataGrid.columnWidth', { column }),
+    pinColumn: (column) => t('dataGrid.pinColumn', { column }),
+    pinUnavailable: t('dataGrid.pinUnavailable'),
+    unpinColumn: (column) => t('dataGrid.unpinColumn', { column }),
+    moveColumnEarlier: (column) => t('dataGrid.moveColumnEarlier', { column }),
+    moveColumnLater: (column) => t('dataGrid.moveColumnLater', { column }),
+    resetColumns: t('dataGrid.resetColumns'),
   }
 
   const changeSelection = (next: ReadonlySet<string>) => {
@@ -493,6 +506,9 @@ export function DataGrid<Row>(props: DataGridProps<Row>) {
         {...(pageKey === undefined ? {} : { pageKey })}
         {...(tableSort === undefined ? {} : { sort: tableSort })}
         onSortChange={setSort}
+        {...(columnPreferences === undefined || onColumnPreferencesChange === undefined
+          ? {}
+          : { columnPreferences, onColumnPreferencesChange })}
         {...(filteredColumns > 1 ? { onClearAll: () => dispatch({ type: 'clearFilters' }) } : {})}
         {...(rowActivation ? { rowActivation } : {})}
         {...(multiple === null

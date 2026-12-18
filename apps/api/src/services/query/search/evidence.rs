@@ -1,5 +1,3 @@
-use crate::infra::knowledge_plane::ChunkLexicalQuery;
-
 use super::*;
 
 /// Merges technical-fact lexical-search passes (the raw query plus one pass
@@ -67,22 +65,20 @@ async fn search_technical_facts_with_exact_literal_bias(
     Ok(merge_technical_fact_hits(passes, fact_limit))
 }
 
-/// Join the four independent query-evidence lanes so context assembly pays the
+/// Join the three independent query-evidence lanes so context assembly pays the
 /// slowest store instead of their sum. Inputs and result ordering are
 /// unchanged; only the wait overlaps.
-async fn join_evidence_lanes<Chunks, Facts, Entities, Relations, C, F, E, R>(
-    chunk_hits: Chunks,
+async fn join_evidence_lanes<Facts, Entities, Relations, F, E, R>(
     technical_fact_hits: Facts,
     entity_hits: Entities,
     relation_hits: Relations,
-) -> std::result::Result<(C, F, E, R), QueryServiceError>
+) -> std::result::Result<(F, E, R), QueryServiceError>
 where
-    Chunks: std::future::Future<Output = std::result::Result<C, QueryServiceError>>,
     Facts: std::future::Future<Output = std::result::Result<F, QueryServiceError>>,
     Entities: std::future::Future<Output = std::result::Result<E, QueryServiceError>>,
     Relations: std::future::Future<Output = std::result::Result<R, QueryServiceError>>,
 {
-    tokio::try_join!(chunk_hits, technical_fact_hits, entity_hits, relation_hits)
+    tokio::try_join!(technical_fact_hits, entity_hits, relation_hits)
 }
 
 impl SearchService {
@@ -106,27 +102,10 @@ impl SearchService {
         } else {
             normalized_limit
         };
-        let (temporal_start, temporal_end) = query_ir.resolved_temporal_bounds();
-        // Four independent read-only stores: issue them together so one
+        // Three independent read-only stores: issue them together so one
         // context-bundle assembly pays the slowest lane instead of their sum.
         // They share the same library/query inputs, so joining changes no
         // result, ranking or evidence selection — only the wait.
-        let chunk_hits = async {
-            state
-                .search_store
-                .search_chunks(ChunkLexicalQuery {
-                    library_id,
-                    query,
-                    query_origin: LexicalQueryOrigin::UserQuery,
-                    limit: normalized_limit,
-                    temporal_start,
-                    temporal_end,
-                    text_search_config: None,
-                })
-                .await
-                .context("failed to search current knowledge chunks")
-                .map_err(QueryServiceError::from)
-        };
         let technical_fact_hits = async {
             if exact_literal_bias {
                 search_technical_facts_with_exact_literal_bias(
@@ -158,11 +137,9 @@ impl SearchService {
                 .context("failed to search normalized relations")
                 .map_err(QueryServiceError::from)
         };
-        let (chunk_hits, technical_fact_hits, entity_hits, relation_hits) =
-            join_evidence_lanes(chunk_hits, technical_fact_hits, entity_hits, relation_hits)
-                .await?;
+        let (technical_fact_hits, entity_hits, relation_hits) =
+            join_evidence_lanes(technical_fact_hits, entity_hits, relation_hits).await?;
         Ok(QueryEvidenceSearchResult {
-            chunk_hits,
             technical_fact_hits,
             entity_hits,
             relation_hits,
@@ -180,9 +157,9 @@ mod tests {
     #[tokio::test]
     async fn evidence_lanes_run_concurrently() {
         // If the lanes were awaited in sequence the first would block here and
-        // the timeout would fail the test; all four rendezvous only when the
+        // the timeout would fail the test; all three rendezvous only when the
         // join polls them together.
-        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
         let lane = |value: u8| {
             let barrier = Arc::clone(&barrier);
             async move {
@@ -192,10 +169,10 @@ mod tests {
         };
         let joined = tokio::time::timeout(
             Duration::from_secs(2),
-            join_evidence_lanes(lane(1), lane(2), lane(3), lane(4)),
+            join_evidence_lanes(lane(1), lane(2), lane(3)),
         )
         .await
         .expect("sequential evidence lanes would block forever on the barrier");
-        assert_eq!(joined.expect("joined lanes"), (1, 2, 3, 4));
+        assert_eq!(joined.expect("joined lanes"), (1, 2, 3));
     }
 }

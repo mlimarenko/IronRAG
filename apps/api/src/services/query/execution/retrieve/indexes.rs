@@ -1,12 +1,11 @@
 use anyhow::Context;
 
 use super::{
-    AppState, DOCUMENT_IDENTITY_SCORE_FLOOR, DateTime, HashMap, HashSet, KnowledgeDocumentRow,
+    AppState, DOCUMENT_IDENTITY_SCORE_FLOOR, DateTime, HashMap, KnowledgeDocumentRow,
     KnowledgeLibraryGenerationRow, QueryGraphIndex, Utc, Uuid,
     load_active_runtime_graph_projection, record_stage_elapsed,
 };
 
-pub(super) const DIRECT_TABLE_AGGREGATION_SUMMARY_LIMIT: usize = 32;
 pub(super) const DIRECT_TABLE_AGGREGATION_ROW_LIMIT: usize = 24;
 pub(super) const DIRECT_TABLE_AGGREGATION_CHUNK_LIMIT: usize = 32;
 pub(super) const TABLE_SECTION_SIBLING_LIMIT_PER_SECTION: usize = 32;
@@ -39,44 +38,7 @@ pub(crate) async fn load_graph_index(
     let projection = load_active_runtime_graph_projection(state, library_id)
         .await
         .context("failed to load active runtime graph projection for query")?;
-    let mut all_node_positions = HashMap::with_capacity(projection.nodes.len());
-    for (position, node) in projection.nodes.iter().enumerate() {
-        all_node_positions.insert(node.id, position);
-    }
-
-    let mut edge_positions = HashMap::with_capacity(projection.edges.len());
-    let mut connected_node_ids = HashSet::with_capacity(projection.edges.len().saturating_mul(2));
-    for (position, edge) in projection.edges.iter().enumerate() {
-        let Some(&from_position) = all_node_positions.get(&edge.from_node_id) else {
-            continue;
-        };
-        let Some(&to_position) = all_node_positions.get(&edge.to_node_id) else {
-            continue;
-        };
-        let from_node_key = projection.nodes[from_position].identity_key.as_str();
-        let to_node_key = projection.nodes[to_position].identity_key.as_str();
-        if !state.bulk_ingest_hardening_services.graph_quality_guard.allows_relation(
-            from_node_key,
-            to_node_key,
-            &edge.relation_type,
-        ) {
-            continue;
-        }
-        edge_positions.insert(edge.id, position);
-        connected_node_ids.insert(edge.from_node_id);
-        connected_node_ids.insert(edge.to_node_id);
-    }
-    let node_positions = projection
-        .nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(position, node)| {
-            (node.node_type == "document" || connected_node_ids.contains(&node.id))
-                .then_some((node.id, position))
-        })
-        .collect();
-
-    let graph_index = QueryGraphIndex::new(projection, node_positions, edge_positions);
+    let graph_index = QueryGraphIndex::from_projection(projection);
     record_stage_elapsed("retrieve.index_graph", started);
     Ok(graph_index)
 }

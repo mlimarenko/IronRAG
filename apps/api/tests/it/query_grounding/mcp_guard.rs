@@ -114,18 +114,27 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AdmissionLog {
 }
 
 pub(super) async fn check_single_waiter_timeout() -> Result<()> {
+    let log = AdmissionLog::default();
+    let subscriber =
+        tracing_subscriber::fmt().with_ansi(false).without_time().with_writer(log.clone()).finish();
+    // Install before any request spans exist, and keep it through fixture cleanup.
+    // The MCP handler spawns tasks on this test's single-threaded runtime.
+    let _capture = tracing::subscriber::set_default(subscriber);
     let mut fixture = QueryGroundingAppFixture::create_with_settings(|settings| {
         settings.query_turn_max_concurrent = 1;
         settings.query_turn_admission_queue = 1;
         settings.query_turn_admission_timeout_ms = 500;
     })
     .await?;
-    let result = Box::pin(observe_single_waiter(&mut fixture)).await;
+    let result = Box::pin(observe_single_waiter(&mut fixture, &log)).await;
     let cleanup = fixture.cleanup().await;
     result.and(cleanup)
 }
 
-async fn observe_single_waiter(fixture: &mut QueryGroundingAppFixture) -> Result<()> {
+async fn observe_single_waiter(
+    fixture: &mut QueryGroundingAppFixture,
+    log: &AdmissionLog,
+) -> Result<()> {
     let timeout = Duration::from_secs(30);
     let (_provider, gateway, gate) = start_gated_loopback(fixture).await?;
     let (profile_key, provider_id) = bind_provider(fixture).await?;
@@ -172,14 +181,8 @@ async fn observe_single_waiter(fixture: &mut QueryGroundingAppFixture) -> Result
         .0;
     let waiter_queries =
         ["How can I set the lantern brightness?", "Where can I adjust the lantern brightness?"];
-    let log = AdmissionLog::default();
-    let subscriber =
-        tracing_subscriber::fmt().with_ansi(false).without_time().with_writer(log.clone()).finish();
-    // The MCP handler spawns the call. A future-local dispatcher on the HTTP
-    // request cannot observe that task; both run on this test's single thread.
-    let capture = tracing::subscriber::set_default(subscriber);
     let first_wait = observe_queued_timeout(
-        &log,
+        log,
         ground(
             router.clone(),
             &owner.plaintext,
@@ -196,7 +199,7 @@ async fn observe_single_waiter(fixture: &mut QueryGroundingAppFixture) -> Result
     // The permit is still held. A second queued timeout, rather than queue_full,
     // shows the first waiter released the only waiting slot.
     let next_wait = observe_queued_timeout(
-        &log,
+        log,
         ground(
             router.clone(),
             &owner.plaintext,
@@ -210,7 +213,6 @@ async fn observe_single_waiter(fixture: &mut QueryGroundingAppFixture) -> Result
         ),
     )
     .await?;
-    drop(capture);
     // Compilation and planning can send concurrently inside the admitted turn.
     // Only its owner may appear on the wire or in the ledger before release.
     let waiting_dispatches = observed_posts(&gate)?;

@@ -37,6 +37,38 @@ struct McpPermissionsFixture {
     foreign_library_ref: String,
 }
 
+#[derive(Clone, Copy)]
+struct CountDocumentInput<'a> {
+    external_key: &'a str,
+    bytes: &'a [u8],
+    source_uri: Option<&'a str>,
+    persist: bool,
+    file_name: &'a str,
+    mime_type: &'a str,
+    source_format: &'a str,
+    normalized_text: &'a str,
+}
+
+impl<'a> CountDocumentInput<'a> {
+    fn record_jsonl(
+        external_key: &'a str,
+        bytes: &'a [u8],
+        source_uri: Option<&'a str>,
+        persist: bool,
+    ) -> Self {
+        Self {
+            external_key,
+            bytes,
+            source_uri,
+            persist,
+            file_name: "input.yaml",
+            mime_type: "application/yaml",
+            source_format: "record_jsonl",
+            normalized_text: "[source_profile source_format=record_jsonl] key: beginning",
+        }
+    }
+}
+
 impl McpPermissionsFixture {
     async fn create(mut settings: Settings) -> anyhow::Result<Self> {
         settings.credential_master_key =
@@ -288,6 +320,156 @@ impl McpPermissionsFixture {
             arguments,
         )
         .await
+    }
+
+    async fn create_with_filesystem_storage() -> anyhow::Result<(Self, tempfile::TempDir)> {
+        let storage = tempfile::tempdir().context("failed to create word count storage root")?;
+        let mut settings =
+            Settings::from_env().context("failed to load settings for mcp permissions test")?;
+        settings.dependency_object_storage_mode = "disabled".to_owned();
+        settings.content_storage_provider = "filesystem".to_owned();
+        settings.content_storage_topology = "single_node".to_owned();
+        settings.content_storage_key_prefix.clear();
+        settings.content_storage_root = storage.path().to_string_lossy().into_owned();
+        let fixture = Box::pin(Self::create(settings)).await?;
+        Ok((fixture, storage))
+    }
+
+    async fn create_count_document(
+        &self,
+        input: CountDocumentInput<'_>,
+    ) -> anyhow::Result<(Uuid, Uuid, String)> {
+        use ironrag_backend::services::content::storage::ContentStorageService;
+        use sha2::{Digest, Sha256};
+        let CountDocumentInput {
+            external_key,
+            bytes,
+            source_uri,
+            persist,
+            file_name,
+            mime_type,
+            source_format,
+            normalized_text,
+        } = input;
+
+        let pool = &self.state.persistence.postgres;
+        let document = content_document_repository::create_document(
+            pool,
+            &content_document_repository::NewContentDocument {
+                workspace_id: self.foreign_workspace_id,
+                library_id: self.foreign_library_id,
+                external_key,
+                document_state: "active",
+                created_by_principal_id: None,
+                parent_external_key: None,
+                parent_document_id: None,
+                document_role: "primary",
+            },
+        )
+        .await?;
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let key = if persist {
+            self.state
+                .content_storage
+                .persist_revision_source(
+                    self.foreign_workspace_id,
+                    self.foreign_library_id,
+                    file_name,
+                    &checksum,
+                    bytes,
+                )
+                .await?
+        } else {
+            ContentStorageService::build_revision_storage_key(
+                self.foreign_workspace_id,
+                self.foreign_library_id,
+                file_name,
+                &checksum,
+            )
+        };
+        let revision = crate::content_repository::create_imported_fixture_revision(
+            pool,
+            &content_revision_repository::NewContentRevision {
+                admission_identity: None,
+                document_id: document.id,
+                workspace_id: self.foreign_workspace_id,
+                library_id: self.foreign_library_id,
+                revision_number: 1,
+                parent_revision_id: None,
+                content_source_kind: "upload",
+                checksum: &checksum,
+                mime_type,
+                byte_size: bytes.len() as i64,
+                title: Some(file_name),
+                language_code: None,
+                source_uri,
+                document_hint: None,
+                storage_key: Some(&key),
+                created_by_principal_id: None,
+            },
+            file_name,
+        )
+        .await?;
+        crate::content_lifecycle_support::seed_readable_revision_projection(
+            pool,
+            document.id,
+            revision.id,
+            file_name,
+        )
+        .await?;
+        sqlx::query("update knowledge_revision set normalized_text = $2 where revision_id = $1")
+            .bind(revision.id)
+            .bind(normalized_text)
+            .execute(pool)
+            .await?;
+        sqlx::query("insert into knowledge_structured_revision (revision_id, workspace_id, library_id, document_id, preparation_state, normalization_profile, source_format, block_count, chunk_count, typed_fact_count, outline_json, prepared_at, updated_at) values ($1,$2,$3,$4,'ready','historical',$5,0,0,0,'{}',now(),now())")
+            .bind(revision.id)
+            .bind(self.foreign_workspace_id)
+            .bind(self.foreign_library_id)
+            .bind(document.id)
+            .bind(source_format)
+            .execute(pool)
+            .await?;
+        Ok((document.id, revision.id, key))
+    }
+
+    async fn create_extracted_pdf_count_document(
+        &self,
+        external_key: &str,
+        normalized_text: &str,
+    ) -> anyhow::Result<Uuid> {
+        let file_name = format!("{external_key}.pdf");
+        let source = format!("%PDF-1.7\n{external_key}\n");
+        let (document_id, _, _) = self
+            .create_count_document(CountDocumentInput {
+                external_key,
+                bytes: source.as_bytes(),
+                source_uri: None,
+                persist: true,
+                file_name: &file_name,
+                mime_type: "application/pdf",
+                source_format: "pdf",
+                normalized_text,
+            })
+            .await?;
+        Ok(document_id)
+    }
+
+    async fn assert_incomplete_word_count(&self, token: &str) -> anyhow::Result<()> {
+        let response = self
+            .mcp_tool_call(
+                token,
+                "count_word_occurrences",
+                json!({"library": self.foreign_library_ref, "word": "tailword"}),
+            )
+            .await?;
+        let body = &response["result"]["structuredContent"];
+        assert_eq!(body["complete"], json!(false));
+        assert_eq!(body["incompleteDocuments"], json!(1));
+        assert!(body["total"].is_null());
+        assert!(body["matchingDocuments"].is_null());
+        assert!(body["witness"].is_null());
+        Ok(())
     }
 
     async fn create_foreign_document(&self, external_key: &str) -> anyhow::Result<Uuid> {
@@ -777,24 +959,165 @@ async fn foreign_scope_rejections_do_not_leak_library_or_document_metadata() -> 
 
 #[tokio::test]
 #[ignore = "requires local postgres and redis services"]
-async fn word_count_respects_document_grants_and_reports_incomplete() -> anyhow::Result<()> {
-    let fixture = Box::pin(McpPermissionsFixture::create(Settings::from_env()?)).await?;
+async fn word_count_uses_verified_structured_original() -> anyhow::Result<()> {
+    let (fixture, _storage) =
+        Box::pin(McpPermissionsFixture::create_with_filesystem_storage()).await?;
     let result = async {
-        let visible = fixture.create_foreign_document("count-visible").await?;
-        let hidden = fixture.create_foreign_document("count-hidden").await?;
         let pool = &fixture.state.persistence.postgres;
-        for (id, text) in [
-            (visible, "Событие событие СОБЫТИЕ события"),
-            (hidden, "событие событие событие событие"),
-        ] {
-            sqlx::query(
-                "update knowledge_revision set normalized_text = $2 where document_id = $1",
-            )
-            .bind(id)
-            .bind(text)
-            .execute(pool)
+        let ordinary = fixture
+            .create_extracted_pdf_count_document("ordinary-count", "tailword")
             .await?;
+        let bytes = b"key: beginning\nother: tailword\n";
+        let (document, revision, _) = fixture
+            .create_count_document(CountDocumentInput::record_jsonl(
+                "structured-count",
+                bytes,
+                None,
+                true,
+            ))
+            .await?;
+        let broad = fixture.create_token(Some(fixture.foreign_workspace_id), "workspace", &["documents:read"], "structured-count-broad").await?;
+        let count = |word| json!({"library": fixture.foreign_library_ref, "word": word});
+        let response = fixture.mcp_tool_call(&broad, "count_word_occurrences", count("tailword")).await?;
+        let body = &response["result"]["structuredContent"];
+        assert_eq!(body["complete"], json!(true));
+        assert_eq!(body["total"], json!(2));
+        assert_eq!(body["matchingDocuments"], json!(2));
+        assert!(body["witness"]["snapshotDigest"].is_string());
+        let response = fixture.mcp_tool_call(&broad, "count_word_occurrences", count("source_profile")).await?;
+        assert_eq!(response["result"]["structuredContent"]["total"], json!(0));
+
+        sqlx::query("update knowledge_structured_revision set source_format = 'text' where revision_id = $1")
+            .bind(revision).execute(pool).await?;
+        fixture.assert_incomplete_word_count(&broad).await?;
+        sqlx::query("delete from knowledge_structured_revision where revision_id = $1")
+            .bind(revision).execute(pool).await?;
+        fixture.assert_incomplete_word_count(&broad).await?;
+        sqlx::query("update knowledge_revision set normalized_text = 'truncated projection' where revision_id = $1")
+            .bind(revision).execute(pool).await?;
+        fixture.assert_incomplete_word_count(&broad).await?;
+        sqlx::query("update content_document set document_state = 'deleted', deleted_at = now() where id = $1")
+            .bind(document).execute(pool).await?;
+
+        for (name, source, uri, persist) in [
+            ("derived-count", bytes.as_slice(), Some("derived-record-stream://revision"), true),
+            ("missing-count", b"key: missing\n".as_slice(), None, false),
+            ("non-utf8-count", b"key: \xff\n".as_slice(), None, true),
+        ] {
+            let (id, _, _) = fixture
+                .create_count_document(CountDocumentInput::record_jsonl(name, source, uri, persist))
+                .await?;
+            fixture.assert_incomplete_word_count(&broad).await?;
+            sqlx::query("update content_document set document_state = 'deleted', deleted_at = now() where id = $1")
+                .bind(id).execute(pool).await?;
         }
+
+        let markdown = CountDocumentInput {
+            external_key: "markdown-count",
+            bytes: b"A group of\nsmall units",
+            source_uri: None,
+            persist: true,
+            file_name: "markdown.md",
+            mime_type: "text/markdown",
+            source_format: "text_like",
+            normalized_text: "A group ofsmall units",
+        };
+        let (markdown_document, markdown_revision, _) = fixture
+            .create_count_document(markdown)
+            .await?;
+        for (word, total, matching) in [("of", 1, 1), ("small", 1, 1), ("ofsmall", 0, 0)] {
+            let response =
+                fixture.mcp_tool_call(&broad, "count_word_occurrences", count(word)).await?;
+            let body = &response["result"]["structuredContent"];
+            assert_eq!(body["complete"], json!(true), "word {word}");
+            assert_eq!(body["total"], json!(total), "word {word}");
+            assert_eq!(body["matchingDocuments"], json!(matching), "word {word}");
+            assert!(body["witness"]["snapshotDigest"].is_string(), "word {word}");
+        }
+        sqlx::query("update knowledge_structured_revision set source_format = 'html_main_content' where revision_id = $1")
+            .bind(markdown_revision).execute(pool).await?;
+        fixture.assert_incomplete_word_count(&broad).await?;
+        sqlx::query("delete from knowledge_structured_revision where revision_id = $1")
+            .bind(markdown_revision).execute(pool).await?;
+        fixture.assert_incomplete_word_count(&broad).await?;
+        sqlx::query("update content_document set document_state = 'deleted', deleted_at = now() where id = $1")
+            .bind(markdown_document).execute(pool).await?;
+        for (name, persist, corrupt) in [
+            ("markdown-missing-count", false, false),
+            ("markdown-corrupt-count", true, true),
+        ] {
+            let file_name = format!("{name}.md");
+            let (id, _, key) = fixture
+                .create_count_document(CountDocumentInput {
+                    external_key: name,
+                    bytes: if persist { markdown.bytes } else { b"Unavailable original" },
+                    persist,
+                    file_name: &file_name,
+                    ..markdown
+                })
+                .await?;
+            if corrupt {
+                fixture
+                    .state
+                    .content_storage
+                    .write_revision_source_raw(&key, b"A group of\nsmall unitz")
+                    .await?;
+            }
+            fixture.assert_incomplete_word_count(&broad).await?;
+            sqlx::query("update content_document set document_state = 'deleted', deleted_at = now() where id = $1")
+                .bind(id).execute(pool).await?;
+        }
+
+        let (other, _, key) = fixture
+            .create_count_document(CountDocumentInput::record_jsonl(
+                "corrupt-count",
+                bytes,
+                None,
+                true,
+            ))
+            .await?;
+        fixture.state.content_storage.write_revision_source_raw(&key, b"key: alteredxx\nother: tailword\n").await?;
+        fixture.assert_incomplete_word_count(&broad).await?;
+
+        let token = iam_repository::create_api_token(pool, Some(fixture.foreign_workspace_id), "word-count-grant", "test-token", None, None).await?;
+        let plaintext = mint_plaintext_api_token();
+        iam_repository::create_api_token_secret(pool, token.principal_id, &hash_token(&plaintext)).await?;
+        iam_repository::create_grant(pool, &iam_repository::NewGrant {
+            principal_id: token.principal_id, resource_kind: "document", resource_id: ordinary,
+            permission_kind: "document_read", granted_by_principal_id: None, expires_at: None,
+        }).await?;
+        let response = fixture.mcp_tool_call(&plaintext, "count_word_occurrences", count("tailword")).await?;
+        let body = &response["result"]["structuredContent"];
+        assert_eq!(body["complete"], json!(true));
+        assert_eq!(body["total"], json!(1));
+        let text = response["result"]["content"][0]["text"].as_str().context("missing text")?;
+        assert!(text.contains("`tailword`: 1 occurrence in 1 matching document."));
+        assert!(!serde_json::to_string(body)?.contains(&other.to_string()));
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis services"]
+async fn word_count_respects_document_grants_and_reports_incomplete() -> anyhow::Result<()> {
+    let (fixture, _storage) =
+        Box::pin(McpPermissionsFixture::create_with_filesystem_storage()).await?;
+    let result = async {
+        let visible = fixture
+            .create_extracted_pdf_count_document(
+                "count-visible",
+                "Событие событие СОБЫТИЕ события",
+            )
+            .await?;
+        let hidden = fixture
+            .create_extracted_pdf_count_document(
+                "count-hidden",
+                "событие событие событие событие",
+            )
+            .await?;
+        let pool = &fixture.state.persistence.postgres;
         let plaintext = mint_plaintext_api_token();
         let token = iam_repository::create_api_token(
             pool,
@@ -807,18 +1130,15 @@ async fn word_count_respects_document_grants_and_reports_incomplete() -> anyhow:
         .await?;
         iam_repository::create_api_token_secret(pool, token.principal_id, &hash_token(&plaintext))
             .await?;
-        let grant = iam_repository::create_grant(
-            pool,
-            &iam_repository::NewGrant {
-                principal_id: token.principal_id,
-                resource_kind: "document",
-                resource_id: visible,
-                permission_kind: "document_read",
-                granted_by_principal_id: None,
-                expires_at: None,
-            },
-        )
-        .await?;
+        let document_read = |resource_id| iam_repository::NewGrant {
+            principal_id: token.principal_id,
+            resource_kind: "document",
+            resource_id,
+            permission_kind: "document_read",
+            granted_by_principal_id: None,
+            expires_at: None,
+        };
+        let grant = iam_repository::create_grant(pool, &document_read(visible)).await?;
         let broad = fixture
             .create_token(
                 Some(fixture.foreign_workspace_id),
@@ -834,12 +1154,14 @@ async fn word_count_respects_document_grants_and_reports_incomplete() -> anyhow:
                 fixture.mcp_tool_call(token, "count_word_occurrences", args.clone()).await?;
             let body = &response["result"]["structuredContent"];
             assert_eq!(body["total"], json!(expected));
+            assert_eq!(body["matchingDocuments"], json!(if expected == 3 { 1 } else { 2 }));
             assert_eq!(body["complete"], json!(true));
             assert_eq!(body["word"], json!("событие"));
             assert!(body["witness"]["snapshotDigest"].is_string());
             assert!(body["witness"]["scopeDigest"].is_string());
             let text = response["result"]["content"][0]["text"].as_str().context("missing text")?;
-            assert!(text.contains(&format!("`событие`: {expected}")));
+            let documents = if expected == 3 { "1 matching document" } else { "2 matching documents" };
+            assert!(text.contains(&format!("`событие`: {expected} occurrences in {documents}.")));
             let (_, text_payload) = text.split_once('\n').context("missing text count evidence")?;
             assert_eq!(serde_json::from_str::<Value>(text_payload)?, *body);
             assert!(body["evidence"][0]["revisionId"].is_string());
@@ -849,6 +1171,19 @@ async fn word_count_respects_document_grants_and_reports_incomplete() -> anyhow:
         }
         let zero_args = json!({"library": fixture.foreign_library_ref, "word": "unmatchedword"});
         let zero_before = fixture.mcp_tool_call(&broad, "count_word_occurrences", zero_args.clone()).await?;
+        let extra = iam_repository::create_grant(pool, &document_read(hidden)).await?;
+        let mut page = args.clone();
+        page["limit"] = json!(1);
+        let first = fixture.mcp_tool_call(&plaintext, "count_word_occurrences", page.clone()).await?;
+        let body = &first["result"]["structuredContent"];
+        assert_eq!(body["matchingDocuments"], 2);
+        assert!(body["continuationToken"].is_string());
+        page["continuationToken"] = body["continuationToken"].clone();
+        iam_repository::delete_grant(pool, extra.id).await?.context("missing extra grant")?;
+        let changed = fixture.mcp_tool_call(&plaintext, "count_word_occurrences", page).await?;
+        let changed = &changed["result"]["structuredContent"];
+        assert_eq!(changed["errorKind"], "invalid_continuation_token");
+        assert!(changed["total"].is_null() && changed["evidence"].is_null());
         sqlx::query("update knowledge_revision set normalized_text = normalized_text || ' changed' where document_id = $1")
             .bind(hidden).execute(pool).await?;
         let zero_after = fixture.mcp_tool_call(&broad, "count_word_occurrences", zero_args).await?;
@@ -856,6 +1191,11 @@ async fn word_count_respects_document_grants_and_reports_incomplete() -> anyhow:
         let after = &zero_after["result"]["structuredContent"];
         assert_eq!(before["total"], json!(0));
         assert_eq!(after["total"], json!(0));
+        assert_eq!(before["matchingDocuments"], json!(0));
+        assert_eq!(after["matchingDocuments"], json!(0));
+        assert_eq!(after["evidenceOffset"], 0);
+        assert_eq!(after["evidenceTruncated"], false);
+        assert!(after.get("continuationToken").is_none());
         assert_ne!(before["witness"]["snapshotDigest"], after["witness"]["snapshotDigest"]);
         let denied_response =
             fixture.mcp_tool_call(&denied, "count_word_occurrences", args.clone()).await?;
@@ -865,6 +1205,7 @@ async fn word_count_respects_document_grants_and_reports_incomplete() -> anyhow:
             fixture.mcp_tool_call(&plaintext, "count_word_occurrences", args.clone()).await?;
         assert_eq!(revoked["result"]["isError"], json!(true));
         assert!(revoked["result"]["structuredContent"]["total"].is_null());
+        assert!(revoked["result"]["structuredContent"]["matchingDocuments"].is_null());
         let invalid = fixture
             .mcp_tool_call(
                 &broad,
@@ -887,11 +1228,96 @@ async fn word_count_respects_document_grants_and_reports_incomplete() -> anyhow:
         let incomplete = fixture.mcp_tool_call(&broad, "count_word_occurrences", args).await?;
         let body = &incomplete["result"]["structuredContent"];
         assert_eq!(body["total"], Value::Null);
+        assert_eq!(body["matchingDocuments"], Value::Null);
         assert_eq!(body["complete"], json!(false));
         assert_eq!(body["incompleteDocuments"], json!(1));
         assert!(body["witness"].is_null());
+        assert!(body.get("continuationToken").is_none());
         let text = incomplete["result"]["content"][0]["text"].as_str().context("missing text")?;
         assert!(text.contains("Exact count unavailable"));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis services"]
+async fn word_count_pages_continuation_and_rejects_stale_tokens() -> anyhow::Result<()> {
+    let (fixture, _storage) =
+        Box::pin(McpPermissionsFixture::create_with_filesystem_storage()).await?;
+    let result = async {
+        let mut expected_documents = Vec::new();
+        for index in 0..101 {
+            let document_id = fixture
+                .create_extracted_pdf_count_document(
+                    &format!("word-count-page-{index}"),
+                    "firstword secondword",
+                )
+                .await?;
+            expected_documents.push(document_id);
+        }
+        expected_documents.sort_unstable();
+        let token = fixture
+            .create_token(
+                Some(fixture.foreign_workspace_id),
+                "workspace",
+                &["documents:read"],
+                "word-count-pages",
+            )
+            .await?;
+        let mut args = json!({"library": fixture.foreign_library_ref, "word": "firstword"});
+        let mut limited = args.clone();
+        limited["limit"] = json!(2);
+        let sample = fixture.mcp_tool_call(&token, "count_word_occurrences", limited).await?;
+        let sample = &sample["result"]["structuredContent"];
+        assert_eq!(sample["matchingDocuments"], json!(101));
+        assert_eq!(sample["evidence"].as_array().context("limited page")?.len(), 2);
+        assert!(sample["continuationToken"].is_string());
+        let first = fixture.mcp_tool_call(&token, "count_word_occurrences", args.clone()).await?;
+        let first_body = &first["result"]["structuredContent"];
+        assert!(first_body["continuationToken"].is_string());
+        assert!(first_body["witness"]["snapshotDigest"].is_string());
+        args["continuationToken"] = first_body["continuationToken"].clone();
+        let second = fixture.mcp_tool_call(&token, "count_word_occurrences", args.clone()).await?;
+        let second_body = &second["result"]["structuredContent"];
+        assert!(second_body.get("continuationToken").is_none());
+        assert_eq!(second_body["witness"], first_body["witness"]);
+        for (body, range) in [(first_body, 0..100), (second_body, 100..101)] {
+            assert_eq!(body["total"], json!(101));
+            assert_eq!(body["matchingDocuments"], json!(101));
+            assert_eq!(body["evidenceOffset"], json!(range.start));
+            assert_eq!(body["evidenceTruncated"], json!(true));
+            let rows = body["evidence"].as_array().context("count evidence")?;
+            assert_eq!(rows.len(), range.len());
+            for (item, expected) in rows.iter().zip(&expected_documents[range]) {
+                assert_eq!(item["documentId"], json!(expected));
+                assert_eq!(item["count"], json!(1));
+            }
+        }
+        let assert_stale = |response: Value| {
+            assert_eq!(response["result"]["isError"], json!(true));
+            let body = &response["result"]["structuredContent"];
+            assert_eq!(body["errorKind"], "invalid_continuation_token");
+            assert!(body["evidence"].is_null() && body["continuationToken"].is_null());
+        };
+        let mut different_word = args.clone();
+        different_word["word"] = json!("secondword");
+        assert_stale(
+            fixture.mcp_tool_call(&token, "count_word_occurrences", different_word).await?,
+        );
+        let other = fixture
+            .create_token(
+                Some(fixture.foreign_workspace_id),
+                "workspace",
+                &["documents:read"],
+                "other-reader",
+            )
+            .await?;
+        assert_stale(fixture.mcp_tool_call(&other, "count_word_occurrences", args.clone()).await?);
+        fixture.create_extracted_pdf_count_document("word-count-page-extra", "Unrelated").await?;
+        assert_stale(fixture.mcp_tool_call(&token, "count_word_occurrences", args).await?);
         Ok::<_, anyhow::Error>(())
     }
     .await;

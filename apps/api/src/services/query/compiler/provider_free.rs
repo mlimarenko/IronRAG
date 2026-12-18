@@ -118,7 +118,9 @@ snippet, or file block for configuring a subject are still `configure_how`; do n
 to `describe` merely because the user also forbids invented values or asks to use only retrieved \
 fragments. For configuration-shaped artifacts, include `configuration_file` and `config_key` in \
 `target_types` when the wording asks for files, sections, settings, parameters, or literal \
-configuration values.\n\
+configuration values. If the user asks only for a rule, restriction or prerequisite, use \
+`describe` without a `procedure` target, even when the question begins with “how”. Use \
+`configure_how` for instructions to perform the action or produce a configuration artifact.\n\
 2. `scope` is `multi_document` ONLY when the user explicitly names or clearly implies two or more \
 documents / modules / subjects; `library_meta` when the question is about the library itself. \
 Default is `single_document`.\n\
@@ -142,9 +144,15 @@ whenever the surface contains a self-contained absolute date or date-range (year
 year+month+day, quarter, year+week, ISO timestamp, decade). Treat `start` as inclusive and `end` as \
 exclusive. Use null bounds ONLY when the reference is genuinely under-determined and has no runtime \
 anchor or explicit absolute period. Absolute calendar references must resolve regardless of the \
-writing system used in the original surface.\n\
+writing system used in the original surface. An explicit time zone or UTC offset in the question \
+applies to every calendar period it qualifies, even when the surface span names only the date. \
+Interpret `start` and `end` in that time zone and convert them to UTC; never default to UTC midnight \
+when the user specified a non-UTC offset. For example, the full day 12 May 2026 in UTC+05:00 is \
+start `2026-05-11T19:00:00Z` and end `2026-05-12T19:00:00Z`.\n\
 \n\
 Worked examples use numeric calendar forms so the rule stays script-agnostic:\n\
+\n\
+- surface: \"2026-05-12 UTC+05:00\" -> start: \"2026-05-11T19:00:00Z\", end: \"2026-05-12T19:00:00Z\"\n\
 \n\
 - surface: \"2026-03\" -> start: \"2026-03-01T00:00:00Z\", end: \"2026-04-01T00:00:00Z\"\n\
 - surface: \"2026-03-27\" -> start: \"2026-03-27T00:00:00Z\", end: \"2026-03-28T00:00:00Z\"\n\

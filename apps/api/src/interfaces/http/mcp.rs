@@ -287,11 +287,17 @@ pub(crate) struct McpToolCallOutput {
     pub result: McpToolResult,
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub(super) meta: Option<Value>,
+    /// In-process only: exact whole-chunk windows proven by the search owner.
+    /// Never part of the serialized MCP response.
+    #[serde(skip)]
+    pub(crate) exact_chunk_windows: Vec<(crate::mcp_types::McpExactChunkWindow, String)>,
+    #[serde(skip)]
+    pub(crate) document_image: Option<crate::integrations::llm::ToolImage>,
 }
 
 impl From<McpToolResult> for McpToolCallOutput {
     fn from(result: McpToolResult) -> Self {
-        Self { result, meta: None }
+        Self { result, meta: None, exact_chunk_windows: Vec::new(), document_image: None }
     }
 }
 

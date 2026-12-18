@@ -1,4 +1,3 @@
-use super::finalization::attempt_finalization_owns_linked_operation;
 use super::progress::{
     IngestProgressProfile, ingest_attempt_stage_unit_progress_percent, ingest_progress_profile,
     ingest_stage_progress_percent_for_profile, ingest_stage_unit_progress_percent_for_profile,
@@ -264,17 +263,6 @@ fn retryable_failure_under_budget_requeues_instead_of_failing() {
     // A success is never subject to the retry budget.
     assert!(!is_retry_budget_exhausted("succeeded", true, 99, false));
     assert_eq!(next_job_queue_state_after_finalize("succeeded", true), "completed");
-}
-
-#[test]
-fn web_discovery_finalization_leaves_the_run_operation_to_exact_page_settlement() {
-    assert!(!attempt_finalization_owns_linked_operation("web_discovery"));
-    for job_kind in ["content_mutation", "graph_refresh", "web_materialize_page"] {
-        assert!(
-            attempt_finalization_owns_linked_operation(job_kind),
-            "{job_kind} must keep its existing linked-operation finalization",
-        );
-    }
 }
 
 // BUG A (b): once the attempt budget is exhausted, a retryable failure is

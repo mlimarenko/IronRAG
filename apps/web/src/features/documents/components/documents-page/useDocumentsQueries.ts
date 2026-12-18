@@ -20,7 +20,7 @@ import {
 } from '@/features/documents/model/documentsSearch'
 
 import {
-  getErrorMessage,
+  documentEditConflict,
   LIST_POLL_INTERVAL_MS,
   TERMINAL_RUN_STATES,
   parseCost,
@@ -290,6 +290,9 @@ export function useDocumentsQueries({
   // empty match — the grid must not claim "no documents match" for that.
   const costReconciling = listQuery.data?.costRollupFreshness === 'reconciling'
   const scopePending = listQuery.data?.scopePending === true && !listQuery.isPlaceholderData
+  // Pinning the server clock changes the query key. A row mounted before that
+  // transition would lose keyboard focus when the grid switches to pending.
+  const pinningSnapshot = snapshotAt === null && Boolean(listQuery.data?.snapshotAt)
   useEffect(() => {
     if (!scopePending) return
     if (currentPage <= 1) return
@@ -457,12 +460,15 @@ export function useDocumentsQueries({
     [updateSearchParamState],
   )
   const clearSelectedDoc = useCallback(() => {
-    setSelectedDocSnapshot(null)
-    updateSearchParamState({ documentId: null })
-  }, [updateSearchParamState])
+    setSelectedDocSnapshot((current) => (current?.id === selectedDocumentId ? null : current))
+    updateSearchParamState((params) =>
+      params.get('documentId') === selectedDocumentId ? { documentId: null } : {},
+    )
+  }, [selectedDocumentId, updateSearchParamState])
   const errorMessage = useCallback(
-    (error: unknown, fallback: string) => getErrorMessage(error, fallback),
-    [],
+    (error: unknown, fallback: string) =>
+      documentEditConflict(error) === 'busy' ? t('documents.mutationConflict') : fallback,
+    [t],
   )
   const filteredTotal = listQuery.data?.totalCount ?? null
   const pageCount =
@@ -675,7 +681,11 @@ export function useDocumentsQueries({
   return {
     snapshotAt: listQuery.data?.snapshotAt ?? snapshotAt,
     costReconciling,
-    isScopePending: searchQuery !== debouncedSearch || listQuery.isPlaceholderData || scopePending,
+    isScopePending:
+      searchQuery !== debouncedSearch ||
+      pinningSnapshot ||
+      listQuery.isPlaceholderData ||
+      scopePending,
     activateListPollGrace,
     clearSelectedDoc,
     debouncedSearch,

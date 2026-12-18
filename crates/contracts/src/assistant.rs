@@ -113,7 +113,8 @@ pub struct AssistantExecution {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-/// Ranked citation linking an execution to a retrieved chunk.
+/// Citation linking an execution to a chunk. Rank and score are `null` when
+/// the chunk was cited without being returned by retrieval.
 pub struct AssistantChunkReference {
     /// Execution that selected the chunk.
     pub execution_id: Uuid,
@@ -122,10 +123,12 @@ pub struct AssistantChunkReference {
     /// Source revision ID. Can be `null` for older citations or deleted documents.
     #[serde(default)]
     pub revision_id: Option<Uuid>,
-    /// Position assigned by evidence ranking.
-    pub rank: i32,
-    /// Relevance score used to rank the chunk.
-    pub score: f64,
+    /// Position assigned by evidence ranking, or `null` when retrieval did not rank it.
+    #[schema(required = true)]
+    pub rank: Option<i32>,
+    /// Relevance score used to rank the chunk, or `null` when retrieval did not rank it.
+    #[schema(required = true)]
+    pub score: Option<f64>,
     /// Document the chunk was read from, when it still exists.
     #[serde(default)]
     pub document_id: Option<Uuid>,
@@ -139,6 +142,8 @@ pub struct AssistantChunkReference {
     /// rather than as a rank and a score.
     #[serde(default)]
     pub excerpt: Option<String>,
+    /// Location for opening the cited source, when resolvable.
+    pub source_access: Option<AssistantContentSourceAccess>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]

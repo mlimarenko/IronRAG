@@ -31,8 +31,28 @@ async fn delete_library_scoped(
     library_id: Uuid,
     workspace_id: Option<Uuid>,
 ) -> Result<CatalogLibraryDeleteOutcome, sqlx::Error> {
-    repair_vector_shard_cascades_before_catalog_delete(postgres).await?;
-    let mut transaction = postgres.begin().await?;
+    let mut connection = postgres.acquire().await?;
+    let mut transaction = begin_catalog_delete(&mut connection).await?;
+    let outcome = delete_library_in_transaction(&mut transaction, library_id, workspace_id).await?;
+    transaction.commit().await?;
+    Ok(outcome)
+}
+
+pub(crate) async fn begin_catalog_delete(
+    connection: &mut PgConnection,
+) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
+    use sqlx::Connection as _;
+    crate::infra::postgres::pg_vector_config::lock_and_ensure_all_vector_relation_library_cascades(
+        connection,
+    )
+    .await
+    .map_err(|error| {
+        sqlx::Error::Protocol(format!(
+            "failed to repair vector shard catalog cascades before catalog deletion: {error:#}"
+        ))
+    })?;
+    let mut transaction = connection.begin().await?;
+    // Binding triggers take this lock before child or catalog rows.
     sqlx::query(
         "select pg_advisory_xact_lock(
             hashtextextended('ironrag:ai-config-generation', 0)
@@ -40,6 +60,14 @@ async fn delete_library_scoped(
     )
     .execute(&mut *transaction)
     .await?;
+    Ok(transaction)
+}
+
+pub(crate) async fn delete_library_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    library_id: Uuid,
+    workspace_id: Option<Uuid>,
+) -> Result<CatalogLibraryDeleteOutcome, sqlx::Error> {
     let locked_library_id = sqlx::query_scalar::<_, Uuid>(
         "select id
          from catalog_library
@@ -49,47 +77,28 @@ async fn delete_library_scoped(
     )
     .bind(library_id)
     .bind(workspace_id)
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut **transaction)
     .await?;
 
     if locked_library_id.is_none() {
-        transaction.rollback().await?;
         return Ok(CatalogLibraryDeleteOutcome::NotFound);
     }
 
     let library_ids = [library_id];
-    quiesce_locked_library_for_deletion(&mut transaction, library_id).await?;
-    let blockers = lock_catalog_delete_blockers(&mut transaction, &library_ids).await?;
+    quiesce_locked_library_for_deletion(transaction, library_id).await?;
+    let blockers = lock_catalog_delete_blockers(transaction, &library_ids).await?;
     if !blockers.is_empty() {
-        // Preserve the quiesced state while durable webhook work drains. A
-        // blocked delete must not leave content or repair jobs able to outpace
-        // the next deletion attempt.
-        transaction.commit().await?;
+        // The caller commits the quiesced state while webhook work drains.
         return Ok(CatalogLibraryDeleteOutcome::Blocked(blockers));
     }
 
     delete_locked_catalog_target(
-        &mut transaction,
+        transaction,
         &library_ids,
         LockedCatalogDeleteTarget::Library(library_id),
     )
     .await?;
-    transaction.commit().await?;
     Ok(CatalogLibraryDeleteOutcome::Deleted)
-}
-
-pub(super) async fn repair_vector_shard_cascades_before_catalog_delete(
-    postgres: &PgPool,
-) -> Result<(), sqlx::Error> {
-    crate::infra::postgres::pg_vector_config::lock_and_ensure_all_vector_relation_library_cascades(
-        postgres,
-    )
-    .await
-    .map_err(|error| {
-        sqlx::Error::Protocol(format!(
-            "failed to repair vector shard catalog cascades before catalog deletion: {error:#}"
-        ))
-    })
 }
 
 async fn quiesce_locked_library_for_deletion(

@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use ironrag_backend::{
     app::state::AppState,
+    domains::content::EnrichmentScope,
     infra::repositories::iam_repository,
     interfaces::http::{
         auth::hash_token,
@@ -22,7 +23,7 @@ use ironrag_backend::{
     },
     services::{
         content::service::{AdmitMutationCommand, CreateDocumentCommand, RevisionAdmission},
-        ingest::service::AdmitIngestJobCommand,
+        ingest::{service::AdmitIngestJobCommand, worker},
     },
     shared::auth_tokens::mint_plaintext_api_token,
 };
@@ -32,6 +33,7 @@ use crate::{
     http_response_support::response_json,
     iam_token_support::mint_api_token,
     ingest_ai_fixture,
+    postgres_activity::wait_for_blocked_query,
 };
 
 const SOURCE_FILE_NAME: &str = "irg360-execute.txt";
@@ -134,6 +136,7 @@ fn sha256_checksum(text: &str) -> String {
 async fn admit_queued_reprocess(
     fixture: &ContentLifecycleFixture,
     principal_id: Uuid,
+    enrichment_scope: Option<EnrichmentScope>,
 ) -> Result<Uuid> {
     let state = &fixture.state;
     let source = "IRG-360 exact job execute response source text.\n";
@@ -175,7 +178,7 @@ async fn admit_queued_reprocess(
                 library_id: fixture.library_id,
                 document_id: document.id,
                 operation_kind: "reprocess".to_string(),
-                enrichment_scope: None,
+                enrichment_scope,
                 idempotency_key: Some(format!("irg360-execute-{}", Uuid::now_v7().simple())),
                 requested_by_principal_id: Some(principal_id),
                 request_surface: "rest".to_string(),
@@ -366,7 +369,7 @@ async fn execute_endpoint_returns_the_executed_job_and_not_the_global_queue() ->
     let result = async {
         let (token, principal_id) =
             mint_library_writer(&fixture, "irg360-execute-response").await?;
-        let job_id = admit_queued_reprocess(&fixture, principal_id).await?;
+        let job_id = admit_queued_reprocess(&fixture, principal_id, None).await?;
         // A second queued job in the same library: the old response was the
         // global queue snapshot, which listed this one too.
         let unrelated_job_id = admit_unattributed_job(&fixture, "graph_refresh").await?;
@@ -411,6 +414,204 @@ async fn execute_endpoint_returns_the_executed_job_and_not_the_global_queue() ->
 
     fixture.cleanup().await?;
     result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis services"]
+async fn shutdown_during_embedding_resumes_without_republishing_text() -> Result<()> {
+    check_interrupted_embedding(None, false).await?;
+    check_interrupted_embedding(Some(EnrichmentScope::TextAndEmbedding), true).await
+}
+
+async fn check_interrupted_embedding(scope: Option<EnrichmentScope>, paused: bool) -> Result<()> {
+    let mut fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let gateway = ingest_ai_fixture::configure_ingest_ai(
+            &mut fixture.state,
+            fixture.workspace_id,
+            fixture.library_id,
+            "resume enrichment",
+        )
+        .await?;
+        let (_, principal) = mint_library_writer(&fixture, "resume-enrichment").await?;
+        let bounded = scope == Some(EnrichmentScope::TextAndEmbedding);
+        let job = admit_queued_reprocess(&fixture, principal, scope).await?;
+        let state = &fixture.state;
+        let pool = &state.persistence.postgres;
+        let ingest = &state.application_services.ingest;
+        let embedding = gateway.block_next_embedding();
+        let (shutdown, receiver) = tokio::sync::broadcast::channel(1);
+        let worker = worker::spawn_ingestion_worker(state.clone(), receiver);
+        embedding.await?;
+        if paused {
+            ingest.pause_job(state, job).await?;
+        }
+        shutdown.send(())?;
+        worker.await?;
+
+        let publication = || {
+            sqlx::query_scalar::<_, Value>(
+                "select jsonb_build_array(r.revision_id, k.text_readable_at, s.updated_at,
+                                          h.latest_successful_attempt_id, m.completed_at, o.completed_at)
+                 from ingest_job j
+                 join content_current_revision r on r.document_id = j.knowledge_document_id
+                 join knowledge_revision k on k.revision_id = r.revision_id
+                 join knowledge_structured_revision s on s.revision_id = r.revision_id
+                 join content_document_head h on h.document_id = r.document_id
+                 join content_mutation m on m.id = j.mutation_id and m.mutation_state = 'applied'
+                 join ops_async_operation o on o.id = j.async_operation_id and o.status = 'ready'
+                 where j.id = $1 and m.requested_by_principal_id = $2
+                   and (select count(*) from content_revision where document_id = r.document_id) = 1",
+            )
+            .bind(job)
+            .bind(principal)
+            .fetch_one(pool)
+        };
+        let published = publication().await?;
+        let first = ingest.get_job_handle(state, job).await?;
+        let interrupted = first.latest_attempt.context("missing interrupted attempt")?;
+        anyhow::ensure!(interrupted.retryable && published[3] == json!(interrupted.id));
+        if paused {
+            anyhow::ensure!(first.job.queue_state == "paused");
+            anyhow::ensure!(interrupted.failure_code.as_deref() == Some("paused_by_operator"));
+            ingest.resume_job(state, job).await?;
+        } else {
+            anyhow::ensure!(first.job.queue_state == "queued");
+            anyhow::ensure!(interrupted.failure_code.as_deref() == Some("shutdown_cancelled"));
+            ingest.retry_job(state, job, None).await?;
+        }
+        let resumed = ingest.execute_job(state, job, "next-worker").await?;
+        anyhow::ensure!(resumed.queue_state == "completed", "retry ended in {}", resumed.queue_state);
+        anyhow::ensure!(publication().await? == published, "the original receipt changed");
+        let enriched: bool = sqlx::query_scalar(
+            "select r.vector_state = 'ready' and r.graph_state = $2
+                 and exists (select 1 from ingest_stage_event e where e.attempt_id = a.id
+                             and e.stage_name = 'embed_chunk' and e.stage_state = 'completed')
+                 and not exists (select 1 from ingest_stage_event e where e.attempt_id = a.id
+                                 and e.stage_name in ('extract_content','prepare_structure','chunk_content'))
+             from ingest_job j
+             join ingest_attempt a on a.job_id = j.id and a.attempt_number = 2
+             join content_current_revision r on r.revision_id = j.knowledge_revision_id
+             where j.id = $1 and a.attempt_state = 'succeeded'",
+        )
+        .bind(job)
+        .bind(if bounded { "accepted" } else { "ready" })
+        .fetch_one(pool)
+        .await?;
+        anyhow::ensure!(enriched, "retry did not complete the admitted plan {scope:?}");
+        let calls = gateway.calls();
+        anyhow::ensure!(calls.starts_with(&["embed_many", "embed_many"]), "{calls:?}");
+        if bounded {
+            anyhow::ensure!(calls.len() == 2, "bounded retry called extra providers: {calls:?}");
+        } else {
+            anyhow::ensure!(calls[2..].iter().all(|call| *call == "generate"), "{calls:?}");
+        }
+        Ok::<_, anyhow::Error>(())
+    }).await;
+    fixture.cleanup().await?;
+    result?
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ChunkInterruption {
+    PauseOnHeartbeat,
+    PauseBeforeWrite,
+    PauseThenShutdown,
+    Shutdown,
+}
+
+async fn check_chunk_interruption(interruption: ChunkInterruption) -> Result<()> {
+    let mut fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        ingest_ai_fixture::configure_ingest_ai(
+            &mut fixture.state,
+            fixture.workspace_id,
+            fixture.library_id,
+            "pause during preparation",
+        )
+        .await?;
+        let (_, principal) = mint_library_writer(&fixture, "pause-during-preparation").await?;
+        fixture.state.settings.ingestion_worker_heartbeat_interval_seconds =
+            if matches!(interruption, ChunkInterruption::PauseOnHeartbeat) { 1 } else { 60 };
+        let job = admit_queued_reprocess(&fixture, principal, None).await?;
+        let state = &fixture.state;
+        let pool = &state.persistence.postgres;
+        let ingest = &state.application_services.ingest;
+        let mut gate = pool.begin().await?;
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("content.chunk-publication:{}", fixture.library_id))
+            .execute(&mut *gate)
+            .await?;
+        let blocker = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *gate).await?;
+        let paused = !matches!(interruption, ChunkInterruption::Shutdown);
+        let interrupt = async {
+            wait_for_blocked_query(pool, blocker, "pg_advisory_xact_lock").await?;
+            if paused {
+                ingest.pause_job(state, job).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        match interruption {
+            ChunkInterruption::PauseThenShutdown | ChunkInterruption::Shutdown => {
+                let (shutdown, receiver) = tokio::sync::broadcast::channel(1);
+                let handle = worker::spawn_ingestion_worker(state.clone(), receiver);
+                let result = interrupt.await;
+                shutdown.send(())?;
+                handle.await?;
+                result?;
+            }
+            ChunkInterruption::PauseOnHeartbeat | ChunkInterruption::PauseBeforeWrite => {
+                let mut execution = Box::pin(ingest.execute_job(state, job, "preparation-worker"));
+                tokio::select! {
+                    result = interrupt => result?,
+                    result = &mut execution => anyhow::bail!("job left preparation before the pause: {}", result?.queue_state),
+                }
+                if matches!(interruption, ChunkInterruption::PauseBeforeWrite) {
+                    gate.rollback().await?;
+                }
+                execution.await?;
+            }
+        }
+        let attempts = sqlx::query_as::<_, (String, Option<String>, bool, bool)>(
+            "select a.attempt_state::text, a.failure_code, a.retryable,
+                    exists(select 1 from ingest_stage_event e where e.attempt_id = a.id
+                           and e.stage_name = 'prepare_structure' and e.stage_state = 'failed')
+             from ingest_attempt a where a.job_id = $1",
+        )
+        .bind(job)
+        .fetch_all(pool)
+        .await?;
+        let (status, code) = if paused {
+            ("abandoned", "paused_by_operator")
+        } else {
+            ("failed", "shutdown_cancelled")
+        };
+        anyhow::ensure!(attempts == [(status.into(), Some(code.into()), true, false)], "{attempts:?}");
+        if paused {
+            anyhow::ensure!(ingest.get_job(state, job).await?.queue_state == "paused");
+            ingest.resume_job(state, job).await?;
+        }
+        anyhow::ensure!(ingest.get_job(state, job).await?.queue_state == "queued");
+        Ok::<_, anyhow::Error>(())
+    }).await;
+    fixture.cleanup().await?;
+    result?
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis services"]
+async fn chunk_queue_wait_preserves_pause_and_shutdown_outcomes() -> Result<()> {
+    for interruption in [
+        ChunkInterruption::PauseOnHeartbeat,
+        ChunkInterruption::PauseBeforeWrite,
+        ChunkInterruption::PauseThenShutdown,
+        ChunkInterruption::Shutdown,
+    ] {
+        check_chunk_interruption(interruption)
+            .await
+            .with_context(|| format!("{interruption:?}"))?;
+    }
+    Ok(())
 }
 
 /// One raw HTTP answer, kept whole so an assertion can look at the status,

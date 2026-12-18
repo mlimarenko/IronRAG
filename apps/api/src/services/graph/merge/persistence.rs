@@ -1,11 +1,23 @@
 use super::*;
 use anyhow::Result as AnyhowResult;
+use std::collections::BTreeMap;
 
-fn entity_node_input(
+pub(super) struct ExistingNodeState<'a> {
+    pub(super) metadata_json: &'a serde_json::Value,
+    pub(super) support_count: i32,
+}
+
+impl<'a> From<&'a RuntimeGraphNodeRow> for ExistingNodeState<'a> {
+    fn from(row: &'a RuntimeGraphNodeRow) -> Self {
+        Self { metadata_json: &row.metadata_json, support_count: row.support_count }
+    }
+}
+
+pub(super) fn entity_node_input(
     entity: &crate::services::graph::extract::GraphEntityCandidate,
     chunk: &ChunkRow,
     identity_key: &str,
-    existing: Option<&RuntimeGraphNodeRow>,
+    existing: Option<ExistingNodeState<'_>>,
     extraction_recovery: Option<&ExtractionRecoverySummary>,
 ) -> repositories::RuntimeGraphNodeUpsertInput {
     let mut entity_aliases = entity.aliases.clone();
@@ -19,7 +31,7 @@ fn entity_node_input(
     let node_type_from_identity_key =
         crate::services::graph::identity::runtime_node_type_from_key(identity_key);
     let mut metadata = merge_graph_quality_metadata(
-        existing.map(|row| &row.metadata_json),
+        existing.as_ref().map(|state| state.metadata_json),
         extraction_recovery,
         entity.summary.as_deref(),
     );
@@ -38,7 +50,7 @@ fn entity_node_input(
         aliases_json: serde_json::to_value(aliases).unwrap_or_else(|_| serde_json::json!([])),
         summary: entity.summary.clone(),
         metadata_json: metadata,
-        support_count: existing.map_or(1, |row| row.support_count.max(1)),
+        support_count: existing.map_or(1, |state| state.support_count.max(1)),
     }
 }
 
@@ -84,10 +96,10 @@ const fn artifact_filter_reason_label(
     }
 }
 
-fn relation_endpoint_input(
+pub(super) fn relation_endpoint_input(
     identity_key: &str,
     label: &str,
-    existing: Option<&RuntimeGraphNodeRow>,
+    existing: Option<ExistingNodeState<'_>>,
     extraction_recovery: Option<&ExtractionRecoverySummary>,
 ) -> repositories::RuntimeGraphNodeUpsertInput {
     let node_type = crate::services::graph::identity::runtime_node_type_from_key(identity_key);
@@ -99,11 +111,11 @@ fn relation_endpoint_input(
         aliases_json: serde_json::to_value(aliases).unwrap_or_else(|_| serde_json::json!([])),
         summary: None,
         metadata_json: merge_graph_quality_metadata(
-            existing.map(|row| &row.metadata_json),
+            existing.as_ref().map(|state| state.metadata_json),
             extraction_recovery,
             None,
         ),
-        support_count: existing.map_or(1, |row| row.support_count.max(1)),
+        support_count: existing.map_or(1, |state| state.support_count.max(1)),
     }
 }
 
@@ -247,7 +259,7 @@ pub(super) async fn upsert_entity_nodes_with_connection(
                 entity,
                 chunk,
                 &identity_key,
-                preloaded_existing.get(&identity_key),
+                preloaded_existing.get(&identity_key).map(Into::into),
                 extraction_recovery,
             ));
         }
@@ -265,6 +277,14 @@ pub(super) async fn upsert_entity_nodes_with_connection(
     })
 }
 
+/// One mention or relation occurrence, before normalization and filtering.
+pub(super) struct PlannedEdge<'a> {
+    pub(super) from_node: &'a RuntimeGraphNodeRow,
+    pub(super) to_node: &'a RuntimeGraphNodeRow,
+    pub(super) relation_type: &'a str,
+    pub(super) summary: Option<&'a str>,
+}
+
 pub(super) async fn upsert_entity_mention_edges_with_connection(
     connection: &mut sqlx::PgConnection,
     scope: &GraphMergeScope,
@@ -272,26 +292,24 @@ pub(super) async fn upsert_entity_mention_edges_with_connection(
     entity_merge: &EntityMergeResult,
     extraction_recovery: Option<&ExtractionRecoverySummary>,
 ) -> std::result::Result<Vec<(RuntimeGraphNodeRow, EdgePersistenceOutcome)>, GraphServiceError> {
-    let mut results = Vec::new();
+    let mut nodes = Vec::with_capacity(entity_merge.identity_keys.len());
+    let mut edges = Vec::with_capacity(entity_merge.identity_keys.len());
     for key in &entity_merge.identity_keys {
-        let Some(entity_node) = entity_merge.nodes_by_key.get(key).cloned() else {
+        let Some(entity_node) = entity_merge.nodes_by_key.get(key) else {
             continue;
         };
-        let edge = upsert_graph_edge_with_connection(
-            connection,
-            scope,
-            GraphEdgeUpsertParams {
-                from_node: document_node,
-                to_node: &entity_node,
-                relation_type: "mentions",
-                summary: Some("Document mentions extracted entity"),
-                extraction_recovery,
-            },
-        )
-        .await?;
-        results.push((entity_node, edge));
+        nodes.push(entity_node.clone());
+        edges.push(PlannedEdge {
+            from_node: document_node,
+            to_node: entity_node,
+            relation_type: "mentions",
+            summary: Some("Document mentions extracted entity"),
+        });
     }
-    Ok(results)
+    let outcomes =
+        persist_planned_edges_with_connection(connection, scope, &edges, extraction_recovery)
+            .await?;
+    Ok(nodes.into_iter().zip(outcomes).collect())
 }
 
 pub(super) async fn persist_filtered_relations_with_connection(
@@ -357,7 +375,7 @@ pub(super) async fn upsert_relation_endpoint_nodes_with_connection(
                 inputs.push(relation_endpoint_input(
                     key,
                     label,
-                    preloaded_existing.get(key),
+                    preloaded_existing.get(key).map(Into::into),
                     extraction_recovery,
                 ));
             }
@@ -381,23 +399,29 @@ pub(super) async fn upsert_admitted_relation_edges_with_connection(
     nodes_by_key: &HashMap<String, RuntimeGraphNodeRow>,
     extraction_recovery: Option<&ExtractionRecoverySummary>,
 ) -> std::result::Result<Vec<RelationMergeResult>, GraphServiceError> {
-    let mut results = Vec::with_capacity(relations.len());
+    let mut endpoints = Vec::with_capacity(relations.len());
     for admitted in relations {
-        let source_node = relation_endpoint(nodes_by_key, &admitted.source_key, "source")?;
-        let target_node = relation_endpoint(nodes_by_key, &admitted.target_key, "target")?;
-        let edge = upsert_graph_edge_with_connection(
-            connection,
-            scope,
-            GraphEdgeUpsertParams {
-                from_node: &source_node,
-                to_node: &target_node,
-                relation_type: &admitted.relation.relation_type,
-                summary: admitted.relation.summary.as_deref(),
-                extraction_recovery,
-            },
-        )
-        .await?;
-        results.push(match edge {
+        endpoints.push((
+            relation_endpoint(nodes_by_key, &admitted.source_key, "source")?,
+            relation_endpoint(nodes_by_key, &admitted.target_key, "target")?,
+        ));
+    }
+    let planned = relations
+        .iter()
+        .zip(&endpoints)
+        .map(|(admitted, (source_node, target_node))| PlannedEdge {
+            from_node: source_node,
+            to_node: target_node,
+            relation_type: &admitted.relation.relation_type,
+            summary: admitted.relation.summary.as_deref(),
+        })
+        .collect::<Vec<_>>();
+    let outcomes =
+        persist_planned_edges_with_connection(connection, scope, &planned, extraction_recovery)
+            .await?;
+    let mut results = Vec::with_capacity(relations.len());
+    for ((source_node, target_node), outcome) in endpoints.into_iter().zip(outcomes) {
+        results.push(match outcome {
             EdgePersistenceOutcome::Admitted(edge) => RelationMergeResult::Admitted {
                 source_node: Box::new(source_node),
                 target_node: Box::new(target_node),
@@ -412,87 +436,131 @@ pub(super) async fn upsert_admitted_relation_edges_with_connection(
     Ok(results)
 }
 
-/// Endpoint and relation metadata for one runtime graph edge upsert.
-struct GraphEdgeUpsertParams<'a> {
-    from_node: &'a RuntimeGraphNodeRow,
-    to_node: &'a RuntimeGraphNodeRow,
-    relation_type: &'a str,
-    summary: Option<&'a str>,
-    extraction_recovery: Option<&'a ExtractionRecoverySummary>,
-}
-
-async fn upsert_graph_edge_with_connection(
+/// Write each key once but return one outcome per occurrence in input order.
+async fn persist_planned_edges_with_connection(
     connection: &mut sqlx::PgConnection,
     scope: &GraphMergeScope,
-    params: GraphEdgeUpsertParams<'_>,
-) -> AnyhowResult<EdgePersistenceOutcome> {
-    let GraphEdgeUpsertParams { from_node, to_node, relation_type, summary, extraction_recovery } =
-        params;
-    let normalized_relation_type =
-        crate::services::graph::identity::normalize_relation_type(relation_type);
-    if normalized_relation_type.is_empty() {
-        return Ok(EdgePersistenceOutcome::Filtered);
+    edges: &[PlannedEdge<'_>],
+    extraction_recovery: Option<&ExtractionRecoverySummary>,
+) -> std::result::Result<Vec<EdgePersistenceOutcome>, GraphServiceError> {
+    let mut plans = Vec::with_capacity(edges.len());
+    for edge in edges {
+        plans.push(plan_edge_occurrence(connection, scope, edge).await?);
     }
-    let identity_key = crate::services::graph::identity::graph_edge_identity_key(
-        &from_node.identity_key,
-        &normalized_relation_type,
-        &to_node.identity_key,
-    );
-    if let Some(reason) = graph_edge_integrity_skip_reason(scope, from_node, to_node) {
-        repositories::create_runtime_graph_filtered_artifact_with_executor(
-            &mut *connection,
-            repositories::RuntimeGraphFilteredArtifactInput {
-                library_id: scope.library_id,
-                ingestion_run_id: scope.activated_by_attempt_id,
-                revision_id: scope.revision_id,
-                target_kind: "edge",
-                candidate_key: &identity_key,
-                source_node_key: Some(&from_node.identity_key),
-                target_node_key: Some(&to_node.identity_key),
-                relation_type: Some(&normalized_relation_type),
-                filter_reason: "graph_persistence_integrity",
-                summary,
-                metadata_json: serde_json::json!({
-                    "skip_reason": reason,
-                    "from_node_id": from_node.id,
-                    "to_node_id": to_node.id,
-                    "from_projection_version": from_node.projection_version,
-                    "to_projection_version": to_node.projection_version,
-                    "expected_projection_version": scope.projection_version,
-                }),
-            },
-        )
-        .await?;
-        return Ok(EdgePersistenceOutcome::Filtered);
-    }
-    let existing = repositories::get_runtime_graph_edge_by_key_with_executor(
+    let admitted_keys = plans.iter().flatten().map(|(key, _)| key.as_str()).collect::<Vec<_>>();
+    let existing = repositories::list_runtime_graph_edges_by_identity_keys_with_executor(
         &mut *connection,
         scope.library_id,
-        &identity_key,
+        &admitted_keys,
         scope.projection_version,
     )
     .await?;
-    let support_count = existing.as_ref().map_or(1, |row| row.support_count.max(1));
-    repositories::upsert_runtime_graph_edge_with_executor(
+    let existing_by_key: HashMap<String, RuntimeGraphEdgeRow> =
+        existing.into_iter().map(|row| (row.identity_key.clone(), row)).collect();
+    let inputs = fold_edge_occurrences(edges, &plans, &existing_by_key, extraction_recovery);
+    let rows =
+        repositories::bulk_upsert_runtime_graph_edges_with_executor(connection, inputs).await?;
+    let rows_by_key: HashMap<String, RuntimeGraphEdgeRow> =
+        rows.into_iter().map(|row| (row.identity_key.clone(), row)).collect();
+    plans.iter().map(|plan| edge_occurrence_outcome(plan.as_ref(), &rows_by_key)).collect()
+}
+
+async fn plan_edge_occurrence(
+    connection: &mut sqlx::PgConnection,
+    scope: &GraphMergeScope,
+    edge: &PlannedEdge<'_>,
+) -> std::result::Result<Option<(String, String)>, GraphServiceError> {
+    let normalized_relation_type =
+        crate::services::graph::identity::normalize_relation_type(edge.relation_type);
+    if normalized_relation_type.is_empty() {
+        return Ok(None);
+    }
+    let identity_key = crate::services::graph::identity::graph_edge_identity_key(
+        &edge.from_node.identity_key,
+        &normalized_relation_type,
+        &edge.to_node.identity_key,
+    );
+    let Some(reason) = graph_edge_integrity_skip_reason(scope, edge.from_node, edge.to_node) else {
+        return Ok(Some((identity_key, normalized_relation_type)));
+    };
+    repositories::create_runtime_graph_filtered_artifact_with_executor(
         &mut *connection,
-        repositories::RuntimeGraphEdgeInput {
+        repositories::RuntimeGraphFilteredArtifactInput {
             library_id: scope.library_id,
-            from_node_id: from_node.id,
-            to_node_id: to_node.id,
-            relation_type: &normalized_relation_type,
-            identity_key: &identity_key,
-            summary,
-            weight: None,
-            support_count,
-            metadata_json: merge_graph_quality_metadata(
-                existing.as_ref().map(|row| &row.metadata_json),
-                extraction_recovery,
-                summary,
-            ),
-            projection_version: scope.projection_version,
+            ingestion_run_id: scope.activated_by_attempt_id,
+            revision_id: scope.revision_id,
+            target_kind: "edge",
+            candidate_key: &identity_key,
+            source_node_key: Some(&edge.from_node.identity_key),
+            target_node_key: Some(&edge.to_node.identity_key),
+            relation_type: Some(&normalized_relation_type),
+            filter_reason: "graph_persistence_integrity",
+            summary: edge.summary,
+            metadata_json: serde_json::json!({
+                "skip_reason": reason,
+                "from_node_id": edge.from_node.id,
+                "to_node_id": edge.to_node.id,
+                "from_projection_version": edge.from_node.projection_version,
+                "to_projection_version": edge.to_node.projection_version,
+                "expected_projection_version": scope.projection_version,
+            }),
         },
     )
-    .await
-    .map(|edge| EdgePersistenceOutcome::Admitted(Box::new(edge)))
-    .map_err(Into::into)
+    .await?;
+    Ok(None)
+}
+
+/// Keep the last summary but accumulate its fragments and recovery flags in
+/// occurrence order. Sort only the final writes so row locks follow key order.
+pub(super) fn fold_edge_occurrences<'a>(
+    edges: &[PlannedEdge<'a>],
+    plans: &'a [Option<(String, String)>],
+    existing_by_key: &HashMap<String, RuntimeGraphEdgeRow>,
+    extraction_recovery: Option<&ExtractionRecoverySummary>,
+) -> Vec<repositories::RuntimeGraphEdgeInput<'a>> {
+    let mut inputs = BTreeMap::<&str, repositories::RuntimeGraphEdgeInput<'a>>::new();
+    for (edge, plan) in edges.iter().zip(plans) {
+        let Some((identity_key, normalized_relation_type)) = plan.as_ref() else {
+            continue;
+        };
+        let existing = existing_by_key.get(identity_key);
+        let previous = inputs
+            .get(identity_key.as_str())
+            .map(|row| &row.metadata_json)
+            .or_else(|| existing.map(|row| &row.metadata_json));
+        let input = repositories::RuntimeGraphEdgeInput {
+            library_id: edge.from_node.library_id,
+            projection_version: edge.from_node.projection_version,
+            from_node_id: edge.from_node.id,
+            to_node_id: edge.to_node.id,
+            relation_type: normalized_relation_type,
+            identity_key,
+            summary: edge.summary,
+            weight: None,
+            support_count: existing.map_or(1, |row| row.support_count.max(1)),
+            metadata_json: merge_graph_quality_metadata(
+                previous,
+                extraction_recovery,
+                edge.summary,
+            ),
+        };
+        inputs.insert(identity_key, input);
+    }
+    inputs.into_values().collect()
+}
+
+/// Maps one planned occurrence to its written row or its filtered outcome.
+fn edge_occurrence_outcome(
+    plan: Option<&(String, String)>,
+    rows_by_key: &HashMap<String, RuntimeGraphEdgeRow>,
+) -> std::result::Result<EdgePersistenceOutcome, GraphServiceError> {
+    let Some((identity_key, _)) = plan else {
+        return Ok(EdgePersistenceOutcome::Filtered);
+    };
+    let row = rows_by_key.get(identity_key).cloned().ok_or_else(|| {
+        GraphServiceError::Internal(anyhow::anyhow!(
+            "bulk edge upsert did not return edge for identity key {identity_key}"
+        ))
+    })?;
+    Ok(EdgePersistenceOutcome::Admitted(Box::new(row)))
 }

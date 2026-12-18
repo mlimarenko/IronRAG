@@ -6,15 +6,12 @@ use uuid::Uuid;
 
 use crate::{
     app::state::AppState,
-    domains::ops::{
-        ASYNC_OP_STATUS_FAILED, ASYNC_OP_STATUS_PROCESSING, ASYNC_OP_STATUS_READY,
-        OpsAsyncOperation,
-    },
     domains::{
         ingest::{
             IngestAttempt, IngestJob, IngestStageEvent, is_retry_budget_exhausted,
             next_job_queue_state_after_finalize, retry_backoff_with_deferral,
         },
+        ops::OpsAsyncOperation,
         webhook::{WebhookEvent, revision_ready_event_id},
     },
     infra::repositories::{
@@ -26,7 +23,7 @@ use crate::{
         ops_repository,
     },
     interfaces::http::router_support::ApiError,
-    services::ops::service::{UpdateAsyncOperationCommand, map_async_operation_row},
+    services::ops::service::map_async_operation_row,
 };
 
 mod attempts;
@@ -42,7 +39,7 @@ pub use progress::{IngestStageMetadata, ingest_stage_metadata};
 pub const INGEST_STAGE_EXTRACT_CONTENT: &str = "extract_content";
 pub const INGEST_STAGE_PREPARE_STRUCTURE: &str = "prepare_structure";
 pub const INGEST_STAGE_CHUNK_CONTENT: &str = "chunk_content";
-pub const INGEST_STAGE_EMBED_CHUNK: &str = "embed_chunk";
+pub use crate::domains::ingest::INGEST_STAGE_EMBED_CHUNK;
 pub const INGEST_STAGE_EXTRACT_TECHNICAL_FACTS: &str = "extract_technical_facts";
 pub const INGEST_STAGE_EXTRACT_GRAPH: &str = "extract_graph";
 pub const INGEST_STAGE_VERIFY_QUERY_ANSWER: &str = "verify_query_answer";
@@ -53,27 +50,6 @@ pub const INGEST_STAGE_WEBHOOK_DELIVERY: &str = "webhook_delivery";
 
 pub(crate) const QUEUE_STALE_LEASE_SECONDS: i64 = 60;
 const INLINE_QUEUE_LEASE_OWNER: &str = "inline";
-
-/// Parse the plan a persisted mutation identity recorded.
-///
-/// A missing identity, or an identity without `enrichmentScope`, is the plan
-/// every pre-existing mutation has: `Full`. A present but unknown value is an
-/// error, never a silent `Full`, because guessing full would run paid summary
-/// and graph work for a request that asked for the bounded plan.
-pub(crate) fn enrichment_scope_from_identity(
-    identity: Option<&serde_json::Value>,
-) -> anyhow::Result<crate::domains::content::EnrichmentScope> {
-    use crate::domains::content::EnrichmentScope;
-    let Some(identity) = identity else {
-        return Ok(EnrichmentScope::Full);
-    };
-    let Some(value) = identity.get("enrichmentScope") else {
-        return Ok(EnrichmentScope::Full);
-    };
-    serde_json::from_value::<EnrichmentScope>(value.clone()).map_err(|error| {
-        anyhow::anyhow!("persisted enrichment scope is not an admitted plan: {error}")
-    })
-}
 
 /// The enrichment scope the admitted mutation asked for.
 ///
@@ -98,7 +74,7 @@ pub(crate) async fn recorded_enrichment_scope(
     let Some(identity) = identity else {
         anyhow::bail!("ingest job names mutation {mutation_id} with no stored request identity");
     };
-    enrichment_scope_from_identity(Some(&identity))
+    EnrichmentScope::from_identity(Some(&identity))
 }
 
 /// The caller a queued job is dispatched for, from the record that admitted it.
@@ -337,41 +313,15 @@ fn map_stage_event_row(row: ingest_repository::IngestStageEventRow) -> IngestSta
     }
 }
 
-async fn update_linked_async_operation(
-    state: &AppState,
-    operation_id: Option<Uuid>,
-    status: &str,
-    completed_at: Option<chrono::DateTime<chrono::Utc>>,
-    failure_code: Option<String>,
-) -> Result<(), ApiError> {
-    if let Some(operation_id) = operation_id {
-        let _ = state
-            .application_services
-            .ops
-            .update_async_operation(
-                state,
-                UpdateAsyncOperationCommand {
-                    operation_id,
-                    status: status.to_string(),
-                    completed_at,
-                    failure_code,
-                },
-            )
-            .await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod enrichment_scope_plan_tests {
-    use super::enrichment_scope_from_identity;
     use crate::domains::content::EnrichmentScope;
 
     #[test]
     fn an_absent_plan_is_full() {
-        assert_eq!(enrichment_scope_from_identity(None).expect("legacy"), EnrichmentScope::Full);
+        assert_eq!(EnrichmentScope::from_identity(None).expect("legacy"), EnrichmentScope::Full);
         assert_eq!(
-            enrichment_scope_from_identity(Some(&serde_json::json!({"workspaceId": "x"})))
+            EnrichmentScope::from_identity(Some(&serde_json::json!({"workspaceId": "x"})))
                 .expect("legacy"),
             EnrichmentScope::Full,
         );
@@ -380,14 +330,14 @@ mod enrichment_scope_plan_tests {
     #[test]
     fn a_recorded_plan_is_executed_and_an_unknown_one_is_terminal() {
         assert_eq!(
-            enrichment_scope_from_identity(Some(
+            EnrichmentScope::from_identity(Some(
                 &serde_json::json!({"enrichmentScope": "text_and_embedding"})
             ))
             .expect("bounded plan"),
             EnrichmentScope::TextAndEmbedding,
         );
         assert!(
-            enrichment_scope_from_identity(Some(
+            EnrichmentScope::from_identity(Some(
                 &serde_json::json!({"enrichmentScope": "everything"})
             ))
             .is_err(),

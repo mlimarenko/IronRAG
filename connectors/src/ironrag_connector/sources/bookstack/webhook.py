@@ -1,13 +1,4 @@
-"""BookStack webhook intake glued to the framework's orchestrator.
-
-BookStack POSTs `page_create / page_update / page_delete` envelopes to a
-single endpoint. The framework's :func:`build_app` mounts this as
-``/webhook/bookstack`` via a :class:`WebhookHandler`. The handler does
-HMAC verification on top of the framework's admin-bearer check, parses
-the envelope into a :class:`SourceItemRef`, and dispatches it through
-``Orchestrator.push_ref`` so the webhook path is identical to the
-sync-loop path.
-"""
+"""Translate BookStack page events into policy-controlled updates and deletes."""
 
 from __future__ import annotations
 
@@ -66,9 +57,11 @@ def make_bookstack_handler(
         except ValueError:
             return {"action": "ignored", "reason": "non-page event"}
 
-        item = payload.get("related_item") or {}
+        item = payload.get("related_item")
+        if not isinstance(item, dict):
+            return {"action": "ignored", "reason": "missing related_item.id"}
         page_id = item.get("id")
-        if not isinstance(page_id, int) or page_id <= 0:
+        if isinstance(page_id, bool) or not isinstance(page_id, int) or page_id <= 0:
             return {"action": "ignored", "reason": "missing related_item.id"}
 
         ref = SourceItemRef(

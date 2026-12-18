@@ -4,6 +4,8 @@ use uuid::Uuid;
 
 use crate::shared::web::ingest::{WebClassificationReason, WebIngestUrlFilter, WebRunFailureCode};
 
+pub const INGEST_STAGE_EMBED_CHUNK: &str = "embed_chunk";
+
 /// Maximum number of attempts for one ingest job before a requested
 /// retry is promoted to a terminal failure.
 pub(crate) const MAX_INGEST_ATTEMPTS: i32 = 5;

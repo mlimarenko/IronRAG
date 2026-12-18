@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from uuid import UUID
@@ -170,7 +171,10 @@ async def test_visibility_contract_typed_conflict(code: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_visibility_contract_lost_receipt_replays_exact_request() -> None:
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.WriteError, httpx.RemoteProtocolError])
+async def test_visibility_contract_lost_receipt_requires_explicit_replay(
+    error: type[httpx.TransportError],
+) -> None:
     requests: list[bytes] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -178,13 +182,14 @@ async def test_visibility_contract_lost_receipt_replays_exact_request() -> None:
             return httpx.Response(200, json={"contentVisibilityContract": "visibility-intent/2"})
         requests.append(request.content)
         if len(requests) == 1:
-            raise httpx.ReadTimeout("lost receipt", request=request)
+            raise error("lost receipt", request=request)
         return httpx.Response(200, json=_visibility_receipt())
 
     client = _client(httpx.MockTransport(handle), advertise_contract=False)
     request = _visibility_request()
-    with pytest.raises(httpx.ReadTimeout):
+    with pytest.raises(error):
         await client.create_visibility_intent(DOC, request=request)
+    assert len(requests) == 1
     recovered = await client.create_visibility_intent(DOC, request=request)
     assert recovered.revision_floor == 8
     assert requests[0] == requests[1]
@@ -1635,17 +1640,26 @@ async def test_visibility_contract_detail_uses_canonical_head_lineage(nested: bo
 
 
 @pytest.mark.asyncio
-async def test_null_head_does_not_inherit_document_or_envelope_currentness() -> None:
+@pytest.mark.parametrize(
+    ("intent", "readable"),
+    [
+        ("visibility_intent_id", "readable_revision_id"),
+        ("visibilityIntentId", "readableRevisionId"),
+    ],
+)
+async def test_null_head_does_not_inherit_document_or_envelope_currentness(
+    intent: str, readable: str
+) -> None:
     detail = {
         "document": {
             "id": str(DOC),
             "library_id": str(LIB),
             "external_key": "echo:page:1",
-            "visibility_intent_id": str(OP),
-            "readable_revision_id": str(WS),
+            intent: str(OP),
+            readable: str(WS),
         },
-        "visibility_intent_id": str(OP),
-        "readable_revision_id": str(WS),
+        intent: str(OP),
+        readable: str(WS),
         "head": None,
     }
     client = _client(httpx.MockTransport(lambda request: httpx.Response(200, json=detail)))
@@ -1790,13 +1804,78 @@ async def test_wait_for_operation_rejects_foreign_identity_before_disposition(st
 
 
 @pytest.mark.asyncio
-async def test_wait_for_operation_raises_timeout_when_never_terminal() -> None:
-    def handle(request: httpx.Request) -> httpx.Response:
+@pytest.mark.parametrize("stage", ["interval", "connect", "rate_limit", "read"])
+async def test_poll_budget_covers_request_and_retry_delays(stage: str) -> None:
+    calls = 0
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return httpx.Response(200, json=_operation_body("ready"))
+        if stage == "connect":
+            raise httpx.ConnectError("not connected", request=request)
+        if stage == "rate_limit":
+            return httpx.Response(429, headers={"Retry-After": "1"})
+        if stage == "read":
+            await asyncio.Event().wait()
         return httpx.Response(200, json=_operation_body("processing"))
 
+    settings = _settings().model_copy(
+        update={"ironrag_retry_backoff_seconds": 1.0, "ironrag_retry_max_sleep_seconds": 1.0}
+    )
+    async with httpx.AsyncClient(
+        base_url=settings.ironrag_base_url, transport=httpx.MockTransport(handle)
+    ) as http:
+        client = IronRagClient(settings, client=http)
+        async with asyncio.timeout(1):
+            with pytest.raises(IronRagMutationTimeoutError):
+                await client.wait_for_operation(OP, poll_interval=1, budget=0.01)
+        assert calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["before_send", "ready", "read_error", "503", "429"])
+async def test_poll_rejects_an_expired_deadline_without_an_event_loop_tick(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    now = 0.0
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls, now
+        calls += 1
+        now = 0.051
+        if stage == "read_error":
+            raise httpx.ReadError("late response", request=request)
+        if stage in ("503", "429"):
+            return httpx.Response(int(stage), json=_problem("unavailable", status=int(stage)))
+        return httpx.Response(200, json=_operation_body("ready"))
+
+    settings = _settings().model_copy(update={"ironrag_retry_max": 0})
+    async with httpx.AsyncClient(
+        base_url=settings.ironrag_base_url, transport=httpx.MockTransport(handle)
+    ) as http:
+        client = IronRagClient(settings, client=http)
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+            with pytest.raises(IronRagMutationTimeoutError):
+                await client.wait_for_operation(OP, budget=0 if stage == "before_send" else 0.01)
+        assert calls == int(stage != "before_send")
+        assert client.rate_limited_responses == int(stage == "429")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, TimeoutError, asyncio.CancelledError])
+async def test_poll_does_not_reclassify_external_timeout_or_cancellation(
+    error: type[BaseException],
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        raise error("interrupted")
+
     client = _client(httpx.MockTransport(handle))
-    with pytest.raises(IronRagMutationTimeoutError):
-        await client.wait_for_operation(OP, poll_interval=0.001, budget=0.01)
+    with pytest.raises(error):
+        await client.wait_for_operation(OP)
     await client.aclose()
 
 
@@ -1883,6 +1962,74 @@ async def test_repeated_429_is_never_content_unsupported() -> None:
 
     assert type(caught.value).__name__ != "IronRagContentUnsupportedError"
     assert client.rate_limited_responses >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
+async def test_retry_connect_failure_before_visibility_write(
+    error: type[httpx.TransportError],
+) -> None:
+    attempts: list[bytes] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.content)
+        if len(attempts) == 1:
+            raise error("not connected", request=request)
+        return httpx.Response(201, json=_visibility_receipt())
+
+    client = _client(httpx.MockTransport(handle))
+    receipt = await client.create_visibility_intent(DOC, request=_visibility_request())
+    assert receipt.revision_floor == 8
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert client.rate_limited_responses == 0
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_visibility_write_must_not_follow_or_retry_a_redirect() -> None:
+    methods: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/version":
+            return httpx.Response(200, json={"contentVisibilityContract": "visibility-intent/2"})
+        methods.append(request.method)
+        if request.method == "POST":
+            return httpx.Response(303, headers={"Location": "/receipt"})
+        raise httpx.ConnectError("receipt unavailable", request=request)
+
+    settings = _settings()
+    async with httpx.AsyncClient(
+        base_url=settings.ironrag_base_url,
+        transport=httpx.MockTransport(handle),
+        follow_redirects=True,
+    ) as http:
+        client = IronRagClient(settings, client=http)
+        with pytest.raises(IronRagError, match="redirect"):
+            await client.create_visibility_intent(DOC, request=_visibility_request())
+    assert methods == ["POST"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retries", [0, 1, 2])
+async def test_connect_failure_and_429_share_one_retry_budget(retries: int) -> None:
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1 and retries:
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        raise httpx.ConnectError("not connected", request=request)
+
+    settings = _settings().model_copy(update={"ironrag_retry_max": retries})
+    async with httpx.AsyncClient(
+        base_url=settings.ironrag_base_url, transport=httpx.MockTransport(handle)
+    ) as http:
+        client = IronRagClient(settings, client=http)
+        with pytest.raises(httpx.ConnectError):
+            await client.ensure_visibility_contract()
+        assert calls == 1 + retries
+        assert client.rate_limited_responses == int(retries > 0)
 
 
 @pytest.mark.asyncio
@@ -2509,26 +2656,27 @@ async def test_execute_ingest_queue_job_refuses_a_mismatched_job_identity() -> N
 
 
 @pytest.mark.asyncio
-async def test_execute_ingest_queue_job_propagates_a_problem_without_retry() -> None:
-    """The endpoint documents 400 for a job that cannot run.
-
-    The server's exact problem code is not asserted here; the synthetic code
-    only proves the typed mapping and that no second request is made.
-    """
+@pytest.mark.parametrize("failure", [400, 429, httpx.ConnectError])
+async def test_execute_ingest_queue_job_propagates_failure_without_retry(
+    failure: int | type[httpx.ConnectError],
+) -> None:
     calls: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
-        return httpx.Response(400, json=_problem("execution_refused", status=400))
+        if not isinstance(failure, int):
+            raise failure("not connected", request=request)
+        return httpx.Response(failure, json=_problem("execution_refused", status=failure))
 
     client = _client(httpx.MockTransport(handle), advertise_contract=False)
-    with pytest.raises(IronRagProblemError) as excinfo:
+    with pytest.raises(IronRagProblemError if isinstance(failure, int) else failure) as excinfo:
         await client.execute_ingest_queue_job(JOB)
     await client.aclose()
 
     assert len(calls) == 1
-    assert excinfo.value.problem.status == 400
-    assert excinfo.value.problem.code == "execution_refused"
+    if isinstance(excinfo.value, IronRagProblemError):
+        assert excinfo.value.problem.status == failure
+        assert excinfo.value.problem.code == "execution_refused"
 
 
 @pytest.mark.asyncio

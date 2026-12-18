@@ -419,7 +419,7 @@ async fn terminal_linked_operation_is_not_reopened_by_inline_attempt_lease() -> 
 
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
-async fn queue_lease_rechecks_job_library_after_parent_lock_wait() -> Result<()> {
+async fn queue_lease_and_pause_recheck_job_library_after_parent_lock_wait() -> Result<()> {
     let fixture = IngestRepositoryFixture::create().await?;
 
     let result = async {
@@ -459,13 +459,28 @@ async fn queue_lease_rechecks_job_library_after_parent_lock_wait() -> Result<()>
 
         wait_for_backend_lock(&fixture.pool, pid, "from catalog_library").await?;
 
+        let pause_pool = crate::postgres_activity::single_connection_pool(&fixture.pool).await?;
+        let pause_pid =
+            sqlx::query_scalar("select pg_backend_pid()").fetch_one(&pause_pool).await?;
+        let pause =
+            tokio::spawn(
+                async move { ingest_repository::pause_ingest_job(&pause_pool, job.id).await },
+            );
+        wait_for_backend_lock(&fixture.pool, pause_pid, "from catalog_library").await?;
+        sqlx::query("select id from ingest_job where id=$1 for update nowait")
+            .bind(job.id)
+            .fetch_one(&mut *parent_lock)
+            .await
+            .context("a queue writer held the job while waiting for its parent")?;
         sqlx::query("update ingest_job set library_id = $2 where id = $1")
             .bind(job.id)
             .bind(replacement_library.id)
-            .execute(&fixture.pool)
+            .execute(&mut *parent_lock)
             .await?;
         parent_lock.commit().await?;
 
+        let paused = tokio::time::timeout(std::time::Duration::from_secs(2), pause).await???;
+        assert!(paused.is_none(), "pause followed a job into a different library");
         let leased = tokio::time::timeout(std::time::Duration::from_secs(2), lease)
             .await
             .context("queue lease did not finish after releasing the parent-library lock")???;
@@ -487,6 +502,65 @@ async fn queue_lease_rechecks_job_library_after_parent_lock_wait() -> Result<()>
     }
     .await;
 
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn claim_releases_a_paused_candidate_before_waiting_for_another_library() -> Result<()> {
+    let fixture = IngestRepositoryFixture::create().await?;
+    let result = async {
+        let pool = &fixture.pool;
+        let other = catalog_repository::create_library(
+            pool, fixture.workspace_id, "other", "Other", None, None,
+        )
+        .await?;
+        let first = fixture.library_id.max(other.id);
+        let second = fixture.library_id.min(other.id);
+        sqlx::query(
+            "insert into ingest_job (workspace_id, library_id, job_kind, queue_state, queue_rank)
+             values ($1, $2, 'webhook_delivery', 'queued', 1),
+                    ($1, $3, 'webhook_delivery', 'queued', 2)",
+        )
+        .bind(fixture.workspace_id)
+        .bind(first)
+        .bind(second)
+        .execute(pool)
+        .await?;
+        let mut pause = pool.begin().await?;
+        let pausing = sqlx::query_scalar(
+            "update ingest_job set queue_state='paused' where library_id=$1 returning pg_backend_pid()",
+        )
+        .bind(first)
+        .fetch_one(&mut *pause)
+        .await?;
+        let mut subscription = pool.begin().await?;
+        let lock = "select pg_backend_pid() from catalog_library where id=$1 for no key update";
+        let deleting = sqlx::query_scalar(lock).bind(second).fetch_one(&mut *subscription).await?;
+        let release = async {
+            use crate::postgres_activity::wait_for_blocked_query;
+            wait_for_blocked_query(pool, pausing, "with active_leases").await?;
+            pause.commit().await?;
+            wait_for_blocked_query(pool, deleting, "with active_leases").await?;
+            sqlx::query("select id from catalog_library where id=$1 for no key update nowait")
+                .bind(first)
+                .fetch_one(&mut *subscription)
+                .await
+                .context("dispatcher kept the first library while waiting on the second")?;
+            subscription.rollback().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let claim = async {
+            ingest_repository::claim_next_queued_ingest_job(pool, "claim", "worker", 1, 1, 1)
+                .await?
+                .context("second job was not claimed")
+        };
+        let (claimed, ()) = tokio::try_join!(claim, release)?;
+        assert_eq!(claimed.library_id, second);
+        Ok(())
+    }
+    .await;
     fixture.cleanup().await?;
     result
 }
@@ -700,6 +774,57 @@ async fn retry_race_returns_none_when_fresh_attempt_appears_under_lock() -> Resu
 
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
+async fn queue_move_locks_in_recovery_order_but_swaps_by_rank() -> Result<()> {
+    let fixture = IngestRepositoryFixture::create().await?;
+    let result = async {
+        let pool = &fixture.pool;
+        let a = create_queue_job(&fixture, "paused", "move-a").await?.id;
+        let b = create_queue_job(&fixture, "paused", "move-b").await?.id;
+        let first = a.min(b);
+        let second = a.max(b);
+        sqlx::query("update ingest_job set queue_rank = case when id=$1 then 2 else 1 end")
+            .bind(first)
+            .execute(pool)
+            .await?;
+        let mut recovery = pool.begin().await?;
+        let blocker =
+            sqlx::query_scalar("select pg_backend_pid() from ingest_job where id=$1 for update")
+                .bind(first)
+                .fetch_one(&mut *recovery)
+                .await?;
+        let release = async {
+            crate::postgres_activity::wait_for_blocked_query(pool, blocker, "queue_rank").await?;
+            sqlx::query("select id from ingest_job where id=$1 for update nowait")
+                .bind(second)
+                .fetch_one(&mut *recovery)
+                .await
+                .context("queue move locked by rank instead of recovery order")?;
+            recovery.rollback().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let reorder = async {
+            ingest_repository::move_queued_ingest_job(
+                pool,
+                first,
+                ingest_repository::QueueMoveDirection::Up,
+            )
+            .await?
+            .context("paused job disappeared")
+        };
+        tokio::try_join!(reorder, release)?;
+        let order = sqlx::query_scalar::<_, Uuid>("select id from ingest_job order by queue_rank")
+            .fetch_all(pool)
+            .await?;
+        assert_eq!(order, [first, second]);
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
 async fn stale_paused_and_queued_orphan_attempts_recover_without_changing_jobs() -> Result<()> {
     let fixture = IngestRepositoryFixture::create().await?;
     let result = async {
@@ -784,6 +909,16 @@ async fn stale_paused_and_queued_orphan_attempts_recover_without_changing_jobs()
         .fetch_one(&fixture.pool)
         .await?;
         assert!(ingest_repository::resume_ingest_job(&fixture.pool, paused.id).await?.is_none());
+        for id in [queued.id, paused.id] {
+            let retry = ingest_repository::retry_or_requeue_ingest_job(
+                &fixture.pool,
+                id,
+                Duration::minutes(5),
+                Utc::now(),
+            )
+            .await?;
+            assert!(retry.is_none(), "retry bypassed an unresolved attempt");
+        }
         let recovery =
             ingest_repository::recover_stale_ingest_leases(&fixture.pool, Duration::minutes(5))
                 .await?;
@@ -932,6 +1067,34 @@ async fn stale_orphaned_queue_lease_recovers_but_fresh_active_and_terminal_do_no
     result
 }
 
+async fn with_busy_queue_parent<T>(
+    fixture: &IngestRepositoryFixture,
+    job_id: Uuid,
+    query: &str,
+    action: impl Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T> {
+    let mut parent = fixture.pool.begin().await?;
+    let blocker = sqlx::query_scalar(
+        "select pg_backend_pid() from catalog_library where id=$1 for no key update",
+    )
+    .bind(fixture.library_id)
+    .fetch_one(&mut *parent)
+    .await?;
+    let release = async {
+        crate::postgres_activity::wait_for_blocked_query(&fixture.pool, blocker, query).await?;
+        sqlx::query("select id from ingest_job where id=$1 for update nowait")
+            .bind(job_id)
+            .fetch_one(&mut *parent)
+            .await
+            .context("queue action locked the job before the library")?;
+        parent.rollback().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, observed) = tokio::join!(action, release);
+    observed?;
+    Ok(result?)
+}
+
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
 async fn delayed_worker_cannot_create_attempt_after_queue_lease_token_changes() -> Result<()> {
@@ -954,27 +1117,48 @@ async fn delayed_worker_cannot_create_attempt_after_queue_lease_token_changes() 
         set_job_queue_lease(
             &fixture.pool,
             job.id,
-            Utc::now() - Duration::minutes(10),
+            Utc::now() - Duration::seconds(40),
             Some("queue-token-a"),
         )
         .await?;
-        let recovered =
-            ingest_repository::recover_stale_ingest_leases(&fixture.pool, Duration::minutes(5))
-                .await?;
+        let recovered = with_busy_queue_parent(
+            &fixture,
+            job.id,
+            "from catalog_library",
+            ingest_repository::recover_stale_ingest_leases(&fixture.pool, Duration::seconds(30)),
+        )
+        .await?;
         assert_eq!(recovered.requeued, 1);
         assert_eq!(recovered.orphaned, 0);
 
-        let claimed_b = ingest_repository::claim_next_queued_ingest_job(
-            &fixture.pool,
-            "queue-token-b",
-            "worker-b",
-            1,
-            1,
-            1,
+        let claimed_b = with_busy_queue_parent(
+            &fixture,
+            job.id,
+            "with active_leases",
+            ingest_repository::claim_next_queued_ingest_job(
+                &fixture.pool,
+                "queue-token-b",
+                "worker-b",
+                1,
+                1,
+                1,
+            ),
         )
         .await?
         .context("worker B failed to reclaim")?;
         assert_eq!(claimed_b.id, job.id);
+        for (worker, token) in [("worker-a", "queue-token-b"), ("worker-b", "queue-token-a")] {
+            assert!(
+                !ingest_repository::fail_claimed_ingest_job(
+                    &fixture.pool,
+                    job.id,
+                    worker,
+                    token,
+                    "late_failure",
+                )
+                .await?
+            );
+        }
 
         let delayed_attempt = ingest_repository::create_ingest_attempt_for_queue_lease(
             &fixture.pool,
@@ -1000,6 +1184,16 @@ async fn delayed_worker_cannot_create_attempt_after_queue_lease_token_changes() 
         .await?;
         assert!(matches!(delayed_attempt, ingest_repository::QueueLeaseOutcome::LeaseMoved));
 
+        assert!(
+            ingest_repository::fail_claimed_ingest_job(
+                &fixture.pool,
+                job.id,
+                "worker-b",
+                "queue-token-b",
+                "lease_failed",
+            )
+            .await?
+        );
         let attempts =
             ingest_repository::list_ingest_attempts_by_job(&fixture.pool, job.id).await?;
         assert!(attempts.is_empty());
@@ -1019,7 +1213,15 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
 
     let result = async {
         let stale_time = Utc::now() - Duration::minutes(10);
-        let job = create_queue_job(&fixture, "leased", "atomic-finalize").await?;
+        let operation = create_linked_operation(&fixture, Uuid::now_v7()).await?;
+        let mut job = create_queue_job(&fixture, "leased", "atomic-finalize").await?;
+        job.async_operation_id = sqlx::query_scalar(
+            "update ingest_job set async_operation_id = $2 where id = $1 returning async_operation_id",
+        )
+        .bind(job.id)
+        .bind(operation.id)
+        .fetch_one(&fixture.pool)
+        .await?;
         set_job_queue_lease(&fixture.pool, job.id, stale_time, Some("queue-token")).await?;
         let attempt = ingest_repository::create_ingest_attempt(
             &fixture.pool,
@@ -1059,10 +1261,7 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
             catalog_repository::get_library_source_truth_version(&fixture.pool, fixture.library_id)
                 .await?;
 
-        let finalized = ingest_repository::finalize_leased_ingest_attempt_and_update_job(
-            &fixture.pool,
-            attempt.id,
-            &ingest_repository::UpdateIngestAttempt {
+        let outcome = ingest_repository::UpdateIngestAttempt {
                 worker_principal_id: attempt.worker_principal_id,
                 lease_token: attempt.lease_token,
                 knowledge_generation_id: attempt.knowledge_generation_id,
@@ -1075,8 +1274,8 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
                 failure_message: None,
                 progress_percent: 100,
                 retryable: false,
-            },
-            &ingest_repository::UpdateIngestJob {
+        };
+        let completed = ingest_repository::UpdateIngestJob {
                 mutation_id: job.mutation_id,
                 connector_id: job.connector_id,
                 async_operation_id: job.async_operation_id,
@@ -1088,11 +1287,46 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
                 dedupe_key: job.dedupe_key.clone(),
                 available_at: job.available_at,
                 completed_at: Some(Utc::now()),
-            },
-            Some(&ready_event),
+        };
+        let finalize = || ingest_repository::finalize_leased_ingest_attempt_and_update_job(
+            &fixture.pool, attempt.id, &outcome, &completed, Some(&ready_event),
+        );
+        sqlx::query(
+            "alter table ops_async_operation add constraint refuse_completion
+             check (status <> 'ready') not valid",
         )
-        .await?
-        .context("atomic finalization returned no row")?;
+        .execute(&fixture.pool)
+        .await?;
+        let error = finalize().await.expect_err("the operation must reject completion");
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some("refuse_completion"),
+        );
+        assert!(
+            !ingest_repository::fail_claimed_ingest_job(
+                &fixture.pool, job.id, "test-worker", "queue-token", "finalization_failed",
+            ).await?,
+            "a rejected finalization must remain recoverable by the live attempt"
+        );
+        let leased: bool = sqlx::query_scalar(
+            "select j.queue_state='leased' and j.queue_lease_token='queue-token'
+                    and a.attempt_state='leased' and a.finished_at is null
+                    and o.status='accepted' and o.completed_at is null
+             from ingest_job j join ingest_attempt a on a.job_id=j.id
+             join ops_async_operation o on o.id=j.async_operation_id
+             where j.id=$1 and a.id=$2",
+        )
+        .bind(job.id)
+        .bind(attempt.id)
+        .fetch_one(&fixture.pool)
+        .await?;
+        assert!(leased, "a rejected operation must not consume the lease");
+        sqlx::query("alter table ops_async_operation drop constraint refuse_completion")
+            .execute(&fixture.pool)
+            .await?;
+        let finalized = with_busy_queue_parent(
+            &fixture, job.id, "from catalog_library", finalize(),
+        ).await?.context("atomic finalization returned no row")?;
         assert_eq!(finalized.attempt_state, "succeeded");
 
         let recovered =
@@ -1106,6 +1340,11 @@ async fn atomic_attempt_finalization_does_not_expose_stale_orphan_job() -> Resul
             .context("finalized job missing")?;
         assert_eq!(finalized_job.queue_state, "completed");
         assert!(finalized_job.queue_lease_token.is_none());
+        let operation = ops_repository::get_async_operation_by_id(&fixture.pool, operation.id)
+            .await?
+            .context("linked operation disappeared")?;
+        assert_eq!(operation.status, "ready");
+        assert_eq!(operation.completed_at, finalized_job.completed_at);
         let ready_outbox_count: i64 =
             sqlx::query_scalar("select count(*) from webhook_lifecycle_outbox where event_id = $1")
                 .bind(&ready_event.event_id)

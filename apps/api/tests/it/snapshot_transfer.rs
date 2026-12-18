@@ -1413,7 +1413,7 @@ async fn library_with_uploaded_blob(
                 requested_by_principal_id: None,
                 request_surface: "rest".to_string(),
                 source_identity: Some("snapshot-transfer-upload".to_string()),
-                file_name: "alpha.txt".to_string(),
+                file_name: "alpha..txt".to_string(),
                 title: Some("Alpha Blob".to_string()),
                 document_hint: None,
                 mime_type: Some("text/plain".to_string()),
@@ -1563,7 +1563,10 @@ async fn a_blob_that_contradicts_its_content_revision_checksum_refuses_before_cl
 async fn an_untampered_blob_imports_and_reports_as_verified() -> Result<()> {
     let fixture = ContentLifecycleFixture::create().await?;
     let result = async {
-        let (source_id, _) = library_with_uploaded_blob(&fixture, "snapshot-clean-source").await?;
+        let (source_id, source_key) =
+            library_with_uploaded_blob(&fixture, "snapshot-clean-source").await?;
+        assert!(source_key.ends_with("-alpha..txt"));
+        let bytes = fixture.state.content_storage.read_revision_source(&source_key).await?;
         let archive =
             export_archive(&fixture, source_id, vec![IncludeKind::LibraryData, IncludeKind::Blobs])
                 .await?;
@@ -1589,6 +1592,16 @@ async fn an_untampered_blob_imports_and_reports_as_verified() -> Result<()> {
         assert_eq!(report.blobs_verified, 1, "the clean blob must be proven against its checksum");
         assert_eq!(report.blobs_restored, 1, "the clean blob must have been restored");
         assert_eq!(report.unverifiable_blobs, 0, "nothing about the clean archive is unverifiable");
+        let restored_key: String =
+            sqlx::query_scalar("select storage_key from content_revision where library_id = $1")
+                .bind(target_id)
+                .fetch_one(&fixture.state.persistence.postgres)
+                .await?;
+        assert_eq!(
+            restored_key,
+            source_key.replace(&source_id.to_string(), &target_id.to_string())
+        );
+        assert_eq!(fixture.state.content_storage.read_revision_source(&restored_key).await?, bytes);
         Ok(())
     }
     .await;
@@ -2836,6 +2849,75 @@ async fn archive3_transaction_failure_compensates_new_source_objects_and_rows() 
         Ok(())
     }
     .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres and redis"]
+#[cfg(feature = "test-support")]
+async fn failed_snapshot_replacement_keeps_storage_locked_through_compensation() -> Result<()> {
+    let mut fixture = ContentLifecycleFixture::create().await?;
+    let observer = fixture.state.persistence.postgres.clone();
+    let result = Box::pin(async {
+        let source = create_library(&fixture, "replace-source").await?;
+        seed_library(&fixture, source).await?;
+        let (target, key) = library_with_uploaded_blob(&fixture, "replace-target").await?;
+        let original = fixture.state.content_storage.read_revision_source(&key).await?;
+        fixture.state.persistence.postgres =
+            crate::postgres_activity::single_connection_pool(&observer).await?;
+        let archive =
+            export_archive(&fixture, source, vec![IncludeKind::LibraryData, IncludeKind::Blobs])
+                .await?;
+        let state = &fixture.state;
+        state.application_services.catalog.delete_library(state, source).await?;
+        // Force a late failure after the archive's replacement bytes have been written.
+        sqlx::query("update catalog_library set source_truth_version=$2 where id=$1")
+            .bind(target)
+            .bind(i64::MAX)
+            .execute(&observer)
+            .await?;
+        let probe = ironrag_backend::shared::cancellation::one_shot_pause_probe::install();
+        let inspect = async {
+            tokio::time::timeout(std::time::Duration::from_secs(8), probe.reached).await??;
+            let owner: i64 = sqlx::query_scalar(
+                "select count(*) from content_revision where storage_key=$1 and library_id=$2",
+            )
+            .bind(&key)
+            .bind(target)
+            .fetch_one(&observer)
+            .await?;
+            let present = state.content_storage.has_revision_source(&key).await?;
+            let allowed: (bool, bool) = sqlx::query_as(
+                "select pg_try_advisory_xact_lock_shared(hashtextextended($1, 0)),
+                        pg_try_advisory_xact_lock(hashtextextended($2, 0))",
+            )
+            .bind(format!("content.library.storage:{target}"))
+            .bind(format!("content.workspace.storage:{}", fixture.workspace_id))
+            .fetch_one(&observer)
+            .await?;
+            drop(probe.release);
+            assert_eq!(owner, 1, "the SQL rollback must already be visible");
+            assert!(!present, "the original directory must still be stashed");
+            assert_eq!(allowed, (false, false));
+            Ok::<_, anyhow::Error>(())
+        };
+        let (restored, observed) = tokio::join!(
+            restore_library_archive(
+                state,
+                target,
+                std::io::Cursor::new(archive),
+                OverwriteMode::Replace
+            ),
+            inspect,
+        );
+        observed?;
+        assert!(restored.is_err());
+        assert_eq!(state.content_storage.read_revision_source(&key).await?, original);
+        Ok(())
+    })
+    .await;
+    observer.close().await;
     fixture.cleanup().await?;
     result
 }

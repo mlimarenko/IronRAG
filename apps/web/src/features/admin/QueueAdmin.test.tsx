@@ -340,7 +340,7 @@ describe('QueueAdmin malformed response', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent('Не удалось загрузить очередь обработки')
     expect(screen.queryByText('Не удалось загрузить экран')).toBeNull()
-    await i18n.changeLanguage('en')
+    await act(() => i18n.changeLanguage('en'))
   })
 
   it('opens the inspector and its controls from a validated response', () => {
@@ -568,6 +568,6 @@ describe('QueueAdmin whole-dataset grid', () => {
       expect.stringContaining('Векторизация'),
       expect.anything(),
     ])
-    await i18n.changeLanguage('en')
+    await act(() => i18n.changeLanguage('en'))
   })
 })

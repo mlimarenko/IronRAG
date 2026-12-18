@@ -5,7 +5,7 @@ use ironrag_contracts::assistant::semantic_verification::{
     SemanticCompleteness, SemanticEvidenceLink, SemanticEvidenceScope, SemanticFailureCode,
     SemanticMissingCaveat, SemanticPassageRef, SemanticResponseClassification, SemanticSourceEntry,
     SemanticUnitVerdict, SemanticVerificationOutcome, SemanticVerificationReport,
-    SemanticWordCountClaim,
+    SemanticWordCountClaim, SemanticWordDocumentCountClaim,
 };
 use serde::{
     Deserialize, Deserializer,
@@ -15,8 +15,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    MAX_CAVEAT_UTF8_BYTES, MAX_EVIDENCE_UTF8_BYTES, MAX_LINKS_PER_UNIT, MAX_MISSING_CAVEATS,
-    MAX_OUTPUT_TOKENS, MAX_OUTPUT_UTF8_BYTES, PreparedSemanticVerification,
+    ClarificationBasis, ClarificationDecision, ClarificationResolution, MAX_CAVEAT_UTF8_BYTES,
+    MAX_EVIDENCE_UTF8_BYTES, MAX_LINKS_PER_UNIT, MAX_MISSING_CAVEATS, MAX_OUTPUT_TOKENS,
+    MAX_OUTPUT_UTF8_BYTES, PreparedSemanticVerification, SelectionConfirmation,
+    SemanticClarification,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,12 @@ pub(crate) enum SemanticValidationError {
     IncompleteDocumentScope,
     #[error("response classification, claims and completeness are inconsistent")]
     IncoherentAssessment,
+    #[error("clarification resolution coverage is missing, duplicated or unknown")]
+    InvalidClarificationCoverage,
+    #[error("clarification resolution is incomplete or invalid")]
+    InvalidClarificationDecision,
+    #[error("clarification resolution is incoherent with its decision")]
+    IncoherentClarification,
     #[error("assessment collections or text exceed protocol limits")]
     AssessmentTooLarge,
 }
@@ -85,6 +93,50 @@ struct ProviderAssessment {
     completeness: SemanticCompleteness,
     missing_caveats: Vec<ProviderObject<ProviderMissingCaveat>>,
     response_classification: SemanticResponseClassification,
+    #[serde(default, deserialize_with = "present_resolutions")]
+    clarification_resolutions: Option<Vec<ProviderObject<ProviderClarificationResolution>>>,
+}
+
+fn present_resolutions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<ProviderObject<ProviderClarificationResolution>>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
+fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProviderClarificationResolution {
+    clarification_id: String,
+    decision: ProviderClarificationDecision,
+    #[serde(deserialize_with = "required_nullable")]
+    candidate_id: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    selection: Option<ProviderSelectionAssertion>,
+    evidence: Vec<ProviderObject<ProviderEvidenceLink>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProviderSelectionAssertion {
+    criterion_context_sha256: String,
+    selection_unit_id: String,
+    confirmed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProviderClarificationDecision {
+    UserCriterion,
+    SourceApplicability,
+    Unresolved,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +148,8 @@ struct ProviderUnitVerdict {
     evidence: Vec<ProviderObject<ProviderEvidenceLink>>,
     #[serde(default)]
     word_count_claims: Vec<ProviderObject<SemanticWordCountClaim>>,
+    #[serde(default)]
+    word_document_count_claims: Vec<ProviderObject<SemanticWordDocumentCountClaim>>,
     #[serde(rename = "mustPreservePassages")]
     must_preserve: Vec<ProviderObject<ProviderEvidenceLink>>,
 }
@@ -207,7 +261,7 @@ pub(crate) fn response_json_schema(prepared: &PreparedSemanticVerification) -> V
             "units":{"type":"array","minItems":prepared.units().len(),"maxItems":prepared.units().len(),"items":{
                 "type":"object","additionalProperties":false,
                 "properties":{
-                    "unitId":{"type":"string","enum":unit_ids},
+                    "unitId":{"type":"string","enum":unit_ids.clone()},
                     "support":{"type":"string","enum":["supported","contradicted","insufficient_evidence","mixed","no_factual_claims"]},
                     "assertsDocumentAbsence":{"type":"boolean"},
                     "evidence":links(0),
@@ -247,22 +301,129 @@ pub(crate) fn response_json_schema(prepared: &PreparedSemanticVerification) -> V
                 "required":["evidenceId","documentIndex","occurrences","assertion","scope"]
             }
         });
+        items["properties"]["wordDocumentCountClaims"] = json!({
+            "type":"array", "maxItems":MAX_LINKS_PER_UNIT, "items":{
+                "type":"object", "additionalProperties":false,
+                "properties":{
+                    "evidenceId":{"type":"string","enum":count_ids},
+                    "matchingDocuments":{"type":"integer","minimum":0},
+                    "assertion":{"type":"string","minLength":1,"maxLength":512},
+                    "scope":{"type":"string","enum":["library","authorized_documents"]}
+                },
+                "required":["evidenceId","matchingDocuments","assertion","scope"]
+            }
+        });
         if let Some(required) = items["required"].as_array_mut() {
             required.push(json!("wordCountClaims"));
+            required.push(json!("wordDocumentCountClaims"));
+        }
+    } else if !passage_ids.is_empty() {
+        // Without count witnesses, only a passage can support a factual verdict.
+        let items = &mut schema["properties"]["units"]["items"];
+        let mut factual = items.take();
+        let mut other = factual.clone();
+        factual["properties"]["support"]["enum"] = json!(["supported", "contradicted", "mixed"]);
+        factual["properties"]["evidence"] = links(1);
+        other["properties"]["support"]["enum"] =
+            json!(["insufficient_evidence", "no_factual_claims"]);
+        *items = json!({"anyOf":[factual, other]});
+    }
+    if !prepared.clarifications.is_empty() {
+        let clarification_ids: Vec<_> = prepared
+            .clarifications
+            .iter()
+            .map(|clarification| &clarification.clarification_id)
+            .collect();
+        let candidate_ids: Vec<_> = prepared
+            .clarifications
+            .iter()
+            .flat_map(|clarification| {
+                clarification.candidates.iter().map(|candidate| &candidate.candidate_id)
+            })
+            .collect();
+        let mut candidate_id_enum =
+            candidate_ids.into_iter().map(|id| json!(id)).collect::<Vec<_>>();
+        candidate_id_enum.push(Value::Null);
+        schema["properties"]["clarificationResolutions"] = json!({
+            "type":"array",
+            "minItems":prepared.clarifications.len(),
+            "maxItems":prepared.clarifications.len(),
+            "items":{
+                "type":"object","additionalProperties":false,
+                "properties":{
+                    "clarificationId":{"type":"string","enum":clarification_ids},
+                    "decision":{"type":"string","enum":["user_criterion","source_applicability","unresolved"]},
+                    "candidateId":{"type":["string","null"],"enum":candidate_id_enum},
+                    "selection":{"type":["object","null"],"additionalProperties":false,
+                        "properties":{
+                            "criterionContextSha256":{"type":"string","enum":[prepared.question_sha256()]},
+                            "selectionUnitId":{"type":"string","enum":unit_ids},
+                            "confirmed":{"type":"boolean"}
+                        },
+                        "required":["criterionContextSha256","selectionUnitId","confirmed"]
+                    },
+                    "evidence":links(0)
+                },
+                "required":["clarificationId","decision","candidateId","selection","evidence"]
+            }
+        });
+        if let Some(required) = schema["required"].as_array_mut() {
+            required.push(json!("clarificationResolutions"));
         }
     }
     schema
 }
 
+fn other_candidate_labels(prepared: &SemanticClarification, selected: usize) -> Vec<&str> {
+    prepared
+        .candidates
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != selected)
+        .map(|(_, candidate)| candidate.label.as_str())
+        .filter(|label| !label.trim().is_empty())
+        .collect()
+}
+
+/// Match a complete label, not a prefix inside a longer word-like token.
+/// `Route A` must not match inside `Route AB`; punctuation and whitespace
+/// separate labels. This is a generic character-boundary rule, not a language
+/// dictionary or grammar.
+fn label_occurs(text: &str, label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    let boundary = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '-');
+    text.match_indices(label).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + label.len()..].chars().next();
+        !before.is_some_and(boundary) && !after.is_some_and(boundary)
+    })
+}
+
 impl PreparedSemanticVerification {
-    /// Parse a complete structured response and bind it to this immutable input.
-    /// No model-supplied UUID, span, aggregate support or formal verdict is accepted.
+    /// Parse a complete structured response without clarifications. Test-only
+    /// callers keep the original report-only shape.
+    #[cfg(test)]
     pub(crate) fn parse_response(
         &self,
         output: StructuredSemanticOutput<'_>,
         elapsed_ms: u64,
         provider_call_id: Option<Uuid>,
     ) -> Result<SemanticVerificationReport, SemanticValidationError> {
+        self.parse_response_with_clarifications(output, elapsed_ms, provider_call_id)
+            .map(|(report, _)| report)
+    }
+
+    /// Parse a complete structured response and bind it to this immutable input.
+    /// No model-supplied UUID, span, aggregate support or formal verdict is accepted.
+    pub(crate) fn parse_response_with_clarifications(
+        &self,
+        output: StructuredSemanticOutput<'_>,
+        elapsed_ms: u64,
+        provider_call_id: Option<Uuid>,
+    ) -> Result<(SemanticVerificationReport, Vec<ClarificationResolution>), SemanticValidationError>
+    {
         if output.status != SemanticOutputStatus::Complete {
             return Err(SemanticValidationError::Truncated);
         }
@@ -280,45 +441,22 @@ impl PreparedSemanticVerification {
         {
             return Err(SemanticValidationError::IdentityMismatch);
         }
-        let (mut assessment, required_verbatim) = self.resolve_assessment(parsed)?;
+        let (mut assessment, required_verbatim, provider_clarifications) =
+            self.resolve_assessment(parsed)?;
         // Return server order even when the model reordered its exhaustive list.
         assessment.units.sort_by_key(|verdict| {
             self.units.iter().position(|unit| unit.unit_id == verdict.unit_id)
         });
         self.validate_assessment(&mut assessment)?;
-        self.normalize_excerpt_bounded_negative(&mut assessment);
+        let resolutions =
+            self.resolve_clarifications(provider_clarifications, &assessment.units)?;
         let mut report = self.report(
             SemanticVerificationOutcome::Completed { assessment },
             elapsed_ms,
             provider_call_id,
         );
         report.required_verbatim = required_verbatim;
-        Ok(report)
-    }
-
-    /// A freshly generated supported answer drawn only from selected excerpts
-    /// cannot prove corpus-wide completeness. The verifier sometimes labels
-    /// that shape as a factual answer; the label decides whether strict
-    /// visibility keeps the supported body or replaces it with a refusal.
-    /// Recorded reports keep their stored label: only provider output is
-    /// normalized, so reading an existing receipt cannot change its meaning.
-    fn normalize_excerpt_bounded_negative(&self, assessment: &mut SemanticAssessment) {
-        let has_complete_document = self
-            .sources
-            .iter()
-            .any(|source| source.scope == SemanticEvidenceScope::CompleteDocument);
-        if assessment.response_classification == SemanticResponseClassification::FactualAnswer
-            && assessment.claim_support == SemanticClaimSupport::Supported
-            && assessment.completeness == SemanticCompleteness::Undetermined
-            && !has_complete_document
-            && assessment
-                .units
-                .iter()
-                .all(|unit| !unit.asserts_document_absence && unit.word_count_claims.is_empty())
-        {
-            assessment.response_classification =
-                SemanticResponseClassification::CorrectSourceBoundedAbstention;
-        }
+        Ok((report, resolutions))
     }
 
     /// One owner for every resolved assessment, whether it came from this
@@ -373,7 +511,14 @@ impl PreparedSemanticVerification {
     fn resolve_assessment(
         &self,
         parsed: ProviderAssessment,
-    ) -> Result<(SemanticAssessment, Vec<SemanticPassageRef>), SemanticValidationError> {
+    ) -> Result<
+        (
+            SemanticAssessment,
+            Vec<SemanticPassageRef>,
+            Option<Vec<ProviderObject<ProviderClarificationResolution>>>,
+        ),
+        SemanticValidationError,
+    > {
         if parsed.units.len() != self.units.len() {
             return Err(SemanticValidationError::InvalidUnitCoverage);
         }
@@ -415,6 +560,11 @@ impl PreparedSemanticVerification {
                         .into_iter()
                         .map(|claim| claim.0)
                         .collect(),
+                    word_document_count_claims: verdict
+                        .word_document_count_claims
+                        .into_iter()
+                        .map(|claim| claim.0)
+                        .collect(),
                 })
             })
             .collect::<Result<Vec<_>, SemanticValidationError>>()?;
@@ -438,6 +588,190 @@ impl PreparedSemanticVerification {
                 response_classification: parsed.response_classification,
             },
             required_verbatim,
+            parsed.clarification_resolutions,
+        ))
+    }
+
+    fn resolve_clarifications(
+        &self,
+        parsed: Option<Vec<ProviderObject<ProviderClarificationResolution>>>,
+        units: &[SemanticUnitVerdict],
+    ) -> Result<Vec<ClarificationResolution>, SemanticValidationError> {
+        if self.clarifications.is_empty() {
+            return if parsed.is_none() {
+                Ok(Vec::new())
+            } else {
+                Err(SemanticValidationError::InvalidClarificationCoverage)
+            };
+        }
+        let parsed = parsed.ok_or(SemanticValidationError::InvalidClarificationCoverage)?;
+        if parsed.len() != self.clarifications.len() {
+            return Err(SemanticValidationError::InvalidClarificationCoverage);
+        }
+        let mut seen = HashSet::new();
+        let mut resolutions = Vec::with_capacity(parsed.len());
+        for ProviderObject(resolution) in parsed {
+            if !seen.insert(resolution.clarification_id.clone()) {
+                return Err(SemanticValidationError::InvalidClarificationCoverage);
+            }
+            let prepared = self
+                .clarifications
+                .iter()
+                .find(|clarification| clarification.clarification_id == resolution.clarification_id)
+                .ok_or(SemanticValidationError::InvalidClarificationCoverage)?;
+            let candidate_index = |candidate_id: &str| {
+                prepared
+                    .candidates
+                    .iter()
+                    .position(|candidate| candidate.candidate_id == candidate_id)
+                    .ok_or(SemanticValidationError::InvalidClarificationDecision)
+            };
+            let decision = match resolution.decision {
+                ProviderClarificationDecision::Unresolved => {
+                    if resolution.candidate_id.is_some()
+                        || resolution.selection.is_some()
+                        || !resolution.evidence.is_empty()
+                    {
+                        return Err(SemanticValidationError::IncoherentClarification);
+                    }
+                    ClarificationDecision::Unresolved
+                }
+                ProviderClarificationDecision::UserCriterion => {
+                    let candidate_id = resolution
+                        .candidate_id
+                        .as_deref()
+                        .ok_or(SemanticValidationError::InvalidClarificationDecision)?;
+                    let candidate_index = candidate_index(candidate_id)?;
+                    if !resolution.evidence.is_empty() {
+                        return Err(SemanticValidationError::InvalidClarificationDecision);
+                    }
+                    let selected = &prepared.candidates[candidate_index];
+                    let label = &selected.label;
+                    if label.trim().is_empty()
+                        || prepared.candidates.len() < 2
+                        || prepared
+                            .candidates
+                            .iter()
+                            .filter(|candidate| candidate.label == *label)
+                            .count()
+                            != 1
+                        || !label_occurs(&self.question, label)
+                    {
+                        return Err(SemanticValidationError::InvalidClarificationDecision);
+                    }
+                    let (confirmation, _) = self.confirmed_selection(
+                        units,
+                        prepared,
+                        candidate_index,
+                        resolution.selection,
+                    )?;
+                    let other_labels = other_candidate_labels(prepared, candidate_index);
+                    // The user may name only the selected candidate; naming any
+                    // other candidate makes the explicit choice ambiguous.
+                    if other_labels.iter().any(|other| label_occurs(&self.question, other)) {
+                        return Err(SemanticValidationError::InvalidClarificationDecision);
+                    }
+                    ClarificationDecision::Resolved {
+                        candidate_index,
+                        basis: ClarificationBasis::UserCriterion { confirmation },
+                    }
+                }
+                ProviderClarificationDecision::SourceApplicability => {
+                    let candidate_id = resolution
+                        .candidate_id
+                        .as_deref()
+                        .ok_or(SemanticValidationError::InvalidClarificationDecision)?;
+                    let candidate_index = candidate_index(candidate_id)?;
+                    if resolution.evidence.is_empty() {
+                        return Err(SemanticValidationError::MissingEvidence);
+                    }
+                    let evidence = self.resolve_links(&resolution.evidence)?;
+                    let (confirmation, verdict) = self.confirmed_selection(
+                        units,
+                        prepared,
+                        candidate_index,
+                        resolution.selection,
+                    )?;
+                    // The cited passages must belong to the very unit whose
+                    // whole text the verifier confirmed as the selection.
+                    if !evidence.iter().all(|link| verdict.evidence.contains(link)) {
+                        return Err(SemanticValidationError::InvalidClarificationDecision);
+                    }
+                    ClarificationDecision::Resolved {
+                        candidate_index,
+                        basis: ClarificationBasis::SourceApplicability { evidence, confirmation },
+                    }
+                }
+            };
+            resolutions.push(ClarificationResolution {
+                clarification_id: resolution.clarification_id,
+                child_query_execution_id: prepared.child_query_execution_id,
+                decision,
+            });
+        }
+        if resolutions.len() != self.clarifications.len() {
+            return Err(SemanticValidationError::InvalidClarificationCoverage);
+        }
+        Ok(resolutions)
+    }
+
+    fn supported_unit_text<'a>(&'a self, verdict: &SemanticUnitVerdict) -> &'a str {
+        self.units
+            .iter()
+            .find(|unit| unit.unit_id == verdict.unit_id)
+            .map_or("", |unit| unit.text.as_str())
+    }
+
+    /// A selection exists only as an explicit typed judgment bound to the whole
+    /// user context and the exact supported answer unit. A label or criterion
+    /// fragment alone is never enough: the verifier must confirm that the whole
+    /// unit positively selects the candidate, and an unconfirmed or excluded
+    /// choice is rejected rather than inferred.
+    ///
+    /// The server cannot re-adjudicate natural-language polarity without a
+    /// language-specific negation dictionary, which the protocol forbids; it
+    /// therefore trusts only the explicit confirmation, never substring presence.
+    fn confirmed_selection<'a>(
+        &'a self,
+        units: &'a [SemanticUnitVerdict],
+        prepared: &SemanticClarification,
+        candidate_index: usize,
+        selection: Option<ProviderSelectionAssertion>,
+    ) -> Result<(SelectionConfirmation, &'a SemanticUnitVerdict), SemanticValidationError> {
+        let selection = selection.ok_or(SemanticValidationError::InvalidClarificationDecision)?;
+        if !selection.confirmed || selection.criterion_context_sha256 != self.question_sha256 {
+            return Err(SemanticValidationError::InvalidClarificationDecision);
+        }
+        let label = &prepared.candidates[candidate_index].label;
+        if label.trim().is_empty() {
+            return Err(SemanticValidationError::InvalidClarificationDecision);
+        }
+        let verdict = units
+            .iter()
+            .find(|verdict| verdict.unit_id == selection.selection_unit_id)
+            .filter(|verdict| verdict.support == SemanticClaimSupport::Supported)
+            .ok_or(SemanticValidationError::InvalidClarificationDecision)?;
+        let unit_text = self.supported_unit_text(verdict);
+        if !label_occurs(unit_text, label) {
+            return Err(SemanticValidationError::InvalidClarificationDecision);
+        }
+        if verdict.evidence.is_empty() {
+            return Err(SemanticValidationError::MissingEvidence);
+        }
+        let other_labels = other_candidate_labels(prepared, candidate_index);
+        // Other supported units may mention another route; only the exact
+        // selection unit must name the selected candidate and no alternative.
+        if other_labels.iter().any(|label| label_occurs(unit_text, label)) {
+            return Err(SemanticValidationError::InvalidClarificationDecision);
+        }
+        Ok((
+            SelectionConfirmation {
+                criterion_context: self.question.clone(),
+                unit_id: selection.selection_unit_id,
+                unit_quote: unit_text.to_owned(),
+                confirmed: selection.confirmed,
+            },
+            verdict,
         ))
     }
 
@@ -462,7 +796,9 @@ impl PreparedSemanticVerification {
     ) -> Result<(), SemanticValidationError> {
         self.validate_links(&verdict.evidence)?;
         super::word_count::validate_links(self, verdict, text)?;
-        let has_links = !verdict.evidence.is_empty() || !verdict.word_count_claims.is_empty();
+        let has_links = !verdict.evidence.is_empty()
+            || !verdict.word_count_claims.is_empty()
+            || !verdict.word_document_count_claims.is_empty();
         match verdict.support {
             SemanticClaimSupport::Supported
             | SemanticClaimSupport::Contradicted

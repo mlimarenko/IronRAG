@@ -291,18 +291,10 @@ def test_one_item_run_refuses_a_source_without_item_observation(
         async def aclose(self) -> None:
             return None
 
-    class Pidfile:
-        def acquire(self) -> None:
-            return None
-
-        def release(self) -> None:
-            return None
-
     components = SimpleNamespace(
         adapter=Adapter(),
         ironrag=IronRag(),
         router=SimpleNamespace(),
-        pidfile=Pidfile(),
         state=SimpleNamespace(close=lambda: None),
         orchestrator=SimpleNamespace(),
     )

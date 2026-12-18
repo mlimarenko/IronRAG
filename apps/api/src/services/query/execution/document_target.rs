@@ -38,12 +38,14 @@ pub(crate) use comparison::{
 pub(crate) use focused_answer::document_focus_marker_hits;
 pub(crate) use focused_answer::{concise_document_subject_label, focused_answer_document_id};
 pub(crate) use matching::{
-    explicit_document_reference_literal_is_present, explicit_document_reference_literals,
-    explicit_target_document_ids_from_values, normalize_document_target_text,
-    normalized_document_target_candidates,
+    answer_target_document_ids, explicit_document_reference_literal_is_present,
+    explicit_document_reference_literals, explicit_focus_filename,
+    explicit_literal_document_target_ids, explicit_target_document_ids_from_values,
+    normalize_document_target_text, normalized_document_target_candidates,
 };
 pub(crate) use scope_resolution::{
-    query_ir_allows_document_focus_scope, resolve_scoped_target_document_ids,
+    focused_document_phrase, query_ir_allows_document_focus_scope,
+    resolve_scoped_target_document_ids,
 };
 
 #[cfg(test)]

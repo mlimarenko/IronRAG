@@ -33,6 +33,7 @@ fn capture_completion(
         last_started_at: Some(epoch),
         heartbeat_at: Some(epoch),
         last_completed_at: None,
+        last_success_at: None,
         rows_removed_total: 100,
         bytes_reclaimed_total: 200,
         error_code: None,

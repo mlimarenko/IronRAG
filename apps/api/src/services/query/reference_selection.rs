@@ -9,9 +9,29 @@
 use std::collections::HashMap;
 
 use ironrag_contracts::assistant::semantic_verification::{
-    SemanticSourceEntry, SemanticSourceLocator,
+    SemanticClaimSupport, SemanticEvidenceLink, SemanticSourceEntry, SemanticSourceLocator,
+    SemanticVerificationOutcome, SemanticVerificationReport,
 };
 use uuid::Uuid;
+
+pub(crate) fn semantic_evidence_needs(
+    report: &SemanticVerificationReport,
+) -> impl Iterator<Item = (Option<&str>, &[SemanticEvidenceLink])> {
+    let assessment = match &report.outcome {
+        SemanticVerificationOutcome::Completed { assessment } => Some(assessment),
+        _ => None,
+    };
+    assessment.into_iter().flat_map(|assessment| {
+        assessment
+            .units
+            .iter()
+            .filter(|unit| unit.support != SemanticClaimSupport::NoFactualClaims)
+            .map(|unit| (Some(unit.unit_id.as_str()), unit.evidence.as_slice()))
+            .chain(
+                assessment.missing_caveats.iter().map(|caveat| (None, caveat.evidence.as_slice())),
+            )
+    })
+}
 
 /// Identity used to attach a server-resolved claim to an emitted reference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -80,32 +100,33 @@ pub(crate) struct ReferenceSelectionCandidate {
     pub(crate) document_backed: bool,
 }
 
-/// Bounded selection plus how many claim units it attributed.
+/// Bounded selection for claim units and missing caveats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReferenceSelection {
     /// Selected candidate indices in priority order.
     pub(crate) indices: Vec<usize>,
-    /// Substantive units with at least one visible reference.
-    pub(crate) attributed_unit_count: usize,
+}
+
+impl ReferenceSelection {
+    pub(crate) fn attributed_unit_count(&self, claims: &[Vec<usize>]) -> usize {
+        claims.iter().filter(|unit| unit.iter().any(|index| self.indices.contains(index))).count()
+    }
 }
 
 /// Selects at most `limit` references.
 ///
-/// `claim_units` holds, per substantive claim unit in answer order, the
-/// candidate indices linked by the server-owned semantic evidence. Consumers
-/// resolve locators to candidates; an unresolved unit stays empty and is
-/// counted as unattributed instead of being replaced by a fabricated source.
+/// Claims in answer order precede caveats. Unresolved evidence stays empty.
 pub(crate) fn select_reference_indices(
     candidates: &[ReferenceSelectionCandidate],
-    claim_units: &[Vec<usize>],
+    evidence_needs: &[Vec<usize>],
     limit: usize,
 ) -> ReferenceSelection {
     let mut selected = Vec::new();
     let mut used = vec![false; candidates.len()];
-    let max_round = claim_units.iter().map(Vec::len).max().unwrap_or(0);
+    let max_round = evidence_needs.iter().map(Vec::len).max().unwrap_or(0);
     let mut round = 0;
     while round < max_round && selected.len() < limit {
-        for unit_candidates in claim_units {
+        for unit_candidates in evidence_needs {
             if selected.len() >= limit {
                 break;
             }
@@ -154,11 +175,7 @@ pub(crate) fn select_reference_indices(
     selected[metadata_start..]
         .sort_by_key(|&index| (candidates[index].rank, candidates[index].kind_order, index));
 
-    let attributed_unit_count = claim_units
-        .iter()
-        .filter(|unit| unit.iter().any(|&index| used.get(index).copied().unwrap_or(false)))
-        .count();
-    ReferenceSelection { indices: selected, attributed_unit_count }
+    ReferenceSelection { indices: selected }
 }
 
 fn select_diverse(
@@ -222,7 +239,7 @@ mod tests {
         let claim_units = vec![vec![0, 1]];
         let selection = select_reference_indices(&candidates, &claim_units, 2);
         assert_eq!(selection.indices, vec![0, 1]);
-        assert_eq!(selection.attributed_unit_count, 1);
+        assert_eq!(selection.attributed_unit_count(&claim_units), 1);
     }
 
     #[test]
@@ -269,7 +286,7 @@ mod tests {
         let claim_units = vec![vec![0, 1, 2], vec![1, 0, 3]];
         let selection = select_reference_indices(&candidates, &claim_units, 4);
         assert_eq!(selection.indices, vec![0, 1, 2, 3]);
-        assert_eq!(selection.attributed_unit_count, 2);
+        assert_eq!(selection.attributed_unit_count(&claim_units), 2);
     }
 
     #[test]
@@ -297,8 +314,9 @@ mod tests {
     #[test]
     fn unresolved_claim_unit_is_counted_without_a_fabricated_candidate() {
         let candidates = vec![candidate(1, 0, "document:a", true)];
-        let selection = select_reference_indices(&candidates, &[Vec::new()], 4);
+        let claim_units = [Vec::new()];
+        let selection = select_reference_indices(&candidates, &claim_units, 4);
         assert_eq!(selection.indices, vec![0]);
-        assert_eq!(selection.attributed_unit_count, 0);
+        assert_eq!(selection.attributed_unit_count(&claim_units), 0);
     }
 }

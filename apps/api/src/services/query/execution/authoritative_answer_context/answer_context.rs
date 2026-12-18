@@ -1,18 +1,24 @@
+use crate::infra::knowledge_rows::{KnowledgeStructuredBlockRow, KnowledgeTechnicalFactRow};
+use crate::services::ingest::technical_facts::{block_fact_values, block_supports_endpoint_method};
+use crate::shared::extraction::technical_facts::TechnicalFactKind;
+
+use super::super::SelectedGraphContextLine;
+use super::super::document_target::focused_document_phrase;
 use super::source_coverage::broad_unfocused_procedure_source_coverage;
 use super::{
     AppState, AuthoritativeAnswerEvidence, BTreeSet, Context, HashMap, HashSet, KnowledgeChunkRow,
     MAX_AUTHORITATIVE_ANSWER_TECHNICAL_FACTS, QueryAct, QueryIR, QueryScope, QueryTargetKind,
-    RuntimeMatchedChunk, Uuid, explicit_target_document_ids_from_values,
-    extract_explicit_path_literals, extract_parameter_literals, near_token_match,
-    normalized_alnum_tokens, question_asks_table_aggregation,
-    render_authoritative_technical_fact_section, render_prepared_segment_section,
-    render_primary_chunk_section, render_table_summary_chunk_section, score_value,
-    structured_current_question_segment,
+    RuntimeMatchedChunk, Uuid, answer_target_document_ids, extract_explicit_path_literals,
+    extract_parameter_literals, near_token_match, normalized_alnum_tokens,
+    question_asks_table_aggregation, render_authoritative_technical_fact_section,
+    render_prepared_segment_section, render_primary_chunk_section,
+    render_table_summary_chunk_section, score_value, structured_current_question_segment,
 };
 
 pub(crate) async fn load_authoritative_answer_evidence(
     state: &AppState,
     execution_id: Uuid,
+    query_ir: &QueryIR,
 ) -> anyhow::Result<AuthoritativeAnswerEvidence> {
     let Some(bundle_refs) = state
         .context_store
@@ -67,8 +73,14 @@ pub(crate) async fn load_authoritative_answer_evidence(
             ))
         })
         .collect::<Vec<_>>();
+    let window = query_ir.resolved_event_window();
     let chunk_rows = chunk_rows
         .into_iter()
+        .filter(|chunk| {
+            window.is_none_or(|(start, end)| {
+                super::super::chunk_support::row_matches_temporal_bounds(chunk, start, end)
+            })
+        })
         .filter(|chunk| {
             readable_scopes.contains(&(
                 chunk.revision_id,
@@ -117,7 +129,7 @@ pub(crate) async fn load_authoritative_answer_evidence(
             ))
         })
         .collect::<Vec<_>>();
-    let technical_facts = technical_facts
+    let mut technical_facts = technical_facts
         .into_iter()
         .filter(|fact| {
             final_readable_scopes.contains(&(
@@ -128,7 +140,7 @@ pub(crate) async fn load_authoritative_answer_evidence(
             ))
         })
         .collect::<Vec<_>>();
-    let structured_blocks = structured_blocks
+    let mut structured_blocks = structured_blocks
         .into_iter()
         .filter(|block| {
             final_readable_scopes.contains(&(
@@ -139,12 +151,134 @@ pub(crate) async fn load_authoritative_answer_evidence(
             ))
         })
         .collect::<Vec<_>>();
+    retain_prepared_support(
+        Some(query_ir),
+        &chunk_rows,
+        &mut structured_blocks,
+        &mut technical_facts,
+    );
     Ok(AuthoritativeAnswerEvidence {
         bundle: Some(bundle_refs.bundle),
         chunk_rows,
         structured_blocks,
         technical_facts,
     })
+}
+
+pub(crate) fn retain_prepared_support(
+    ir: Option<&QueryIR>,
+    chunks: &[KnowledgeChunkRow],
+    blocks: &mut Vec<KnowledgeStructuredBlockRow>,
+    facts: &mut Vec<KnowledgeTechnicalFactRow>,
+) {
+    if let Some((start, end)) = ir.and_then(QueryIR::resolved_event_window) {
+        retain_event_support(
+            chunks.iter().filter(|row| {
+                super::super::chunk_support::row_matches_temporal_bounds(row, start, end)
+            }),
+            blocks,
+            facts,
+        );
+    }
+    retain_supported_block_facts(facts, blocks);
+}
+
+// Neither a block nor a fact has an event timestamp of its own. A readable
+// revision alone cannot place it inside the selected period.
+pub(super) fn retain_event_support<'a>(
+    chunks: impl IntoIterator<Item = &'a KnowledgeChunkRow>,
+    blocks: &mut Vec<KnowledgeStructuredBlockRow>,
+    facts: &mut Vec<KnowledgeTechnicalFactRow>,
+) {
+    let mut chunk_scopes = HashMap::new();
+    let mut block_scopes = HashMap::new();
+    for row in chunks {
+        let scope = (row.revision_id, row.document_id, row.workspace_id, row.library_id);
+        chunk_scopes.insert(row.chunk_id, scope);
+        block_scopes.extend(row.support_block_ids.iter().map(|id| (*id, scope)));
+    }
+    blocks.retain(|block| {
+        let scope = (block.revision_id, block.document_id, block.workspace_id, block.library_id);
+        block_scopes.get(&block.block_id) == Some(&scope)
+    });
+    let loaded_blocks = blocks.iter().map(|block| block.block_id).collect::<HashSet<_>>();
+    facts.retain(|fact| {
+        let scope = (fact.revision_id, fact.document_id, fact.workspace_id, fact.library_id);
+        if !fact.support_chunk_ids.is_empty() {
+            return fact.support_chunk_ids.iter().any(|id| chunk_scopes.get(id) == Some(&scope));
+        }
+        fact.support_block_ids
+            .iter()
+            .any(|id| loaded_blocks.contains(id) && block_scopes.get(id) == Some(&scope))
+    });
+}
+
+// Recheck ambiguous labels against their own readable blocks before using
+// published facts as evidence or treating them as competing values.
+pub(super) fn retain_supported_block_facts(
+    facts: &mut Vec<KnowledgeTechnicalFactRow>,
+    blocks: &[KnowledgeStructuredBlockRow],
+) {
+    if facts.is_empty() {
+        return;
+    }
+    let blocks = blocks.iter().map(|block| (block.block_id, block)).collect::<HashMap<_, _>>();
+    let mut values = HashMap::new();
+    facts.retain_mut(|fact| {
+        let Ok(
+            fact_kind @ (TechnicalFactKind::ParameterName
+            | TechnicalFactKind::Protocol
+            | TechnicalFactKind::HttpMethod
+            | TechnicalFactKind::EndpointPath),
+        ) = fact.fact_kind.parse()
+        else {
+            return true;
+        };
+        let value = fact.normalized_value_exact.as_str();
+        if fact.display_value != value {
+            return false;
+        }
+        let mut support = fact.support_block_ids.iter().filter_map(|id| {
+            let block = *blocks.get(id)?;
+            (block.workspace_id == fact.workspace_id
+                && block.library_id == fact.library_id
+                && block.document_id == fact.document_id
+                && block.revision_id == fact.revision_id)
+                .then_some((block, block.block_kind.parse().ok()?))
+        });
+        if fact_kind == TechnicalFactKind::EndpointPath {
+            let supports_method = |method: &str| {
+                support.clone().any(|(block, kind)| {
+                    block_supports_endpoint_method(
+                        kind,
+                        &block.text,
+                        &block.normalized_text,
+                        value,
+                        method,
+                    )
+                })
+            };
+            if let Some(qualifiers) = fact.qualifiers_json.as_array_mut() {
+                qualifiers.retain(|q| {
+                    q["key"] != "method" || q["value"].as_str().is_some_and(supports_method)
+                });
+            }
+            if crate::shared::extraction::slash_comment_body(value) != Some("")
+                && !value.contains(['{', '}'])
+                && !value.ends_with('.')
+            {
+                return true;
+            }
+        }
+        support.any(|(block, kind)| {
+            values
+                .entry((block.block_id, fact_kind))
+                .or_insert_with(|| {
+                    block_fact_values(fact_kind, kind, &block.text, &block.normalized_text)
+                })
+                .contains(value)
+        })
+    });
 }
 
 type ReadablePreparedScope = (Uuid, Uuid, Uuid, Uuid);
@@ -182,8 +316,8 @@ async fn load_current_readable_prepared_scopes(
 async fn load_authoritative_technical_facts(
     state: &AppState,
     fact_ids: &[Uuid],
-    chunk_supported_facts: Vec<crate::infra::knowledge_rows::KnowledgeTechnicalFactRow>,
-) -> anyhow::Result<Vec<crate::infra::knowledge_rows::KnowledgeTechnicalFactRow>> {
+    chunk_supported_facts: Vec<KnowledgeTechnicalFactRow>,
+) -> anyhow::Result<Vec<KnowledgeTechnicalFactRow>> {
     let mut technical_facts = state
         .document_store
         .list_technical_facts_by_ids(fact_ids)
@@ -204,7 +338,7 @@ async fn load_authoritative_technical_facts(
 fn answer_source_block_ids(
     evidence_rows: &[crate::infra::knowledge_rows::KnowledgeEvidenceRow],
     chunk_rows: &[KnowledgeChunkRow],
-    technical_facts: &[crate::infra::knowledge_rows::KnowledgeTechnicalFactRow],
+    technical_facts: &[KnowledgeTechnicalFactRow],
 ) -> Vec<Uuid> {
     let mut block_ids =
         evidence_rows.iter().filter_map(|evidence| evidence.block_id).collect::<Vec<_>>();
@@ -222,7 +356,7 @@ fn answer_source_block_ids(
 pub(crate) fn selected_fact_ids_for_authoritative_evidence(
     selected_fact_ids: &[Uuid],
     evidence_rows: &[crate::infra::knowledge_rows::KnowledgeEvidenceRow],
-    chunk_supported_facts: &[crate::infra::knowledge_rows::KnowledgeTechnicalFactRow],
+    chunk_supported_facts: &[KnowledgeTechnicalFactRow],
 ) -> Vec<Uuid> {
     let mut fact_ids = selected_fact_ids.to_vec();
     for evidence in evidence_rows {
@@ -250,15 +384,36 @@ pub(crate) fn selected_fact_ids_for_authoritative_evidence(
     fact_ids
 }
 
+#[cfg(test)]
 pub(crate) fn build_authoritative_answer_context(
     question: &str,
     query_ir: &crate::domains::query_ir::QueryIR,
     technical_literals_text: Option<&str>,
     evidence: &AuthoritativeAnswerEvidence,
     primary_answer_chunks: &[RuntimeMatchedChunk],
-    graph_evidence_context_lines: &[String],
+    graph_evidence_context_lines: &[SelectedGraphContextLine],
 ) -> String {
-    let focused_document_id = focus_document_id(question, query_ir, primary_answer_chunks);
+    let focus = focus_document_id(question, query_ir, primary_answer_chunks);
+    build_authoritative_answer_context_for_focus(
+        question,
+        query_ir,
+        technical_literals_text,
+        evidence,
+        primary_answer_chunks,
+        graph_evidence_context_lines,
+        focus,
+    )
+}
+
+pub(crate) fn build_authoritative_answer_context_for_focus(
+    question: &str,
+    query_ir: &crate::domains::query_ir::QueryIR,
+    technical_literals_text: Option<&str>,
+    evidence: &AuthoritativeAnswerEvidence,
+    primary_answer_chunks: &[RuntimeMatchedChunk],
+    graph_evidence_context_lines: &[SelectedGraphContextLine],
+    focused_document_id: Option<Uuid>,
+) -> String {
     let focused_document_label = focused_document_id.and_then(|document_id| {
         primary_answer_chunks
             .iter()
@@ -314,7 +469,7 @@ pub(crate) fn build_authoritative_answer_context(
     }
 
     let graph_evidence_section = render_graph_evidence_context_lines_for_focus(
-        question,
+        focused_document_id,
         graph_evidence_context_lines,
         focused_document_label.as_deref(),
         query_ir,
@@ -368,54 +523,73 @@ pub(crate) fn build_authoritative_answer_context(
     sections.join("\n\n")
 }
 
-fn render_graph_evidence_context_lines(graph_evidence_context_lines: &[String]) -> String {
-    let mut lines = Vec::<String>::new();
-    let mut seen = BTreeSet::<String>::new();
-    for line in graph_evidence_context_lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if seen.insert(trimmed.to_string()) {
-            lines.push(trimmed.to_string());
-        }
-    }
-    if lines.is_empty() {
-        String::new()
-    } else {
-        format!("Retrieved graph evidence\n{}", lines.join("\n"))
-    }
-}
-
 pub(super) fn render_graph_evidence_context_lines_for_focus(
-    _question: &str,
-    graph_evidence_context_lines: &[String],
+    focused_document_id: Option<Uuid>,
+    graph_evidence_context_lines: &[SelectedGraphContextLine],
     focused_document_label: Option<&str>,
     query_ir: &QueryIR,
 ) -> String {
-    let Some(focused_document_label) = focused_document_label else {
-        return render_graph_evidence_context_lines(graph_evidence_context_lines);
-    };
-    if !matches!(query_ir.scope, QueryScope::SingleDocument) {
-        return render_graph_evidence_context_lines(graph_evidence_context_lines);
-    }
-    let focus_tokens = query_ir_document_focus_tokens(query_ir)
-        .unwrap_or_else(|| normalized_alnum_tokens(focused_document_label, 3));
-    if focus_tokens.is_empty() {
-        return render_graph_evidence_context_lines(graph_evidence_context_lines);
-    }
+    let visible = graph_line_filter(query_ir, focused_document_id, focused_document_label);
+    let mut seen = BTreeSet::new();
     let focused_lines = graph_evidence_context_lines
         .iter()
-        .filter(|line| {
-            let line_tokens = normalized_alnum_tokens(line, 3);
-            focus_token_overlap_count(&focus_tokens, &line_tokens) > 0
-        })
-        .cloned()
+        .filter(|line| visible(line))
+        .map(|line| line.rendered().trim())
+        .filter(|line| !line.is_empty() && seen.insert(*line))
         .collect::<Vec<_>>();
-    render_graph_evidence_context_lines(&focused_lines)
+    if focused_lines.is_empty() {
+        String::new()
+    } else {
+        format!("Retrieved graph evidence\n{}", focused_lines.join("\n"))
+    }
 }
 
-fn focus_document_id(
+fn graph_line_filter(
+    ir: &QueryIR,
+    focus: Option<Uuid>,
+    label: Option<&str>,
+) -> impl Fn(&SelectedGraphContextLine) -> bool + use<> {
+    let focus = focus.filter(|_| ir.scope == QueryScope::SingleDocument);
+    let tokens = label
+        .filter(|_| ir.scope == QueryScope::SingleDocument)
+        .map(|label| {
+            query_ir_document_focus_tokens(ir).unwrap_or_else(|| normalized_alnum_tokens(label, 3))
+        })
+        .unwrap_or_default();
+    move |line| {
+        if let (Some(id), Some((origin, _))) = (focus, line.passage_origin())
+            && origin != id
+        {
+            return false;
+        }
+        tokens.is_empty()
+            || focus_token_overlap_count(&tokens, &normalized_alnum_tokens(line.rendered(), 3)) > 0
+    }
+}
+
+pub(crate) fn graph_anchor_candidates<'a>(
+    question: &str,
+    ir: &QueryIR,
+    chunks: &[RuntimeMatchedChunk],
+    lines: &'a [SelectedGraphContextLine],
+) -> Vec<&'a SelectedGraphContextLine> {
+    if lines.is_empty()
+        || ir.act != QueryAct::RetrieveValue
+        || ir.source_slice.is_some()
+        || !super::super::structured_query_pipeline::include_graph_context_for_query(ir)
+    {
+        return Vec::new();
+    }
+    let focus = focus_document_id(question, ir, chunks);
+    let label = chunks
+        .iter()
+        .find(|chunk| Some(chunk.document_id) == focus)
+        .map(|chunk| chunk.document_label.as_str());
+    let visible = graph_line_filter(ir, focus, label);
+    lines.iter().filter(|line| line.passage_origin().is_some() && visible(line)).collect()
+}
+
+pub(crate) fn focus_document_id(
     question: &str,
     query_ir: &QueryIR,
     chunks: &[RuntimeMatchedChunk],
@@ -423,8 +597,9 @@ fn focus_document_id(
     if contextual_low_confidence_setup_context_should_stay_broad(question, query_ir, chunks) {
         return None;
     }
-    let document_ids = explicit_target_document_ids_from_values(
+    let document_ids = answer_target_document_ids(
         question,
+        query_ir,
         chunks.iter().map(|chunk| (chunk.document_id, chunk.document_label.as_str())),
     );
     (document_ids.len() == 1).then(|| document_ids.iter().next().copied()).flatten().or_else(|| {
@@ -476,7 +651,7 @@ fn dominant_single_document_context_allowed(
     chunks: &[RuntimeMatchedChunk],
 ) -> bool {
     if query_ir.document_focus.is_some() {
-        return true;
+        return focused_document_phrase(query_ir).is_none();
     }
     let document_count = chunks.iter().map(|chunk| chunk.document_id).collect::<HashSet<_>>().len();
     if document_count <= 1 {
@@ -574,7 +749,7 @@ fn setup_like_section_count(text: &str) -> usize {
         .count()
 }
 
-pub(super) fn query_ir_focus_document_id<'a, I>(
+pub(crate) fn query_ir_focus_document_id<'a, I>(
     query_ir: &QueryIR,
     document_values: I,
 ) -> Option<Uuid>
@@ -585,9 +760,17 @@ where
         return None;
     }
     let focus_tokens = query_ir_document_focus_tokens(query_ir)?;
+    let required =
+        focused_document_phrase(query_ir).map(|phrase| normalized_alnum_tokens(phrase, 1));
 
     let mut best_scores = HashMap::<Uuid, usize>::new();
     for (document_id, value) in document_values {
+        if required
+            .as_ref()
+            .is_some_and(|tokens| !tokens.is_subset(&normalized_alnum_tokens(value, 1)))
+        {
+            continue;
+        }
         let value_tokens = normalized_alnum_tokens(value, 3);
         let overlap = focus_token_overlap_count(&focus_tokens, &value_tokens);
         if overlap == 0 {

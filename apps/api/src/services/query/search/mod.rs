@@ -33,14 +33,12 @@ use crate::{
     domains::query_ir::QueryIR,
     infra::{
         knowledge_plane::{
-            IngestVectorWriteFence, LexicalQueryOrigin, VECTOR_REBUILD_STAGING_PROFILE_PREFIX,
-            VectorWriteFence,
+            IngestVectorWriteFence, VECTOR_REBUILD_STAGING_PROFILE_PREFIX, VectorWriteFence,
         },
         knowledge_rows::{
             KNOWLEDGE_CHUNK_VECTOR_KIND, KNOWLEDGE_ENTITY_VECTOR_KIND, KnowledgeChunkRow,
-            KnowledgeChunkSearchRow, KnowledgeChunkVectorRow, KnowledgeEntityRow,
-            KnowledgeEntitySearchRow, KnowledgeEntityVectorRow, KnowledgeRelationSearchRow,
-            KnowledgeTechnicalFactSearchRow,
+            KnowledgeChunkVectorRow, KnowledgeEntityRow, KnowledgeEntitySearchRow,
+            KnowledgeEntityVectorRow, KnowledgeRelationSearchRow, KnowledgeTechnicalFactSearchRow,
         },
         repositories::{ai_repository, catalog_repository, content_revision_repository},
     },
@@ -134,7 +132,6 @@ pub struct GraphNodeEmbeddingWrite {
 
 #[derive(Debug, Clone)]
 pub struct QueryEvidenceSearchResult {
-    pub chunk_hits: Vec<KnowledgeChunkSearchRow>,
     pub technical_fact_hits: Vec<KnowledgeTechnicalFactSearchRow>,
     pub entity_hits: Vec<KnowledgeEntitySearchRow>,
     pub relation_hits: Vec<KnowledgeRelationSearchRow>,

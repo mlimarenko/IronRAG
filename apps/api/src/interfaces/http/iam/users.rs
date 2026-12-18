@@ -10,8 +10,8 @@ use super::*;
     operation_id = "listIamUsers",
     responses(
         (status = 200, description = "All user principals with their system roles", body = [UserResponse]),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not a system administrator"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
     ),
 )]
 #[tracing::instrument(level = "info", name = "http.list_users", skip_all)]
@@ -42,8 +42,8 @@ pub async fn list_users(
     responses(
         (status = 200, description = "Newly created user", body = UserResponse),
         (status = 400, description = "Invalid request payload"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not a system administrator"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 409, description = "Login or email already exists"),
     ),
 )]
@@ -160,8 +160,8 @@ pub async fn create_user(
     params(("userId" = uuid::Uuid, Path, description = "User principal id to delete")),
     responses(
         (status = 204, description = "User deleted (sessions and grants revoked, principal disabled)"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not a system administrator"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "User not found"),
         (status = 409, description = "Would delete the last remaining administrator"),
     ),
@@ -240,8 +240,8 @@ pub async fn delete_user(
     request_body = crate::interfaces::http::iam::types::SetUserRoleRequest,
     responses(
         (status = 200, description = "Updated user", body = UserResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not a system administrator"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "User not found"),
         (status = 409, description = "Would demote the last remaining administrator"),
     ),

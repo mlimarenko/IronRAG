@@ -1,3 +1,4 @@
+use super::super::graph_retrieval::PreparedGraphQueryRelevance;
 use super::{
     BTreeSet, GRAPH_EVIDENCE_CONTEXT_EVIDENCE_FIELD_WEIGHT,
     GRAPH_EVIDENCE_CONTEXT_FETCH_MULTIPLIER, GRAPH_EVIDENCE_CONTEXT_LINE_CAP,
@@ -8,8 +9,7 @@ use super::{
     RuntimeMatchedRelationship, RuntimeQueryPlan, SelectedGraphContextLine, Uuid,
     associative_edges_for_entities, excerpt_for, focused_excerpt_for,
     graph_target_entity_coverage_score, normalized_alnum_token_sequence, normalized_alnum_tokens,
-    query_relevant_graph_evidence_target_hits, repair_technical_layout_noise, repositories,
-    token_sequence_contains,
+    repair_technical_layout_noise, repositories, token_sequence_contains,
 };
 
 #[must_use]
@@ -395,7 +395,13 @@ pub(crate) fn graph_evidence_context_line(
     } else {
         format!("[graph-evidence {attr_text}]")
     };
-    Some(SelectedGraphContextLine::passage(format!("{header}\n{evidence_text}"), evidence_text))
+    Some(SelectedGraphContextLine::passage(
+        format!("{header}\n{evidence_text}"),
+        evidence_text,
+        row.document_id?,
+        row.revision_id?,
+        row.chunk_id,
+    ))
 }
 
 pub(super) fn graph_evidence_context_source_label(
@@ -523,18 +529,14 @@ pub(crate) fn graph_evidence_targets_for_query(
     query_ir: Option<&QueryIR>,
     target_entity_profiles: &[GraphTargetEntityProfile],
     graph_index: &QueryGraphIndex,
+    prepared_relevance: &PreparedGraphQueryRelevance,
 ) -> Vec<(String, Uuid)> {
     let mut seen = HashSet::<(String, Uuid)>::new();
     let mut targets = Vec::new();
     let retrieved_targets = graph_evidence_targets(entities, relationships);
 
-    let query_entities = query_relevant_graph_evidence_target_hits(
-        plan,
-        query_ir,
-        target_entity_profiles,
-        graph_index,
-        GRAPH_EVIDENCE_TARGET_CAP / 2,
-    );
+    let query_entities =
+        prepared_relevance.graph_evidence_target_hits(graph_index, GRAPH_EVIDENCE_TARGET_CAP / 2);
     let query_relationships = associative_edges_for_entities(
         &query_entities,
         graph_index,

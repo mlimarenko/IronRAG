@@ -22,7 +22,7 @@ pub(super) struct OpenAiCompatibleMessage {
 pub(super) struct OpenAiCompatibleToolUseMessage {
     pub(super) role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) content: Option<String>,
+    pub(super) content: Option<OpenAiCompatibleMessageContent>,
     /// `DeepSeek` thinking-mode requires that any `reasoning_content` the
     /// assistant emitted on a previous turn be echoed back verbatim on
     /// subsequent calls. Other OpenAI-compatible providers ignore the
@@ -69,7 +69,7 @@ impl From<&ChatMessage> for OpenAiCompatibleToolUseMessage {
     fn from(message: &ChatMessage) -> Self {
         Self {
             role: message.role.clone(),
-            content: message.content.clone(),
+            content: message.content.clone().map(OpenAiCompatibleMessageContent::Text),
             reasoning_content: message.reasoning_content.clone(),
             tool_calls: message
                 .tool_calls
@@ -127,9 +127,15 @@ pub(super) struct OpenAiCompatibleToolUseChatRequest<'a> {
     pub(super) extra: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub(super) struct OpenAiCompatibleImageUrl {
     pub(super) url: String,
+}
+
+impl std::fmt::Debug for OpenAiCompatibleImageUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenAiCompatibleImageUrl(<redacted>)")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -181,7 +187,7 @@ pub(super) struct OpenAiCompatibleRequest<'a> {
 }
 
 impl OpenAiCompatibleRequest<'_> {
-    pub(super) fn body(&self) -> Result<Vec<u8>> {
+    pub(super) fn body(&self) -> Result<tokio_util::bytes::Bytes> {
         let mut request_messages =
             Vec::with_capacity(self.messages.len() + usize::from(self.system_prompt.is_some()));
         if let Some(system_prompt) =
@@ -215,8 +221,7 @@ impl OpenAiCompatibleRequest<'_> {
             stream_options: self.stream.then(|| serde_json::json!({ "include_usage": true })),
             extra_parameters_json,
         };
-        let body =
-            serde_json::to_vec(&payload).context("failed to serialize provider request body")?;
+        let body = super::request::serialize_request_body(&payload)?;
         serde_json::from_slice::<serde_json::Value>(&body)
             .context("serialized provider request body was not valid json")?;
         Ok(body)

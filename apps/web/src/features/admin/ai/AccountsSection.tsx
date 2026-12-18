@@ -19,7 +19,14 @@ import type { AiScopeContext } from '../model/aiConfig'
 import { accountStateLabel } from '../model/aiConfig'
 import { DataBoundary } from './common'
 import { useAccountDetail, useAiAdminMutations } from './api'
-import { editorRecord, errorText, providerBaseUrlIsEditable, scopeBody } from './utils'
+import {
+  editorRecord,
+  errorText,
+  isProviderSelectableForAccount,
+  providerBaseUrlIsEditable,
+  providerSelectLabel,
+  scopeBody,
+} from './utils'
 import { aiScopeLabel } from './labels'
 
 export type AccountInput = {
@@ -108,10 +115,13 @@ export function AccountFields({
             options={providers
               .filter(
                 (provider) =>
-                  provider.lifecycleState === 'active' ||
+                  isProviderSelectableForAccount(provider.lifecycleState) ||
                   (editing && provider.id === form.providerId),
               )
-              .map((provider) => ({ value: provider.id, label: provider.displayName }))}
+              .map((provider) => ({
+                value: provider.id,
+                label: providerSelectLabel(provider, t),
+              }))}
           />
         )}
       </Field>

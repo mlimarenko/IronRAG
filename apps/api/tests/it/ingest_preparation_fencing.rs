@@ -1,4 +1,8 @@
-use crate::{content_lifecycle_support::ContentLifecycleFixture, temp_postgres_database};
+use crate::{
+    content_lifecycle_support::{ContentLifecycleFixture, PendingReplacement},
+    postgres_activity::wait_for_blocked_query,
+    temp_postgres_database,
+};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -10,6 +14,8 @@ use temp_postgres_database::TempPostgresDatabase;
 
 use ironrag_backend::{
     app::config::Settings,
+    domains::query_ir::SourceSliceDirection,
+    domains::webhook::{WebhookEvent, revision_ready_event_id},
     infra::{
         knowledge_plane::{
             DocumentPointersUpdate, DocumentStore, IngestAttemptMutationOutcome,
@@ -20,6 +26,10 @@ use ironrag_backend::{
         },
         postgres::pg_document_store::PgDocumentStore,
         repositories::{
+            admission_repository::{
+                AdmissionOutcome, ContentAdmissionBundle, ContentAdmissionTarget,
+                admit_content_with_failpoint, admit_web_capture_materialization_with_failpoint,
+            },
             catalog_repository, content_chunk_repository, content_document_repository,
             content_knowledge_projection_repository, content_mutation_repository,
             content_revision_repository, ingest_repository,
@@ -505,6 +515,1050 @@ async fn bounded_preparation_rebuilds_only_authorized_derived_chunks_without_los
     Ok(())
 }
 
+async fn admit_chunk_writer_bundle(
+    fixture: &ContentLifecycleFixture,
+) -> Result<(IngestRevisionWriteAuthority, ContentAdmissionBundle)> {
+    let pool = &fixture.state.persistence.postgres;
+    let library = fixture.library_id;
+    let request = crate::atomic_admission::content_request(fixture, &Uuid::now_v7().to_string());
+    let bundle = admit_content_with_failpoint(pool, &request, None).await?.into_bundle();
+    let revision = bundle.revision.as_ref().context("admitted revision")?.id;
+    let job = bundle.job.as_ref().context("admitted job")?.id;
+    ingest_repository::claim_queued_ingest_job_by_id(pool, job, "chunk-lease", "worker")
+        .await?
+        .context("claim chunk job")?;
+    let attempt = lease_content_mutation_attempt(pool, job, 1, "chunk-lease", 30).await?;
+    Ok((authority(fixture.workspace_id, library, attempt.id, revision), bundle))
+}
+
+async fn admit_chunk_writer(
+    fixture: &ContentLifecycleFixture,
+) -> Result<(IngestRevisionWriteAuthority, Uuid)> {
+    let (owner, bundle) = admit_chunk_writer_bundle(fixture).await?;
+    Ok((owner, bundle.document.id))
+}
+
+async fn install_preparation_gate(pool: &PgPool) -> Result<()> {
+    sqlx::raw_sql(
+        "create function hold_preparation_insert() returns trigger language plpgsql as $$
+         begin perform pg_advisory_xact_lock(811, 1); return null; end $$;
+         create trigger hold_insert after insert on knowledge_chunk
+         for each statement execute function hold_preparation_insert();
+         create trigger hold_insert after insert on knowledge_structured_block
+         for each statement execute function hold_preparation_insert();
+         create trigger hold_insert after insert on knowledge_technical_fact
+         for each statement execute function hold_preparation_insert()",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn block_preparation_insert(
+    pool: &PgPool,
+) -> Result<(sqlx::Transaction<'_, sqlx::Postgres>, i32)> {
+    let mut gate = pool.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(811, 1)").execute(&mut *gate).await?;
+    let pid = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *gate).await?;
+    Ok((gate, pid))
+}
+
+async fn assert_chunk_pair(
+    pool: &PgPool,
+    revision: Uuid,
+    id: Uuid,
+    expected: &content_chunk_repository::NewContentChunkProjection,
+) -> Result<()> {
+    let source = sqlx::query_as::<_, (Uuid, String)>(
+        "select id, normalized_text from content_chunk where revision_id = $1",
+    )
+    .bind(revision)
+    .fetch_all(pool)
+    .await?;
+    let projection = sqlx::query_as::<_, (Uuid, String)>(
+        "select chunk_id, content_text from knowledge_chunk where revision_id = $1",
+    )
+    .bind(revision)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(source, vec![(id, expected.normalized_text.clone())]);
+    assert_eq!(projection, vec![(id, expected.content_text.clone())]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn waiting_chunk_publisher_cannot_take_the_parent_under_a_sibling_writer() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let pool = &fixture.state.persistence.postgres;
+        let (first, first_doc) = admit_chunk_writer(&fixture).await?;
+        let (second, second_doc) = admit_chunk_writer(&fixture).await?;
+        let projection = |owner: IngestRevisionWriteAuthority, doc, marker| {
+            chunk_projection(
+                owner.workspace_id,
+                owner.library_id,
+                doc,
+                owner.revision_id,
+                Uuid::now_v7(),
+                marker,
+            )
+        };
+        let a = [projection(first, first_doc, "first")];
+        let b = [projection(second, second_doc, "second")];
+        install_preparation_gate(pool).await?;
+        let (gate, blocker) = block_preparation_insert(pool).await?;
+        let replace = content_chunk_repository::replace_chunks_with_projection_fenced;
+        let first_write = async { Ok::<_, anyhow::Error>(replace(pool, first, &a).await?) };
+        let second_write = async {
+            wait_for_blocked_query(pool, blocker, "insert into knowledge_chunk").await?;
+            let mut parent = pool.begin().await?;
+            let pid = sqlx::query_scalar(
+                "select pg_backend_pid() from catalog_library where id = $1 for no key update",
+            )
+            .bind(first.library_id)
+            .fetch_one(&mut *parent)
+            .await?;
+            gate.rollback().await?;
+            let probe = wait_for_blocked_query(pool, pid, "from catalog_library").await?;
+            let release = async {
+                wait_for_blocked_query(pool, probe, "pg_advisory_xact_lock").await?;
+                parent.commit().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let write = async { Ok::<_, anyhow::Error>(replace(pool, second, &b).await?) };
+            let (outcome, ()) = tokio::try_join!(write, release)?;
+            Ok::<_, anyhow::Error>(outcome)
+        };
+        let outcomes = tokio::try_join!(first_write, second_write)?;
+        for (outcome, owner, expected) in [(outcomes.0, first, &a[0]), (outcomes.1, second, &b[0])]
+        {
+            let IngestAttemptMutationOutcome::Applied(rows) = outcome else {
+                anyhow::bail!("a sibling lost its lease");
+            };
+            assert_chunk_pair(pool, owner.revision_id, rows[0].id, expected).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result?
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn visibility_intents_pass_slow_block_and_fact_writes() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let pool = &fixture.state.persistence.postgres;
+        let store = PgDocumentStore { pool: pool.clone() };
+        let (owner, document_id) = admit_chunk_writer(&fixture).await?;
+        let sibling = fixture
+            .state
+            .application_services
+            .content
+            .create_document(
+                &fixture.state,
+                CreateDocumentCommand {
+                    workspace_id: owner.workspace_id,
+                    library_id: owner.library_id,
+                    external_key: Some("sibling".into()),
+                    file_name: Some("sibling.txt".into()),
+                    created_by_principal_id: None,
+                    parent_external_key: None,
+                },
+            )
+            .await?;
+        let mut payload = crate::atomic_admission::content_request(&fixture, "replacement");
+        payload.target = ContentAdmissionTarget::Existing { document_id: sibling.id };
+        let intent =
+            |key| crate::atomic_admission::admit_replacement_intent(&fixture, &payload, key);
+        let (metadata, block) = structured_artifact(
+            owner.workspace_id,
+            owner.library_id,
+            document_id,
+            owner.revision_id,
+            "preparing",
+        );
+        install_preparation_gate(pool).await?;
+        let (gate, blocker) = block_preparation_insert(pool).await?;
+        let admission = async {
+            wait_for_blocked_query(pool, blocker, "INSERT INTO knowledge_structured_block").await?;
+            let first = intent("during-blocks").await?;
+            assert_eq!(intent("during-blocks").await?, first);
+            assert!(store.get_structured_revision(owner.revision_id).await?.is_none());
+            gate.rollback().await?;
+            Ok::<_, anyhow::Error>(first)
+        };
+        let write = store.replace_structured_revision_artifact_fenced(
+            owner,
+            &metadata,
+            std::slice::from_ref(&block),
+        );
+        let (result, first) = tokio::try_join!(write, admission)?;
+        assert!(matches!(result, IngestAttemptMutationOutcome::Applied(_)));
+
+        let fact = technical_fact(TechnicalFactSeed {
+            workspace_id: owner.workspace_id,
+            library_id: owner.library_id,
+            document_id,
+            revision_id: owner.revision_id,
+            support_block_id: block.block_id,
+            support_chunk_id: Uuid::now_v7(),
+            marker: "canceled",
+        });
+        let (gate, blocker) = block_preparation_insert(pool).await?;
+        let cancel = async {
+            wait_for_blocked_query(pool, blocker, "INSERT INTO knowledge_technical_fact").await?;
+            assert_ne!(intent("during-facts").await?, first);
+            let mut parent = pool.begin().await?;
+            let pid = sqlx::query_scalar(
+                "select pg_backend_pid() from catalog_library where id = $1 for no key update",
+            )
+            .bind(owner.library_id)
+            .fetch_one(&mut *parent)
+            .await?;
+            gate.rollback().await?;
+            wait_for_blocked_query(pool, pid, "from catalog_library").await?;
+            sqlx::query(
+                "update ingest_attempt set attempt_state = 'canceled', finished_at = now()
+                 where id = $1 and attempt_state = 'leased' returning id",
+            )
+            .bind(owner.attempt_id)
+            .fetch_one(&mut *parent)
+            .await?;
+            parent.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let write = store.replace_technical_facts_fenced(owner, std::slice::from_ref(&fact));
+        let (result, ()) = tokio::try_join!(write, cancel)?;
+        assert!(matches!(result, IngestAttemptMutationOutcome::AuthorityLost));
+        let (blocks, facts) = sqlx::query_as::<_, (i64, i64)>(
+            "select (select count(*) from knowledge_structured_block where revision_id = $1),
+                    (select count(*) from knowledge_technical_fact where revision_id = $1)",
+        )
+        .bind(owner.revision_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!((blocks, facts), (1, 0));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result?
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn prepared_blocks_publish_before_the_next_sibling_admission() -> Result<()> {
+    for sibling in [Sibling::Upload, Sibling::Web, Sibling::WebReplay] {
+        check_publication_turn(sibling).await?;
+    }
+    Ok(())
+}
+
+enum Sibling {
+    Upload,
+    Web,
+    WebReplay,
+}
+
+async fn check_publication_turn(sibling: Sibling) -> Result<()> {
+    use crate::atomic_admission::web_capture_materialization_request;
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let pool = &fixture.state.persistence.postgres;
+        let store = PgDocumentStore { pool: pool.clone() };
+        let (owner, bundle) = admit_chunk_writer_bundle(&fixture).await?;
+        let document = bundle.document.id;
+        let page = if matches!(sibling, Sibling::Upload) {
+            None
+        } else {
+            // The writer's revision has the same bytes but isn't readable.
+            let mut page = web_capture_materialization_request(&fixture, "web").await?;
+            let revision = bundle.revision.context("writer revision")?;
+            page.replacement.checksum = revision.checksum;
+            page.replacement.byte_size = revision.byte_size;
+            if matches!(sibling, Sibling::WebReplay) {
+                admit_web_capture_materialization_with_failpoint(pool, &page, None).await?;
+            }
+            Some(page)
+        };
+        let (metadata, block) = structured_artifact(
+            owner.workspace_id,
+            owner.library_id,
+            document,
+            owner.revision_id,
+            "preparing",
+        );
+        // Sequence values survive rollback, so a successful retry cannot hide a repeated insert.
+        sqlx::raw_sql(
+            "create sequence block_inserts;
+             create function count_block_insert() returns trigger language plpgsql as $$
+             begin perform nextval('block_inserts'); return null; end $$;
+             create trigger count_insert after insert on knowledge_structured_block
+             for each statement execute function count_block_insert();
+             create function hold_admission() returns trigger language plpgsql as $$
+             begin
+               if (select is_called from block_inserts)
+                  and not exists (select 1 from knowledge_structured_block) then
+                 raise exception 'admission overtook the prepared writer';
+               end if;
+               perform pg_advisory_xact_lock(811, 1);
+               return null;
+             end $$;
+             create trigger hold_admission after insert on content_mutation
+             for each row when (new.operation_kind <> 'web_capture')
+             execute function hold_admission()",
+        )
+        .execute(pool)
+        .await?;
+        let (mut gate, blocker) = block_preparation_insert(pool).await?;
+        let blocked_query = if let Some(page) = &page {
+            // Both a first capture and its replay lock the parent. Only the
+            // next upload should trip the ordering assertion after this gate.
+            sqlx::query("select id from content_mutation where id = $1 for update")
+                .bind(page.mutation_id)
+                .execute(&mut *gate)
+                .await?;
+            "for update of m"
+        } else {
+            "insert into content_mutation"
+        };
+        let admit = async |key: &str| {
+            let request = crate::atomic_admission::content_request(&fixture, key);
+            admit_content_with_failpoint(pool, &request, None).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let write = async {
+            wait_for_blocked_query(pool, blocker, blocked_query).await?;
+            let outcome = store
+                .replace_structured_revision_artifact_fenced(
+                    owner,
+                    &metadata,
+                    std::slice::from_ref(&block),
+                )
+                .await?;
+            assert!(matches!(outcome, IngestAttemptMutationOutcome::Applied(_)));
+            Ok::<_, anyhow::Error>(())
+        };
+        let traffic = async {
+            let first = wait_for_blocked_query(pool, blocker, blocked_query).await?;
+            let publisher = wait_for_blocked_query(pool, first, "pg_advisory_xact_lock").await?;
+            let release = async {
+                let next = wait_for_blocked_query(pool, first, "content.admission:").await?;
+                assert_ne!(publisher, next);
+                gate.rollback().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(admit("next-sibling"), release)?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let first = async {
+            if let Some(page) = page {
+                let result =
+                    admit_web_capture_materialization_with_failpoint(pool, &page, None).await?;
+                assert_eq!(
+                    matches!(result, AdmissionOutcome::Replayed(_)),
+                    matches!(sibling, Sibling::WebReplay),
+                );
+            } else {
+                admit("first-sibling").await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(first, write, traffic)?;
+        let inserts: i64 =
+            sqlx::query_scalar("select last_value from block_inserts").fetch_one(pool).await?;
+        assert_eq!(inserts, 1);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result?
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn chunk_writer_yields_to_an_intent_waiting_on_its_document() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let pool = &fixture.state.persistence.postgres;
+        let (owner, document_id) = admit_chunk_writer(&fixture).await?;
+        let chunk = chunk_projection(
+            owner.workspace_id,
+            owner.library_id,
+            document_id,
+            owner.revision_id,
+            Uuid::now_v7(),
+            "same-document",
+        );
+        install_preparation_gate(pool).await?;
+        let (gate, blocker) = block_preparation_insert(pool).await?;
+        let release = async {
+            let writer =
+                wait_for_blocked_query(pool, blocker, "insert into knowledge_chunk").await?;
+            wait_for_blocked_query(pool, writer, "from content_document").await?;
+            gate.rollback().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let intent = async {
+            wait_for_blocked_query(pool, blocker, "insert into knowledge_chunk").await?;
+            let mut payload = crate::atomic_admission::content_request(&fixture, "same-document");
+            payload.target = ContentAdmissionTarget::Existing { document_id };
+            crate::atomic_admission::admit_replacement_intent(&fixture, &payload, "deny").await
+        };
+        let write = async {
+            Ok::<_, anyhow::Error>(
+                content_chunk_repository::replace_chunks_with_projection_fenced(
+                    pool,
+                    owner,
+                    std::slice::from_ref(&chunk),
+                )
+                .await?,
+            )
+        };
+        let (result, intent, ()) = tokio::try_join!(write, intent, release)?;
+        let IngestAttemptMutationOutcome::Applied(rows) = result else {
+            anyhow::bail!("intent is not a cancellation");
+        };
+        let active: Uuid = sqlx::query_scalar(
+            "select visibility_intent_id from content_document_head where document_id = $1",
+        )
+        .bind(document_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(active, intent);
+        assert_chunk_pair(pool, owner.revision_id, rows[0].id, &chunk).await
+    })
+    .await;
+    fixture.cleanup().await?;
+    result?
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn archived_library_keeps_previous_structure_after_contested_revision_write() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let pool = &fixture.state.persistence.postgres;
+        let store = PgDocumentStore { pool: pool.clone() };
+        let (owner, document) = admit_chunk_writer(&fixture).await?;
+        let artifact = |marker| {
+            structured_artifact(
+                owner.workspace_id,
+                owner.library_id,
+                document,
+                owner.revision_id,
+                marker,
+            )
+        };
+        let (original, old_block) = artifact("prepared");
+        store
+            .replace_structured_revision_artifact(&original, std::slice::from_ref(&old_block))
+            .await?;
+        let (metadata, block) = artifact("preparing");
+        install_preparation_gate(pool).await?;
+        let (gate, blocker) = block_preparation_insert(pool).await?;
+        let mut revision = pool.begin().await?;
+        let pid = sqlx::query_scalar(
+            "select pg_backend_pid() from knowledge_revision where revision_id = $1 for update",
+        )
+        .bind(owner.revision_id)
+        .fetch_one(&mut *revision)
+        .await?;
+        let archive = async {
+            wait_for_blocked_query(pool, pid, "from knowledge_revision").await?;
+            sqlx::query("select id from ingest_attempt where id = $1 for update nowait")
+                .bind(owner.attempt_id)
+                .fetch_one(&mut *revision)
+                .await?;
+            revision.rollback().await?;
+            wait_for_blocked_query(pool, blocker, "INSERT INTO knowledge_structured_block").await?;
+            catalog_repository::archive_library(pool, owner.library_id)
+                .await?
+                .context("archive")?;
+            gate.rollback().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let write = store.replace_structured_revision_artifact_fenced(
+            owner,
+            &metadata,
+            std::slice::from_ref(&block),
+        );
+        let (result, ()) = tokio::try_join!(write, archive)?;
+        assert!(matches!(result, IngestAttemptMutationOutcome::AuthorityLost));
+        let (profile, id) = sqlx::query_as::<_, (String, Uuid)>(
+            "select normalization_profile, block_id from knowledge_structured_revision
+             join knowledge_structured_block using (revision_id)
+             where revision_id = $1 and preparation_state = 'prepared'",
+        )
+        .bind(owner.revision_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!((profile, id), (original.normalization_profile, old_block.block_id));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result?
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn slow_chunk_insert_allows_sibling_admission_and_yields_to_cancellation() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(30), check_chunk_publication(&fixture))
+            .await;
+    fixture.cleanup().await?;
+    result?
+}
+
+async fn check_chunk_publication(fixture: &ContentLifecycleFixture) -> Result<()> {
+    let pool = &fixture.state.persistence.postgres;
+    let (owner, document) = admit_chunk_writer(fixture).await?;
+    let IngestRevisionWriteAuthority {
+        workspace_id,
+        library_id: library,
+        revision_id: revision,
+        attempt_id,
+    } = owner;
+    let projection = |marker| {
+        chunk_projection(workspace_id, library, document, revision, Uuid::now_v7(), marker)
+    };
+    let sibling = PendingReplacement::create(fixture, "sibling".into()).await?;
+    install_preparation_gate(pool).await?;
+    let replace = content_chunk_repository::replace_chunks_with_projection_fenced;
+    let previous = [projection("previous")];
+    let (mut gate, mut blocker) = block_preparation_insert(pool).await?;
+    let admissions = async {
+        wait_for_blocked_query(pool, blocker, "insert into knowledge_chunk").await?;
+        assert_eq!(sibling.send().await?.status(), axum::http::StatusCode::ACCEPTED);
+        let deletion =
+            sqlx::query("select id from catalog_library where id = $1 for update nowait")
+                .bind(library)
+                .fetch_one(pool)
+                .await;
+        assert!(
+            matches!(deletion, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03"))
+        );
+        // Force four distinct promotion conflicts without changing the lease.
+        for _ in 0..4 {
+            let mut parent = pool.begin().await?;
+            let pid = sqlx::query_scalar(
+                "select pg_backend_pid() from catalog_library where id = $1 for no key update",
+            )
+            .bind(library)
+            .fetch_one(&mut *parent)
+            .await?;
+            gate.rollback().await?;
+            wait_for_blocked_query(pool, pid, "from catalog_library").await?;
+            (gate, blocker) = block_preparation_insert(pool).await?;
+            parent.commit().await?;
+            wait_for_blocked_query(pool, blocker, "insert into knowledge_chunk").await?;
+        }
+        let version = catalog_repository::get_library_source_truth_version(pool, library).await?;
+        gate.rollback().await?;
+        Ok::<_, anyhow::Error>(version)
+    };
+    let write = async { Ok::<_, anyhow::Error>(replace(pool, owner, &previous).await?) };
+    let (outcome, version) = tokio::try_join!(write, admissions)?;
+    let IngestAttemptMutationOutcome::Applied(rows) = outcome else {
+        anyhow::bail!("lost the active lease during sibling admission");
+    };
+    assert!(catalog_repository::get_library_source_truth_version(pool, library).await? > version);
+    assert_chunk_pair(pool, revision, rows[0].id, &previous[0]).await?;
+
+    let (gate, blocker) = block_preparation_insert(pool).await?;
+    let cancel = async {
+        wait_for_blocked_query(pool, blocker, "insert into knowledge_chunk").await?;
+        let mut parent = pool.begin().await?;
+        let (pid, version) = sqlx::query_as::<_, (i32, i64)>(
+            "select pg_backend_pid(), source_truth_version from catalog_library
+             where id = $1 for no key update",
+        )
+        .bind(library)
+        .fetch_one(&mut *parent)
+        .await?;
+        gate.rollback().await?;
+        wait_for_blocked_query(pool, pid, "from catalog_library").await?;
+        sqlx::query("set local lock_timeout = '1s'").execute(&mut *parent).await?;
+        let canceled = sqlx::query(
+            "update ingest_attempt set attempt_state = 'canceled', finished_at = now()
+             where id = $1 and attempt_state = 'leased'",
+        )
+        .bind(attempt_id)
+        .execute(&mut *parent)
+        .await?;
+        assert_eq!(canceled.rows_affected(), 1);
+        parent.commit().await?;
+        Ok::<_, anyhow::Error>(version)
+    };
+    let replacement = [projection("canceled")];
+    let write = async { Ok::<_, anyhow::Error>(replace(pool, owner, &replacement).await?) };
+    let (outcome, version) = tokio::try_join!(write, cancel)?;
+    assert!(matches!(outcome, IngestAttemptMutationOutcome::AuthorityLost));
+    assert_eq!(catalog_repository::get_library_source_truth_version(pool, library).await?, version);
+    assert_chunk_pair(pool, revision, rows[0].id, &previous[0]).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn late_projection_failure_rolls_back_every_chunk_batch_and_the_version() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let pool = &fixture.state.persistence.postgres;
+        let (owner, document) = admit_chunk_writer(&fixture).await?;
+        let library = owner.library_id;
+        let revision = owner.revision_id;
+        let original = chunk_projection(
+            owner.workspace_id, library, document, revision, Uuid::now_v7(), "original",
+        );
+        let replace = content_chunk_repository::replace_chunks_with_projection_fenced;
+        let IngestAttemptMutationOutcome::Applied(rows) =
+            replace(pool, owner, std::slice::from_ref(&original)).await?
+        else {
+            anyhow::bail!("active writer lost its lease");
+        };
+        let version = catalog_repository::get_library_source_truth_version(pool, library).await?;
+        // Cross the bind limit for both tables, then fail only the last projection batch.
+        let chunks: Vec<_> = (0..6_554)
+            .map(|chunk_index| content_chunk_repository::NewContentChunkProjection {
+                chunk_index,
+                ..original.clone()
+            })
+            .collect();
+        sqlx::query("alter table knowledge_chunk add constraint reject_last check (chunk_index < 6553)")
+            .execute(pool)
+            .await?;
+        let error = replace(pool, owner, &chunks).await.expect_err("last batch must fail");
+        assert_eq!(error.as_database_error().and_then(|e| e.constraint()), Some("reject_last"));
+        assert_eq!(catalog_repository::get_library_source_truth_version(pool, library).await?, version);
+        assert_chunk_pair(pool, revision, rows[0].id, &original).await?;
+
+        sqlx::query("alter table knowledge_chunk drop constraint reject_last").execute(pool).await?;
+        let IngestAttemptMutationOutcome::Applied(rows) = replace(pool, owner, &chunks).await? else {
+            anyhow::bail!("rollback invalidated a live attempt");
+        };
+        let ids = sqlx::query_scalar::<_, Uuid>(
+            "select c.id from content_chunk c join knowledge_chunk k
+               on k.chunk_id = c.id and k.chunk_index = c.chunk_index and k.revision_id = c.revision_id
+             where c.revision_id = $1 order by c.chunk_index",
+        )
+        .bind(revision)
+        .fetch_all(pool)
+        .await?;
+        assert_eq!(ids.len(), chunks.len());
+        assert!(ids.iter().copied().eq(rows.iter().map(|row| row.id)));
+        assert!(catalog_repository::get_library_source_truth_version(pool, library).await? > version);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn archive_during_chunk_insert_prevents_publication() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let pool = &fixture.state.persistence.postgres;
+        let (owner, document) = admit_chunk_writer(&fixture).await?;
+        let library = owner.library_id;
+        let revision = owner.revision_id;
+        let projection = |marker| {
+            chunk_projection(
+                owner.workspace_id,
+                library,
+                document,
+                revision,
+                Uuid::now_v7(),
+                marker,
+            )
+        };
+        let replace = content_chunk_repository::replace_chunks_with_projection_fenced;
+        let original = [projection("original")];
+        let IngestAttemptMutationOutcome::Applied(rows) = replace(pool, owner, &original).await?
+        else {
+            anyhow::bail!("active writer lost its lease");
+        };
+        let wrong_revision = IngestRevisionWriteAuthority { revision_id: Uuid::now_v7(), ..owner };
+        assert!(matches!(
+            replace(pool, wrong_revision, &[]).await?,
+            IngestAttemptMutationOutcome::AuthorityLost
+        ));
+        install_preparation_gate(pool).await?;
+        let (gate, blocker) = block_preparation_insert(pool).await?;
+        let archive = async {
+            wait_for_blocked_query(pool, blocker, "insert into knowledge_chunk").await?;
+            catalog_repository::archive_library(pool, library).await?.context("archive library")?;
+            let version =
+                catalog_repository::get_library_source_truth_version(pool, library).await?;
+            gate.rollback().await?;
+            Ok::<_, anyhow::Error>(version)
+        };
+        let stale = [projection("stale")];
+        let write = async { Ok::<_, anyhow::Error>(replace(pool, owner, &stale).await?) };
+        let (outcome, version) = tokio::try_join!(write, archive)?;
+        assert!(matches!(outcome, IngestAttemptMutationOutcome::AuthorityLost));
+        assert_eq!(
+            catalog_repository::get_library_source_truth_version(pool, library).await?,
+            version
+        );
+        assert_chunk_pair(pool, revision, rows[0].id, &original[0]).await?;
+        assert_eq!(
+            catalog_repository::delete_library(pool, library).await?,
+            catalog_repository::CatalogLibraryDeleteOutcome::Deleted
+        );
+        assert!(matches!(
+            replace(pool, owner, &stale).await?,
+            IngestAttemptMutationOutcome::AuthorityLost
+        ));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result?
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn chunk_writer_releases_job_before_waiting_for_deleting_document() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let state = &fixture.state;
+        let pool = &state.persistence.postgres;
+        let (owner, document) = admit_chunk_writer(&fixture).await?;
+        let mut head = pool.begin().await?;
+        let pid = sqlx::query_scalar(
+            "select pg_backend_pid() from content_document_head where document_id = $1 for update",
+        )
+        .bind(document)
+        .fetch_one(&mut *head)
+        .await?;
+        let delete = async {
+            state.application_services.content.delete_document(state, document).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let write = async {
+            // Deletion holds the document and will need the job after the head.
+            let deleting = wait_for_blocked_query(pool, pid, "from content_document_head").await?;
+            let release = async {
+                wait_for_blocked_query(pool, deleting, "from content_document").await?;
+                head.rollback().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let replace = async {
+                let chunk = chunk_projection(
+                    owner.workspace_id,
+                    owner.library_id,
+                    document,
+                    owner.revision_id,
+                    Uuid::now_v7(),
+                    "stale",
+                );
+                let outcome = content_chunk_repository::replace_chunks_with_projection_fenced(
+                    pool,
+                    owner,
+                    &[chunk],
+                )
+                .await?;
+                assert!(matches!(outcome, IngestAttemptMutationOutcome::AuthorityLost));
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(release, replace)?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(delete, write)?;
+        let counts = sqlx::query_as::<_, (i64, i64)>(
+            "select (select count(*) from content_chunk where revision_id = $1),
+                    (select count(*) from knowledge_chunk where revision_id = $1)",
+        )
+        .bind(owner.revision_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(counts, (0, 0));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result?
+}
+
+/// Runs the production attempt finalizer, including the lifecycle event that
+/// makes it lock the parent library row before the child job row. This mirrors
+/// the worker success path instead of writing attempt state by hand.
+async fn finalize_leased_attempt_success(
+    pool: &PgPool,
+    owner: IngestRevisionWriteAuthority,
+) -> Result<Option<ingest_repository::IngestAttemptRow>> {
+    let attempt = ingest_repository::get_ingest_attempt_by_id(pool, owner.attempt_id)
+        .await?
+        .context("finalizer attempt missing")?;
+    let job = ingest_repository::get_ingest_job_by_id(pool, attempt.job_id)
+        .await?
+        .context("finalizer job missing")?;
+    let event = WebhookEvent {
+        event_type: "revision.ready".to_string(),
+        event_id: revision_ready_event_id(owner.revision_id),
+        occurred_at: Utc::now(),
+        workspace_id: owner.workspace_id,
+        library_id: owner.library_id,
+        payload_json: serde_json::json!({
+            "document_id": job.knowledge_document_id,
+            "revision_id": owner.revision_id,
+            "library_id": owner.library_id,
+        }),
+    };
+    let attempt_input = ingest_repository::UpdateIngestAttempt {
+        worker_principal_id: attempt.worker_principal_id,
+        lease_token: attempt.lease_token.clone(),
+        knowledge_generation_id: attempt.knowledge_generation_id,
+        attempt_state: "succeeded".to_string(),
+        current_stage: attempt.current_stage.clone(),
+        heartbeat_at: Some(Utc::now()),
+        finished_at: Some(Utc::now()),
+        failure_class: None,
+        failure_code: None,
+        failure_message: None,
+        progress_percent: 100,
+        retryable: false,
+    };
+    let job_input = ingest_repository::UpdateIngestJob {
+        mutation_id: job.mutation_id,
+        connector_id: job.connector_id,
+        async_operation_id: job.async_operation_id,
+        knowledge_document_id: job.knowledge_document_id,
+        knowledge_revision_id: job.knowledge_revision_id,
+        job_kind: job.job_kind.clone(),
+        queue_state: "completed".to_string(),
+        priority: job.priority,
+        dedupe_key: job.dedupe_key.clone(),
+        available_at: job.available_at,
+        completed_at: Some(Utc::now()),
+    };
+    ingest_repository::finalize_leased_ingest_attempt_and_update_job(
+        pool,
+        owner.attempt_id,
+        &attempt_input,
+        &job_input,
+        Some(&event),
+    )
+    .await
+    .context("finalize leased attempt")
+}
+
+/// The finalizer takes the parent library row and then waits for the child job
+/// row while chunk replacement is paused inside its insert. The replacement's
+/// late publication lock must conflict without waiting, roll back, recheck the
+/// lease, and leave the published chunk in both projections untouched.
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn finalization_waiting_on_child_job_rolls_back_paused_chunk_replacement() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let pool = &fixture.state.persistence.postgres;
+        let (owner, document) = admit_chunk_writer(&fixture).await?;
+        let library = owner.library_id;
+        let revision = owner.revision_id;
+        let published = chunk_projection(
+            owner.workspace_id,
+            library,
+            document,
+            revision,
+            Uuid::now_v7(),
+            "published",
+        );
+        let replacement = chunk_projection(
+            owner.workspace_id,
+            library,
+            document,
+            revision,
+            Uuid::now_v7(),
+            "replacement",
+        );
+        let replace = content_chunk_repository::replace_chunks_with_projection_fenced;
+        let IngestAttemptMutationOutcome::Applied(published_rows) =
+            replace(pool, owner, std::slice::from_ref(&published)).await?
+        else {
+            anyhow::bail!("the seeded writer lost its lease before the interleaving");
+        };
+
+        install_preparation_gate(pool).await?;
+        let (gate, gate_pid) = block_preparation_insert(pool).await?;
+
+        let replacement_future = replace(pool, owner, std::slice::from_ref(&replacement));
+        let finalizer_future = async {
+            // Start the finalizer only once the replacement holds its child
+            // locks inside the paused insert.
+            wait_for_blocked_query(pool, gate_pid, "insert into knowledge_chunk").await?;
+            finalize_leased_attempt_success(pool, owner).await
+        };
+        let driver_future = async {
+            let replacement_pid =
+                wait_for_blocked_query(pool, gate_pid, "insert into knowledge_chunk").await?;
+            // The finalizer locks the parent before this statement, so a block
+            // on the child job row proves it already holds the parent lock.
+            let finalizer_pid =
+                wait_for_blocked_query(pool, replacement_pid, "for update of job").await?;
+            // An admission behind the finalizer cannot keep the publication
+            // turn: that would close a cycle through the blocked child job.
+            let request = crate::atomic_admission::content_request(&fixture, "during-finalization");
+            let admit = async {
+                admit_content_with_failpoint(pool, &request, None).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let release = async {
+                wait_for_blocked_query(pool, finalizer_pid, "from catalog_library").await?;
+                gate.rollback().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(admit, release)?;
+            Ok::<_, anyhow::Error>((replacement_pid, finalizer_pid))
+        };
+
+        let (replacement_outcome, finalizer_outcome, observed) =
+            tokio::join!(replacement_future, finalizer_future, driver_future);
+        let (replacement_pid, finalizer_pid) = observed?;
+        assert!(replacement_pid > 0 && finalizer_pid > 0);
+
+        assert!(
+            matches!(replacement_outcome?, IngestAttemptMutationOutcome::AuthorityLost),
+            "the late publication conflict must roll the replacement back instead of waiting"
+        );
+        let finalized = finalizer_outcome?.context("finalizer did not finalize the attempt")?;
+        assert_eq!(finalized.attempt_state, "succeeded");
+        assert_eq!(finalized.id, owner.attempt_id);
+
+        // The rollback restored the originally published chunk in both tables.
+        assert_chunk_pair(pool, revision, published_rows[0].id, &published).await?;
+        let projection_count = sqlx::query_scalar::<_, i64>(
+            "select count(*)::bigint from knowledge_chunk where revision_id = $1",
+        )
+        .bind(revision)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(projection_count, 1, "the replacement must not survive its rollback");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result?
+}
+
+/// Failure publication must revalidate the attempt lease after it waits for the
+/// job lock. A concurrent cancel in that window is an authority loss: the
+/// failure must not rewrite revision readiness or the queue surfaces.
+#[tokio::test]
+#[ignore = "requires isolated postgres with required extensions"]
+async fn failure_publication_loses_authority_after_a_late_attempt_cancellation() -> Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let pool = &fixture.state.persistence.postgres;
+        let (owner, bundle) = admit_chunk_writer_bundle(&fixture).await?;
+        let job = bundle.job.as_ref().context("admitted job")?.id;
+        let mutation_id = bundle.mutation.id;
+        let mutation_item_id = bundle.item.as_ref().context("admitted item")?.id;
+        let revision_id = owner.revision_id;
+
+        let readiness_before = sqlx::query_as::<_, (String, String, String)>(
+            "select text_state::text, vector_state::text, graph_state::text
+             from knowledge_revision where revision_id = $1",
+        )
+        .bind(revision_id)
+        .fetch_one(pool)
+        .await?;
+
+        // Hold the child job row so failure publication blocks after it has
+        // locked the parent library row.
+        let mut gate = pool.begin().await?;
+        let gate_pid = sqlx::query_scalar::<_, i32>(
+            "select pg_backend_pid() from ingest_job where id = $1 for update",
+        )
+        .bind(job)
+        .fetch_one(&mut *gate)
+        .await?;
+
+        let failure_input = ingest_repository::FailContentIngestAttempt {
+            workspace_id: owner.workspace_id,
+            library_id: owner.library_id,
+            document_id: bundle.document.id,
+            revision_id,
+            mutation_id,
+            mutation_item_id,
+            attempt_id: owner.attempt_id,
+            current_stage: None,
+            failure_class: Some("provider".to_string()),
+            failure_code: Some("temporary".to_string()),
+            failure_disposition: None,
+            failure_message: Some("temporary provider failure".to_string()),
+            retryable: true,
+            operational_defer: None,
+            delete_vectors: false,
+            failed_at: Utc::now(),
+        };
+        let publish_future = ingest_repository::fail_content_ingest_attempt(pool, &failure_input);
+        let cancel_future = async {
+            wait_for_blocked_query(pool, gate_pid, "for update of job").await?;
+            // Commit the cancel and the released job lock together so failure
+            // publication cannot revalidate the lease before the cancel lands.
+            let canceled = sqlx::query(
+                "update ingest_attempt
+                 set attempt_state = 'canceled', finished_at = now()
+                 where id = $1 and attempt_state = 'leased'",
+            )
+            .bind(owner.attempt_id)
+            .execute(&mut *gate)
+            .await?;
+            assert_eq!(canceled.rows_affected(), 1);
+            gate.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+
+        let (outcome, ()) = tokio::try_join!(publish_future, cancel_future)?;
+        let ingest_repository::FailContentIngestAttemptOutcome::AuthorityLost {
+            source_truth_version,
+        } = outcome
+        else {
+            anyhow::bail!("failure publication kept authority after the attempt was canceled");
+        };
+        assert_eq!(
+            source_truth_version,
+            catalog_repository::get_library_source_truth_version(pool, owner.library_id).await?,
+            "the lost authority must report the version it observed and change nothing"
+        );
+
+        let readiness_after = sqlx::query_as::<_, (String, String, String)>(
+            "select text_state::text, vector_state::text, graph_state::text
+             from knowledge_revision where revision_id = $1",
+        )
+        .bind(revision_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(readiness_after, readiness_before);
+        let job_state = sqlx::query_scalar::<_, String>(
+            "select queue_state::text from ingest_job where id = $1",
+        )
+        .bind(job)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(job_state, "leased");
+        let item_state = sqlx::query_scalar::<_, String>(
+            "select item_state::text from content_mutation_item where id = $1",
+        )
+        .bind(mutation_item_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(item_state, "pending");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result?
+}
+
 #[tokio::test]
 #[ignore = "requires local postgres service"]
 async fn stale_attempt_cannot_replace_any_persisted_preparation_artifact() -> Result<()> {
@@ -955,6 +2009,9 @@ async fn stale_attempt_cannot_replace_any_persisted_preparation_artifact() -> Re
             structured_artifact(workspace.id, library.id, document.id, revision.id, "current");
         current_metadata.preparation_state = "preparing".to_string();
         current_block.block_kind = "source_unit".to_string();
+        current_block.text =
+            "[unit_id=u-7 | occurred_at=2026-04-28T14:32:00.000999999+05:30 | role=user] current structured evidence".to_string();
+        current_block.normalized_text = current_block.text.to_lowercase();
         for negative_metadata in [
             {
                 let mut metadata = current_metadata.clone();
@@ -1048,7 +2105,7 @@ async fn stale_attempt_cannot_replace_any_persisted_preparation_artifact() -> Re
         .fetch_one(&pool)
         .await?;
         assert_eq!(persisted_block.0, current_block.block_id);
-        assert_eq!(persisted_block.1, "current structured evidence");
+        assert_eq!(persisted_block.1, current_block.text);
 
         let mut current_chunk = chunk_projection(
             workspace.id,
@@ -1145,18 +2202,14 @@ async fn stale_attempt_cannot_replace_any_persisted_preparation_artifact() -> Re
         assert!(store.get_chunk(current_chunk_id).await?.is_none());
         assert!(store.list_chunks_by_ids(&[current_chunk_id]).await?.is_empty());
         assert!(store.list_chunk_support_references_by_revision(revision.id).await?.is_empty());
-        assert!(
-            store
-                .list_head_source_unit_blocks_by_revision(revision.id, 1, None, None, false)
-                .await?
-                .is_empty()
-        );
-        assert!(
-            store
-                .list_tail_source_unit_blocks_by_revision(revision.id, 1, None, None, false)
-                .await?
-                .is_empty()
-        );
+        for direction in [SourceSliceDirection::Head, SourceSliceDirection::Tail] {
+            assert!(
+                store
+                    .list_source_unit_blocks_by_revision(revision.id, direction, 1, None, None, false)
+                    .await?
+                    .is_empty()
+            );
+        }
         assert!(
             store
                 .search_code_pattern_chunks_by_terms(library.id, &[document.id], &code_terms, 1,)
@@ -1335,7 +2388,14 @@ async fn stale_attempt_cannot_replace_any_persisted_preparation_artifact() -> Re
         matching_pool.close().await;
         assert_eq!(
             store
-                .list_head_source_unit_blocks_by_revision(revision.id, 1, None, None, false)
+                .list_source_unit_blocks_by_revision(
+                    revision.id,
+                    SourceSliceDirection::Head,
+                    1,
+                    Some("2026-04-28T09:02:00.000999999Z".parse()?),
+                    Some("2026-04-28T09:02:00.001Z".parse()?),
+                    false,
+                )
                 .await?
                 .len(),
             1
@@ -1409,8 +2469,9 @@ async fn inline_record_jsonl_append_reaches_prepared_through_the_preparation_fen
 
     let result = async {
         let transcript = concat!(
-            "{\"id\":\"msg-1\",\"recordedAt\":\"2026-04-28T09:00:00Z\",\"speaker\":{\"role\":\"user\",\"label\":\"User One\"},\"text\":\"How do I configure search?\"}\n",
-            "{\"id\":\"msg-2\",\"recordedAt\":\"2026-04-28T09:01:00Z\",\"speaker\":{\"role\":\"assistant\",\"label\":\"Assistant\"},\"text\":\"Use the library settings page.\"}\n",
+            "{\"id\":\"msg-1\",\"recordedAt\":\"2026-04-28T09:00:00Z\",\"speaker\":{\"role\":\"user\",\"label\":\"User One\"},\"text\":\"How do I configure search in 2.4?\"}\n",
+            "{\"id\":\"undated\",\"text\":\"An example: occurred_at=2026-04-28T09:01:00+00:00\"}\n",
+            "{\"id\":\"msg-2\",\"recordedAt\":\"2026-04-28T14:32:00+05:30\",\"speaker\":{\"role\":\"assistant\",\"label\":\"Assistant\"},\"text\":\"Use the library settings page.\"}\n",
         );
         let document = fixture
             .state
@@ -1497,7 +2558,7 @@ async fn inline_record_jsonl_append_reaches_prepared_through_the_preparation_fen
             .await
             .context("failed to promote the transcript base head")?;
 
-        let appended_record = "{\"id\":\"msg-3\",\"recordedAt\":\"2026-04-28T09:02:00Z\",\"speaker\":{\"role\":\"user\",\"label\":\"User One\"},\"text\":\"Show me the ingestion status.\"}";
+        let appended_record = r#"{"id":"msg-3","events":[0,1,2,3,4,5,6,7,{"recordedAt":1777366920001,"stage":"published;indexed"}],"speaker":{"role":"user","label":"User One"},"text":"Show me the ingestion status."}"#;
         // This fixture configures no EmbedChunk binding, so the append's
         // post-preparation embed stage fails after the fence has already
         // committed. IRG-175 is about the fence, so the assertion is on the
@@ -1555,11 +2616,45 @@ async fn inline_record_jsonl_append_reaches_prepared_through_the_preparation_fen
         );
         assert_eq!(appended_revision.text_state, "text_readable");
 
+        let chunks = fixture.state.document_store.list_chunks_by_revision(appended_revision_id).await?;
+        let events = chunks.iter().filter(|chunk| chunk.chunk_kind.as_deref() == Some("source_unit"))
+            .map(|chunk| (chunk.occurred_at, chunk.occurred_until))
+            .collect::<Vec<_>>();
+        let [first, second, third] =
+            ["2026-04-28T09:00:00Z", "2026-04-28T09:02:00Z", "2026-04-28T09:02:00.001Z"]
+                .map(|value| value.parse::<chrono::DateTime<Utc>>().unwrap());
+        assert_eq!(events, [Some(first), None, Some(second), Some(third)].map(|at| (at, at)));
+        assert!(chunks.iter().any(|chunk| {
+            chunk.occurred_at == Some(third)
+                && chunk.content_text.contains("events.8.stage=published;indexed")
+        }));
+
+        let store = &fixture.state.document_store;
+        use SourceSliceDirection::{All, Head, Tail};
+        for (direction, limit, start, end, releases, ids) in [
+            (Head, 1, Some(third), None, false, &["msg-3"][..]),
+            (Tail, 1, Some(first), Some(second), false, &["msg-1"]),
+            (All, 4, Some(second), Some(third), false, &["msg-2"]),
+            (Tail, 2, Some(first), None, false, &["msg-2", "msg-3"]),
+            (Head, 2, None, None, false, &["msg-1", "undated"]),
+            (Tail, 1, None, None, true, &["msg-1"]),
+            (All, 4, Some(second), Some(second), false, &[]),
+        ] {
+            let blocks = store.list_source_unit_blocks_by_revision(
+                appended_revision_id, direction, limit, start, end, releases,
+            ).await?;
+            assert_eq!(blocks.len(), ids.len(), "{direction:?} {start:?}..{end:?}");
+            for (block, id) in blocks.iter().zip(ids) {
+                assert!(block.text.contains(id), "{direction:?} {start:?}..{end:?} expected {id}");
+            }
+        }
+
         let normalized_text = appended_revision
             .normalized_text
             .clone()
             .context("a finalized append must store the normalized text")?;
         let canonical_checksum = hex::encode(Sha256::digest(normalized_text.as_bytes()));
+        assert!(normalized_text.contains("events.8.recordedAt=1777366920001"));
         assert_eq!(
             appended_revision.text_checksum.as_deref(),
             Some(canonical_checksum.as_str()),

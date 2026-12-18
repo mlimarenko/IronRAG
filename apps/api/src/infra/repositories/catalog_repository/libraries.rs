@@ -166,6 +166,16 @@ pub async fn touch_library_source_truth_version(
     touch_library_source_truth_version_with_executor(postgres, library_id).await
 }
 
+macro_rules! advance_source_truth_version {
+    () => {
+        "source_truth_version = greatest(
+             coalesce(source_truth_version, 0) + 1,
+             (extract(epoch from clock_timestamp()) * 1000000)::bigint
+         )"
+    };
+}
+pub(crate) use advance_source_truth_version;
+
 /// Advances the source generation inside an existing content transaction.
 /// Cache identities and the content mutation commit therefore become visible
 /// atomically across API replicas.
@@ -176,15 +186,11 @@ pub async fn touch_library_source_truth_version_with_executor<'e, E>(
 where
     E: sqlx::Executor<'e, Database = Postgres>,
 {
-    sqlx::query_scalar::<_, i64>(
-        "update catalog_library
-         set source_truth_version = greatest(
-                coalesce(source_truth_version, 0) + 1,
-                (extract(epoch from clock_timestamp()) * 1000000)::bigint
-             )
-         where id = $1
-         returning source_truth_version",
-    )
+    sqlx::query_scalar::<_, i64>(concat!(
+        "update catalog_library set ",
+        advance_source_truth_version!(),
+        " where id = $1 returning source_truth_version"
+    ))
     .bind(library_id)
     .fetch_one(executor)
     .await
@@ -195,13 +201,23 @@ pub async fn get_library_source_truth_version(
     postgres: &PgPool,
     library_id: Uuid,
 ) -> Result<i64, sqlx::Error> {
+    find_library_source_truth_version(postgres, library_id).await?.ok_or(sqlx::Error::RowNotFound)
+}
+
+pub async fn find_library_source_truth_version<'e, E>(
+    executor: E,
+    library_id: Uuid,
+) -> Result<Option<i64>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     sqlx::query_scalar::<_, i64>(
         "select coalesce(source_truth_version, 1) from catalog_library where id = $1",
     )
     .bind(library_id)
-    .fetch_one(postgres)
+    .fetch_optional(executor)
     .await
-    .map(|version| version.max(1))
+    .map(|version| version.map(|v| v.max(1)))
 }
 
 /// Inputs for [`update_library`].
@@ -220,22 +236,19 @@ pub async fn update_library(
     postgres: &PgPool,
     library: CatalogLibraryUpdate<'_>,
 ) -> Result<Option<CatalogLibraryRow>, sqlx::Error> {
-    sqlx::query_as::<_, CatalogLibraryRow>(
+    sqlx::query_as::<_, CatalogLibraryRow>(concat!(
         "update catalog_library
          set slug = $2,
              display_name = $3,
              description = $4,
              extraction_prompt = $5,
              lifecycle_state = $6::catalog_library_lifecycle_state,
-             include_document_hint_in_mcp_answers = $7,
-             source_truth_version = greatest(
-                coalesce(source_truth_version, 0) + 1,
-                (extract(epoch from clock_timestamp()) * 1000000)::bigint
-             ),
-             updated_at = now()
+             include_document_hint_in_mcp_answers = $7, ",
+        advance_source_truth_version!(),
+        ", updated_at = now()
          where id = $1
-         returning id, workspace_id, slug, display_name, description, extraction_prompt, web_ingest_policy, recognition_policy, retrieval_config, lifecycle_state::text as lifecycle_state, include_document_hint_in_mcp_answers, chunking_template, created_at, updated_at",
-    )
+         returning id, workspace_id, slug, display_name, description, extraction_prompt, web_ingest_policy, recognition_policy, retrieval_config, lifecycle_state::text as lifecycle_state, include_document_hint_in_mcp_answers, chunking_template, created_at, updated_at"
+    ))
     .bind(library.library_id)
     .bind(library.slug)
     .bind(library.display_name)
@@ -288,17 +301,14 @@ pub async fn update_library_retrieval_config(
     library_id: Uuid,
     retrieval_config: Value,
 ) -> Result<Option<CatalogLibraryRow>, sqlx::Error> {
-    sqlx::query_as::<_, CatalogLibraryRow>(
+    sqlx::query_as::<_, CatalogLibraryRow>(concat!(
         "update catalog_library
-         set retrieval_config = $2,
-             source_truth_version = greatest(
-                coalesce(source_truth_version, 0) + 1,
-                (extract(epoch from clock_timestamp()) * 1000000)::bigint
-             ),
-             updated_at = now()
+         set retrieval_config = $2, ",
+        advance_source_truth_version!(),
+        ", updated_at = now()
          where id = $1
-         returning id, workspace_id, slug, display_name, description, extraction_prompt, web_ingest_policy, recognition_policy, retrieval_config, lifecycle_state::text as lifecycle_state, include_document_hint_in_mcp_answers, chunking_template, created_at, updated_at",
-    )
+         returning id, workspace_id, slug, display_name, description, extraction_prompt, web_ingest_policy, recognition_policy, retrieval_config, lifecycle_state::text as lifecycle_state, include_document_hint_in_mcp_answers, chunking_template, created_at, updated_at"
+    ))
     .bind(library_id)
     .bind(retrieval_config)
     .fetch_optional(postgres)
@@ -309,17 +319,14 @@ pub async fn archive_library(
     postgres: &PgPool,
     library_id: Uuid,
 ) -> Result<Option<CatalogLibraryRow>, sqlx::Error> {
-    sqlx::query_as::<_, CatalogLibraryRow>(
+    sqlx::query_as::<_, CatalogLibraryRow>(concat!(
         "update catalog_library
-         set lifecycle_state = 'archived',
-             source_truth_version = greatest(
-                coalesce(source_truth_version, 0) + 1,
-                (extract(epoch from clock_timestamp()) * 1000000)::bigint
-             ),
-             updated_at = now()
+         set lifecycle_state = 'archived', ",
+        advance_source_truth_version!(),
+        ", updated_at = now()
          where id = $1
-         returning id, workspace_id, slug, display_name, description, extraction_prompt, web_ingest_policy, recognition_policy, retrieval_config, lifecycle_state::text as lifecycle_state, include_document_hint_in_mcp_answers, chunking_template, created_at, updated_at",
-    )
+         returning id, workspace_id, slug, display_name, description, extraction_prompt, web_ingest_policy, recognition_policy, retrieval_config, lifecycle_state::text as lifecycle_state, include_document_hint_in_mcp_answers, chunking_template, created_at, updated_at"
+    ))
     .bind(library_id)
     .fetch_optional(postgres)
     .await

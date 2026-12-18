@@ -72,6 +72,31 @@ fn transport_config_assignment_answer_rejects_a_ranked_source_without_question_f
 }
 
 #[test]
+fn transport_assignment_does_not_match_an_identifier_cut_by_the_excerpt() {
+    let mut ir = configuration_setup_ir();
+    ir.act = QueryAct::RetrieveValue;
+    ir.target_types = vec![QueryTargetKind::Connection];
+    ir.literal_constraints = vec![literal_constraint("inventory")];
+    let prefix = "endpoint = https://example.org\ntimeout = 30\nservice = inventory";
+    let source = format!("{prefix}worker");
+    let mut chunk = runtime_chunk(Uuid::now_v7(), 0, "settings.cfg", &source);
+    chunk.excerpt =
+        crate::services::query::execution::focused_excerpt_for(&source, &[], prefix.len());
+    assert!(chunk.excerpt.ends_with("inventory..."));
+    let answer = |chunk: &RuntimeMatchedChunk| {
+        build_transport_config_assignment_answer(
+            "Which connection is used by inventory?",
+            &ir,
+            &empty_evidence(),
+            std::slice::from_ref(chunk),
+        )
+    };
+    assert!(answer(&chunk).is_none());
+    chunk.source_text = prefix.into();
+    assert!(answer(&chunk).is_some());
+}
+
+#[test]
 fn transport_config_assignment_answer_abstains_for_compound_port_inventory() {
     let document_id = Uuid::now_v7();
     let chunks = vec![runtime_chunk(

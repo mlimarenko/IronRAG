@@ -11,7 +11,7 @@ export interface ScopePreference {
 
 const SCOPE_STORAGE_PREFIX = 'ironrag.v1.scope.'
 
-function keyFor(principalId: string): string {
+export function scopePreferenceKey(principalId: string): string {
   return `${SCOPE_STORAGE_PREFIX}${principalId}`
 }
 
@@ -22,7 +22,7 @@ function asId(value: unknown): string | undefined {
 export function readScopePreference(principalId: string): ScopePreference {
   if (!principalId) return {}
   try {
-    const raw = localStorage.getItem(keyFor(principalId))
+    const raw = localStorage.getItem(scopePreferenceKey(principalId))
     if (raw === null) return {}
     const parsed: unknown = JSON.parse(raw)
     if (typeof parsed !== 'object' || parsed === null) return {}
@@ -44,10 +44,10 @@ export function writeScopePreference(principalId: string, scope: ScopePreference
   if (!principalId) return
   try {
     if (!scope.workspaceId && !scope.libraryId) {
-      localStorage.removeItem(keyFor(principalId))
+      localStorage.removeItem(scopePreferenceKey(principalId))
       return
     }
-    localStorage.setItem(keyFor(principalId), JSON.stringify(scope))
+    localStorage.setItem(scopePreferenceKey(principalId), JSON.stringify(scope))
   } catch {
     // A full or disabled storage costs the user a remembered selection, not
     // the session.

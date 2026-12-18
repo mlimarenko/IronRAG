@@ -325,14 +325,13 @@
 .shell-footer {
   flex: none;
   min-height: 32px;
-  padding: 4px 12px;
+  padding: 2px 12px;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   border-top: 1px solid var(--border);
-  background: var(--surface-2);
   color: var(--muted);
   font-size: 0.75rem;
   user-select: none;
@@ -353,8 +352,7 @@
   align-items: center;
   gap: 4px;
   min-height: 24px;
-  margin-block: -4px;
-  padding: 2px 4px;
+  padding: 2px 6px;
   border-radius: var(--radius-sm);
   color: inherit;
   text-decoration: none;
@@ -387,13 +385,14 @@
   .shell-footer {
     padding-block: 0;
   }
-  /* The row stays one line high on fine pointers; touch widens the target to
-     the 44px minimum instead of growing it for every input type. */
+  /* The footer stays one compact row on touch too. A 24px target meets WCAG
+     2.2 AA; widening it to 44px here made the whole bar taller than the rest
+     of the shell. */
   .shell-footer__link {
-    min-inline-size: 44px;
-    min-block-size: 44px;
+    min-inline-size: 24px;
+    min-block-size: 24px;
     margin-block: 0;
-    padding: 4px 8px;
+    padding: 2px 8px;
     justify-content: center;
   }
 }

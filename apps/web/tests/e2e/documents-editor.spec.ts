@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { openMockedApp, watchBrowserIssues } from './mock-app'
+import { openMockedApp, waitForRouteData, watchBrowserIssues } from './mock-app'
 
 const id = 'editor-document'
 
@@ -18,23 +18,28 @@ for (const { width, theme, fileName, mimeType, body } of [
     await page.addInitScript((theme) => {
       localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
     }, theme)
-    await openMockedApp(page, `/documents?documentId=${id}`, {
-      authenticated: true,
-      telemetryConsent: 'denied',
-      documents: {
-        document: { id, fileName, mimeType, body: 'Rendered preview' },
-        revisions: [
-          {
-            id: 'source',
-            revisionNumber: 1,
-            mimeType,
-            body,
-            documentHint: 'Old',
-            languageCode: 'en',
+    await waitForRouteData(
+      page,
+      () =>
+        openMockedApp(page, `/documents?documentId=${id}`, {
+          authenticated: true,
+          telemetryConsent: 'denied',
+          documents: {
+            document: { id, fileName, mimeType, body: 'Rendered preview' },
+            revisions: [
+              {
+                id: 'source',
+                revisionNumber: 1,
+                mimeType,
+                body,
+                documentHint: 'Old',
+                languageCode: 'en',
+              },
+            ],
           },
-        ],
-      },
-    })
+        }),
+      (url) => url.pathname === `/v1/content/documents/${id}`,
+    )
     await expect(page.getByRole('heading', { name: fileName })).toBeVisible()
     return page.getByRole('button', { name: 'Edit', exact: true })
   }

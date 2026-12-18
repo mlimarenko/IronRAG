@@ -33,6 +33,29 @@ pub(super) struct EvidenceProbeContext<'a> {
     pub(super) plan_keywords: &'a [String],
 }
 
+pub(super) fn probe_query<'a>(
+    library_id: Uuid,
+    ir: &QueryIR,
+    query: &'a str,
+    limit: usize,
+) -> ChunkLexicalQuery<'a> {
+    let (temporal_start, end) = ir.resolved_event_window().unzip();
+    // The store uses an inclusive microsecond endpoint. Exclude the next period
+    // before applying the per-term hit limit, even for fractional IR bounds.
+    let temporal_end = end
+        .and_then(|at| at.checked_sub_signed(chrono::TimeDelta::nanoseconds(1)))
+        .and_then(|at| chrono::DateTime::from_timestamp_micros(at.timestamp_micros()));
+    ChunkLexicalQuery {
+        library_id,
+        query,
+        query_origin: LexicalQueryOrigin::DerivedProbe,
+        limit,
+        temporal_start,
+        temporal_end,
+        text_search_config: None,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct CompareContextProbeOutcome {
     pub(super) attempted: bool,
@@ -97,6 +120,7 @@ pub(super) async fn augment_technical_focus_context(
             }
         })
         .collect::<Vec<_>>();
+    let added_chunk_count = probe_chunks.len();
     if !probe_chunks.is_empty() {
         let probe_question = missing_terms.join(" ");
         let literal_inventory =
@@ -106,13 +130,13 @@ pub(super) async fn augment_technical_focus_context(
         append_answer_context_section(answer_context, &probe_context);
         append_probe_chunk_references(structured, &probe_chunks);
         append_probe_document_titles(structured, &probe_chunks);
-        append_probe_context_chunks(structured, probe_chunks.clone());
+        append_probe_context_chunks(structured, probe_chunks);
     }
     Ok(TechnicalFocusProbeOutcome {
         attempted: true,
         probe_term_count: probe_terms.len(),
         missing_term_count: missing_terms.len(),
-        added_chunk_count: probe_chunks.len(),
+        added_chunk_count,
         skipped_over_budget,
     })
 }
@@ -176,68 +200,66 @@ pub(super) async fn probe_missing_technical_focus_terms(
     existing_chunk_ids: &HashSet<Uuid>,
 ) -> anyhow::Result<Vec<RuntimeMatchedChunk>> {
     let mut score_by_chunk = HashMap::<Uuid, f32>::new();
-    for term in missing_terms {
-        probe_technical_term_scores(
-            context.state,
-            context.library_id,
-            term,
-            existing_chunk_ids,
-            &mut score_by_chunk,
-        )
-        .await?;
+    let term_futures = missing_terms
+        .iter()
+        .map(|term| fetch_technical_term_candidates(context, term, existing_chunk_ids));
+    let combined_future =
+        fetch_combined_technical_focus_candidates(context, focus_keywords, existing_chunk_ids);
+    let (term_batches, combined_rows) =
+        tokio::try_join!(futures::future::try_join_all(term_futures), combined_future)?;
+    for batch in term_batches {
+        for (chunk_id, score) in batch {
+            record_probe_score(&mut score_by_chunk, chunk_id, score);
+        }
     }
-    probe_combined_technical_focus_scores(
-        context.state,
-        context.library_id,
-        focus_keywords,
-        existing_chunk_ids,
-        &mut score_by_chunk,
-    )
-    .await?;
+    let mut combined_inserted = 0usize;
+    for (chunk_id, score) in combined_rows {
+        if combined_inserted >= TECHNICAL_FOCUS_PROBE_MAX_CHUNKS_PER_TERM {
+            break;
+        }
+        if !score_by_chunk.contains_key(&chunk_id) {
+            score_by_chunk.insert(chunk_id, score);
+            combined_inserted += 1;
+        }
+    }
     map_probe_scores_to_chunks(context, score_by_chunk, TECHNICAL_FOCUS_PROBE_MAX_CHUNKS).await
 }
 
-pub(super) async fn probe_technical_term_scores(
-    state: &AppState,
-    library_id: Uuid,
+async fn fetch_technical_term_candidates(
+    context: &EvidenceProbeContext<'_>,
     term: &str,
     existing_chunk_ids: &HashSet<Uuid>,
-    score_by_chunk: &mut HashMap<Uuid, f32>,
-) -> anyhow::Result<()> {
-    let rows = state
+) -> anyhow::Result<Vec<(Uuid, f32)>> {
+    let rows = context
+        .state
         .search_store
-        .search_chunks(ChunkLexicalQuery {
-            library_id,
-            query: term,
-            query_origin: LexicalQueryOrigin::DerivedProbe,
-            limit: TECHNICAL_FOCUS_PROBE_HIT_LIMIT,
-            temporal_start: None,
-            temporal_end: None,
-            text_search_config: None,
-        })
+        .search_chunks(probe_query(
+            context.library_id,
+            context.ir,
+            term,
+            TECHNICAL_FOCUS_PROBE_HIT_LIMIT,
+        ))
         .await?;
-    for row in rows
+    Ok(rows
         .into_iter()
         .filter(|row| {
             !existing_chunk_ids.contains(&row.chunk_id) && search_row_covers_operand(term, row)
         })
         .take(TECHNICAL_FOCUS_PROBE_MAX_CHUNKS_PER_TERM)
-    {
-        let score = row.score as f32 + (term.chars().count().min(24) as f32 / 24.0);
-        record_probe_score(score_by_chunk, row.chunk_id, score);
-    }
-    Ok(())
+        .map(|row| {
+            let score = row.score as f32 + (term.chars().count().min(24) as f32 / 24.0);
+            (row.chunk_id, score)
+        })
+        .collect())
 }
 
-pub(super) async fn probe_combined_technical_focus_scores(
-    state: &AppState,
-    library_id: Uuid,
+async fn fetch_combined_technical_focus_candidates(
+    context: &EvidenceProbeContext<'_>,
     focus_keywords: &[String],
     existing_chunk_ids: &HashSet<Uuid>,
-    score_by_chunk: &mut HashMap<Uuid, f32>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<(Uuid, f32)>> {
     if focus_keywords.len() < 3 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let focus_query = focus_keywords
         .iter()
@@ -245,31 +267,24 @@ pub(super) async fn probe_combined_technical_focus_scores(
         .cloned()
         .collect::<Vec<_>>()
         .join(" ");
-    let rows = state
+    let rows = context
+        .state
         .search_store
-        .search_chunks(ChunkLexicalQuery {
-            library_id,
-            query: &focus_query,
-            query_origin: LexicalQueryOrigin::DerivedProbe,
-            limit: TECHNICAL_FOCUS_PROBE_HIT_LIMIT,
-            temporal_start: None,
-            temporal_end: None,
-            text_search_config: None,
-        })
+        .search_chunks(probe_query(
+            context.library_id,
+            context.ir,
+            &focus_query,
+            TECHNICAL_FOCUS_PROBE_HIT_LIMIT,
+        ))
         .await?;
-    let accepted = rows
+    Ok(rows
         .into_iter()
         .filter(|row| {
             !existing_chunk_ids.contains(&row.chunk_id)
-                && !score_by_chunk.contains_key(&row.chunk_id)
                 && search_row_covers_technical_focus(row, focus_keywords)
         })
-        .take(TECHNICAL_FOCUS_PROBE_MAX_CHUNKS_PER_TERM)
-        .collect::<Vec<_>>();
-    for row in accepted {
-        score_by_chunk.insert(row.chunk_id, row.score as f32);
-    }
-    Ok(())
+        .map(|row| (row.chunk_id, row.score as f32))
+        .collect())
 }
 
 pub(super) fn render_technical_focus_literal_inventory(
@@ -284,23 +299,29 @@ pub(super) fn render_technical_focus_literal_inventory(
     if focus_keywords.is_empty() {
         return String::new();
     }
-    let mut seen = HashSet::<String>::new();
+    let mut seen_by_source = HashMap::new();
+    let mut remaining = 32;
     let mut lines = Vec::with_capacity(chunks.len().saturating_add(1));
     lines.push("Exact technical literals".to_string());
     for chunk in chunks {
-        let text = format!("{}\n{}", chunk.excerpt, chunk.source_text);
-        let literals = extract_focus_aligned_structural_literals(&text, &focus_keywords, &mut seen);
+        let seen = seen_by_source.entry((chunk.document_id, chunk.revision_id)).or_default();
+        let literals = extract_focus_aligned_structural_literals(
+            &chunk.source_text,
+            &focus_keywords,
+            seen,
+            remaining.min(8),
+        );
         if literals.is_empty() {
             continue;
         }
+        remaining -= literals.len();
         let rendered = literals
             .into_iter()
-            .take(8)
             .map(|literal| format!("`{literal}`"))
             .collect::<Vec<_>>()
             .join(", ");
         lines.push(format!("- {}: {}", chunk.document_label, rendered));
-        if seen.len() >= 32 {
+        if remaining == 0 {
             break;
         }
     }
@@ -311,14 +332,15 @@ pub(super) fn extract_focus_aligned_structural_literals(
     text: &str,
     focus_keywords: &[String],
     seen: &mut HashSet<String>,
+    limit: usize,
 ) -> Vec<String> {
     structural_question_tokens(text)
         .into_iter()
         .map(|token| trim_structural_literal_token(&token).to_string())
         .filter(|token| technical_focus_literal_token_is_eligible(token))
         .filter(|token| technical_focus_literal_token_matches_focus(token, focus_keywords))
-        .filter(|token| seen.insert(token.to_lowercase()))
-        .take(16)
+        .filter(|token| seen.insert(token.clone()))
+        .take(limit)
         .collect()
 }
 
@@ -442,8 +464,8 @@ pub(super) async fn augment_partial_compare_context(
         append_answer_context_section(answer_context, &probe_context);
         append_probe_chunk_references(structured, &probe_chunks);
         append_probe_document_titles(structured, &probe_chunks);
-        append_probe_context_chunks(structured, probe_chunks.clone());
         outcome.added_chunk_count = probe_chunks.len();
+        append_probe_context_chunks(structured, probe_chunks);
     }
     outcome.skipped_over_budget = skipped_over_budget;
 
@@ -475,39 +497,28 @@ pub(super) async fn probe_missing_compare_operands(
 ) -> anyhow::Result<Vec<RuntimeMatchedChunk>> {
     let mut score_by_chunk = HashMap::<Uuid, f32>::new();
     for operand in missing_operands {
-        probe_compare_operand_scores(
-            context.state,
-            context.library_id,
-            operand,
-            context.plan_keywords,
-            existing_chunk_ids,
-            &mut score_by_chunk,
-        )
-        .await?;
+        probe_compare_operand_scores(context, operand, existing_chunk_ids, &mut score_by_chunk)
+            .await?;
     }
     map_probe_scores_to_chunks(context, score_by_chunk, COMPARE_OPERAND_PROBE_MAX_CHUNKS).await
 }
 
-pub(super) async fn probe_compare_operand_scores(
-    state: &AppState,
-    library_id: Uuid,
+async fn probe_compare_operand_scores(
+    context: &EvidenceProbeContext<'_>,
     operand: &str,
-    plan_keywords: &[String],
     existing_chunk_ids: &HashSet<Uuid>,
     score_by_chunk: &mut HashMap<Uuid, f32>,
 ) -> anyhow::Result<()> {
-    for query in compare_operand_probe_queries(operand, plan_keywords) {
-        let rows = state
+    for query in compare_operand_probe_queries(operand, context.plan_keywords) {
+        let rows = context
+            .state
             .search_store
-            .search_chunks(ChunkLexicalQuery {
-                library_id,
-                query: &query,
-                query_origin: LexicalQueryOrigin::DerivedProbe,
-                limit: COMPARE_OPERAND_PROBE_LIMIT,
-                temporal_start: None,
-                temporal_end: None,
-                text_search_config: None,
-            })
+            .search_chunks(probe_query(
+                context.library_id,
+                context.ir,
+                &query,
+                COMPARE_OPERAND_PROBE_LIMIT,
+            ))
             .await?;
         let accepted = rows
             .into_iter()
@@ -545,9 +556,15 @@ pub(super) async fn map_probe_scores_to_chunks(
     }
     let chunk_ids = score_by_chunk.keys().copied().collect::<Vec<_>>();
     let rows = context.state.document_store.list_chunks_by_ids(&chunk_ids).await?;
+    let window = context.ir.resolved_event_window();
     let mut chunks = rows
         .into_iter()
         .filter_map(|row| {
+            if let Some((start, end)) = window
+                && !super::super::chunk_support::row_matches_temporal_bounds(&row, start, end)
+            {
+                return None;
+            }
             let score = score_by_chunk.get(&row.chunk_id).copied()?;
             super::super::chunk_support::map_chunk_hit(
                 row,

@@ -245,8 +245,6 @@ fn assemble_answer_context_excludes_recent_documents_for_mcp_ui_parity_focused()
     let summary = RuntimeQueryLibrarySummary {
         document_count: 5,
         graph_ready_count: 5,
-        processing_count: 0,
-        failed_count: 0,
         graph_status: "ready",
     };
     let retrieved_documents = vec![RuntimeRetrievedDocumentBrief {

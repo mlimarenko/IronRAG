@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use tokio::{sync::broadcast, time};
 use uuid::Uuid;
 
@@ -13,6 +14,7 @@ use ironrag_backend::{
     infra::persistence::Persistence,
     services::{
         catalog_service::{CreateLibraryCommand, CreateWorkspaceCommand},
+        content::storage::ContentStorageService,
         ingest::{web::CreateWebIngestRunCommand, worker},
     },
     shared::web::ingest::WebIngestUrlFilter,
@@ -54,6 +56,15 @@ pub(crate) struct WebIngestFixture {
 }
 
 impl WebIngestFixture {
+    pub(crate) fn snapshot_key(&self, url: &str, body: &[u8]) -> String {
+        ContentStorageService::build_web_snapshot_storage_key(
+            self.workspace_id,
+            self.library_id,
+            url,
+            &format!("sha256:{}", hex::encode(Sha256::digest(body))),
+        )
+    }
+
     pub(crate) async fn create(prefix: &str) -> Result<Self> {
         let mut settings = Settings::from_env().context("failed to load settings for fixture")?;
         let temp_database =

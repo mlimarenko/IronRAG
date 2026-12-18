@@ -413,12 +413,14 @@ pub const TERMINAL_GRAPH_STATE_BATCH_SIZE: i64 = 5_000;
 /// unbounded backlog; the pass fails loudly if work remains after this many.
 const TERMINAL_GRAPH_STATE_MAX_PASSES: u32 = 20;
 
-/// The latest completed `extract_graph` completion per revision, plus the sets
-/// of revisions with live work and of documents that already have a document
-/// node. Mirrors the completion-evidence contract the re-extract taxonomy uses:
-/// a succeeded attempt of a completed job, ordered by the canonical recency key.
+/// Latest successful `extract_graph` and live work for revisions still in `processing`.
 const TERMINAL_GRAPH_STATE_CTES: &str = "\
-with latest_completion as materialized (
+with processing as materialized (
+    select revision_id, library_id, document_id
+      from knowledge_revision
+     where graph_state = 'processing'
+       and ($1::uuid[] is null or library_id = any($1))
+), latest_completion as materialized (
     select distinct on (job.knowledge_revision_id)
            job.knowledge_revision_id as revision_id,
            event.details_json ->> 'graphContributionCount' as graph_contribution_count,
@@ -428,9 +430,9 @@ with latest_completion as materialized (
         on attempt.id = event.attempt_id
        and attempt.attempt_state = 'succeeded'::ingest_attempt_state
       join ingest_job job on job.id = attempt.job_id
+      join processing p on p.revision_id = job.knowledge_revision_id
      where event.stage_name = 'extract_graph'
        and event.stage_state = 'completed'::ingest_stage_state
-       and job.knowledge_revision_id is not null
      order by job.knowledge_revision_id,
               job.completed_at desc nulls last,
               job.id desc,
@@ -451,10 +453,6 @@ with latest_completion as materialized (
                'running'::ingest_attempt_state
            )
        and job.knowledge_revision_id is not null
-), document_nodes as materialized (
-    select distinct library_id, document_id
-      from runtime_graph_node
-     where node_type = 'document'
 )";
 
 /// Revisions left in `processing` whose latest completed extraction contributed
@@ -463,17 +461,13 @@ with latest_completion as materialized (
 /// the terminal state is computed from the persisted evidence, not re-extracted.
 const TERMINAL_GRAPH_STATE_SELECTION: &str = "\
 select revision.revision_id, revision.library_id
-  from knowledge_revision revision
+  from processing revision
   join latest_completion completion on completion.revision_id = revision.revision_id
   join content_document_head head on head.document_id = revision.document_id
   join content_document document on document.id = revision.document_id
-  join catalog_library library on library.id = document.library_id
+  join catalog_library library on library.id = document.library_id and library.id = revision.library_id
   left join active_revisions active on active.revision_id = revision.revision_id
-  left join document_nodes node
-    on node.library_id = revision.library_id
-   and node.document_id = revision.document_id
- where revision.graph_state = 'processing'
-   and completion.graph_contribution_count = '0'
+ where completion.graph_contribution_count = '0'
    and completion.graph_ready = 'false'
    and head.active_revision_id = revision.revision_id
    and head.readable_revision_id = revision.revision_id
@@ -481,8 +475,12 @@ select revision.revision_id, revision.library_id
    and document.deleted_at is null
    and library.lifecycle_state = 'active'::catalog_library_lifecycle_state
    and active.revision_id is null
-   and node.document_id is null
-   and ($1::uuid is null or revision.library_id = $1)";
+   and not exists (
+       select 1 from runtime_graph_node node
+        where node.library_id = revision.library_id
+          and node.document_id = revision.document_id
+          and node.node_type = 'document'
+   )";
 
 /// Per-library count of revisions a pass transitions or would transition.
 #[derive(Debug, Clone, Serialize)]
@@ -521,37 +519,77 @@ pub async fn count_revisions_needing_terminal_graph_state(
           order by 2 desc, 1"
     );
     let rows = sqlx::query_as::<_, (Uuid, i64)>(sqlx::AssertSqlSafe(sql))
-        .bind(library_filter)
+        .bind(library_filter.as_ref().map(std::slice::from_ref))
         .fetch_all(pool)
         .await
         .context("failed to count revisions needing terminal graph state")?;
     Ok(rows)
 }
 
-/// Transition at most `batch_limit` matching revisions and return the library of
-/// each updated row. Empty means the backlog is drained.
+/// `None` means no candidates. A batch that changed while waiting for locks
+/// may instead return zero updates and leave other libraries to check.
 async fn update_terminal_graph_states_once(
     pool: &sqlx::PgPool,
     library_filter: Option<Uuid>,
     terminal_state: &str,
     batch_limit: i64,
-) -> anyhow::Result<Vec<Uuid>> {
-    let sql = format!(
-        "{TERMINAL_GRAPH_STATE_CTES} \
-         update knowledge_revision revision \
-            set graph_state = $2 \
-           from ({TERMINAL_GRAPH_STATE_SELECTION} limit $3) candidate \
-          where revision.revision_id = candidate.revision_id \
-          returning revision.library_id"
+) -> anyhow::Result<Option<Vec<Uuid>>> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query("set transaction isolation level read committed")
+        .execute(&mut *transaction)
+        .await?;
+    // Apply the limit to locked rows: a library deleted during the wait
+    // must not hide candidates in the next library.
+    let lock_sql = format!(
+        "{TERMINAL_GRAPH_STATE_CTES}
+         select distinct library_id from (
+             {TERMINAL_GRAPH_STATE_SELECTION}
+             order by revision.library_id, revision.revision_id limit $2
+             for no key update of library
+         ) locked"
     );
-    let rows = sqlx::query_as::<_, (Uuid,)>(sqlx::AssertSqlSafe(sql))
-        .bind(library_filter)
+    let locked: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(lock_sql))
+        .bind(library_filter.as_ref().map(std::slice::from_ref))
+        .bind(batch_limit)
+        .fetch_all(&mut *transaction)
+        .await?;
+    if locked.is_empty() {
+        transaction.commit().await?;
+        return Ok(None);
+    }
+
+    // READ COMMITTED starts a fresh snapshot after the lock wait. Recheck
+    // both the extraction and the readable head before advancing the cache key.
+    let sql = format!(
+        "{TERMINAL_GRAPH_STATE_CTES}, candidates as materialized (
+             {TERMINAL_GRAPH_STATE_SELECTION}
+             order by revision.library_id, revision.revision_id limit $3
+         ), changed as (
+             update knowledge_revision revision
+                set graph_state = $2
+               from candidates
+              where revision.revision_id = candidates.revision_id
+                and revision.graph_state = 'processing'
+              returning revision.library_id, revision.revision_id
+         ), advanced as (
+             update catalog_library set {}
+              where id in (
+                  select c.library_id from changed c
+                  join content_current_revision r using (library_id, revision_id)
+              )
+         )
+         select library_id from changed",
+        catalog_repository::advance_source_truth_version!()
+    );
+    let libraries = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(&locked)
         .bind(terminal_state)
         .bind(batch_limit)
-        .fetch_all(pool)
+        .fetch_all(&mut *transaction)
         .await
         .context("failed to transition terminal graph states")?;
-    Ok(rows.into_iter().map(|(library_id,)| library_id).collect())
+    transaction.commit().await?;
+    Ok(Some(libraries))
 }
 
 fn accumulate_library(
@@ -606,16 +644,16 @@ pub async fn reconcile_terminal_graph_states(
     let mut accumulators: BTreeMap<Uuid, usize> = BTreeMap::new();
     let mut updated = 0usize;
     for pass in 0..TERMINAL_GRAPH_STATE_MAX_PASSES {
-        let libraries = update_terminal_graph_states_once(
+        let Some(libraries) = update_terminal_graph_states_once(
             pool,
             library_filter,
             &terminal_state,
             TERMINAL_GRAPH_STATE_BATCH_SIZE,
         )
-        .await?;
-        if libraries.is_empty() {
+        .await?
+        else {
             return Ok(finish_report(terminal_state, accumulators, updated));
-        }
+        };
         for library_id in libraries {
             updated = updated
                 .checked_add(1)

@@ -1,5 +1,41 @@
 use super::*;
 
+/// Lock the identity and the exact grants used by an in-flight request.
+/// A concurrent revocation must abort the write, not wait behind content locks.
+pub(crate) async fn lock_request_grants(
+    connection: &mut PgConnection,
+    principal_id: Uuid,
+    grant_ids: &[Uuid],
+    admin: bool,
+) -> Result<Vec<IamGrantRow>, sqlx::Error> {
+    sqlx::query(
+        "select id from iam_principal where id = $1 and status = 'active'
+         and disabled_at is null for share nowait",
+    )
+    .bind(principal_id)
+    .fetch_one(&mut *connection)
+    .await?;
+    if admin {
+        sqlx::query(
+            "select principal_id from iam_user where principal_id = $1 and role = 'admin'
+             for share nowait",
+        )
+        .bind(principal_id)
+        .fetch_one(connection)
+        .await?;
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "select id, principal_id, resource_kind::text, resource_id, permission_kind::text,
+                granted_at, granted_by_principal_id, expires_at
+         from iam_grant where principal_id = $1 and id = any($2) for share nowait",
+    )
+    .bind(principal_id)
+    .bind(grant_ids)
+    .fetch_all(connection)
+    .await
+}
+
 /// Input for inserting one `iam_grant` row through a pool or transaction.
 #[derive(Debug, Clone)]
 pub struct NewGrant<'a> {

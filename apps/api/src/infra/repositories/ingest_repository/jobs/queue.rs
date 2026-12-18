@@ -10,7 +10,10 @@ pub async fn update_ingest_job(
     job_id: Uuid,
     input: &UpdateIngestJob,
 ) -> Result<Option<IngestJobRow>, sqlx::Error> {
-    sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
+    let Some(mut tx) = begin_job_control(postgres, job_id).await? else {
+        return Ok(None);
+    };
+    let updated = sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
         "update ingest_job
          set {INGEST_JOB_UPDATE_ASSIGNMENTS}
          where id = $1
@@ -29,8 +32,10 @@ pub async fn update_ingest_job(
     .bind(&input.dedupe_key)
     .bind(input.available_at)
     .bind(input.completed_at)
-    .fetch_optional(postgres)
-    .await
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(updated)
 }
 
 pub async fn claim_next_queued_ingest_job(
@@ -41,75 +46,70 @@ pub async fn claim_next_queued_ingest_job(
     max_jobs_per_workspace: i64,
     max_jobs_global: i64,
 ) -> Result<Option<IngestJobRow>, sqlx::Error> {
-    // The dispatcher counts ALL leased jobs against the limits, including
-    // those whose attempt row has not yet written its first heartbeat.
-    // Filtering on heartbeat_at introduces a TOCTOU gap: a fresh lease
-    // sets queue_state='leased' before the attempt heartbeat exists, so a
-    // concurrent claim sees zero active leases and bypasses the cap.
-    //
-    // The zombie-lease problem is handled by `recover_stale_ingest_leases`
-    // (the stale-lease reaper) on its own tick. The dispatcher should not
-    // try to detect zombies — its only job is to enforce limits.
-    // `queue_rank` is the operator-visible order. Fairness and priority remain
-    // deterministic tie-breakers, but they must not contradict the queue shown
-    // in the administration UI.
-    let mut tx = postgres.begin().await?;
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended('ingest.queue.claim', 0))")
-        .execute(&mut *tx)
-        .await?;
+    let mut skipped = Vec::<Uuid>::new();
+    loop {
+        let mut tx = postgres.begin().await?;
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('ingest.queue.claim', 0))")
+            .execute(&mut *tx)
+            .await?;
 
-    let claimed = sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
-        "with active_leases as (
-             select j.id, j.library_id, j.workspace_id
-             from ingest_job j
-             where j.queue_state = 'leased'
-         ),
-         library_running as (
-             select library_id, count(*)::bigint as running_count
-             from active_leases
-             group by library_id
-         )
-         update ingest_job
-         set queue_state = 'leased'::ingest_queue_state,
-             queue_leased_at = now(),
-             queue_lease_token = $1,
-             queue_lease_owner = $2
-         where id = (
-             select j.id from ingest_job j
-             left join library_running lr on lr.library_id = j.library_id
-             where j.queue_state = 'queued'
-               and j.available_at <= now()
-               and (select count(*) from active_leases) < $5::bigint
-               and (
-                   select count(*) from active_leases al
-                   where al.workspace_id = j.workspace_id
-               ) < $4::bigint
-               and (
-                   select count(*) from active_leases al
-                   where al.library_id = j.library_id
-               ) < $3::bigint
-             order by
-                 j.queue_rank asc,
-                 j.priority asc,
-                 coalesce(lr.running_count, 0) asc,
-                 j.available_at asc,
-                 j.queued_at asc,
-                 j.id asc
-             limit 1
-             for update skip locked
-         )
-         returning
-            {INGEST_JOB_COLUMNS}",
-    )))
-    .bind(queue_lease_token)
-    .bind(queue_lease_owner)
-    .bind(max_jobs_per_library)
-    .bind(max_jobs_per_workspace)
-    .bind(max_jobs_global)
-    .fetch_optional(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(claimed)
+        // A fresh lease consumes capacity even before its first heartbeat.
+        // Choose one job before locking: queue rank is not library lock order.
+        let candidate = sqlx::query_as::<_, (Uuid, Uuid)>(
+            "with active_leases as (
+                 select library_id, workspace_id from ingest_job where queue_state = 'leased'
+             ), library_running as (
+                 select library_id, count(*) as running_count from active_leases group by library_id
+             ), candidate as materialized (
+                 select j.id, j.library_id, j.workspace_id from ingest_job j
+                 left join library_running lr on lr.library_id = j.library_id
+                 where j.queue_state = 'queued' and j.available_at <= now()
+                   and j.id <> all($4)
+                   and coalesce(lr.running_count, 0) < $1
+                   and (select count(*) from active_leases al where al.workspace_id = j.workspace_id) < $2
+                   and (select count(*) from active_leases) < $3
+                 order by j.queue_rank, j.priority, coalesce(lr.running_count, 0),
+                          j.available_at, j.queued_at, j.id
+                 limit 1
+             )
+             select c.id, l.id from catalog_library l
+             join candidate c on c.library_id = l.id and c.workspace_id = l.workspace_id
+             for no key update of l",
+        )
+        .bind(max_jobs_per_library)
+        .bind(max_jobs_per_workspace)
+        .bind(max_jobs_global)
+        .bind(&skipped)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((job_id, library_id)) = candidate else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let claimed = sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
+            "update ingest_job
+             set queue_state = 'leased', queue_leased_at = now(),
+                 queue_lease_token = $1, queue_lease_owner = $2
+             where id = (
+                 select id from ingest_job where id = $3 and library_id = $4
+                   and queue_state = 'queued' and available_at <= now()
+                 for update skip locked
+             )
+             returning {INGEST_JOB_COLUMNS}",
+        )))
+        .bind(queue_lease_token)
+        .bind(queue_lease_owner)
+        .bind(job_id)
+        .bind(library_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if claimed.is_some() {
+            tx.commit().await?;
+            return Ok(claimed);
+        }
+        tx.rollback().await?;
+        skipped.push(job_id);
+    }
 }
 
 /// Lease exactly the named queued job.
@@ -125,7 +125,10 @@ pub async fn claim_queued_ingest_job_by_id(
     queue_lease_token: &str,
     queue_lease_owner: &str,
 ) -> Result<Option<IngestJobRow>, sqlx::Error> {
-    sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
+    let Some(mut tx) = begin_job_control(postgres, job_id).await? else {
+        return Ok(None);
+    };
+    let claimed = sqlx::query_as::<_, IngestJobRow>(sqlx::AssertSqlSafe(format!(
         "update ingest_job
          set queue_state = 'leased'::ingest_queue_state,
              queue_leased_at = now(),
@@ -140,8 +143,10 @@ pub async fn claim_queued_ingest_job_by_id(
     .bind(job_id)
     .bind(queue_lease_token)
     .bind(queue_lease_owner)
-    .fetch_optional(postgres)
-    .await
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(claimed)
 }
 
 pub async fn list_active_ingest_queue(
@@ -300,11 +305,12 @@ async fn queued_ingest_job_rows(
     tx: &mut sqlx::Transaction<'_, Postgres>,
 ) -> Result<Vec<(Uuid, i64)>, sqlx::Error> {
     sqlx::query_as::<_, (Uuid, i64)>(
-        "select id, queue_rank
-         from ingest_job
-         where queue_state in ('queued', 'paused')
-         order by queue_rank asc, priority asc, available_at asc, queued_at asc, id asc
-         for update",
+        "select id, queue_rank from (
+             select id, queue_rank, priority, available_at, queued_at
+             from ingest_job where queue_state in ('queued', 'paused')
+             order by library_id, id for update
+         ) locked
+         order by queue_rank, priority, available_at, queued_at, id",
     )
     .fetch_all(&mut **tx)
     .await

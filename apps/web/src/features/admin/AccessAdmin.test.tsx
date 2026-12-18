@@ -542,7 +542,11 @@ describe('AccessAdmin', () => {
     const user = userEvent.setup()
     renderAccess()
     const form = await openMint(user)
-    await user.type(form.getByRole('textbox', { name: 'Label' }), 'Library reader')
+    const label = form.getByRole('textbox', { name: 'Label' })
+    expect(label).toBeEnabled()
+    await user.click(label)
+    await user.paste('Library reader')
+    expect(label).toHaveValue('Library reader')
     await user.click(form.getByRole('checkbox', { name: 'Workspace read' }))
     await user.click(form.getByRole('checkbox', { name: 'Library read + export' }))
     await chooseOption(user, form.getByRole('combobox', { name: 'Scope' }), 'Library')
@@ -552,27 +556,6 @@ describe('AccessAdmin', () => {
     expect(submit).toBeDisabled()
     const permissions = within(form.getByRole('group', { name: 'Permissions' }))
     expect(permissions.getAllByRole('checkbox')).toHaveLength(7)
-    await user.click(await form.findByRole('checkbox', { name: mintLibrary.displayName }))
-    await user.click(submit)
-    expect(mocks.mintToken.mock.calls[0]?.[0]?.body).toMatchObject({
-      libraryIds: [mintLibrary.id],
-      permissionKinds: ['library_read'],
-    })
-  })
-
-  it('keeps only shared permissions when narrowing the token to a library', async () => {
-    const user = userEvent.setup()
-    renderAccess()
-    await user.click(await screen.findByRole('button', { name: 'Create token' }))
-    const form = within(await screen.findByRole('dialog', { name: 'Create token' }))
-    await user.type(form.getByRole('textbox', { name: 'Label' }), 'Library reader')
-    await user.click(form.getByRole('checkbox', { name: 'Workspace read' }))
-    await user.click(form.getByRole('checkbox', { name: 'Library read + export' }))
-    await chooseOption(user, form.getByRole('combobox', { name: 'Scope' }), 'Library')
-    expect(form.queryByRole('checkbox', { name: 'Workspace read' })).not.toBeInTheDocument()
-    expect(form.getByRole('checkbox', { name: 'Library read + export' })).toBeChecked()
-    const submit = form.getByRole('button', { name: 'Create token' })
-    expect(submit).toBeDisabled()
     await user.click(await form.findByRole('checkbox', { name: mintLibrary.displayName }))
     await user.click(submit)
     expect(mocks.mintToken.mock.calls[0]?.[0]?.body).toMatchObject({

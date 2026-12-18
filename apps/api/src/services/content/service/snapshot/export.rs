@@ -75,19 +75,20 @@ where
     // Freeze the owning lifecycle until every source-owned row and blob is
     // emitted. Acquire the storage lock before the library row, matching import
     // and admission; never gate backup bytes through the public-read view.
-    let mut export_guard = pool.begin().await.context("begin snapshot export guard")?;
-    content_mutation_repository::acquire_content_library_storage_lock_in_tx(
-        &mut export_guard,
-        library_id,
-    )
-    .await?;
-    sqlx::query("SELECT id FROM catalog_library WHERE id = $1 FOR SHARE")
-        .bind(library_id)
-        .fetch_one(&mut *export_guard)
-        .await
-        .context("lock snapshot source library")?;
-    let library_slug = load_library_slug(pool, library_id).await?;
-    let export_plan = build_library_export_plan(pool, library_id, include_set).await?;
+    let mut session =
+        content_mutation_repository::acquire_content_library_storage_lock(pool, library_id).await?;
+    // Take the MVCC snapshot only after earlier admissions have committed.
+    let mut export_guard =
+        sqlx::Connection::begin_with(&mut *session, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .context("begin snapshot export guard")?;
+    let library_slug =
+        sqlx::query_scalar("SELECT slug FROM catalog_library WHERE id = $1 FOR SHARE")
+            .bind(library_id)
+            .fetch_one(&mut *export_guard)
+            .await
+            .context("lock snapshot source library")?;
+    let export_plan = build_library_export_plan(&mut export_guard, library_id, include_set).await?;
 
     // 1. manifest.json — first so readers can learn the shape immediately.
     let manifest = SnapshotManifest {
@@ -108,7 +109,7 @@ where
     let mut content_closure = SnapshotContentClosure::default();
     let mut stage = ExportStageContext {
         builder,
-        pool,
+        connection: &mut export_guard,
         library_id,
         include_set,
         content_closure: &mut content_closure,
@@ -124,7 +125,6 @@ where
     export_library_blobs(
         state,
         &mut *stage.builder,
-        library_id,
         export_plan.has_blobs,
         &storage_keys,
         &mut summary,
@@ -147,18 +147,8 @@ pub(super) struct LibraryExportPlan {
     has_blobs: bool,
 }
 
-pub(super) async fn load_library_slug(pool: &PgPool, library_id: Uuid) -> anyhow::Result<String> {
-    let library_row = sqlx::query("SELECT slug FROM catalog_library WHERE id = $1")
-        .bind(library_id)
-        .fetch_optional(pool)
-        .await
-        .context("load catalog_library slug")?
-        .ok_or_else(|| anyhow!("library {library_id} does not exist"))?;
-    library_row.try_get("slug").context("decode catalog_library slug")
-}
-
 pub(super) async fn build_library_export_plan(
-    pool: &PgPool,
+    connection: &mut sqlx::PgConnection,
     library_id: Uuid,
     include_set: &HashSet<IncludeKind>,
 ) -> anyhow::Result<LibraryExportPlan> {
@@ -175,7 +165,7 @@ pub(super) async fn build_library_export_plan(
         library_postgres_tables
             .extend(POSTGRES_KNOWLEDGE_TABLES.iter().map(|table| (*table).to_string()));
         library_postgres_tables
-            .extend(list_pg_vector_relations_for_library(pool, library_id).await?);
+            .extend(list_pg_vector_relations_for_library(connection, library_id).await?);
         manifest_postgres_tables.extend(library_postgres_tables.iter().cloned());
     }
 
@@ -213,15 +203,13 @@ pub(super) fn vector_shards_from_tables(
         .collect()
 }
 
-/// The archive sink and Postgres scope shared by every export stage: the tar
-/// builder being appended to, the pool to read, the library being exported and
-/// the include set that selects the sections.
+/// Every section reads from the same snapshot on the connection that owns the files.
 pub(super) struct ExportStageContext<'a, W>
 where
     W: AsyncWrite + Unpin + Send + Sync,
 {
     pub(super) builder: &'a mut Builder<W>,
-    pub(super) pool: &'a PgPool,
+    pub(super) connection: &'a mut sqlx::PgConnection,
     pub(super) library_id: Uuid,
     pub(super) include_set: &'a HashSet<IncludeKind>,
     pub(super) content_closure: &'a mut SnapshotContentClosure,
@@ -262,7 +250,7 @@ where
     if ctx.include_set.contains(&IncludeKind::Workspace) {
         let counts = export_pg_workspace_scope(
             ctx.builder,
-            ctx.pool,
+            ctx.connection,
             ctx.library_id,
             &mut summary.inventory.postgres_parts,
         )
@@ -272,7 +260,7 @@ where
     if ctx.include_set.contains(&IncludeKind::AiConfig) {
         let counts = export_pg_ai_config_scope(
             ctx.builder,
-            ctx.pool,
+            ctx.connection,
             ctx.library_id,
             &mut summary.inventory.postgres_parts,
         )
@@ -282,7 +270,7 @@ where
     if ctx.include_set.contains(&IncludeKind::LibraryData) {
         let count = export_pg_catalog_library(
             ctx.builder,
-            ctx.pool,
+            ctx.connection,
             ctx.library_id,
             &mut summary.inventory.postgres_parts,
         )

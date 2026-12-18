@@ -1,6 +1,10 @@
 use std::{collections::HashSet, sync::LazyLock};
 
 use super::technical_literals::trim_literal_token;
+use crate::shared::extraction::{
+    address_tokens,
+    technical_facts::{HTTP_METHODS, trim_address_literal, url_request_target},
+};
 
 static CONFIG_ASSIGNMENT_LITERAL_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
     #[allow(clippy::expect_used, reason = "the static regex literal is compile-time owned")]
@@ -29,7 +33,7 @@ pub(super) fn extract_url_literals(text: &str, limit: usize) -> Vec<String> {
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
     for token in text.split_whitespace() {
-        let cleaned = trim_literal_token(token).trim_end_matches(['.', ':', ';']);
+        let cleaned = trim_address_literal(token);
         let trailing_open_placeholder = cleaned.rfind('<').is_some_and(|left_index| {
             cleaned.rfind('>').is_none_or(|right_index| left_index > right_index)
         });
@@ -46,17 +50,9 @@ pub(super) fn extract_url_literals(text: &str, limit: usize) -> Vec<String> {
 }
 
 pub(super) fn derive_path_literals_from_url(url: &str) -> Vec<String> {
-    let Some(scheme_index) = url.find("://") else {
+    let Some(path) = url_request_target(url) else {
         return Vec::new();
     };
-    let remainder = &url[(scheme_index + 3)..];
-    let Some(path_index) = remainder.find('/') else {
-        return Vec::new();
-    };
-    let path = &remainder[path_index..];
-    if path.is_empty() {
-        return Vec::new();
-    }
 
     let mut paths = vec![path.to_string()];
     let segments =
@@ -74,10 +70,12 @@ pub(super) fn extract_explicit_path_literals(text: &str, limit: usize) -> Vec<St
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
 
-    for token in text.split_whitespace() {
-        let cleaned = trim_literal_token(token).trim_end_matches(['.', ':', ';']);
-        if cleaned.starts_with('/') && cleaned.matches('/').count() >= 1 {
-            push_unique_limited(&mut paths, &mut seen, cleaned.to_string(), limit);
+    for line in text.lines() {
+        for token in address_tokens(line) {
+            let cleaned = trim_address_literal(token);
+            if cleaned.starts_with('/') {
+                push_unique_limited(&mut paths, &mut seen, cleaned.to_string(), limit);
+            }
         }
     }
 
@@ -289,7 +287,7 @@ pub(super) fn extract_http_methods(text: &str, limit: usize) -> Vec<String> {
 
     for token in text.split_whitespace() {
         let cleaned = trim_literal_token(token).trim_end_matches(['.', ':', ';']);
-        if matches!(cleaned, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+        if HTTP_METHODS.contains(&cleaned) {
             push_unique_limited(&mut methods, &mut seen, cleaned.to_string(), limit);
         }
     }
@@ -487,7 +485,24 @@ pub(super) fn extract_config_section_literals(text: &str, limit: usize) -> Vec<S
 
 #[cfg(test)]
 mod tests {
-    use super::extract_package_command_literals;
+    use super::{
+        extract_explicit_path_literals, extract_package_command_literals, extract_url_literals,
+    };
+
+    #[test]
+    fn address_literals_ignore_comment_markers_and_keep_routes() {
+        let text = "//comment\n//!docs\n///\nGET /items // note\n// GET /jobs/:id\nGET //host/path\nGET \"https://api.example.test/orders/{id}\"";
+        assert_eq!(
+            extract_explicit_path_literals(text, 20),
+            ["/items", "/jobs/:id", "//host/path"]
+        );
+        assert_eq!(extract_url_literals(text, 20), ["https://api.example.test/orders/{id}"]);
+        assert_eq!(
+            extract_explicit_path_literals("GET https://api.example.test/orders/{id}", 20),
+            ["/orders/{id}"]
+        );
+        assert!(extract_explicit_path_literals("https://example.test?next=/other", 2).is_empty());
+    }
 
     #[test]
     fn package_command_extraction_abstains_from_unstructured_hyphenated_prose() {

@@ -4,6 +4,8 @@
 //! Run with:
 //!   cargo test -p ironrag-backend --test it -- --include-ignored webhook_outbound::
 
+use crate::temp_postgres_database::TempPostgresDatabase;
+
 use anyhow::{Context, Result};
 use axum::{
     Router,
@@ -46,64 +48,12 @@ fn test_credential_master_key() -> String {
 }
 
 // ============================================================================
-// Temp database (Postgres only — outbound tests don't need external services)
-// ============================================================================
-
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base_database_url: &str) -> Result<Self> {
-        let admin_url = replace_database_name(base_database_url, "postgres")?;
-        let database_name = format!("webhook_outbound_{}", Uuid::now_v7().simple());
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .context("failed to connect admin postgres for webhook_outbound test")?;
-        terminate_connections(&admin_pool, &database_name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop stale db {database_name}"))?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("create database \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to create db {database_name}"))?;
-        admin_pool.close().await;
-        Ok(Self {
-            name: database_name.clone(),
-            admin_url,
-            database_url: replace_database_name(base_database_url, &database_name)?,
-        })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .context("failed to reconnect admin postgres for webhook_outbound cleanup")?;
-        terminate_connections(&admin_pool, &self.name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop db {}", self.name))?;
-        admin_pool.close().await;
-        Ok(())
-    }
-}
-
-// ============================================================================
 // Fixture
 // ============================================================================
 
 struct WebhookOutboundFixture {
     pub state: AppState,
-    temp_database: TempDatabase,
+    temp_database: TempPostgresDatabase,
     pub workspace_id: Uuid,
     pub library_id: Uuid,
     pub admin_token: String,
@@ -113,7 +63,8 @@ impl WebhookOutboundFixture {
     async fn create() -> Result<Self> {
         let mut settings =
             Settings::from_env().context("failed to load settings for webhook_outbound test")?;
-        let temp_database = TempDatabase::create(&settings.database_url).await?;
+        let temp_database =
+            TempPostgresDatabase::create(&settings.database_url, "webhook_outbound").await?;
         settings.database_url = temp_database.database_url.clone();
         settings.destructive_fresh_bootstrap_required = true;
         settings.credential_master_key = Some(test_credential_master_key());
@@ -332,32 +283,6 @@ impl WebhookOutboundFixture {
 // ============================================================================
 // Helpers
 // ============================================================================
-
-fn replace_database_name(url: &str, new_db: &str) -> Result<String> {
-    let (without_query, query_suffix) =
-        url.split_once('?').map_or((url, None), |(p, s)| (p, Some(s)));
-    let slash = without_query
-        .rfind('/')
-        .with_context(|| format!("database url missing database name: {url}"))?;
-    let mut rebuilt = format!("{}{new_db}", &without_query[..=slash]);
-    if let Some(q) = query_suffix {
-        rebuilt.push('?');
-        rebuilt.push_str(q);
-    }
-    Ok(rebuilt)
-}
-
-async fn terminate_connections(pool: &sqlx::PgPool, db_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid) from pg_stat_activity \
-         where datname = $1 and pid <> pg_backend_pid()",
-    )
-    .bind(db_name)
-    .execute(pool)
-    .await
-    .with_context(|| format!("failed to terminate connections for {db_name}"))?;
-    Ok(())
-}
 
 async fn http_get_json(app: Router, uri: &str, token: &str) -> Result<(StatusCode, Value)> {
     let req = Request::builder()

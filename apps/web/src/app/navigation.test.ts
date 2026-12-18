@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import en from '@/shared/i18n/en.json'
 import ru from '@/shared/i18n/ru.json'
-import { adminNav, mainNav } from './navigation'
+import { adminNav, mainNav, sectionLabelKeyForPath } from './navigation'
 
 /// Every sidebar entry and the heading of the screen it opens must be the same
 /// words. When they were not, the sidebar said "Overview" while the screen it
@@ -40,6 +40,34 @@ function lookup(bundle: unknown, dottedKey: string): string {
 }
 
 const navEntries = [...mainNav, ...adminNav.flatMap(([, entries]) => entries)]
+
+describe('browser tab labels', () => {
+  const admin = { isAdmin: true, setup: false }
+
+  it('distinguishes every section in both languages, including the queue and setup', () => {
+    const keys = navEntries.map(([path, labelKey]) => {
+      expect(sectionLabelKeyForPath(path, admin)).toBe(labelKey)
+      return labelKey
+    })
+    expect(sectionLabelKeyForPath('/admin/queue', admin)).toBe('admin.queueTitle')
+    expect(sectionLabelKeyForPath('/login', admin)).toBe('login.signIn')
+    expect(sectionLabelKeyForPath('/login', { ...admin, setup: true })).toBe('login.initialSetup')
+    keys.push('admin.queueTitle', 'login.signIn', 'login.initialSetup')
+    for (const bundle of Object.values(locales)) {
+      const labels = keys.map((key) => lookup(bundle, key).trim())
+      expect(labels).not.toContain('')
+      expect(new Set(labels).size).toBe(keys.length)
+    }
+  })
+
+  it('matches destinations rather than path prefixes and respects the admin guard', () => {
+    expect(sectionLabelKeyForPath('/', admin)).toBe('nav.dashboard')
+    expect(sectionLabelKeyForPath('/Documents/', admin)).toBe('nav.documents')
+    expect(sectionLabelKeyForPath('/documents/unknown', admin)).toBeNull()
+    expect(sectionLabelKeyForPath('/admin/unknown', admin)).toBeNull()
+    expect(sectionLabelKeyForPath('/admin/users', { ...admin, isAdmin: false })).toBe('nav.admin')
+  })
+})
 
 describe('navigation vocabulary', () => {
   it('opens the processing queue from libraries, not a standalone sidebar entry', () => {

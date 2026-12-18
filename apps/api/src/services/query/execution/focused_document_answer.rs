@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
-use crate::domains::query_ir::{QueryAct, QueryIR};
+use crate::domains::query_ir::{QueryAct, QueryIR, QueryTargetKind};
+use crate::shared::extraction::technical_facts::HTTP_METHODS;
 
-use super::question_intent::{QuestionIntent, classify_query_ir_intents};
 use super::{
     concise_document_subject_label, focused_answer_document_id, types::RuntimeMatchedChunk,
 };
@@ -12,26 +12,27 @@ pub(crate) fn build_focused_document_answer(
     query_ir: &QueryIR,
     chunks: &[RuntimeMatchedChunk],
 ) -> Option<String> {
-    if matches!(query_ir.act, QueryAct::ConfigureHow) {
+    // A heading can locate a requested value without answering the question.
+    if matches!(query_ir.act, QueryAct::ConfigureHow)
+        || query_ir.targets_any(&[
+            QueryTargetKind::Value,
+            QueryTargetKind::Procedure,
+            QueryTargetKind::FormatsUnderTest,
+        ])
+    {
         return None;
     }
 
+    let primary = query_ir.targets(QueryTargetKind::PrimaryHeading);
+    let secondary = query_ir.targets(QueryTargetKind::SecondaryHeading);
+    if primary == secondary {
+        return None;
+    }
     let document_chunks = focused_or_single_document_chunks(question, chunks)?;
-    let intents = classify_query_ir_intents(query_ir);
-    let intent = [
-        QuestionIntent::FocusedFormatsUnderTest,
-        QuestionIntent::FocusedSecondaryHeading,
-        QuestionIntent::FocusedPrimaryHeading,
-    ]
-    .into_iter()
-    .find(|intent| intents.contains(intent))?;
-    match intent {
-        QuestionIntent::FocusedFormatsUnderTest => None,
-        QuestionIntent::FocusedSecondaryHeading => {
-            extract_secondary_document_heading(&document_chunks)
-        }
-        QuestionIntent::FocusedPrimaryHeading => extract_primary_document_heading(&document_chunks),
-        _ => None,
+    if primary {
+        extract_primary_document_heading(&document_chunks)
+    } else {
+        extract_secondary_document_heading(&document_chunks)
     }
 }
 
@@ -61,11 +62,7 @@ fn extract_primary_document_heading(document_chunks: &[&RuntimeMatchedChunk]) ->
 
 fn extract_secondary_document_heading(document_chunks: &[&RuntimeMatchedChunk]) -> Option<String> {
     let headings = document_heading_lines(document_chunks);
-    headings
-        .get(1)
-        .cloned()
-        .or_else(|| extract_inline_secondary_heading(document_chunks))
-        .or_else(|| headings.first().cloned())
+    headings.get(1).cloned().or_else(|| extract_inline_secondary_heading(document_chunks))
 }
 
 fn extract_inline_secondary_heading(document_chunks: &[&RuntimeMatchedChunk]) -> Option<String> {
@@ -148,12 +145,12 @@ fn chunk_may_contain_heading(chunk: &RuntimeMatchedChunk) -> bool {
 
 fn normalize_heading_line(line: &str) -> Option<String> {
     let candidate = line.trim().trim_start_matches('#').trim();
-    if candidate.is_empty()
+    if !candidate.chars().any(char::is_alphanumeric)
         || candidate.len() > 120
         || candidate.starts_with("http://")
         || candidate.starts_with("https://")
         || candidate.starts_with('/')
-        || matches!(candidate, "GET" | "POST" | "PUT" | "PATCH" | "DELETE")
+        || HTTP_METHODS.contains(&candidate)
     {
         return None;
     }

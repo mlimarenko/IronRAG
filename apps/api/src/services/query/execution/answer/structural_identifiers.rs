@@ -20,11 +20,14 @@ pub(crate) fn build_structural_identifier_mapping_answer(
     query_ir: &QueryIR,
     chunks: &[RuntimeMatchedChunk],
 ) -> Option<String> {
-    let focused_document_id = focused_answer_document_id(question, chunks);
+    let mut focused_document_id = None;
     let texts = chunks
         .iter()
+        .filter(|chunk| !super::is_source_unit_runtime_chunk(chunk))
         .filter(|chunk| {
-            focused_document_id.is_none_or(|document_id| chunk.document_id == document_id)
+            focused_document_id
+                .get_or_insert_with(|| focused_answer_document_id(question, chunks))
+                .is_none_or(|document_id| chunk.document_id == document_id)
         })
         .flat_map(|chunk| [chunk.source_text.as_str(), chunk.excerpt.as_str()]);
     let mapping = focused_structural_identifier_mapping(question, query_ir, texts)?;
@@ -51,7 +54,7 @@ fn focused_structural_identifier_mapping<'a>(
     query_ir: &QueryIR,
     texts: impl Iterator<Item = &'a str>,
 ) -> Option<StructuralIdentifierMapping> {
-    if query_ir.source_slice.is_some() || !matches!(query_ir.act, QueryAct::Enumerate) {
+    if query_ir.act != QueryAct::Enumerate || query_ir.source_slice.is_some() {
         return None;
     }
     let all_mappings = texts

@@ -25,8 +25,8 @@ pub(super) use answer_construction::build_preflight_answer_chunks;
 pub(super) use answer_construction::build_primary_preflight_answer_override;
 pub(super) use answer_construction::{
     TechnicalLiteralSelection, build_evidence_preflight_answer,
-    build_preflight_graph_evidence_context_lines, query_ir_requests_low_confidence_setup_preflight,
-    query_ir_requests_setup_literal_context, select_technical_literal_chunks,
+    query_ir_requests_low_confidence_setup_preflight, query_ir_requests_setup_literal_context,
+    select_technical_literal_chunks,
 };
 use answer_construction::{
     broad_procedure_preflight_requires_synthesis, build_setup_configuration_anchor_answer_override,
@@ -34,16 +34,15 @@ use answer_construction::{
 };
 #[cfg(test)]
 pub(super) use document_scope::build_preflight_authoritative_evidence;
+pub(super) use document_scope::query_ir_requests_broad_procedure_variant_coverage;
 use document_scope::{
     build_preflight_answer_chunks_for_scope, build_preflight_authoritative_evidence_for_scope,
-    preflight_allows_empty_scope_fallback,
-};
-pub(super) use document_scope::{
-    preflight_exact_literal_document_scope, query_ir_requests_broad_procedure_variant_coverage,
+    preflight_allows_empty_scope_fallback, preflight_document_scope,
 };
 #[cfg(test)]
 pub(super) use document_scope::{
-    question_prefers_single_exact_literal_scope, select_preflight_literal_document_id,
+    preflight_exact_literal_document_scope, question_prefers_single_exact_literal_scope,
+    select_preflight_literal_document_id,
 };
 use setup_literals::{
     select_setup_literal_document_id, select_setup_literal_document_ids,
@@ -52,7 +51,6 @@ use setup_literals::{
 };
 
 use super::answer::{
-    augment_deterministic_grounded_answer_with_evidence,
     build_setup_configuration_anchor_candidate, build_update_procedure_sequence_answer,
 };
 use super::answer_kind::AnswerKind;
@@ -75,7 +73,7 @@ use crate::{
 
 use super::{
     AuthoritativeAnswerEvidence, PreparedAnswerQueryResult, RuntimeChunkScoreKind,
-    RuntimeMatchedChunk, build_authoritative_answer_context, build_deterministic_grounded_answer,
+    RuntimeMatchedChunk, build_deterministic_grounded_answer, document_focus_values,
     load_authoritative_answer_evidence, load_direct_targeted_table_answer, load_document_index,
     load_primary_answer_chunks,
     question_intent::{QuestionIntent, classify_query_ir_intents, has_question_intent},
@@ -166,16 +164,18 @@ pub(super) async fn prepare_answer_preflight(
         .await?;
         anyhow::Ok((document_index, direct_targeted_table_answer, primary_answer_chunks))
     });
-    let authoritative_evidence_load = load_authoritative_answer_evidence(state, execution_id);
+    let authoritative_evidence_load =
+        load_authoritative_answer_evidence(state, execution_id, &prepared.query_ir);
     let (
         (document_index, direct_targeted_table_answer, primary_answer_chunks),
         authoritative_evidence,
     ) = tokio::try_join!(document_index_chain, authoritative_evidence_load)?;
-    let scoped_document_ids = preflight_exact_literal_document_scope(
+    let scoped_document_ids = preflight_document_scope(
         question,
         &prepared.query_ir,
         &prepared.structured.intent_profile,
         &prepared.structured.technical_literal_chunks,
+        document_index.values().flat_map(document_focus_values),
     );
     let allow_empty_scope_fallback =
         preflight_allows_empty_scope_fallback(question, &prepared.query_ir);
@@ -232,14 +232,34 @@ pub(super) async fn prepare_answer_preflight(
     // One bounded evidence selection before the fixed-evidence prompt is built.
     // Structured segments use the remaining space after chunk selection.
     let mut evidence_budget = EvidenceBudget::new();
+    let graph_anchors = super::authoritative_answer_context::graph_anchor_candidates(
+        question,
+        &prepared.query_ir,
+        &preflight_answer_chunks,
+        &prepared.structured.graph_evidence_context_lines,
+    );
     let chunk_retention = retain_bounded_chunks(
         &mut preflight_answer_chunks,
         &mut evidence_budget,
         &prepared.query_ir,
         &document_index,
+        &graph_anchors,
     );
-    let block_retention =
-        retain_bounded_blocks(&mut preflight_evidence.structured_blocks, &mut evidence_budget);
+    // Validate the selected chunks against their owning blocks before a
+    // duplicate copy of the same text can be dropped from the prompt.
+    let records_complete =
+        super::answer::has_complete_record_chunks(&preflight_evidence, &preflight_answer_chunks);
+    let focus = super::authoritative_answer_context::focus_document_id(
+        question,
+        &prepared.query_ir,
+        &preflight_answer_chunks,
+    );
+    let block_retention = retain_bounded_blocks(
+        &mut preflight_evidence.structured_blocks,
+        &mut evidence_budget,
+        &prepared.query_ir,
+        focus.map(|id| (id, preflight_answer_chunks.as_slice())),
+    );
     let evidence_truncated = chunk_retention.is_truncated() || block_retention.is_truncated();
     // Truncation survives later assembly, but counts describe this selected set.
     let evidence_selection_bounded = evidence_truncated || prepared.evidence_selection.is_some();
@@ -252,17 +272,16 @@ pub(super) async fn prepare_answer_preflight(
             chunk_retention.duplicates + block_retention.duplicates,
         );
     }
-    let graph_evidence_context_lines = build_preflight_graph_evidence_context_lines(
-        &prepared.structured.graph_evidence_context_lines,
-    );
-    let mut prompt_context = build_authoritative_answer_context(
-        question,
-        &prepared.query_ir,
-        prepared.structured.technical_literals_text.as_deref(),
-        &preflight_evidence,
-        &preflight_answer_chunks,
-        &graph_evidence_context_lines,
-    );
+    let mut prompt_context =
+        super::authoritative_answer_context::build_authoritative_answer_context_for_focus(
+            question,
+            &prepared.query_ir,
+            prepared.structured.technical_literals_text.as_deref(),
+            &preflight_evidence,
+            &preflight_answer_chunks,
+            &prepared.structured.graph_evidence_context_lines,
+            focus,
+        );
     if evidence_selection_bounded {
         prompt_context.push_str("\n\n");
         prompt_context.push_str(&bounded_evidence_notice(evidence_budget.measurement()));
@@ -291,21 +310,13 @@ pub(super) async fn prepare_answer_preflight(
         &preflight_answer_chunks,
     );
     let answer_override = primary_answer_override.or_else(|| {
-        if broad_procedure_requires_synthesis {
+        if !records_complete || broad_procedure_requires_synthesis {
             return None;
         }
         build_update_procedure_sequence_answer(&prepared.query_ir, &preflight_answer_chunks)
-            .map(|answer| {
-                let answer = augment_deterministic_grounded_answer_with_evidence(
-                    answer,
-                    question,
-                    &prepared.query_ir,
-                    &preflight_answer_chunks,
-                );
-                DeterministicAnswerOverride {
-                    answer,
-                    answer_kind: AnswerKind::UpdateProcedureSequence,
-                }
+            .map(|answer| DeterministicAnswerOverride {
+                answer,
+                answer_kind: AnswerKind::UpdateProcedureSequence,
             })
             .or_else(|| {
                 build_setup_configuration_anchor_answer_override(

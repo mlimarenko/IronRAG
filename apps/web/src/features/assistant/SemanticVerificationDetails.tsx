@@ -10,7 +10,7 @@ import { Badge, Button } from '@/shared/ui'
 import { downloadSourceRevision, hasSourceRevision } from './sourceRevision'
 
 type QuoteSource = Pick<
-  EvidenceBundle['segmentRefs'][number],
+  EvidenceBundle['chunkRefs'][number],
   'documentId' | 'revisionId' | 'sourceAccess'
 >
 
@@ -106,9 +106,13 @@ export function SemanticVerificationDetails({
     report.visibleAnswerSha256 != null && report.visibleAnswerSha256 !== report.checkedAnswerSha256
   const assessment = outcome.status === 'completed' ? outcome.assessment : null
   const caveats = keyedCaveats(assessment?.missingCaveats ?? [])
-  const countClaims = assessment?.units.flatMap((unit) => unit.wordCountClaims ?? []) ?? []
-  const counts = (report.wordCounts ?? []).filter((count) =>
-    countClaims.some((claim) => claim.evidenceId === count.evidenceId),
+  const occurrenceClaims = assessment?.units.flatMap((unit) => unit.wordCountClaims ?? []) ?? []
+  const documentClaims =
+    assessment?.units.flatMap((unit) => unit.wordDocumentCountClaims ?? []) ?? []
+  const counts = (report.wordCounts ?? []).filter(
+    (count) =>
+      occurrenceClaims.some((claim) => claim.evidenceId === count.evidenceId) ||
+      documentClaims.some((claim) => claim.evidenceId === count.evidenceId),
   )
   const numbers = new Intl.NumberFormat(i18n.resolvedLanguage)
 
@@ -149,7 +153,7 @@ export function SemanticVerificationDetails({
               <dl className="semantic-assessment">
                 {counts.map((count) => {
                   const usedRows = new Set(
-                    countClaims
+                    occurrenceClaims
                       .filter((claim) => claim.evidenceId === count.evidenceId)
                       .map((claim) => claim.documentIndex),
                   )
@@ -164,6 +168,13 @@ export function SemanticVerificationDetails({
                           value: numbers.format(count.total),
                         })}
                       </dd>
+                      {count.matchingDocuments != null ? (
+                        <dd>
+                          {t('assistant.semantic.wordCount.matchingDocuments', {
+                            value: numbers.format(count.matchingDocuments),
+                          })}
+                        </dd>
+                      ) : null}
                       <dd>
                         {t(
                           `assistant.semantic.wordCount.${count.documentGrantsOnly ? 'restricted' : 'library'}`,

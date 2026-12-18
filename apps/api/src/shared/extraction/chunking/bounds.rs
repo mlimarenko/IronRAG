@@ -4,7 +4,10 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::*;
-use crate::shared::extraction::structured_document::{ChunkSourceProvenance, StructuredSourceSpan};
+use crate::shared::extraction::{
+    structured_document::{ChunkSourceProvenance, StructuredSourceSpan},
+    text_render::matches_block_layout,
+};
 
 #[derive(Debug, Error)]
 pub enum StructuredChunkingError {
@@ -23,6 +26,8 @@ pub enum StructuredChunkingError {
 struct WindowPart<'a> {
     block: &'a StructuredBlockData,
     range: Range<usize>,
+    anchor: Option<ChunkSourceProvenance>,
+    start_byte: usize,
 }
 
 pub(super) fn constrain_chunk_windows(
@@ -36,58 +41,66 @@ pub(super) fn constrain_chunk_windows(
     }
     let by_id: HashMap<_, _> = blocks.iter().map(|block| (block.block_id, block)).collect();
     let mut result = Vec::with_capacity(windows.len());
-    for window in windows {
-        let parts = window_parts(&window, &by_id)?;
+    for mut window in windows {
+        let mut parts = window_parts(&window, &by_id, source)?;
         // max_chars is the existing grouping target, not the model's hard limit.
         // Repacking at that target would unnecessarily increase provider fanout.
-        let split =
-            profile.max_input_bytes.is_some_and(|limit| window.normalized_text.len() > limit);
-        let ranges = if split {
-            text_windows(&window.normalized_text, profile)?
-        } else {
-            std::iter::once(0..window.normalized_text.len()).collect()
-        };
-        for range in ranges {
-            let mut fragment = window.clone();
-            if split {
+        if profile.max_input_bytes.is_some_and(|limit| window.normalized_text.len() > limit) {
+            for range in text_windows(&window.normalized_text, profile)? {
                 let text = &window.normalized_text[range.clone()];
                 if text.trim().is_empty() {
                     return Err(StructuredChunkingError::InvalidWindow {
                         chunk_index: window.chunk_index,
                     });
                 }
-                fragment.content_text = text.to_owned();
-                fragment.normalized_text = text.to_owned();
-                fragment.support_block_ids = parts
+                let slices = parts
                     .iter()
                     .filter(|part| intersects(&part.range, &range))
-                    .map(|part| part.block.block_id)
-                    .collect();
-                let mut quality_blocks = Vec::new();
-                for part in parts.iter().filter(|part| intersects(&part.range, &range)) {
-                    let mut block = part.block.clone();
-                    let start = range.start.max(part.range.start) - part.range.start;
-                    let end = range.end.min(part.range.end) - part.range.start;
-                    block.text = part.block.normalized_text.trim()[start..end].to_owned();
-                    block.normalized_text = block.text.clone();
-                    quality_blocks.push(block);
+                    .map(|part| {
+                        let start = range.start.max(part.range.start);
+                        let end = range.end.min(part.range.end);
+                        (part.block, &window.normalized_text[start..end])
+                    })
+                    .collect::<Vec<_>>();
+                let mut fragment = make_window(
+                    i32::try_from(result.len())
+                        .map_err(|_| StructuredChunkingError::OffsetOverflow)?,
+                    &slices,
+                    slices.iter().map(|(block, _)| block.block_id).collect(),
+                    text.to_owned(),
+                    text.to_owned(),
+                    window.heading_trail.clone(),
+                    window.section_path.clone(),
+                );
+                if source.is_some() {
+                    fragment.runtime_provenance = Some(source_provenance(&mut parts, &range)?);
                 }
-                fragment.chunk_kind = dominant_chunk_kind(&quality_blocks);
-                fragment.quality_score = compute_chunk_quality_score(&quality_blocks);
-                fragment.token_count = i32::try_from(text.split_whitespace().count()).ok();
-                fragment.literal_digest =
-                    Some(format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes()))));
-                fragment.simhash_fingerprint = Some(compute_simhash(text));
-                fragment.is_near_duplicate = false;
-                fragment.window_text = None;
+                result.push(fragment);
             }
-            fragment.chunk_index =
-                i32::try_from(result.len()).map_err(|_| StructuredChunkingError::OffsetOverflow)?;
-            fragment.runtime_provenance = source
-                .map(|source| source_provenance(&parts, &range, &by_id, source))
-                .transpose()?;
-            result.push(fragment);
+            continue;
         }
+        window.chunk_index =
+            i32::try_from(result.len()).map_err(|_| StructuredChunkingError::OffsetOverflow)?;
+        if let Some(source) = source {
+            let provenance = source_provenance(&mut parts, &(0..window.normalized_text.len()))?;
+            let span = provenance.span();
+            // A covering interval can also contain omitted blocks. Only restore
+            // separators between consecutive, complete blocks of the window.
+            if parts.len() > 1
+                && parts
+                    .windows(2)
+                    .all(|pair| pair[0].block.ordinal.checked_add(1) == Some(pair[1].block.ordinal))
+                && usize::try_from(span.end_offset - span.start_offset)
+                    .is_ok_and(|length| length <= profile.max_chars)
+                && let Some(slice) = slice_chars(source, span)
+                && slice != window.content_text
+                && matches_block_layout(slice, &window.content_text)
+            {
+                window.content_text = slice.to_owned();
+            }
+            window.runtime_provenance = Some(provenance);
+        }
+        result.push(window);
     }
     Ok(result)
 }
@@ -95,10 +108,12 @@ pub(super) fn constrain_chunk_windows(
 fn window_parts<'a>(
     window: &StructuredChunkWindow,
     by_id: &HashMap<Uuid, &'a StructuredBlockData>,
+    source: Option<&str>,
 ) -> Result<Vec<WindowPart<'a>>, StructuredChunkingError> {
     let mut parts = Vec::new();
-    let mut normalized = String::new();
-    let mut content = String::new();
+    let invalid = || StructuredChunkingError::InvalidWindow { chunk_index: window.chunk_index };
+    let mut normalized = window.normalized_text.as_str();
+    let mut content = window.content_text.as_str();
     for id in &window.support_block_ids {
         let parent_anchor = window.support_block_ids.iter().any(|other| {
             by_id.get(other).is_some_and(|child| {
@@ -115,16 +130,22 @@ fn window_parts<'a>(
             .copied()
             .ok_or(StructuredChunkingError::InvalidWindow { chunk_index: window.chunk_index })?;
         if !parts.is_empty() {
-            normalized.push_str("\n\n");
-            content.push_str("\n\n");
+            normalized = normalized.strip_prefix("\n\n").ok_or_else(invalid)?;
+            content = content.strip_prefix("\n\n").ok_or_else(invalid)?;
         }
-        let start = normalized.len();
-        normalized.push_str(block.normalized_text.trim());
-        content.push_str(block.text.trim());
-        parts.push(WindowPart { block, range: start..normalized.len() });
+        let start = window.normalized_text.len() - normalized.len();
+        normalized = normalized.strip_prefix(block.normalized_text.trim()).ok_or_else(invalid)?;
+        content = content.strip_prefix(block.text.trim()).ok_or_else(invalid)?;
+        let anchor = source.map(|text| source_anchor(block, by_id, text)).transpose()?;
+        parts.push(WindowPart {
+            block,
+            range: start..window.normalized_text.len() - normalized.len(),
+            anchor,
+            start_byte: 0,
+        });
     }
-    if normalized != window.normalized_text || content != window.content_text {
-        return Err(StructuredChunkingError::InvalidWindow { chunk_index: window.chunk_index });
+    if !normalized.is_empty() || !content.is_empty() {
+        return Err(invalid());
     }
     Ok(parts)
 }
@@ -169,31 +190,29 @@ fn text_windows(
 }
 
 fn source_provenance(
-    parts: &[WindowPart<'_>],
+    parts: &mut [WindowPart<'_>],
     range: &Range<usize>,
-    by_id: &HashMap<Uuid, &StructuredBlockData>,
-    source: &str,
 ) -> Result<ChunkSourceProvenance, StructuredChunkingError> {
     let mut spans = Vec::new();
     let mut exact = true;
-    for part in parts.iter().filter(|part| intersects(&part.range, range)) {
-        let anchor = source_anchor(part.block, by_id, source)?;
-        let anchor_text = slice_chars(source, &anchor)
+    for part in parts.iter_mut().filter(|part| intersects(&part.range, range)) {
+        let anchor = part
+            .anchor
+            .as_mut()
             .ok_or(StructuredChunkingError::UnmappedSource { block_id: part.block.block_id })?;
-        let normalized = part.block.normalized_text.trim();
-        if anchor_text.trim() == normalized && part.block.text.trim() == normalized {
-            let prefix = anchor_text.len() - anchor_text.trim_start().len();
+        if let ChunkSourceProvenance::Exact(span) = anchor {
+            let normalized = part.block.normalized_text.trim();
             let start = range.start.max(part.range.start) - part.range.start;
             let end = range.end.min(part.range.end) - part.range.start;
-            let base = anchor.start_offset
-                + i32::try_from(anchor_text[..prefix].chars().count())
-                    .map_err(|_| StructuredChunkingError::OffsetOverflow)?;
+            // Starts advance monotonically, even with overlap. Count each
+            // prefix once rather than scanning the whole record per fragment.
+            span.start_offset += i32::try_from(normalized[part.start_byte..start].chars().count())
+                .map_err(|_| StructuredChunkingError::OffsetOverflow)?;
+            part.start_byte = start;
             spans.push(StructuredSourceSpan {
-                start_offset: base
-                    + i32::try_from(normalized[..start].chars().count())
-                        .map_err(|_| StructuredChunkingError::OffsetOverflow)?,
-                end_offset: base
-                    + i32::try_from(normalized[..end].chars().count())
+                start_offset: span.start_offset,
+                end_offset: span.start_offset
+                    + i32::try_from(normalized[start..end].chars().count())
                         .map_err(|_| StructuredChunkingError::OffsetOverflow)?,
             });
         } else {
@@ -202,7 +221,7 @@ fn source_provenance(
             // block, so keep the whole anchor as a covering span instead of
             // failing the revision permanently.
             exact = false;
-            spans.push(anchor);
+            spans.push(anchor.span().clone());
         }
     }
     let start = spans
@@ -227,7 +246,18 @@ fn source_anchor(
     block: &StructuredBlockData,
     by_id: &HashMap<Uuid, &StructuredBlockData>,
     source: &str,
-) -> Result<StructuredSourceSpan, StructuredChunkingError> {
+) -> Result<ChunkSourceProvenance, StructuredChunkingError> {
+    let classify = |span: StructuredSourceSpan, slice: &str| {
+        let normalized = block.normalized_text.trim();
+        if slice.trim() != normalized || block.text.trim() != normalized {
+            return Ok(ChunkSourceProvenance::Covering(span));
+        }
+        let prefix = slice.len() - slice.trim_start().len();
+        let start_offset = span.start_offset
+            + i32::try_from(slice[..prefix].chars().count())
+                .map_err(|_| StructuredChunkingError::OffsetOverflow)?;
+        Ok(ChunkSourceProvenance::Exact(StructuredSourceSpan { start_offset, ..span }))
+    };
     let mut current = block;
     for _ in 0..=by_id.len() {
         let text = current.text.trim();
@@ -242,19 +272,22 @@ fn source_anchor(
                         &current.normalized_text,
                     )))
         {
-            return Ok(span.clone());
+            return classify(span.clone(), slice);
         }
         if !text.is_empty() {
             let mut matches = source.match_indices(text);
             if let Some((start, _)) = matches.next()
                 && matches.next().is_none()
             {
-                return Ok(StructuredSourceSpan {
-                    start_offset: i32::try_from(source[..start].chars().count())
-                        .map_err(|_| StructuredChunkingError::OffsetOverflow)?,
-                    end_offset: i32::try_from(source[..start + text.len()].chars().count())
-                        .map_err(|_| StructuredChunkingError::OffsetOverflow)?,
-                });
+                return classify(
+                    StructuredSourceSpan {
+                        start_offset: i32::try_from(source[..start].chars().count())
+                            .map_err(|_| StructuredChunkingError::OffsetOverflow)?,
+                        end_offset: i32::try_from(source[..start + text.len()].chars().count())
+                            .map_err(|_| StructuredChunkingError::OffsetOverflow)?,
+                    },
+                    text,
+                );
             }
         }
         if current.block_kind != StructuredBlockKind::TableRow
@@ -345,6 +378,24 @@ mod tests {
             covered.extend(span.start_offset..span.end_offset);
         }
         assert_eq!(covered, (3..15).collect());
+    }
+
+    #[test]
+    fn markdown_chunk_does_not_restore_filtered_lines_from_a_covering_span() {
+        let source = "one\nomitted\ntwo";
+        let mut hidden = block("omitted", 4);
+        hidden.is_boilerplate = true;
+        hidden.ordinal = 1;
+        let mut last = block("two", 12);
+        last.ordinal = 2;
+        let chunks = build_structured_chunk_windows(
+            &[block("one", 0), hidden, last],
+            StructuredChunkingProfile { max_chars: 64, overlap_chars: 0, max_input_bytes: None },
+            Some(source),
+        )
+        .unwrap();
+        assert_eq!(chunks[0].content_text, "one\n\ntwo");
+        assert!(matches!(chunks[0].runtime_provenance, Some(ChunkSourceProvenance::Covering(_))));
     }
 
     #[test]

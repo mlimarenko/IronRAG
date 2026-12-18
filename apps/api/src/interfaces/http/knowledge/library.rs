@@ -5,7 +5,10 @@ use axum::{
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::{KnowledgeLibrarySummaryResponse, KnowledgeListPageQuery, paginate_offset_slice};
+use super::{
+    BENCHMARK_REFUSED, KNOWLEDGE_READ_REQUIRED, KnowledgeLibrarySummaryResponse,
+    KnowledgeListPageQuery, paginate_offset_slice,
+};
 use crate::{
     app::state::AppState,
     domains::knowledge::KnowledgeLibraryGeneration,
@@ -57,8 +60,10 @@ pub struct KnowledgeContextBundleListResponse {
     ),
     responses(
         (status = 200, description = "Context bundles for the library", body = KnowledgeContextBundleListResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 400, description = "Invalid cursor or limit"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library not found"),
     ),
 )]
 #[tracing::instrument(
@@ -90,9 +95,28 @@ pub async fn list_context_bundles(
 }
 
 fn public_context_bundle(mut bundle: KnowledgeContextBundleRow) -> KnowledgeContextBundleRow {
-    crate::services::query::execution::semantic_verification::redact_verbatim_passages(
-        &mut bundle.candidate_summary,
-    );
+    // Library diagnostics survive execution retention and source withdrawal.
+    // Only the execution endpoint can re-authorize answer text and citations.
+    if let Some(fields) = bundle.candidate_summary.as_object_mut() {
+        fields.retain(|key, value| {
+            value.is_number()
+                || value.is_boolean()
+                || (matches!(key.as_str(), "answerDisposition" | "answerKind") && value.is_string())
+        });
+    } else {
+        bundle.candidate_summary = serde_json::json!({});
+    }
+    // Warning messages can quote the answer, including unsupported literals.
+    if let Some(warnings) = bundle.verification_warnings.as_array_mut() {
+        warnings.retain_mut(|warning| {
+            let Some(fields) = warning.as_object_mut() else { return false };
+            fields.retain(|key, value| key == "code" && value.is_string());
+            !fields.is_empty()
+        });
+    } else {
+        bundle.verification_warnings = serde_json::json!([]);
+    }
+    redact_library_diagnostics(&mut bundle.assembly_diagnostics);
     bundle
 }
 
@@ -102,8 +126,7 @@ mod public_bundle_tests {
     use serde_json::json;
 
     #[test]
-    fn public_bundle_hides_required_passage_coordinates_without_mutating_storage()
-    -> anyhow::Result<()> {
+    fn public_bundle_keeps_counters_but_not_answer_or_source_text() -> anyhow::Result<()> {
         let at = chrono::Utc::now();
         let row = KnowledgeContextBundleRow {
             bundle_id: Uuid::from_u128(1),
@@ -116,18 +139,37 @@ mod public_bundle_tests {
             resolved_mode: "hybrid".into(),
             selected_fact_ids: Vec::new(),
             verification_state: "verified".into(),
-            verification_warnings: json!([]),
+            verification_warnings: json!([{"code": "unsupported_literal", "message": "Literal `source text`"}]),
             freshness_snapshot: json!({}),
             candidate_summary: json!({
                 "answerDisposition": "factual_ready",
+                "finalChunkReferences": 2,
+                "semanticVerification": {"sources": [{"text": "source text"}]},
+                "answerClarification": {"answerCandidates": [{"label": "candidate"}]},
                 "semanticRequiredVerbatim": [{"sourceId": "s_one", "span": {"start": 3, "end": 47}}]
             }),
-            assembly_diagnostics: json!({}),
+            assembly_diagnostics: json!({
+                "verificationWarnings": [{"message": "Literal `source text`"}],
+                "queryIr": {"subjects": ["source text"]},
+                "assistantGrounding": {"documentReferences": [{"excerpt": "source text"}]},
+                "structuredEvidence": {"assistantDocumentReferenceCount": 1}
+            }),
             created_at: at,
             updated_at: at,
         };
         let wire = serde_json::to_value(public_context_bundle(row.clone()))?;
-        assert_eq!(wire["candidate_summary"], json!({"answerDisposition": "factual_ready"}));
+        assert_eq!(wire["verification_warnings"], json!([{"code": "unsupported_literal"}]));
+        assert!(row.verification_warnings[0]["message"].is_string());
+        assert_eq!(
+            wire["candidate_summary"],
+            json!({"answerDisposition": "factual_ready", "finalChunkReferences": 2})
+        );
+        assert_eq!(
+            wire["assembly_diagnostics"],
+            json!({"structuredEvidence": {"assistantDocumentReferenceCount": 1}})
+        );
+        assert!(row.assembly_diagnostics.get("assistantGrounding").is_some());
+        assert!(row.candidate_summary.get("semanticVerification").is_some());
         assert!(row.candidate_summary.get("semanticRequiredVerbatim").is_some());
         Ok(())
     }
@@ -135,8 +177,8 @@ mod public_bundle_tests {
 
 /// Check document and graph coverage.
 ///
-/// Check `graphStatus` before using the stored node and edge counts.
-/// The summary also reports document counts by status and the latest generation.
+/// Check `graphStatus` before comparing graph sizes. A stale graph includes
+/// only nodes and edges backed by current sources and may be incomplete.
 #[tracing::instrument(
     level = "info",
     name = "http.knowledge.get_library_summary",
@@ -151,8 +193,9 @@ mod public_bundle_tests {
     params(("libraryId" = uuid::Uuid, Path, description = "Library identifier")),
     responses(
         (status = 200, description = "Knowledge library summary", body = KnowledgeLibrarySummaryResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library not found"),
     ),
 )]
 pub async fn get_library_summary(
@@ -196,9 +239,9 @@ pub async fn get_library_summary(
     params(("bundleId" = uuid::Uuid, Path, description = "Context bundle identifier")),
     responses(
         (status = 200, description = "Context bundle detail", body = KnowledgeContextBundleDetailResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the bundle"),
-        (status = 404, description = "Bundle not found"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Bundle or its library not found"),
     ),
 )]
 pub async fn get_context_bundle(
@@ -227,7 +270,7 @@ pub async fn get_context_bundle(
     let traces = traces
         .into_iter()
         .map(|mut trace| {
-            redact_candidate_identity_trace(&mut trace.diagnostics_json);
+            redact_library_diagnostics(&mut trace.diagnostics_json);
             trace
         })
         .collect();
@@ -241,13 +284,14 @@ pub async fn get_context_bundle(
     }))
 }
 
-/// The public context-bundle projection authorizes only the library. Candidate
-/// identities can reference sources that are no longer readable after a
-/// revocation or revision change, so this projection must never serialize
-/// them. The internal trace row keeps them for the query-execution path.
-fn redact_candidate_identity_trace(diagnostics: &mut serde_json::Value) {
-    if let Some(object) = diagnostics.as_object_mut() {
-        object.remove("candidateIdentityTrace");
+// Trace diagnostics start as a copy of the bundle's assembly diagnostics.
+fn redact_library_diagnostics(diagnostics: &mut serde_json::Value) {
+    let Some(fields) = diagnostics.as_object_mut() else {
+        *diagnostics = serde_json::json!({});
+        return;
+    };
+    for key in ["candidateIdentityTrace", "assistantGrounding", "verificationWarnings", "queryIr"] {
+        fields.remove(key);
     }
 }
 
@@ -279,8 +323,8 @@ pub struct KnowledgeLibraryGenerationListResponse {
     params(("libraryId" = uuid::Uuid, Path, description = "Library identifier")),
     responses(
         (status = 200, description = "Current library generation, if available", body = KnowledgeLibraryGenerationListResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Library not found"),
     ),
 )]
@@ -311,17 +355,17 @@ mod tests {
     fn public_bundle_projection_redacts_candidate_identity_trace() {
         let mut diagnostics = json!({
             "candidateIdentityTrace": {"candidates": [{"chunkId": "x"}]},
+            "queryIr": {"subjects": ["private"]},
             "bundleAssemblyMs": 3
         });
-        redact_candidate_identity_trace(&mut diagnostics);
-        assert!(diagnostics.get("candidateIdentityTrace").is_none());
-        assert_eq!(diagnostics["bundleAssemblyMs"], 3);
+        redact_library_diagnostics(&mut diagnostics);
+        assert_eq!(diagnostics, json!({"bundleAssemblyMs": 3}));
     }
 
     #[test]
-    fn redaction_is_a_noop_for_non_object_diagnostics() {
+    fn public_bundle_hides_opaque_diagnostics() {
         let mut diagnostics = json!("opaque");
-        redact_candidate_identity_trace(&mut diagnostics);
-        assert_eq!(diagnostics, json!("opaque"));
+        redact_library_diagnostics(&mut diagnostics);
+        assert_eq!(diagnostics, json!({}));
     }
 }

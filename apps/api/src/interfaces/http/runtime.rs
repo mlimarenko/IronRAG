@@ -18,7 +18,7 @@ use crate::{
     interfaces::http::{
         auth::AuthContext,
         authorization::{
-            POLICY_RUNTIME_READ, ensure_runtime_count_scope_visible,
+            POLICY_RUNTIME_READ, ensure_runtime_query_scope_visible,
             load_runtime_execution_and_authorize,
         },
         router_support::{
@@ -144,7 +144,7 @@ pub async fn get_runtime_execution(
     )
     .await
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-    ensure_runtime_count_scope_visible(&auth, &state, &execution).await?;
+    ensure_runtime_query_scope_visible(&auth, &state, &execution).await?;
     Ok(Json(map_runtime_execution_response(
         map_runtime_execution_row(execution)?,
         build_policy_summary(
@@ -199,7 +199,7 @@ pub async fn get_runtime_execution_trace(
     )
     .await
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-    ensure_runtime_count_scope_visible(&auth, &state, &execution).await?;
+    ensure_runtime_query_scope_visible(&auth, &state, &execution).await?;
     let trace = map_runtime_trace_view(execution, stages, actions, policy_decisions)?;
     Ok(Json(map_runtime_trace_response(trace)))
 }

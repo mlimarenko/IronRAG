@@ -1,7 +1,10 @@
 use sqlx::{Executor, PgPool, Postgres};
 use uuid::Uuid;
 
-use super::query_fragments::{runtime_graph_node_columns, runtime_graph_node_conflict_update};
+use super::query_fragments::{
+    runtime_graph_node_columns, runtime_graph_node_conflict_update,
+    runtime_graph_rows_by_identity_keys,
+};
 use super::types::{RuntimeGraphNodeIdRow, RuntimeGraphNodeRow, RuntimeGraphSubTypeHintRow};
 
 /// Maximum byte length of a persisted `runtime_graph_node.label`.
@@ -202,15 +205,8 @@ pub struct RuntimeGraphNodeUpsertInput {
     pub support_count: i32,
 }
 
-/// Bulk UPSERT of runtime graph nodes. One round-trip replaces N
-/// sequential `upsert_runtime_graph_node` calls — on a typical chunk
-/// merge (15 entities + 10 relations × 2 endpoints = up to 35 node
-/// upserts) this collapses 35 fan-out INSERT/UPDATE round-trips into
-/// one, which (a) dramatically shortens pool-hold time and (b) lets
-/// Postgres batch the WAL flush instead of fsyncing per row. `inputs`
-/// may contain duplicate identity keys; the last duplicate wins per
-/// ON CONFLICT semantics, matching what the serial fan-out path did
-/// under race conditions.
+/// Writes nodes in one statement. Each identity key must occur at most once:
+/// PostgreSQL cannot update the same conflicting row twice in one insert.
 ///
 /// RETURNING order is not guaranteed to match input order. Callers
 /// index the result by `identity_key`.
@@ -283,15 +279,7 @@ where
     .await
 }
 
-/// Bulk-loads active runtime graph nodes for a projection version by
-/// identity key set. One round-trip replaces N single-key lookups — on a
-/// chunk merge with 15 entities and 10 relations this collapses ~35
-/// sequential `get_runtime_graph_node_by_key` calls into one indexed
-/// range scan, reducing pool-hold time and lock-wait pressure during
-/// `merge_chunk_graph_candidates`.
-///
-/// Returns the rows in the same order they appear in `identity_keys`.
-/// Keys with no matching row are simply absent from the result.
+/// Loads matching nodes in one projection. Match rows by identity key, not position.
 ///
 /// # Errors
 /// Returns any `SQLx` error raised while querying the graph nodes.
@@ -322,14 +310,9 @@ where
     if identity_keys.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as::<_, RuntimeGraphNodeRow>(concat!(
-        "select ",
-        runtime_graph_node_columns!(),
-        "
-         from runtime_graph_node
-         where library_id = $1
-           and projection_version = $2
-           and \u{63}anonical_key = any($3)"
+    sqlx::query_as::<_, RuntimeGraphNodeRow>(runtime_graph_rows_by_identity_keys!(
+        "runtime_graph_node",
+        runtime_graph_node_columns!()
     ))
     .bind(library_id)
     .bind(projection_version)
@@ -443,4 +426,87 @@ pub async fn list_observed_sub_type_hints(
     .bind(projection_version)
     .fetch_all(pool)
     .await
+}
+
+/// Pre-resolved node row for staged whole-library graph rebuild bulk inserts.
+///
+/// The staging buffer assigns each distinct `identity_key` a stable UUID and
+/// merges multi-chunk node fields in memory, so flush writes each unique row
+/// once without `ON CONFLICT` or `RETURNING` round-trips.
+#[derive(Debug, Clone)]
+pub struct RuntimeGraphStagedNodeInsert {
+    pub id: Uuid,
+    pub identity_key: String,
+    pub label: String,
+    pub node_type: String,
+    pub document_id: Option<Uuid>,
+    pub aliases_json: serde_json::Value,
+    pub summary: Option<String>,
+    pub metadata_json: serde_json::Value,
+    pub support_count: i32,
+}
+
+/// Inserts pre-deduplicated staged nodes into a fresh projection version.
+///
+/// Callers must pass unique `identity_key` values for `(library_id,
+/// projection_version)` and enforce the `document_id` / `node_type` invariant.
+///
+/// # Errors
+/// Returns any `SQLx` error raised while inserting the staged graph nodes.
+pub async fn bulk_insert_runtime_graph_nodes_with_ids_with_executor<'e, E>(
+    executor: E,
+    library_id: Uuid,
+    projection_version: i64,
+    inputs: &[RuntimeGraphStagedNodeInsert],
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    if inputs.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<Uuid> = inputs.iter().map(|i| i.id).collect();
+    let identity_keys: Vec<&str> = inputs.iter().map(|i| i.identity_key.as_str()).collect();
+    let labels: Vec<&str> =
+        inputs.iter().map(|i| clamp_runtime_graph_label(i.label.as_str())).collect();
+    let node_types: Vec<&str> = inputs.iter().map(|i| i.node_type.as_str()).collect();
+    let document_ids: Vec<Option<Uuid>> = inputs.iter().map(|i| i.document_id).collect();
+    let aliases_jsons: Vec<serde_json::Value> =
+        inputs.iter().map(|i| i.aliases_json.clone()).collect();
+    let summaries: Vec<Option<&str>> = inputs.iter().map(|i| i.summary.as_deref()).collect();
+    let metadatas: Vec<serde_json::Value> =
+        inputs.iter().map(|i| i.metadata_json.clone()).collect();
+    let supports: Vec<i32> = inputs.iter().map(|i| i.support_count).collect();
+
+    let result = sqlx::query(
+        "insert into runtime_graph_node (
+            id, library_id, \u{63}anonical_key, label, node_type, document_id, aliases_json, summary,
+            metadata_json, support_count, projection_version
+         )
+         select
+            t.id, $1::uuid, t.\u{63}anonical_key, t.label, t.node_type, t.document_id, t.aliases_json,
+            t.summary, t.metadata_json, t.support_count, $2::bigint
+         from unnest(
+            $3::uuid[], $4::text[], $5::text[], $6::text[], $7::uuid[], $8::jsonb[],
+            $9::text[], $10::jsonb[], $11::int[]
+         ) as t(
+            id, \u{63}anonical_key, label, node_type, document_id, aliases_json, summary,
+            metadata_json, support_count
+         )",
+    )
+    .bind(library_id)
+    .bind(projection_version)
+    .bind(&ids)
+    .bind(&identity_keys)
+    .bind(&labels)
+    .bind(&node_types)
+    .bind(&document_ids)
+    .bind(&aliases_jsons)
+    .bind(&summaries)
+    .bind(&metadatas)
+    .bind(&supports)
+    .execute(executor)
+    .await?;
+
+    Ok(result.rows_affected())
 }

@@ -117,24 +117,38 @@ async function expectNoOverflow(page: Page, width: number) {
   ).toEqual({ scroll: width, width })
 }
 
-async function expectFooter(page: Page, width: number, update: boolean) {
+async function expectFooter(page: Page, scenario: Scenario, update: boolean) {
   await expect(page.locator('.shell-footer__build')).toHaveText(VERSION)
   const links = update ? [RELEASE, GITHUB, API] : [GITHUB, API]
-  for (const href of links) await expect(footerLink(page, href)).toBeVisible()
+  const linkBoxes = await Promise.all(
+    links.map(async (href) => {
+      const linkBox = await box(footerLink(page, href))
+      expect(linkBox.width).toBeGreaterThanOrEqual(24)
+      expect(linkBox.height).toBeGreaterThanOrEqual(24)
+      return linkBox
+    }),
+  )
   const dividers = await page
     .locator('.shell-footer__divider')
     .evaluateAll((nodes) => nodes.map((node) => getComputedStyle(node).display))
   expect(dividers).toHaveLength(2)
-  expect(dividers.every((display) => display === (width === 320 ? 'none' : 'block'))).toBe(true)
+  expect(dividers.every((display) => display === (scenario.width === 320 ? 'none' : 'block'))).toBe(
+    true,
+  )
   const footer = await box(page.locator('.shell-footer'))
-  if (width > 320) expect(footer.height).toBeLessThanOrEqual(40)
-  else expect(footer.height).toBeGreaterThanOrEqual(44)
-  if (width === 320) {
-    for (const href of links) {
-      const link = await box(footerLink(page, href))
-      expect(link.width).toBeGreaterThanOrEqual(44)
-      expect(link.height).toBeGreaterThanOrEqual(44)
+  if (scenario.font && scenario.font > 100) {
+    expect(footer.height).toBeGreaterThan(36)
+    for (let i = 0; i < linkBoxes.length; i++) {
+      const a = linkBoxes[i]!
+      for (let j = i + 1; j < linkBoxes.length; j++) {
+        const b = linkBoxes[j]!
+        const overlap =
+          b.x < a.x + a.width && a.x < b.x + b.width && b.y < a.y + a.height && a.y < b.y + b.height
+        expect(overlap).toBe(false)
+      }
     }
+  } else {
+    expect(footer.height).toBeLessThanOrEqual(36)
   }
   await footerLink(page, GITHUB).focus()
   await page.keyboard.press('Tab')
@@ -258,7 +272,7 @@ for (const scenario of scenarios) {
       } else {
         await expectScopeDialog(context, page, dialogName)
       }
-      await expectFooter(page, scenario.width, !!scenario.banner)
+      await expectFooter(page, scenario, !!scenario.banner)
       await expectNoOverflow(page, scenario.width)
       await page.screenshot({ path: testInfo.outputPath(`${scenario.id}.png`) })
       await issues.assertClean()

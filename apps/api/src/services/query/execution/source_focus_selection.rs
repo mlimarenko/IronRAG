@@ -34,7 +34,6 @@ pub(super) struct SourceFocusLimits {
 pub(super) fn select_query_focused_source_rows_with_declaration_reach(
     rows: &[KnowledgeChunkRow],
     focus_keywords: &[String],
-    pagination_requested: bool,
     anchor_indexes: &[i32],
     limits: SourceFocusLimits,
     existing_chunk_ids: &HashSet<Uuid>,
@@ -43,12 +42,7 @@ pub(super) fn select_query_focused_source_rows_with_declaration_reach(
     if limit == 0 {
         return Vec::new();
     }
-    let candidates = ranked_query_focused_source_rows(
-        rows,
-        focus_keywords,
-        pagination_requested,
-        anchor_indexes,
-    );
+    let candidates = ranked_query_focused_source_rows(rows, focus_keywords, anchor_indexes);
     let baseline_chunk_ids = candidates
         .iter()
         .take(limit)
@@ -89,7 +83,6 @@ pub(super) fn select_query_focused_source_rows_with_declaration_reach(
 fn ranked_query_focused_source_rows<'a>(
     rows: &'a [KnowledgeChunkRow],
     focus_keywords: &[String],
-    pagination_requested: bool,
     anchor_indexes: &[i32],
 ) -> Vec<RankedQueryFocusedSourceRow<'a>> {
     if rows.is_empty() || focus_keywords.is_empty() {
@@ -102,8 +95,7 @@ fn ranked_query_focused_source_rows<'a>(
         .filter_map(|row| {
             let text =
                 format!("{}\n{}", row.content_text, row.window_text.as_deref().unwrap_or_default());
-            let score =
-                technical_chunk_selection_score(&text, focus_keywords, pagination_requested);
+            let score = technical_chunk_selection_score(&text, focus_keywords);
             let document_start_offset = row
                 .span_start
                 .and_then(|offset| usize::try_from(offset.max(0)).ok())

@@ -1,3 +1,4 @@
+use super::super::graph_retrieval::prepare_graph_query_relevance;
 use super::graph_evidence_loading::graph_evidence_from_hydrated_chunks;
 use super::test_prelude::*;
 
@@ -53,7 +54,9 @@ fn graph_evidence_targets_for_query_include_lexical_node_outside_visible_bundle(
         ..build_query_plan("Which endpoint does the needle setup use?", None, Some(8), None)
     };
 
-    let targets = graph_evidence_targets_for_query(&[], &[], &plan, None, &[], &graph_index);
+    let prepared = prepare_graph_query_relevance(&plan, None, &[], &graph_index);
+    let targets =
+        graph_evidence_targets_for_query(&[], &[], &plan, None, &[], &graph_index, &prepared);
 
     assert!(targets.contains(&("node".to_string(), needle.id)));
 }
@@ -80,7 +83,9 @@ fn graph_evidence_targets_for_query_keep_retrieved_bundle_targets_first() {
         score: Some(0.1),
     }];
 
-    let targets = graph_evidence_targets_for_query(&entities, &[], &plan, None, &[], &graph_index);
+    let prepared = prepare_graph_query_relevance(&plan, None, &[], &graph_index);
+    let targets =
+        graph_evidence_targets_for_query(&entities, &[], &plan, None, &[], &graph_index, &prepared);
 
     assert_eq!(targets.first(), Some(&("node".to_string(), bundle_node.id)));
     assert!(targets.contains(&("node".to_string(), query_node.id)));
@@ -90,7 +95,9 @@ fn graph_evidence_targets_for_query_keep_retrieved_bundle_targets_first() {
 fn graph_evidence_targets_for_query_return_full_bundle_without_supplemental_targets() {
     let (_, query_node, graph_index, plan, entities) = graph_target_pressure_fixture();
 
-    let targets = graph_evidence_targets_for_query(&entities, &[], &plan, None, &[], &graph_index);
+    let prepared = prepare_graph_query_relevance(&plan, None, &[], &graph_index);
+    let targets =
+        graph_evidence_targets_for_query(&entities, &[], &plan, None, &[], &graph_index, &prepared);
 
     assert_eq!(targets.len(), 48);
     assert!(!targets.contains(&("node".to_string(), query_node.id)));
@@ -101,6 +108,8 @@ fn graph_evidence_targets_for_query_prioritize_explicit_targets_under_cap_pressu
     let (bundle_nodes, query_node, graph_index, plan, entities) = graph_target_pressure_fixture();
     let ir = target_entities_query_ir(&["Needle"]);
     let target_entity_profiles = graph_target_entity_profiles(Some(&ir), &graph_index);
+    let prepared =
+        prepare_graph_query_relevance(&plan, Some(&ir), &target_entity_profiles, &graph_index);
 
     let targets = graph_evidence_targets_for_query(
         &entities,
@@ -109,6 +118,7 @@ fn graph_evidence_targets_for_query_prioritize_explicit_targets_under_cap_pressu
         Some(&ir),
         &target_entity_profiles,
         &graph_index,
+        &prepared,
     );
 
     assert_eq!(targets.len(), 48);
@@ -175,6 +185,8 @@ fn graph_evidence_targets_for_query_can_use_document_nodes_as_source_anchors() {
         .collect::<Vec<_>>();
     let ir = target_entities_query_ir(&["Acmew"]);
     let target_entity_profiles = graph_target_entity_profiles(Some(&ir), &graph_index);
+    let prepared =
+        prepare_graph_query_relevance(&plan, Some(&ir), &target_entity_profiles, &graph_index);
 
     let targets = graph_evidence_targets_for_query(
         &entities,
@@ -183,6 +195,7 @@ fn graph_evidence_targets_for_query_can_use_document_nodes_as_source_anchors() {
         Some(&ir),
         &target_entity_profiles,
         &graph_index,
+        &prepared,
     );
 
     assert_eq!(targets.first(), Some(&("node".to_string(), target_document.id)));
@@ -202,6 +215,8 @@ fn graph_evidence_targets_for_query_keep_multi_anchor_node_under_target_cap_pres
     let ir = target_entities_query_ir(&["Beacon", "Harbor Delta"]);
 
     let target_entity_profiles = graph_target_entity_profiles(Some(&ir), &graph_index);
+    let prepared =
+        prepare_graph_query_relevance(&plan, Some(&ir), &target_entity_profiles, &graph_index);
     let targets = graph_evidence_targets_for_query(
         &[],
         &[],
@@ -209,6 +224,7 @@ fn graph_evidence_targets_for_query_keep_multi_anchor_node_under_target_cap_pres
         Some(&ir),
         &target_entity_profiles,
         &graph_index,
+        &prepared,
     );
 
     assert!(
@@ -334,6 +350,7 @@ fn graph_evidence_context_line_formats_delimited_row_fields() {
         target_kind: "node".to_string(),
         target_id: Uuid::now_v7(),
         document_id: Some(document_id),
+        revision_id: Some(Uuid::now_v7()),
         chunk_id: Some(Uuid::now_v7()),
         source_file_name: Some("alpha-source".to_string()),
         page_ref: None,
@@ -372,6 +389,13 @@ fn graph_evidence_context_line_keeps_evidence_separate_from_its_header() {
     assert_eq!(evidence, "- Column Alpha: keep A\n- Column Beta: keep B");
     assert_eq!(line.passage_evidence_text(), Some(evidence));
     assert_eq!(line.rendered(), format!("[graph-evidence source=\"alpha-source\"]\n{evidence}"));
+    assert_eq!(line.passage_origin(), row.document_id.zip(row.revision_id));
+    row.chunk_id = None;
+    let unhydrated = graph_evidence_context_line(&row, &graph_index, &source_labels, &[])
+        .expect("a graph passage need not have a chunk");
+    assert_eq!(unhydrated.passage_origin(), row.document_id.zip(row.revision_id));
+    row.revision_id = None;
+    assert!(graph_evidence_context_line(&row, &graph_index, &source_labels, &[]).is_none());
 }
 
 #[test]

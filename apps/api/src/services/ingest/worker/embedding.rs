@@ -29,10 +29,7 @@ pub(super) async fn embed_ingest_content(
     let attempt_id = context.attempt_id;
     let revision_id = context.revision_id;
     let cancellation = &context.cancellation;
-    // --- Stage: embed_chunk ---------------------------------------------------
-    // Chunk embedding is required for a readable revision. Failure marks
-    // vector/graph readiness failed and aborts this attempt; the worker does
-    // not continue into graph extraction with a partial vector inventory.
+    // Text is already readable. Graph extraction must wait for all chunk vectors.
     cancellation.check(job.id)?;
     state
         .application_services

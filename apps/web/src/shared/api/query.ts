@@ -1,5 +1,6 @@
 import { Query } from './generated'
 import { readExecutionDetail } from './queryExecutionDetail'
+import { readCreatedSession } from './querySession'
 import { ApiError, readApiErrorBody, unwrap } from './runtime'
 import { currentSessionEpoch, reportUnauthorizedResponse } from './sessionLifecycle'
 import type {
@@ -286,10 +287,11 @@ export const queryApi = {
     Query.listQuerySessions({ path: { libraryId: params.libraryId } }).then(
       (result): AssistantSessionListItem[] => unwrap(result).items,
     ),
-  createSession: (_workspaceId: string, libraryId: string) =>
-    Query.createQuerySession({ path: { libraryId }, body: {} }).then(
-      (result): AssistantSessionListItem => unwrap(result),
-    ),
+  createSession: async (workspaceId: string, libraryId: string) => {
+    const result = await Query.createQuerySession({ path: { libraryId }, body: {} })
+    const session = unwrap(result)
+    return readCreatedSession(result.response?.status, session, workspaceId, libraryId)
+  },
   renameSession: (sessionId: string, title: string) =>
     Query.renameQuerySession({ body: { title }, path: { sessionId } }).then(
       (result): AssistantSessionListItem => unwrap(result),

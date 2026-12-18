@@ -9,22 +9,15 @@ A connector script typically does::
     settings = MySettings()  # extends BaseConnectorSettings
     app = build_app(settings, lambda settings, policies: MyAdapter(settings))
 
-``build_app`` loads routing first and then builds the adapter through the
-factory, handing it the live per-kind policy table (the object the routing
-reloader updates in place). It wires routing, state, policy, orchestrator,
-sync manager, pidfile, IronRAG client, and exposes:
+``build_app`` passes the adapter the live policy table. A routing reload
+updates that table in place.
 
-* ``GET /health`` — liveness probe, no auth.
-* ``POST /sync/run`` — manual sweep trigger, requires admin bearer.
-* ``POST /webhook/{name}`` — generic adapter-driven webhook intake.
-  The ``webhook_factory`` callback returns one :class:`WebhookHandler` per
-  ``name``; the framework does bearer-auth and JSON parsing, then hands the
-  parsed payload to the handler.
+``GET /health`` is public. ``GET /sync/status``, ``POST /sync/run`` and
+``POST /webhook/{name}`` require the admin bearer. Each :class:`WebhookHandler`
+can require an additional signature and receives a parsed JSON object.
 
-The lifespan acquires the pidfile, starts the mode's sweep workers, and
-releases everything on shutdown. Webhook-only dependent connectors request
-coalesced background canonical sweeps after deliveries; their periodic poller
-remains disabled.
+In webhook-only mode, connectors with dependents share a background cleanup
+sweep across deliveries. They do not poll periodically.
 """
 
 from __future__ import annotations
@@ -44,7 +37,6 @@ from .config import BaseConnectorSettings, PolicyDefaults, RunMode
 from .ironrag import IronRagClient
 from .observability import configure_logging, get_logger
 from .orchestrator import Orchestrator
-from .pidfile import PidfileLock
 from .routing import (
     PolicyOverrides,
     Router,
@@ -88,7 +80,6 @@ class ConnectorComponents:
     routing_reloader: RoutingReloader
     state: StateStore
     orchestrator: Orchestrator
-    pidfile: PidfileLock
 
 
 def build_components(
@@ -120,17 +111,18 @@ def build_components(
         policy_overrides=list(routing.policies.keys()),
     )
 
-    state = StateStore(settings.state_db_path)
-    orchestrator = Orchestrator(
-        adapter=adapter,
-        ironrag=ironrag,
-        router=router,
-        state=state,
-        policies=policies,
-    )
-    pidfile_path = settings.pidfile_path or settings.state_db_path.with_name(
-        f"ironrag-connector-{adapter.name}.pid"
-    )
+    state = StateStore.open_writer(settings, adapter.name)
+    try:
+        orchestrator = Orchestrator(
+            adapter=adapter,
+            ironrag=ironrag,
+            router=router,
+            state=state,
+            policies=policies,
+        )
+    except BaseException:
+        state.close()
+        raise
     return ConnectorComponents(
         adapter,
         ironrag,
@@ -139,7 +131,6 @@ def build_components(
         routing_reloader,
         state,
         orchestrator,
-        PidfileLock(pidfile_path),
     )
 
 
@@ -151,6 +142,18 @@ def build_app(
 ) -> FastAPI:
     """Build the FastAPI app with the shared connector components."""
     components = build_components(settings, adapter_factory)
+    try:
+        return _build_app(settings, components, webhook_factory)
+    except BaseException:
+        components.state.close()
+        raise
+
+
+def _build_app(
+    settings: BaseConnectorSettings,
+    components: ConnectorComponents,
+    webhook_factory: WebhookFactory | None,
+) -> FastAPI:
     adapter = components.adapter
     ironrag = components.ironrag
     router = components.router
@@ -158,7 +161,6 @@ def build_app(
     routing_reloader = components.routing_reloader
     state = components.state
     orchestrator = components.orchestrator
-    pidfile = components.pidfile
     sync_manager = SyncManager(
         adapter=adapter,
         ironrag=ironrag,
@@ -185,9 +187,7 @@ def build_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        pidfile.acquire()
         async with AsyncExitStack() as resources:
-            resources.callback(pidfile.release)
             resources.callback(state.close)
             resources.push_async_callback(adapter.close)
             resources.push_async_callback(ironrag.aclose)
@@ -312,6 +312,11 @@ def _mount_webhook(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"invalid JSON payload: {exc}",
             ) from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid JSON payload: expected an object",
+            )
         try:
             result = await handler.handler(payload)
         finally:

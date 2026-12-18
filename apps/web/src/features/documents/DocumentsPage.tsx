@@ -1,8 +1,10 @@
 import { AlertTriangle, FilePlus2 } from 'lucide-react'
+import { useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { LibraryBindingsLink, LibraryRequired } from '@/app/LibraryState'
 import { useCan } from '@/shared/auth/useCan'
+import type { TableColumnPreferences } from '@/shared/data-grid'
 import { useApp } from '@/shared/contexts/app-context'
 import { uploadStateLabel } from '@/shared/lib/enumLabels'
 import { Badge, PageHeader, ScreenState, Tabs } from '@/shared/ui'
@@ -12,10 +14,12 @@ import { DocumentInspector } from './DocumentInspector'
 import { DocumentList } from './DocumentList'
 import { UploadDialog } from './UploadDialog'
 import { WebIngestPanel } from './WebIngestPanel'
+import { DocumentBatchProgress } from './components/documents-page/DocumentBatchProgress'
 import { DocumentsPageActions } from './components/documents-page/DocumentsPageActions'
 import {
   hasRecordedSpend,
   isLibraryEmpty,
+  useDocumentsColumnPreferences,
   useDocumentsPageUrlState,
   useDocumentsTableState,
 } from './components/documents-page/documentsPageState'
@@ -26,8 +30,9 @@ import { useWebIngestController } from './components/documents-page/useWebIngest
 
 export default function DocumentsPage() {
   const { t } = useTranslation()
-  const { activeLibrary, activeWorkspace, locale } = useApp()
+  const { activeLibrary, activeWorkspace, locale, user } = useApp()
   const [tableState, setTableState] = useDocumentsTableState()
+  const [columnPreferences, setColumnPreferences] = useDocumentsColumnPreferences(user?.id ?? '')
   const url = useDocumentsPageUrlState({
     libraryId: activeLibrary?.id ?? null,
     tableState,
@@ -36,10 +41,12 @@ export default function DocumentsPage() {
   if (!activeLibrary) return <LibraryRequired title={t('documents.title')} />
   return (
     <DocumentsLibraryPage
-      key={activeLibrary.id}
+      key={`${user?.id}:${activeLibrary.id}`}
       activeLibrary={activeLibrary}
       activeWorkspace={activeWorkspace}
+      columnPreferences={columnPreferences}
       locale={locale}
+      onColumnPreferencesChange={setColumnPreferences}
       url={url}
     />
   )
@@ -48,17 +55,23 @@ export default function DocumentsPage() {
 function DocumentsLibraryPage({
   activeLibrary,
   activeWorkspace,
+  columnPreferences,
   locale,
+  onColumnPreferencesChange,
   url,
 }: Readonly<{
   activeLibrary: Library
   activeWorkspace: Workspace | null
+  columnPreferences: TableColumnPreferences
   locale: Locale
+  onColumnPreferencesChange: (next: TableColumnPreferences) => void
   url: ReturnType<typeof useDocumentsPageUrlState>
 }>) {
   const { t } = useTranslation()
   const { can } = useCan()
   const canConfigure = can('ai.configure')
+  const refreshButton = useRef<HTMLButtonElement>(null)
+  const fallbackFocus = useCallback(() => refreshButton.current, [])
   const tab = url.tab
   const documents = useDocumentsQueries({
     activeLibrary,
@@ -102,6 +115,7 @@ function DocumentsLibraryPage({
     items: documents.items,
     loadFirstPage: documents.loadFirstPage,
     pageSize: url.pageSize,
+    selectionScope: JSON.stringify([url.searchQuery, url.filtersKey, url.indexingBucket]),
     sortBy: documents.sortBy,
     sortOrder: documents.sortOrder,
     indexing: url.indexing,
@@ -150,6 +164,7 @@ function DocumentsLibraryPage({
         title={t('documents.title')}
         actions={
           <DocumentsPageActions
+            refreshButton={refreshButton}
             canAdd={canAdd}
             ingestionReady={activeLibrary.ingestionReady}
             onAdd={onDocuments ? () => uploads.fileInputRef.current?.click() : web.openCreateDialog}
@@ -197,6 +212,15 @@ function DocumentsLibraryPage({
           </div>
         ))}
       </div>
+      {list.batches.map((batch) => (
+        <DocumentBatchProgress
+          key={batch.id}
+          batch={batch}
+          dismiss={list.dismissBatch}
+          fallbackFocus={fallbackFocus}
+          refresh={documents.loadFirstPage}
+        />
+      ))}
       <Tabs
         id="documents"
         label={t('nav.documents')}
@@ -218,9 +242,12 @@ function DocumentsLibraryPage({
             <div className={`table-page__body${hasExpenses ? '' : ' [&>.cost-strip]:hidden'}`}>
               <DocumentList
                 canWrite={canEdit || canDelete}
+                columnPreferences={columnPreferences}
                 documents={documents}
+                fallbackFocus={fallbackFocus}
                 list={list}
                 locale={locale}
+                onColumnPreferencesChange={onColumnPreferencesChange}
                 url={url}
               />
             </div>
@@ -241,6 +268,7 @@ function DocumentsLibraryPage({
         document={documents.selectedDoc}
         detailPending={documents.inspectorDetailPending}
         errorMessage={documents.errorMessage}
+        fallbackFocus={fallbackFocus}
         fetchSelectedDetail={documents.fetchSelectedDetail}
         lifecycle={documents.inspectorLifecycle}
         loadFirstPage={documents.loadFirstPage}

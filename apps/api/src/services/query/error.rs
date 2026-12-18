@@ -110,18 +110,6 @@ impl QueryServiceError {
         }
     }
 
-    /// Whether a failure of the chunk-embedding stage should KEEP the chunk
-    /// vectors already persisted for this revision instead of wiping them.
-    ///
-    /// Explicitly typed provider failures leave successfully persisted batches
-    /// valid: the next attempt's resume path re-uses them and embeds only the
-    /// missing remainder. Repository, cancellation, correctness, and unknown
-    /// failures must wipe partial state because reuse may be unsafe.
-    #[must_use]
-    pub const fn preserves_partial_vectors(&self) -> bool {
-        matches!(self, Self::Provider(_) | Self::EmbeddingProvider { .. })
-    }
-
     #[must_use]
     pub const fn provider_call_id(&self) -> Option<Uuid> {
         match self {
@@ -225,35 +213,10 @@ impl From<ApiError> for QueryServiceError {
 #[cfg(test)]
 mod tests {
     use super::QueryServiceError;
-    use crate::shared::provider_failure::ProviderFailure;
     use crate::{
         integrations::retry::ProviderCallError,
         services::query::execution::retrieval_plan::RetrievalPlanningError,
     };
-    use uuid::Uuid;
-
-    // BUG B: only explicitly typed provider failures preserve partial vectors;
-    // terminal, repository, and unknown failures must still wipe them.
-    #[test]
-    fn only_provider_unavailable_preserves_partial_vectors() {
-        assert!(
-            QueryServiceError::Provider(ProviderFailure::unavailable("embedding 429"))
-                .preserves_partial_vectors()
-        );
-        assert!(!QueryServiceError::Cancelled.preserves_partial_vectors());
-        assert!(
-            !QueryServiceError::StateConflict { message: "coverage mismatch".to_string() }
-                .preserves_partial_vectors()
-        );
-        assert!(
-            !QueryServiceError::Internal(anyhow::anyhow!("dimension mismatch"))
-                .preserves_partial_vectors()
-        );
-        assert!(
-            !QueryServiceError::LibraryNotFound { library_id: Uuid::now_v7() }
-                .preserves_partial_vectors()
-        );
-    }
 
     #[test]
     fn retrieval_config_integrity_error_is_a_typed_state_conflict() {
@@ -277,7 +240,6 @@ mod tests {
             let error = QueryServiceError::from(anyhow::anyhow!(message));
 
             assert!(matches!(&error, QueryServiceError::Internal(_)), "{message}");
-            assert!(!error.preserves_partial_vectors(), "{message}");
         }
     }
 
@@ -292,6 +254,5 @@ mod tests {
             QueryServiceError::Provider(failure)
                 if failure.message() == "opaque provider failure"
         ));
-        assert!(error.preserves_partial_vectors());
     }
 }

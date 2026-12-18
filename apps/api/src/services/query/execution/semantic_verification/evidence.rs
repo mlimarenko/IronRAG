@@ -456,7 +456,7 @@ async fn append_segment_sources(
             document_id: block.document_id,
             document_revision_id: block.revision_id,
             locator: SemanticSourceLocator::Segment { segment_id: block.block_id },
-            text: super::super::chunk_support::bounded_evidence_text(&block.text),
+            text: super::super::chunk_support::bounded_evidence_text(&block.text).to_owned(),
             complete_document: None,
         });
     }
@@ -507,7 +507,7 @@ pub(super) fn selected_chunk_source(
         document_id: row.document_id,
         document_revision_id: row.revision_id,
         locator: SemanticSourceLocator::Chunk { chunk_id: row.chunk_id },
-        text: super::super::chunk_support::chunk_own_source_text(row),
+        text: super::super::chunk_support::chunk_answer_source_text(row),
         complete_document: None,
     }
 }
@@ -582,6 +582,19 @@ async fn append_document_sources(
             text == reference.excerpt,
             "selected semantic document slice changed or was projected"
         );
+        if let Some(window) = reference.exact_chunk_window
+            && let Some(source) = sources.iter().find(|source| {
+                matches!(&source.locator, SemanticSourceLocator::Chunk { chunk_id } if *chunk_id == window.chunk_id)
+            })
+        {
+            anyhow::ensure!(
+                source.document_id == reference.document_id
+                    && source.document_revision_id == revision_id
+                    && source.text == text,
+                "selected semantic chunk contradicts document slice"
+            );
+            continue;
+        }
         let complete_document = if start == 0 && end == canonical.len() {
             Some(CompleteDocumentProof {
                 canonical_text_sha256: revision

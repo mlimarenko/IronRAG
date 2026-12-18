@@ -8,7 +8,7 @@ use sqlx::{Executor, FromRow, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
-    CURRENT_LIBRARY_PREPARED_REVISIONS_SQL, CURRENT_LIBRARY_READY_CHUNKS_SQL,
+    CURRENT_LIBRARY_PREPARED_REVISIONS_SQL, CURRENT_LIBRARY_READY_CHUNKS_SQL, GRAPH_LANE_READINESS,
     PUBLISHED_VECTOR_CHANNEL_SQL,
 };
 use crate::domains::query_ir::literal_text_is_identifier_shaped;
@@ -64,12 +64,6 @@ macro_rules! current_knowledge_graph_target {
         )
     };
 }
-
-/// Graph text lanes and late graph membership keep the projection eligibility
-/// that readable view membership used to impose: a revision whose graph is
-/// still processing, or terminally failed, contributes no graph target.
-pub(super) const GRAPH_LANE_READINESS: &str =
-    "current_revision.graph_state in ('ready', 'graph_degraded')";
 
 /// Entity vectors are produced by the graph projection, so their lane requires
 /// both a fully published vector channel and an eligible graph projection from
@@ -271,7 +265,7 @@ pub(crate) use vector_support::{
 pub(crate) use vector_mutation::{
     SupersededChunkVectorSweepReport, advance_vector_source_truth_version,
     delete_ingest_revision_chunk_vectors, delete_projection_chunk_vectors,
-    list_physical_vector_relations_in_transaction, lock_exclusive_vector_mutation_source,
+    list_physical_vector_relations_in_transaction, lock_revision_vector_mutation_source,
     sweep_superseded_chunk_vectors, validate_ingest_revision_vector_coverage,
 };
 

@@ -3,11 +3,14 @@ use super::super::{
     verification::{AnswerVerificationRequest, reconcile_checked_evidence},
 };
 use super::{
-    SEMANTIC_PROVIDER_TIMEOUT, SemanticPreparationError, apply_semantic_report,
-    execute_semantic_verification, load_semantic_sources, preparation_failure_report, prepare,
+    ClarificationResolution, SEMANTIC_PROVIDER_TIMEOUT, SemanticClarification,
+    SemanticPreparationError, apply_semantic_report, execute_semantic_verification,
+    load_semantic_sources, preparation_failure_report, prepare_with_clarifications,
     receipt_matches,
 };
-use crate::domains::query_ir::{QueryAct, VerificationLevel};
+use crate::domains::query_ir::{
+    EntityRole, EvidenceNeed, QueryAct, QueryIR, QueryTargetKind, VerificationLevel,
+};
 use crate::{
     agent_runtime::tasks::query_answer::QueryProviderCall,
     app::state::AppState,
@@ -40,6 +43,26 @@ pub(crate) async fn verify_selected_candidate(
     calls: &mut Vec<QueryProviderCall>,
     iterations: &mut Vec<LlmIterationDebug>,
 ) -> anyhow::Result<()> {
+    verify_selected_candidate_inner(context, stage, calls, iterations, &[]).await.map(|_| ())
+}
+
+pub(crate) async fn verify_selected_candidate_with_clarifications(
+    context: SemanticCandidateContext<'_>,
+    stage: &mut AnswerVerificationStage,
+    calls: &mut Vec<QueryProviderCall>,
+    iterations: &mut Vec<LlmIterationDebug>,
+    clarifications: &[SemanticClarification],
+) -> anyhow::Result<Vec<ClarificationResolution>> {
+    verify_selected_candidate_inner(context, stage, calls, iterations, clarifications).await
+}
+
+async fn verify_selected_candidate_inner(
+    context: SemanticCandidateContext<'_>,
+    stage: &mut AnswerVerificationStage,
+    calls: &mut Vec<QueryProviderCall>,
+    iterations: &mut Vec<LlmIterationDebug>,
+    clarifications: &[SemanticClarification],
+) -> anyhow::Result<Vec<ClarificationResolution>> {
     let SemanticCandidateContext {
         state,
         execution,
@@ -48,25 +71,29 @@ pub(crate) async fn verify_selected_candidate(
         verification_level,
         count_authority,
     } = context;
-    // Lenient queries are descriptive answers covered by the deterministic
-    // literal/claim/conflict verifier. Their semantic pass is the single
-    // largest latency cost and is not required for factual readiness at this
-    // level; exact-value and comparison queries stay on the full verifier.
-    let query_act = stage.generation.query_ir.act;
-    if !should_verify_semantically(verification_level, query_act) {
+    // A supplied clarification always requires the explicit verifier choice.
+    let query_ir = &stage.generation.query_ir;
+    if clarifications.is_empty() && !should_verify_semantically(verification_level, query_ir) {
         tracing::info!(
             execution_id = %execution.query_execution_id,
             ?verification_level,
             "semantic verification skipped for a lenient query"
         );
-        return Ok(());
+        return Ok(Vec::new());
     }
     let preparation_started = std::time::Instant::now();
     let observations = &stage.generation.assistant_grounding.word_counts;
     let word_counts =
         authorized_word_counts(state, execution, count_authority, observations).await?;
-    let prepared = match prepare_candidate(state, execution, question, stage, word_counts.clone())
-        .await
+    let prepared = match prepare_candidate(
+        state,
+        execution,
+        question,
+        stage,
+        word_counts.clone(),
+        clarifications,
+    )
+    .await
     {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -94,13 +121,24 @@ pub(crate) async fn verify_selected_candidate(
                     related_fact_id: None,
                 });
             }
-            return Ok(());
+            return Ok(Vec::new());
         }
     };
-    let mut report = dispatch_selected(&prepared, reuse, calls, iterations, || {
-        execute_semantic_verification(state, execution, &prepared, SEMANTIC_PROVIDER_TIMEOUT)
-    })
-    .await?;
+    let (mut report, mut resolutions) =
+        dispatch_selected_with_clarifications(&prepared, reuse, calls, iterations, || async {
+            let mut attempt = execute_semantic_verification(
+                state,
+                execution,
+                &prepared,
+                SEMANTIC_PROVIDER_TIMEOUT,
+            )
+            .await?;
+            if verification_level == VerificationLevel::Strict {
+                super::policy::preserve_strict_excerpt_answer(&mut attempt.report);
+            }
+            Ok(attempt)
+        })
+        .await?;
     // A head swap during provider I/O must not turn a paid response into a
     // current-readable verification. Retain the response and its exact usage.
     if let Some(auth) = count_authority.filter(|_| !word_counts.is_empty()) {
@@ -120,13 +158,17 @@ pub(crate) async fn verify_selected_candidate(
             );
         }
     }
-    let refreshed = prepare_candidate(state, execution, question, stage, word_counts).await;
-    if !refreshed.as_ref().is_ok_and(|fresh| receipt_matches(fresh, &report)) {
+    let refreshed =
+        prepare_candidate(state, execution, question, stage, word_counts, clarifications).await;
+    if !refreshed.as_ref().is_ok_and(|fresh| {
+        fresh.clarifications.as_slice() == clarifications && receipt_matches(fresh, &report)
+    }) {
         report = prepared.failed(
             SemanticFailureCode::InvalidProvenance,
             report.elapsed_ms,
             report.provider_call_id,
         );
+        resolutions.clear();
     }
     reconcile_checked_evidence(
         AnswerVerificationRequest {
@@ -141,7 +183,7 @@ pub(crate) async fn verify_selected_candidate(
         &report,
     );
     apply_semantic_report(&mut stage.verification, report);
-    Ok(())
+    Ok(resolutions)
 }
 
 async fn authorized_word_counts(
@@ -182,6 +224,7 @@ async fn prepare_candidate(
     question: &str,
     stage: &AnswerVerificationStage,
     word_counts: Vec<ironrag_contracts::assistant::semantic_verification::SemanticWordCount>,
+    clarifications: &[SemanticClarification],
 ) -> Result<super::PreparedSemanticVerification, SemanticPreparationError> {
     let sources = load_semantic_sources(
         state,
@@ -192,28 +235,47 @@ async fn prepare_candidate(
     )
     .await;
     if word_counts.is_empty() {
-        return prepare(question, &stage.generation.answer, sources?);
+        return prepare_with_clarifications(
+            question,
+            &stage.generation.answer,
+            sources?,
+            clarifications.to_vec(),
+        );
     }
     let sources = match sources {
         Err(SemanticPreparationError::NoEvidence) => Vec::new(),
         sources => sources?,
     };
-    super::preparation::prepare_with_word_counts(
+    super::preparation::prepare_with_word_counts_and_clarifications(
         question,
         &stage.generation.answer,
         sources,
         word_counts,
+        clarifications.to_vec(),
     )
 }
 
-/// Semantic verification is mandatory where formal checks cannot bound the
-/// answer: exact-value, comparison, enumeration and procedural queries keep the
-/// full verifier. Only descriptive and meta questions, which the deterministic
-/// literal/claim/conflict verifier covers at `Lenient`, skip the paid pass.
+/// Matching literals cannot prove that each requested property belongs to
+/// the right subject, or that a described procedure covers every step.
 #[must_use]
-pub(crate) const fn should_verify_semantically(level: VerificationLevel, act: QueryAct) -> bool {
+pub(crate) fn should_verify_semantically(level: VerificationLevel, query_ir: &QueryIR) -> bool {
+    let mut objects = query_ir
+        .target_entities
+        .iter()
+        .filter(|entity| entity.role == EntityRole::Object)
+        .map(|entity| entity.label.trim())
+        .filter(|label| !label.is_empty());
     !matches!(level, VerificationLevel::Lenient)
-        || !matches!(act, QueryAct::Describe | QueryAct::Meta)
+        || !matches!(query_ir.act, QueryAct::Describe | QueryAct::Meta)
+        || matches!(query_ir.evidence_need, EvidenceNeed::CurrentState | EvidenceNeed::Completion)
+        || query_ir.targets_any(&[
+            QueryTargetKind::Procedure,
+            QueryTargetKind::Value,
+            QueryTargetKind::State,
+            QueryTargetKind::TableAverage,
+            QueryTargetKind::TableFrequency,
+        ])
+        || objects.next().is_some_and(|first| objects.any(|other| other != first))
 }
 
 /// Typed diagnostics for a refused preparation: bound, measured size, limit and
@@ -261,6 +323,7 @@ fn log_preparation_bound_exceeded(
 
 /// FnOnce admits at most one selected-candidate dispatch. A reused receipt is
 /// checked before invoking the callback; financial errors follow retention.
+#[cfg(test)]
 pub(super) async fn dispatch_selected<F, Fut>(
     prepared: &super::PreparedSemanticVerification,
     reuse: Option<&SemanticVerificationReport>,
@@ -277,8 +340,34 @@ where
             >,
         >,
 {
-    if let Some(receipt) = reuse.filter(|receipt| receipt_matches(prepared, receipt)) {
-        return Ok(receipt.clone());
+    dispatch_selected_with_clarifications(prepared, reuse, calls, iterations, dispatch)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// A clarification-bearing input cannot reuse a receipt that does not include
+/// the exact clarification choices. The prepared input and the refreshed
+/// receipt check still bind the dispatch to those choices.
+pub(super) async fn dispatch_selected_with_clarifications<F, Fut>(
+    prepared: &super::PreparedSemanticVerification,
+    reuse: Option<&SemanticVerificationReport>,
+    calls: &mut Vec<QueryProviderCall>,
+    iterations: &mut Vec<LlmIterationDebug>,
+    dispatch: F,
+) -> anyhow::Result<(SemanticVerificationReport, Vec<ClarificationResolution>)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<
+            Output = Result<
+                super::SemanticProviderAttempt,
+                crate::interfaces::http::router_support::ApiError,
+            >,
+        >,
+{
+    if prepared.clarifications.is_empty()
+        && let Some(receipt) = reuse.filter(|receipt| receipt_matches(prepared, receipt))
+    {
+        return Ok((receipt.clone(), Vec::new()));
     }
     let attempt = dispatch()
         .await
@@ -293,20 +382,80 @@ where
     if let Some(error) = attempt.completion_error {
         anyhow::bail!("semantic usage completion failed after paid response: {error}");
     }
-    Ok(attempt.report)
+    Ok((attempt.report, attempt.clarification_resolutions))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::query_ir::QueryScope;
 
     #[test]
     fn lenient_descriptive_and_meta_queries_skip_the_semantic_provider() {
-        assert!(!should_verify_semantically(VerificationLevel::Lenient, QueryAct::Describe));
-        assert!(!should_verify_semantically(VerificationLevel::Lenient, QueryAct::Meta));
-        assert!(should_verify_semantically(VerificationLevel::Lenient, QueryAct::ConfigureHow));
-        assert!(should_verify_semantically(VerificationLevel::Lenient, QueryAct::Enumerate));
-        assert!(should_verify_semantically(VerificationLevel::Moderate, QueryAct::Describe));
-        assert!(should_verify_semantically(VerificationLevel::Strict, QueryAct::Meta));
+        let mut ir = QueryIR::test_with_act_scope(QueryAct::Describe, QueryScope::SingleDocument);
+        ir.target_types = vec![QueryTargetKind::Concept];
+        assert!(!should_verify_semantically(VerificationLevel::Lenient, &ir));
+        ir.act = QueryAct::Meta;
+        ir.target_types.clear();
+        assert!(!should_verify_semantically(VerificationLevel::Lenient, &ir));
+        ir.act = QueryAct::ConfigureHow;
+        assert!(should_verify_semantically(VerificationLevel::Lenient, &ir));
+        ir.act = QueryAct::Enumerate;
+        assert!(should_verify_semantically(VerificationLevel::Lenient, &ir));
+        ir.act = QueryAct::Describe;
+        assert!(should_verify_semantically(VerificationLevel::Moderate, &ir));
+        ir.act = QueryAct::Meta;
+        assert!(should_verify_semantically(VerificationLevel::Strict, &ir));
+    }
+
+    #[test]
+    fn lenient_description_verifies_distinct_requested_properties() {
+        use crate::domains::query_ir::EntityMention;
+
+        let mut ir = QueryIR::test_with_act_scope(QueryAct::Describe, QueryScope::SingleDocument);
+        ir.target_types = vec![QueryTargetKind::Attribute];
+        ir.target_entities = vec![
+            EntityMention { label: "orders".into(), role: EntityRole::Subject },
+            EntityMention { label: "offset".into(), role: EntityRole::Object },
+            EntityMention { label: " offset ".into(), role: EntityRole::Object },
+        ];
+        assert!(!should_verify_semantically(VerificationLevel::Lenient, &ir));
+        ir.target_entities[2].label = "hasMore".into();
+        assert!(should_verify_semantically(VerificationLevel::Lenient, &ir));
+    }
+
+    #[test]
+    fn lenient_factual_targets_require_semantic_verification() {
+        for act in [QueryAct::Describe, QueryAct::Meta] {
+            let mut ir = QueryIR::test_with_act_scope(act, QueryScope::SingleDocument);
+            for target in [
+                QueryTargetKind::Procedure,
+                QueryTargetKind::Value,
+                QueryTargetKind::State,
+                QueryTargetKind::TableAverage,
+                QueryTargetKind::TableFrequency,
+            ] {
+                ir.target_types = vec![target];
+                assert!(should_verify_semantically(VerificationLevel::Lenient, &ir));
+            }
+        }
+        let mut ir = QueryIR::test_with_act_scope(QueryAct::Describe, QueryScope::SingleDocument);
+        ir.target_types = vec![QueryTargetKind::State, QueryTargetKind::Value];
+        assert!(should_verify_semantically(VerificationLevel::Lenient, &ir));
+    }
+
+    #[test]
+    fn lenient_current_state_and_completion_need_semantic_verification() {
+        for act in [QueryAct::Describe, QueryAct::Meta] {
+            let mut ir = QueryIR::test_with_act_scope(act, QueryScope::SingleDocument);
+            for need in [EvidenceNeed::CurrentState, EvidenceNeed::Completion] {
+                ir.evidence_need = need;
+                assert!(should_verify_semantically(VerificationLevel::Lenient, &ir));
+            }
+            for need in [EvidenceNeed::None, EvidenceNeed::Date, EvidenceNeed::Version] {
+                ir.evidence_need = need;
+                assert!(!should_verify_semantically(VerificationLevel::Lenient, &ir));
+            }
+        }
     }
 }

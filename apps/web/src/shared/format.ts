@@ -19,11 +19,12 @@ export function formatNumber(value: number, locale = 'en') {
   return new Intl.NumberFormat(locale).format(value)
 }
 
+export function createDateFormatter(locale = 'en', options?: Intl.DateTimeFormatOptions) {
+  return new Intl.DateTimeFormat(locale, options ?? { dateStyle: 'medium', timeStyle: 'short' })
+}
+
 export function formatDate(value: string, locale = 'en', options?: Intl.DateTimeFormatOptions) {
-  return new Intl.DateTimeFormat(
-    locale,
-    options ?? { dateStyle: 'medium', timeStyle: 'short' },
-  ).format(new Date(value))
+  return createDateFormatter(locale, options).format(new Date(value))
 }
 
 /// Renders an instant as "5 minutes ago", flooring anything under a minute to

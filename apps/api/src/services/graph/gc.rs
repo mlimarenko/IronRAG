@@ -222,22 +222,15 @@ async fn delete_orphan_runtime_graph_evidence(
     library_id: Uuid,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<i64, GraphGcError> {
-    sqlx::query_scalar::<_, i64>(
+    let deleted_node_evidence = sqlx::query_scalar::<_, i64>(
         "with deleted as ( \
              delete from runtime_graph_evidence evidence \
              where evidence.library_id = $1 \
-               and ( \
-                   (evidence.target_kind = 'node' and not exists ( \
-                       select 1 from runtime_graph_node node \
-                       where node.library_id = evidence.library_id \
-                         and node.id = evidence.target_id \
-                   )) \
-                   or \
-                   (evidence.target_kind = 'edge' and not exists ( \
-                       select 1 from runtime_graph_edge edge \
-                       where edge.library_id = evidence.library_id \
-                         and edge.id = evidence.target_id \
-                   )) \
+               and evidence.target_kind = 'node' \
+               and not exists ( \
+                   select 1 from runtime_graph_node node \
+                   where node.library_id = evidence.library_id \
+                     and node.id = evidence.target_id \
                ) \
              returning 1 \
          ) \
@@ -246,7 +239,26 @@ async fn delete_orphan_runtime_graph_evidence(
     .bind(library_id)
     .fetch_one(&mut **tx)
     .await
-    .map_err(|source| GraphGcError::Postgres { library_id, source })
+    .map_err(|source| GraphGcError::Postgres { library_id, source })?;
+    let deleted_edge_evidence = sqlx::query_scalar::<_, i64>(
+        "with deleted as ( \
+             delete from runtime_graph_evidence evidence \
+             where evidence.library_id = $1 \
+               and evidence.target_kind = 'edge' \
+               and not exists ( \
+                   select 1 from runtime_graph_edge edge \
+                   where edge.library_id = evidence.library_id \
+                     and edge.id = evidence.target_id \
+               ) \
+             returning 1 \
+         ) \
+         select count(*)::bigint from deleted",
+    )
+    .bind(library_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|source| GraphGcError::Postgres { library_id, source })?;
+    Ok(deleted_node_evidence + deleted_edge_evidence)
 }
 
 async fn delete_zombie_runtime_graph_edges(
@@ -346,16 +358,15 @@ async fn delete_zombie_runtime_graph_nodes(
     .map_err(|source| GraphGcError::Postgres { library_id, source })
 }
 
-/// Deletes complete zombie-edge closures while capping committed physical row
-/// mutations. Candidate edge rows are locked before their evidence closures are
-/// costed, so a bundle reference cannot be added after it was admitted to the
-/// budget. Runtime-graph writers are excluded by the caller's graph lock.
-pub(crate) async fn delete_zombie_edge_closure_batch(
+/// Selects the zombie-edge candidate set without holding the guard. The
+/// materialized `zombie_nodes` scan is the expensive part of this phase and
+/// runs here, outside the catalog and candidate row locks.
+pub(crate) async fn select_zombie_edge_candidates(
+    connection: &mut sqlx::PgConnection,
     library_id: Uuid,
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    budget: i64,
-) -> Result<PhysicalDeletionBatchReport, GraphGcError> {
-    let candidate_ids = sqlx::query_scalar::<_, Uuid>(
+    limit: i64,
+) -> Result<Vec<Uuid>, GraphGcError> {
+    sqlx::query_scalar::<_, Uuid>(
         "with zombie_nodes as materialized (
              select node.id
              from runtime_graph_node node
@@ -381,16 +392,67 @@ pub(crate) async fn delete_zombie_edge_closure_batch(
                or edge.to_node_id in (select id from zombie_nodes)
            )
          order by edge.id
-         limit $2
+         limit $2",
+    )
+    .bind(library_id)
+    .bind(limit)
+    .fetch_all(connection)
+    .await
+    .map_err(|source| GraphGcError::Postgres { library_id, source })
+}
+
+/// Deletes complete zombie-edge closures for an already selected candidate set
+/// while capping committed physical row mutations. The exact ids are re-checked
+/// under `FOR UPDATE` by the same phase conditions, resolving only each selected
+/// edge's endpoints instead of repeating the materialized `zombie_nodes` scan.
+/// A changed set returns `None`, so the caller rolls back without touching the
+/// graph, the snapshot or the cursor. Candidate edges are locked before their
+/// evidence closures are costed, so a bundle reference cannot be added after it
+/// was admitted to the budget. Runtime-graph writers are excluded by the
+/// caller's graph lock.
+pub(crate) async fn delete_zombie_edge_closure_batch(
+    library_id: Uuid,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    budget: i64,
+    candidate_ids: Vec<Uuid>,
+) -> Result<Option<PhysicalDeletionBatchReport>, GraphGcError> {
+    if candidate_ids.is_empty() {
+        return Ok(Some(PhysicalDeletionBatchReport::default()));
+    }
+    let still_current = sqlx::query_scalar::<_, Uuid>(
+        "select edge.id
+         from runtime_graph_edge edge
+         where edge.library_id = $1
+           and edge.id = any($2)
+           and (
+               not exists (
+                   select 1 from runtime_graph_evidence evidence
+                   where evidence.library_id = edge.library_id
+                     and evidence.target_kind = 'edge'
+                     and evidence.target_id = edge.id
+               )
+               or exists (
+                   select 1 from runtime_graph_node node
+                   where node.library_id = edge.library_id
+                     and node.id in (edge.from_node_id, edge.to_node_id)
+                     and not exists (
+                         select 1 from runtime_graph_evidence evidence
+                         where evidence.library_id = node.library_id
+                           and evidence.target_kind = 'node'
+                           and evidence.target_id = node.id
+                     )
+               )
+           )
+         order by edge.id
          for update of edge",
     )
     .bind(library_id)
-    .bind(budget)
+    .bind(&candidate_ids)
     .fetch_all(&mut **tx)
     .await
     .map_err(|source| GraphGcError::Postgres { library_id, source })?;
-    if candidate_ids.is_empty() {
-        return Ok(PhysicalDeletionBatchReport::default());
+    if still_current.len() != candidate_ids.len() {
+        return Ok(None);
     }
 
     // Evidence has no target FK, so lock it explicitly. Its bundle-reference
@@ -497,7 +559,7 @@ pub(crate) async fn delete_zombie_edge_closure_batch(
         });
     }
 
-    Ok(PhysicalDeletionBatchReport {
+    Ok(Some(PhysicalDeletionBatchReport {
         candidate_roots,
         edges_deleted: i64::try_from(edges_deleted).unwrap_or(i64::MAX),
         evidence_deleted: i64::try_from(evidence_deleted).unwrap_or(i64::MAX),
@@ -505,16 +567,17 @@ pub(crate) async fn delete_zombie_edge_closure_batch(
         physical_rows_deleted: physical_rows_deleted_i64,
         work_remaining,
         ..PhysicalDeletionBatchReport::default()
-    })
+    }))
 }
 
-/// Deletes evidence-free, edge-free zombie nodes and their bundle references.
-pub(crate) async fn delete_zombie_node_closure_batch(
+/// Selects evidence-free, edge-free zombie node candidates without holding the
+/// guard, outside the catalog and candidate row locks.
+pub(crate) async fn select_zombie_node_candidates(
+    connection: &mut sqlx::PgConnection,
     library_id: Uuid,
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    budget: i64,
-) -> Result<PhysicalDeletionBatchReport, GraphGcError> {
-    let candidate_ids = sqlx::query_scalar::<_, Uuid>(
+    limit: i64,
+) -> Result<Vec<Uuid>, GraphGcError> {
+    sqlx::query_scalar::<_, Uuid>(
         "select node.id
          from runtime_graph_node node
          where node.library_id = $1
@@ -529,16 +592,53 @@ pub(crate) async fn delete_zombie_node_closure_batch(
                where edge.from_node_id = node.id or edge.to_node_id = node.id
            )
          order by node.id
-         limit $2
+         limit $2",
+    )
+    .bind(library_id)
+    .bind(limit)
+    .fetch_all(connection)
+    .await
+    .map_err(|source| GraphGcError::Postgres { library_id, source })
+}
+
+/// Deletes evidence-free, edge-free zombie nodes and their bundle references for
+/// an already selected candidate set. The exact ids are re-checked under
+/// `FOR UPDATE` by the same phase conditions; a changed set returns `None` so
+/// the caller rolls back without touching the graph, the snapshot or the cursor.
+pub(crate) async fn delete_zombie_node_closure_batch(
+    library_id: Uuid,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    budget: i64,
+    candidate_ids: Vec<Uuid>,
+) -> Result<Option<PhysicalDeletionBatchReport>, GraphGcError> {
+    if candidate_ids.is_empty() {
+        return Ok(Some(PhysicalDeletionBatchReport::default()));
+    }
+    let still_current = sqlx::query_scalar::<_, Uuid>(
+        "select node.id
+         from runtime_graph_node node
+         where node.library_id = $1
+           and node.id = any($2)
+           and not exists (
+               select 1 from runtime_graph_evidence evidence
+               where evidence.library_id = node.library_id
+                 and evidence.target_kind = 'node'
+                 and evidence.target_id = node.id
+           )
+           and not exists (
+               select 1 from runtime_graph_edge edge
+               where edge.from_node_id = node.id or edge.to_node_id = node.id
+           )
+         order by node.id
          for update of node",
     )
     .bind(library_id)
-    .bind(budget)
+    .bind(&candidate_ids)
     .fetch_all(&mut **tx)
     .await
     .map_err(|source| GraphGcError::Postgres { library_id, source })?;
-    if candidate_ids.is_empty() {
-        return Ok(PhysicalDeletionBatchReport::default());
+    if still_current.len() != candidate_ids.len() {
+        return Ok(None);
     }
     let costs = sqlx::query_as::<_, (Uuid, i64)>(
         "select node.id,
@@ -587,14 +687,14 @@ pub(crate) async fn delete_zombie_node_closure_batch(
             budget,
         });
     }
-    Ok(PhysicalDeletionBatchReport {
+    Ok(Some(PhysicalDeletionBatchReport {
         candidate_roots,
         nodes_deleted: i64::try_from(nodes).unwrap_or(i64::MAX),
         dependent_rows_deleted: i64::try_from(dependent).unwrap_or(i64::MAX),
         physical_rows_deleted: physical_i64,
         work_remaining,
         ..PhysicalDeletionBatchReport::default()
-    })
+    }))
 }
 
 fn count_to_u32(count: i64) -> u32 {

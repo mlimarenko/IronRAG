@@ -1,60 +1,65 @@
 use super::*;
 
-#[test]
-fn map_source_unit_block_preserves_record_ordinal_and_text() {
-    let document_id = Uuid::now_v7();
-    let revision_id = Uuid::now_v7();
-    let document_index = HashMap::from([(document_id, document_row(document_id, revision_id))]);
-    let block = source_unit_block(
-        document_id,
-        revision_id,
-        42,
-        "[unit_id=u-42 occurred_at=2026-04-29T12:22:51Z] final record",
-    );
-    let block_id = block.block_id;
-    let support_chunk_id = Uuid::now_v7();
-    let mut support_chunk =
-        chunk_row(document_id, revision_id, 42, "paragraph", "supporting record payload");
-    support_chunk.chunk_id = support_chunk_id;
-
-    let mapped =
-        map_source_unit_block(block, Some(&support_chunk), 3.0, &document_index, &[]).unwrap();
-
-    assert_eq!(mapped.chunk_id, support_chunk_id);
-    assert_ne!(mapped.chunk_id, block_id);
-    assert_eq!(mapped.chunk_index, 42);
-    assert_eq!(mapped.chunk_kind.as_deref(), Some(SOURCE_UNIT_CHUNK_KIND));
-    assert!(is_source_unit_runtime_chunk(&mapped));
-    assert!(mapped.source_text.contains("final record"));
+fn record_evidence(
+    text: &str,
+) -> (KnowledgeDocumentRow, KnowledgeStructuredBlockRow, KnowledgeChunkRow) {
+    let doc = Uuid::now_v7();
+    let rev = Uuid::now_v7();
+    let document = document_row(doc, rev);
+    let mut block = source_unit_block(doc, rev, 4, text);
+    block.span_end = Some(text.chars().count() as i32);
+    block.workspace_id = document.workspace_id;
+    block.library_id = document.library_id;
+    let mut row = chunk_row(doc, rev, 7, SOURCE_UNIT_CHUNK_KIND, text);
+    row.workspace_id = document.workspace_id;
+    row.library_id = document.library_id;
+    row.support_block_ids.push(block.block_id);
+    (document, block, row)
 }
 
 #[test]
-fn map_source_unit_block_extends_text_with_support_payload() {
-    let document_id = Uuid::now_v7();
-    let revision_id = Uuid::now_v7();
-    let document_index = HashMap::from([(document_id, document_row(document_id, revision_id))]);
-    let block = source_unit_block(
-        document_id,
-        revision_id,
-        7,
-        "[unit_id=u-7 occurred_at=2026-04-29T12:22:51Z] ![preview](asset.png)",
-    );
-    let support_chunk = chunk_row(
-        document_id,
-        revision_id,
-        7,
-        "paragraph",
-        "Record title\n- Added neutral evidence line\n- Added second neutral evidence line",
-    );
+fn sliced_record_keeps_the_same_verbatim_value_as_its_support_chunk() {
+    let text =
+        "[unit_ordinal=4] fields: jobs.worker.image=registry.example/team/worker:2.1; label=тест";
+    let (document, block, row) = record_evidence(text);
+    let documents = HashMap::from([(document.document_id, document)]);
+    let mapped = map_source_unit_block(block.clone(), Some(&row), 3.0, &documents, &[]).unwrap();
+    assert_eq!(mapped.chunk_id, row.chunk_id);
+    assert_ne!(mapped.chunk_id, block.block_id);
+    assert_eq!(mapped.chunk_index, block.ordinal);
+    assert!(is_source_unit_runtime_chunk(&mapped));
+    assert_eq!(mapped.source_text, text);
+    assert_eq!(mapped.excerpt, text);
+    assert!(map_source_unit_block(block, None, 3.0, &documents, &[]).is_none());
+}
 
-    let mapped = map_source_unit_block(block, Some(&support_chunk), 3.0, &document_index, &[])
-        .expect("mapped source unit");
-
-    assert!(mapped.source_text.starts_with("[unit_id=u-7"));
-    assert!(mapped.source_text.contains("![preview](asset.png)"));
-    assert!(mapped.source_text.contains("Record title"));
-    assert!(mapped.source_text.contains("Added neutral evidence line"));
-    assert_eq!(mapped.chunk_id, support_chunk.chunk_id);
+#[test]
+fn ordered_read_rejects_split_unrelated_and_over_budget_records() {
+    let text = "[unit_ordinal=4] fields: queue_mode=fast-parallel";
+    let (document, mut block, mut row) = record_evidence(text);
+    let documents = HashMap::from([(document.document_id, document)]);
+    let read = |block, row: &KnowledgeChunkRow| {
+        map_source_unit_block(block, Some(row), 3.0, &documents, &[])
+    };
+    for candidate in ["[unit_ordinal=4] fields: queue_mode=fast", "other record"] {
+        row.content_text = candidate.into();
+        assert!(read(block.clone(), &row).is_none());
+    }
+    row.content_text = text.into();
+    block.span_end = Some(900);
+    assert!(read(block.clone(), &row).is_none());
+    block.span_end = None;
+    assert!(read(block, &row).is_none());
+    let long = format!("{text}{}", "ж".repeat(8_000));
+    let (document, block, row) = record_evidence(&long);
+    let documents = HashMap::from([(document.document_id, document)]);
+    assert!(map_source_unit_block(block, Some(&row), 3.0, &documents, &[]).is_none());
+    for body in ["x".repeat(240), "a b ".repeat(2_000)] {
+        let truncated = format!("[unit_ordinal=4] fields: payload={body}...; stage=ok");
+        let (document, block, row) = record_evidence(&truncated);
+        let documents = HashMap::from([(document.document_id, document)]);
+        assert!(map_source_unit_block(block, Some(&row), 3.0, &documents, &[]).is_none());
+    }
 }
 
 #[test]

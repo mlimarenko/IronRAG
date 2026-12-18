@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use uuid::Uuid;
+
 use crate::{
     domains::query_ir::{QueryAct, QueryIR, QueryScope, QueryTargetKind},
     services::query::{
@@ -13,7 +15,7 @@ use super::super::{
     tuning::EXACT_LABEL_TERM_SENSE_DOMINANCE_RATIO,
 };
 use super::{
-    retrieval::{map_edge_hit, score_desc_entities, score_desc_relationships},
+    retrieval::{compare_entity_rank, map_edge_hit, score_desc_entities, score_desc_relationships},
     target_profiles::{
         GraphTargetEntityCoverageField, GraphTargetEntityCoverageFieldKind,
         GraphTargetEntityProfile, graph_target_entity_coverage_score,
@@ -47,36 +49,133 @@ pub(super) fn graph_relevance_profile(
     }
 }
 
+/// Lexical node relevance prepared once per graph retrieval request. Entity
+/// hits drop document nodes before sense dominance; evidence-target hits keep
+/// document nodes and apply dominance to that full set.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedGraphQueryRelevance {
+    entity_lexical_hits: Vec<PreparedGraphHit>,
+    graph_evidence_target_lexical_hits: Vec<PreparedGraphHit>,
+    inventory_support_fallback: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PreparedGraphHit {
+    node_id: Uuid,
+    score: f32,
+}
+
+impl PreparedGraphQueryRelevance {
+    pub(crate) fn entity_hits(
+        &self,
+        graph_index: &QueryGraphIndex,
+        limit: usize,
+    ) -> Vec<RuntimeMatchedEntity> {
+        self.limited_hits(&self.entity_lexical_hits, graph_index, limit)
+    }
+
+    pub(crate) fn graph_evidence_target_hits(
+        &self,
+        graph_index: &QueryGraphIndex,
+        limit: usize,
+    ) -> Vec<RuntimeMatchedEntity> {
+        self.limited_hits(&self.graph_evidence_target_lexical_hits, graph_index, limit)
+    }
+
+    fn limited_hits(
+        &self,
+        hits: &[PreparedGraphHit],
+        graph_index: &QueryGraphIndex,
+        limit: usize,
+    ) -> Vec<RuntimeMatchedEntity> {
+        if hits.is_empty() && self.inventory_support_fallback {
+            return support_ranked_entity_hits(graph_index, limit);
+        }
+        materialize_graph_hits(hits, graph_index, limit)
+    }
+}
+
+pub(crate) struct GraphQueryRelevance<'a> {
+    profile: GraphQueryRelevanceProfile,
+    targets: &'a [GraphTargetEntityProfile],
+    index: &'a QueryGraphIndex,
+    prepared: tokio::sync::OnceCell<PreparedGraphQueryRelevance>,
+}
+
+impl<'a> GraphQueryRelevance<'a> {
+    pub(crate) fn new(
+        plan: &RuntimeQueryPlan,
+        query_ir: Option<&QueryIR>,
+        targets: &'a [GraphTargetEntityProfile],
+        index: &'a QueryGraphIndex,
+    ) -> Self {
+        Self {
+            profile: graph_relevance_profile(plan, query_ir),
+            targets,
+            index,
+            prepared: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    pub(crate) async fn get(&self) -> &PreparedGraphQueryRelevance {
+        self.prepared
+            .get_or_init(|| {
+                super::super::retrieve::timed_stage(
+                    "retrieve.graph_node_relevance",
+                    rank_graph_nodes(&self.profile, self.targets, self.index),
+                )
+            })
+            .await
+    }
+}
+
 #[cfg(test)]
-pub(super) fn lexical_entity_hits(
+pub(crate) fn prepare_graph_query_relevance(
     plan: &RuntimeQueryPlan,
     query_ir: Option<&QueryIR>,
     target_entity_profiles: &[GraphTargetEntityProfile],
     graph_index: &QueryGraphIndex,
-) -> Vec<RuntimeMatchedEntity> {
-    let relevance_profile = graph_relevance_profile(plan, query_ir);
-    lexical_entity_hits_with_relevance(&relevance_profile, target_entity_profiles, graph_index)
+) -> PreparedGraphQueryRelevance {
+    futures::executor::block_on(rank_graph_nodes(
+        &graph_relevance_profile(plan, query_ir),
+        target_entity_profiles,
+        graph_index,
+    ))
 }
 
-fn lexical_entity_hits_with_relevance(
+async fn rank_graph_nodes(
     relevance_profile: &GraphQueryRelevanceProfile,
     target_entity_profiles: &[GraphTargetEntityProfile],
     graph_index: &QueryGraphIndex,
-) -> Vec<RuntimeMatchedEntity> {
-    lexical_node_hits_with_relevance(relevance_profile, target_entity_profiles, graph_index, false)
+) -> PreparedGraphQueryRelevance {
+    let mut relevance_hits = Vec::new();
+    for (position, node) in graph_index.nodes().enumerate() {
+        // Keep CPU work inside the admitted request while letting sibling SQL futures run.
+        if position != 0 && position % 128 == 0 {
+            tokio::task::yield_now().await;
+        }
+        if let Some(hit) = graph_node_relevance(node, relevance_profile, target_entity_profiles) {
+            relevance_hits.push(hit);
+        }
+    }
+    let entity_hits = prepared_graph_hits(
+        relevance_hits.iter().filter(|relevance| relevance.node.node_type != "document").copied(),
+        target_entity_profiles,
+    );
+    let graph_evidence_target_hits =
+        prepared_graph_hits(relevance_hits.into_iter(), target_entity_profiles);
+    PreparedGraphQueryRelevance {
+        entity_lexical_hits: entity_hits,
+        graph_evidence_target_lexical_hits: graph_evidence_target_hits,
+        inventory_support_fallback: relevance_profile.inventory_support_fallback,
+    }
 }
 
-fn lexical_node_hits_with_relevance(
-    relevance_profile: &GraphQueryRelevanceProfile,
+fn prepared_graph_hits<'a>(
+    relevance_hits: impl IntoIterator<Item = GraphNodeRelevance<'a>>,
     target_entity_profiles: &[GraphTargetEntityProfile],
-    graph_index: &QueryGraphIndex,
-    include_documents: bool,
-) -> Vec<RuntimeMatchedEntity> {
-    let relevance_hits = graph_index
-        .nodes()
-        .filter(|node| include_documents || node.node_type != "document")
-        .filter_map(|node| graph_node_relevance(node, relevance_profile, target_entity_profiles))
-        .collect::<Vec<_>>();
+) -> Vec<PreparedGraphHit> {
+    let relevance_hits = relevance_hits.into_iter().collect::<Vec<_>>();
 
     // When any active profile uses exact-label-term matching (short identifier
     // mentions), apply a sense-dominance filter before seeding neighborhood
@@ -88,24 +187,34 @@ fn lexical_node_hits_with_relevance(
     let has_exact_label_profile =
         target_entity_profiles.iter().any(|p| !p.exact_label_terms.is_empty());
 
-    let relevance_hits = if has_exact_label_profile {
+    let mut relevance_hits = if has_exact_label_profile {
         apply_exact_label_sense_dominance_filter(relevance_hits, target_entity_profiles)
     } else {
         relevance_hits
     };
 
-    let mut hits = relevance_hits
+    relevance_hits.sort_by(|left, right| {
+        compare_entity_rank(
+            (left.score, &left.node.node_type, &left.node.label, left.node.id),
+            (right.score, &right.node.node_type, &right.node.label, right.node.id),
+        )
+    });
+    relevance_hits
         .into_iter()
-        .map(|relevance| RuntimeMatchedEntity {
-            node_id: relevance.node.id,
-            label: relevance.node.label.clone(),
-            node_type: relevance.node.node_type.clone(),
-            summary: relevance.node.summary.clone(),
-            score: Some(relevance.score),
-        })
-        .collect::<Vec<_>>();
-    hits.sort_by(score_desc_entities);
-    hits
+        .map(|relevance| PreparedGraphHit { node_id: relevance.node.id, score: relevance.score })
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn lexical_entity_hits(
+    plan: &RuntimeQueryPlan,
+    query_ir: Option<&QueryIR>,
+    target_entity_profiles: &[GraphTargetEntityProfile],
+    graph_index: &QueryGraphIndex,
+) -> Vec<RuntimeMatchedEntity> {
+    let prepared =
+        prepare_graph_query_relevance(plan, query_ir, target_entity_profiles, graph_index);
+    materialize_graph_hits(&prepared.entity_lexical_hits, graph_index, usize::MAX)
 }
 
 /// Applies the sense-dominance filter to hits collected during exact-label-term
@@ -161,49 +270,29 @@ pub(crate) fn query_relevant_entity_hits(
     graph_index: &QueryGraphIndex,
     limit: usize,
 ) -> Vec<RuntimeMatchedEntity> {
-    let relevance_profile = graph_relevance_profile(plan, query_ir);
-    query_relevant_entity_hits_with_relevance(
-        &relevance_profile,
-        target_entity_profiles,
-        graph_index,
-        limit,
-    )
+    let prepared =
+        prepare_graph_query_relevance(plan, query_ir, target_entity_profiles, graph_index);
+    prepared.entity_hits(graph_index, limit)
 }
 
-pub(super) fn query_relevant_entity_hits_with_relevance(
-    relevance_profile: &GraphQueryRelevanceProfile,
-    target_entity_profiles: &[GraphTargetEntityProfile],
+fn materialize_graph_hits(
+    hits: &[PreparedGraphHit],
     graph_index: &QueryGraphIndex,
     limit: usize,
 ) -> Vec<RuntimeMatchedEntity> {
-    let mut hits =
-        lexical_entity_hits_with_relevance(relevance_profile, target_entity_profiles, graph_index);
-    if hits.is_empty() && relevance_profile.inventory_support_fallback {
-        hits = support_ranked_entity_hits(graph_index, limit);
-    }
-    hits.truncate(limit);
-    hits
-}
-
-pub(crate) fn query_relevant_graph_evidence_target_hits(
-    plan: &RuntimeQueryPlan,
-    query_ir: Option<&QueryIR>,
-    target_entity_profiles: &[GraphTargetEntityProfile],
-    graph_index: &QueryGraphIndex,
-    limit: usize,
-) -> Vec<RuntimeMatchedEntity> {
-    let relevance_profile = graph_relevance_profile(plan, query_ir);
-    let mut hits = lexical_node_hits_with_relevance(
-        &relevance_profile,
-        target_entity_profiles,
-        graph_index,
-        true,
-    );
-    if hits.is_empty() && relevance_profile.inventory_support_fallback {
-        hits = support_ranked_entity_hits(graph_index, limit);
-    }
-    hits.truncate(limit);
-    hits
+    hits.iter()
+        .take(limit)
+        .filter_map(|hit| {
+            let node = graph_index.node(hit.node_id)?;
+            Some(RuntimeMatchedEntity {
+                node_id: node.id,
+                label: node.label.clone(),
+                node_type: node.node_type.clone(),
+                summary: node.summary.clone(),
+                score: Some(hit.score),
+            })
+        })
+        .collect()
 }
 
 fn support_ranked_entity_hits(
@@ -256,6 +345,7 @@ fn graph_relevance_keywords(plan: &RuntimeQueryPlan, query_ir: Option<&QueryIR>)
     keywords
 }
 
+#[derive(Clone, Copy)]
 struct GraphNodeRelevance<'a> {
     node: &'a crate::infra::repositories::RuntimeGraphQueryNodeRow,
     score: f32,

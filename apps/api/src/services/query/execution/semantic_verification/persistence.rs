@@ -8,12 +8,6 @@ use serde_json::Value;
 const SUMMARY_KEY: &str = "semanticVerification";
 const REQUIRED_VERBATIM_KEY: &str = "semanticRequiredVerbatim";
 
-pub(crate) fn redact_verbatim_passages(summary: &mut Value) {
-    if let Some(fields) = summary.as_object_mut() {
-        fields.remove(REQUIRED_VERBATIM_KEY);
-    }
-}
-
 pub(crate) fn persisted_semantic_verification(
     candidate_summary: &Value,
 ) -> anyhow::Result<Option<SemanticVerificationReport>> {
@@ -67,9 +61,8 @@ fn validate_recorded_verbatim(report: &SemanticVerificationReport) -> anyhow::Re
 /// and passthrough admission must still check the actual current source owners.
 fn validate_recorded_snapshot(report: &SemanticVerificationReport) -> anyhow::Result<()> {
     use super::{
-        AuthorizedSemanticSource, MAX_ANSWER_UNITS, MAX_ANSWER_UTF8_BYTES, MAX_EVIDENCE_UTF8_BYTES,
-        MAX_SOURCE_ENTRIES, PreparedSemanticVerification, configured_preparation_limit,
-        preparation,
+        AuthorizedSemanticSource, MAX_ANSWER_UNITS, MAX_ANSWER_UTF8_BYTES, MAX_SOURCE_ENTRIES,
+        PreparedSemanticVerification, configured_preparation_limit, preparation,
     };
     if let Some(limit) = &report.preparation_limit {
         anyhow::ensure!(
@@ -100,15 +93,12 @@ fn validate_recorded_snapshot(report: &SemanticVerificationReport) -> anyhow::Re
         "recorded semantic manifest is not canonically ordered"
     );
     let mut seen = std::collections::HashSet::new();
-    let mut bytes = 0usize;
+    preparation::validate_evidence_bytes(
+        report.sources.iter().map(|source| source.text.len()),
+        &report.word_counts,
+    )
+    .map_err(|_| anyhow::anyhow!("recorded semantic evidence exceeds byte bound"))?;
     for source in &report.sources {
-        bytes = bytes
-            .checked_add(source.text.len())
-            .context("recorded semantic evidence byte overflow")?;
-        anyhow::ensure!(
-            bytes <= MAX_EVIDENCE_UTF8_BYTES,
-            "recorded semantic evidence exceeds byte bound"
-        );
         let identity = AuthorizedSemanticSource {
             document_id: source.document_id,
             document_revision_id: source.document_revision_id,
@@ -155,14 +145,19 @@ fn validate_recorded_snapshot(report: &SemanticVerificationReport) -> anyhow::Re
     anyhow::ensure!(
         report.checked_answer_sha256 == preparation::sha256(raw.as_bytes())
             && report.answer_units
-                == preparation::prepare_units(&raw, &report.checked_answer_sha256)?,
+                == preparation::prepare_units(
+                    &raw,
+                    &report.checked_answer_sha256,
+                    &report.word_counts,
+                    &report.sources,
+                )?,
         "recorded checked answer/unit identity mismatch"
     );
     if let ironrag_contracts::assistant::semantic_verification::SemanticVerificationOutcome::Completed { assessment } = &report.outcome {
         // Recorded links are already server-resolved. Validate them against the
         // immutable recorded source bytes with the same owner as live provider
         // output; do not reconstruct or re-resolve provider handles here.
-        let prepared = PreparedSemanticVerification { question: String::new(), question_sha256: report.question_sha256.clone(), answer_sha256: report.checked_answer_sha256.clone(), manifest_sha256: report.evidence_manifest_sha256.clone(), units: report.answer_units.clone(), sources: report.sources.clone(), word_counts: report.word_counts.clone(), passages: Vec::new() };
+        let prepared = PreparedSemanticVerification { question: String::new(), question_sha256: report.question_sha256.clone(), answer_sha256: report.checked_answer_sha256.clone(), manifest_sha256: report.evidence_manifest_sha256.clone(), units: report.answer_units.clone(), sources: report.sources.clone(), word_counts: report.word_counts.clone(), clarifications: Vec::new(), passages: Vec::new() };
         let mut validated = assessment.clone();
         prepared.validate_assessment(&mut validated)?;
         anyhow::ensure!(validated == *assessment, "recorded semantic assessment disagrees with canonical validation");

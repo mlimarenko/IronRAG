@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -61,6 +62,116 @@ class BenchmarkEntrypointTests(unittest.TestCase):
             with mock.patch.object(benchmark, "__file__", str(Path(directory) / "runner.py")):
                 with self.assertRaises(ValueError):
                     benchmark.default_suite_paths()
+
+    def test_make_refuses_empty_selection_instead_of_running_the_registry(self) -> None:
+        for target, variable in (
+            ("benchmark-grounded", "IRONRAG_BENCHMARK_SUITES"),
+            ("benchmark-grounded-seed", "IRONRAG_BENCHMARK_SUITES"),
+            ("benchmark-golden", "IRONRAG_GOLDEN_SUITES"),
+            ("benchmark-golden-seed", "IRONRAG_GOLDEN_SUITES"),
+            ("benchmark-golden", "IRONRAG_BENCHMARK_SUITES"),
+        ):
+            with self.subTest(target=target, variable=variable):
+                result = subprocess.run(
+                    ["make", "--no-print-directory", target, f"{variable}= "],
+                    cwd=benchmark.REPOSITORY_ROOT,
+                    env={"PATH": os.environ["PATH"]},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("No benchmark suites selected", result.stderr)
+
+    def test_invalid_selection_stops_before_network_or_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "results"
+
+            def suite(name: str, suite_id: str, *, empty: bool = False, **policy) -> str:
+                path = root / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(json.dumps({
+                    "suiteId": suite_id,
+                    "documents": [],
+                    "cases": [] if empty else [{"id": "test", "question": "What?"}],
+                    **policy,
+                }), encoding="utf-8")
+                return str(path)
+
+            first = suite("one.json", "first")
+            alias = root / "alias.json"
+            alias.hardlink_to(first)
+            for selection, diagnostic in (
+                (["--suite", ""], "empty benchmark suite selection"),
+                (["--suite", suite("bad.json", " ")], "missing benchmark suite id"),
+                (["--suite", suite("null.json", "null", strictBlocking=None)], "strictBlocking"),
+                (["--suite", suite("text.json", "text", strictBlocking="false")], "strictBlocking"),
+                (["--suite", suite("empty.json", "empty", empty=True)], "no cases selected"),
+                (["--suite", suite("names.json", "names", documents=["a/x", "b/x"])], "filename is ambiguous"),
+                (["--suite", first, "--workspace-id", "invalid"], "--workspace-id"),
+                (["--suite", first, "--library-id", "invalid"], "--library-id"),
+                (["--suite", first, "--suite", first], "duplicate benchmark suite id"),
+                (["--suite", first, "--suite", suite("copy.json", "first")], "duplicate benchmark suite id"),
+                (["--suite", first, "--suite", suite("sub/one.json", "other")], "distinct paths"),
+                (["--suite", suite("matrix.json", "matrix")], "distinct paths"),
+                (["--suite", first, "--output", str(output / "one.result.json")], "distinct paths"),
+                (["--suite", first, "--output", str(output / benchmark.RANK_TREND_FILE_NAME)], "distinct paths"),
+                (["--suite", first, "--output", str(output)], "also used as a directory"),
+                (["--suite", first, "--upload-only", "--output", str(output)], "also used as a directory"),
+                (["--suite", first, "--output", str(root / "sub")], "not a regular file"),
+                (["--suite", first, "--output", first], "overwrite an input"),
+                (["--suite", first, "--upload-only", "--output", str(alias)], "overwrite an input"),
+            ):
+                args = benchmark.parse_args([
+                    "--base-url", "https://api.invalid/v1", "--workspace-id", "00000000-0000-4000-8000-000000000007",
+                    "--tls-certificate-sha256", "1" * 64, "--output-dir", str(output),
+                    *selection,
+                ])
+                with (
+                    self.subTest(selection=selection),
+                    mock.patch.object(benchmark, "parse_args", return_value=args),
+                    mock.patch.object(benchmark, "resolve_session_cookie"),
+                    mock.patch.object(benchmark, "BenchmarkClient") as client,
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                ):
+                    self.assertEqual(benchmark.main(), 2)
+                    self.assertIn(diagnostic, stderr.getvalue())
+                    client.assert_not_called()
+                    self.assertFalse(output.exists())
+
+    def test_existing_results_cannot_alias_another_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shared = root / "shared.json"
+            shared.write_text("original", encoding="utf-8")
+            for name in ("upload.result.json", "matrix.result.json", "one.result.json"):
+                (root / name).hardlink_to(shared)
+            for flags in ([], ["--upload-only"]):
+                args = benchmark.parse_args(["--output-dir", directory, "--output", str(shared), *flags])
+                with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "same file"):
+                    benchmark.plan_results(args, [Path("one.json")], [])
+            self.assertEqual(shared.read_text(encoding="utf-8"), "original")
+
+    def test_result_paths_protect_corpus_rank_and_run_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "document.txt"
+            source.write_text("original", encoding="utf-8")
+            suite = root / "one.json"
+            (root / benchmark.RANK_TREND_FILE_NAME).symlink_to(source)
+            args = benchmark.parse_args(["--output-dir", directory])
+            with self.assertRaisesRegex(ValueError, "overwrite an input"):
+                benchmark.plan_results(args, [suite], [source])
+            for flag in ("--ordinary-target", "--ordinary-release-bundle", "--data-state-file"):
+                args = benchmark.parse_args(["--output", str(source), flag, str(source)])
+                with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "overwrite an input"):
+                    benchmark.plan_results(args, [suite], [])
+            with mock.patch.dict(os.environ, {"IRONRAG_SESSION_COOKIE_FILE": str(source)}):
+                for path in (source, root / benchmark.RANK_RELEVANCE_FILE_NAME):
+                    args = benchmark.parse_args(["--output", str(path)])
+                    with self.subTest(path=path), self.assertRaisesRegex(ValueError, "overwrite an input"):
+                        benchmark.plan_results(args, [suite], [])
 
     def test_explicit_suite_does_not_expand_to_registry(self) -> None:
         args = benchmark.parse_args([

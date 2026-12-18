@@ -144,8 +144,7 @@ pub(crate) fn parse_table_row_chunk(chunk: &RuntimeMatchedChunk) -> Option<Parse
     let row_number = row_number?;
     Some(ParsedTableRow {
         document_id: chunk.document_id,
-        // Absence is not a source sheet named "Sheet". Keeping it empty also
-        // makes row-derived and directly emitted summary identities agree.
+        // Absence is not a source sheet named "Sheet".
         sheet_name: sheet_name.unwrap_or_default(),
         table_name,
         table_ref,

@@ -707,8 +707,9 @@ export const getBillingExecutionCostQueryKey = (options: Options<GetBillingExecu
 /**
  * Get the cost of an execution.
  *
- * `partial` includes only confirmed charges. With `unknown`, `totalCost`
- * and `currencyCode` are `null`. Mixed currencies return HTTP 409.
+ * Covers one execution, excluding child executions. With `partial`, the
+ * total is a lower bound. With `unknown`, `totalCost` and `currencyCode`
+ * are `null`.
  */
 export const getBillingExecutionCostOptions = (options: Options<GetBillingExecutionCostData>) => queryOptions<GetBillingExecutionCostResponse, DefaultError, GetBillingExecutionCostResponse, ReturnType<typeof getBillingExecutionCostQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -728,8 +729,8 @@ export const listBillingChargesQueryKey = (options: Options<ListBillingChargesDa
 /**
  * List billing charges for an execution.
  *
- * Each charge links a usage record to its unit price, total and currency.
- * Set `includeTotal=true` to request a row count.
+ * Lists confirmed charges by usage record, newest first. An empty page
+ * does not establish a zero cost. Check `costCoverage` on the execution.
  */
 export const listBillingChargesOptions = (options: Options<ListBillingChargesData>) => queryOptions<ListBillingChargesResponse, DefaultError, ListBillingChargesResponse, ReturnType<typeof listBillingChargesQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -749,8 +750,8 @@ export const listBillingChargesInfiniteQueryKey = (options: Options<ListBillingC
 /**
  * List billing charges for an execution.
  *
- * Each charge links a usage record to its unit price, total and currency.
- * Set `includeTotal=true` to request a row count.
+ * Lists confirmed charges by usage record, newest first. An empty page
+ * does not establish a zero cost. Check `costCoverage` on the execution.
  */
 export const listBillingChargesInfiniteOptions = (options: Options<ListBillingChargesData>) => {
     const opts = infiniteQueryOptions<ListBillingChargesResponse, DefaultError, InfiniteData<ListBillingChargesResponse>, QueryKey<Options<ListBillingChargesData>>, string | Pick<QueryKey<Options<ListBillingChargesData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
@@ -782,8 +783,8 @@ export const listBillingProviderCallsQueryKey = (options: Options<ListBillingPro
 /**
  * List provider calls for an execution.
  *
- * Each call records its model, state and timing. A recorded call does
- * not by itself confirm a charge.
+ * Includes all call states, newest first. An execution with no calls
+ * returns an empty page. A recorded call does not confirm a charge.
  */
 export const listBillingProviderCallsOptions = (options: Options<ListBillingProviderCallsData>) => queryOptions<ListBillingProviderCallsResponse, DefaultError, ListBillingProviderCallsResponse, ReturnType<typeof listBillingProviderCallsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -803,8 +804,8 @@ export const listBillingProviderCallsInfiniteQueryKey = (options: Options<ListBi
 /**
  * List provider calls for an execution.
  *
- * Each call records its model, state and timing. A recorded call does
- * not by itself confirm a charge.
+ * Includes all call states, newest first. An execution with no calls
+ * returns an empty page. A recorded call does not confirm a charge.
  */
 export const listBillingProviderCallsInfiniteOptions = (options: Options<ListBillingProviderCallsData>) => {
     const opts = infiniteQueryOptions<ListBillingProviderCallsResponse, DefaultError, InfiniteData<ListBillingProviderCallsResponse>, QueryKey<Options<ListBillingProviderCallsData>>, string | Pick<QueryKey<Options<ListBillingProviderCallsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
@@ -837,7 +838,6 @@ export const getLibraryCostSummaryQueryKey = (options: Options<GetLibraryCostSum
  * Get the cost of a library.
  *
  * Wait for `costRollupFreshness: current` before reading the total.
- * Mixed currencies return HTTP 409.
  */
 export const getLibraryCostSummaryOptions = (options: Options<GetLibraryCostSummaryData>) => queryOptions<GetLibraryCostSummaryResponse, DefaultError, GetLibraryCostSummaryResponse, ReturnType<typeof getLibraryCostSummaryQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -858,7 +858,6 @@ export const listBillingLibraryDocumentCostsQueryKey = (options: Options<ListBil
  * List per-document cost summaries for a library.
  *
  * While `costRollupFreshness` is `reconciling`, the page is empty.
- * Charges in different currencies for the same document return HTTP 409.
  */
 export const listBillingLibraryDocumentCostsOptions = (options: Options<ListBillingLibraryDocumentCostsData>) => queryOptions<ListBillingLibraryDocumentCostsResponse, DefaultError, ListBillingLibraryDocumentCostsResponse, ReturnType<typeof listBillingLibraryDocumentCostsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -879,7 +878,6 @@ export const listBillingLibraryDocumentCostsInfiniteQueryKey = (options: Options
  * List per-document cost summaries for a library.
  *
  * While `costRollupFreshness` is `reconciling`, the page is empty.
- * Charges in different currencies for the same document return HTTP 409.
  */
 export const listBillingLibraryDocumentCostsInfiniteOptions = (options: Options<ListBillingLibraryDocumentCostsData>) => {
     const opts = infiniteQueryOptions<ListBillingLibraryDocumentCostsResponse, DefaultError, InfiniteData<ListBillingLibraryDocumentCostsResponse>, QueryKey<Options<ListBillingLibraryDocumentCostsData>>, string | Pick<QueryKey<Options<ListBillingLibraryDocumentCostsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
@@ -911,8 +909,7 @@ export const getWorkspaceCostSummaryQueryKey = (options: Options<GetWorkspaceCos
 /**
  * Get the cost of a workspace.
  *
- * The summary covers all libraries in the workspace. Confirmed charges
- * in different currencies cannot be added and return `409`.
+ * The summary covers all libraries in the workspace.
  */
 export const getWorkspaceCostSummaryOptions = (options: Options<GetWorkspaceCostSummaryData>) => queryOptions<GetWorkspaceCostSummaryResponse, DefaultError, GetWorkspaceCostSummaryResponse, ReturnType<typeof getWorkspaceCostSummaryQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -2327,9 +2324,10 @@ export const listIamTokensOptions = (options?: Options<ListIamTokensData>) => qu
 /**
  * Mint an API token.
  *
- * Supply `workspaceId`, a nonempty label and permissions valid for
- * the selected workspace or libraries. Only this response includes
- * the plaintext token.
+ * Supply `workspaceId` and a nonempty label. If `libraryIds` is omitted
+ * or empty, permissions apply to the entire workspace. Otherwise, supply
+ * at least one library permission in `permissionKinds`. Save the token
+ * now: this is the only response that includes its value.
  */
 export const mintIamTokenMutation = (options?: Partial<Options<MintIamTokenData>>): UseMutationOptions<MintIamTokenResponse, DefaultError, Options<MintIamTokenData>> => {
     const mutationOptions: UseMutationOptions<MintIamTokenResponse, DefaultError, Options<MintIamTokenData>> = {
@@ -3058,8 +3056,8 @@ export const getKnowledgeLibrarySummaryQueryKey = (options: Options<GetKnowledge
 /**
  * Check document and graph coverage.
  *
- * Check `graphStatus` before using the stored node and edge counts.
- * The summary also reports document counts by status and the latest generation.
+ * Check `graphStatus` before comparing graph sizes. A stale graph includes
+ * only nodes and edges backed by current sources and may be incomplete.
  */
 export const getKnowledgeLibrarySummaryOptions = (options: Options<GetKnowledgeLibrarySummaryData>) => queryOptions<GetKnowledgeLibrarySummaryResponse, DefaultError, GetKnowledgeLibrarySummaryResponse, ReturnType<typeof getKnowledgeLibrarySummaryQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -3338,8 +3336,8 @@ export const getLibraryDashboardQueryKey = (options: Options<GetLibraryDashboard
 /**
  * Get the library dashboard.
  *
- * Returns document status counts, graph coverage, recent documents,
- * web import summaries and items that need attention.
+ * For document counts and graph coverage without operations access,
+ * use `GET /v1/knowledge/libraries/{libraryId}/summary`.
  */
 export const getLibraryDashboardOptions = (options: Options<GetLibraryDashboardData>) => queryOptions<GetLibraryDashboardResponse, DefaultError, GetLibraryDashboardResponse, ReturnType<typeof getLibraryDashboardQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {

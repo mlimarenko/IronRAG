@@ -147,6 +147,9 @@ pub struct RuntimeGraphEvidenceRow {
     pub target_kind: String,
     pub target_id: Uuid,
     pub document_id: Option<Uuid>,
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub revision_id: Option<Uuid>,
     pub chunk_id: Option<Uuid>,
     pub source_file_name: Option<String>,
     pub page_ref: Option<String>,
@@ -206,10 +209,13 @@ impl RuntimeGraphEvidenceSearchQuery {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, FromRow, utoipa::ToSchema,
+)]
 pub struct RuntimeGraphProjectionCountsRow {
     pub node_count: i64,
     pub edge_count: i64,
+    pub relation_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, utoipa::ToSchema)]

@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import {
@@ -65,11 +65,13 @@ describe('useTableState', () => {
 
     expect(result.current[0]).toEqual(DEFAULT_STATE)
 
-    result.current[1]({
-      pageSize: 50,
-      density: 'comfortable',
-      sort: { key: 'status', direction: 'desc' },
-    })
+    act(() =>
+      result.current[1]({
+        pageSize: 50,
+        density: 'comfortable',
+        sort: { key: 'status', direction: 'desc' },
+      }),
+    )
 
     await waitFor(() => {
       expect(JSON.parse(localStorage.getItem(storageKey) ?? 'null')).toEqual({
@@ -105,11 +107,13 @@ describe('useTableState', () => {
       sort: { key: 'status', direction: 'desc' },
     })
 
-    result.current[1]({
-      pageSize: 25,
-      density: 'compact',
-      sort: { key: 'name', direction: 'asc' },
-    })
+    act(() =>
+      result.current[1]({
+        pageSize: 25,
+        density: 'compact',
+        sort: { key: 'name', direction: 'asc' },
+      }),
+    )
 
     await waitFor(() => {
       expect(JSON.parse(localStorage.getItem(storageKey) ?? 'null')).toEqual({
@@ -135,5 +139,87 @@ describe('useTableState', () => {
     )
 
     expect(result.current[0]).toEqual(DEFAULT_STATE)
+  })
+
+  it('keeps each principal table state under its own storage key', () => {
+    const firstKey = getTableStateStorageKey('demo.table', 'principal-a')
+    expect(firstKey).not.toBe(getTableStateStorageKey('demo.table'))
+    localStorage.setItem(
+      firstKey,
+      JSON.stringify({
+        pageSize: 50,
+        density: 'comfortable',
+        sort: { key: 'status', direction: 'desc' },
+      }),
+    )
+
+    const first = renderHook(() =>
+      useTableState<DemoTableState>({
+        tableId: 'demo.table',
+        defaultValue: DEFAULT_STATE,
+        parse: parseDemoTableState,
+        principalId: 'principal-a',
+      }),
+    )
+    const second = renderHook(() =>
+      useTableState<DemoTableState>({
+        tableId: 'demo.table',
+        defaultValue: DEFAULT_STATE,
+        parse: parseDemoTableState,
+        principalId: 'principal-b',
+      }),
+    )
+
+    expect(first.result.current[0]).toEqual({
+      pageSize: 50,
+      density: 'comfortable',
+      sort: { key: 'status', direction: 'desc' },
+    })
+    expect(second.result.current[0]).toEqual(DEFAULT_STATE)
+  })
+
+  it('reads the next principal state on key change without writing the old value under it', async () => {
+    const keyA = getTableStateStorageKey('demo.table', 'principal-a')
+    const keyB = getTableStateStorageKey('demo.table', 'principal-b')
+    const stateA: DemoTableState = {
+      pageSize: 50,
+      density: 'comfortable',
+      sort: { key: 'status', direction: 'desc' },
+    }
+    const stateB: DemoTableState = {
+      pageSize: 25,
+      density: 'compact',
+      sort: { key: 'name', direction: 'asc' },
+    }
+    localStorage.setItem(keyA, JSON.stringify(stateA))
+    localStorage.setItem(keyB, JSON.stringify(stateB))
+
+    const view = renderHook(
+      ({ principalId }) =>
+        useTableState<DemoTableState>({
+          tableId: 'demo.table',
+          defaultValue: DEFAULT_STATE,
+          parse: parseDemoTableState,
+          principalId,
+        }),
+      { initialProps: { principalId: 'principal-a' } },
+    )
+    expect(view.result.current[0]).toEqual(stateA)
+
+    view.rerender({ principalId: 'principal-b' })
+    expect(view.result.current[0]).toEqual(stateB)
+    expect(JSON.parse(localStorage.getItem(keyB) ?? 'null')).toEqual(stateB)
+    expect(JSON.parse(localStorage.getItem(keyA) ?? 'null')).toEqual(stateA)
+
+    const nextA: DemoTableState = {
+      pageSize: 25,
+      density: 'compact',
+      sort: null,
+    }
+    act(() => view.result.current[1](nextA))
+    await waitFor(() => {
+      expect(JSON.parse(localStorage.getItem(keyB) ?? 'null')).toEqual(nextA)
+    })
+    expect(JSON.parse(localStorage.getItem(keyA) ?? 'null')).toEqual(stateA)
   })
 })

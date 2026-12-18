@@ -3,9 +3,13 @@ use chrono::Utc;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+use crate::billing_rollups::{
+    SyntheticDisjointPricingCatalog, create_synthetic_disjoint_pricing_catalog,
+};
+use crate::temp_postgres_database::TempPostgresDatabase;
 use ironrag_backend::{
     app::{config::Settings, state::AppState},
-    domains::ops::OpsFailureDisposition,
+    domains::{content::EnrichmentScope, ops::OpsFailureDisposition},
     infra::{
         knowledge_plane::{
             ActiveEmbeddingProfileSource, IngestVectorWriteFence, SearchStore, VectorWriteFence,
@@ -14,16 +18,211 @@ use ironrag_backend::{
         persistence::Persistence,
         postgres::pg_search_store::PgSearchStore,
         repositories::{
-            catalog_repository, content_chunk_repository, content_document_head_repository,
-            content_document_repository, content_knowledge_projection_repository,
-            content_mutation_repository, content_revision_repository, ingest_repository,
-            ops_repository,
+            billing_repository, catalog_repository, content_chunk_repository,
+            content_document_head_repository, content_document_repository,
+            content_knowledge_projection_repository, content_mutation_repository,
+            content_revision_repository, ingest_repository, ops_repository,
+            runtime_graph_repository::{
+                RuntimeGraphRebuildCoordination as RebuildPolicy, RuntimeGraphRebuildGuard,
+                RuntimeGraphRebuildGuardAcquireOutcome,
+                acquire_runtime_library_graph_rebuild_guard,
+            },
         },
     },
     services::ingest::service::IngestService,
+    shared::{provider_http::DispatchCaller, provider_send::ProviderSendAttribution},
 };
 
 struct FixedEmbeddingProfileSource(String);
+
+fn scheduled_rebuild() -> RebuildPolicy {
+    RebuildPolicy::Scheduled { deadline: Utc::now() + chrono::Duration::seconds(30) }
+}
+
+async fn begin_rebuild(
+    fixture: &PublicationFixture,
+    policy: RebuildPolicy,
+) -> Result<RuntimeGraphRebuildGuard> {
+    match acquire_runtime_library_graph_rebuild_guard(&fixture.pool, fixture.library_id, policy)
+        .await?
+    {
+        RuntimeGraphRebuildGuardAcquireOutcome::Acquired(guard) => Ok(guard),
+        _ => anyhow::bail!("rebuild guard unavailable: {policy:?}"),
+    }
+}
+
+async fn assert_progress_during_rebuild<T>(
+    fixture: &PublicationFixture,
+    policy: RebuildPolicy,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let guard = begin_rebuild(fixture, policy).await?;
+    let mut operation = std::pin::pin!(operation);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), &mut operation).await;
+    let mut row = fixture.vector_row();
+    row.chunk_id = Uuid::now_v7();
+    row.revision_id = Uuid::now_v7();
+    let store = PgSearchStore { pool: fixture.pool.clone() };
+    let writer =
+        tokio::time::timeout(std::time::Duration::from_secs(2), store.upsert_chunk_vector(&row))
+            .await;
+    guard.rollback().await?;
+    match outcome {
+        Ok(result) => {
+            writer.context("neighbor vector writer blocked")??;
+            result
+        }
+        Err(_) => {
+            operation.await?;
+            anyhow::bail!(
+                "publication blocked by {policy:?}; neighbor writer blocked={}",
+                writer.is_err()
+            )
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with the pgvector extensions"]
+async fn failed_ingest_cleanup_progresses_during_scheduled_rebuild() -> Result<()> {
+    let fixture = PublicationFixture::create("accepted", false).await?;
+    let result = async {
+        let input = ingest_repository::FailContentIngestAttempt {
+            workspace_id: fixture.workspace_id,
+            library_id: fixture.library_id,
+            document_id: fixture.document_id,
+            revision_id: fixture.revision_id,
+            mutation_id: fixture.mutation_id,
+            mutation_item_id: fixture.mutation_item_id,
+            attempt_id: fixture.attempt_id,
+            current_stage: None,
+            failure_class: Some("provider".to_string()),
+            failure_code: Some("provider_unavailable".to_string()),
+            failure_disposition: Some(OpsFailureDisposition::RetryExhausted),
+            failure_message: Some("embedding provider unavailable".to_string()),
+            retryable: false,
+            operational_defer: None,
+            delete_vectors: true,
+            failed_at: Utc::now(),
+        };
+        let before = fixture.source_truth_version().await?;
+        let outcome = assert_progress_during_rebuild(
+            &fixture,
+            scheduled_rebuild(),
+            ingest_repository::fail_content_ingest_attempt(&fixture.pool, &input),
+        )
+        .await?;
+        assert!(matches!(outcome,
+            ingest_repository::FailContentIngestAttemptOutcome::Applied {
+                deleted: 1, source_truth_version, ..
+            } if source_truth_version > before));
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with the pgvector extensions"]
+async fn unguarded_enrichment_progresses_during_scheduled_rebuild() -> Result<()> {
+    let fixture = PublicationFixture::create("accepted", false).await?;
+    let result = async {
+        let base = assert_progress_during_rebuild(
+            &fixture,
+            RebuildPolicy::Optimistic,
+            ingest_repository::publish_content_ingest_base(
+                &fixture.pool,
+                &fixture.base_publication_command(Utc::now()),
+            ),
+        )
+        .await?;
+        let source = match base {
+            ingest_repository::PublishContentIngestSuccessOutcome::Applied {
+                source_truth_version,
+                ..
+            } => source_truth_version,
+            other => anyhow::bail!("base publication failed: {other:?}"),
+        };
+        let now = Utc::now();
+        let command = fixture.enrichment_command(source, "processing", None, now);
+        let effects = ingest_repository::ContentIngestPublicationEffects::default();
+        let profile = FixedEmbeddingProfileSource(fixture.embedding_profile_key.clone());
+        let outcome = assert_progress_during_rebuild(
+            &fixture,
+            scheduled_rebuild(),
+            ingest_repository::finalize_content_ingest_enrichment(
+                &fixture.pool,
+                &command,
+                &effects,
+                &profile,
+            ),
+        )
+        .await?;
+        assert!(matches!(outcome,
+            ingest_repository::PublishContentIngestSuccessOutcome::Applied {
+                source_truth_version, publicly_visible: true, ..
+            } if source_truth_version > source));
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with the pgvector extensions"]
+async fn snapshot_write_during_scheduled_rebuild_does_not_hold_vector_plane() -> Result<()> {
+    let fixture = PublicationFixture::create("accepted", false).await?;
+    let result = async {
+        let base = ingest_repository::publish_content_ingest_base(
+            &fixture.pool, &fixture.base_publication_command(Utc::now())).await?;
+        let source = match base {
+            ingest_repository::PublishContentIngestSuccessOutcome::Applied { source_truth_version, .. } => source_truth_version,
+            other => anyhow::bail!("base publication failed: {other:?}"),
+        };
+        sqlx::query("insert into runtime_graph_snapshot (library_id, graph_status, projection_version) values ($1, 'ready', 1)")
+            .bind(fixture.library_id).execute(&fixture.pool).await?;
+        let mut guard = begin_rebuild(&fixture, scheduled_rebuild()).await?;
+        // The rebuild has written its replacement snapshot but has not yet
+        // finished validating and publishing the graph.
+        sqlx::query("update runtime_graph_snapshot set graph_status='building', projection_version=2 where library_id=$1")
+            .bind(fixture.library_id).execute(guard.connection()).await?;
+        let now = Utc::now();
+        let command = fixture.enrichment_command(source, "processing", None, now);
+        let effects = ingest_repository::ContentIngestPublicationEffects::default();
+        let profile = FixedEmbeddingProfileSource(fixture.embedding_profile_key.clone());
+        let operation = ingest_repository::finalize_content_ingest_enrichment(
+            &fixture.pool, &command, &effects, &profile);
+        let mut operation = std::pin::pin!(operation);
+        let pending = tokio::time::timeout(std::time::Duration::from_secs(2), &mut operation).await;
+        let mut row = fixture.vector_row();
+        row.chunk_id = Uuid::now_v7();
+        row.revision_id = Uuid::now_v7();
+        let store = PgSearchStore { pool: fixture.pool.clone() };
+        let writer = tokio::time::timeout(std::time::Duration::from_secs(2), store.upsert_chunk_vector(&row)).await;
+        if matches!(&writer, Ok(Ok(_))) {
+            sqlx::query("update runtime_graph_snapshot set graph_status='ready' where library_id=$1")
+                .bind(fixture.library_id).execute(guard.connection()).await?;
+            sqlx::query("update catalog_library set source_truth_version=source_truth_version+1 where id=$1")
+                .bind(fixture.library_id).execute(guard.connection()).await?;
+            guard.commit().await?;
+        } else {
+            guard.rollback().await?;
+        }
+        let outcome = match pending { Ok(value) => value?, Err(_) => operation.await? };
+        assert!(matches!(outcome, ingest_repository::PublishContentIngestSuccessOutcome::Applied { .. }));
+        writer.context("neighbor vector writer blocked by snapshot wait")??;
+        let snapshot: (i64, Option<f64>) = sqlx::query_as(
+            "select projection_version, provenance_coverage_percent from runtime_graph_snapshot where library_id=$1"
+        ).bind(fixture.library_id).fetch_one(&fixture.pool).await?;
+        assert_eq!(snapshot.0, 2);
+        assert!(snapshot.1.is_some(), "finalization must refresh the committed snapshot coverage");
+        Ok(())
+    }.await;
+    fixture.cleanup().await?;
+    result
+}
 
 struct PausedPublicationProfile {
     profile: String,
@@ -33,7 +232,11 @@ struct PausedPublicationProfile {
 
 #[async_trait::async_trait]
 impl ActiveEmbeddingProfileSource for PausedPublicationProfile {
-    async fn active_embedding_profile_key(&self, _library_id: Uuid) -> Result<String> {
+    async fn active_embedding_profile_key(
+        &self,
+        _: &mut sqlx::PgConnection,
+        _library_id: Uuid,
+    ) -> Result<String> {
         self.entered.notify_one();
         self.released.notified().await;
         Ok(self.profile.clone())
@@ -134,73 +337,18 @@ async fn visibility_contract_head_snapshots_retain_revision_authority() -> Resul
 
 #[async_trait::async_trait]
 impl ActiveEmbeddingProfileSource for FixedEmbeddingProfileSource {
-    async fn active_embedding_profile_key(&self, _library_id: Uuid) -> Result<String> {
+    async fn active_embedding_profile_key(
+        &self,
+        _: &mut sqlx::PgConnection,
+        _library_id: Uuid,
+    ) -> Result<String> {
         Ok(self.0.clone())
     }
 }
 
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base_database_url: &str) -> Result<Self> {
-        let admin_url = replace_database_name(base_database_url, "postgres")?;
-        let name = format!("ingest_publication_{}", Uuid::now_v7().simple());
-        let admin = PgPoolOptions::new().max_connections(1).connect(&admin_url).await?;
-        terminate_database_connections(&admin, &name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{name}\"")))
-            .execute(&admin)
-            .await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("create database \"{name}\"")))
-            .execute(&admin)
-            .await?;
-        admin.close().await;
-        Ok(Self { database_url: replace_database_name(base_database_url, &name)?, admin_url, name })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin = PgPoolOptions::new().max_connections(1).connect(&self.admin_url).await?;
-        terminate_database_connections(&admin, &self.name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin)
-            .await?;
-        admin.close().await;
-        Ok(())
-    }
-}
-
-fn replace_database_name(database_url: &str, database_name: &str) -> Result<String> {
-    let (without_query, query) = database_url
-        .split_once('?')
-        .map_or((database_url, None), |(prefix, suffix)| (prefix, Some(suffix)));
-    let slash = without_query.rfind('/').context("database URL has no database component")?;
-    let mut rebuilt = format!("{}{database_name}", &without_query[..=slash]);
-    if let Some(query) = query {
-        rebuilt.push('?');
-        rebuilt.push_str(query);
-    }
-    Ok(rebuilt)
-}
-
-async fn terminate_database_connections(pool: &PgPool, database_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid)
-         from pg_stat_activity
-         where datname = $1
-           and pid <> pg_backend_pid()",
-    )
-    .bind(database_name)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 struct PublicationFixture {
     pool: PgPool,
-    database: TempDatabase,
+    database: TempPostgresDatabase,
     workspace_id: Uuid,
     library_id: Uuid,
     document_id: Uuid,
@@ -259,7 +407,8 @@ impl PublicationFixture {
 
     async fn create(text_state: &str, web_owned: bool) -> Result<Self> {
         let settings = Settings::from_env().context("load ingest-publication test settings")?;
-        let database = TempDatabase::create(&settings.database_url).await?;
+        let database =
+            TempPostgresDatabase::create(&settings.database_url, "ingest_publication").await?;
         let pool = PgPoolOptions::new().max_connections(4).connect(&database.database_url).await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
 
@@ -658,28 +807,173 @@ async fn seed_publication_queue(
         },
     )
     .await?;
-    let attempt = ingest_repository::create_ingest_attempt(
+    let attempt =
+        ingest_repository::create_ingest_attempt(pool, &publication_attempt(job.id)).await?;
+    Ok((operation.id, job.id, attempt.id))
+}
+
+fn publication_attempt(job_id: Uuid) -> ingest_repository::NewIngestAttempt {
+    ingest_repository::NewIngestAttempt {
+        job_id,
+        attempt_number: 1,
+        worker_principal_id: None,
+        lease_token: Some(Uuid::now_v7().to_string()),
+        knowledge_generation_id: None,
+        attempt_state: "leased".to_owned(),
+        current_stage: Some("extract_content".to_owned()),
+        started_at: Some(Utc::now()),
+        heartbeat_at: Some(Utc::now()),
+        finished_at: None,
+        failure_class: None,
+        failure_code: None,
+        failure_message: None,
+        progress_percent: 60,
+        retryable: false,
+    }
+}
+
+/// One real published `content_mutation` revision whose embedding work is still
+/// pending: the canonical readable head, the publishing job's successful lease
+/// and an unfinished `vector_state`.
+pub(super) struct PublishedEmbeddingSeed {
+    pub(super) revision_id: Uuid,
+    pub(super) job_id: Uuid,
+    pub(super) attempt_id: Uuid,
+    pub(super) source_truth_version: i64,
+}
+
+/// Seeds and publishes one content-mutation revision that carries `chunk_count`
+/// ready chunks, so embedding admission sees an owned, readable publication
+/// instead of a synthetic job without content authority.
+pub(super) async fn seed_published_embedding_revision(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    chunk_count: usize,
+) -> Result<PublishedEmbeddingSeed> {
+    anyhow::ensure!(chunk_count > 0, "published embedding fixture needs at least one chunk");
+    let suffix = Uuid::now_v7().simple().to_string();
+    let content =
+        seed_publication_content(pool, workspace_id, library_id, "text_readable", false, &suffix)
+            .await?;
+    let texts = (0..chunk_count)
+        .map(|index| format!("published batch evidence {index}"))
+        .collect::<Vec<_>>();
+    let chunks = content_chunk_repository::replace_chunks_with_projection(
         pool,
-        &ingest_repository::NewIngestAttempt {
-            job_id: job.id,
-            attempt_number: 1,
-            worker_principal_id: None,
-            lease_token: Some("publication-attempt".to_string()),
-            knowledge_generation_id: None,
-            attempt_state: "leased".to_string(),
-            current_stage: Some("extract_content".to_string()),
-            started_at: Some(Utc::now()),
-            heartbeat_at: Some(Utc::now()),
-            finished_at: None,
-            failure_class: None,
-            failure_code: None,
-            failure_message: None,
-            progress_percent: 60,
-            retryable: false,
+        content.revision_id,
+        &texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                crate::knowledge_seed::ready_paragraph_projection(
+                    crate::knowledge_seed::ReadyChunkSeed {
+                        workspace_id,
+                        library_id,
+                        document_id: content.document_id,
+                        revision_id: content.revision_id,
+                        chunk_index: i32::try_from(index).unwrap_or(i32::MAX),
+                        text,
+                    },
+                    i32::try_from(text.len()).unwrap_or(i32::MAX),
+                    3,
+                    &format!("sha256:publication-chunk-{index}"),
+                    i64::from(content.revision_number),
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+    .await?;
+    anyhow::ensure!(
+        chunks.len() == chunk_count,
+        "published embedding fixture created {} chunks instead of {chunk_count}",
+        chunks.len()
+    );
+    sqlx::query("update knowledge_structured_revision set chunk_count = $2 where revision_id = $1")
+        .bind(content.revision_id)
+        .bind(i32::try_from(chunk_count).context("published embedding chunk count overflowed i32")?)
+        .execute(pool)
+        .await?;
+    let (_, job_id, attempt_id) = seed_publication_queue(
+        pool,
+        workspace_id,
+        library_id,
+        false,
+        PublicationQueueSeed {
+            document_id: content.document_id,
+            revision_id: content.revision_id,
+            mutation_id: content.mutation_id,
+            mutation_item_id: content.mutation_item_id,
         },
     )
     .await?;
-    Ok((operation.id, job.id, attempt.id))
+    let outcome = ingest_repository::publish_content_ingest_base(
+        pool,
+        &ingest_repository::PublishContentIngestBase {
+            workspace_id,
+            library_id,
+            document_id: content.document_id,
+            revision_id: content.revision_id,
+            mutation_id: content.mutation_id,
+            mutation_item_id: content.mutation_item_id,
+            attempt_id,
+            completed_at: Utc::now(),
+        },
+    )
+    .await?;
+    let source_truth_version = match outcome {
+        ingest_repository::PublishContentIngestSuccessOutcome::Applied {
+            source_truth_version,
+            ..
+        } => source_truth_version,
+        other => anyhow::bail!("published embedding base publication did not apply: {other:?}"),
+    };
+    Ok(PublishedEmbeddingSeed {
+        revision_id: content.revision_id,
+        job_id,
+        attempt_id,
+        source_truth_version,
+    })
+}
+
+async fn expire_lease(pool: &PgPool, attempt_id: Uuid) -> Result<()> {
+    sqlx::query("update ingest_attempt set heartbeat_at = now() - interval '1 hour' where id = $1")
+        .bind(attempt_id)
+        .execute(pool)
+        .await?;
+    let recovery =
+        ingest_repository::recover_stale_ingest_leases(pool, chrono::Duration::minutes(1)).await?;
+    anyhow::ensure!(recovery.requeued == 1);
+    Ok(())
+}
+
+async fn claim_retry(pool: &PgPool, job_id: Uuid) -> Result<String> {
+    let token = Uuid::now_v7().to_string();
+    ingest_repository::claim_queued_ingest_job_by_id(pool, job_id, &token, "retry")
+        .await?
+        .context("retry was not claimable")?;
+    Ok(token)
+}
+
+pub(super) async fn resume_published_embedding(
+    pool: &PgPool,
+    job_id: Uuid,
+    previous_attempt_id: Uuid,
+) -> Result<Uuid> {
+    expire_lease(pool, previous_attempt_id).await?;
+    let token = claim_retry(pool, job_id).await?;
+    let ingest_repository::QueueLeaseOutcome::Leased(attempt) =
+        ingest_repository::create_ingest_attempt_for_queue_lease(
+            pool,
+            &publication_attempt(job_id),
+            &token,
+        )
+        .await?
+    else {
+        anyhow::bail!("published embedding job was not resumed");
+    };
+    anyhow::ensure!(attempt.current_stage.as_deref() == Some("embed_chunk"));
+    Ok(attempt.id)
 }
 
 async fn assert_content_publication_remains_unapplied(
@@ -939,6 +1233,8 @@ async fn accept_publication_intent(fixture: &PublicationFixture, key: &str) -> R
 async fn admit_bound_publication_successor(
     fixture: &mut PublicationFixture,
     intent: Uuid,
+    enrichment_scope: Option<EnrichmentScope>,
+    requested_by_principal_id: Option<Uuid>,
 ) -> Result<()> {
     use ironrag_backend::infra::repositories::admission_repository::{
         ContentAdmissionRequest, ContentAdmissionTarget, RevisionAdmission,
@@ -956,7 +1252,7 @@ async fn admit_bound_publication_successor(
             workspace_id: fixture.workspace_id,
             library_id: fixture.library_id,
             operation_kind: "replace".to_owned(),
-            requested_by_principal_id: None,
+            requested_by_principal_id,
             request_surface: "internal".to_owned(),
             idempotency_key: Some("bound-successor".to_owned()),
             source_identity: Some("publication-source".to_owned()),
@@ -970,7 +1266,7 @@ async fn admit_bound_publication_successor(
             }),
             parent_async_operation_id: None,
             priority: 10,
-            enrichment_scope: None,
+            enrichment_scope,
         },
         None,
     )
@@ -983,27 +1279,9 @@ async fn admit_bound_publication_successor(
         .bind(job.id)
         .execute(&fixture.pool)
         .await?;
-    let attempt = ingest_repository::create_ingest_attempt(
-        &fixture.pool,
-        &ingest_repository::NewIngestAttempt {
-            job_id: job.id,
-            attempt_number: 1,
-            worker_principal_id: None,
-            lease_token: Some("bound-attempt".to_owned()),
-            knowledge_generation_id: None,
-            attempt_state: "leased".to_owned(),
-            current_stage: Some("extract_content".to_owned()),
-            started_at: Some(Utc::now()),
-            heartbeat_at: Some(Utc::now()),
-            finished_at: None,
-            failure_class: None,
-            failure_code: None,
-            failure_message: None,
-            progress_percent: 60,
-            retryable: false,
-        },
-    )
-    .await?;
+    let attempt =
+        ingest_repository::create_ingest_attempt(&fixture.pool, &publication_attempt(job.id))
+            .await?;
     let chunks = content_chunk_repository::replace_chunks_with_projection(
         &fixture.pool,
         revision.id,
@@ -1068,7 +1346,7 @@ async fn visibility_contract_bound_ready_retains_intent_and_superseded_ready_is_
                 &FixedEmbeddingProfileSource(fixture.embedding_profile_key.clone()),
             )
             .await?;
-            admit_bound_publication_successor(&mut fixture, intent).await?;
+            admit_bound_publication_successor(&mut fixture, intent, None, None).await?;
             // This label must not be used as either revision's semantic filename.
             sqlx::query(
                 "update content_document set source_file_name='unrelated-label.txt' where id=$1",
@@ -1284,7 +1562,7 @@ async fn ready_publication_retains_intent_and_refuses_unowned_null_head_repair()
             &fixture.publication_command(fixture.source_truth_version().await?, now, "ready", Some(now)),
         ).await?;
         assert!(matches!(outcome, ingest_repository::PublishContentIngestSuccessOutcome::Applied { .. }));
-        admit_bound_publication_successor(&mut fixture,intent).await?;
+        admit_bound_publication_successor(&mut fixture, intent, None, None).await?;
         let now=Utc::now();
         ingest_repository::publish_content_ingest_success(&fixture.pool,
             &fixture.publication_command(fixture.source_truth_version().await?,now,"ready",Some(now))).await?;
@@ -1598,6 +1876,25 @@ async fn assert_graph_refresh_publication(graph_state: &str) -> Result<()> {
             },
         )
         .await?;
+        let catalog = create_synthetic_disjoint_pricing_catalog(&fixture.pool).await?;
+        fixture
+            .assert_send(
+                &catalog,
+                graph_attempt.id,
+                "graph_extract",
+                DispatchCaller::Unattributed,
+                true,
+            )
+            .await?;
+        fixture
+            .assert_send(
+                &catalog,
+                graph_attempt.id,
+                "embed_chunk",
+                DispatchCaller::Unattributed,
+                false,
+            )
+            .await?;
         let source_before_graph = fixture.source_truth_version().await?;
         let graph_completed_at = Utc::now();
         let graph_outcome = ingest_repository::publish_graph_refresh_success(
@@ -1704,6 +2001,15 @@ async fn assert_graph_refresh_publication(graph_state: &str) -> Result<()> {
         .bind(fixture.document_id)
         .execute(&fixture.pool)
         .await?;
+        fixture
+            .assert_send(
+                &catalog,
+                stale_attempt.id,
+                "graph_extract",
+                DispatchCaller::Unattributed,
+                false,
+            )
+            .await?;
         let source_before_superseded = fixture.source_truth_version().await?;
         let superseded = ingest_repository::publish_graph_refresh_success(
             &fixture.pool,
@@ -2191,7 +2497,10 @@ async fn settling_a_failed_operation_ready_clears_its_failure_disposition() -> R
 }
 
 /// The resident publication fixture plus the identity of one successor revision.
-struct SuccessorRevisionSeed {
+pub(super) struct SuccessorRevisionSeed {
+    workspace_id: Uuid,
+    library_id: Uuid,
+    document_id: Uuid,
     revision_id: Uuid,
     mutation_id: Uuid,
     mutation_item_id: Uuid,
@@ -2202,15 +2511,14 @@ struct SuccessorRevisionSeed {
 }
 
 impl SuccessorRevisionSeed {
-    fn base_publication_command(
+    pub(super) fn base_publication_command(
         &self,
-        fixture: &PublicationFixture,
         completed_at: chrono::DateTime<Utc>,
     ) -> ingest_repository::PublishContentIngestBase {
         ingest_repository::PublishContentIngestBase {
-            workspace_id: fixture.workspace_id,
-            library_id: fixture.library_id,
-            document_id: fixture.document_id,
+            workspace_id: self.workspace_id,
+            library_id: self.library_id,
+            document_id: self.document_id,
             revision_id: self.revision_id,
             mutation_id: self.mutation_id,
             mutation_item_id: self.mutation_item_id,
@@ -2220,9 +2528,20 @@ impl SuccessorRevisionSeed {
     }
 }
 
-/// Seeds a second upload revision of the same document: prepared structure,
-/// chunks, chunk vector, running mutation with its leased job and attempt.
-async fn seed_successor_revision(fixture: &PublicationFixture) -> Result<SuccessorRevisionSeed> {
+impl PublicationFixture {
+    async fn seed_successor(&self) -> Result<SuccessorRevisionSeed> {
+        seed_successor_revision(&self.pool, self.workspace_id, self.library_id, self.document_id)
+            .await
+    }
+}
+
+/// Prepare a second revision and lease its publication attempt without moving the head.
+pub(super) async fn seed_successor_revision(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    document_id: Uuid,
+) -> Result<SuccessorRevisionSeed> {
     let checksum = format!("sha256:{}", "b".repeat(64));
     let admission = crate::content_repository::unbound_mutation_admission(
         ironrag_contracts::documents::ReplacementIdentity {
@@ -2237,12 +2556,12 @@ async fn seed_successor_revision(fixture: &PublicationFixture) -> Result<Success
         },
     )?;
     let revision = match content_revision_repository::create_revision_with_projection(
-        &fixture.pool,
+        pool,
         &content_revision_repository::NewContentRevisionProjection {
             admission_identity: Some(&admission),
-            document_id: fixture.document_id,
-            workspace_id: fixture.workspace_id,
-            library_id: fixture.library_id,
+            document_id,
+            workspace_id,
+            library_id,
             content_source_kind: "upload",
             checksum: &checksum,
             mime_type: "text/plain",
@@ -2261,19 +2580,19 @@ async fn seed_successor_revision(fixture: &PublicationFixture) -> Result<Success
         other => return Err(anyhow!("successor revision fixture was not created: {other:?}")),
     };
     let mutation = seed_publication_mutation(
-        &fixture.pool,
-        fixture.workspace_id,
-        fixture.library_id,
+        pool,
+        workspace_id,
+        library_id,
         "upload",
-        fixture.document_id,
+        document_id,
         Some(revision.id),
     )
     .await?;
     let item = content_mutation_repository::create_mutation_item(
-        &fixture.pool,
+        pool,
         &content_mutation_repository::NewContentMutationItem {
             mutation_id: mutation.id,
-            document_id: fixture.document_id,
+            document_id,
             base_revision_id: None,
             result_revision_id: Some(revision.id),
             item_state: "pending",
@@ -2282,13 +2601,13 @@ async fn seed_successor_revision(fixture: &PublicationFixture) -> Result<Success
     )
     .await?;
     let chunks = content_chunk_repository::replace_chunks_with_projection(
-        &fixture.pool,
+        pool,
         revision.id,
         &[crate::knowledge_seed::ready_paragraph_projection(
             crate::knowledge_seed::ReadyChunkSeed {
-                workspace_id: fixture.workspace_id,
-                library_id: fixture.library_id,
-                document_id: fixture.document_id,
+                workspace_id,
+                library_id,
+                document_id,
                 revision_id: revision.id,
                 chunk_index: 0,
                 text: "successor publication evidence",
@@ -2313,10 +2632,10 @@ async fn seed_successor_revision(fixture: &PublicationFixture) -> Result<Success
          )",
     )
     .bind(revision.id)
-    .bind(fixture.workspace_id)
-    .bind(fixture.library_id)
-    .bind(fixture.document_id)
-    .execute(&fixture.pool)
+    .bind(workspace_id)
+    .bind(library_id)
+    .bind(document_id)
+    .execute(pool)
     .await?;
     sqlx::query(
         "update knowledge_revision
@@ -2327,15 +2646,15 @@ async fn seed_successor_revision(fixture: &PublicationFixture) -> Result<Success
          where revision_id = $1",
     )
     .bind(revision.id)
-    .execute(&fixture.pool)
+    .execute(pool)
     .await?;
     let (async_operation_id, job_id, attempt_id) = seed_publication_queue(
-        &fixture.pool,
-        fixture.workspace_id,
-        fixture.library_id,
+        pool,
+        workspace_id,
+        library_id,
         false,
         PublicationQueueSeed {
-            document_id: fixture.document_id,
+            document_id,
             revision_id: revision.id,
             mutation_id: mutation.id,
             mutation_item_id: item.id,
@@ -2343,15 +2662,18 @@ async fn seed_successor_revision(fixture: &PublicationFixture) -> Result<Success
     )
     .await?;
     let embedding_profile_key = seed_publication_embedding(
-        &fixture.pool,
-        fixture.workspace_id,
-        fixture.library_id,
+        pool,
+        workspace_id,
+        library_id,
         chunk.id,
         revision.id,
         revision.revision_number,
     )
     .await?;
     Ok(SuccessorRevisionSeed {
+        workspace_id,
+        library_id,
+        document_id,
         revision_id: revision.id,
         mutation_id: mutation.id,
         mutation_item_id: item.id,
@@ -2527,9 +2849,13 @@ async fn base_publication_publishes_text_before_enrichment_on_one_head() -> Resu
     let fixture = PublicationFixture::create("accepted", false).await?;
     let result = async {
         let source_before = fixture.source_truth_version().await?;
-        let base = ingest_repository::publish_content_ingest_base(
-            &fixture.pool,
-            &fixture.base_publication_command(Utc::now()),
+        let base = assert_progress_during_rebuild(
+            &fixture,
+            scheduled_rebuild(),
+            ingest_repository::publish_content_ingest_base(
+                &fixture.pool,
+                &fixture.base_publication_command(Utc::now()),
+            ),
         )
         .await?;
         let base_source_truth_version = match base {
@@ -2667,8 +2993,7 @@ async fn restart_resume_reuses_the_published_head_and_readable_timestamp() -> Re
         .fetch_one(&fixture.pool)
         .await?;
 
-        // A resumed attempt re-runs the same step. It must stay idempotent: no
-        // second head, no rewritten readable timestamp, no duplicate event.
+        // Repeating publication within this lease must preserve the first receipt.
         let resumed = ingest_repository::publish_content_ingest_base(
             &fixture.pool,
             &fixture.base_publication_command(Utc::now()),
@@ -2713,6 +3038,532 @@ async fn restart_resume_reuses_the_published_head_and_readable_timestamp() -> Re
     .await;
     fixture.cleanup().await?;
     result
+}
+
+impl PublicationFixture {
+    async fn assert_send(
+        &self,
+        catalog: &SyntheticDisjointPricingCatalog,
+        attempt: Uuid,
+        kind: &str,
+        caller: DispatchCaller,
+        allowed: bool,
+    ) -> Result<()> {
+        let id = Uuid::now_v7();
+        let result = billing_repository::admit_provider_send(
+            &self.pool,
+            billing_repository::ProviderSendRequest {
+                required_scope: None,
+                caller: &caller,
+                model: &catalog.model_name,
+                endpoint: "https://provider.invalid/",
+                body: &serde_json::json!({"model": catalog.model_name}),
+                attribution: &ProviderSendAttribution {
+                    workspace_id: self.workspace_id,
+                    library_id: self.library_id,
+                    owning_execution_kind: "ingest_attempt".into(),
+                    owning_execution_id: attempt,
+                    call_kind: kind.into(),
+                    binding_id: None,
+                    provider_catalog_id: catalog.provider_catalog_id,
+                    model_catalog_id: catalog.model_catalog_id,
+                    runtime_execution_id: None,
+                    runtime_task_kind: None,
+                },
+                provider_call_id: id,
+            },
+        )
+        .await;
+        if allowed {
+            anyhow::ensure!(result.is_ok(), "{kind}: {result:?}");
+            anyhow::ensure!(
+                billing_repository::finish_provider_call_without_usage(&self.pool, id, "canceled")
+                    .await?
+            );
+        } else {
+            anyhow::ensure!(
+                matches!(result, Err(billing_repository::ProviderSendAdmissionError::Attribution)),
+                "{kind}: {result:?}"
+            );
+            anyhow::ensure!(
+                billing_repository::get_provider_call_by_id(&self.pool, id).await?.is_none()
+            );
+        }
+        Ok(())
+    }
+
+    async fn expire_and_claim(&self, attempt_id: Uuid) -> Result<String> {
+        expire_lease(&self.pool, attempt_id).await?;
+        self.claim_retry().await
+    }
+
+    async fn claim_retry(&self) -> Result<String> {
+        claim_retry(&self.pool, self.job_id).await
+    }
+
+    async fn lease_retry(&self, token: &str) -> Result<ingest_repository::QueueLeaseOutcome> {
+        Ok(ingest_repository::create_ingest_attempt_for_queue_lease(
+            &self.pool,
+            &publication_attempt(self.job_id),
+            token,
+        )
+        .await?)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with the pgvector extensions"]
+async fn expired_enrichment_keeps_the_bound_publication_and_only_one_live_lease() -> Result<()> {
+    use ingest_repository::QueueLeaseOutcome::*;
+    let mut fixture = PublicationFixture::create("accepted", false).await?;
+    let result = async {
+        publish_base_and_finalize_enrichment(&fixture).await?;
+        let intent = accept_publication_intent(&fixture, "resume-bound").await?;
+        admit_bound_publication_successor(&mut fixture, intent, None, None).await?;
+        let pool = &fixture.pool;
+        ingest_repository::publish_content_ingest_base(
+            pool,
+            &fixture.base_publication_command(Utc::now()),
+        )
+        .await?;
+        let version = fixture.source_truth_version().await?;
+        let mut previous = fixture.attempt_id;
+        for number in [2, 3] {
+            let token = fixture.expire_and_claim(previous).await?;
+            anyhow::ensure!(matches!(fixture.lease_retry("stale").await?, LeaseMoved));
+            let Leased(attempt) = fixture.lease_retry(&token).await? else {
+                anyhow::bail!("lost the published revision on attempt {number}");
+            };
+            anyhow::ensure!(attempt.attempt_number == number);
+            anyhow::ensure!(attempt.current_stage.as_deref() == Some("embed_chunk"));
+            anyhow::ensure!(matches!(fixture.lease_retry(&token).await?, LeaseMoved));
+            anyhow::ensure!(fixture.source_truth_version().await? == version);
+            anyhow::ensure!(revision_ready_outbox_count(pool, fixture.revision_id).await? == 1);
+            let states = published_outcome_states(
+                pool,
+                fixture.mutation_item_id,
+                fixture.async_operation_id,
+            )
+            .await?;
+            anyhow::ensure!(states == ("applied".into(), "applied".into(), "ready".into()));
+            previous = attempt.id;
+        }
+        let finalize = async |attempt_id| {
+            let mut command =
+                fixture.enrichment_command(version, "ready", Some(Utc::now()), Utc::now());
+            command.attempt_id = attempt_id;
+            ingest_repository::finalize_content_ingest_enrichment(
+                pool,
+                &command,
+                &Default::default(),
+                &FixedEmbeddingProfileSource(fixture.embedding_profile_key.clone()),
+            )
+            .await
+        };
+        use ingest_repository::PublishContentIngestSuccessOutcome::*;
+        anyhow::ensure!(matches!(finalize(fixture.attempt_id).await?, AuthorityLost { .. }));
+        anyhow::ensure!(matches!(
+            finalize(previous).await?,
+            Applied { mutation_completed: false, publicly_visible: true, .. }
+        ));
+        anyhow::ensure!(revision_ready_outbox_count(pool, fixture.revision_id).await? == 1);
+        anyhow::ensure!(matches!(fixture.lease_retry("stale").await?, LeaseMoved));
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with the pgvector extensions"]
+async fn enrichment_send_rechecks_the_published_owner_after_leasing() -> Result<()> {
+    use ingest_repository::QueueLeaseOutcome::Leased;
+
+    for change in ["canceled", "hidden", "replaced", "expired", "foreign", "bounded", "web"] {
+        let mut fixture = PublicationFixture::create("accepted", change == "web").await?;
+        let result = async {
+            if change == "bounded" {
+                publish_base_and_finalize_enrichment(&fixture).await?;
+                let intent = accept_publication_intent(&fixture, "resume-bounded").await?;
+                admit_bound_publication_successor(
+                    &mut fixture,
+                    intent,
+                    Some(EnrichmentScope::TextAndEmbedding),
+                    None,
+                )
+                .await?;
+            }
+            let pool = &fixture.pool;
+            let catalog = create_synthetic_disjoint_pricing_catalog(pool).await?;
+            ingest_repository::publish_content_ingest_base(
+                pool,
+                &fixture.base_publication_command(Utc::now()),
+            )
+            .await?;
+            let caller = DispatchCaller::Unattributed;
+            if change == "web" {
+                // The aggregate is still open while the publisher enriches this page.
+                for kind in ["embed_chunk", "graph_extract"] {
+                    fixture.assert_send(&catalog, fixture.attempt_id, kind, caller, true).await?;
+                }
+                return Ok(());
+            }
+            let token = fixture.expire_and_claim(fixture.attempt_id).await?;
+            let Leased(attempt) = fixture.lease_retry(&token).await? else {
+                anyhow::bail!("published text did not resume");
+            };
+            fixture.assert_send(&catalog, attempt.id, "embed_chunk", caller, true).await?;
+            fixture
+                .assert_send(&catalog, attempt.id, "graph_extract", caller, change != "bounded")
+                .await?;
+            let mut next_caller = caller;
+            match change {
+                "canceled" => {
+                    ingest_repository::cancel_jobs_for_document(
+                        pool,
+                        fixture.document_id,
+                        ingest_repository::CancelDisposition::CANCELED_BY_REQUEST,
+                    )
+                    .await?;
+                }
+                "hidden" => {
+                    accept_publication_intent(&fixture, "deny-after-lease").await?;
+                }
+                "replaced" => {
+                    let newer = fixture.seed_successor().await?;
+                    ingest_repository::publish_content_ingest_base(
+                        pool,
+                        &newer.base_publication_command(Utc::now()),
+                    )
+                    .await?;
+                }
+                "expired" => {
+                    let token = fixture.expire_and_claim(attempt.id).await?;
+                    anyhow::ensure!(matches!(fixture.lease_retry(&token).await?, Leased(_)));
+                }
+                "foreign" => {
+                    next_caller =
+                        DispatchCaller::mutation_origin(fixture.mutation_id, Some(Uuid::now_v7()));
+                }
+                "bounded" => return Ok(()),
+                _ => unreachable!(),
+            }
+            for kind in ["graph_extract", "embed_chunk"] {
+                fixture.assert_send(&catalog, attempt.id, kind, next_caller, false).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        fixture.cleanup().await?;
+        result.with_context(|| format!("send after {change}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with the pgvector extensions"]
+async fn graph_classifier_cannot_spend_after_the_resumed_text_is_hidden() -> Result<()> {
+    for boundary in [HideAt::Admission, HideAt::Connect, HideAt::Response] {
+        tokio::time::timeout(std::time::Duration::from_secs(20), classifier_handoff(boundary))
+            .await
+            .with_context(|| format!("classifier stalled at {boundary:?}"))??;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HideAt {
+    Admission,
+    Connect,
+    Response,
+}
+
+async fn classifier_handoff(boundary: HideAt) -> Result<()> {
+    use crate::billing_rollups::publish_synthetic_chat_admission;
+    use ironrag_backend::{
+        infra::repositories::{ai_repository::FinancialAdmission, iam_repository},
+        integrations::provider_admission::FinancialDispatchAdmission,
+        shared::{
+            provider_http::{
+                DispatchRequestEvidence, ProviderDispatchAdmission, ProviderDispatchContext,
+                ProviderDispatchError, ProviderDispatchPermit, ProviderDispatchRefusal,
+                ProviderSurface, send_provider_http_request, test_runtime_binding_authority,
+                with_test_dispatch_caller,
+            },
+            provider_send::{ProviderSendScope, with_provider_send},
+        },
+    };
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    struct ColdConnection {
+        address: std::net::SocketAddr,
+        resolving: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl reqwest::dns::Resolve for ColdConnection {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let address = self.address;
+            let resolving = self.resolving.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                resolving.notify_one();
+                release.notified().await;
+                Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs)
+            })
+        }
+    }
+
+    struct HideAfterAdmission<'a>(&'a FinancialDispatchAdmission, &'a PublicationFixture);
+
+    #[async_trait::async_trait]
+    impl ProviderDispatchAdmission for HideAfterAdmission<'_> {
+        async fn admit(
+            &self,
+            context: &ProviderDispatchContext,
+            evidence: &DispatchRequestEvidence<'_>,
+        ) -> Result<ProviderDispatchPermit, ProviderDispatchRefusal> {
+            let permit = self.0.admit(context, evidence).await?;
+            accept_publication_intent(self.1, "deny-before-classification")
+                .await
+                .expect("hide after debit, before transport");
+            Ok(permit)
+        }
+    }
+
+    let mut fixture = PublicationFixture::create("accepted", false).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let base_url = format!("http://classifier.invalid:{}", address.port());
+    let connection =
+        Arc::new(ColdConnection { address, resolving: Arc::default(), release: Arc::default() });
+    let received = Arc::new(Notify::new());
+    let respond = Arc::new(Notify::new());
+    let seen = received.clone();
+    let release_response = respond.clone();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(async move |axum::Json(body): axum::Json<serde_json::Value>| {
+            assert_eq!(body["messages"][0]["content"], "classify");
+            seen.notify_one();
+            release_response.notified().await;
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let result = async {
+        let token = iam_repository::create_api_token(
+            &fixture.pool, Some(fixture.workspace_id), "enrichment", "test-token", None, None,
+        ).await?;
+        publish_base_and_finalize_enrichment(&fixture).await?;
+        let intent = accept_publication_intent(&fixture, "classifier-origin").await?;
+        admit_bound_publication_successor(
+            &mut fixture, intent, None, Some(token.principal_id),
+        ).await?;
+        let pool = &fixture.pool;
+        let caller = DispatchCaller::mutation_origin(fixture.mutation_id, Some(token.principal_id));
+        ingest_repository::publish_content_ingest_base(
+            pool, &fixture.base_publication_command(Utc::now()),
+        ).await?;
+        let lease = fixture.expire_and_claim(fixture.attempt_id).await?;
+        let ingest_repository::QueueLeaseOutcome::Leased(attempt) = fixture.lease_retry(&lease).await? else {
+            anyhow::bail!("published text did not resume");
+        };
+        let catalog = create_synthetic_disjoint_pricing_catalog(pool).await?;
+        let url = reqwest::Url::parse(&format!("{base_url}/v1/chat/completions"))?;
+        let (required, provider_id) = publish_synthetic_chat_admission(
+            pool, &catalog, url.as_str(), fixture.mutation_id, token.principal_id,
+        ).await?;
+        let extraction = Uuid::now_v7();
+        let runtime = Uuid::now_v7();
+        sqlx::query(
+            "with execution as (
+               insert into runtime_execution (id, owner_kind, owner_id, task_kind, surface_kind,
+                 contract_name, contract_version, lifecycle_state, turn_budget, parallel_action_limit)
+               values ($1, 'graph_extraction_attempt', $2, 'graph_extract', 'worker',
+                       'graph_extract', 'test', 'running', 1, 1) returning id
+             )
+             insert into runtime_graph_extraction (id, runtime_execution_id, library_id, document_id,
+               chunk_id, provider_kind, model_name, extraction_version, prompt_hash, status,
+               raw_output_json, normalized_output_json)
+             select $2, id, $3, $4, $5, $6, $7, 'test', 'pending', 'processing', $8, '{}' from execution",
+        )
+        .bind(runtime).bind(extraction).bind(fixture.library_id).bind(fixture.document_id)
+        .bind(fixture.chunk_id).bind(&catalog.provider_kind).bind(&catalog.model_name)
+        .bind(serde_json::json!({"lifecycle": {
+            "revision_id": fixture.revision_id, "activated_by_attempt_id": attempt.id,
+        }})).execute(pool).await?;
+        let attribution = ProviderSendAttribution {
+            workspace_id: fixture.workspace_id,
+            library_id: fixture.library_id,
+            owning_execution_kind: "graph_extraction_attempt".into(),
+            owning_execution_id: extraction,
+            call_kind: "graph_entity_type".into(),
+            binding_id: None,
+            provider_catalog_id: provider_id,
+            model_catalog_id: catalog.model_catalog_id,
+            runtime_execution_id: Some(runtime),
+            runtime_task_kind: Some("graph_extract"),
+        };
+        let authority = test_runtime_binding_authority(
+            catalog.provider_kind, provider_id, catalog.model_name.clone(), base_url,
+        );
+        let context = with_test_dispatch_caller(caller, async {
+            authority.attest(ProviderSurface::Chat, None)
+        }).await;
+        let body = serde_json::json!({
+            "model": catalog.model_name, "service_tier": "default", "n": 1,
+            "messages": [{"role": "user", "content": "classify"}], "max_completion_tokens": 16,
+        });
+        let evidence = DispatchRequestEvidence { method: &reqwest::Method::POST, url: &url, body: &body };
+        let admission = FinancialDispatchAdmission::new(pool.clone(), Some(required), true);
+        let first = ProviderSendScope::new(attribution.clone(), Uuid::now_v7());
+        let request = reqwest::Client::builder().no_proxy().dns_resolver(connection.clone())
+            .build()?.post(url.clone()).json(&body);
+        let early = HideAfterAdmission(&admission, &fixture);
+        let gate: &dyn ProviderDispatchAdmission = if matches!(boundary, HideAt::Admission) {
+            &early
+        } else {
+            &admission
+        };
+        let send = with_provider_send(first.clone(), send_provider_http_request(
+            request, &context, gate, "chat",
+        ));
+        let hide = async {
+            if matches!(boundary, HideAt::Connect) {
+                connection.resolving.notified().await;
+                accept_publication_intent(&fixture, "deny-during-connect").await?;
+            }
+            connection.release.notify_one();
+            received.notified().await;
+            anyhow::ensure!(matches!(boundary, HideAt::Response), "hidden text reached provider at {boundary:?}");
+            // A provider waiting to reply must not keep the document locked.
+            accept_publication_intent(&fixture, "deny-after-body").await?;
+            respond.notify_one();
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::pin!(send);
+        tokio::select! {
+            biased;
+            result = hide => {
+                result?;
+                let response = send.await?;
+                anyhow::ensure!(response.status().is_success());
+            }
+            outcome = &mut send => {
+                anyhow::ensure!(!matches!(boundary, HideAt::Response));
+                anyhow::ensure!(matches!(outcome, Err(ProviderDispatchError::Refused(ProviderDispatchRefusal::Attribution))));
+            }
+        }
+        let id = first.current_send_id().context("missing admitted classifier call")?;
+        let second = ProviderSendScope::new(attribution, Uuid::now_v7());
+        let denied = with_provider_send(second.clone(), admission.admit(&context, &evidence)).await;
+        anyhow::ensure!(matches!(denied, Err(ProviderDispatchRefusal::Attribution)));
+        anyhow::ensure!(second.current_send_id().is_none());
+        let (grant, calls): (sqlx::types::Json<FinancialAdmission>, i64) = sqlx::query_as(
+            "select capability_flags_json -> 'financialAdmission',
+                    (select count(*) from billing_provider_call where owning_execution_id = $2)
+             from ai_provider_catalog where id = $1",
+        )
+        .bind(provider_id).bind(extraction).fetch_one(pool).await?;
+        anyhow::ensure!(calls == 1 && grant.global_consumed == 1 && grant.models[&catalog.model_name].consumed == 1);
+        let usage: i64 = sqlx::query_scalar("select count(*) from billing_usage where provider_call_id=$1")
+            .bind(id).fetch_one(pool).await?;
+        anyhow::ensure!(usage == 0);
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    server.abort();
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with the pgvector extensions"]
+async fn enrichment_retry_refuses_changed_or_terminal_work() -> Result<()> {
+    use ingest_repository::QueueLeaseOutcome::*;
+    #[derive(Debug, Clone, Copy)]
+    enum Change {
+        Canceled,
+        Ready,
+        NonRetryable,
+        Incomplete,
+        Denied,
+        Superseded,
+        ForeignPublisher,
+        ForeignOperation,
+    }
+    use Change::*;
+    for change in [
+        Canceled,
+        Ready,
+        NonRetryable,
+        Incomplete,
+        Denied,
+        Superseded,
+        ForeignPublisher,
+        ForeignOperation,
+    ] {
+        let fixture = PublicationFixture::create("accepted", false).await?;
+        let result = async {
+            let pool = &fixture.pool;
+            ingest_repository::publish_content_ingest_base(pool, &fixture.base_publication_command(Utc::now())).await?;
+            let mut token = fixture.expire_and_claim(fixture.attempt_id).await?;
+            match change {
+                Canceled => {
+                    ingest_repository::cancel_jobs_for_document(
+                        pool, fixture.document_id, ingest_repository::CancelDisposition::CANCELED_BY_REQUEST
+                    ).await?;
+                }
+                Ready => {
+                    sqlx::query("update knowledge_revision set vector_state='ready', vector_ready_at=now() where revision_id=$1")
+                        .bind(fixture.revision_id).execute(pool).await?;
+                }
+                NonRetryable => {
+                    let Leased(attempt) = fixture.lease_retry(&token).await? else {
+                        anyhow::bail!("first retry was refused");
+                    };
+                    token = fixture.expire_and_claim(attempt.id).await?;
+                    sqlx::query("update ingest_attempt set retryable=false where id=$1")
+                        .bind(attempt.id).execute(pool).await?;
+                }
+                Incomplete => {
+                    sqlx::query("update knowledge_structured_revision set chunk_count=chunk_count+1 where revision_id=$1")
+                        .bind(fixture.revision_id).execute(pool).await?;
+                }
+                Denied => {
+                    accept_publication_intent(&fixture, "deny-retry").await?;
+                }
+                Superseded => {
+                    let newer = fixture.seed_successor().await?;
+                    ingest_repository::publish_content_ingest_base(pool, &newer.base_publication_command(Utc::now())).await?;
+                }
+                ForeignPublisher => {
+                    let other = fixture.seed_successor().await?;
+                    sqlx::query("update content_document_head set latest_successful_attempt_id=$2 where document_id=$1")
+                        .bind(fixture.document_id).bind(other.attempt_id).execute(pool).await?;
+                }
+                ForeignOperation => {
+                    sqlx::query("update ops_async_operation set subject_id=$2 where id=$1")
+                        .bind(fixture.async_operation_id).bind(Uuid::now_v7()).execute(pool).await?;
+                }
+            }
+            let before = current_view_revision(pool, fixture.document_id).await?;
+            let outcome = fixture.lease_retry(&token).await?;
+            let job = ingest_repository::get_ingest_job_by_id(pool, fixture.job_id).await?.context("missing job")?;
+            if matches!(change, Canceled) {
+                anyhow::ensure!(matches!(outcome, LeaseMoved) && job.queue_state == "canceled");
+            } else {
+                anyhow::ensure!(matches!(outcome, Retired) && job.queue_state == "failed");
+            }
+            anyhow::ensure!(current_view_revision(pool, fixture.document_id).await? == before);
+            anyhow::ensure!(revision_ready_outbox_count(pool, fixture.revision_id).await? == 1);
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        fixture.cleanup().await?;
+        result.with_context(|| format!("{change:?}"))?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -2802,6 +3653,23 @@ async fn enrichment_failure_after_base_keeps_text_readable_and_records_failed_ch
             assert_eq!(attempt.retryable, retryable);
             assert_eq!(job.queue_state, if retryable { "queued" } else { "failed" });
             assert_eq!(revision_ready_outbox_count(&fixture.pool, fixture.revision_id).await?, 1);
+            if retryable {
+                ingest_repository::retry_or_requeue_ingest_job(
+                    &fixture.pool,
+                    fixture.job_id,
+                    chrono::Duration::minutes(1),
+                    Utc::now(),
+                )
+                .await?
+                .context("retry not scheduled")?;
+                let token = fixture.claim_retry().await?;
+                let ingest_repository::QueueLeaseOutcome::Leased(next) =
+                    fixture.lease_retry(&token).await?
+                else {
+                    anyhow::bail!("retryable provider failure retired the job");
+                };
+                assert_eq!(next.current_stage.as_deref(), Some("embed_chunk"));
+            }
             Ok(())
         }
         .await;
@@ -2855,11 +3723,11 @@ async fn ordinary_update_publishes_the_new_revision_as_current() -> Result<()> {
     let fixture = PublicationFixture::create("accepted", false).await?;
     let result = async {
         publish_base_and_finalize_enrichment(&fixture).await?;
-        let successor = seed_successor_revision(&fixture).await?;
+        let successor = fixture.seed_successor().await?;
 
         let base = ingest_repository::publish_content_ingest_base(
             &fixture.pool,
-            &successor.base_publication_command(&fixture, Utc::now()),
+            &successor.base_publication_command(Utc::now()),
         )
         .await?;
         let base_source_truth_version = match base {
@@ -2968,10 +3836,10 @@ async fn enrichment_of_a_superseded_revision_never_rewrites_the_head() -> Result
             other => return Err(anyhow!("first base publication was not applied: {other:?}")),
         };
         // A successor supersedes it while its enrichment is still running.
-        let successor = seed_successor_revision(&fixture).await?;
+        let successor = fixture.seed_successor().await?;
         ingest_repository::publish_content_ingest_base(
             &fixture.pool,
-            &successor.base_publication_command(&fixture, Utc::now()),
+            &successor.base_publication_command(Utc::now()),
         )
         .await?;
         let completed_at = Utc::now();

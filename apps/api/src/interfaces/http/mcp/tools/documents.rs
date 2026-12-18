@@ -15,7 +15,7 @@ use crate::mcp_types::{
 };
 
 use super::super::{
-    McpToolDescriptor, McpToolResult,
+    McpToolCallOutput, McpToolDescriptor, McpToolResult,
     audit::{self, build_mcp_mutation_subjects, build_mcp_search_subjects, record_mcp_audit},
     ok_tool_result, parse_tool_args, tool_error_result,
 };
@@ -28,12 +28,13 @@ pub(crate) const COUNT_WORD_OCCURRENCES_TOOL_NAME: &str = "count_word_occurrence
 const SEARCH_RESULT_TEXT_HIT_LIMIT: usize = 5;
 const SEARCH_RESULT_TEXT_EXCERPT_CHARS: usize = 700;
 const TOOL_RESULT_TEXT_INLINE_CHARS: usize = 240;
+const INCLUDE_REFERENCES_DESCRIPTION: &str = "Include chunk, fact, entity, relation and evidence references (default: false). Evidence references apply to the revision, not just the excerpt.";
 
 pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
     match name {
         SEARCH_DOCUMENTS_TOOL_NAME => Some(McpToolDescriptor {
             name: SEARCH_DOCUMENTS_TOOL_NAME,
-            description: "Find ranked documents in authorized libraries. A hit with excerptKind=document_content identifies an exact passage by latestRevisionId and excerptStartOffset..excerptEndOffset (Unicode characters). Metadata is only a navigation hint. A bounded search cannot prove absence, a complete inventory, or an exact count. For missing context, call read_document with documentId, expectedRevisionId=latestRevisionId, and startOffset=suggestedStartOffset when provided. Request includeReferences for graph and chunk references, but read source text to establish what a relation means. Keep limit small and leave includeUnreadable false outside diagnostics.",
+            description: "Find ranked documents in authorized libraries. A hit with excerptKind=document_content identifies an exact passage by latestRevisionId and excerptStartOffset..excerptEndOffset (Unicode characters). Metadata is only a navigation hint. A bounded search cannot prove absence, a complete inventory, or an exact count. For missing context, call read_document with documentId and expectedRevisionId=latestRevisionId. Use startOffset=suggestedStartOffset for nearby text, not a whole-document check. Request includeReferences for graph and chunk references, but read source text to establish what a relation means. Keep limit small and leave includeUnreadable false outside diagnostics.",
             input_schema: json!({
                 "type": "object",
                 "required": ["query"],
@@ -54,7 +55,7 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
                     },
                     "includeReferences": {
                         "type": "boolean",
-                        "description": "Include chunk/entity/relation/evidence reference arrays (default: false to reduce response size)."
+                        "description": INCLUDE_REFERENCES_DESCRIPTION
                     },
                     "includeUnreadable": {
                         "type": "boolean",
@@ -65,7 +66,7 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
         }),
         READ_DOCUMENT_TOOL_NAME => Some(McpToolDescriptor {
             name: READ_DOCUMENT_TOOL_NAME,
-            description: "Read a window of the document's published text, not the original file. After search_documents, pass documentId, expectedRevisionId=latestRevisionId and startOffset=suggestedStartOffset when present. A stale_revision error means the search hit must be refreshed before reading. In full mode a small document is returned from zero; a large one is paged. If hasMore is true and you need later text, advance continuationToken. A table of contents is not the body. For image-backed documents, visualDescription and sourceAccess are separate from the text window.",
+            description: "Read a window of the document's published text, not the original file. After search_documents, pass documentId and expectedRevisionId=latestRevisionId. Refresh the hit on stale_revision. For an excerpt use startOffset=suggestedStartOffset when present. To check the entire document, use mode=full and startOffset=0, then advance continuationToken while hasMore is true. Check that the windows cover 0..totalContentLength without gaps. A table of contents is not the body. For image-backed documents, visualDescription and sourceAccess are separate from the text window.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -100,7 +101,7 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
                     },
                     "includeReferences": {
                         "type": "boolean",
-                        "description": "Include chunk/entity/relation/evidence reference arrays (default: false to reduce response size)."
+                        "description": INCLUDE_REFERENCES_DESCRIPTION
                     }
                 }
             }),
@@ -139,14 +140,16 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
         }),
         COUNT_WORD_OCCURRENCES_TOOL_NAME => Some(McpToolDescriptor {
             name: COUNT_WORD_OCCURRENCES_TOOL_NAME,
-            description: "Count occurrences of one exact Unicode whole word in authorized active documents of one library. A null total means the scope is not fully readable. Positive rows identify current revisions; truncation affects only the breakdown. Write `<label>: <n> occurrences of <word> (<scope>)`, or `<label>: <n> вхождений слова <word> (<scope>)`. For a total use Total/Итого and library/библиотека or authorized documents/доступные документы. For a document label, use its title, a heading read from the beginning of that revision, or Document/Документ. Use scope `document: <title or ID>` (RU `документ:`). Titles require titleUniqueInScope=true; UUIDs match only by ID. Occurrences are not messages or documents. Matching uses Unicode simple case folding without stemming or normalization.",
+            description: "Count one Unicode whole word across authorized active documents in one library. Text files and structured records use the verified UTF-8 original, including syntax. HTML, office documents, PDFs and images use extracted text. `complete=true` certifies the text scan, not visual coverage: OCR can miss words. Otherwise `total` and `matchingDocuments` are null. `matchingDocuments` counts distinct documents with at least one occurrence across the full scan; `evidenceTruncated` affects only the breakdown. Write occurrence assertions as `<label>: <n> occurrences of <word> (<scope>)`, or `<label>: <n> вхождений слова <word> (<scope>)`. Write document-metric assertions separately as `<label>: <n> documents with <word> (<scope>)`, or `<label>: <n> документов со словом <word> (<scope>)`; they accept only the Total/Итого scopes library/библиотека or authorized documents/доступные документы. For an occurrence breakdown row, use its title, a heading read from the beginning of that revision, or Document/Документ, and scope `document: <title or ID>` (RU `документ:`); that scope applies only to the occurrence count in one document, not to a document-metric assertion. Titles require titleUniqueInScope=true; UUIDs match only by ID. Occurrences, matching documents and messages are different metrics; do not substitute them. Matching uses Unicode simple case folding without stemming or normalization.",
             input_schema: json!({
                 "type": "object",
                 "required": ["library", "word"],
                 "additionalProperties": false,
                 "properties": {
                     "library": { "type": "string", "description": "Fully-qualified workspace/library ref." },
-                    "word": { "type": "string", "minLength": 1, "maxLength": 256, "description": "One Unicode word, at most 256 UTF-8 bytes." }
+                    "word": { "type": "string", "minLength": 1, "maxLength": 256, "description": "One Unicode word, at most 256 UTF-8 bytes." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": crate::mcp_types::MAX_WORD_COUNT_PAGE_SIZE, "description": "Maximum matching documents to show on this page. Never limits the count." },
+                    "continuationToken": { "type": "string", "description": "For a full list, keep library and word unchanged and follow each continuationToken. Each page repeats the same totals. Require complete=true and contiguous evidenceOffset values from zero covering matchingDocuments distinct IDs. Discard the list if the snapshot changes." }
                 }
             }),
         }),
@@ -323,26 +326,30 @@ pub(crate) async fn call_tool(
     name: &str,
     context: ToolCallContext<'_>,
     arguments: &Value,
-) -> Option<McpToolResult> {
+) -> Option<McpToolCallOutput> {
     let result = match name {
         SEARCH_DOCUMENTS_TOOL_NAME => search_documents(context, arguments).await,
-        READ_DOCUMENT_TOOL_NAME => read_document(context, arguments).await,
-        "list_documents" => list_documents(context, arguments).await,
-        COUNT_WORD_OCCURRENCES_TOOL_NAME => count_word_occurrences(context, arguments).await,
-        "create_documents" => create_documents(context, arguments).await,
-        "create_document_revision" => Box::pin(create_document_revision(context, arguments)).await,
-        "delete_document" => delete_document(context, arguments).await,
-        "get_operation" => get_operation(context, arguments).await,
+        READ_DOCUMENT_TOOL_NAME => read_document(context, arguments).await.into(),
+        "list_documents" => list_documents(context, arguments).await.into(),
+        COUNT_WORD_OCCURRENCES_TOOL_NAME => count_word_occurrences(context, arguments).await.into(),
+        "create_documents" => create_documents(context, arguments).await.into(),
+        "create_document_revision" => {
+            Box::pin(create_document_revision(context, arguments)).await.into()
+        }
+        "delete_document" => delete_document(context, arguments).await.into(),
+        "get_operation" => get_operation(context, arguments).await.into(),
         _ => return None,
     };
     Some(result)
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CountWordOccurrencesRequest {
     library: String,
     word: String,
+    limit: Option<u64>,
+    continuation_token: Option<String>,
 }
 
 async fn count_word_occurrences(context: ToolCallContext<'_>, arguments: &Value) -> McpToolResult {
@@ -358,7 +365,8 @@ async fn count_word_occurrences(context: ToolCallContext<'_>, arguments: &Value)
     };
     let result = async {
         let fresh;
-        let auth = if let Some(parent) = context.ui_query_parent {
+        let parent = context.ui.map(|call| call.parent);
+        let auth = if let Some(parent) = parent {
             fresh = reload_request_authority(context.state, context.auth).await?;
             authorize_library_permission(
                 &fresh,
@@ -375,10 +383,12 @@ async fn count_word_occurrences(context: ToolCallContext<'_>, arguments: &Value)
             context.state,
             &args.library,
             &word,
-            context.ui_query_parent.map(|parent| parent.query_execution_id),
+            args.limit,
+            args.continuation_token.as_deref(),
+            parent.map(|parent| parent.query_execution_id),
         )
         .await?;
-        if let Some(parent) = context.ui_query_parent {
+        if let Some(parent) = parent {
             let fresh = reload_request_authority(context.state, auth).await?;
             authorize_library_permission(
                 &fresh,
@@ -399,13 +409,15 @@ async fn count_word_occurrences(context: ToolCallContext<'_>, arguments: &Value)
 }
 
 fn word_count_result_text(payload: &McpWordCountResponse) -> String {
-    match payload.exact_total() {
-        Some(total) => {
-            format!("Exact case-insensitive whole-word count for `{}`: {total}.", payload.word)
-        }
-        None => {
-            "Exact count unavailable: the authorized corpus was not fully readable.".to_string()
-        }
+    match (payload.exact_total(), payload.exact_matching_documents()) {
+        (Some(total), Some(matching_documents)) => format!(
+            "Case-insensitive whole-word count for `{}`: {total} {} in {matching_documents} matching {}. \
+             HTML, office documents, PDFs and images are counted by extracted text. OCR can miss visible words.",
+            payload.word,
+            if total == 1 { "occurrence" } else { "occurrences" },
+            if matching_documents == 1 { "document" } else { "documents" },
+        ),
+        _ => "Exact count unavailable: the authorized corpus was not fully readable.".to_string(),
     }
 }
 
@@ -543,16 +555,17 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     output
 }
 
-async fn search_documents(context: ToolCallContext<'_>, arguments: &Value) -> McpToolResult {
+async fn search_documents(context: ToolCallContext<'_>, arguments: &Value) -> McpToolCallOutput {
     match parse_tool_args::<McpSearchDocumentsRequest>(arguments.clone()) {
         Ok(args) => match crate::services::mcp::access::search_documents(
             context.auth,
             context.state,
             args.clone(),
+            context.ui,
         )
         .await
         {
-            Ok(payload) => {
+            Ok(mut payload) => {
                 record_mcp_audit(
                     context.state,
                     context.auth,
@@ -573,11 +586,14 @@ async fn search_documents(context: ToolCallContext<'_>, arguments: &Value) -> Mc
                     },
                 )
                 .await;
-                ok_tool_result(&search_documents_result_text(&payload), json!(payload))
+                let exact_chunk_windows = std::mem::take(&mut payload.exact_chunk_windows);
+                let output: McpToolCallOutput =
+                    ok_tool_result(&search_documents_result_text(&payload), json!(payload)).into();
+                McpToolCallOutput { exact_chunk_windows, ..output }
             }
-            Err(error) => tool_error_result(error),
+            Err(error) => tool_error_result(error).into(),
         },
-        Err(error) => tool_error_result(error),
+        Err(error) => tool_error_result(error).into(),
     }
 }
 
@@ -587,17 +603,11 @@ async fn read_document(context: ToolCallContext<'_>, arguments: &Value) -> McpTo
             context.auth,
             context.state,
             args.clone(),
+            context.ui,
         )
         .await
         {
             Ok(payload) => {
-                if let Err(error) = context.check_document_scope(
-                    payload.document_id,
-                    payload.workspace_id,
-                    payload.library_id,
-                ) {
-                    return tool_error_result(error);
-                }
                 record_mcp_audit(
                     context.state,
                     context.auth,
@@ -927,6 +937,7 @@ mod tests {
                 relation_references: Vec::new(),
                 evidence_references: Vec::new(),
             }],
+            exact_chunk_windows: Vec::new(),
         };
 
         let text = search_documents_result_text(&payload);

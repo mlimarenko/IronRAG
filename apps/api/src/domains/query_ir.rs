@@ -33,6 +33,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) type EventWindow = (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>);
+
 // =============================================================================
 // Core axes — finite enums the downstream pipeline dispatches on.
 // =============================================================================
@@ -514,6 +516,13 @@ impl QueryIR {
         self.target_types.iter().any(|kind| kinds.contains(kind))
     }
 
+    #[must_use]
+    pub fn is_concept_enumeration(&self) -> bool {
+        self.act == QueryAct::Enumerate
+            && self.target_types == [QueryTargetKind::Concept]
+            && self.literal_constraints.is_empty()
+    }
+
     /// `true` when the query targets an exact configuration value.
     /// Drives verifier strictness and fact-search bias.
     #[must_use]
@@ -650,6 +659,13 @@ impl QueryIR {
             }
         }
         (start, end)
+    }
+
+    /// Only a complete interval constrains the event time of answer evidence.
+    #[must_use]
+    pub(crate) fn resolved_event_window(&self) -> Option<EventWindow> {
+        let (start, end) = self.resolved_temporal_bounds();
+        start.zip(end)
     }
 
     /// Verifier strictness derived from IR, replacing the implicit

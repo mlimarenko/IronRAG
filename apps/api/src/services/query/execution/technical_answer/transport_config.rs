@@ -129,11 +129,7 @@ fn config_assignment_candidate_from_chunk(
     evidence: &AuthoritativeAnswerEvidence,
     chunk: &RuntimeMatchedChunk,
 ) -> Option<ConfigAssignmentCandidate> {
-    let text = if chunk.source_text.trim().is_empty() {
-        chunk.excerpt.as_str()
-    } else {
-        chunk.source_text.as_str()
-    };
+    let text = chunk.source_text.as_str();
     let mut seen = std::collections::HashSet::new();
     let entries = CONFIG_ASSIGNMENT_REGEX
         .captures_iter(text)

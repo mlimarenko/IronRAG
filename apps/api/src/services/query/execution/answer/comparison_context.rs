@@ -36,11 +36,8 @@ pub(super) fn comparison_declaration_chunks(
                 if declarations.is_empty() {
                     return None;
                 }
-                let focus_score = technical_chunk_selection_score(
-                    &declarations.join("\n"),
-                    question_keywords,
-                    false,
-                );
+                let focus_score =
+                    technical_chunk_selection_score(&declarations.join("\n"), question_keywords);
                 Some((focus_score, declarations.len(), score_value(chunk.score), rank, chunk))
             })
             .collect::<Vec<_>>();

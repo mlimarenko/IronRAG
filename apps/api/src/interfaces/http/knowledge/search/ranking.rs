@@ -226,6 +226,13 @@ pub(super) fn document_anchor_surface_bonus_weight(anchor: &str) -> f64 {
     }
 }
 
+fn contains_anchor_phrase(text: &str, phrase: &str) -> bool {
+    text.match_indices(phrase).any(|(start, _)| {
+        !text[..start].ends_with(char::is_alphanumeric)
+            && !text[start + phrase.len()..].starts_with(char::is_alphanumeric)
+    })
+}
+
 pub(super) fn document_identity_bonus(document: &KnowledgeDocumentRow, query_text: &str) -> f64 {
     let query_tokens =
         document_search_anchor_tokens(query_text).into_iter().collect::<HashSet<_>>();
@@ -255,15 +262,15 @@ pub(super) fn document_identity_bonus(document: &KnowledgeDocumentRow, query_tex
             let phrase_overlap = query_phrases
                 .iter()
                 .filter(|phrase| {
-                    normalized_value.contains(phrase.as_str())
-                        || normalized_source_phrase.contains(phrase.as_str())
+                    contains_anchor_phrase(&normalized_value, phrase)
+                        || contains_anchor_phrase(&normalized_source_phrase, phrase)
                 })
                 .count() as f64;
             let exact_source_phrase_overlap = query_phrases
                 .iter()
                 .filter(|phrase| {
                     phrase.split_whitespace().count() >= 3
-                        && normalized_source_phrase.contains(phrase.as_str())
+                        && contains_anchor_phrase(&normalized_source_phrase, phrase)
                 })
                 .count() as f64;
             token_overlap * DOCUMENT_IDENTITY_TOKEN_BONUS_WEIGHT
@@ -331,7 +338,7 @@ pub(super) fn document_best_chunk_focus_signals(
                     anchor_tokens.iter().filter(|token| haystack.contains(token.as_str())).count();
                 let phrase_matches = anchor_phrases
                     .iter()
-                    .filter(|phrase| haystack.contains(phrase.as_str()))
+                    .filter(|phrase| contains_anchor_phrase(&haystack, phrase))
                     .count();
                 let surface_matches = surface_anchors
                     .iter()
@@ -494,7 +501,7 @@ pub(super) fn document_search_chunk_relevance(
         .count();
     let phrase_score = document_search_anchor_phrases(query_text)
         .into_iter()
-        .filter(|phrase| lowered_text.contains(phrase))
+        .filter(|phrase| contains_anchor_phrase(&lowered_text, phrase))
         .count();
     keyword_score + anchor_score * 50 + phrase_score * 150
 }
@@ -534,11 +541,16 @@ pub(super) fn document_search_exact_anchor_surfaces(query_text: &str) -> Vec<Str
     let mut anchors = Vec::<String>::new();
     let mut seen = HashSet::<String>::new();
     for raw in query_text.split_whitespace() {
-        let candidate = raw
+        let mut candidate = raw
             .trim_matches(|ch: char| {
                 !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '@'))
             })
-            .trim();
+            .trim_end_matches('.');
+        while !candidate.ends_with("::")
+            && let Some(prefix) = candidate.strip_suffix(':')
+        {
+            candidate = prefix.trim_end_matches('.');
+        }
         if candidate.is_empty() {
             continue;
         }

@@ -422,3 +422,40 @@ fn build_deterministic_grounded_answer_confirms_parameter_existence() {
     assert!(answer.contains("`withCards`"), "{answer}");
     assert!(answer.contains("include linked card records in the response"), "{answer}");
 }
+
+#[test]
+fn build_deterministic_grounded_answer_ignores_parameter_token_without_meaning() {
+    let document_id = Uuid::now_v7();
+    let revision_id = Uuid::now_v7();
+    let answer = build_deterministic_grounded_answer(
+        "Which batch size is used for chunk embeddings in IronRAG?",
+        &query_ir_with_literals_and_target_types(["IronRAG"], ["parameter"]),
+        &AuthoritativeAnswerEvidence {
+            bundle: None,
+            chunk_rows: Vec::new(),
+            structured_blocks: Vec::new(),
+            technical_facts: vec![KnowledgeTechnicalFactRow {
+                fact_kind: "parameter_name".to_string(),
+                normalized_value_text: "IronRAG".to_string(),
+                normalized_value_exact: "IronRAG".to_string(),
+                normalized_value_json: json!({ "value_type": "text", "value": "IronRAG" }),
+                display_value: "IronRAG".to_string(),
+                ..sample_technical_fact_row(Uuid::now_v7(), document_id, revision_id)
+            }],
+        },
+        &[RuntimeMatchedChunk {
+            chunk_id: Uuid::now_v7(),
+            revision_id: Uuid::now_v7(),
+            chunk_index: 0,
+            chunk_kind: None,
+            document_id,
+            document_label: "embedding_worker.md".to_string(),
+            excerpt: "IronRAG processes chunk embeddings asynchronously.".to_string(),
+            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
+            score: Some(0.85),
+            source_text: "IronRAG processes chunk embeddings asynchronously.".to_string(),
+        }],
+    );
+
+    assert!(answer.is_none(), "unexpected parameter stub: {answer:?}");
+}

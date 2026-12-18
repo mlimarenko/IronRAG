@@ -201,7 +201,7 @@ async fn require_actor(
     state: &AppState,
     auth: &AuthContext,
 ) -> Result<ProvisioningActor, ApiError> {
-    if !matches!(auth.token_kind, AuthTokenKind::Principal(PrincipalKind::Worker))
+    if !matches!(auth.token_kind, AuthTokenKind::Principal(PrincipalKind::Worker, _))
         || auth.system_role.is_some()
         || auth.is_system_admin
     {

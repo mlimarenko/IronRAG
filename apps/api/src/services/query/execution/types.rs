@@ -213,6 +213,7 @@ pub(crate) enum RuntimeChunkScoreKind {
     QueryIrFocus,
     ContentAnchor,
     SourceContext,
+    OrderedSourceSlice,
     FocusedDocument,
     LatestVersion,
 }
@@ -421,16 +422,6 @@ pub(crate) struct RuntimeStructuredQueryReferenceCounts {
 }
 
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
-pub(crate) struct RuntimeStructuredQueryLibrarySummary {
-    pub(crate) document_count: usize,
-    pub(crate) graph_ready_count: usize,
-    pub(crate) processing_count: usize,
-    pub(crate) failed_count: usize,
-    pub(crate) graph_status: &'static str,
-    pub(crate) recent_documents: Vec<RuntimeQueryRecentDocument>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 pub(crate) struct RuntimeStructuredQueryDiagnostics {
     pub(crate) requested_mode: RuntimeQueryMode,
     pub(crate) planned_mode: RuntimeQueryMode,
@@ -447,7 +438,6 @@ pub(crate) struct RuntimeStructuredQueryDiagnostics {
     pub(crate) context_text: Option<String>,
     pub(crate) warning: Option<String>,
     pub(crate) warning_kind: Option<&'static str>,
-    pub(crate) library_summary: Option<RuntimeStructuredQueryLibrarySummary>,
 }
 
 #[cfg(test)]
@@ -485,7 +475,7 @@ pub(crate) struct SelectedGraphContextLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SelectedGraphContextSource {
     /// `graph_evidence` row: the shortened body is always evidence.
-    Passage(String),
+    Passage { text: String, document_id: Uuid, revision_id: Uuid, chunk_id: Option<Uuid> },
     /// Explicit target node: only the summary excerpt used is evidence.
     MatchedEntity(Option<String>),
 }
@@ -493,8 +483,37 @@ enum SelectedGraphContextSource {
 impl SelectedGraphContextLine {
     /// Document graph-evidence line: `evidence_text` is the shortened body the
     /// producer formatted into `rendered`.
-    pub(crate) fn passage(rendered: String, evidence_text: String) -> Self {
-        Self { rendered, source: SelectedGraphContextSource::Passage(evidence_text) }
+    pub(crate) fn passage(
+        rendered: String,
+        text: String,
+        document_id: Uuid,
+        revision_id: Uuid,
+        chunk_id: Option<Uuid>,
+    ) -> Self {
+        Self {
+            rendered,
+            source: SelectedGraphContextSource::Passage {
+                text,
+                document_id,
+                revision_id,
+                chunk_id,
+            },
+        }
+    }
+
+    pub(crate) fn originates_from(&self, chunk: &RuntimeMatchedChunk) -> bool {
+        matches!(&self.source, SelectedGraphContextSource::Passage {
+            chunk_id: Some(id), document_id, revision_id, ..
+        } if *id == chunk.chunk_id && *document_id == chunk.document_id && *revision_id == chunk.revision_id)
+    }
+
+    pub(crate) fn passage_origin(&self) -> Option<(Uuid, Uuid)> {
+        match &self.source {
+            SelectedGraphContextSource::Passage { document_id, revision_id, .. } => {
+                Some((*document_id, *revision_id))
+            }
+            SelectedGraphContextSource::MatchedEntity(_) => None,
+        }
     }
 
     /// Matched entity line: `evidence_text` is the summary excerpt the producer
@@ -513,7 +532,7 @@ impl SelectedGraphContextLine {
     /// Navigation-only lines carry none.
     pub(crate) fn evidence_text(&self) -> Option<&str> {
         match &self.source {
-            SelectedGraphContextSource::Passage(evidence_text) => Some(evidence_text),
+            SelectedGraphContextSource::Passage { text, .. } => Some(text),
             SelectedGraphContextSource::MatchedEntity(evidence_text) => evidence_text.as_deref(),
         }
     }
@@ -522,7 +541,7 @@ impl SelectedGraphContextLine {
     /// lines: a node summary describes the node, it is not a document passage.
     pub(crate) fn passage_evidence_text(&self) -> Option<&str> {
         match &self.source {
-            SelectedGraphContextSource::Passage(evidence_text) => Some(evidence_text),
+            SelectedGraphContextSource::Passage { text, .. } => Some(text),
             SelectedGraphContextSource::MatchedEntity(_) => None,
         }
     }
@@ -530,6 +549,7 @@ impl SelectedGraphContextLine {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeStructuredQueryResult {
+    pub(crate) explicit_document_scope: Option<Uuid>,
     pub(crate) planned_mode: RuntimeQueryMode,
     pub(crate) intent_profile: QueryIntentProfile,
     pub(crate) context_text: String,
@@ -671,65 +691,56 @@ pub(crate) struct PreparedAnswerQueryResult {
 #[derive(Debug, Clone)]
 pub(crate) struct QueryGraphIndex {
     projection: Arc<ActiveRuntimeGraphProjection>,
-    node_positions: HashMap<Uuid, usize>,
-    edge_positions: HashMap<Uuid, usize>,
-    incident_edge_ids: HashMap<Uuid, Vec<Uuid>>,
 }
 
 impl QueryGraphIndex {
     #[must_use]
-    pub(crate) fn new(
-        projection: Arc<ActiveRuntimeGraphProjection>,
-        node_positions: HashMap<Uuid, usize>,
-        edge_positions: HashMap<Uuid, usize>,
-    ) -> Self {
-        let mut incident_edge_ids = HashMap::<Uuid, Vec<Uuid>>::new();
-        for edge in &projection.edges {
-            if !edge_positions.contains_key(&edge.id)
-                || !node_positions.contains_key(&edge.from_node_id)
-                || !node_positions.contains_key(&edge.to_node_id)
-            {
-                continue;
-            }
-            incident_edge_ids.entry(edge.from_node_id).or_default().push(edge.id);
-            incident_edge_ids.entry(edge.to_node_id).or_default().push(edge.id);
-        }
-        Self { projection, node_positions, edge_positions, incident_edge_ids }
+    pub(crate) fn from_projection(projection: Arc<ActiveRuntimeGraphProjection>) -> Self {
+        Self { projection }
     }
 
     #[cfg(test)]
     #[must_use]
     pub(crate) fn empty() -> Self {
-        Self::new(
-            Arc::new(ActiveRuntimeGraphProjection { nodes: Vec::new(), edges: Vec::new() }),
-            HashMap::new(),
-            HashMap::new(),
-        )
+        Self::from_projection(crate::services::knowledge::runtime_read::empty_graph_projection())
     }
 
     #[must_use]
     pub(crate) fn node(&self, node_id: Uuid) -> Option<&RuntimeGraphQueryNodeRow> {
-        self.node_positions.get(&node_id).and_then(|position| self.projection.nodes.get(*position))
+        self.projection
+            .node_positions
+            .get(&node_id)
+            .and_then(|position| self.projection.nodes.get(*position))
     }
 
     #[must_use]
     pub(crate) fn edge(&self, edge_id: Uuid) -> Option<&RuntimeGraphQueryEdgeRow> {
-        self.edge_positions.get(&edge_id).and_then(|position| self.projection.edges.get(*position))
+        self.projection
+            .edge_positions
+            .get(&edge_id)
+            .and_then(|position| self.projection.edges.get(*position))
     }
 
     pub(crate) fn nodes(&self) -> impl Iterator<Item = &RuntimeGraphQueryNodeRow> + '_ {
-        self.projection.nodes.iter().filter(|node| self.node_positions.contains_key(&node.id))
+        self.projection
+            .nodes
+            .iter()
+            .filter(|node| self.projection.node_positions.contains_key(&node.id))
     }
 
     pub(crate) fn edges(&self) -> impl Iterator<Item = &RuntimeGraphQueryEdgeRow> + '_ {
-        self.projection.edges.iter().filter(|edge| self.edge_positions.contains_key(&edge.id))
+        self.projection
+            .edges
+            .iter()
+            .filter(|edge| self.projection.edge_positions.contains_key(&edge.id))
     }
 
     pub(crate) fn incident_edges(
         &self,
         node_id: Uuid,
     ) -> impl Iterator<Item = &RuntimeGraphQueryEdgeRow> + '_ {
-        self.incident_edge_ids
+        self.projection
+            .incident_edge_ids
             .get(&node_id)
             .into_iter()
             .flat_map(|edge_ids| edge_ids.iter())
@@ -738,12 +749,12 @@ impl QueryGraphIndex {
 
     #[must_use]
     pub(crate) fn node_count(&self) -> usize {
-        self.node_positions.len()
+        self.projection.node_positions.len()
     }
 
     #[must_use]
     pub(crate) fn edge_count(&self) -> usize {
-        self.edge_positions.len()
+        self.projection.edge_positions.len()
     }
 }
 
@@ -764,25 +775,12 @@ pub(crate) struct RuntimeQueryWarning {
 pub(crate) struct RuntimeQueryLibrarySummary {
     pub(crate) document_count: usize,
     pub(crate) graph_ready_count: usize,
-    pub(crate) processing_count: usize,
-    pub(crate) failed_count: usize,
     pub(crate) graph_status: &'static str,
-}
-
-#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
-pub(crate) struct RuntimeQueryRecentDocument {
-    pub(crate) title: String,
-    pub(crate) uploaded_at: String,
-    pub(crate) mime_type: Option<String>,
-    pub(crate) pipeline_state: &'static str,
-    pub(crate) graph_state: &'static str,
-    pub(crate) preview_excerpt: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeQueryLibraryContext {
     pub(crate) summary: RuntimeQueryLibrarySummary,
-    pub(crate) recent_documents: Vec<RuntimeQueryRecentDocument>,
     pub(crate) warning: Option<RuntimeQueryWarning>,
 }
 
@@ -1032,6 +1030,7 @@ mod preserved_span_tests {
                     response_classification: SemanticResponseClassification::FactualAnswer,
                     units: vec![SemanticUnitVerdict {
                         word_count_claims: Vec::new(),
+                        word_document_count_claims: Vec::new(),
                         unit_id: "u1".to_string(),
                         support,
                         asserts_document_absence: false,

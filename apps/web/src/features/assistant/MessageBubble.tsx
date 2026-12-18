@@ -4,7 +4,6 @@ import { useTranslation } from 'react-i18next'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
-import type { AssistantEvidenceView } from '@/features/assistant/model/assistantAdapter'
 import { assistantFailureMessage } from '@/features/assistant/model/assistantFailure'
 import {
   isInProgressAssistantTurn,
@@ -91,7 +90,7 @@ export function MessageBubble({
   )
   const activity = message.activityEvents?.at(-1)?.type
   const progressLabel = activity === 'persisting' ? t('assistant.saving') : t('assistant.working')
-  const evidence = message.evidence as AssistantEvidenceView | undefined
+  const { evidence } = message
   const verificationState = displayedVerificationState(evidence)
   const hasAssessment = Boolean(evidence?.semanticVerification)
   const clarification = evidence?.clarification
@@ -124,7 +123,9 @@ export function MessageBubble({
       </div>
       <div className="message-body">
         {shownContent && !showAsError && (
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{shownContent}</ReactMarkdown>
+          <div className="message-text">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{shownContent}</ReactMarkdown>
+          </div>
         )}
         {shownContent && showAsError && (
           <div className="message-failure" role="alert">

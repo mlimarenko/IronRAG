@@ -18,9 +18,9 @@
   <a href="./docs/en/INSTALL.md"><img src="https://img.shields.io/badge/deploy-Kubernetes-2496ed?style=flat-square&amp;logo=kubernetes&amp;logoColor=white" alt="Kubernetes deployment"></a>
 </p>
 
-IronRAG searches your documents and answers questions with citations. Use the
-web app, REST API or an MCP client. The `grounded_answer` tool returns an answer
-with its sources. You can also search for passages and read the originals.
+Search your documents and ask questions in the web app, over REST or from an
+MCP client. Use `grounded_answer` for an answer with citations, or search for
+passages and read the originals.
 
 [English documentation](./docs/en/README.md) · [Документация на русском](./docs/ru/README.md) · [Releases](https://github.com/mlimarenko/IronRAG/releases)
 
@@ -39,9 +39,9 @@ bash install.sh --profile small --plan-only --non-interactive
 bash install.sh --profile small
 ```
 
-By default the installer uses the latest public release in `./ironrag`.
-For an existing deployment, check the [upgrade instructions](./docs/en/INSTALL.md)
-before running it. Keep the original `.env`, encryption key and data volumes.
+The installer writes to `./ironrag`. Its [automatic version selection](./docs/en/INSTALL.md#new-installation)
+can pick a tag newer than the latest GitHub release. For an [upgrade](./docs/en/INSTALL.md#upgrades),
+specify the release tag and keep the original `.env`, encryption key and volumes.
 
 1. Run `docker compose -f ironrag/docker-compose.yml ps -a`. Check that `startup`
    exited with code 0 and the application services are healthy.
@@ -53,7 +53,7 @@ before running it. Keep the original `.env`, encryption key and data volumes.
 4. Upload a document to a library. Check its [processing status](./docs/en/PIPELINE.md),
    then ask a question and follow the citations.
 
-![Uploading a document, exploring the graph and asking a question](./docs/assets/readme-flow.gif)
+![IronRAG demo: browse the dashboard, libraries and documents, then filter the graph, inspect connections and switch layouts](./docs/assets/readme-flow.gif)
 
 ## Deployment and integration
 
@@ -68,6 +68,7 @@ workers process imports and Redis caches results.
 | Import and restore data | [Documents](./docs/en/PIPELINE.md) | [Документы](./docs/ru/PIPELINE.md) |
 | Connect an AI client | [MCP](./docs/en/MCP.md) | [MCP](./docs/ru/MCP.md) |
 | Configure models | [Bindings](./docs/en/AI-BINDINGS.md) | [Привязки](./docs/ru/AI-BINDINGS.md) |
+| Check the cost of an answer | [Model costs](./docs/en/BILLING-COSTS.md#cost-of-an-assistant-turn) | [Стоимость ответа](./docs/ru/BILLING-COSTS.md#стоимость-ответа-ассистента) |
 | Manage access | [Permissions](./docs/en/IAM.md) | [Права доступа](./docs/ru/IAM.md) |
 
 Use [connectors](./connectors/README.md) to synchronize BookStack, Confluence,

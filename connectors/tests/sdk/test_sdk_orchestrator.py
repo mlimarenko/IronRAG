@@ -1121,8 +1121,8 @@ async def test_retry_commit_refuses_changed_source_observation(tmp_path: Path) -
             return _ready_operation(operation_id)
 
     class CasBreakingOrchestrator(Orchestrator):
-        async def _required_copy_closure(self, item, route, handle, historical):
-            closed = await super()._required_copy_closure(item, route, handle, historical)
+        async def _required_copy_closure(self, item, route, head, historical):
+            closed = await super()._required_copy_closure(item, route, head, historical)
             if closed and self._cas_break:
                 self._cas_break = False
                 self._state.observe_materialization(
@@ -1131,7 +1131,7 @@ async def test_retry_commit_refuses_changed_source_observation(tmp_path: Path) -
                     item_id=item.ref.item_id,
                     external_key=item.ref.external_key,
                     library_id=str(route.library_id),
-                    target_document_id=str(handle.document_id),
+                    target_document_id=str(head.id),
                     materialization_token="changed-observation",
                     replacement=ReplacementIdentity(
                         checksum=item.payload_checksum,
@@ -3546,6 +3546,73 @@ def _required_page_ref(change_token: str) -> SourceItemRef:
     )
 
 
+@pytest.mark.parametrize(
+    "fresh",
+    [
+        pytest.param(_required_page_ref("v1"), id="same-token"),
+        pytest.param(_page_ref("v2"), id="different-enforcement"),
+        pytest.param(replace(_required_page_ref("v2"), dependents_token="changed"), id="children"),
+        pytest.param(
+            replace(_required_page_ref("v2"), item_id="2", external_key="echo:page:2"),
+            id="different-item",
+        ),
+        pytest.param(
+            replace(_required_page_ref("v2"), routing_facts={"destination": "secondary"}),
+            id="different-library",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_recheck_requires_a_new_snapshot_for_the_same_owner(
+    tmp_path: Path, fresh: SourceItemRef
+) -> None:
+    ref = _required_page_ref("v1")
+    adapter = FixedFetchResultAdapter(SourceFetchDeferred("changed", fresh))
+    state = _state(tmp_path)
+    ironrag = FakeIronRag()
+    _seed_existing_page(state, ironrag, ref, change_token="v0")
+    cursor = state.get("page", "1")
+    orchestrator = _orchestrator(
+        adapter, ironrag, state, router=_router_with_configured_secondary(LIB, LIB2)
+    )
+
+    outcome = await orchestrator.push_ref(ref)
+
+    assert outcome.action == "fetch_deferred" and outcome.deferred
+    assert adapter.fetch_calls == 1
+    assert state.get("page", "1") == cursor
+    assert ironrag.find_calls == 0
+    assert not ironrag.deletes
+
+
+@pytest.mark.asyncio
+async def test_route_removed_during_recheck_cannot_authorize_write_or_delete(
+    tmp_path: Path,
+) -> None:
+    router = _router()
+    fresh = _required_page_ref("v2")
+
+    class ReloadingAdapter(EchoAdapter):
+        async def fetch(self, ref: SourceItemRef) -> SourceFetchResult:
+            if ref != fresh:
+                return SourceFetchDeferred("changed", fresh)
+            router.replace_config(RoutingConfig.model_validate({}), {})
+            return _materialized_page(ref, b"changed", enforcement=ref.materialization_enforcement)
+
+    state = _state(tmp_path)
+    ironrag = FakeIronRag()
+    _seed_existing_page(state, ironrag, fresh, change_token="v0")
+    cursor = state.get("page", "1")
+    orchestrator = _orchestrator(ReloadingAdapter({}), ironrag, state, router=router)
+
+    outcome = await orchestrator.push_ref(_required_page_ref("v1"))
+
+    assert outcome.action == "fetch_deferred" and outcome.ref == fresh
+    assert state.get("page", "1") == cursor
+    assert ironrag.find_calls == 0
+    assert not ironrag.deletes
+
+
 class MappedPolicyAdapter(FixedFetchResultAdapter):
     def __init__(
         self,
@@ -5271,6 +5338,115 @@ async def test_required_revision_counts_first_commit_of_a_changed_plan(
     assert restored.admission not in (original.admission, result.admission)
     assert len(server._payload_handles) == 3
     reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "successor",
+        "parent_revision_id",
+        "document_id",
+        "workspace_id",
+        "library_id",
+        "id",
+        "missing",
+        "ambiguous",
+        "race",
+        "copy",
+        "timeout",
+    ],
+)
+async def test_pending_ready_receipt_yields_only_to_a_published_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence: str
+) -> None:
+    ref = _required_page_ref("stable")
+    adapter = FixedFetchResultAdapter(
+        _materialized_page(ref, b"body", enforcement=SourceMaterializationEnforcement.REQUIRED)
+    )
+    server, state = FakeIronRag(), _state(tmp_path)
+    router = _router_with_configured_secondary(LIB, LIB2)
+    _seed_existing_page(state, server, ref, change_token="old")
+    cursor = state.get(ref.kind, ref.item_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(state, "upsert", Mock(side_effect=RuntimeError("cursor not committed")))
+        with pytest.raises(RuntimeError, match="cursor not committed"):
+            await _orchestrator(adapter, server, state, router=router).push_ref(ref)
+    (pending,) = state.materialization_attempts_for_document(str(DOC_PRE))
+    assert pending.phase == "payload_submitting"
+    state.close()
+
+    key = (LIB, ref.external_key)
+    original = server.documents[key]
+    successor = server._new_op_id()
+    server.documents[key] = original.model_copy(
+        update={"readable_revision_id": successor, "workspace_id": WS, "status": "active"}
+    )
+    row = {
+        "id": str(successor),
+        "document_id": str(DOC_PRE),
+        "library_id": str(LIB),
+        "workspace_id": str(WS),
+        "parent_revision_id": str(original.readable_revision_id),
+    }
+
+    def inspect(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == f"/v1/content/documents/{DOC_PRE}/revisions"
+        if evidence in row:
+            row[evidence] = str(server._new_op_id())
+        elif evidence == "race":
+            server.documents[key] = original
+        elif evidence == "copy":
+            server.documents[LIB2, ref.external_key] = _document(DOC_OLD, LIB2, ref.external_key)
+        elif evidence == "timeout":
+            raise httpx.ReadTimeout("inspection timed out")
+        elif evidence == "ambiguous":
+            return httpx.Response(200, json=[row, row])
+        return httpx.Response(200, json=[] if evidence == "missing" else [row])
+
+    reopened = _state(tmp_path)
+    async with wire_client(httpx.MockTransport(inspect)) as client:
+        monkeypatch.setattr(
+            server, "get_inspection_revision", client.get_inspection_revision, raising=False
+        )
+        retry = _orchestrator(adapter, server, reopened, router=router).push_ref(
+            ref, enrichment_scope="text_and_embedding"
+        )
+        if evidence == "timeout":
+            with pytest.raises(httpx.ReadTimeout):
+                await retry
+        elif evidence in {"document_id", "ambiguous"}:
+            with pytest.raises(IronRagError, match="invalid inspection revision"):
+                await retry
+        else:
+            result = await retry
+            assert result.deferred and result.admission is None
+
+    expected = replace(pending, phase="intent_superseded") if evidence == "successor" else pending
+    assert reopened.materialization_attempts_for_document(str(DOC_PRE)) == [expected]
+    assert reopened.get(ref.kind, ref.item_id) == cursor
+    reopened.close()
+    assert len(server.revisions) == len(server.visibility_requests) == 1
+    if evidence != "successor":
+        return
+
+    restarted = _state(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "get_operation", Mock(side_effect=AssertionError("stale poll")))
+        repeated = await _orchestrator(adapter, server, restarted, router=router).push_ref(ref)
+        assert repeated.deferred and repeated.detail == result.detail
+    assert restarted.get(ref.kind, ref.item_id) == cursor
+    assert len(server.revisions) == len(server.visibility_requests) == 1
+    changed = _required_page_ref("next")
+    adapter.result = _materialized_page(
+        changed, b"changed", enforcement=SourceMaterializationEnforcement.REQUIRED
+    )
+    outcome = await _orchestrator(adapter, server, restarted, router=router).push_ref(changed)
+    assert outcome.action == "replaced"
+    assert server.revisions[-1]["idempotency_key"] != pending.payload_key
+    assert expected in restarted.materialization_attempts_for_document(str(DOC_PRE))
+    restarted.close()
 
 
 @pytest.mark.asyncio

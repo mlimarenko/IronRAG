@@ -15,7 +15,7 @@ use crate::shared::extraction::{
         StructuredChunkingError, StructuredChunkingProfile, build_structured_chunk_windows,
     },
     is_canonical_table_start,
-    record_jsonl::split_large_record_units,
+    record_jsonl::{extract_chunk_temporal_bounds, split_large_record_units},
     structured_document::{
         StructuredBlockData, StructuredBlockKind, StructuredChunkWindow,
         StructuredDocumentRevisionData, StructuredDocumentValidationError, StructuredOutlineEntry,
@@ -63,6 +63,34 @@ pub struct PreparedStructuredRevision {
     pub prepared_revision: StructuredDocumentRevisionData,
     pub ordered_blocks: Vec<StructuredBlockData>,
     pub chunk_windows: Vec<StructuredChunkWindow>,
+}
+
+impl PreparedStructuredRevision {
+    /// A byte-bounded continuation has no header of its own. Only its original
+    /// record block can date it, even if the body contains a quoted header.
+    pub(crate) fn chunks_with_event_bounds(
+        &self,
+    ) -> impl Iterator<Item = (&StructuredChunkWindow, Option<(DateTime<Utc>, DateTime<Utc>)>)>
+    {
+        let times = self
+            .ordered_blocks
+            .iter()
+            .filter(|block| block.block_kind == StructuredBlockKind::SourceUnit)
+            .filter_map(|block| {
+                let header = block.normalized_text.lines().next()?;
+                Some((block.block_id, extract_chunk_temporal_bounds(header)?))
+            })
+            .collect::<BTreeMap<_, _>>();
+        self.chunk_windows.iter().map(move |chunk| {
+            let bounds = match chunk.support_block_ids.as_slice() {
+                [id] if chunk.chunk_kind == StructuredBlockKind::SourceUnit => {
+                    times.get(id).copied()
+                }
+                _ => None,
+            };
+            (chunk, bounds)
+        })
+    }
 }
 
 #[derive(Debug, Error)]

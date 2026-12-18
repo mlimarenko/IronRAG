@@ -11,7 +11,7 @@ import {
   type GridFacetOption,
   type GridState,
 } from '@/shared/data-grid'
-import { formatDate, formatDocumentSize } from '@/shared/format'
+import { createDateFormatter, formatDocumentSize } from '@/shared/format'
 import { documentStatusLabel } from '@/shared/lib/enumLabels'
 import { Tooltip } from '@/shared/Tooltip'
 import type { DocumentItem, Locale } from '@/shared/types'
@@ -60,6 +60,11 @@ export const documentFacetDecoders = {
 } satisfies Record<DocumentGridColumnId, (key: string) => GridScalar>
 
 export const DOCUMENT_GRID_COLUMNS = Object.keys(documentFacetDecoders) as DocumentGridColumnId[]
+export const DOCUMENT_ACTIONS_COLUMN_ID = 'actions'
+export const DOCUMENT_GRID_PREFERENCE_COLUMNS = [
+  ...DOCUMENT_GRID_COLUMNS,
+  DOCUMENT_ACTIONS_COLUMN_ID,
+] as const
 
 /** Grid filter selection -> the typed per-column filters the list and facet endpoints take. */
 export function documentsColumnFilters(
@@ -84,34 +89,32 @@ function formatDurationMs(ms: number): string {
   return `${minutePart}${seconds}s`
 }
 
-/** The human label of one facet value, reusing the page's own formatters. */
-export function documentFacetLabel(
-  column: DocumentGridColumnId,
-  value: GridScalar,
-  t: TFunction,
-  locale: Locale,
-): string {
-  if (value === null) return ''
-  switch (column) {
-    case 'status':
-      return documentStatusLabel(String(value), t)
-    case 'file_size':
-      return formatDocumentSize(Number(value))
-    case 'cost':
-      return `$${value}`
-    case 'pipeline_time':
-      return formatDurationMs(Number(value))
-    case 'uploaded_at':
-    case 'finished_at':
-      return formatDate(String(value), locale, {
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-      })
-    default:
-      return String(value)
+function documentFacetLabeler(t: TFunction, locale: Locale) {
+  let dateFormatter: Intl.DateTimeFormat | undefined
+  return (column: DocumentGridColumnId, value: GridScalar): string => {
+    if (value === null) return ''
+    switch (column) {
+      case 'status':
+        return documentStatusLabel(String(value), t)
+      case 'file_size':
+        return formatDocumentSize(Number(value))
+      case 'cost':
+        return `$${value}`
+      case 'pipeline_time':
+        return formatDurationMs(Number(value))
+      case 'uploaded_at':
+      case 'finished_at':
+        dateFormatter ??= createDateFormatter(locale, {
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+        return dateFormatter.format(new Date(String(value)))
+      default:
+        return String(value)
+    }
   }
 }
 
@@ -122,10 +125,11 @@ export function documentFacetOptions(
   t: TFunction,
   locale: Locale,
 ): GridFacetOption[] {
+  const label = documentFacetLabeler(t, locale)
   return values.map(({ value, count }) => ({
     key: gridFacetKey(value),
     value,
-    label: documentFacetLabel(column, value, t, locale),
+    label: label(column, value),
     count,
   }))
 }
@@ -141,6 +145,7 @@ export function documentSelectedFacets(
   locale: Locale,
 ): Record<string, GridFacetOption[]> {
   const result: Record<string, GridFacetOption[]> = {}
+  const label = documentFacetLabeler(t, locale)
   for (const columnId of DOCUMENT_GRID_COLUMNS) {
     const keys = filters[columnId]
     if (!keys?.length) continue
@@ -149,7 +154,7 @@ export function documentSelectedFacets(
       return {
         key,
         value,
-        label: documentFacetLabel(columnId, value, t, locale),
+        label: label(columnId, value),
         count: -1,
       }
     })
@@ -187,10 +192,13 @@ export function documentGridColumns({
   onOpen,
   processingClockMs,
 }: DocumentGridColumnOptions): GridColumn<DocumentItem>[] {
+  const label = documentFacetLabeler(t, locale)
+  const tooltipDateFormatter = createDateFormatter(locale)
   return [
     {
       id: 'file_name',
       label: t('common.name'),
+      width: 204,
       value: (document) => document.fileName,
       cell: (document) => (
         <GridRowOpen onOpen={() => onOpen(document)}>
@@ -205,6 +213,7 @@ export function documentGridColumns({
     {
       id: 'file_type',
       label: t('documents.type'),
+      width: 140,
       value: (document) => document.fileType,
       displayText: (document) => document.fileType ?? '—',
     },
@@ -212,28 +221,29 @@ export function documentGridColumns({
       id: 'file_size',
       label: t('documents.size'),
       align: 'end',
+      width: 124,
       value: (document) => document.fileSize,
       displayText: (document) =>
-        document.fileSize == null
-          ? '—'
-          : documentFacetLabel('file_size', document.fileSize, t, locale),
+        document.fileSize == null ? '—' : label('file_size', document.fileSize),
     },
     {
       id: 'uploaded_at',
       label: t('documents.uploaded'),
+      width: 190,
       value: (document) => document.uploadedAt,
       cell: (document) => (
-        <Tooltip content={formatDate(document.uploadedAt, locale)}>
+        <Tooltip content={tooltipDateFormatter.format(new Date(document.uploadedAt))}>
           <time dateTime={document.uploadedAt} tabIndex={0}>
-            {documentFacetLabel('uploaded_at', document.uploadedAt, t, locale)}
+            {label('uploaded_at', document.uploadedAt)}
           </time>
         </Tooltip>
       ),
-      displayText: (document) => documentFacetLabel('uploaded_at', document.uploadedAt, t, locale),
+      displayText: (document) => label('uploaded_at', document.uploadedAt),
     },
     {
       id: 'status',
       label: t('common.status'),
+      width: 150,
       value: (document) => document.status,
       cell: (document) => {
         const label = documentStatusLabel(document.status, t)
@@ -245,7 +255,7 @@ export function documentGridColumns({
           <GridRowOpen
             className="document-error-details"
             hint={document.failureNotice?.summary ?? t('common.details')}
-            label={`${label}: ${graphFailure ? graphFailure.title : t('common.details')}`}
+            label={`${label}: ${graphFailure ? graphFailure.title : t('common.details')} · ${document.fileName ?? t('common.notAvailable')}`}
             onOpen={() => onOpen(document)}
           >
             {graphFailure ? <Badge tone="warning">{graphFailure.title}</Badge> : badge}
@@ -258,9 +268,10 @@ export function documentGridColumns({
       id: 'cost',
       label: t('documents.cost'),
       align: 'end',
+      width: 156,
       value: (document) => document.cost,
       displayText: (document) => {
-        if (document.cost != null) return documentFacetLabel('cost', document.cost, t, locale)
+        if (document.cost != null) return label('cost', document.cost)
         // While the owning rollup reconciles the backend withholds the cost;
         // name that state instead of a bare dash that reads as "no cost".
         return document.costRollupFreshness === 'reconciling' ? t('documents.costUpdating') : '—'
@@ -270,6 +281,7 @@ export function documentGridColumns({
       id: 'pipeline_time',
       label: t('documents.pipelineTime'),
       align: 'end',
+      width: 180,
       value: (document) => getDocumentProcessingDurationMs(document, processingClockMs),
       displayText: (document) => {
         const duration = getDocumentProcessingDurationMs(document, processingClockMs)
@@ -280,11 +292,10 @@ export function documentGridColumns({
     {
       id: 'finished_at',
       label: t('documents.finished'),
+      width: 190,
       value: (document) => document.processingFinishedAt ?? null,
       displayText: (document) =>
-        document.processingFinishedAt
-          ? documentFacetLabel('finished_at', document.processingFinishedAt, t, locale)
-          : '—',
+        document.processingFinishedAt ? label('finished_at', document.processingFinishedAt) : '—',
     },
   ]
 }

@@ -1,7 +1,11 @@
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::{Arc, Mutex},
+};
 
 use futures::TryStreamExt;
 use sqlx::PgPool;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use super::coordination::acquire_runtime_library_graph_lock;
@@ -9,6 +13,7 @@ use super::query_fragments::{
     admitted_runtime_graph_counts_query, admitted_runtime_graph_exists_query,
     authorized_runtime_graph_counts_query,
 };
+use super::snapshot::{RuntimeGraphProjectionIdentity, RuntimeGraphSnapshotRow};
 use super::types::RuntimeGraphProjectionCountsRow;
 
 #[derive(Debug, sqlx::FromRow)]
@@ -59,8 +64,9 @@ pub async fn visit_runtime_graph_rebuild_edges(
     projection_version: i64,
     mut visit: impl FnMut(RuntimeGraphRebuildEdgeRow),
 ) -> Result<(), sqlx::Error> {
-    let query = super::query_fragments::admitted_runtime_graph_rebuild_edges_query(
+    let query = super::query_fragments::admitted_runtime_graph_bulk_edges_query(
         "id, from_node_id, to_node_id, relation_type",
+        "edge.relation_type asc, edge.created_at asc, edge.id asc",
     );
     let mut rows = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(library_id)
@@ -277,18 +283,25 @@ pub async fn synchronize_runtime_graph_support_and_prune_with_connection(
     library_id: Uuid,
     projection_version: i64,
 ) -> Result<RuntimeGraphProjectionPruneOutcome, sqlx::Error> {
+    let t0 = std::time::Instant::now();
     let updated_node_support = sqlx::query(RECALCULATE_RUNTIME_GRAPH_NODE_SUPPORT_COUNTS_SQL)
         .bind(library_id)
         .bind(projection_version)
         .execute(&mut *connection)
         .await?
         .rows_affected();
+    let node_support_ms = t0.elapsed().as_millis();
+
+    let t1 = std::time::Instant::now();
     let updated_edge_support = sqlx::query(RECALCULATE_RUNTIME_GRAPH_EDGE_SUPPORT_COUNTS_SQL)
         .bind(library_id)
         .bind(projection_version)
         .execute(&mut *connection)
         .await?
         .rows_affected();
+    let edge_support_ms = t1.elapsed().as_millis();
+
+    let t2 = std::time::Instant::now();
     let unsupported_outcome = prune_runtime_graph_projection_rows_without_support_with_connection(
         connection,
         library_id,
@@ -297,22 +310,39 @@ pub async fn synchronize_runtime_graph_support_and_prune_with_connection(
         &[],
     )
     .await?;
+    let unsupported_prune_ms = t2.elapsed().as_millis();
+
+    let t3 = std::time::Instant::now();
     let superseded_outcome = prune_runtime_graph_projection_versions_except_with_connection(
         connection,
         library_id,
         projection_version,
     )
     .await?;
+    let superseded_prune_ms = t3.elapsed().as_millis();
+
+    let t4 = std::time::Instant::now();
     let deleted_orphan_evidence_count =
         delete_orphan_runtime_graph_evidence_with_connection(connection, library_id).await?;
-    tracing::debug!(
-        %library_id,
-        projection_version,
-        deleted_orphan_evidence_count,
-        "swept orphan runtime graph evidence during support synchronization",
-    );
+    let orphan_evidence_ms = t4.elapsed().as_millis();
+
     let mut outcome = unsupported_outcome.combined_with(superseded_outcome);
     outcome.updated_support_count = updated_node_support.saturating_add(updated_edge_support);
+    tracing::info!(
+        %library_id,
+        projection_version,
+        updated_node_support,
+        updated_edge_support,
+        deleted_nodes = outcome.deleted_node_count,
+        deleted_edges = outcome.deleted_edge_count,
+        deleted_orphan_evidence_count,
+        node_support_ms,
+        edge_support_ms,
+        unsupported_prune_ms,
+        superseded_prune_ms,
+        orphan_evidence_ms,
+        "synchronized runtime graph support and pruned superseded state",
+    );
     Ok(outcome)
 }
 
@@ -345,34 +375,51 @@ async fn delete_orphan_runtime_graph_evidence_with_connection(
     connection: &mut sqlx::PgConnection,
     library_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
-    sqlx::query(
+    // Split by target_kind so PostgreSQL can plan each delete as a hash anti-join
+    // against runtime_graph_node / runtime_graph_edge instead of a per-row nested loop.
+    let deleted_nodes = sqlx::query(
         "delete from runtime_graph_evidence as evidence
          where evidence.library_id = $1
-           and not (
-             (
-               evidence.target_kind = 'node'
-               and exists (
-                 select 1
-                 from runtime_graph_node as node
-                 where node.library_id = $1
-                   and node.id = evidence.target_id
-               )
-             )
-             or (
-               evidence.target_kind = 'edge'
-               and exists (
-                 select 1
-                 from runtime_graph_edge as edge
-                 where edge.library_id = $1
-                   and edge.id = evidence.target_id
-               )
-             )
+           and evidence.target_kind = 'node'
+           and not exists (
+             select 1
+             from runtime_graph_node as node
+             where node.library_id = $1
+               and node.id = evidence.target_id
            )",
     )
     .bind(library_id)
     .execute(&mut *connection)
-    .await
-    .map(|result| result.rows_affected())
+    .await?
+    .rows_affected();
+
+    let deleted_edges = sqlx::query(
+        "delete from runtime_graph_evidence as evidence
+         where evidence.library_id = $1
+           and evidence.target_kind = 'edge'
+           and not exists (
+             select 1
+             from runtime_graph_edge as edge
+             where edge.library_id = $1
+               and edge.id = evidence.target_id
+           )",
+    )
+    .bind(library_id)
+    .execute(&mut *connection)
+    .await?
+    .rows_affected();
+
+    let deleted_other = sqlx::query(
+        "delete from runtime_graph_evidence as evidence
+         where evidence.library_id = $1
+           and evidence.target_kind not in ('node', 'edge')",
+    )
+    .bind(library_id)
+    .execute(&mut *connection)
+    .await?
+    .rows_affected();
+
+    Ok(deleted_nodes.saturating_add(deleted_edges).saturating_add(deleted_other))
 }
 
 async fn resolve_runtime_graph_projection_prune_targets_with_connection(
@@ -791,6 +838,109 @@ where
     .bind(projection_version)
     .fetch_one(executor)
     .await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CountsKey {
+    projection: RuntimeGraphProjectionIdentity,
+    source_truth_version: i64,
+    stale: bool,
+}
+
+impl CountsKey {
+    fn newer_than(&self, other: &Self) -> bool {
+        self.projection.library_id == other.projection.library_id
+            && (self.source_truth_version, self.projection.topology_generation)
+                > (other.source_truth_version, other.projection.topology_generation)
+    }
+}
+
+type CountsCell = Arc<OnceCell<RuntimeGraphProjectionCountsRow>>;
+
+/// A targeted publication can retain the previous snapshot's size estimates.
+/// Cache the measured totals, not the topology, for repeated dashboard reads.
+#[derive(Debug, Default)]
+pub struct GraphProjectionCountsCache {
+    entries: Mutex<VecDeque<(CountsKey, CountsCell)>>,
+}
+
+impl GraphProjectionCountsCache {
+    const CAPACITY: usize = 64;
+
+    fn cell(&self, key: CountsKey) -> CountsCell {
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, cell)) = entries.iter().find(|(stored, _)| *stored == key) {
+            return Arc::clone(cell);
+        }
+        let cell = Arc::new(OnceCell::new());
+        if entries.len() == Self::CAPACITY {
+            // An older repeatable-read transaction can reach the cache after publication.
+            let Some(victim) = entries.iter().position(|(stored, _)| !stored.newer_than(&key))
+            else {
+                return cell;
+            };
+            entries.remove(victim);
+        }
+        entries.push_back((key, Arc::clone(&cell)));
+        cell
+    }
+
+    pub(in crate::infra::repositories) async fn read(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        snapshot: Option<&RuntimeGraphSnapshotRow>,
+    ) -> Result<RuntimeGraphProjectionCountsRow, sqlx::Error> {
+        let Some(snapshot) = snapshot.filter(|s| {
+            matches!(s.graph_status.as_str(), "ready" | "stale") && s.has_valid_topology()
+        }) else {
+            return Ok(RuntimeGraphProjectionCountsRow::default());
+        };
+        let projection = snapshot.projection_identity();
+        let source_truth_version =
+            super::super::catalog_repository::find_library_source_truth_version(
+                &mut *connection,
+                projection.library_id,
+            )
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+        let cell = self.cell(CountsKey {
+            projection,
+            source_truth_version,
+            stale: snapshot.graph_status == "stale",
+        });
+        cell.get_or_try_init(|| {
+            count_admitted_runtime_graph_projection_with_executor(
+                connection,
+                projection.library_id,
+                projection.projection_version,
+            )
+        })
+        .await
+        .copied()
+    }
+}
+
+#[test]
+fn late_reader_keeps_the_warm_generation_even_at_capacity() {
+    let cache = GraphProjectionCountsCache::default();
+    let library_id = Uuid::now_v7();
+    let key = |library_id, topology_generation| CountsKey {
+        projection: RuntimeGraphProjectionIdentity {
+            library_id,
+            projection_version: 1,
+            topology_generation,
+        },
+        source_truth_version: 1,
+        stale: true,
+    };
+    let warm = cache.cell(key(library_id, 2));
+    for _ in 1..GraphProjectionCountsCache::CAPACITY {
+        cache.cell(key(Uuid::now_v7(), 1));
+    }
+    let late = cache.cell(key(library_id, 1));
+    assert!(!Arc::ptr_eq(&late, &warm));
+    assert!(Arc::ptr_eq(&cache.cell(key(library_id, 2)), &warm));
+    assert!(Arc::ptr_eq(&cache.cell(key(library_id, 1)), &late));
 }
 
 pub(crate) async fn admitted_runtime_graph_exists_with_connection(

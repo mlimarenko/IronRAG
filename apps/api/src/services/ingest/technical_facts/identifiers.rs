@@ -11,6 +11,6 @@ mod version;
 
 pub(crate) use code::extract_code_identifier_candidates;
 pub(crate) use config::extract_config_key_candidates;
-pub(crate) use environment::extract_environment_variable_candidates;
+pub(crate) use environment::{environment_binding, extract_environment_variable_candidates};
 pub(crate) use error::extract_error_code_candidates;
 pub(crate) use version::extract_version_candidates;

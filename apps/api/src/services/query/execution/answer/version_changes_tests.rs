@@ -4,7 +4,13 @@ use super::*;
 /// Selected document graph-evidence line as the retrieval lane builds it: the
 /// rendered header plus the passage body the producer formatted into it.
 fn graph_evidence_line(header: &str, body: &str) -> SelectedGraphContextLine {
-    SelectedGraphContextLine::passage(format!("{header}\n{body}"), body.to_string())
+    SelectedGraphContextLine::passage(
+        format!("{header}\n{body}"),
+        body.to_string(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        None,
+    )
 }
 
 #[test]

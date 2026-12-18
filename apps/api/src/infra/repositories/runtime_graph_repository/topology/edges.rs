@@ -2,8 +2,8 @@ use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
 
 use super::super::query_fragments::{
-    admitted_runtime_graph_edges_select_query, bulk_current_graph_target_bodies,
-    bulk_current_graph_targets, current_graph_target, runtime_graph_edge_columns,
+    admitted_runtime_graph_bulk_edges_query, admitted_runtime_graph_edges_select_query,
+    current_graph_target, current_projection_sources, runtime_graph_edge_columns,
 };
 use super::super::types::{RuntimeGraphEdgeRow, RuntimeGraphQueryEdgeRow};
 use super::scan_transaction::begin_topology_scan_tx;
@@ -59,22 +59,17 @@ pub async fn list_admitted_runtime_graph_query_edges_by_library(
     library_id: Uuid,
     projection_version: i64,
 ) -> Result<Vec<RuntimeGraphQueryEdgeRow>, sqlx::Error> {
-    sqlx::query_as::<_, RuntimeGraphQueryEdgeRow>(concat!(
-        "select id, library_id, from_node_id, to_node_id, relation_type,
-            summary, weight, support_count, projection_version, created_at, updated_at
-         from runtime_graph_edge as edge
-         where library_id = $1
-           and projection_version = $2
-           and btrim(relation_type) <> ''
-           and from_node_id <> to_node_id
-           and ",
-        current_graph_target!("edge", "edge"),
-        " order by relation_type asc, created_at asc, id asc"
-    ))
-    .bind(library_id)
-    .bind(projection_version)
-    .fetch_all(pool)
-    .await
+    let query = admitted_runtime_graph_bulk_edges_query(
+        "edge.id, edge.library_id, edge.from_node_id, edge.to_node_id, edge.relation_type,
+         edge.summary, edge.weight, edge.support_count, edge.projection_version,
+         edge.created_at, edge.updated_at",
+        "edge.relation_type asc, edge.created_at asc, edge.id asc",
+    );
+    sqlx::query_as::<_, RuntimeGraphQueryEdgeRow>(sqlx::AssertSqlSafe(query))
+        .bind(library_id)
+        .bind(projection_version)
+        .fetch_all(pool)
+        .await
 }
 
 /// Compact edge row — only the columns consumed by the NDJSON topology
@@ -95,64 +90,54 @@ pub async fn list_admitted_runtime_graph_edges_compact_by_library(
     projection_version: i64,
 ) -> Result<Vec<RuntimeGraphEdgeCompactRow>, sqlx::Error> {
     let mut tx = begin_topology_scan_tx(pool).await?;
-    let rows = sqlx::query_as::<_, RuntimeGraphEdgeCompactRow>(concat!(
-        bulk_current_graph_targets!("edge"),
-        "select edge.from_node_id, edge.to_node_id, edge.relation_type, edge.support_count
-         from runtime_graph_edge as edge
-         join admitted on admitted.target_id = edge.id
-         where edge.library_id = $1
-           and edge.projection_version = $2
-           and btrim(edge.relation_type) <> ''
-           and edge.from_node_id <> edge.to_node_id
-         order by edge.relation_type asc, edge.support_count desc, edge.from_node_id asc, edge.to_node_id asc"
-    ))
-    .bind(library_id)
-    .bind(projection_version)
-    .fetch_all(&mut *tx)
-    .await?;
+    let query = admitted_runtime_graph_bulk_edges_query(
+        "edge.from_node_id, edge.to_node_id, edge.relation_type, edge.support_count",
+        "edge.relation_type asc, edge.support_count desc, edge.from_node_id asc, edge.to_node_id asc",
+    );
+    let rows = sqlx::query_as::<_, RuntimeGraphEdgeCompactRow>(sqlx::AssertSqlSafe(query))
+        .bind(library_id)
+        .bind(projection_version)
+        .fetch_all(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(rows)
 }
 
-/// Counts admitted runtime graph relations whose endpoints are both non-document
-/// nodes for one projection version.
+/// Counts entities and relations against the same set of admitted non-document nodes.
 ///
 /// # Errors
-/// Returns any `SQLx` error raised while counting graph edges.
-pub async fn count_admitted_runtime_graph_relations_by_library(
+/// Returns any `SQLx` error raised while counting the topology.
+pub async fn count_admitted_runtime_graph_topology(
     pool: &PgPool,
     library_id: Uuid,
     projection_version: i64,
-) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar::<_, i64>(concat!(
-        "with ",
-        bulk_current_graph_target_bodies!("node", "_n"),
-        ", ",
-        bulk_current_graph_target_bodies!("edge", "_e"),
-        " select count(*)::bigint
-         from runtime_graph_edge as edge
-         join admitted_e on admitted_e.target_id = edge.id
-         inner join runtime_graph_node as source
-            on source.library_id = edge.library_id
-           and source.id = edge.from_node_id
-           and source.projection_version = edge.projection_version
-           and source.node_type <> 'document'
-           and source.id in (select target_id from admitted_n)
-         inner join runtime_graph_node as target
-            on target.library_id = edge.library_id
-           and target.id = edge.to_node_id
-           and target.projection_version = edge.projection_version
-           and target.node_type <> 'document'
-           and target.id in (select target_id from admitted_n)
-         where edge.library_id = $1
-           and edge.projection_version = $2
-           and btrim(edge.relation_type) <> ''
-           and edge.from_node_id <> edge.to_node_id"
-    ))
-    .bind(library_id)
-    .bind(projection_version)
-    .fetch_one(pool)
-    .await
+) -> Result<(i64, i64), sqlx::Error> {
+    let query = format!(
+        "with {}, entities as materialized (
+            select node.id
+            from runtime_graph_node node
+            join admitted_n on admitted_n.target_id = node.id
+            where node.library_id = $1 and node.projection_version = $2
+              and node.node_type <> 'document'
+         ), relations as materialized (
+            select edge.from_node_id, edge.to_node_id
+            from runtime_graph_edge edge
+            join admitted_e on admitted_e.target_id = edge.id
+            where edge.library_id = $1 and edge.projection_version = $2
+              and btrim(edge.relation_type) <> ''
+              and edge.from_node_id <> edge.to_node_id
+         )
+         select (select count(*) from entities), count(*)
+         from relations
+         join entities source on source.id = relations.from_node_id
+          join entities target on target.id = relations.to_node_id",
+        current_projection_sources(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(library_id)
+        .bind(projection_version)
+        .fetch_one(pool)
+        .await
 }
 
 /// Lists the strongest admitted runtime graph relations whose endpoints are

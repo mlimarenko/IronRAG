@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use tracing::Instrument as _;
 
 use crate::{
@@ -9,6 +8,7 @@ use crate::{
         OPENAI_COMPATIBLE_RUNTIME_KIND, ProviderToolProtocol,
     },
     integrations::retry::{ProviderCallError, provider_status_error_from_read, with_retry},
+    shared::provider_http::ProviderDispatchContext,
 };
 
 use super::{
@@ -24,8 +24,8 @@ use super::{
     openai_responses,
     provider::ResolvedProviderRuntime,
     request::{
-        OpenAiCompatibleRequestOptions, chat_request_controls, openai_compatible_request,
-        tool_use_request_payload,
+        OpenAiCompatibleRequestOptions, chat_request_controls, image_data_url,
+        openai_compatible_request, serialize_request_body, tool_use_request_payload,
     },
     response::{
         parse_provider_json_body, parse_tool_use_response, provider_http_error_from_response,
@@ -41,6 +41,38 @@ fn uses_responses_tool_protocol(
     resolved.runtime.tool_protocol == Some(ProviderToolProtocol::OpenAiResponses)
         && (!request.tools.is_empty()
             || request.messages.iter().any(|message| message.responses_replay.is_some()))
+}
+
+fn resolve_tool_provider(
+    request: &ToolUseRequest,
+) -> Result<(ResolvedProviderRuntime, ProviderDispatchContext)> {
+    let mut resolved = UnifiedGateway::resolve_provider_attested(
+        &request.provider_kind,
+        request.api_key_override.as_deref(),
+        request.base_url_override.as_deref(),
+        &request.model_name,
+        &request.extra_parameters_json,
+        request.dispatch.as_ref(),
+    )?;
+    if matches!(
+        resolved.runtime.kind.as_str(),
+        ANTHROPIC_MESSAGES_RUNTIME_KIND | GEMINI_GENERATE_CONTENT_RUNTIME_KIND
+    ) {
+        anyhow::bail!(
+            "native provider tool use is not implemented for provider={}",
+            request.provider_kind
+        );
+    }
+    let mut dispatch = resolved
+        .dispatch
+        .take()
+        .ok_or_else(|| ProviderCallError::protocol("provider dispatch authority is missing"))?;
+    dispatch.agent_images = request
+        .messages
+        .iter()
+        .filter_map(|message| message.tool_image.as_ref().map(|image| image.source))
+        .collect();
+    Ok((resolved, dispatch))
 }
 
 #[async_trait]
@@ -184,34 +216,13 @@ impl LlmGateway for UnifiedGateway {
     }
 
     async fn generate_with_tools(&self, request: ToolUseRequest) -> Result<ToolUseResponse> {
-        let resolved = Self::resolve_provider_attested(
-            &request.provider_kind,
-            request.api_key_override.as_deref(),
-            request.base_url_override.as_deref(),
-            &request.model_name,
-            &request.extra_parameters_json,
-            request.dispatch.as_ref(),
-        )?;
-        if matches!(
-            resolved.runtime.kind.as_str(),
-            ANTHROPIC_MESSAGES_RUNTIME_KIND | GEMINI_GENERATE_CONTENT_RUNTIME_KIND
-        ) {
-            anyhow::bail!(
-                "native provider tool use is not implemented for provider={}",
-                request.provider_kind
-            );
-        }
-
+        let (resolved, dispatch) = resolve_tool_provider(&request)?;
         let responses = uses_responses_tool_protocol(&request, &resolved);
         let (path, request_body) = if responses {
             (openai_responses::TOOL_PATH, openai_responses::request_body(&request, &resolved)?)
         } else {
             let payload = tool_use_request_payload(&request, &resolved, false);
-            (
-                resolved.runtime.chat_path.as_str(),
-                serde_json::to_vec(&payload)
-                    .context("failed to serialize tool-use request body")?,
-            )
+            (resolved.runtime.chat_path.as_str(), serialize_request_body(&payload)?)
         };
         let (endpoint_url, target) =
             self.open_provider_endpoint(&request.provider_kind, &resolved, path).await?;
@@ -228,13 +239,10 @@ impl LlmGateway for UnifiedGateway {
                     resolved.runtime.auth_scheme,
                     resolved.api_key.as_deref(),
                 )?;
-                let dispatch = resolved.dispatch.as_ref().ok_or_else(|| {
-                    ProviderCallError::protocol("provider dispatch authority is missing")
-                })?;
                 let send = self
                     .send_provider_request(
                         request_builder.body(request_body.clone()),
-                        dispatch,
+                        &dispatch,
                         "tool-use",
                     )
                     .await?;
@@ -298,14 +306,7 @@ impl LlmGateway for UnifiedGateway {
         mut request: ToolUseRequest,
         on_text_delta: &mut (dyn FnMut(String) + Send),
     ) -> Result<ToolUseResponse> {
-        let resolved = Self::resolve_provider_attested(
-            &request.provider_kind,
-            request.api_key_override.as_deref(),
-            request.base_url_override.as_deref(),
-            &request.model_name,
-            &request.extra_parameters_json,
-            request.dispatch.as_ref(),
-        )?;
+        let (resolved, dispatch) = resolve_tool_provider(&request)?;
 
         if uses_responses_tool_protocol(&request, &resolved) {
             let response = self.generate_with_tools(request).await?;
@@ -314,9 +315,8 @@ impl LlmGateway for UnifiedGateway {
             }
             return Ok(response);
         }
-        let payload = tool_use_request_payload(&request, &resolved, true);
-        let request_body = serde_json::to_vec(&payload)
-            .context("failed to serialize streaming tool-use request body")?;
+        let request_body =
+            serialize_request_body(&tool_use_request_payload(&request, &resolved, true))?;
 
         let (endpoint_url, target) = self
             .open_provider_endpoint(&request.provider_kind, &resolved, &resolved.runtime.chat_path)
@@ -338,13 +338,10 @@ impl LlmGateway for UnifiedGateway {
                     resolved.runtime.auth_scheme,
                     resolved.api_key.as_deref(),
                 )?;
-                let dispatch = resolved.dispatch.as_ref().ok_or_else(|| {
-                    ProviderCallError::protocol("provider dispatch authority is missing")
-                })?;
                 let send = self
                     .send_provider_request(
                         request_builder.body(request_body.clone()),
-                        dispatch,
+                        &dispatch,
                         "tool-use-stream",
                     )
                     .await?;
@@ -548,11 +545,6 @@ impl LlmGateway for UnifiedGateway {
         );
         let (temperature, top_p) =
             resolved.request_policy.sampling_params(request.temperature, request.top_p);
-        let image_data_url = format!(
-            "data:{};base64,{}",
-            request.mime_type,
-            BASE64_STANDARD.encode(&request.image_bytes)
-        );
         // VisionResponse exposes text and usage only; completion metadata remains
         // available on the canonical chat response used by semantic verification.
         let (output_text, usage_json, _) = match resolved.runtime.kind.as_str() {
@@ -566,7 +558,12 @@ impl LlmGateway for UnifiedGateway {
                             content: OpenAiCompatibleMessageContent::Parts(vec![
                                 OpenAiCompatibleContentPart::Text { text: request.prompt.clone() },
                                 OpenAiCompatibleContentPart::ImageUrl {
-                                    image_url: OpenAiCompatibleImageUrl { url: image_data_url },
+                                    image_url: OpenAiCompatibleImageUrl {
+                                        url: image_data_url(
+                                            &request.mime_type,
+                                            &request.image_bytes,
+                                        ),
+                                    },
                                 },
                             ]),
                         }],

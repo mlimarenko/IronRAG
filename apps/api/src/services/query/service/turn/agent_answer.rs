@@ -150,6 +150,7 @@ async fn run_agent_evidence_verification(
             input.state,
             input.auth,
             input.execution,
+            input.agent_conversation_history,
             agent_result,
         ))
         .await
@@ -195,10 +196,7 @@ async fn run_agent_evidence_verification(
 }
 
 /// Attach the MCP tool evidence the agent gathered and hand the chosen answer
-/// to the selected-answer verifier. The portal never generates a replacement
-/// answer here: deterministic literal and omission checks surface as
-/// verification warnings, and the semantic verifier runs once in
-/// `finalize_selected_agent_answer`.
+/// to the selected-answer verifier. Only that verifier may request a revision.
 async fn verify_agent_evidence(
     input: &AgentAnswerStageInput<'_>,
     agent_result: &AgentTurnResult,
@@ -307,6 +305,30 @@ async fn persist_agent_result_body(
     agent_result: AgentTurnResult,
 ) -> RuntimeTerminalOutcome<QueryAnswerTaskSuccess, QueryAnswerTaskFailure> {
     let persist_started = Utc::now();
+    if let Err(error) = super::agent_grounding::persist_admitted_search_chunks(
+        input.state,
+        input.auth,
+        input.execution,
+        input.execution_context_bundle_id,
+        &agent_result.assistant_grounding,
+    )
+    .await
+    {
+        let failure = make_query_answer_failure(
+            anyhow_failure_code(&error, "query_agent_grounding_failed"),
+            format!("failed to persist admitted search chunks: {error}"),
+        )
+        .with_provider_calls(agent_result.provider_calls);
+        record_query_runtime_stage(
+            input.state.agent_runtime.executor(),
+            input.runtime_session,
+            RuntimeStageKind::Persist,
+            true,
+            Some(&failure),
+            Some(persist_started),
+        );
+        return make_query_terminal_failure_outcome(failure);
+    }
     match persist_agent_answer(
         input.state,
         input.conversation.id,

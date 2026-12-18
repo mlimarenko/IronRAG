@@ -205,11 +205,13 @@ pub async fn create_execution(
                 failure_code,
                 started_at,
                 count_scope_principal_id,
-                count_scope_digest
+                count_scope_digest,
+                protected_documents
             )
             select
                 $1, $2, $3, $4, $5, $6, $7, $8, runtime.id,
-                $10, $11, now(), parent.count_scope_principal_id, parent.count_scope_digest
+                $10, $11, now(), parent.count_scope_principal_id, parent.count_scope_digest,
+                coalesce(parent.protected_documents, '[]'::jsonb)
             from runtime_execution runtime
             left join query_execution parent
               on parent.runtime_execution_id = runtime.parent_execution_id

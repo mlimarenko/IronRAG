@@ -7,7 +7,7 @@ import json
 import math
 import uuid
 from datetime import datetime
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 
 SCHEMA_VERSION = 2
@@ -55,18 +55,31 @@ TREATMENT_INVARIANT_FIELDS = (
     "physicalConfigurationRows",
 )
 
-TURN_REFERENCE_REQUIRED_FIELDS = {
-    "chunkReferences": ("executionId", "chunkId", "rank", "score"),
-    "preparedSegmentReferences": (
-        "executionId", "segmentId", "revisionId", "blockKind", "rank", "score",
-        "headingTrail", "sectionPath",
+
+
+class ReferenceFields(NamedTuple):
+    rows: str
+    identity: tuple[str, ...]
+    attributes: tuple[str, ...]
+
+
+TURN_REFERENCES = {
+    "chunk": ReferenceFields("chunkReferences", ("chunkId",), ("score",)),
+    "prepared_segment": ReferenceFields(
+        "preparedSegmentReferences", ("segmentId",),
+        ("revisionId", "blockKind", "score", "headingTrail", "sectionPath"),
     ),
-    "technicalFactReferences": (
-        "executionId", "factId", "revisionId", "factKind", "canonicalValue",
-        "displayValue", "rank", "score",
+    "document_window": ReferenceFields(
+        "documentWindowReferences",
+        ("documentId", "revisionId", "sliceStartOffset", "sliceEndOffset"),
+        ("documentTitle", "excerpt"),
     ),
-    "entityReferences": ("executionId", "nodeId", "rank", "score", "label"),
-    "relationReferences": ("executionId", "edgeId", "rank", "score", "predicate"),
+    "technical_fact": ReferenceFields(
+        "technicalFactReferences", ("factId",),
+        ("revisionId", "factKind", "canonicalValue", "displayValue", "score"),
+    ),
+    "entity": ReferenceFields("entityReferences", ("nodeId",), ("score", "label")),
+    "relation": ReferenceFields("relationReferences", ("edgeId",), ("score", "predicate")),
 }
 VERIFICATION_STATES = {
     "not_run", "verified", "partially_supported", "conflicting",
@@ -105,12 +118,26 @@ def stable_json_sha256(payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def evidence_sha256(payload: Any) -> str | None:
+    """A saved observation that cannot be encoded as strict JSON has no digest."""
+    try:
+        return stable_json_sha256(payload)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return None
+
+
+def same_json_evidence(left: Any, right: Any) -> bool:
+    """Compare saved values without Python's implicit True == 1 == 1.0."""
+    digest = evidence_sha256(left)
+    return digest is not None and (left is right or digest == evidence_sha256(right))
+
+
 REQUIRED_TURN_TOP_LEVEL = {
     "contextBundleId",
     "execution",
     "runtimeSummary",
     "runtimeStageSummaries",
-    *TURN_REFERENCE_REQUIRED_FIELDS,
+    *(reference.rows for reference in TURN_REFERENCES.values()),
     "verificationState",
     "verificationWarnings",
 }
@@ -170,6 +197,7 @@ POLICY_DECISION_FIELDS = ("targetKind", "decisionKind", "reasonCode", "targetId"
 
 REFERENCE_STRING_FIELDS = (
     "blockKind",
+    "documentTitle",
     "factKind",
     "canonicalValue",
     "displayValue",
@@ -184,6 +212,7 @@ REFERENCE_OPTIONAL_UUID_FIELDS = ("documentId",)
 REFERENCE_OPTIONAL_STRING_FIELDS = (
     "documentTitle",
     "excerpt",
+    "semanticSourceId",
     "entityType",
     "summary",
     "documentHint",
@@ -222,12 +251,23 @@ def require_integer(value: Any, label: str, *, minimum: int | None = None) -> in
     return value
 
 
-def require_number(value: Any, label: str) -> float:
+def finite_number(
+    value: Any, *, minimum: float = -math.inf, maximum: float = math.inf,
+) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"turn response {label} must be a number")
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError(f"turn response {label} must be finite")
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        # A JSON integer can exceed the range of a finite float.
+        return None
+    return number if math.isfinite(number) and minimum <= number <= maximum else None
+
+
+def require_number(value: Any, label: str) -> float:
+    number = finite_number(value)
+    if number is None:
+        raise ValueError(f"{label} must be a finite number")
     return number
 
 
@@ -489,15 +529,78 @@ def verify_reference_identity(
         raise ValueError(f"turn response {field} belongs to another execution")
 
 
+def semantic_objects(parent: Mapping[str, Any], key: str) -> list:
+    rows = parent.get(key)
+    if not isinstance(rows, list) or not all(isinstance(row, Mapping) for row in rows):
+        raise ValueError(f"semantic {key} must be an array of objects")
+    return rows
+
+
+def verify_unranked_evidence(assessment: Mapping[str, Any], source_id: str, text: bytes) -> None:
+    for item in semantic_objects(assessment, "units") + semantic_objects(assessment, "missingCaveats"):
+        if item.get("support") == "no_factual_claims":
+            continue
+        for link in semantic_objects(item, "evidence"):
+            if link.get("sourceId") != source_id:
+                continue
+            span = require_object(link.get("span"), "citation span")
+            start = require_integer(span.get("start"), "span.start", minimum=0)
+            end = require_integer(span.get("end"), "span.end", minimum=start + 1)
+            quote = require_string(link.get("quote"), "citation quote")
+            if end <= len(text) and text[start:end] == quote.encode("utf-8"):
+                return
+    raise ValueError("unranked chunk has no matching evidence quote")
+
+
+def verify_unranked_chunk(payload: Mapping[str, Any], reference: Mapping[str, Any]) -> None:
+    """A citation without a retrieval score must resolve to a checked source."""
+    document = require_uuid(reference.get("documentId"), "chunkReferences.documentId")
+    revision = require_uuid(reference.get("revisionId"), "chunkReferences.revisionId")
+    report = require_object(payload.get("semanticVerification"), "semanticVerification")
+    outcome = require_object(report.get("outcome"), "semanticVerification.outcome")
+    if outcome.get("status") != "completed":
+        raise ValueError("unranked chunk requires completed semantic verification")
+    assessment = require_object(outcome.get("assessment"), "semantic assessment")
+
+    sources = [
+        row for row in semantic_objects(report, "sources")
+        if row.get("locator") == {"kind": "chunk", "chunk_id": reference["chunkId"]}
+        and row.get("documentId") == document and row.get("documentRevisionId") == revision
+    ]
+    if len(sources) != 1:
+        raise ValueError("unranked chunk has no unique semantic source")
+    source_id = require_string(sources[0].get("sourceId"), "sourceId")
+    source_text = require_string(sources[0].get("text"), "source text")
+    text = source_text.encode("utf-8")
+    if hashlib.sha256(text).hexdigest() != sources[0].get("textSha256"):
+        raise ValueError("unranked chunk source digest mismatch")
+    opening = " ".join(source_text.split())
+    excerpt = opening if len(opening) <= 320 else opening[:320].rstrip() + "…"
+    if not opening or reference.get("excerpt") != excerpt:
+        raise ValueError("unranked chunk excerpt differs from its source")
+    verify_unranked_evidence(assessment, source_id, text)
+
+
+def verify_reference_rank(
+    payload: Mapping[str, Any], field: str, reference: Mapping[str, Any], required_fields: tuple[str, ...]
+) -> None:
+    if field == "chunkReferences" and reference["rank"] is None and reference["score"] is None:
+        verify_unranked_chunk(payload, reference)
+        return
+    minimum_rank = 1 if field == "documentWindowReferences" else 0
+    require_integer(reference.get("rank"), f"{field}.rank", minimum=minimum_rank)
+    if "score" in required_fields:
+        require_number(reference.get("score"), f"turn response {field}.score")
+
+
 def verify_reference_fields(
-    field: str, reference: Mapping[str, Any], required_fields: tuple[str, ...]
+    payload: Mapping[str, Any], field: str, reference: Mapping[str, Any], required_fields: tuple[str, ...]
 ) -> None:
     """Types of the fields this reference kind declares required."""
     for key in required_fields:
         if key.endswith("Id") and key != "executionId":
             require_uuid(reference.get(key), f"{field}.{key}")
-    require_integer(reference.get("rank"), f"{field}.rank", minimum=0)
-    require_number(reference.get("score"), f"{field}.score")
+    verify_reference_rank(payload, field, reference, required_fields)
     for key in REFERENCE_STRING_FIELDS:
         if key in required_fields:
             require_string(reference.get(key), f"{field}.{key}")
@@ -516,6 +619,19 @@ def verify_reference_optional_fields(field: str, reference: Mapping[str, Any]) -
             optional_string(reference.get(key), f"{field}.{key}")
 
 
+def document_window_bounds(reference: Mapping[str, Any], label: str) -> tuple[int, int]:
+    start = require_integer(reference.get("sliceStartOffset"), f"{label}.sliceStartOffset", minimum=0)
+    end = require_integer(reference.get("sliceEndOffset"), f"{label}.sliceEndOffset", minimum=start + 1)
+    return start, end
+
+
+def verify_document_window(reference: Mapping[str, Any]) -> None:
+    start, end = document_window_bounds(reference, "documentWindowReferences")
+    excerpt = require_string(reference.get("excerpt"), "documentWindowReferences.excerpt")
+    if end - start != len(excerpt):
+        raise ValueError("turn response document window length differs from its excerpt")
+
+
 def verify_reference_kind_extras(field: str, reference: Mapping[str, Any]) -> None:
     """The per-kind rules the shared reference contract does not cover."""
     if (
@@ -524,10 +640,13 @@ def verify_reference_kind_extras(field: str, reference: Mapping[str, Any]) -> No
         and not is_string_list(reference["sectionPath"])
     ):
         raise ValueError("turn response chunkReferences.sectionPath must be a string array")
-    if field == "preparedSegmentReferences" and reference.get("sourceAccess") is not None:
-        source_access = require_object(
-            reference["sourceAccess"], "preparedSegmentReferences.sourceAccess"
-        )
+    if field == "documentWindowReferences":
+        verify_document_window(reference)
+    if (
+        field in ("chunkReferences", "preparedSegmentReferences", "documentWindowReferences")
+        and reference.get("sourceAccess") is not None
+    ):
+        source_access = require_object(reference["sourceAccess"], f"{field}.sourceAccess")
         require_string(source_access.get("kind"), "sourceAccess.kind")
         require_string(source_access.get("href"), "sourceAccess.href")
     if (
@@ -544,13 +663,14 @@ def verify_reference_kind_extras(field: str, reference: Mapping[str, Any]) -> No
 def verify_reference_rows(payload: Mapping[str, Any], execution_id: str) -> int:
     """Check every reference list on the turn and return how many rows it held."""
     reference_count = 0
-    for field, required_fields in TURN_REFERENCE_REQUIRED_FIELDS.items():
+    for field, identity, attributes in TURN_REFERENCES.values():
+        required_fields = ("executionId", "rank", *identity, *attributes)
         references = payload.get(field)
         if not isinstance(references, list):
             raise ValueError(f"turn response requires canonical {field}")
         for reference in references:
             verify_reference_identity(field, reference, required_fields, execution_id)
-            verify_reference_fields(field, reference, required_fields)
+            verify_reference_fields(payload, field, reference, required_fields)
             verify_reference_optional_fields(field, reference)
             verify_reference_kind_extras(field, reference)
         reference_count += len(references)
@@ -588,7 +708,11 @@ def verify_reference_summary(payload: Mapping[str, Any], reference_count: int) -
     )
     if not isinstance(reference_summary.get("truncated"), bool):
         raise ValueError("turn response referenceSummary.truncated must be boolean")
-    if returned_count != reference_count or total_count < returned_count:
+    if (
+        returned_count != reference_count
+        or total_count < returned_count
+        or reference_summary["truncated"] != (total_count > returned_count)
+    ):
         raise ValueError("turn response referenceSummary counts are inconsistent")
 
 
@@ -609,7 +733,7 @@ def verify_clarification(payload: Mapping[str, Any]) -> None:
         require_string(candidate.get("label"), "clarification candidate.label")
         require_string(candidate.get("kind"), "clarification candidate.kind")
         if candidate.get("confidence") is not None:
-            require_number(candidate["confidence"], "clarification candidate.confidence")
+            require_number(candidate["confidence"], "turn response clarification candidate.confidence")
         provenance = require_object(
             candidate.get("provenance"), "clarification candidate.provenance"
         )

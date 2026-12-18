@@ -76,8 +76,10 @@ but is not sent to the provider. Both values must be supported positive integers
 
 When `embedding-profile:v1:<sha256>` changes, rebuild the affected library's
 vectors **even if the dimension is unchanged**. The key depends on the provider,
-model and parameters, not the secret value or scope. Set `LIBRARY_ID` to the
-library UUID:
+model and parameters, not the secret value or scope.
+
+The command requests new chunk and entity vectors. The provider may charge
+again if you repeat it. Set `LIBRARY_ID` to the library UUID:
 
 ```sh
 docker compose exec backend ironrag-maintenance rebuild vector-plane --source-library "$LIBRARY_ID"

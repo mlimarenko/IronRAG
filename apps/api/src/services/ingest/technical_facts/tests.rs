@@ -1,8 +1,10 @@
-use super::{ExtractTechnicalFactsCommand, TechnicalFactService};
+use super::{ExtractTechnicalFactsCommand, TechnicalFactService, block_supports_endpoint_method};
 use crate::shared::extraction::{
     structured_document::{StructuredBlockData, StructuredBlockKind},
     table_markdown::parse_markdown_table_row,
+    technical_facts::TechnicalFactKind,
 };
+use std::collections::BTreeSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -21,23 +23,8 @@ fn native_table_consumer_technical_facts_exclude_only_pre_row_metadata() {
         &["Table Ref".into(), "Endpoint".into()],
         &["actual field".into(), "GET /api/items".into()],
     );
-    let block = StructuredBlockData {
-        block_id: Uuid::now_v7(),
-        ordinal: 1,
-        block_kind: StructuredBlockKind::TableRow,
-        text: String::new(),
-        normalized_text: source,
-        heading_trail: vec![],
-        section_path: vec![],
-        page_number: None,
-        source_span: None,
-        parent_block_id: None,
-        table_coordinates: None,
-        code_language: None,
-        is_boilerplate: false,
-    };
     assert_eq!(
-        super::preferred_block_text(&block),
+        super::preferred_block_text(StructuredBlockKind::TableRow, "", &source),
         "Table Ref: actual field | Endpoint: GET /api/items"
     );
 }
@@ -182,6 +169,129 @@ fn extracts_endpoint_methods_and_query_parameter_names() {
     assert!(fact_kinds.contains(&("endpoint_path".to_string(), "/orders".to_string())));
     assert!(fact_kinds.contains(&("parameter_name".to_string(), "pageNumber".to_string())));
     assert!(fact_kinds.contains(&("parameter_name".to_string(), "pageSize".to_string())));
+}
+
+#[test]
+fn endpoint_comments_keep_routes_without_publishing_comment_markers() {
+    let facts = extract_facts(vec![make_test_block(
+        StructuredBlockKind::EndpointBlock,
+        "// Endpoint: GET /ready\n/// | POST | `/order` | Create |\n/// Notes",
+        None,
+    )]);
+    let paths = facts
+        .iter()
+        .filter(|fact| fact.fact_kind == TechnicalFactKind::EndpointPath)
+        .map(|fact| fact.display_value.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(paths, BTreeSet::from(["/order", "/ready"]));
+}
+
+#[test]
+fn endpoint_facts_keep_url_templates_and_ignore_inline_comment_markers() {
+    let facts = extract_facts(vec![make_test_block(
+        StructuredBlockKind::EndpointBlock,
+        "GET https://api.example.test/orders/{id}\n//comment\n//!docs\n///\nGET /items // note\n// GET /jobs/:id\nGET //host/path\nGET \"https://api.example.test/quoted/{id}\"",
+        None,
+    )]);
+    let values = |kind| {
+        facts
+            .iter()
+            .filter(|fact| fact.fact_kind == kind)
+            .map(|fact| fact.display_value.as_str())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        values(TechnicalFactKind::EndpointPath),
+        BTreeSet::from(["/orders/{id}", "/items", "/jobs/:id", "//host/path", "/quoted/{id}"])
+    );
+    assert_eq!(
+        values(TechnicalFactKind::Url),
+        BTreeSet::from([
+            "https://api.example.test/orders/{id}",
+            "https://api.example.test/quoted/{id}"
+        ])
+    );
+    assert!(block_supports_endpoint_method(
+        StructuredBlockKind::EndpointBlock,
+        "GET https://api.example.test/orders/{id}",
+        "",
+        "/orders/{id}",
+        "GET"
+    ));
+}
+
+#[test]
+fn endpoint_paths_keep_complete_template_parameters() {
+    let row = "Table: Resources | Row 2 | Method: PATCH | Action: Update | Pattern: /jobs/{id}";
+    assert!(block_supports_endpoint_method(
+        StructuredBlockKind::TableRow,
+        "",
+        row,
+        "/jobs/{id}",
+        "PATCH",
+    ));
+    let facts = extract_facts(vec![make_test_block(
+        StructuredBlockKind::EndpointBlock,
+        "/// | GET | `/jobs/:id` | Read |\nPUT /jobs/{id}\nPATCH /jobs/{id\nGET /v{version}/items/{item_id}.json?view=short\nUse /ready. Check `/file.`",
+        None,
+    )]);
+    let paths = facts
+        .iter()
+        .filter(|fact| fact.fact_kind == TechnicalFactKind::EndpointPath)
+        .map(|fact| fact.display_value.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        paths,
+        BTreeSet::from([
+            "/jobs/:id",
+            "/jobs/{id}",
+            "/v{version}/items/{item_id}.json",
+            "/ready",
+            "/file."
+        ])
+    );
+}
+
+#[test]
+fn http_methods_require_a_method_literal_or_a_request_target() {
+    let facts = extract_facts(vec![make_test_block(
+        StructuredBlockKind::EndpointBlock,
+        "/// Get the current state.\n// Only the owner can delete\nYou will get an error at /orders.\nPOST requests create orders.\n/// | patch | `/orders` |\nput /ready",
+        None,
+    )]);
+    let methods = facts
+        .iter()
+        .filter(|fact| fact.fact_kind == TechnicalFactKind::HttpMethod)
+        .map(|fact| fact.display_value.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(methods, BTreeSet::from(["PATCH", "POST", "PUT"]));
+}
+
+#[test]
+fn parameter_names_require_a_whole_key_or_query_pair() {
+    let facts = extract_facts(vec![
+        make_test_block(
+            StructuredBlockKind::ListItem,
+            "- Request format: XML\n- Clients use https://example.test/a?sortKey=asc\n- **FirstApp**: accepts XML\n- `pageSize`: 20\n- pageOffset=0\n* - PAGE_LIMIT: 50\n* - Extra details: none\n- --page-size: 20",
+            None,
+        ),
+        make_test_block(
+            StructuredBlockKind::EndpointBlock,
+            "**Successful request** (`https://example.test/a`):",
+            None,
+        ),
+        make_test_block(StructuredBlockKind::TableRow, "| Request body | Details |", None),
+        make_test_block(StructuredBlockKind::TableRow, "| `sortOrder` | descending |", None),
+    ]);
+    let names = facts
+        .iter()
+        .filter(|fact| fact.fact_kind.as_str() == "parameter_name")
+        .map(|fact| fact.display_value.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["--page-size", "PAGE_LIMIT", "pageOffset", "pageSize", "sortKey", "sortOrder"]
+    );
 }
 
 #[test]
@@ -358,6 +468,31 @@ fn extracts_environment_variables() {
 }
 
 #[test]
+fn environment_conflicts_belong_to_the_assigned_field() {
+    for (kind, prefix, separator) in [
+        (StructuredBlockKind::MetadataBlock, "", ":"),
+        (StructuredBlockKind::CodeBlock, "let ", " ="),
+        (StructuredBlockKind::CodeBlock, "const ", " ="),
+    ] {
+        let text = format!(
+            "{prefix}read_limit{separator} std::env::var(\"READ_LIMIT\")\n{prefix}write_limit{separator} std::env::var(\"WRITE_LIMIT\")\n{prefix}read_limit{separator} std::env::var(\"OTHER_LIMIT\")"
+        );
+        let facts = extract_facts(vec![make_test_block(kind, &text, None)]);
+        let group = |name| {
+            facts
+                .iter()
+                .find(|f| f.fact_kind.as_str() == "environment_variable" && f.display_value == name)
+                .expect("environment lookup")
+                .conflict_group_id
+                .as_deref()
+        };
+        assert!(group("WRITE_LIMIT").is_none());
+        assert!(group("READ_LIMIT").is_some());
+        assert_eq!(group("READ_LIMIT"), group("OTHER_LIMIT"));
+    }
+}
+
+#[test]
 fn environment_context_does_not_promote_bare_uppercase_tokens() {
     let facts = extract_facts(vec![make_test_block(
         StructuredBlockKind::Paragraph,
@@ -456,6 +591,33 @@ fn http_response_grammar_keeps_its_status_code() {
 }
 
 #[test]
+fn block_labels_are_not_protocols_but_distinct_assignments_still_conflict() {
+    let facts = extract_facts(
+        [
+            r#"resource "socket_listener" "tcp" {"#,
+            r#"resource "socket_listener" udp { protocol = "https" }"#,
+            r#"data socket_listener grpc {"#,
+            r#"protocol = "http""#,
+            r#"protocol = "https""#,
+        ]
+        .map(|line| make_test_block(StructuredBlockKind::Paragraph, line, None))
+        .into(),
+    );
+    let protocols = facts
+        .iter()
+        .filter(|fact| fact.fact_kind == super::TechnicalFactKind::Protocol)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        protocols.iter().map(|fact| fact.display_value.as_str()).collect::<Vec<_>>(),
+        ["http", "https", "https"]
+    );
+    let conflicts =
+        protocols.iter().filter_map(|fact| fact.conflict_group_id.as_ref()).collect::<Vec<_>>();
+    assert_eq!(conflicts.len(), 2);
+    assert_eq!(conflicts[0], conflicts[1]);
+}
+
+#[test]
 fn auth_prose_does_not_create_protocol_facts() {
     let facts = extract_facts(vec![make_test_block(
         StructuredBlockKind::EndpointBlock,
@@ -535,6 +697,41 @@ fn extracts_config_keys_from_json() {
         "expected 'max_connections', got: {:?}",
         key_names
     );
+}
+
+#[test]
+fn parsed_keys_are_distinct_fields_not_conflicting_values() {
+    for (language, text) in [
+        ("yaml", "left:\n  enabled: true\nright:\n  enabled: true"),
+        ("json", "{\n\"left\": {\"enabled\": true},\n\"right\": {\"enabled\": true}\n}"),
+        ("toml", "[left]\nenabled = true\n[right]\nenabled = true"),
+    ] {
+        let block = make_test_block(StructuredBlockKind::CodeBlock, text, Some(language));
+        let id = block.block_id;
+        let facts = extract_facts(vec![block]);
+        let keys = facts.iter().filter(|fact| fact.fact_kind.as_str() == "configuration_key");
+        let names = keys
+            .map(|fact| {
+                assert_eq!(fact.support_block_ids, [id]);
+                assert!(fact.conflict_group_id.is_none(), "{language}");
+                fact.display_value.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["enabled", "left", "right"], "{language}");
+    }
+}
+
+#[test]
+fn differing_ports_of_the_same_endpoint_still_conflict() {
+    let facts = extract_facts(vec![make_test_block(
+        StructuredBlockKind::EndpointBlock,
+        "https://example.test:8080/api\nhttps://example.test:8081/api",
+        None,
+    )]);
+    let ports = facts.iter().filter(|fact| fact.fact_kind.as_str() == "port").collect::<Vec<_>>();
+    assert_eq!(ports.len(), 2);
+    assert!(ports[0].conflict_group_id.is_some());
+    assert_eq!(ports[0].conflict_group_id, ports[1].conflict_group_id);
 }
 
 #[test]

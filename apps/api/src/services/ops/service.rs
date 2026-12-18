@@ -147,6 +147,33 @@ pub(crate) struct DocumentKnowledgeSignals<'a> {
     pub typed_fact_count: Option<i32>,
 }
 
+impl DocumentKnowledgeSignals<'_> {
+    pub(crate) fn from_states(
+        mutation: Option<&str>,
+        job: Option<&str>,
+        revision_text_ready: bool,
+        revision_failed: bool,
+        vector: Option<&str>,
+        graph: Option<&str>,
+    ) -> Self {
+        Self {
+            processing_active: matches!(job, Some("queued" | "leased"))
+                || matches!(mutation, Some("accepted" | "running")),
+            hard_failure: revision_failed
+                || job == Some("failed")
+                || mutation == Some("failed")
+                || vector == Some("failed"),
+            canceled_terminal: job == Some("canceled") || mutation == Some("canceled"),
+            revision_text_ready,
+            revision_vector_ready: vector == Some("ready"),
+            revision_graph_ready: graph == Some("ready"),
+            revision_graph_degraded: graph == Some("graph_degraded"),
+            graph_failed: graph == Some("failed"),
+            ..Self::default()
+        }
+    }
+}
+
 /// What the exact current revision can serve right now. One derivation shared by
 /// the document-list row and the per-document/MCP readiness summary, so a
 /// descriptor and a document payload cannot disagree about capability.
@@ -629,65 +656,22 @@ impl OpsService {
         latest_job: Option<&ContentDocumentPipelineJob>,
         operational_revision_failed: bool,
     ) -> DocumentKnowledgeCoverageState {
-        let processing_active = latest_job
-            .as_ref()
-            .is_some_and(|job| matches!(job.queue_state.as_str(), "queued" | "leased"))
-            || latest_mutation.as_ref().is_some_and(|mutation| {
-                matches!(mutation.mutation_state.as_str(), "accepted" | "running")
-            });
-        let hard_failure = operational_revision_failed
-            || latest_job.as_ref().is_some_and(|job| job.queue_state == "failed")
-            || latest_mutation.as_ref().is_some_and(|mutation| mutation.mutation_state == "failed")
-            || effective_readiness_row.as_ref().is_some_and(|revision| {
-                revision.text_state == "failed" || revision.vector_state == "failed"
-            })
-            || prepared_revision
-                .as_ref()
-                .is_some_and(|revision| revision.preparation_state == "failed");
-        let canceled_terminal =
-            latest_job.as_ref().is_some_and(|job| job.queue_state == "canceled")
-                || latest_mutation
-                    .as_ref()
-                    .is_some_and(|mutation| mutation.mutation_state == "canceled");
-        let revision_text_ready = effective_readiness_row
-            .as_ref()
-            .is_some_and(|revision| revision_text_state_is_readable(&revision.text_state));
-        // The caller fences this row to the exact current revision, so its
-        // channel states are the only evidence used for capability. Prepared
-        // metadata is a separate fact and never establishes readability.
-        let revision_vector_ready = effective_readiness_row
-            .as_ref()
-            .is_some_and(|revision| revision.vector_state == "ready");
-        let revision_graph_ready = effective_readiness_row
-            .as_ref()
-            .is_some_and(|revision| revision.graph_state == "ready");
-        let revision_graph_degraded = effective_readiness_row
-            .as_ref()
-            .is_some_and(|revision| revision.graph_state == "graph_degraded");
-        let graph_failed = effective_readiness_row
-            .as_ref()
-            .is_some_and(|revision| revision.graph_state == "failed");
-        let preparation_ready = prepared_revision
-            .as_ref()
-            .is_some_and(|revision| revision.preparation_state == "prepared");
+        let text = effective_readiness_row.map(|revision| revision.text_state.as_str());
+        let preparation = prepared_revision.map(|revision| revision.preparation_state.as_str());
         classify_document_knowledge_signals(DocumentKnowledgeSignals {
-            processing_active,
-            hard_failure,
-            canceled_terminal,
-            revision_text_ready,
-            revision_vector_ready,
-            revision_graph_ready,
-            revision_graph_degraded,
-            preparation_ready,
-            preparation_failed: prepared_revision
-                .as_ref()
-                .is_some_and(|revision| revision.preparation_state == "failed"),
-            graph_failed,
-            observed_preparation_state: prepared_revision
-                .as_ref()
-                .map(|revision| revision.preparation_state.as_str()),
+            preparation_ready: preparation == Some("prepared"),
+            preparation_failed: preparation == Some("failed"),
+            observed_preparation_state: preparation,
             block_count: prepared_revision.as_ref().map(|revision| revision.block_count),
             typed_fact_count: prepared_revision.as_ref().map(|revision| revision.typed_fact_count),
+            ..DocumentKnowledgeSignals::from_states(
+                latest_mutation.map(|mutation| mutation.mutation_state.as_str()),
+                latest_job.map(|job| job.queue_state.as_str()),
+                text.is_some_and(revision_text_state_is_readable),
+                operational_revision_failed || text == Some("failed"),
+                effective_readiness_row.map(|revision| revision.vector_state.as_str()),
+                effective_readiness_row.map(|revision| revision.graph_state.as_str()),
+            )
         })
     }
 
@@ -759,7 +743,7 @@ impl OpsService {
 /// for vector-inventory drift; it stays off the query-turn hot path.
 pub struct LibraryCoverageFast {
     /// Authoritative per-library metrics row produced by
-    /// `aggregate_library_document_metrics`. Replaces the retired
+    /// `load_library_dashboard_snapshot`. Replaces the retired
     /// `LibraryDocumentReadinessAggregate` — every downstream consumer
     /// reads from this single source so `/ops/libraries/{id}` and
     /// `/ops/libraries/{id}/dashboard` can never disagree on the

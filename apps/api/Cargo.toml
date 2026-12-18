@@ -7,6 +7,10 @@ license = "MIT"
 build = "build.rs"
 publish = false
 
+[build-dependencies]
+hex = "0.4"
+sha2 = "0.11.3"
+
 [features]
 default = []
 heap-profile = ["dep:dhat"]
@@ -124,6 +128,7 @@ png = "0.18.1"
 scraper = "0.29.0"
 encoding_rs = "0.8.44"
 unicode-normalization = "0.1"
+unicode-segmentation = "1.14"
 url = "2"
 ironrag-contracts = { path = "../../crates/contracts" }
 clap = { version = "4", features = ["derive"] }

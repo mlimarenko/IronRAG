@@ -171,6 +171,40 @@ fn verify_answer_does_not_support_positive_number_from_negative_evidence() {
 }
 
 #[test]
+fn parameter_expansion_defaults_keep_the_value_sign_separate_from_the_operator() {
+    let field = "services.worker.environment.LISTEN_PORT=${WORKER_PORT:-8801}";
+    for (answer, source) in [
+        ("`LISTEN_PORT` uses `WORKER_PORT`, default `8801`.", field),
+        ("The default is 8801.", field),
+        ("`services.worker.environment.LISTEN_PORT=${WORKER_PORT:-8801}`", field),
+        ("`-8801`", "delta=${DELTA:--8801}"),
+        ("`+8801`", "delta=${DELTA:-+8801}"),
+    ] {
+        let result = verify_exact_port_answer(answer, source);
+        assert!(
+            result.unsupported_literals.is_empty(),
+            "{answer}: {:?}",
+            result.unsupported_literals
+        );
+    }
+    for (answer, source) in [
+        ("`-8801`", field),
+        ("The default is -8801.", field),
+        ("`8801`", "delta=${DELTA:--8801}"),
+        ("`8801`", "delta=${DELTA:-+8801}"),
+        ("`8801`", "delta=${DELTA:-8801.5}"),
+        ("`8801`", "delta=${DELTA:-8801ms}"),
+        ("`8801`", "delta=${DELTA:-8801"),
+        ("`8801`", "delta=${2BAD:-8801}"),
+        ("`8801`", "delta=$${ESCAPED:-8801}"),
+        ("`8801`", "delta:-8801"),
+    ] {
+        let result = verify_exact_port_answer(answer, source);
+        assert!(!result.unsupported_literals.is_empty(), "{answer} from {source}");
+    }
+}
+
+#[test]
 fn verify_answer_accepts_supported_unformatted_exact_numeric_claim() {
     let verification = verify_exact_port_answer(
         "The service listens on port 8080.",

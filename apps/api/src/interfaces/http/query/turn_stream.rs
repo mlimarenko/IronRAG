@@ -190,8 +190,22 @@ pub(super) async fn create_session_turn_event_stream(
                     )
                     .await
                     {
-                        Ok(()) => AssistantTurnStreamEvent::Completed {
-                            detail: Box::new(map_ui_turn_execution_response(outcome)),
+                        Ok(()) => match ensure_live_query_admitted_search_visible(
+                            &auth_for_task,
+                            &state_for_task,
+                            outcome.execution.id,
+                            outcome.execution.workspace_id,
+                            outcome.execution.library_id,
+                        )
+                        .await
+                        {
+                            Ok(()) => AssistantTurnStreamEvent::Completed {
+                                detail: Box::new(map_ui_turn_execution_response(outcome)),
+                            },
+                            Err(error) => AssistantTurnStreamEvent::Failed {
+                                code: error.kind(),
+                                message: error.to_string(),
+                            },
                         },
                         Err(error) => AssistantTurnStreamEvent::Failed {
                             code: error.kind(),

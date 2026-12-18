@@ -128,6 +128,12 @@ pub fn build_text_layout(pages: &[RawExtractionPage]) -> ExtractionTextLayout {
             let mut signals = infer_line_signals(line);
             if in_code_fence || indented_code || code_fence {
                 signals.retain(|signal| *signal != ExtractionLineSignal::TableRow);
+                if in_code_fence
+                    && !code_fence
+                    && !signals.contains(&ExtractionLineSignal::CodeLine)
+                {
+                    signals.push(ExtractionLineSignal::CodeLine);
+                }
             } else {
                 in_canonical_table |= is_canonical_table_start(line);
                 if in_canonical_table && !signals.contains(&ExtractionLineSignal::TableRow) {
@@ -252,16 +258,19 @@ pub fn infer_line_signals(line: &str) -> Vec<ExtractionLineSignal> {
 }
 
 fn is_heading_line(line: &str) -> bool {
-    if is_table_row_line(line) {
+    if is_table_row_line(line) || is_bracket_attribute(line) || slash_comment_body(line).is_some() {
         return false;
     }
     if line.starts_with('#') {
         return true;
     }
+    // Punctuation-only code lines such as ");" or "}" carry no heading text.
+    let has_letter = line.chars().any(|ch| ch.is_alphabetic());
     let word_count = line.split_whitespace().count();
     word_count > 0
         && word_count <= 12
         && !line.ends_with('.')
+        && has_letter
         && line
             .chars()
             .all(|ch| !ch.is_alphabetic() || ch.is_uppercase() || ch.is_numeric() || ch == ' ')
@@ -284,6 +293,8 @@ fn is_code_fence_line(line: &str) -> bool {
 fn is_code_content_line(original: &str, trimmed: &str) -> bool {
     original.starts_with("    ")
         || original.starts_with('\t')
+        || is_bracket_attribute(trimmed)
+        || slash_comment_body(trimmed).is_some()
         || trimmed.contains(" = ")
         || trimmed.contains(" => ")
         || trimmed.contains("::")
@@ -314,13 +325,45 @@ fn is_markdown_table_line(line: &str) -> bool {
     !parse_markdown_table_row(trimmed).is_empty()
 }
 
+pub(crate) fn is_bracket_attribute(line: &str) -> bool {
+    (line.starts_with("#[") || line.starts_with("#![")) && line.ends_with(']')
+}
+
+pub(crate) fn slash_comment_body(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let tail = line.strip_prefix("//")?;
+    if tail.split_whitespace().next().is_some_and(|token| {
+        !tail.starts_with(char::is_whitespace)
+            && !token.starts_with(['/', '!'])
+            && token.contains('/')
+    }) {
+        return None;
+    }
+    Some(tail.strip_prefix('!').unwrap_or_else(|| tail.trim_start_matches('/')).trim_start())
+}
+
+pub(crate) fn address_tokens(line: &str) -> impl Iterator<Item = &str> {
+    let mut after_method = false;
+    slash_comment_body(line).unwrap_or(line).split_whitespace().filter(move |token| {
+        let literal = technical_facts::trim_address_literal(token);
+        let is_target = after_method && literal == "//";
+        after_method = technical_facts::HTTP_METHODS.contains(&literal);
+        is_target || slash_comment_body(literal).is_none()
+    })
+}
+
 fn is_endpoint_candidate_line(line: &str) -> bool {
-    const METHODS: [&str; 8] =
-        ["GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "HEAD ", "OPTIONS ", "CONNECT "];
-    METHODS.iter().any(|prefix| line.starts_with(prefix))
+    if slash_comment_body(line).is_some() {
+        return address_tokens(line).any(|token| {
+            let token = technical_facts::trim_address_literal(token);
+            token.starts_with('/') || token.starts_with("http://") || token.starts_with("https://")
+        });
+    }
+    line.split_once(char::is_whitespace)
+        .is_some_and(|(verb, _)| technical_facts::HTTP_METHODS.contains(&verb))
         || line.contains("http://")
         || line.contains("https://")
-        || (line.starts_with('/') && line.contains('/'))
+        || line.starts_with('/')
 }
 
 fn is_metadata_candidate_line(line: &str) -> bool {
@@ -357,6 +400,33 @@ mod tests {
         assert_eq!((hints.lines[0].start_offset, hints.lines[0].end_offset), (Some(0), Some(2)));
         assert_eq!(hints.lines[1].text, "cd");
         assert_eq!((hints.lines[1].start_offset, hints.lines[1].end_offset), (Some(3), Some(5)));
+    }
+
+    #[test]
+    fn slash_comments_require_an_address_to_signal_an_endpoint() {
+        let endpoint =
+            |line| infer_line_signals(line).contains(&ExtractionLineSignal::EndpointCandidate);
+        for line in [
+            "//",
+            "///",
+            "//comment",
+            "//!docs",
+            "/// Describe the action.",
+            "    // input/output",
+            "//! Overview",
+        ] {
+            assert!(!endpoint(line), "{line}");
+        }
+        for line in [
+            "/",
+            "/health",
+            "//host/path",
+            "// GET /ready",
+            "/// | GET | `/status` |",
+            "// https://example.test",
+        ] {
+            assert!(endpoint(line), "{line}");
+        }
     }
 
     #[test]

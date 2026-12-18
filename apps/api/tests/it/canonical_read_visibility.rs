@@ -240,7 +240,10 @@ async fn changing_publication_owner_discards_the_previous_revision_summary() -> 
 
 async fn cached_execution(
     fixture: &ContentLifecycleFixture,
-    revision_id: Uuid,
+    ranked_revision: Option<Uuid>,
+    report: Option<
+        &ironrag_contracts::assistant::semantic_verification::SemanticVerificationReport,
+    >,
 ) -> Result<(Uuid, Uuid, Uuid)> {
     use ironrag_backend::infra::{
         knowledge_rows::KnowledgeContextBundleRow,
@@ -322,6 +325,10 @@ async fn cached_execution(
     )
     .await?;
     let now = chrono::Utc::now();
+    let mut candidate_summary = serde_json::json!({"answerDisposition":"factual_ready"});
+    if let Some(report) = report {
+        candidate_summary["semanticVerification"] = serde_json::to_value(report)?;
+    }
     fixture
         .state
         .context_store
@@ -338,12 +345,15 @@ async fn cached_execution(
             verification_state: "verified".to_owned(),
             verification_warnings: serde_json::json!([]),
             freshness_snapshot: serde_json::json!({}),
-            candidate_summary: serde_json::json!({"answerDisposition":"factual_ready"}),
+            candidate_summary,
             assembly_diagnostics: serde_json::json!({}),
             created_at: now,
             updated_at: now,
         })
         .await?;
+    let Some(revision_id) = ranked_revision else {
+        return Ok((execution_id, conversation.id, bundle_id));
+    };
     let chunk_id: Uuid =
         sqlx::query_scalar("select chunk_id from knowledge_chunk where revision_id=$1 limit 1")
             .bind(revision_id)
@@ -387,7 +397,7 @@ async fn sourced_semantic_report_without_response_is_denied_after_source_withdra
         let auth = auth(&fixture).await?;
         let mut executions = Vec::new();
         for disposition in ["safe_fallback", "non_terminal"] {
-            let (execution_id, _, _) = cached_execution(&fixture, revision_id).await?;
+            let (execution_id, _, _) = cached_execution(&fixture, Some(revision_id), None).await?;
             query_repository::update_execution(pg, execution_id, &query_repository::UpdateQueryExecution {
                 request_turn_id: None, response_turn_id: None,
             }).await?;
@@ -406,16 +416,7 @@ async fn sourced_semantic_report_without_response_is_denied_after_source_withdra
             assert!(serde_json::to_string(&initial.semantic_verification)?.contains("restricted A bytes"));
             executions.push(execution_id);
         }
-        let replacement = request(&fixture, "semantic-c", b"public C bytes").await?;
-        admission_repository::admit_visibility_intent_with_failpoint(pg, &VisibilityAdmissionRequest {
-            workspace_id: fixture.workspace_id, library_id: fixture.library_id, document_id: a.document.id,
-            requested_by_principal_id: None, request_surface: "rest".to_owned(),
-            intent: CreateVisibilityIntentRequest {
-                idempotency_key: "semantic-withdraw-a".to_owned(), source_identity: "canonical-read-source".to_owned(),
-                materialization_token: None,
-                replacement: replacement.revision.as_ref().context("replacement")?.replacement.clone(),
-            },
-        }, None).await?;
+        withdraw_semantic_source(&fixture, a.document.id).await?;
         for execution_id in executions {
             let denied = ironrag_backend::interfaces::http::query::get_execution(
                 auth.clone(), State(fixture.state.clone()), Path(execution_id),
@@ -444,6 +445,206 @@ async fn sourced_semantic_report_without_response_is_denied_after_source_withdra
         }
         Ok(())
     }).await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[cfg(feature = "test-support")]
+async fn withdraw_semantic_source(
+    fixture: &ContentLifecycleFixture,
+    document_id: Uuid,
+) -> Result<()> {
+    let replacement = request(fixture, "semantic-c", b"public C bytes").await?;
+    admission_repository::admit_visibility_intent_with_failpoint(
+        &fixture.state.persistence.postgres,
+        &VisibilityAdmissionRequest {
+            workspace_id: fixture.workspace_id,
+            library_id: fixture.library_id,
+            document_id,
+            requested_by_principal_id: None,
+            request_surface: "rest".to_owned(),
+            intent: CreateVisibilityIntentRequest {
+                idempotency_key: "semantic-withdraw-a".to_owned(),
+                source_identity: "canonical-read-source".to_owned(),
+                materialization_token: None,
+                replacement: replacement.revision.context("replacement")?.replacement,
+            },
+        },
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+#[ignore = "requires isolated postgres and redis services"]
+async fn cited_chunk_outside_retrieval_requires_its_own_current_revision() -> Result<()> {
+    use ironrag_backend::interfaces::http::knowledge::{
+        KnowledgeListPageQuery,
+        library::{get_context_bundle, list_context_bundles},
+    };
+    use ironrag_backend::interfaces::http::query::get_execution;
+    use ironrag_contracts::assistant::semantic_verification::{
+        SemanticAssessment, SemanticByteSpan, SemanticClaimSupport, SemanticCompleteness,
+        SemanticEvidenceLink, SemanticResponseClassification, SemanticUnitVerdict,
+        SemanticVerificationOutcome,
+    };
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = Box::pin(async {
+        let pg = &fixture.state.persistence.postgres;
+        let a = published_summary_a(&fixture).await?;
+        let b = admission_repository::admit_content_with_failpoint(
+            pg,
+            &request(&fixture, "ranked-b", b"ranked B").await?,
+            None,
+        )
+        .await?
+        .into_bundle();
+        let ranked = publish(&fixture, &b, "ranked B").await?;
+        let chunk_id: Uuid =
+            sqlx::query_scalar("select chunk_id from knowledge_chunk where document_id=$1")
+                .bind(a.document.id)
+                .fetch_one(pg)
+                .await?;
+        let chunk = fixture
+            .state
+            .document_store
+            .list_chunks_by_ids(&[chunk_id])
+            .await?
+            .pop()
+            .context("source A")?;
+        let mut report =
+            fixture.state.application_services.query.semantic_failure_report_for_test(
+                "read cached source",
+                "restricted A cached answer",
+                Some(&chunk),
+            )?;
+        report.visible_answer_sha256 = Some(report.checked_answer_sha256.clone());
+        report.outcome = SemanticVerificationOutcome::Completed {
+            assessment: SemanticAssessment {
+                claim_support: SemanticClaimSupport::Supported,
+                completeness: SemanticCompleteness::Complete,
+                response_classification: SemanticResponseClassification::FactualAnswer,
+                missing_caveats: vec![],
+                units: vec![SemanticUnitVerdict {
+                    unit_id: report.answer_units[0].unit_id.clone(),
+                    support: SemanticClaimSupport::Supported,
+                    asserts_document_absence: false,
+                    evidence: vec![SemanticEvidenceLink {
+                        source_id: report.sources[0].source_id.clone(),
+                        span: SemanticByteSpan { start: 0, end: chunk.content_text.len() },
+                        quote: chunk.content_text.clone(),
+                    }],
+                    word_count_claims: vec![],
+                    word_document_count_claims: vec![],
+                }],
+            },
+        };
+        let (execution_id, _, bundle_id) =
+            cached_execution(&fixture, Some(ranked), Some(&report)).await?;
+        let auth = auth(&fixture).await?;
+        let detail =
+            get_execution(auth.clone(), State(fixture.state.clone()), Path(execution_id)).await?.0;
+        assert_eq!(detail.chunk_references.len(), 2);
+        let reference = detail
+            .chunk_references
+            .iter()
+            .find(|r| r.chunk_id == chunk_id)
+            .context("missing unranked citation")?;
+        assert_eq!((reference.rank, reference.score), (None, None));
+        assert_eq!(reference.document_id, Some(a.document.id));
+        assert_eq!(reference.revision_id, Some(chunk.revision_id));
+        assert_eq!(reference.excerpt.as_deref(), Some("restricted A bytes"));
+        let access = reference.source_access.as_ref().context("missing original for A")?;
+        assert_eq!(access.kind, "stored_document");
+        assert_eq!(
+            access.href,
+            format!(
+                "/v1/content/documents/{}/source?revisionId={}",
+                a.document.id, chunk.revision_id
+            )
+        );
+        let response = Box::pin(download_document_source(
+            auth.clone(),
+            State(fixture.state.clone()),
+            Path(reference.document_id.context("missing document")?),
+            Query(SourceDownloadQuery { revision_id: reference.revision_id, representation: None }),
+        ))
+        .await?;
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024).await?.as_ref(),
+            b"restricted A bytes"
+        );
+        let original = detail
+            .chunk_references
+            .iter()
+            .find(|r| r.revision_id == Some(ranked))
+            .context("ranked reference B")?;
+        assert_eq!((original.rank, original.score), (Some(1), Some(1.0)));
+        assert_eq!(
+            original.source_access.as_ref().context("missing original for B")?.href,
+            format!("/v1/content/documents/{}/source?revisionId={ranked}", b.document.id)
+        );
+        let (only_id, _, _) = cached_execution(&fixture, None, Some(&report)).await?;
+        let only =
+            get_execution(auth.clone(), State(fixture.state.clone()), Path(only_id)).await?.0;
+        assert_eq!(only.chunk_references.len(), 1);
+        assert_eq!(only.chunk_references[0].chunk_id, chunk_id);
+        assert_eq!(only.chunk_references[0].rank, None);
+        let store = &fixture.state.context_store;
+        let mut stored =
+            store.get_bundle_by_query_execution(execution_id).await?.context("missing bundle")?;
+        stored.verification_warnings = serde_json::json!([{
+            "code": "unsupported_literal",
+            "message": "Literal `restricted A` is not grounded in selected evidence."
+        }]);
+        stored.assembly_diagnostics["verificationWarnings"] = stored.verification_warnings.clone();
+        store.upsert_bundle(&stored).await?;
+        withdraw_semantic_source(&fixture, a.document.id).await?;
+        let withdrawn =
+            get_execution(auth.clone(), State(fixture.state.clone()), Path(execution_id)).await;
+        assert_eq!(
+            withdrawn
+                .expect_err("the ranked source alone cannot authorize A")
+                .into_response()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let bundle =
+            get_context_bundle(auth.clone(), State(fixture.state.clone()), Path(bundle_id)).await?;
+        let list = list_context_bundles(
+            auth,
+            State(fixture.state.clone()),
+            Path(fixture.library_id),
+            Query(KnowledgeListPageQuery { cursor: None, limit: None }),
+        )
+        .await?;
+        let detail = serde_json::to_value(bundle.0)?;
+        let page = serde_json::to_value(list.0)?;
+        let items = page["items"].as_array().context("missing bundle list")?;
+        assert_eq!(items.len(), 2);
+        for row in items.iter().chain([&detail["bundle"]]) {
+            let summary = &row["candidate_summary"];
+            assert_eq!(summary["answerDisposition"], "factual_ready");
+            assert!(summary.get("semanticVerification").is_none());
+            assert!(row["assembly_diagnostics"].get("verificationWarnings").is_none());
+            if row["bundle_id"] == bundle_id.to_string() {
+                assert_eq!(
+                    row["verification_warnings"],
+                    serde_json::json!([{"code": "unsupported_literal"}])
+                );
+            }
+            assert!(!row.to_string().contains("restricted A"));
+        }
+        let original =
+            store.get_bundle_by_query_execution(execution_id).await?.context("lost bundle")?;
+        assert_eq!(original.candidate_summary, stored.candidate_summary);
+        assert_eq!(original.verification_warnings, stored.verification_warnings);
+        assert_eq!(original.assembly_diagnostics, stored.assembly_diagnostics);
+        Ok(())
+    })
+    .await;
     fixture.cleanup().await?;
     result
 }
@@ -967,7 +1168,8 @@ async fn native_document_read_preserves_canonical_offsets_for_semantic_preparati
         .await?
         .into_bundle();
         let revision_id = publish(&fixture, &a, canonical).await?;
-        let (execution_id, _, bundle_id) = cached_execution(&fixture, revision_id).await?;
+        let (execution_id, _, bundle_id) =
+            cached_execution(&fixture, Some(revision_id), None).await?;
         let auth = auth(&fixture).await?;
         let response = mcp_read(&fixture, &auth, a.document.id, None).await?;
         let native =
@@ -1431,7 +1633,8 @@ async fn canonical_cache_revalidates_all_sources_after_deterministic_intent_barr
         .await?
         .into_bundle();
         let a_id = publish(&fixture, &a, "restricted A bytes").await?;
-        let (execution_id, conversation_id, _bundle_id) = cached_execution(&fixture, a_id).await?;
+        let (execution_id, conversation_id, _bundle_id) =
+            cached_execution(&fixture, Some(a_id), None).await?;
         let auth = auth(&fixture).await?;
         assert!(
             ironrag_backend::interfaces::http::query::get_execution(

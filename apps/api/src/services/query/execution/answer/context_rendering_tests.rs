@@ -1,5 +1,151 @@
 use super::test_support::*;
 use super::*;
+use crate::domains::query_ir::{EntityMention, LiteralSpan};
+
+fn code_chunks(label: &str) -> impl Fn(i32, &str) -> RuntimeMatchedChunk + '_ {
+    let document = Uuid::now_v7();
+    let revision = Uuid::now_v7();
+    move |index, text| {
+        let mut chunk = evidence_chunk(index, Some("code_block"), text);
+        chunk.document_id = document;
+        chunk.revision_id = revision;
+        chunk.document_label = label.into();
+        chunk
+    }
+}
+
+#[test]
+fn named_member_keeps_its_inputs_and_results_instead_of_sibling_returns() {
+    let mut ir = QueryIR::test_with_act_scope(QueryAct::Describe, QueryScope::SingleDocument);
+    ir.target_entities = vec![
+        EntityMention { label: "orders resolver".into(), role: EntityRole::Subject },
+        EntityMention { label: "offset".into(), role: EntityRole::Object },
+        EntityMention { label: "hasMore".into(), role: EntityRole::Object },
+        EntityMention { label: "hasPrior".into(), role: EntityRole::Object },
+    ];
+    ir.literal_constraints = vec![
+        LiteralSpan { text: "api.ts".into(), kind: LiteralKind::Path },
+        LiteralSpan { text: "hasMore".into(), kind: LiteralKind::Identifier },
+        LiteralSpan { text: "hasPrior".into(), kind: LiteralKind::Identifier },
+    ];
+    let code = code_chunks("api.ts");
+    let chunks = [
+        code(
+            9,
+            "return { hasMore: page.hasMore, hasPrior: page.hasPrior, offset: page.offset };\n},",
+        ),
+        code(
+            2,
+            "users: async () => {\nreturn { hasMore: user.hasMore, hasPrior: user.hasPrior, offset: user.offset };\n},",
+        ),
+        code(
+            5,
+            "orders: async (page: number) => {\nconst offset = page * 10;\nconst total = await count();",
+        ),
+        code(6, "return { hasMore: offset + 10 < total, hasPrior: offset > 0 };\n},"),
+    ];
+    let render = |chunks: &[_]| {
+        render_primary_chunk_section(
+            "In api.ts how does the orders resolver compute offset, hasMore and hasPrior?",
+            &ir,
+            chunks,
+            false,
+        )
+    };
+    let section = render(&chunks);
+    assert!(
+        section.contains("offset = page * 10") && section.contains("offset + 10 < total"),
+        "{section}"
+    );
+    assert_eq!(section.matches("[EVIDENCE_CHUNK ").count(), 2);
+    let mut unrelated = chunks;
+    unrelated[3].revision_id = Uuid::now_v7();
+    assert!(!render(&unrelated).contains("offset = page * 10"));
+    unrelated[3] = code(6, "return {};\n},\nitems: () => ({hasMore: false, hasPrior: false}),");
+    assert!(!render(&unrelated).contains("offset = page * 10"));
+}
+
+#[test]
+fn named_function_needs_a_matching_continuation_not_just_an_adjacent_chunk() {
+    let mut ir = QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.target_entities = vec![
+        EntityMention { label: "loadBatch".into(), role: EntityRole::Subject },
+        EntityMention { label: "retry delay".into(), role: EntityRole::Object },
+    ];
+    ir.literal_constraints = vec![
+        LiteralSpan { text: "client.txt".into(), kind: LiteralKind::Path },
+        LiteralSpan { text: "loadBatch".into(), kind: LiteralKind::Identifier },
+    ];
+    let code = code_chunks("client.txt");
+    let mut chunks = [
+        code(9, "const result = loadBatch();"),
+        code(2, "function loadBatch<T>() {\nconst retry = 2;"),
+        code(3, "const wait = 100 * retry;"),
+        code(4, "return wait;\n}"),
+    ];
+    let render = |chunks: &[_]| {
+        render_primary_chunk_section(
+            "In client.txt what is the retry delay for loadBatch?",
+            &ir,
+            chunks,
+            false,
+        )
+    };
+    let section = render(&chunks);
+    assert!(section.contains("function loadBatch") && section.contains("100 * retry"));
+    assert!(!section.contains("const result") && !section.contains("return wait;"));
+    chunks[2] = code(3, "const wait = 500;");
+    assert!(render(&chunks).contains("const result"));
+}
+
+#[test]
+fn code_lookup_keeps_the_admitted_continuation_of_a_split_definition() {
+    let mut ir = QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.target_entities =
+        vec![EntityMention { label: "build_report".into(), role: EntityRole::Subject }];
+    ir.literal_constraints =
+        vec![LiteralSpan { text: "build_report".into(), kind: LiteralKind::Identifier }];
+    let code = code_chunks("report.py");
+    let anchor = code(
+        5,
+        "async def build_report(\n\nsource: str,\n\nseparator: str = \")\",\n\n) -> dict:\n\n\"\"\"Collect report fields.",
+    );
+    let call = code(12, "value = await build_report(\n\nsource,\n\n)");
+    let mut other = code(6, "return unrelated_revision");
+    other.revision_id = Uuid::now_v7();
+    let mut chunks =
+        vec![call, anchor.clone(), other, code(13, "after_call()"), code(7, "after_gap()")];
+    let render = |chunks: &[_]| {
+        render_primary_chunk_section("Which fields does build_report return?", &ir, chunks, false)
+    };
+    let before = render(&chunks);
+    assert!(before.contains("async def build_report"));
+    assert!(!before.contains("unrelated_revision") && !before.contains("after_gap"));
+    chunks.push(code(6, "\"\"\"\n\nreturn {\"count\": count, \"elapsed\": elapsed}"));
+    let section = render(&chunks);
+    assert!(section.contains("async def build_report"));
+    assert!(section.contains("\"count\": count") && section.contains("\"elapsed\": elapsed"));
+    assert!(!section.contains("unrelated_revision") && !section.contains("after_call"));
+    assert_eq!(section.matches("[EVIDENCE_CHUNK ").count(), 2);
+    let mut named = ir.clone();
+    named
+        .literal_constraints
+        .push(LiteralSpan { text: "report.py".into(), kind: LiteralKind::Path });
+    let named_section = render_primary_chunk_section(
+        "In report.py which fields does build_report return?",
+        &named,
+        &chunks,
+        false,
+    );
+    assert!(named_section.contains("\"elapsed\": elapsed"));
+    assert!(!named_section.contains("value = await build_report"));
+
+    chunks[1].source_text.push_str("\"\"\"\n\nreturn {}");
+    chunks[1].excerpt = chunks[1].source_text.clone();
+    let complete = render(&chunks);
+    assert!(complete.contains("value = await build_report"));
+    assert!(!complete.contains("\"elapsed\": elapsed"));
+}
 
 #[test]
 fn render_primary_chunk_section_surfaces_setup_install_anchor_in_full() {
@@ -241,46 +387,6 @@ fn render_primary_chunk_section_keeps_late_salient_source_lines_in_plain_chunks(
 }
 
 #[test]
-fn deterministic_answer_keeps_salient_source_lines_out_of_visible_answer() {
-    let mut chunk = evidence_chunk(
-        1,
-        Some("paragraph"),
-        "2026-02-03: Theta marker changed from state K to state L.",
-    );
-    chunk.document_label = "Sample Subject notes".to_string();
-    chunk.score = Some(1.0);
-    let mut query_ir = configure_how_focus_ir("Sample Subject");
-    query_ir.act = QueryAct::Describe;
-
-    let answer = augment_deterministic_grounded_answer_with_evidence(
-        "Sample Subject has recent recorded changes.".to_string(),
-        "describe recent entries for Sample Subject",
-        &query_ir,
-        &[chunk],
-    );
-
-    assert!(!answer.contains("Theta marker changed from state K to state L"), "{answer}");
-}
-
-#[test]
-fn deterministic_answer_keeps_focus_only_source_lines_out_of_visible_answer() {
-    let mut chunk = evidence_chunk(1, Some("paragraph"), "Theta marker reached stable status");
-    chunk.document_label = "Sample Subject notes".to_string();
-    chunk.score = Some(1.0);
-    let mut query_ir = configure_how_focus_ir("Sample Subject");
-    query_ir.act = QueryAct::Describe;
-
-    let answer = augment_deterministic_grounded_answer_with_evidence(
-        "Sample Subject has notes.".to_string(),
-        "describe Theta marker",
-        &query_ir,
-        &[chunk],
-    );
-
-    assert!(!answer.contains("Theta marker reached stable status"), "{answer}");
-}
-
-#[test]
 fn configure_answers_keep_more_than_two_source_context_rows_per_document() {
     let document_id = Uuid::now_v7();
     let revision_id = Uuid::now_v7();
@@ -336,6 +442,26 @@ fn structured_source_unit_evidence_uses_extended_context() {
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains("scope=source_unit"));
     assert!(lines[0].contains(late_marker));
+}
+
+#[test]
+fn both_answer_contexts_keep_adjacent_entries_when_the_whole_chunk_fits() {
+    use crate::services::query::execution::context::assemble_bounded_context;
+
+    let entries = "Color matching – suggest the nearest shade\nPattern recognition";
+    let text = format!("Source: https://example.org/catalog\n\n{entries}\n\nNotes: see appendix");
+    let mut chunk = evidence_chunk(2, Some("paragraph"), &text);
+    chunk.score_kind = RuntimeChunkScoreKind::SourceContext;
+    chunk.excerpt = "Color matching".into();
+    let chunks = [chunk];
+    let initial = assemble_bounded_context(&[], &[], &chunks, 4_000);
+    let primary = render_primary_chunk_section(
+        "What comes after color matching?",
+        &QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument),
+        &chunks,
+        false,
+    );
+    assert!(initial.contains(&text) && primary.contains(&text), "{initial}\n{primary}");
 }
 
 #[test]

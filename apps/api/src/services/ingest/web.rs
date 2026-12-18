@@ -31,17 +31,12 @@ use crate::{
     },
     infra::repositories::{
         admission_repository::{self, AdmissionError, WebRunAdmissionRequest},
-        ingest_repository::{
-            self, UpdateWebIngestRun, WebDiscoveredPageRow, WebIngestRunRow, WebRunCountsRow,
-        },
+        content_mutation_repository::SourceWrite,
+        ingest_repository::{self, WebDiscoveredPageRow, WebIngestRunRow, WebRunCountsRow},
     },
     interfaces::http::router_support::ApiError,
     services::{
-        content::service::{
-            MaterializeWebCaptureCommand, PersistedRevisionSourceGuard, UpdateMutationCommand,
-        },
-        content::storage::ContentStorageService,
-        ops::service::UpdateAsyncOperationCommand,
+        content::service::PersistedRevisionSourceGuard, content::storage::ContentStorageService,
     },
     shared::{
         database::{DatabaseErrorClass, classify_error},
@@ -52,8 +47,8 @@ use crate::{
         web::{
             ingest::{
                 WebCandidateState, WebClassificationReason, WebIngestMode, WebIngestPattern,
-                WebIngestUrlFilter, WebRunFailureCode, WebRunState, derive_terminal_run_state,
-                now_if_terminal, validate_web_boundary_seed_host, validate_web_ingest_url_filter,
+                WebIngestUrlFilter, WebRunFailureCode, WebRunState,
+                validate_web_boundary_seed_host, validate_web_ingest_url_filter,
                 validate_web_run_settings,
             },
             url_identity::{HostClassification, normalize_seed_url},
@@ -62,6 +57,22 @@ use crate::{
 };
 
 const MAX_WEB_FETCH_BODY_BYTES: u64 = 50 * 1024 * 1024;
+
+#[cfg(feature = "test-support")]
+tokio::task_local! {
+    #[doc(hidden)]
+    pub static LOST_WEB_CAPTURE_ACK: std::sync::Arc<std::sync::OnceLock<Uuid>>;
+}
+
+async fn load_web_discovered_page(
+    state: &AppState,
+    candidate_id: Uuid,
+) -> Result<WebDiscoveredPageRow, ApiError> {
+    ingest_repository::get_web_discovered_page_by_id(&state.persistence.postgres, candidate_id)
+        .await
+        .map_err(|e| ApiError::internal_with_log(e, "load web page"))?
+        .ok_or_else(|| ApiError::resource_not_found("web_discovered_page", candidate_id))
+}
 
 fn map_web_admission_error(error: AdmissionError) -> ApiError {
     match error {
@@ -138,73 +149,6 @@ enum WebFetchPolicy {
     PublicOnly,
     #[cfg(feature = "test-support")]
     LoopbackTestOnly,
-}
-
-/// Result of `materialize_snapshot_resource`. Mirrors
-/// `MaterializedWebCapture` — a fetched page can either be `Ingested`
-/// (fresh content, normal pipeline) or collapsed under
-/// `DuplicateContent` (body already present in the library under some
-/// other URL variant, no new `content_document` created). Both variants are
-/// linked through their exact mutation item before terminal page settlement.
-#[derive(Debug, Clone)]
-enum MaterializedWebPage {
-    Ingested {
-        final_url: String,
-        content_type: String,
-        document_id: Uuid,
-        revision_id: Uuid,
-        mutation_item_id: Uuid,
-        _job_id: Uuid,
-    },
-    DuplicateContent {
-        final_url: String,
-        content_type: String,
-        existing_document_id: Uuid,
-        mutation_item_id: Uuid,
-    },
-}
-
-impl MaterializedWebPage {
-    fn final_url(&self) -> &str {
-        match self {
-            Self::Ingested { final_url, .. } | Self::DuplicateContent { final_url, .. } => {
-                final_url
-            }
-        }
-    }
-
-    fn content_type(&self) -> &str {
-        match self {
-            Self::Ingested { content_type, .. } | Self::DuplicateContent { content_type, .. } => {
-                content_type
-            }
-        }
-    }
-
-    const fn document_id(&self) -> Uuid {
-        match self {
-            Self::Ingested { document_id, .. } => *document_id,
-            Self::DuplicateContent { existing_document_id, .. } => *existing_document_id,
-        }
-    }
-
-    const fn revision_id(&self) -> Option<Uuid> {
-        match self {
-            Self::Ingested { revision_id, .. } => Some(*revision_id),
-            Self::DuplicateContent { .. } => None,
-        }
-    }
-
-    const fn mutation_item_id(&self) -> Uuid {
-        match self {
-            Self::Ingested { mutation_item_id, .. }
-            | Self::DuplicateContent { mutation_item_id, .. } => *mutation_item_id,
-        }
-    }
-
-    const fn is_duplicate(&self) -> bool {
-        matches!(self, Self::DuplicateContent { .. })
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -298,29 +242,12 @@ impl WebIngestService {
         recursive::discover_recursive_scope(self, state, run, seed_candidate).await
     }
 
-    async fn queue_recursive_page_jobs(
-        &self,
-        state: &AppState,
-        run: &WebIngestRunRow,
-        pages: &[WebDiscoveredPageRow],
-    ) -> Result<(), ApiError> {
-        recursive::queue_recursive_page_jobs(self, state, run, pages).await
-    }
-
     async fn load_eligible_pages_for_run(
         &self,
         state: &AppState,
         run_id: Uuid,
     ) -> Result<Vec<WebDiscoveredPageRow>, ApiError> {
         recursive::load_eligible_pages_for_run(self, state, run_id).await
-    }
-
-    async fn finalize_recursive_run_if_settled(
-        &self,
-        state: &AppState,
-        run_id: Uuid,
-    ) -> Result<WebIngestRunRow, ApiError> {
-        recursive::finalize_recursive_run_if_settled(self, state, run_id).await
     }
 
     async fn mark_recursive_page_failed(
@@ -348,22 +275,48 @@ impl WebIngestService {
         recursive::mark_pending_pages_canceled(self, state, run_id).await
     }
 
-    async fn finalize_recursive_run(
+    async fn finish_run(
         &self,
         state: &AppState,
-        row: WebIngestRunRow,
+        run_id: Uuid,
+        failure: Option<&str>,
     ) -> Result<WebIngestRunRow, ApiError> {
-        recursive::finalize_recursive_run(self, state, row).await
+        let run = self.get_run_row(state, run_id).await?;
+        if web_run_is_terminal(&run.run_state) {
+            return Ok(run);
+        }
+        let changed = ingest_repository::finalize_web_ingest_run(
+            &state.persistence.postgres,
+            &run,
+            Utc::now(),
+            failure,
+        )
+        .await
+        .map_err(|e| ApiError::internal_with_log(e, "finish web run"))?;
+        let current = self.get_run_row(state, run_id).await?;
+        if changed {
+            telemetry::web_run_event(
+                "run_finalized",
+                current.id,
+                current.library_id,
+                &current.mode,
+                &current.run_state,
+                &current.seed_url,
+            );
+        }
+        Ok(current)
     }
 
     async fn transition_run_state(
         &self,
         state: &AppState,
-        row: WebIngestRunRow,
+        run_id: Uuid,
         run_state: WebRunState,
-        async_status: &str,
     ) -> Result<WebIngestRunRow, ApiError> {
-        recursive::transition_run_state(self, state, row, run_state, async_status).await
+        ingest_repository::advance_web_ingest_run(&state.persistence.postgres, run_id, run_state)
+            .await
+            .map_err(|e| ApiError::internal_with_log(e, "advance web run"))?;
+        self.get_run_row(state, run_id).await
     }
 
     async fn get_run_row(
@@ -371,11 +324,15 @@ impl WebIngestService {
         state: &AppState,
         run_id: Uuid,
     ) -> Result<WebIngestRunRow, ApiError> {
-        recursive::get_run_row(self, state, run_id).await
+        ingest_repository::get_web_ingest_run_by_id(&state.persistence.postgres, run_id)
+            .await
+            .map_err(|e| ApiError::internal_with_log(e, "load web run"))?
+            .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", run_id))
     }
 
-    async fn run_cancel_requested(&self, state: &AppState, run_id: Uuid) -> Result<bool, ApiError> {
-        recursive::run_cancel_requested(self, state, run_id).await
+    async fn discovery_stopped(&self, state: &AppState, run_id: Uuid) -> Result<bool, ApiError> {
+        let run = self.get_run_row(state, run_id).await?;
+        Ok(run.run_state != WebRunState::Discovering.as_str() || run.cancel_requested_at.is_some())
     }
 
     async fn execute_single_page_run(
@@ -394,15 +351,6 @@ impl WebIngestService {
         single_page::fetch_web_resource(self, seed_url).await
     }
 
-    async fn persist_resource_snapshot(
-        &self,
-        state: &AppState,
-        run: &WebIngestRunRow,
-        resource: &FetchedWebResource,
-    ) -> Result<String, WebRunFailure> {
-        single_page::persist_resource_snapshot(self, state, run, resource).await
-    }
-
     async fn load_candidate_snapshot_resource(
         &self,
         state: &AppState,
@@ -410,14 +358,8 @@ impl WebIngestService {
     ) -> Result<FetchedWebResource, WebRunFailure> {
         single_page::load_candidate_snapshot_resource(self, state, candidate).await
     }
+}
 
-    async fn materialize_snapshot_resource(
-        &self,
-        state: &AppState,
-        run: &WebIngestRunRow,
-        resource: &FetchedWebResource,
-        storage_key: &str,
-    ) -> Result<MaterializedWebPage, WebRunFailure> {
-        single_page::materialize_snapshot_resource(self, state, run, resource, storage_key).await
-    }
+fn web_run_is_terminal(run_state: &str) -> bool {
+    matches!(run_state, "completed" | "completed_partial" | "failed" | "canceled")
 }

@@ -1,3 +1,5 @@
+use crate::infra::postgres::GRAPH_LANE_READINESS;
+
 macro_rules! runtime_graph_node_columns {
     () => {
         "id, library_id, \u{63}anonical_key, label, node_type, aliases_json, summary,
@@ -15,6 +17,23 @@ macro_rules! runtime_graph_edge_columns {
 }
 
 pub(super) use runtime_graph_edge_columns;
+
+// PostgreSQL estimates one row for an unpublished projection. Keep the key
+// lookup inside the subquery so each chunk cannot rescan the growing graph.
+macro_rules! runtime_graph_rows_by_identity_keys {
+    ($table:literal, $columns:expr) => {
+        concat!(
+            "select * from (select ",
+            $columns,
+            " from ",
+            $table,
+            " where library_id = $1 and \u{63}anonical_key = any($3) offset 0
+             ) as candidates where projection_version = $2"
+        )
+    };
+}
+
+pub(super) use runtime_graph_rows_by_identity_keys;
 
 /// Aggregated graph labels and summaries cannot be separated from their source
 /// evidence. Admit a target only when all its evidence is still current.
@@ -53,18 +72,9 @@ macro_rules! current_graph_target {
 
 pub(super) use current_graph_target;
 
-// Evaluate the canonical current-revision view once per distinct lineage for
-// bulk scans. OFFSET 0 prevents the planner from flattening the EXISTS back
-// into the per-evidence join, which produced a much worse plan on large graphs.
-//
-// The body arm exists so one statement can compose several target kinds; the
-// suffix keeps their CTE names distinct. A statement that needs one kind keeps
-// using the single-argument form and the historical CTE names. A candidate join
-// restricts both evidence reads so no evidence for a selected target is lost.
+// For a bounded set of candidates, look up only their distinct source revisions.
+// OFFSET 0 keeps PostgreSQL from repeating the lookup for every evidence row.
 macro_rules! bulk_current_graph_target_bodies {
-    ($kind:literal, $suffix:literal) => {
-        bulk_current_graph_target_bodies!($kind, $suffix, "")
-    };
     ($kind:literal, $suffix:literal, $candidate_join:literal) => {
         concat!(
             "lineage",
@@ -108,20 +118,6 @@ macro_rules! bulk_current_graph_target_bodies {
     };
 }
 
-macro_rules! bulk_current_graph_targets {
-    ($kind:literal) => {
-        bulk_current_graph_targets!($kind, "")
-    };
-    ($kind:literal, $suffix:literal) => {
-        concat!("with ", bulk_current_graph_target_bodies!($kind, $suffix), " ")
-    };
-}
-
-pub(super) use bulk_current_graph_targets;
-
-// The composing arm expands to this body macro, and a `macro_rules!` call is
-// resolved where the outer macro is invoked, so every consumer of
-// `bulk_current_graph_targets!` imports this name too.
 pub(super) use bulk_current_graph_target_bodies;
 
 /// The shared `on conflict` body every runtime graph node upsert uses.
@@ -214,68 +210,97 @@ pub(super) fn admitted_runtime_graph_edges_select_query(columns: &str) -> String
     )
 }
 
-/// Rebuild node stream: the canonical bulk current-target CTEs are evaluated
-/// once per kind, and the admitted edge endpoints are materialised once as a
-/// set, so a node is joined to endpoint membership instead of re-running edge
-/// visibility for every node row.
-pub(super) fn admitted_runtime_graph_rebuild_nodes_query(columns: &str) -> String {
+// Full scans share the readable revisions and visit evidence once per kind in
+// (library_id, target_kind, target_id) index order. A missing source rejects the
+// whole target even when another document still supports it.
+fn current_targets(kind: &str) -> String {
     format!(
-        "with {node_targets},
-         {edge_targets},
-         endpoints as materialized (
-             select edge.from_node_id as node_id
-             from runtime_graph_edge as edge
-             join admitted_e on admitted_e.target_id = edge.id
-             where edge.library_id = $1 and edge.projection_version = $2
-               and btrim(edge.relation_type) <> ''
-               and edge.from_node_id <> edge.to_node_id
-             union
-             select edge.to_node_id as node_id
-             from runtime_graph_edge as edge
-             join admitted_e on admitted_e.target_id = edge.id
-             where edge.library_id = $1 and edge.projection_version = $2
-               and btrim(edge.relation_type) <> ''
-               and edge.from_node_id <> edge.to_node_id
-         )
-         select {columns}
-         from runtime_graph_node as node
-         join admitted_n on admitted_n.target_id = node.id
-         left join endpoints on endpoints.node_id = node.id
-         where node.library_id = $1
-            and node.projection_version = $2
-            and (node.node_type = 'document' or endpoints.node_id is not null)
-         order by node.node_type asc, node.label asc, node.created_at asc, node.id asc",
-        node_targets = bulk_current_graph_target_bodies!("node", "_n"),
-        edge_targets = bulk_current_graph_target_bodies!("edge", "_e"),
+        "select e.target_id from runtime_graph_evidence e
+         where e.library_id = $1 and e.target_kind = '{kind}'
+         group by e.target_id
+         having bool_and(coalesce((e.document_id, e.revision_id) in (
+             select document_id, revision_id from current_revisions
+         ), false))"
     )
 }
 
-/// Rebuild edge stream: same admission as the canonical bulk edge scan, with
-/// the rebuild column list and ordering.
-pub(super) fn admitted_runtime_graph_rebuild_edges_query(columns: &str) -> String {
+fn current_node_sources() -> String {
     format!(
-        "{}select {columns} from runtime_graph_edge as edge
-        join admitted_b on admitted_b.target_id = edge.id
-        where edge.library_id = $1 and edge.projection_version = $2
-          and btrim(edge.relation_type) <> '' and edge.from_node_id <> edge.to_node_id
-        order by edge.relation_type asc, edge.created_at asc, edge.id asc",
-        bulk_current_graph_targets!("edge", "_b")
+        "current_revisions as materialized (
+            select document_id, revision_id from content_current_revision current_revision
+            where library_id = $1 and {GRAPH_LANE_READINESS}
+         ), admitted_n as materialized ({})",
+        current_targets("node"),
+    )
+}
+
+fn current_edge_sources() -> String {
+    format!(
+        "current_revisions as materialized (
+            select document_id, revision_id from content_current_revision current_revision
+            where library_id = $1 and {GRAPH_LANE_READINESS}
+         ), admitted_e as materialized ({})",
+        current_targets("edge"),
+    )
+}
+
+pub(super) fn current_projection_sources() -> String {
+    format!("{}, admitted_n as materialized ({})", current_edge_sources(), current_targets("node"))
+}
+
+const ADMITTED_TOPOLOGY: &str = "admitted_edges as (
+        select edge.relation_type, edge.from_node_id, edge.to_node_id
+        from runtime_graph_edge as edge
+        where edge.library_id = $1
+          and edge.projection_version = $2
+          and edge.id in (select target_id from admitted_e)
+          and btrim(edge.relation_type) <> ''
+          and edge.from_node_id <> edge.to_node_id
+     ),
+     admitted_edge_endpoints as (
+        select from_node_id as node_id from admitted_edges
+        union
+        select to_node_id as node_id from admitted_edges
+     )";
+
+pub(super) fn admitted_runtime_graph_rebuild_nodes_query(columns: &str) -> String {
+    format!(
+        "with {}, {ADMITTED_TOPOLOGY}
+         select {columns}
+         from runtime_graph_node as node
+         left join admitted_edge_endpoints endpoints on endpoints.node_id = node.id
+         where node.library_id = $1
+             and node.projection_version = $2
+             and node.id in (select target_id from admitted_n)
+             and (node.node_type = 'document' or endpoints.node_id is not null)
+         order by node.node_type asc, node.label asc, node.created_at asc, node.id asc",
+        current_projection_sources(),
+    )
+}
+
+pub(super) fn admitted_runtime_graph_bulk_nodes_query(columns: &str, order_by: &str) -> String {
+    format!(
+        "with {} select {columns} from runtime_graph_node as node
+         where node.library_id = $1 and node.projection_version = $2
+           and node.id in (select target_id from admitted_n)
+         order by {order_by}",
+        current_node_sources(),
+    )
+}
+
+pub(super) fn admitted_runtime_graph_bulk_edges_query(columns: &str, order_by: &str) -> String {
+    format!(
+        "with {} select {columns} from runtime_graph_edge as edge
+         where edge.library_id = $1 and edge.projection_version = $2
+           and edge.id in (select target_id from admitted_e)
+           and btrim(edge.relation_type) <> '' and edge.from_node_id <> edge.to_node_id
+         order by {order_by}",
+        current_edge_sources(),
     )
 }
 
 pub(super) fn admitted_runtime_graph_counts_query() -> String {
-    let sources = concat!(
-        bulk_current_graph_target_bodies!("node", "_n"),
-        ", ",
-        bulk_current_graph_target_bodies!("edge", "_e"),
-        ", ",
-    );
-    runtime_graph_counts_query(
-        sources,
-        "node.id in (select target_id from admitted_n)",
-        "edge.id in (select target_id from admitted_e)",
-        "",
-    )
+    runtime_graph_counts_query(&current_projection_sources(), "")
 }
 
 pub(super) fn admitted_runtime_graph_exists_query() -> String {
@@ -300,11 +325,15 @@ pub(super) fn admitted_runtime_graph_exists_query() -> String {
 pub(super) fn runtime_graph_nodes_by_ids_or_document_type_select_query(columns: &str) -> String {
     let visibility = current_graph_target!("node", "node");
     format!(
-        "select {columns} from runtime_graph_node as node
-        where library_id=$1 and projection_version=$2
-          and (node_type='document' or id=any($3::uuid[]))
-          and {visibility}
-        order by node_type asc, label asc, created_at asc, id asc"
+        "with admitted_id_set as materialized (
+            select distinct id from unnest($3::uuid[]) as id
+         )
+         select {columns} from runtime_graph_node as node
+         left join admitted_id_set aid on aid.id = node.id
+         where node.library_id=$1 and node.projection_version=$2
+           and (node.node_type='document' or aid.id is not null)
+           and {visibility}
+         order by node.node_type asc, node.label asc, node.created_at asc, node.id asc"
     )
 }
 
@@ -360,56 +389,33 @@ pub(super) fn authorized_runtime_graph_counts_query() -> String {
             (evidence.document_id=$3 and evidence.revision_id=$4
              and evidence.activated_by_attempt_id=$5 and exists(select 1 from candidate))
             or (evidence.document_id<>$3 and c.current), false))
-      ), ";
-    runtime_graph_counts_query(
-        sources,
-        "node.id in (select target_id from supported_targets where target_kind='node')",
-        "edge.id in (select target_id from supported_targets where target_kind='edge')",
-        "where exists(select 1 from candidate)",
-    )
+      ), admitted_n as (select target_id from supported_targets where target_kind='node'),
+         admitted_e as (select target_id from supported_targets where target_kind='edge')";
+    runtime_graph_counts_query(sources, "where exists(select 1 from candidate)")
 }
 
 /// Public and writer counts share topology and distinct cardinality semantics.
-fn runtime_graph_counts_query(
-    sources: &str,
-    node_visibility: &str,
-    edge_visibility: &str,
-    authority_filter: &str,
-) -> String {
+fn runtime_graph_counts_query(sources: &str, authority_filter: &str) -> String {
     format!(
-        "with {sources}admitted_edges as (
-        select edge.id, edge.from_node_id, edge.to_node_id
-        from runtime_graph_edge as edge
-        where edge.library_id = $1
-           and edge.projection_version = $2
-           and {edge_visibility}
-          and btrim(edge.relation_type) <> ''
-          and edge.from_node_id <> edge.to_node_id
-     ),
-     admitted_edge_endpoints as (
-        select admitted_edges.from_node_id as node_id
-        from admitted_edges
-        union
-        select admitted_edges.to_node_id as node_id
-        from admitted_edges
-     )
+        "with {sources}, {ADMITTED_TOPOLOGY}
      select
         (
             select count(*)
             from runtime_graph_node as node
             left join admitted_edge_endpoints as admitted on admitted.node_id = node.id
             where node.library_id = $1
-               and node.projection_version = $2
-               and {node_visibility}
+              and node.projection_version = $2
+              and node.id in (select target_id from admitted_n)
               and (
                     node.node_type = 'document'
                     or admitted.node_id is not null
               )
         ) as node_count,
-        (
-            select count(*)
-            from admitted_edges
-         ) as edge_count
-         {authority_filter}"
+        counts.edge_count, counts.relation_count
+     from (
+         select coalesce(sum(n), 0)::bigint as edge_count, count(*) as relation_count
+         from (select count(*) as n from admitted_edges group by relation_type) by_type
+     ) counts
+     {authority_filter}"
     )
 }

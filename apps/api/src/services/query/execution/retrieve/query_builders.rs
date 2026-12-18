@@ -15,7 +15,6 @@ use std::collections::VecDeque;
 /// budget without allowing one turn to monopolize the pool. Anything above 8 returned diminishing
 /// recall for order-of-magnitude more latency.
 pub(super) const MAX_LEXICAL_QUERIES: usize = 8;
-pub(super) const MAX_CONCURRENT_LEXICAL_QUERIES: usize = 4;
 pub(super) const MAX_GRAPH_EVIDENCE_TEXT_QUERIES: usize = 8;
 
 /// Maximum number of chunks from a single document the retriever is

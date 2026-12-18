@@ -3,9 +3,13 @@ from __future__ import annotations
 import contextlib
 import copy
 import io
+import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -14,18 +18,32 @@ import run_live_benchmark as benchmark
 from test_latency_regression import baseline_matrix, benchmark_case, candidate_matrix
 from test_rank_metrics import neutral_benchmark_case
 
-from apps.api.benchmarks.benchmark_test_support import canonical_execution_detail
+from apps.api.benchmarks.benchmark_test_support import (
+    FIXTURE_CONVERSATION_ID,
+    canonical_execution_detail,
+)
 
 EXECUTION_ID = "00000000-0000-4000-8000-000000000001"
 
 
 def snapshot(execution_id=EXECUTION_ID, children=None):
+    children = children or []
     return {
         "executionId": execution_id,
         "libraryId": "00000000-0000-4000-8000-000000000008",
         "capturedAt": "2026-08-26T00:00:01+00:00",
         "totalIterations": 1,
-        "iterations": [{"iteration": 1, "childQueryExecutionIds": children or []}],
+        "iterations": [{
+            "iteration": 1,
+            "childQueryExecutionIds": children,
+            "childRuntimeExecutionIds": [
+                canonical_execution_detail(execution_id=child)["execution"]["runtimeExecutionId"]
+                for child in children
+            ],
+            "responseToolCalls": [
+                {"name": "grounded_answer", "isError": False} for _ in children
+            ],
+        }],
     }
 
 
@@ -124,7 +142,642 @@ def component(execution_id=EXECUTION_ID, children=None, payload=None):
     return result
 
 
+def tool_billing(execution_id, kind, amount="0.02", currency="USD"):
+    payload = evidence(amount, currency, calls=1)
+    payload.update(
+        owningExecutionKind=kind,
+        owningExecutionId=execution_id,
+        workspaceId=canonical_execution_detail()["execution"]["workspaceId"],
+        libraryId=canonical_execution_detail()["execution"]["libraryId"],
+    )
+    return payload
+
+
+def tool_call(name, tool_id=None, kind=None):
+    return {
+        "name": name,
+        "isError": False,
+        "billingExecutions": [] if tool_id is None else [
+            {"owningExecutionKind": kind, "owningExecutionId": tool_id}
+        ],
+    }
+
+
+def tool_record(name, tool_id, kind, root=EXECUTION_ID):
+    record = rebind_cost(case(), root)
+    parent = record["executionCost"]["evidence"]["components"][0]
+    parent["llmContext"]["iterations"][0]["responseToolCalls"] = [tool_call(name, tool_id, kind)]
+    parent["toolBillings"] = [{"billing": tool_billing(tool_id, kind)}]
+    return record
+
+
 class ExecutionCostTests(unittest.TestCase):
+    def test_only_confirmed_pre_execution_failure_can_omit_the_child(self):
+        root = component()
+        call = {"name": "grounded_answer", "isError": True}
+        root["llmContext"]["iterations"][0]["responseToolCalls"] = [call]
+        for marker in ({}, {"childStartedBeforeError": True}, {"childStartedBeforeError": 0}):
+            with self.subTest(marker=marker):
+                call.update(marker)
+                observation = benchmark.fetch_execution_cost(
+                    CostClient({EXECUTION_ID: root}), EXECUTION_ID
+                )
+                self.assertEqual(observation["status"], "unavailable")
+
+        call["childStartedBeforeError"] = False
+        observation = benchmark.fetch_execution_cost(CostClient({EXECUTION_ID: root}), EXECUTION_ID)
+        summary = benchmark.build_cost_summary([dict(case(), executionCost=observation)])
+        self.assertTrue(summary["complete"])
+        self.assertEqual(summary["observedTotalsByCurrency"], {"USD": "0.1"})
+
+    def test_paid_failed_child_and_retry_are_distinct_even_without_a_draft(self):
+        child, retry = [f"00000000-0000-4000-8000-{i:012d}" for i in (11, 12)]
+        root = component(children=[child])
+        first = root["llmContext"]["iterations"][0]
+        first["responseToolCalls"][0].update(isError=True, childStartedBeforeError=True)
+        second = snapshot(children=[retry])["iterations"][0]
+        second["iteration"] = 2
+        root["llmContext"].update(iterations=[first, second], totalIterations=2)
+        failed = component(child, payload=evidence("0.005"))
+        detail = failed["executionDetail"]
+        detail.update(responseTurn=None, answerDisposition="non_terminal")
+        detail["execution"]["responseTurnId"] = None
+        missing = requests.Response()
+        missing.status_code = 404
+        failed["llmContext"] = requests.HTTPError(response=missing)
+        rows = {EXECUTION_ID: root, child: failed, retry: component(retry)}
+        for state in ("failed", "canceled"):
+            for key in ("execution", "runtimeSummary"):
+                detail[key].update(lifecycleState=state, failureCode="retrieval_failed")
+            observation = benchmark.fetch_execution_cost(CostClient(rows), EXECUTION_ID)
+            record = dict(case(), executionCost=observation)
+            summary = benchmark.build_cost_summary([record])
+            self.assertEqual(summary["observedTotalsByCurrency"], {"USD": "0.205"})
+            self.assertFalse(summary["complete"])
+            self.assertEqual(summary["coverageCounts"]["partial"], 1)
+            report = comparison.build_cost_comparison(matrix([record]), matrix([record]), "0")
+            self.assertFalse(report["passed"])
+
+        free = copy.deepcopy(record)
+        for part in free["executionCost"]["evidence"]["components"]:
+            part["billing"]["totalCost"] = "0"
+        self.assertEqual(benchmark.build_cost_summary([free])["coverageCounts"]["unknown"], 1)
+
+        for status in (401, 403, 503):
+            missing.status_code = status
+            observation = benchmark.fetch_execution_cost(CostClient(rows), EXECUTION_ID)
+            self.assertEqual(observation["status"], "unavailable")
+        missing.status_code = 404
+        for mutate in (
+            lambda part: part["executionDetail"]["execution"].update(libraryId=child),
+            lambda part: part["executionDetail"]["runtimeSummary"].update(lifecycleState="running"),
+            lambda part: part["executionDetail"]["runtimeSummary"].update(runtimeExecutionId=child),
+            lambda part: part["executionDetail"]["requestTurn"].update(id=child),
+            lambda part: part["executionDetail"]["execution"].update(responseTurnId=child),
+            lambda part: part["executionDetail"]["execution"].update(startedAt="2026-08-25T00:00:00Z"),
+        ):
+            tampered = copy.deepcopy(record)
+            parts = tampered["executionCost"]["evidence"]["components"]
+            mutate(next(part for part in parts if part["billing"]["owningExecutionId"] == child))
+            summary = benchmark.build_cost_summary([tampered])
+            self.assertEqual(summary["coverageCounts"]["unavailable"], 1)
+        first["responseToolCalls"][0] = {"name": "grounded_answer", "isError": False}
+        observation = benchmark.fetch_execution_cost(CostClient(rows), EXECUTION_ID)
+        self.assertEqual(observation["status"], "unavailable")
+
+    def test_grounded_answer_needs_a_typed_child_even_when_its_draft_is_hidden(self):
+        child = "00000000-0000-4000-8000-000000000014"
+        call = {"name": "grounded_answer", "isError": False, "resultJson": None}
+        rows = {EXECUTION_ID: component(), child: component(child)}
+        parent = rows[EXECUTION_ID]["llmContext"]
+        parent["iterations"][0]["responseToolCalls"] = [call]
+        for result in (None, {"structuredContent": {"executionId": child}}):
+            call["resultJson"] = result
+            client = CostClient(rows)
+            observation = benchmark.fetch_execution_cost(client, EXECUTION_ID)
+            self.assertEqual(observation["status"], "unavailable")
+            self.assertFalse(any(child in path for path in client.paths))
+
+        call["resultJson"] = None
+        replay = dict(parent["iterations"][0], iteration=2)
+        first = snapshot(children=[child])["iterations"][0]
+        first["responseToolCalls"] = [call]
+        parent.update(iterations=[first, replay], totalIterations=2)
+        for previous in (None, EXECUTION_ID):
+            replay["responseToolCalls"] = [dict(call, replayedQueryExecutionId=previous)]
+            observation = benchmark.fetch_execution_cost(CostClient(rows), EXECUTION_ID)
+            self.assertEqual(observation["status"], "unavailable")
+
+        replay["responseToolCalls"] = [dict(call, replayedQueryExecutionId=child)]
+        observation = benchmark.fetch_execution_cost(CostClient(rows), EXECUTION_ID)
+        summary = benchmark.build_cost_summary([dict(case(), executionCost=observation)])
+        self.assertTrue(summary["complete"])
+        self.assertEqual(summary["observedTotalsByCurrency"], {"USD": "0.2"})
+
+        first["responseToolCalls"].append(call)
+        observation = benchmark.fetch_execution_cost(CostClient(rows), EXECUTION_ID)
+        self.assertEqual(observation["status"], "unavailable")
+
+    def test_search_and_document_read_billing_references_are_typed(self):
+        for index, (name, kind) in enumerate(benchmark.TOOL_BILLING_KINDS.items(), 1):
+            tool_id = f"00000000-0000-4000-8000-{20 + index:012d}"
+            with self.subTest(name=name):
+                root = component()
+                call = tool_call(name)
+                root["llmContext"]["iterations"][0]["responseToolCalls"] = [call]
+                client = CostClient({EXECUTION_ID: root})
+                observation = benchmark.fetch_execution_cost(client, EXECUTION_ID)
+                summary = benchmark.build_cost_summary(
+                    [dict(case(), executionCost=observation)]
+                )
+                self.assertTrue(summary["complete"])
+                self.assertEqual(summary["observedTotalsByCurrency"], {"USD": "0.1"})
+                self.assertEqual(
+                    [path for path in client.paths if path.startswith("/billing/")],
+                    [f"/billing/executions/query_execution/{EXECUTION_ID}"],
+                )
+
+                root["llmContext"]["iterations"][0]["responseToolCalls"] = [
+                    tool_call(name, tool_id, kind), tool_call(name, tool_id, kind)
+                ]
+                rows = {
+                    EXECUTION_ID: root,
+                    tool_id: {"billing": tool_billing(tool_id, kind)},
+                }
+                client = CostClient(rows)
+                observation = benchmark.fetch_execution_cost(client, EXECUTION_ID)
+                summary = benchmark.build_cost_summary(
+                    [dict(case(), executionCost=observation)]
+                )
+                self.assertTrue(summary["complete"])
+                self.assertEqual(summary["observedTotalsByCurrency"], {"USD": "0.12"})
+                self.assertEqual(
+                    [path for path in client.paths if path.startswith("/billing/")],
+                    [
+                        f"/billing/executions/query_execution/{EXECUTION_ID}",
+                        f"/billing/executions/{kind}/{tool_id}",
+                    ],
+                )
+                self.assertEqual(
+                    len(observation["evidence"]["components"][0]["toolBillings"]),
+                    1,
+                )
+                self.assertEqual(
+                    observation["evidence"]["components"][0]["toolBillings"][0]["billing"][
+                        "owningExecutionId"
+                    ],
+                    tool_id,
+                )
+                record = dict(case(), executionCost=observation)
+                report = comparison.build_cost_comparison(
+                    matrix([record]), matrix([copy.deepcopy(record)]), "0"
+                )
+                self.assertTrue(report["passed"])
+
+    def test_tool_billing_missing_or_null_is_unavailable_not_empty(self):
+        for name in benchmark.TOOL_BILLING_KINDS:
+            for marker in ("missing", "null"):
+                root = component()
+                call = tool_call(name)
+                if marker == "missing":
+                    call.pop("billingExecutions")
+                else:
+                    call["billingExecutions"] = None
+                root["llmContext"]["iterations"][0]["responseToolCalls"] = [call]
+                with self.subTest(name=name, marker=marker):
+                    observation = benchmark.fetch_execution_cost(
+                        CostClient({EXECUTION_ID: root}), EXECUTION_ID
+                    )
+                    self.assertEqual(observation["status"], "unavailable")
+                    summary = benchmark.build_cost_summary(
+                        [dict(case(), executionCost=observation)]
+                    )
+                    self.assertFalse(summary["complete"])
+                    self.assertEqual(summary["observedTotalsByCurrency"], {})
+
+    def test_only_tool_calls_carry_billing_references(self):
+        root = component()
+        root["llmContext"]["iterations"][0]["responseToolCalls"] = [
+            {"name": "some_other_tool", "isError": False, "billingExecutions": []}
+        ]
+        observation = benchmark.fetch_execution_cost(
+            CostClient({EXECUTION_ID: root}), EXECUTION_ID
+        )
+        self.assertEqual(observation["status"], "unavailable")
+
+    def test_fake_or_unreferenced_tool_billing_components_are_refused(self):
+        name, kind = "search_documents", "knowledge_search"
+        tool_id = "00000000-0000-4000-8000-000000000031"
+        other_id = "00000000-0000-4000-8000-000000000032"
+        main = tool_record(name, tool_id, kind)
+        self.assertTrue(
+            benchmark.build_cost_summary([main])["complete"]
+        )
+        for mutation in (
+            "kind",
+            "identity",
+            "workspace",
+            "library",
+            "missing_scope",
+            "extra",
+            "duplicate_conflict",
+            "duplicate_identical",
+            "missing",
+            "wrong_tool_kind",
+            "reference_kind",
+            "two_references",
+        ):
+            record = copy.deepcopy(main)
+            component_ = record["executionCost"]["evidence"]["components"][0]
+            billing = component_["toolBillings"][0]["billing"]
+            call = component_["llmContext"]["iterations"][0]["responseToolCalls"][0]
+            if mutation == "kind":
+                billing["owningExecutionKind"] = "mcp_document_read"
+            elif mutation == "identity":
+                billing["owningExecutionId"] = other_id
+            elif mutation == "workspace":
+                billing["workspaceId"] = other_id
+            elif mutation == "library":
+                billing["libraryId"] = other_id
+            elif mutation == "missing_scope":
+                billing.pop("libraryId")
+            elif mutation == "extra":
+                component_["toolBillings"].append(
+                    {"billing": tool_billing(other_id, kind)}
+                )
+            elif mutation == "duplicate_conflict":
+                component_["toolBillings"].append(
+                    {"billing": dict(billing, totalCost="9")}
+                )
+            elif mutation == "duplicate_identical":
+                component_["toolBillings"].append({"billing": dict(billing)})
+            elif mutation == "missing":
+                component_.pop("toolBillings")
+            elif mutation == "wrong_tool_kind":
+                call["name"] = "read_document"
+            elif mutation == "reference_kind":
+                call["billingExecutions"][0]["owningExecutionKind"] = (
+                    "mcp_document_read"
+                )
+            else:
+                call["billingExecutions"].append(
+                    dict(call["billingExecutions"][0])
+                )
+            with self.subTest(mutation=mutation):
+                summary = benchmark.build_cost_summary([record])
+                self.assertEqual(summary["coverageCounts"]["unavailable"], 1)
+                self.assertEqual(summary["observedTotalsByCurrency"], {})
+                self.assertFalse(summary["complete"])
+                self.assertFalse(
+                    comparison.build_cost_comparison(
+                        matrix([record]), matrix([record]), "0"
+                    )["passed"]
+                )
+
+    def test_failed_tool_call_may_still_carry_a_receipt(self):
+        name, kind = "read_document", "mcp_document_read"
+        tool_id = "00000000-0000-4000-8000-000000000033"
+        record = tool_record(name, tool_id, kind)
+        record["executionCost"]["evidence"]["components"][0]["llmContext"][
+            "iterations"
+        ][0]["responseToolCalls"][0]["isError"] = True
+        summary = benchmark.build_cost_summary([record])
+        self.assertTrue(summary["complete"])
+        self.assertEqual(summary["observedTotalsByCurrency"], {"USD": "0.12"})
+
+    def test_shared_tool_receipts_are_counted_once_and_conflicts_refused(self):
+        name, kind = "search_documents", "knowledge_search"
+        tool_id = "00000000-0000-4000-8000-000000000034"
+        other = "00000000-0000-4000-8000-000000000035"
+
+        records = [
+            dict(tool_record(name, tool_id, kind), caseId="one"),
+            dict(tool_record(name, tool_id, kind, root=other), caseId="two"),
+        ]
+        for summary in (
+            benchmark.build_cost_summary(records),
+            benchmark.build_conversation_cost_summary([{"turnExecutions": records}]),
+        ):
+            self.assertEqual(summary["observedTotalsByCurrency"], {"USD": "0.22"})
+            self.assertEqual(summary["coverageCounts"]["complete"], 2)
+
+        independent = rebind_cost(case(case_id="three"), "00000000-0000-4000-8000-000000000078")
+        for field, value in (("totalCost", "9"), ("updatedAt", json.loads("1e1000"))):
+            with self.subTest(field=field):
+                first, second = copy.deepcopy(records)
+                tool = second["executionCost"]["evidence"]["components"][0]["toolBillings"][0]
+                tool["billing"][field] = value
+                for ordered in ([first, second], [second, first]):
+                    conflicted = benchmark.build_cost_summary([*ordered, independent])
+                    self.assertEqual(conflicted["coverageCounts"]["unavailable"], 2)
+                    self.assertEqual(conflicted["observedTotalsByCurrency"], {"USD": "0.1"})
+
+    def test_tool_reference_failure_preserves_answer_and_withholds_total(self):
+        name, kind = "search_documents", "knowledge_search"
+        tool_id = "00000000-0000-4000-8000-000000000036"
+
+        class Client:
+            def post_json(self, path, payload):
+                if path.endswith("/search"):
+                    return {"documentHits": []}
+                return canonical_execution_detail(
+                    "A grounded answer.", question="Neutral question?"
+                )
+
+            def get_json(self, path):
+                if path.startswith(f"/billing/executions/{kind}/"):
+                    response = requests.Response()
+                    response.status_code = 503
+                    raise requests.HTTPError(response=response)
+                if path.startswith("/billing/"):
+                    return evidence()
+                if path.endswith("/llm-context"):
+                    snap = snapshot()
+                    snap["iterations"][0]["responseToolCalls"] = [
+                        tool_call(name, tool_id, kind)
+                    ]
+                    return snap
+                return canonical_execution_detail(
+                    "A grounded answer.", question="Neutral question?"
+                )
+
+        result = benchmark.run_case(
+            Client(),
+            "00000000-0000-4000-8000-000000000007",
+            "00000000-0000-4000-8000-000000000008",
+            FIXTURE_CONVERSATION_ID,
+            neutral_benchmark_case("one"),
+            8,
+        )
+        self.assertEqual(result["answer"], "A grounded answer.")
+        self.assertTrue(result["strictCasePass"])
+        self.assertEqual(result["executionCost"]["status"], "unavailable")
+        self.assertIsNotNone(result["executionCost"]["evidence"])
+        summary = benchmark.build_cost_summary([result])
+        self.assertEqual(summary["observedTotalsByCurrency"], {})
+        self.assertFalse(summary["complete"])
+
+    def test_tool_receipt_at_the_depth_limit_is_refused_online_and_offline(self):
+        name, kind = "search_documents", "knowledge_search"
+        ids = [
+            f"00000000-0000-4000-8000-{number:012d}"
+            for number in range(40, 49)
+        ]
+        tool_id = "00000000-0000-4000-8000-000000000060"
+        rows = {
+            identity: component(identity, ids[index + 1 : index + 2])
+            for index, identity in enumerate(ids)
+        }
+        rows[ids[-1]]["llmContext"]["iterations"][0]["responseToolCalls"] = [
+            tool_call(name, tool_id, kind)
+        ]
+        client = CostClient({**rows, tool_id: {"billing": tool_billing(tool_id, kind)}})
+        observation = benchmark.fetch_execution_cost(client, ids[0])
+        self.assertEqual(observation["status"], "unavailable")
+        self.assertNotIn(f"/billing/executions/{kind}/{tool_id}", client.paths)
+
+        components = [rows[identity] for identity in ids]
+        components[-1]["toolBillings"] = [
+            {"billing": tool_billing(tool_id, kind)}
+        ]
+        record = dict(
+            case(),
+            executionId=ids[0],
+            executionCost={
+                "status": "measured",
+                "evidence": {
+                    "rootExecutionId": ids[0],
+                    "components": components,
+                },
+                "error": None,
+            },
+        )
+        summary = benchmark.build_cost_summary([record])
+        self.assertEqual(summary["coverageCounts"]["unavailable"], 1)
+        self.assertEqual(summary["observedTotalsByCurrency"], {})
+        self.assertFalse(summary["complete"])
+
+    def test_accumulated_tool_references_are_bounded(self):
+        name, kind = "search_documents", "knowledge_search"
+        tool_id = "00000000-0000-4000-8000-000000000061"
+        # Repeated links count toward the reference limit but name one execution.
+        iterations = [
+            dict(snapshot()["iterations"][0], iteration=number,
+                 responseToolCalls=[tool_call(name, tool_id, kind)] * count)
+            for number, count in enumerate((200, 57), 1)
+        ]
+        root = component()
+        root["llmContext"].update(iterations=iterations, totalIterations=2)
+        client = CostClient({EXECUTION_ID: root, tool_id: {"billing": tool_billing(tool_id, kind)}})
+        observation = benchmark.fetch_execution_cost(client, EXECUTION_ID)
+        self.assertEqual(observation["status"], "unavailable")
+        self.assertNotIn(f"/billing/executions/{kind}/{tool_id}", client.paths)
+        iterations[-1]["responseToolCalls"].pop()
+        self.assertEqual(benchmark.fetch_execution_cost(client, EXECUTION_ID)["status"], "measured")
+
+    def test_transport_does_not_repeat_a_failed_billing_get(self):
+        client = benchmark.BenchmarkClient("https://api.invalid/v1", "", "1" * 64)
+        paths = [
+            f"/billing/executions/{kind}/{EXECUTION_ID}"
+            for kind in ("query_execution", *benchmark.TOOL_BILLING_KINDS.values())
+        ]
+        for path in [*paths, "/version"]:
+            with (
+                self.subTest(path=path),
+                mock.patch.object(requests.Session, "send", side_effect=requests.ConnectionError) as send,
+                mock.patch.object(benchmark.time, "sleep") as pause,
+                self.assertRaises(requests.ConnectionError),
+            ):
+                client.get_json(path)
+            self.assertEqual(send.call_count, 3 if path == "/version" else 1)
+            self.assertEqual(pause.call_count, send.call_count - 1)
+
+    def test_confirmed_tool_receipt_survives_failure_in_either_order(self):
+        name, kind = "search_documents", "knowledge_search"
+        first = "00000000-0000-4000-8000-000000000070"
+        second = "00000000-0000-4000-8000-000000000071"
+        root = component()
+        success = tool_call("read_document", first, "mcp_document_read")
+        failure = tool_call(name, second, kind)
+        rows = {
+            EXECUTION_ID: root,
+            first: {"billing": tool_billing(first, "mcp_document_read")},
+        }
+        faults = [
+            ("wrong_id", tool_billing(first, kind), "ValueError"),
+            ("not_object", [], "TypeError"),
+        ]
+        for status in (401, 403, 404, 503):
+            response = requests.Response()
+            response.status_code = status
+            faults.append((status, requests.HTTPError(response=response), "HTTPError"))
+        for fault, receipt, error in faults:
+            rows[second] = {"billing": receipt}
+            for calls in ([success, failure], [failure, success], [failure, success, failure, success]):
+                with self.subTest(fault=fault, calls=[c["name"] for c in calls]):
+                    root["llmContext"]["iterations"][0]["responseToolCalls"] = calls
+                    client = CostClient(rows)
+                    observation = benchmark.fetch_execution_cost(client, EXECUTION_ID)
+                    self.assertEqual(observation["status"], "unavailable")
+                    self.assertEqual(observation["error"], error)
+                    receipts = observation["evidence"]["components"][0]["toolBillings"]
+                    self.assertEqual(receipts, [rows[first]])
+                    self.assertEqual(client.paths.count(f"/billing/executions/{kind}/{second}"), 1)
+                    self.assertEqual(client.paths.count(f"/billing/executions/mcp_document_read/{first}"), 1)
+                    summary = benchmark.build_cost_summary([dict(case(), executionCost=observation)])
+                    self.assertFalse(summary["complete"])
+                    self.assertEqual(summary["observedTotalsByCurrency"], {})
+
+    def test_unavailable_child_does_not_hide_its_siblings_tool_cost(self):
+        sibling = "00000000-0000-4000-8000-000000000075"
+        failed = "00000000-0000-4000-8000-000000000076"
+        tool_id = "00000000-0000-4000-8000-000000000077"
+        kind = "knowledge_search"
+        child = component(sibling)
+        child["llmContext"]["iterations"][0]["responseToolCalls"] = [
+            tool_call("search_documents", tool_id, kind)
+        ]
+        rows = {
+            EXECUTION_ID: component(children=[sibling, failed]),
+            failed: {"billing": requests.HTTPError()},
+            sibling: child,
+            tool_id: {"billing": tool_billing(tool_id, kind)},
+        }
+        observation = benchmark.fetch_execution_cost(CostClient(rows), EXECUTION_ID)
+        self.assertEqual(observation["status"], "unavailable")
+        self.assertEqual(observation["error"], "HTTPError")
+        root, paid = observation["evidence"]["components"]
+        self.assertEqual(root["billing"]["owningExecutionId"], EXECUTION_ID)
+        self.assertEqual(paid["toolBillings"], [rows[tool_id]])
+
+    def test_invalid_child_receipt_keeps_confirmed_sibling_in_either_order(self):
+        bad_child = "00000000-0000-4000-8000-000000000083"
+        foreign_id = "00000000-0000-4000-8000-000000000084"
+        good_child = "00000000-0000-4000-8000-000000000085"
+        grandchild = "00000000-0000-4000-8000-000000000086"
+        base = component(bad_child, children=[grandchild])
+        foreign_identity = copy.deepcopy(base)
+        foreign_identity["billing"]["owningExecutionId"] = foreign_id
+        scope_contradiction = copy.deepcopy(base)
+        scope_contradiction["billing"]["workspaceId"] = foreign_id
+        scope_contradiction["billing"]["libraryId"] = base["executionDetail"]["execution"]["libraryId"]
+        foreign_scope = copy.deepcopy(scope_contradiction)
+        foreign_scope["executionDetail"]["execution"]["workspaceId"] = foreign_id
+        foreign_snapshot = copy.deepcopy(base)
+        foreign_snapshot["llmContext"]["executionId"] = foreign_id
+        foreign_lost_detail = dict(foreign_scope, executionDetail=requests.HTTPError())
+        missing_summary = dict(base, executionDetail={"execution": base["executionDetail"]["execution"]})
+
+        def changed_execution(**fields):
+            bad = copy.deepcopy(base)
+            bad["executionDetail"]["execution"].update(fields)
+            return bad
+
+        rejected = [EXECUTION_ID, good_child]
+        kept = [EXECUTION_ID, bad_child, good_child]
+        faults = (
+            ("identity", foreign_identity, "ValueError", rejected, 0),
+            ("scope", scope_contradiction, "ValueError", rejected, 0),
+            ("foreign_scope", foreign_scope, "ValueError", rejected, 0),
+            ("foreign_lost_detail", foreign_lost_detail, "ValueError", rejected, 0),
+            ("missing_detail", dict(base, executionDetail={}), "ValueError", rejected, 0),
+            ("empty_execution", dict(base, executionDetail={"execution": {}}), "ValueError", rejected, 0),
+            ("missing_summary", missing_summary, "KeyError", rejected, 0),
+            ("foreign_query", changed_execution(id=foreign_id), "ValueError", rejected, 0),
+            ("runtime", changed_execution(runtimeExecutionId=foreign_id), "ValueError", rejected, 0),
+            ("historical", changed_execution(startedAt="2026-08-25T00:00:00Z"), "ValueError", rejected, 0),
+            ("lost_detail", dict(base, executionDetail=requests.HTTPError()), "HTTPError", kept, 0),
+            ("foreign_snapshot", foreign_snapshot, "ValueError", kept, 1),
+            ("lost_snapshot", dict(base, llmContext=requests.HTTPError()), "HTTPError", kept, 1),
+        )
+        for fault, bad, error, expected, snapshot_reads in faults:
+            for children in (
+                [good_child, bad_child],
+                [bad_child, good_child],
+                [bad_child, good_child, bad_child],
+            ):
+                rows = {
+                    EXECUTION_ID: component(children=children),
+                    bad_child: bad,
+                    good_child: component(good_child),
+                    grandchild: component(grandchild),
+                }
+                with self.subTest(fault=fault, children=children):
+                    client = CostClient(rows)
+                    observation = benchmark.fetch_execution_cost(client, EXECUTION_ID)
+                    self.assertEqual(observation["status"], "unavailable")
+                    self.assertEqual(observation["error"], error)
+                    parts = observation["evidence"]["components"]
+                    self.assertCountEqual([p["billing"]["owningExecutionId"] for p in parts], expected)
+                    for child in (good_child, bad_child):
+                        lookup = f"/billing/executions/query_execution/{child}"
+                        self.assertEqual(client.paths.count(lookup), 1)
+                    snapshot_path = f"/query/executions/{bad_child}/llm-context"
+                    self.assertEqual(client.paths.count(snapshot_path), snapshot_reads)
+                    self.assertNotIn(f"/billing/executions/query_execution/{grandchild}", client.paths)
+                    self.assertNotIn(foreign_id, json.dumps(parts))
+                    summary = benchmark.build_cost_summary(
+                        [dict(case(), executionCost=observation)]
+                    )
+                    self.assertFalse(summary["complete"])
+                    self.assertEqual(summary["observedTotalsByCurrency"], {})
+
+    def test_shared_child_is_read_once_and_requires_a_valid_edge(self):
+        child = "00000000-0000-4000-8000-000000000087"
+        grandchild = "00000000-0000-4000-8000-000000000088"
+        wrong_runtime = "00000000-0000-4000-8000-000000000089"
+        for invalid in ((0,), (1,), (0, 1)):
+            with self.subTest(invalid=invalid):
+                root = component(children=[child, child])
+                runtimes = root["llmContext"]["iterations"][0]["childRuntimeExecutionIds"]
+                for index in invalid:
+                    runtimes[index] = wrong_runtime
+                client = CostClient({
+                    EXECUTION_ID: root,
+                    child: component(child, children=[grandchild]),
+                    grandchild: component(grandchild),
+                })
+                observation = benchmark.fetch_execution_cost(client, EXECUTION_ID)
+                self.assertEqual(observation["status"], "unavailable")
+                self.assertEqual(len(client.paths), len(set(client.paths)))
+                self.assertIn(f"/billing/executions/query_execution/{child}", client.paths)
+                self.assertIn(f"/query/executions/{child}", client.paths)
+                valid_edge = len(invalid) == 1
+                self.assertEqual(f"/query/executions/{child}/llm-context" in client.paths, valid_edge)
+                self.assertEqual(any(grandchild in path for path in client.paths), valid_edge)
+                parts = observation["evidence"]["components"]
+                self.assertCountEqual(
+                    [part["billing"]["owningExecutionId"] for part in parts],
+                    [EXECUTION_ID, child, grandchild] if valid_edge else [EXECUTION_ID],
+                )
+                summary = benchmark.build_cost_summary([dict(case(), executionCost=observation)])
+                self.assertEqual(summary["observedTotalsByCurrency"], {})
+                self.assertFalse(summary["complete"])
+
+    def test_tool_components_are_counted_before_a_child_request(self):
+        name, kind = "search_documents", "knowledge_search"
+        child = "00000000-0000-4000-8000-000000000500"
+        tool_ids = [
+            f"00000000-0000-4000-8000-{number:012d}"
+            for number in range(501, 564)
+        ]
+        root = component(children=[child])
+        root["llmContext"]["iterations"][0]["responseToolCalls"].extend(
+            tool_call(name, tool_id, kind) for tool_id in tool_ids
+        )
+        rows = {
+            EXECUTION_ID: root,
+            child: component(child),
+            **{
+                tool_id: {"billing": tool_billing(tool_id, kind)}
+                for tool_id in tool_ids
+            },
+        }
+        client = CostClient(rows)
+        observation = benchmark.fetch_execution_cost(client, EXECUTION_ID)
+        self.assertEqual(observation["status"], "unavailable")
+        self.assertNotIn(f"/billing/executions/query_execution/{child}", client.paths)
+
     def test_native_zero_iteration_snapshot_is_valid_for_leaf_and_child(self):
         child = "00000000-0000-4000-8000-000000000014"
         for payload in (evidence("0", calls=1), evidence("0.00157591")):
@@ -225,6 +878,40 @@ class ExecutionCostTests(unittest.TestCase):
         self.assertEqual(conflicted["coverageCounts"]["unavailable"], 2)
         self.assertEqual(conflicted["observedTotalsByCurrency"], {})
 
+    def test_duplicate_root_with_invalid_receipt_cannot_restore_a_subtotal(self):
+        first_turn = case(case_id="first")
+        first = dict(first_turn, turnExecutions=[first_turn])
+        sibling_turn = rebind_cost(
+            case(evidence("0.25"), case_id="sibling"),
+            "00000000-0000-4000-8000-000000000022",
+        )
+        sibling = dict(sibling_turn, turnExecutions=[sibling_turn])
+        for fault, observation in (
+            ("unavailable", {"status": "unavailable"}),
+            ("empty", {"status": "measured", "evidence": {}}),
+            ("invalid", {"status": "invalid"}),
+            ("different_root", first_turn["executionCost"]),
+            ("null_root", first_turn["executionCost"]),
+            ("missing_root", first_turn["executionCost"]),
+        ):
+            turn = dict(case(case_id="repeat"), executionCost=observation)
+            duplicate = dict(turn, turnExecutions=[turn])
+            if fault == "different_root":
+                duplicate["executionId"] = "00000000-0000-4000-8000-000000000023"
+            elif fault == "null_root":
+                duplicate["executionId"] = None
+            elif fault == "missing_root":
+                del duplicate["executionId"]
+            for pair in ((first, duplicate), (duplicate, first)):
+                for summarize in (benchmark.build_cost_summary, benchmark.build_conversation_cost_summary):
+                    with self.subTest(fault=fault, first=pair[0]["caseId"], summary=summarize.__name__):
+                        summary = summarize([*pair, sibling])
+                        self.assertEqual(summary["observedTotalsByCurrency"], {"USD": "0.25"})
+                        self.assertEqual(summary["coverageCounts"]["unavailable"], 2)
+                        self.assertEqual(summary["coverageCounts"]["complete"], 1)
+                        self.assertIn("first", summary["invalidCaseIds"])
+                        self.assertFalse(summary["complete"])
+
     def test_snapshot_and_scope_failures_are_unavailable_not_zero(self):
         child = "00000000-0000-4000-8000-000000000011"
         mutations = (
@@ -236,6 +923,12 @@ class ExecutionCostTests(unittest.TestCase):
             ),
             lambda rows: rows[EXECUTION_ID]["llmContext"]["iterations"][0].update(
                 childQueryExecutionIds=["not-a-uuid"]
+            ),
+            lambda rows: rows[EXECUTION_ID]["llmContext"]["iterations"][0].update(
+                childRuntimeExecutionIds=[]
+            ),
+            lambda rows: rows[EXECUTION_ID]["llmContext"]["iterations"][0].update(
+                childRuntimeExecutionIds=[child]
             ),
             lambda rows: rows[EXECUTION_ID]["llmContext"]["iterations"][0].update(
                 childQueryExecutionIds=[child] * (benchmark.MAX_COST_REFERENCES + 1)
@@ -502,6 +1195,9 @@ class ExecutionCostTests(unittest.TestCase):
             {"totalCost": None, "currencyCode": "USD", "costCoverage": "unknown"},
             {"providerCallCount": 0, "unpricedProviderCallCount": 0, "totalCost": "0"},
             {"costCoverage": "complete", "unpricedProviderCallCount": 1},
+            {"workspaceId": None, "libraryId": None},
+            {"workspaceId": canonical_execution_detail()["execution"]["workspaceId"]},
+            {"workspaceId": EXECUTION_ID, "libraryId": snapshot()["libraryId"]},
         ):
             payload = evidence()
             payload.update(changes)
@@ -602,7 +1298,7 @@ class ExecutionCostTests(unittest.TestCase):
                 Client(paths, failure),
                 "00000000-0000-4000-8000-000000000007",
                 "00000000-0000-4000-8000-000000000008",
-                "session",
+                FIXTURE_CONVERSATION_ID,
                 neutral_benchmark_case("one"),
                 8,
             )
@@ -704,6 +1400,22 @@ class ExecutionCostTests(unittest.TestCase):
                     ["base", "candidate", "--max-cost-regression-percent", value]
                 )
             self.assertEqual(error.exception.code, 2)
+
+    def test_uncanonical_cost_invalidates_the_input_without_discarding_the_report(self):
+        record = benchmark_case("one", 100.0)
+        record["executionCost"] = case()["executionCost"]
+        rebind_cost(record, record["rawEvaluationEvidence"]["executionDetail"]["execution"]["id"])
+        bad = copy.deepcopy(record)
+        bad["executionCost"]["evidence"]["components"][0]["billing"]["updatedAt"] = json.loads("1e1000")
+        report = comparison.build_comparison_report(
+            baseline_matrix([record]), candidate_matrix([bad])
+        )
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["benchmarkIntegrityGate"]["passed"])
+        self.assertIsNone(report["inputMatrixSha256"]["candidate"])
+        self.assertTrue(report["executionCost"]["baseline"]["complete"])
+        self.assertEqual(report["executionCost"]["candidate"]["coverageCounts"]["unavailable"], 1)
+        json.dumps(report, allow_nan=False)
 
     def test_report_cost_gate_controls_overall_result_only_when_enabled(self):
         before = benchmark_case("one", 100.0)

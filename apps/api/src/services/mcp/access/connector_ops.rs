@@ -58,7 +58,7 @@ mod tests {
             principal_id: Uuid::from_u128(2),
             parent_principal_id: None,
             workspace_id: None,
-            token_kind: AuthTokenKind::Principal(crate::domains::iam::PrincipalKind::ApiToken),
+            token_kind: AuthTokenKind::Principal(crate::domains::iam::PrincipalKind::ApiToken, 1),
             scopes: Vec::new(),
             grants,
             workspace_memberships: Vec::new(),

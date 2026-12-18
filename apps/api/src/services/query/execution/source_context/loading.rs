@@ -1,5 +1,8 @@
-use crate::infra::knowledge_plane::ChunkLexicalQuery;
+use futures::{StreamExt, TryStreamExt, stream};
 
+use crate::infra::{knowledge_plane::ChunkLexicalQuery, knowledge_rows::KnowledgeChunkSearchRow};
+
+use super::super::retrieve::{MAX_CONCURRENT_LEXICAL_QUERIES, timed_stage};
 use super::{
     AppState, Context, HashMap, HashSet, KnowledgeChunkRow, KnowledgeDocumentRow,
     LexicalQueryOrigin, LiteralKind, QueryAct, QueryIR, QueryScope, QueryTargetKind,
@@ -44,6 +47,23 @@ pub(super) struct FallbackStructuredSearchInput {
     pub(super) include_long_focus_terms: bool,
 }
 
+pub(super) async fn structured_probe_scores(
+    searches: impl Iterator<Item = impl Future<Output = anyhow::Result<Vec<KnowledgeChunkSearchRow>>>>,
+    key: fn(&KnowledgeChunkSearchRow) -> Uuid,
+) -> anyhow::Result<HashMap<Uuid, f32>> {
+    // Keep the first error in term order, even when a later probe finishes first.
+    let mut batches =
+        std::pin::pin!(stream::iter(searches).buffered(MAX_CONCURRENT_LEXICAL_QUERIES));
+    let mut scores = HashMap::<Uuid, f32>::new();
+    while let Some(rows) = batches.try_next().await? {
+        for row in rows {
+            let score = row.score as f32;
+            scores.entry(key(&row)).and_modify(|best| *best = best.max(score)).or_insert(score);
+        }
+    }
+    Ok(scores)
+}
+
 pub(super) async fn load_fallback_structured_search_source_context(
     scope: SourceContextLoadScope<'_>,
     input: FallbackStructuredSearchInput,
@@ -58,9 +78,8 @@ pub(super) async fn load_fallback_structured_search_source_context(
         return Ok(Vec::new());
     }
 
-    let mut score_by_chunk = HashMap::<Uuid, f32>::new();
-    for term in search_terms {
-        let rows = state
+    let searches = search_terms.into_iter().map(|term| async move {
+        state
             .search_store
             .search_chunks(ChunkLexicalQuery {
                 library_id,
@@ -74,16 +93,13 @@ pub(super) async fn load_fallback_structured_search_source_context(
             .await
             .with_context(|| {
                 format!("failed to run fallback structured source context search for {term}")
-            })?;
-        for row in rows {
-            score_by_chunk
-                .entry(row.chunk_id)
-                .and_modify(|existing| {
-                    *existing = existing.max(row.score as f32);
-                })
-                .or_insert(row.score as f32);
-        }
-    }
+            })
+    });
+    let score_by_chunk = timed_stage(
+        "retrieve.structured_fallback_probes",
+        structured_probe_scores(searches, |row| row.chunk_id),
+    )
+    .await?;
     if score_by_chunk.is_empty() {
         return Ok(Vec::new());
     }
@@ -177,9 +193,8 @@ pub(super) async fn load_structured_inventory_profile_source_context(
         return Ok(Vec::new());
     }
 
-    let mut revision_scores = HashMap::<Uuid, f32>::new();
-    for term in search_terms {
-        let rows = state
+    let searches = search_terms.into_iter().map(|term| async move {
+        state
             .search_store
             .search_chunks(ChunkLexicalQuery {
                 library_id,
@@ -193,14 +208,13 @@ pub(super) async fn load_structured_inventory_profile_source_context(
             .await
             .with_context(|| {
                 format!("failed to search source profiles for structured inventory term {term}")
-            })?;
-        for row in rows {
-            revision_scores
-                .entry(row.revision_id)
-                .and_modify(|score| *score = score.max(row.score as f32))
-                .or_insert(row.score as f32);
-        }
-    }
+            })
+    });
+    let revision_scores = timed_stage(
+        "retrieve.structured_inventory_probes",
+        structured_probe_scores(searches, |row| row.revision_id),
+    )
+    .await?;
     if revision_scores.is_empty() {
         return Ok(Vec::new());
     }

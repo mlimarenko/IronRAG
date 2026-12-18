@@ -24,7 +24,9 @@ import native_surface_evidence as native  # noqa: E402
 from apps.api.benchmarks.lifecycle_state import (  # noqa: E402
     ANSWER_DISPOSITIONS,
     RUNTIME_LIFECYCLE_STATES,
+    TURN_REFERENCES,
     VERIFICATION_STATES,
+    document_window_bounds,
 )
 
 RECEIPT_SCHEMA_VERSION = 1
@@ -39,7 +41,6 @@ MINIMUM_PAIRS_FLOOR = 10
 P90_TARGET_RATIO = Decimal("0.75")
 SURFACES = ("ui", "external_mcp")
 SURFACE_ROLES = {"ui": "ui_parent", "external_mcp": "external_mcp_call"}
-REFERENCE_KINDS = ("chunk", "prepared_segment", "technical_fact", "entity", "relation")
 STATUS_PRESENT = "present"
 STATUS_NONE = "none"
 STATUS_ABSENT = "absent"
@@ -430,23 +431,43 @@ def validate_links(value: Any, label: str) -> dict:
     }
 
 
-def validate_reference_item(raw_item: Any, expected_revision_ids: set[str], label: str) -> dict:
+def validate_reference_item(raw_item: Any, catalog: benchmark.VerifiedCatalog, label: str) -> dict:
+    window = isinstance(raw_item, dict) and raw_item.get("kind") == "document_window"
+    locator = {"documentId", "sliceStartOffset", "sliceEndOffset"} if window else {"id"}
     item = object_fields(
         raw_item,
         {
-            "kind", "id", "documentId", "revisionId", "sourceId", "textSha256",
+            "kind", *locator, "documentId", "revisionId", "sourceId", "textSha256",
             "byteStart", "byteEnd", "label", "entityType", "predicate",
             "normalizedAssertion",
         },
-        {"kind", "id", "revisionId"},
+        {"kind", *locator, "revisionId"},
         f"{label}.item",
     )
     kind = item["kind"]
-    if kind not in REFERENCE_KINDS:
+    if not isinstance(kind, str) or kind not in TURN_REFERENCES:
         raise ValueError(f"invalid {label}.kind")
     revision_id = require_uuid(item["revisionId"], f"{label}.revisionId")
-    if revision_id not in expected_revision_ids:
+    document = catalog.by_revision.get(revision_id)
+    if document is None:
         raise ValueError(f"{label} contains a foreign or stale revision")
+    if window:
+        start, end = document_window_bounds(item, label)
+        identity = {
+            "documentId": require_uuid(item["documentId"], f"{label}.documentId"),
+            "sliceStartOffset": start,
+            "sliceEndOffset": end,
+        }
+    else:
+        identity = {
+            "id": require_uuid(item["id"], f"{label}.id"),
+            "documentId": optional_uuid(item.get("documentId"), f"{label}.documentId"),
+        }
+    document_id = identity["documentId"]
+    if kind == "chunk" and document_id is None:
+        raise ValueError(f"{label} chunk requires documentId")
+    if document_id is not None and document.document_id != document_id:
+        raise ValueError(f"{label} contains a foreign or stale document revision pair")
     byte_start = item.get("byteStart")
     byte_end = item.get("byteEnd")
     if (byte_start is None) != (byte_end is None):
@@ -461,8 +482,7 @@ def validate_reference_item(raw_item: Any, expected_revision_ids: set[str], labe
         raise ValueError(f"invalid {label}.textSha256")
     return {
         "kind": kind,
-        "id": require_uuid(item["id"], f"{label}.id"),
-        "documentId": optional_uuid(item.get("documentId"), f"{label}.documentId"),
+        **identity,
         "revisionId": revision_id,
         "sourceId": optional_string(item.get("sourceId"), f"{label}.sourceId"),
         "textSha256": text_sha256,
@@ -479,7 +499,7 @@ def validate_reference_item(raw_item: Any, expected_revision_ids: set[str], labe
     }
 
 
-def validate_references(value: Any, expected_revision_ids: set[str], label: str) -> dict:
+def validate_references(value: Any, catalog: benchmark.VerifiedCatalog, label: str) -> dict:
     value = object_fields(
         value, {"status", "rangesStatus", "items"}, {"status", "rangesStatus", "items"}, label
     )
@@ -497,10 +517,15 @@ def validate_references(value: Any, expected_revision_ids: set[str], label: str)
     if status != STATUS_PRESENT and raw_items:
         raise ValueError(f"{label} items require present status")
 
-    items = [
-        validate_reference_item(raw_item, expected_revision_ids, label)
-        for raw_item in raw_items
-    ]
+    items = []
+    owners = {}
+    for raw_item in raw_items:
+        item = validate_reference_item(raw_item, catalog, label)
+        if item["kind"] == "chunk":
+            benchmark.register_chunk_owner(
+                owners, item["id"], item["documentId"], item["revisionId"]
+            )
+        items.append(item)
 
     ranges = [item for item in items if item["byteStart"] is not None]
     if ranges_status == STATUS_PRESENT and len(ranges) != len(items):
@@ -509,6 +534,10 @@ def validate_references(value: Any, expected_revision_ids: set[str], label: str)
         raise ValueError(f"{label} declared missing ranges but some items carry them")
     if not items and ranges_status == STATUS_PRESENT:
         raise ValueError(f"{label} without items cannot declare present ranges")
+    # Every reference has a unique catalog revision, even when it omits documentId.
+    revisions = dict.fromkeys(item["revisionId"] for item in items)
+    if list(revisions) != list(catalog.by_revision):
+        raise ValueError(f"{label} catalog differs from the canonical projection")
     return {"status": status, "rangesStatus": ranges_status, "items": items}
 
 
@@ -590,15 +619,17 @@ def validate_readiness(value: Any, label: str) -> dict:
     ):
         raise ValueError(f"{label} present status requires at least one field")
     readiness_fields = (
-        normalized["lifecycleState"], normalized["finalAnswerReady"],
+        normalized["lifecycleState"], normalized["answerDisposition"], normalized["finalAnswerReady"],
         normalized["finalizable"], normalized["clarificationRequired"],
+        normalized["completionRequired"],
     )
     normalized["ready"] = (
-        all(field is not None for field in readiness_fields)
-        and normalized["lifecycleState"] == "completed"
+        normalized["lifecycleState"] == "completed"
+        and normalized["answerDisposition"] == "factual_ready"
         and normalized["finalAnswerReady"] is True
         and normalized["finalizable"] is True
         and normalized["clarificationRequired"] is False
+        and normalized["completionRequired"] is False
         and normalized["failureCode"] is None
     ) if all(field is not None for field in readiness_fields) else None
     return normalized
@@ -711,17 +742,20 @@ def validate_manifest_surface(
     value = object_fields(
         value,
         {
-            "role", "execution", "revisionIds", "capture", "visibleTextSha256",
+            "role", "execution", "verifiedCatalog", "capture", "visibleTextSha256",
             "ledgerSha256", "latencyMs", "latencySource", "replay", "recovery",
         },
-        {"role", "execution", "revisionIds", "capture", "visibleTextSha256"},
+        {"role", "execution", "verifiedCatalog", "capture", "visibleTextSha256"},
         label,
     )
     role = value["role"]
     if role != SURFACE_ROLES[surface]:
         raise ValueError(f"invalid {label}.role")
     execution = validate_execution(value["execution"], surface, f"{label}.execution")
-    revision_ids = uuid_list(value["revisionIds"], f"{label}.revisionIds")
+    records = value["verifiedCatalog"]
+    if not isinstance(records, list) or len(records) > MAX_REFERENCES:
+        raise ValueError(f"invalid {label}.verifiedCatalog")
+    catalog = benchmark.parse_catalog_documents(records)
     visible_text_sha256 = value["visibleTextSha256"]
     capture = validate_manifest_capture(
         visible_text_sha256, value["capture"], surface, label
@@ -743,7 +777,7 @@ def validate_manifest_surface(
     return {
         "role": role,
         "execution": execution,
-        "revisionIds": revision_ids,
+        "verifiedCatalog": catalog,
         "capture": capture,
         "visibleTextSha256": visible_text_sha256,
         "ledgerSha256": ledger_sha256,
@@ -995,7 +1029,7 @@ def validate_receipt(
     visible = validate_receipt_visible(receipt["visible"], expected_surface, surface)
     references = validate_references(
         receipt["references"],
-        set(expected_surface["revisionIds"]),
+        expected_surface["verifiedCatalog"],
         "receipt.references",
     )
     links = validate_links(receipt["links"], "receipt.links")
@@ -1018,6 +1052,7 @@ def validate_receipt(
         "execution": execution,
         "visible": visible,
         "references": references,
+        "verifiedCatalog": expected_surface["verifiedCatalog"],
         "links": links,
         "preserveSpans": preserve_spans,
         "verification": verification,
@@ -1150,10 +1185,18 @@ def evaluate_visible_evidence(
     evaluation = benchmark.evaluate_answer_evidence(
         case,
         answer_text=receipt["visible"]["text"],
-        chunk_reference_count=sum(item["kind"] == "chunk" for item in items),
+        chunk_reference_count=benchmark.count_relevant_chunk_references(
+            [
+                {"chunkId": item["id"], "documentId": item["documentId"], "revisionId": item["revisionId"]}
+                for item in items if item["kind"] == "chunk"
+            ],
+            case.relevant_documents,
+            verified_catalog=receipt["verifiedCatalog"],
+        ),
         prepared_segment_reference_count=sum(
             item["kind"] == "prepared_segment" for item in items
         ),
+        document_window_reference_count=sum(item["kind"] == "document_window" for item in items),
         technical_fact_reference_count=sum(
             item["kind"] == "technical_fact" for item in items
         ),

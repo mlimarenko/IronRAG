@@ -113,6 +113,18 @@ pub enum EnrichmentScope {
     TextAndEmbedding,
 }
 
+impl EnrichmentScope {
+    /// Only an absent plan means full enrichment. A malformed plan cannot authorize graph work.
+    pub(crate) fn from_identity(identity: Option<&serde_json::Value>) -> anyhow::Result<Self> {
+        let Some(value) = identity.and_then(|identity| identity.get("enrichmentScope")) else {
+            return Ok(Self::Full);
+        };
+        serde_json::from_value(value.clone()).map_err(|error| {
+            anyhow::anyhow!("persisted enrichment scope is not an admitted plan: {error}")
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ContentMutation {
     pub id: Uuid,

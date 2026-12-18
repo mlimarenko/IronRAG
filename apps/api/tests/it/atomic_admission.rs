@@ -366,13 +366,13 @@ async fn check_blocked_request(
     Ok((router, api))
 }
 
-async fn check_advisory_lock(
+async fn check_advisory_lock<T>(
     fixture: &ContentLifecycleFixture,
-    blocker: sqlx::Transaction<'_, sqlx::Postgres>,
+    blocker: T,
     request: axum::extract::Request,
 ) -> Result<()> {
     let (_, api) = check_blocked_request(fixture, request).await?;
-    blocker.rollback().await?;
+    drop(blocker);
     api.close().await;
     Ok(())
 }
@@ -783,7 +783,10 @@ async fn visibility_contract_http_intent_is_strict_authorized_and_replayable() -
     result
 }
 
-fn content_request(fixture: &ContentLifecycleFixture, key: &str) -> ContentAdmissionRequest {
+pub(super) fn content_request(
+    fixture: &ContentLifecycleFixture,
+    key: &str,
+) -> ContentAdmissionRequest {
     ContentAdmissionRequest {
         workspace_id: fixture.workspace_id,
         library_id: fixture.library_id,
@@ -1252,7 +1255,7 @@ async fn visibility_contract_mcp_append_dispatcher_replays_busy_and_denied_heads
         let principal = iam_repository::create_principal(pg, "api_token", "MCP append replay", None).await?;
         let auth = AuthContext {
             token_id: Uuid::now_v7(), principal_id: principal.id, parent_principal_id: None,
-            workspace_id: Some(fixture.workspace_id), token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken),
+            workspace_id: Some(fixture.workspace_id), token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
             scopes: vec!["document_write".to_owned(), "library_write".to_owned(), "operation_read".to_owned()],
             grants: ["document_write", "library_write", "operation_read"].into_iter().map(|permission| AuthGrant {
                 id: Uuid::now_v7(), resource_kind: "workspace".to_owned(), resource_id: fixture.workspace_id,
@@ -1998,7 +2001,7 @@ async fn check_pending_intent_replacement(fixture: &ContentLifecycleFixture) -> 
     Ok(())
 }
 
-async fn web_capture_materialization_request(
+pub(super) async fn web_capture_materialization_request(
     fixture: &ContentLifecycleFixture,
     key: &str,
 ) -> Result<WebCaptureMaterializationAdmissionRequest> {
@@ -3412,7 +3415,7 @@ async fn admit_existing_replacement(
     Ok((document.id, bundle.mutation.id, base_revision.id))
 }
 
-async fn admit_replacement_intent(
+pub(super) async fn admit_replacement_intent(
     fixture: &ContentLifecycleFixture,
     payload: &ContentAdmissionRequest,
     key: &str,

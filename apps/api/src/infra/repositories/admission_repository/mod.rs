@@ -6,6 +6,7 @@ mod web;
 
 pub(crate) use content::{AdmissionSource, admit_content_request, update_document_hint};
 pub use content::{admit_content_with_failpoint, admit_visibility_intent_with_failpoint};
+pub(crate) use materialization::admit_web_capture_in_transaction;
 pub use materialization::admit_web_capture_materialization_with_failpoint;
 pub use types::{
     AdmissionError, AdmissionFailpoint, AdmissionIngestJobRow, AdmissionOutcome,
@@ -15,8 +16,9 @@ pub use types::{
     WebRunAdmissionBundle, WebRunAdmissionRequest,
 };
 pub use web::admit_web_run_with_failpoint;
+pub(crate) use web::{WebPageAdmission, queue_web_discovered_page};
 
-use sqlx::{Postgres, Transaction};
+use sqlx::{Acquire, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 use self::types::{AdmissionIngestJobRow as JobRow, MutationIdentityRow};
@@ -24,6 +26,7 @@ use super::{content_mutation_repository, ops_repository};
 
 const MUTATION_COLUMNS: &str = content_mutation_repository::content_mutation_projection!();
 
+#[derive(Clone, Copy)]
 pub(super) struct MutationKey<'a> {
     workspace_id: Uuid,
     principal_id: Option<Uuid>,
@@ -42,7 +45,8 @@ const KEY_OWNERS: &str = "select r.id, r.workspace_id, r.idempotency_scope,
 pub(crate) async fn begin_request_admission(
     postgres: &sqlx::PgPool,
 ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
-    let mut transaction = postgres.begin().await?;
+    // Deduplication must see the writer that committed while we waited.
+    let mut transaction = postgres.begin_with("begin isolation level read committed").await?;
     // pg_settings reports milliseconds; zero means unlimited. Keep stricter limits.
     sqlx::query(
         "select set_config('lock_timeout', least(nullif(setting::int, 0), 2000)::text, true)
@@ -53,26 +57,124 @@ pub(crate) async fn begin_request_admission(
     Ok(transaction)
 }
 
-async fn lock_library(
+enum DocumentTarget<'a> {
+    Existing(Uuid),
+    Create {
+        external_key: Option<&'a str>,
+        key: MutationKey<'a>,
+        page: Option<&'a WebCaptureMaterializationAdmissionRequest>,
+    },
+    WebRun,
+}
+
+impl DocumentTarget<'_> {
+    async fn reserve(
+        self,
+        transaction: &mut Transaction<'_, Postgres>,
+        library_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        use super::ingest_repository::preparation::try_document_turn;
+
+        match self {
+            Self::WebRun => Ok(true),
+            Self::Existing(id) => try_document_turn(transaction, id).await,
+            Self::Create { external_key, key, page } => {
+                // Reserve only the document that can be locked. A replay bypasses
+                // deduplication, and a duplicate skips the external-key lookup.
+                let replay = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
+                    "select item.document_id from ({KEY_OWNERS}) owner
+                     join content_mutation_item item on item.mutation_id = owner.id
+                     where owner.workspace_id = $5 and owner.idempotency_scope = $3
+                       and not owner.historical and item.document_id is not null"
+                )))
+                .bind(key.surface)
+                .bind(key.key)
+                .bind(key.scope)
+                .bind(key.principal_id)
+                .bind(key.workspace_id)
+                .fetch_optional(&mut **transaction)
+                .await?;
+                if let Some(id) = replay {
+                    return try_document_turn(transaction, id).await;
+                }
+                if let Some(page) = page
+                    && let Some(id) =
+                        materialization::readable_duplicate(transaction, page, false).await?
+                {
+                    return try_document_turn(transaction, id).await;
+                }
+                if let Some(external_key) = external_key
+                    && let Some(id) = sqlx::query_scalar(
+                        "select id from content_document where library_id = $1
+                         and external_key = $2 and document_state = 'active'",
+                    )
+                    .bind(library_id)
+                    .bind(external_key.trim())
+                    .fetch_optional(&mut **transaction)
+                    .await?
+                {
+                    return try_document_turn(transaction, id).await;
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+async fn lock_document_admission(
     transaction: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
     library_id: Uuid,
+    target: DocumentTarget<'_>,
 ) -> Result<(), AdmissionError> {
-    let locked = sqlx::query_as::<_, (Uuid, String)>(
-        "select id, lifecycle_state::text as lifecycle_state
-         from catalog_library
-         where id = $1 and workspace_id = $2
-         for no key update",
+    // Only the first admission competes with the prepared writer.
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('content.admission:' || $1::uuid::text, 0))",
     )
     .bind(library_id)
-    .bind(workspace_id)
-    .fetch_optional(&mut **transaction)
+    .execute(&mut **transaction)
     .await?;
-    let Some((locked_id, lifecycle_state)) = locked else {
+    let mut turn = transaction.begin().await?;
+    super::ingest_repository::preparation::queue_publication(&mut turn, library_id).await?;
+    if let Some(state) = lock_library_state(&mut turn, workspace_id, library_id, true).await? {
+        require_active(library_id, &state)?;
+        if target.reserve(&mut turn, library_id).await? {
+            turn.commit().await?;
+            return Ok(());
+        }
+    }
+    // A lifecycle owner may need the writer's job. Drop the turn before
+    // waiting on it or on a document already reserved by that writer.
+    turn.rollback().await?;
+    let Some(state) = lock_library_state(transaction, workspace_id, library_id, false).await?
+    else {
         return Err(AdmissionError::InvariantViolation("workspace/library scope does not exist"));
     };
+    require_active(library_id, &state)
+}
+
+async fn lock_library_state(
+    transaction: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    skip_locked: bool,
+) -> Result<Option<String>, sqlx::Error> {
+    let mut query =
+        QueryBuilder::new("select lifecycle_state::text from catalog_library where id = ");
+    query
+        .push_bind(library_id)
+        .push(" and workspace_id = ")
+        .push_bind(workspace_id)
+        .push(" for no key update");
+    if skip_locked {
+        query.push(" skip locked");
+    }
+    query.build_query_scalar().fetch_optional(&mut **transaction).await
+}
+
+fn require_active(library_id: Uuid, lifecycle_state: &str) -> Result<(), AdmissionError> {
     if lifecycle_state != "active" {
-        return Err(AdmissionError::LibraryArchived { library_id: locked_id });
+        return Err(AdmissionError::LibraryArchived { library_id });
     }
     Ok(())
 }

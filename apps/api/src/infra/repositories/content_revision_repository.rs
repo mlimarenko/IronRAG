@@ -125,8 +125,8 @@ macro_rules! content_revision_projection {
 }
 
 #[derive(Debug, Clone)]
-pub enum UpdateRevisionStorageKeyOutcome {
-    Updated(Box<ContentRevisionRow>),
+pub(crate) enum UpdateRevisionStorageKeyOutcome {
+    Updated,
     RevisionNotFound,
     KnowledgeProjectionNotFound,
 }
@@ -328,27 +328,10 @@ where
     .await
 }
 
-/// Reports whether any durable row still references `storage_key`.
-///
-/// The staged-blob reclaimer calls this before deleting a just-written blob,
-/// while holding the per-library content storage advisory lock
-/// (`content.library.storage:<library>`) that every admission also holds from
-/// before its blob write until its commit. The lock, not merely a committed-row
-/// scan, is what makes the answer safe: a concurrent admission of the identical
-/// checksum-derived key cannot be between its write and its commit while the
-/// lock is held here, so once this returns `false` no in-flight admission can
-/// still commit a revision that shares the key.
-///
-/// The key space is content-addressed (`content/{ws}/{lib}/{digest}-{name}`) and
-/// shared: a web snapshot written by the recursive crawl is recorded in
-/// `content_web_discovered_page.snapshot_storage_key`, and the web-refetch path
-/// stages the identical key through the same guard. A probe that looked only at
-/// `content_revision` would delete a snapshot a discovered page still needs, so
-/// every referencing table is scanned. The probe is bounded (`limit 1`). Errors
-/// are not "unreferenced": the caller treats an error as "assume referenced" and
-/// leaves the object.
-pub async fn storage_key_is_referenced(
-    postgres: &PgPool,
+/// Check both owners after acquiring the object or exclusive library lock.
+/// READ COMMITTED sees any writer that committed while the lock was pending.
+pub(crate) async fn storage_key_is_referenced(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
     storage_key: &str,
 ) -> Result<bool, sqlx::Error> {
     let referenced = sqlx::query_scalar::<_, i32>(
@@ -358,29 +341,18 @@ pub async fn storage_key_is_referenced(
          limit 1",
     )
     .bind(storage_key)
-    .fetch_optional(postgres)
+    .fetch_optional(&mut **transaction)
     .await?;
     Ok(referenced.is_some())
 }
 
-pub async fn update_revision_storage_key(
-    postgres: &PgPool,
-    revision_id: Uuid,
-    storage_key: Option<&str>,
+pub(crate) async fn update_revision_storage_key(
+    mut transaction: sqlx::Transaction<'_, Postgres>,
+    expected: &ContentRevisionRow,
+    storage_key: &str,
 ) -> Result<UpdateRevisionStorageKeyOutcome, sqlx::Error> {
-    let mut transaction = postgres.begin().await?;
-    let Some((document_id, workspace_id, library_id)) = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-        "select document_id, workspace_id, library_id
-         from content_revision
-         where id = $1",
-    )
-    .bind(revision_id)
-    .fetch_optional(&mut *transaction)
-    .await?
-    else {
-        transaction.rollback().await?;
-        return Ok(UpdateRevisionStorageKeyOutcome::RevisionNotFound);
-    };
+    let (revision_id, document_id, workspace_id, library_id) =
+        (expected.id, expected.document_id, expected.workspace_id, expected.library_id);
     if !super::catalog_repository::lock_library_for_lifecycle_event_with_executor(
         &mut *transaction,
         workspace_id,
@@ -391,33 +363,40 @@ pub async fn update_revision_storage_key(
         transaction.rollback().await?;
         return Ok(UpdateRevisionStorageKeyOutcome::RevisionNotFound);
     }
-    let updated = sqlx::query_as::<_, ContentRevisionRow>(concat!(
+    let changed = sqlx::query(
         "update content_revision
          set storage_key = $2
          where id = $1
            and document_id = $3
            and workspace_id = $4
            and library_id = $5
-           and storage_key is distinct from $2
-         returning
-            ",
-        content_revision_projection!()
-    ))
+           and checksum = $6
+           and storage_key is not distinct from $7",
+    )
     .bind(revision_id)
     .bind(storage_key)
     .bind(document_id)
     .bind(workspace_id)
     .bind(library_id)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    let changed = updated.is_some();
-    let revision = if let Some(updated) = updated {
-        updated
-    } else {
-        get_revision_by_id_with_executor(&mut *transaction, revision_id)
-            .await?
-            .ok_or(sqlx::Error::RowNotFound)?
-    };
+    .bind(&expected.checksum)
+    .bind(&expected.storage_key)
+    .execute(&mut *transaction)
+    .await?
+    .rows_affected()
+        == 1;
+    if !changed {
+        let current = get_revision_by_id_with_executor(&mut *transaction, revision_id).await?;
+        if !current.is_some_and(|row| {
+            row.document_id == document_id
+                && row.workspace_id == workspace_id
+                && row.library_id == library_id
+                && row.checksum == expected.checksum
+                && row.storage_key.as_deref() == Some(storage_key)
+        }) {
+            transaction.rollback().await?;
+            return Ok(UpdateRevisionStorageKeyOutcome::RevisionNotFound);
+        }
+    }
     let projection_updated = sqlx::query(
         "update knowledge_revision
          set storage_ref = $2
@@ -455,7 +434,7 @@ pub async fn update_revision_storage_key(
         .await?;
     }
     transaction.commit().await?;
-    Ok(UpdateRevisionStorageKeyOutcome::Updated(Box::new(revision)))
+    Ok(UpdateRevisionStorageKeyOutcome::Updated)
 }
 
 pub async fn list_revisions_by_ids(

@@ -15,49 +15,77 @@ cp .env.example .env
 cp routing.yaml.example routing.yaml
 ```
 
-Set `IRONRAG_BASE_URL`, `IRONRAG_API_TOKEN`, `ADMIN_BEARER_TOKEN`, source
-credentials and `IRONRAG_VERSION` in `.env`. Use the exact release tag,
-including the leading `v`. In `routing.yaml`, map source items to
-`workspace-slug/library-slug`. Check the [reader permissions](#youtrack-production-admission)
-before enabling YouTrack.
+In `.env`, set the source credentials, `IRONRAG_BASE_URL` and `IRONRAG_VERSION`
+(the server release tag, including `v`). Use separate tokens:
+
+- Give `IRONRAG_API_TOKEN` [`library_write`](../docs/en/IAM.md) on each
+  target library. `document_write` alone cannot create a document.
+- `ADMIN_BEARER_TOKEN` protects the connector's `/sync/status`, `/sync/run`
+  and webhook endpoints.
+
+In `routing.yaml`, map items to `workspace-slug/library-slug`. Check
+[who can read the documents](#youtrack-permissions-and-routing) before enabling YouTrack.
 
 ```sh
 docker compose config --quiet
 docker compose up -d
 ```
 
-`GET /health` reports the source and build version. To check a sweep, call
-`GET /sync/status` with `ADMIN_BEARER_TOKEN` as a bearer token. `active` shows
-progress; `last_report` describes the last finished sweep. Check
-`census_complete` and `dependent_census_complete` before relying on the counts.
-
 Choose `poll`, `webhook` or `both` as supported by the source. The connector
-reloads `routing.yaml` before a sweep or webhook. When upgrading, start the
-API first: the connector needs `revisionAdmission` to
-[verify accepted replacements](ARCHITECTURE.md#replacements-and-retries).
+checks `routing.yaml` for changes before a sweep or webhook.
+
+Upgrade the API first. Before listing source items, the connector checks
+`GET /v1/version` for `contentVisibilityContract: "visibility-intent/2"`.
+It caches a successful check for the client session. For a replacement bound
+to a visibility intent, it checks `revisionAdmission` in the
+[operation status](ARCHITECTURE.md#replacements-and-retries).
+
+## Check a sweep
+
+`GET /health` reports the source and build version. For progress, call
+`GET /sync/status` with `ADMIN_BEARER_TOKEN` as a bearer token. You do not
+need to start another sweep.
+
+- `active` shows the current sweep. `in_flight` includes items waiting for
+  a slot, so it can exceed `SYNC_CONCURRENCY`. `items_completed` counts
+  attempts, including failures.
+- `last_report` shows the last finished sweep in this process. Match
+  `started_at` to the sweep you want. After a restart, `last_report` is
+  `null` until a sweep finishes. For earlier runs, look for `sync.done` in
+  the logs by `run_id`.
+- `last_report.slo_met` requires both `census_complete` and
+  `dependent_census_complete`, zero `errors`, `item_timeouts`, `deferred`
+  and `reap_list_failures`, and `duration_seconds` no greater than
+  `target_duration_seconds` (default: 7200). Check `sync.slo_breached`
+  for the counters if the sweep missed its target.
+- `rate_limited_responses` counts HTTP 429 responses from IronRAG, not the
+  source. Check the source logs separately. A recovered 429 alone does not
+  make `slo_met` false.
 
 ### One YouTrack item
 
-Stop the service before running `--once` against its state volume. Use the
-same settings and routing file. Set `ISSUE_ID` or `ARTICLE_ID` to the internal
-YouTrack ID and run one command:
+Wait for the current sweep to finish. Stop the service before running `--once`
+with the same [state volume](#state-volume-permissions), settings and routing
+file. Set `ISSUE_ID` or `ARTICLE_ID` to the internal YouTrack ID and run one command:
 
 ```bash
 ironrag-connector youtrack --once --kind issue --item-id "$ISSUE_ID"
 ironrag-connector youtrack --once --kind article --item-id "$ARTICLE_ID"
 ```
 
-The command checks scope, access and related content for one item. It skips
-inaccessible, excluded or restricted items without removing existing copies.
-Use a full sweep to reconcile access changes.
+`--once` can change documents. The initial check skips inaccessible,
+excluded, restricted or unrouted items without changing their copies.
+If the item passes, the connector reads it again before writing. A loss
+of access at that point can [require deletion](ARCHITECTURE.md#fetch-outcomes).
+Only a full sweep can find items missing from the source listing.
 
 The default plan includes graph processing. Add
 `--enrichment-scope text_and_embedding` to process only text and embeddings.
 If you lose the response, repeat the command with the same plan. Switching
-to `full` can create another revision.
+from `text_and_embedding` to `full` can create another revision.
 
-Exit code 0 means the command returned a result. Check the JSON `action` and
-`detail` for skipped, unrouted or deferred work. Restart the service when done.
+Exit code 0 means the command returned a result. Check `action`, `detail`
+and, when present, `deferred`. Restart the service when done.
 
 ### Execute one admitted ingest job
 
@@ -88,6 +116,10 @@ if you need longer.
 
 ## State volume permissions
 
+Run one writer per state volume. By default the service and `--once` use
+`ironrag-connector-<source>.pid` beside `STATE_DB_PATH`. If you override
+`PIDFILE_PATH`, use the same path on the shared volume for both.
+
 The containers run as UID 10001. The state volume must be writable by that user.
 To set ownership on the BookStack volume selected by Compose:
 
@@ -96,161 +128,99 @@ docker compose run --rm --no-deps --user 0 --cap-add CHOWN --entrypoint chown \
   bookstack-connector -R 10001:10001 /var/lib/ironrag-connector
 ```
 
-For the Git connector, a mounted deploy key must be owned by 10001 and
-belongs at `/var/lib/ironrag-connector/.ssh/` — the connector user's home.
+For the Git connector, mount the deploy key under
+`/var/lib/ironrag-connector/.ssh/` with UID 10001 as its owner.
+
+Use a local volume that supports `flock`. If you see `PidfileBusyError`,
+wait for the other writer to exit. Never delete the lock file while a
+writer is running. The file stays on disk after shutdown. A PID left
+after a crash does not block a restart.
 
 ## Sources
 
 | Source | Reads | Notes |
 |---|---|---|
-| `bookstack` | pages, books, shelves, attachments, images | webhook + poll; multimodal |
+| `bookstack` | pages, attachments, images | [REST and webhooks](ARCHITECTURE.md#authenticated-rest) or [public HTML polling](ARCHITECTURE.md#guest-polling) |
 | `confluence` | pages and attachments | [webhook + poll](deploy/confluence/OPERATIONS.md) |
-| `gitrepos` | files in git repositories | poll; shells out to the `git` CLI, so its image carries `git` and `openssh-client` |
-| `youtrack` | Knowledge Base articles, issues, comments and safe related metadata | poll only; deployment requires a source/target reader-set proof |
-| `echo` | an in-memory dict | the reference adapter; not shipped as an image |
+| `gitrepos` | files in Git repositories | [poll selected branches](ARCHITECTURE.md#git-repositories); the image includes `git` and `openssh-client` |
+| `youtrack` | articles, issues, comments and related metadata | poll only; check reader permissions below |
+| `echo` | an in-memory dictionary | reference adapter only; no image |
 
-A sweep may delete a previously indexed document only after a complete
-census. An adapter that cannot enumerate part of its source (a git repo that
-fails to fetch, a listing record it cannot parse) still pushes what it did
-enumerate, then ends the sweep with `IncompleteCensusError`; the report shows
-`census_complete: false` and nothing is reaped until a later sweep proves the
-absence. Files an operator excludes by configuration (patterns, size ceiling,
-repo or branch lists) are outside the census scope and follow `on_missing`.
+### When documents disappear
 
-Dependents (a page's attachments and inline images) are proven by their
-parent, not by the census: a complete parent fetch claims its dependent set
-durably and releases what it omitted. Released copies are deleted only by the
-dependent reaper after a complete sweep proves every enumerated owning parent;
-a legacy owner without claims can still reference a shared copy. Deleting a
-page releases its membership, but its dependents await the same gate, each
-still obeying its own kind's
-`on_missing` (BookStack images default to `ignore` and survive). The report's
-`dependent_census_complete` says whether every enumerated parent that owns
-copies was proven; until then dependent kinds are not reaped. A dependent the
-server proves is unsupported (`failureDisposition=content_unsupported`, from a
-failed operation or a synchronous 400 admission problem) is
-terminally accounted -- claimed, not materialized, kept against the reaper --
-so it neither errors nor withholds the phase; any other dependent failure stays
-an error and withholds it.
+If a listing fails, the connector processes the items it found but does not
+delete documents just because they were missing from that list. Check
+`census_complete`. Excluding files, branches or repositories in configuration
+changes the scope of the next listing. Check `on_missing` **before** narrowing it.
 
-A validated, identity-bound terminal operation failure of a POLICY primary
-does not prevent applying its actual fetched dependent set. Only a settled
-dependent phase records that real census (including a genuinely empty set);
-dependent failure or deferral records none. The primary still counts as an
-error and webhooks still fail. Its cursor is not advanced, so a later sweep
-retries the primary without changing historical failed operations. Unvalidated
-failures, incomplete fetches and REQUIRED materializations remain fail-closed.
+Attachments and inline images can belong to several pages. Cleanup waits
+until `dependent_census_complete` is true, keeps shared copies and applies
+each kind's `on_missing` policy. BookStack images default to `ignore`.
+See [how the connector tracks ownership](ARCHITECTURE.md#cleanup).
 
-In `webhook` mode, connectors with dependents automatically request a background
-canonical sweep after each authenticated, parsed webhook delivery, including a
-handler failure. Requests coalesce; the webhook response does not wait for the
-sweep. Cleanup uses the same complete-census gate and waits behind any active
-manual sweep. A sweep never requests another sweep itself: an unproven owner
-keeps its copies until a later delivery or manual sweep proves it. The periodic
-poller remains disabled in this mode.
+In `webhook` mode, connectors with dependents request a background sweep
+after each authenticated, parsed delivery, even if its handler fails. Several
+deliveries can share a sweep. The webhook response does not wait for cleanup,
+and there is no periodic poll.
 
-### YouTrack production admission
+### YouTrack permissions and routing
 
-The YouTrack connector embeds fully paginated comments, attachment metadata and
-eligible issue links in each article or issue document. It reads related
-collections twice consecutively, orders comments by `(created, id)`, and puts
-the normalized related state into the parent change token. Comment sync is
-switched per kind in `routing.yaml` -- `policies.issue.include_comments` and
-`policies.article.include_comments`, both default `true` and independent, and
-hot-reloaded with the file. A disabled kind never requests its comment
-endpoint, its documents carry no comment section, and its change tokens move so
-the next sweep rematerializes it. There is no environment counterpart.
-`YOUTRACK_CUSTOM_FIELDS` is the only custom-field allowlist; requesting all
-project fields is not supported. Each admitted field can route by the exact
-fact name `custom_field:<verbatim YouTrack name>`. There are no fixed field
-aliases or case/slug normalization, and the adapter discards an unconfigured
-field before inspecting or copying its value.
+Before enabling a route, verify that every reader of the target library can
+read every item routed to it, including comments and attachments. Record that
+check. `UnlimitedVisibility` does not override project permissions. If access
+can narrow between polls, keep the route disabled unless access is also
+enforced at query time. See [visibility rules](ARCHITECTURE.md#visibility-and-target-audience).
 
-The token account needs `Read Project Basic`, `Read Article` and `Read Issue`
-throughout the admitted scope, `Read Article Comment` / `Read Issue Comment`
-for each kind whose comments are enabled, plus access to every included
-attachment descriptor and linked issue target. Issue comment completeness is
-checked against `Issue.commentsCount` while issue comments are enabled. The
-article-comments endpoint promises only all comments accessible to that account
-and articles expose no independent comment count, so article-comment
-completeness also requires an explicit permission/audience admission.
+1. Give the connector account `Read Project Basic`, `Read Article` and
+   `Read Issue` on the selected projects, plus access to the included
+   attachment metadata and linked issues.
+2. In `routing.yaml`, set `policies.issue.include_comments` and
+   `policies.article.include_comments` independently. Both default to `true`.
+   Enable `Read Issue Comment` and `Read Article Comment` for the kinds you
+   include. YouTrack exposes no independent article comment count, so verify
+   that the account can see all intended comments.
+3. Use `project_id` for a route that should survive a project rename.
+   List the custom fields to read in `YOUTRACK_CUSTOM_FIELDS`. Route by
+   `custom_field:<verbatim YouTrack name>` using the exact spelling and case.
+   The [example](deploy/youtrack/routing.yaml.example) checks project rules
+   first. To route matching issues to the review queue instead, move that
+   rule above the project rules and add `Product / Area` to the field list.
 
-The connector rechecks articles and issues on every sweep, even when their
-tokens match. If the original revision is still current and the source, plan
-and copies are unchanged, the check does not create another revision.
+The connector checks articles and issues on every sweep. It reuses the
+published revision when the source, route, plan, copies and ownership still
+match. Moving an item hides the old copies but preserves their history.
+A failed or deferred replacement does not advance the cursor.
 
-Both kinds use `REQUIRED`. A missing parent, loss of a previously indexed
-child or an access check that cannot establish safe visibility requires
-removing all exact-key copies, even with `on_missing=ignore`. A route change
-instead makes old copies unreadable and keeps their history. If the new
-revision fails or is deferred, the source cursor does not advance.
-
-With a valid routing file, no matching rule and no default is an intentional
-absence for these `REQUIRED` kinds: every exact-key copy is removed, including
-under `on_missing=ignore`. Catalog resolution failures and rejected routing
-reloads are not absence decisions; they preserve indexed content and the last
-valid routing snapshot.
-
-`UnlimitedVisibility` alone does not prove that an IronRAG reader may see the
-same data: it is evaluated underneath YouTrack project permissions. Before
-enabling a production route, record evidence that the target library's readers
-are a subset of the readers for the projected YouTrack corpus, or provide an
-IAM/ACL mapping. That containment must hold through every permitted ACL change,
-because polling cannot make the final YouTrack read and the IronRAG mutation
-one transaction. If an item can become narrower than the target audience, the
-route is inadmissible without an ACL-aware query-time authorization boundary;
-`REQUIRED` cleanup only bounds stale persistence after detection. An unproven
-public-corpus assumption is not acceptable.
-The full field, visibility, deletion and request-cost contracts are in
-[`ARCHITECTURE.md`](ARCHITECTURE.md#youtrack).
-
-Complete replacements synchronize title and citation-hint metadata as well as
-the indexed bytes. Optional fields are normalized from the complete replacement,
-never inherited from an older revision. Synchronization requires the fixed
-`contentVisibilityContract: "visibility-intent/2"` capability before source
-enumeration. REQUIRED success requires a matching READY operation, current
-readable revision and intent, together with public denial of every historical
-route copy. Mutation-item identity records immutable admission lineage, not
-continued readability.
+Both kinds use `REQUIRED`. Even with `on_missing=ignore`, the connector
+removes all exact-key copies if the parent disappears from a complete listing,
+an indexed child becomes inaccessible, or a valid configuration has neither
+a matching rule nor a default. A rejected reload keeps the last valid rules.
+Catalog errors do not establish that an item is missing.
 
 ## Developing
 
 From the repository root:
 
 ```bash
-make connectors-test          # the whole suite
-make connectors-gates         # local ruff lint and format checks, mypy, lock check and the suite
+make connectors-test          # all connector tests
+make connectors-gates         # tests, Ruff, mypy and lock check
 ```
 
-or directly:
-
-```bash
-uv sync --directory connectors --all-extras
-uv run --directory connectors pytest -q
-```
-
-Everything is one distribution (`ironrag-connectors`) with one lock file, one
-Ruff/mypy/pytest configuration and one test run. A change to the framework is
-verified against every source that uses it, in the same pipeline, before it
-can merge.
+All sources share one distribution (`ironrag-connectors`) and lock file.
+The receipt tests also build a Rust example from the backend.
 
 ## Adding a source
 
-1. `src/ironrag_connector/sources/<name>/` — an adapter, a settings class, and
-   whatever vendor client it needs.
+1. Put the adapter, settings and source client in `src/ironrag_connector/sources/<name>/`.
 2. Export a `PLUGIN = SourcePlugin(...)` from that package's `__init__.py`. Its
    `adapter_factory(settings, policies)` receives the live per-kind policy
    table; keep the reference only if the projection reads a policy field.
 3. Add it to `_sources()` in [`registry.py`](src/ironrag_connector/registry.py).
-4. Tests in `tests/sources/test_<name>_*.py` — unique basenames, no `__init__.py`.
-5. A deployment template in `deploy/<name>/` and, if it ships as an image, a
-   target in the [`Dockerfile`](Dockerfile) and a row in the release workflow.
-
-The registry is a dict rather than a packaging entry point on purpose: a
-string-keyed plugin registry is invisible to type checking and to the dead-code
-gates, so a deleted registration would leave code that only looks used.
+4. Add tests in `tests/sources/test_<name>_*.py` with unique basenames and no `__init__.py`.
+5. Add a template in `deploy/<name>/`. If you ship an image, add a target
+   in the [`Dockerfile`](Dockerfile) and a row in the release workflow.
 
 ## Reference
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — how each source maps its vendor's model onto IronRAG, and the invariants that must hold.
-- [`CHANGELOG.md`](../CHANGELOG.md) — release history.
+- [Source mappings, retries and cleanup](ARCHITECTURE.md)
+- [Release history](../CHANGELOG.md)

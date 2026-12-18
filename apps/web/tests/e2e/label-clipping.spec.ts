@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-import { openMockedApp, watchBrowserIssues } from './mock-app'
+import { openMockedApp, waitForRouteData, watchBrowserIssues } from './mock-app'
 
 const componentsCss = readFileSync(resolve(process.cwd(), 'src/styles/components.css'), 'utf8')
 
@@ -135,10 +135,15 @@ for (const locale of ['ru', 'en']) {
         },
         { locale, theme },
       )
-      await openMockedApp(page, '/admin/system', {
-        authenticated: true,
-        telemetryConsent: 'denied',
-      })
+      await waitForRouteData(
+        page,
+        () =>
+          openMockedApp(page, '/admin/system', {
+            authenticated: true,
+            telemetryConsent: 'denied',
+          }),
+        (url) => url.pathname === '/v1/ready',
+      )
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
       const guide = page.locator('.mcp-guide')
       const promptName = locale === 'ru' ? 'Системный промпт' : 'System prompt preview'

@@ -1,14 +1,14 @@
+use super::super::chunk_support::{
+    complete_source_unit_text, document_has_exact_readable_revision,
+};
 use super::{
     AppState, Context, HashMap, HashSet, KnowledgeChunkRow, KnowledgeDocumentRow,
     KnowledgeStructuredBlockRow, QueryIR, QueryScope, RuntimeMatchedChunk,
-    SOURCE_SLICE_DEFAULT_COUNT, SOURCE_SLICE_MAX_COUNT, SourceSliceDirection, SourceSliceFilter,
-    SourceSliceSpec, Uuid, current_document_revision_id, excerpt_for, focused_excerpt_for,
-    focused_record_unit_excerpt, is_record_stream_source_profile_row,
-    rendering::{
-        map_companion_chunk, source_context_companion_text_should_replace,
-        source_context_companion_visible_text,
-    },
-    repair_technical_layout_noise, score_value, source_local_evidence_line_score,
+    SOURCE_SLICE_DEFAULT_COUNT, SOURCE_SLICE_MAX_COUNT, SourceSliceFilter, SourceSliceSpec, Uuid,
+    excerpt_for, focused_excerpt_for, focused_record_unit_excerpt,
+    is_record_stream_source_profile_row,
+    rendering::map_companion_chunk,
+    score_value,
     types::{
         SOURCE_CONTEXT_EXCERPT_CHARS, SOURCE_CONTEXT_SLICE_BONUS,
         SOURCE_CONTEXT_SLICE_PROFILE_BONUS, SOURCE_UNIT_CHUNK_KIND, SourceContextCandidate,
@@ -48,58 +48,40 @@ pub(super) async fn apply_ordered_source_slice_context(
     };
     let count = source_slice_count(slice);
     let release_marker_required = matches!(slice.filter, SourceSliceFilter::ReleaseMarker);
-    let unit_blocks = match slice.direction {
-        SourceSliceDirection::Head | SourceSliceDirection::All => state
-            .document_store
-            .list_head_source_unit_blocks_by_revision(
-                candidate.revision_id,
-                count,
-                temporal_start,
-                temporal_end,
-                release_marker_required,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to load ordered source-unit head slice for revision {}",
-                    candidate.revision_id
-                )
-            })?,
-        SourceSliceDirection::Tail => state
-            .document_store
-            .list_tail_source_unit_blocks_by_revision(
-                candidate.revision_id,
-                count,
-                temporal_start,
-                temporal_end,
-                release_marker_required,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to load ordered source-unit tail slice for revision {}",
-                    candidate.revision_id
-                )
-            })?,
-    };
+    let unit_blocks = state
+        .document_store
+        .list_source_unit_blocks_by_revision(
+            candidate.revision_id,
+            slice.direction,
+            count,
+            temporal_start,
+            temporal_end,
+            release_marker_required,
+        )
+        .await
+        .with_context(|| {
+            format!("failed to load ordered source units for revision {}", candidate.revision_id)
+        })?;
     let source_unit_support_chunks_by_block =
         source_unit_support_chunks_by_block(state, candidate.revision_id, &unit_blocks).await?;
 
     let mut selected = Vec::with_capacity(count.saturating_add(1));
     let profile_score = candidate.best_score + SOURCE_CONTEXT_SLICE_PROFILE_BONUS;
-    if let Some(profile) =
+    let Some(profile) =
         map_companion_chunk(profile_row, profile_score, document_index, plan_keywords)
-    {
-        selected.push(profile);
-    }
+    else {
+        return Ok(None);
+    };
+    selected.push(profile);
     let slice_score = candidate.best_score + SOURCE_CONTEXT_SLICE_BONUS;
     for block in unit_blocks.into_iter().take(count) {
         let support_chunk = source_unit_support_chunks_by_block.get(&block.block_id);
-        if let Some(unit) =
+        let Some(unit) =
             map_source_unit_block(block, support_chunk, slice_score, document_index, plan_keywords)
-        {
-            selected.push(unit);
-        }
+        else {
+            return Ok(None);
+        };
+        selected.push(unit);
     }
 
     if selected.len() <= 1 {
@@ -231,22 +213,24 @@ pub(super) fn map_source_unit_block(
     focus_keywords: &[String],
 ) -> Option<RuntimeMatchedChunk> {
     let document = document_index.get(&block.document_id)?;
-    let current_revision_id = current_document_revision_id(document)?;
-    if block.revision_id != current_revision_id {
+    // Wide records can produce several blocks with a repeated header. A
+    // whole field group is not necessarily a whole record for head/tail.
+    if !document_has_exact_readable_revision(document, block.revision_id)
+        || document.library_id != block.library_id
+        || document.workspace_id != block.workspace_id
+        || usize::try_from(block.span_end?.checked_sub(block.span_start?)?).ok()?
+            != block.normalized_text.chars().count()
+    {
         return None;
     }
+    let support_chunk = support_chunk?;
+    let source_text = complete_source_unit_text(support_chunk, &block)?.to_owned();
     let document_label = document
         .title
         .clone()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| document.file_name.clone())
         .unwrap_or_else(|| document.external_key.clone());
-    let unit_text = if block.text.trim().is_empty() {
-        block.normalized_text.clone()
-    } else {
-        block.text.clone()
-    };
-    let source_text = source_unit_visible_text(&unit_text, support_chunk);
     let excerpt =
         focused_record_unit_excerpt(&source_text, focus_keywords, SOURCE_CONTEXT_EXCERPT_CHARS)
             .unwrap_or_else(|| {
@@ -259,65 +243,15 @@ pub(super) fn map_source_unit_block(
                 }
             });
     Some(RuntimeMatchedChunk {
-        chunk_id: support_chunk.map(|chunk| chunk.chunk_id).unwrap_or(block.block_id),
+        chunk_id: support_chunk.chunk_id,
         document_id: block.document_id,
         revision_id: block.revision_id,
         chunk_index: block.ordinal,
         chunk_kind: Some(SOURCE_UNIT_CHUNK_KIND.to_string()),
         document_label,
         excerpt,
-        score_kind: crate::services::query::execution::RuntimeChunkScoreKind::SourceContext,
+        score_kind: super::super::RuntimeChunkScoreKind::OrderedSourceSlice,
         score: Some(score),
         source_text,
-    })
-}
-
-pub(super) fn source_unit_visible_text(
-    unit_text: &str,
-    support_chunk: Option<&KnowledgeChunkRow>,
-) -> String {
-    let unit_text = repair_technical_layout_noise(unit_text);
-    let Some(support_chunk) = support_chunk else {
-        return unit_text;
-    };
-    let support_text = source_context_companion_visible_text(support_chunk);
-    if !source_unit_support_text_should_extend(&support_text, &unit_text) {
-        return unit_text;
-    }
-    format!("{}\n{}", unit_text.trim_end(), support_text.trim_start())
-}
-
-pub(super) fn source_unit_support_text_should_extend(candidate: &str, current: &str) -> bool {
-    let candidate = candidate.trim();
-    let current = current.trim();
-    if candidate.is_empty() {
-        return false;
-    }
-    let normalized_candidate = candidate.split_whitespace().collect::<Vec<_>>().join(" ");
-    let normalized_current = current.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized_candidate.is_empty()
-        || normalized_candidate == normalized_current
-        || normalized_current.contains(&normalized_candidate)
-    {
-        return false;
-    }
-    normalized_candidate.contains(&normalized_current)
-        || source_context_companion_text_should_replace(candidate, current)
-        || source_unit_support_text_has_new_salient_lines(candidate, current)
-        || candidate.chars().count() > current.chars().count().saturating_add(64)
-}
-
-pub(super) fn source_unit_support_text_has_new_salient_lines(
-    candidate: &str,
-    current: &str,
-) -> bool {
-    let normalized_current =
-        current.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    candidate.lines().map(str::trim).any(|line| {
-        if line.is_empty() || source_local_evidence_line_score(line, &[]) == 0 {
-            return false;
-        }
-        let normalized_line = line.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        !normalized_line.is_empty() && !normalized_current.contains(&normalized_line)
     })
 }

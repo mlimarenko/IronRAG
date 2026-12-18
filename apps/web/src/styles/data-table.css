@@ -19,10 +19,17 @@
     min-block-size: 2rem;
   }
   .pui-data-table__heading {
-    flex-wrap: nowrap;
-    inline-size: max-content;
+    inline-size: 100%;
     min-inline-size: 100%;
     gap: 0.125rem;
+  }
+  .pui-data-table__table:has(colgroup) :is(.pui-data-table__heading > span, td) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .pui-data-table__table:not(:has(colgroup)) .pui-data-table__heading {
+    flex-wrap: nowrap;
+    inline-size: max-content;
   }
 
   .pui-data-table__region {
@@ -61,8 +68,27 @@
   .pui-data-table__table thead {
     position: sticky;
     top: 0;
-    z-index: 1;
+    z-index: 3;
     background: var(--pui-surface);
+  }
+
+  .pui-data-table__table :is(th, td)[data-pinned] {
+    position: sticky;
+    inset-inline-start: var(--pui-pin-offset, 0px);
+    background: var(--pui-surface);
+    border-inline-end: 1px solid var(--pui-border);
+  }
+  .pui-data-table__table thead th[data-pinned] {
+    z-index: 4;
+  }
+  .pui-data-table__table tbody td[data-pinned] {
+    z-index: 2;
+  }
+  .pui-data-table__table tbody tr:hover td[data-pinned] {
+    background: var(--pui-soft);
+  }
+  .pui-data-table__table tbody tr[data-selected] td[data-pinned] {
+    background: var(--pui-highlight);
   }
 
   .pui-data-table__table tr:last-child td {
@@ -113,7 +139,15 @@
 
   .pui-data-table__sort {
     justify-content: flex-start;
-    padding-inline: 0.375rem;
+    max-inline-size: 100%;
+  }
+  .pui-data-table__table:has(colgroup) .pui-data-table__sort {
+    gap: 0.25rem;
+    padding-inline: 0.125rem;
+  }
+  .pui-data-table__sort > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .pui-data-table__sort-mark {
     color: var(--pui-muted);
@@ -133,7 +167,17 @@
     clip-path: polygon(0 14%, 100% 14%, 64% 54%, 64% 83%, 36% 96%, 36% 54%);
   }
 
+  @media (forced-colors: active) {
+    .pui-data-table__funnel {
+      forced-color-adjust: none;
+      background: ButtonText;
+    }
+  }
+
   .pui-data-table__selection {
+    inline-size: auto;
+  }
+  .pui-data-table__table:not(:has(colgroup)) .pui-data-table__selection {
     inline-size: 1%;
   }
 
@@ -228,6 +272,85 @@
     margin-inline-start: auto;
     color: var(--pui-muted);
     font-variant-numeric: tabular-nums;
+  }
+
+  .pui-table-columns {
+    display: grid;
+    gap: 0.5rem;
+    min-inline-size: 0;
+  }
+  .pui-table-columns__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    min-inline-size: 0;
+  }
+  .pui-table-columns__list {
+    display: grid;
+    gap: 0.25rem;
+    max-block-size: min(24rem, 55dvh);
+    min-inline-size: 0;
+    margin: 0;
+    padding: 0.125rem;
+    border: 0;
+    overflow: auto;
+  }
+  .pui-table-column {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.375rem;
+    min-inline-size: 0;
+    padding: 0.25rem;
+    border-radius: var(--pui-radius);
+  }
+  .pui-table-column[data-hidden] {
+    color: var(--pui-muted);
+  }
+  .pui-table-column[data-pinned] {
+    background: var(--pui-soft);
+  }
+  .pui-table-column__visibility {
+    min-inline-size: 0;
+    padding: 0;
+    cursor: pointer;
+  }
+  .pui-table-column__visibility > span {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+  .pui-table-column__controls {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.125rem;
+  }
+  .pui-table-column__width-input.pui-input {
+    inline-size: 4.5rem;
+    min-inline-size: 0;
+    padding-inline: 0.375rem;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+  }
+
+  @media (max-width: 480px) {
+    .pui-table-column {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .pui-table-column__controls {
+      flex-wrap: wrap;
+      justify-content: flex-start;
+    }
+  }
+
+  @media (max-width: 480px), (pointer: coarse) {
+    .pui-table-column__controls .pui-button,
+    .pui-table-column__width-input.pui-input,
+    .pui-table-column__visibility {
+      min-inline-size: 2.75rem;
+      min-block-size: 2.75rem;
+    }
   }
 
   @media (pointer: coarse) {

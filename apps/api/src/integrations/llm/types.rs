@@ -7,6 +7,60 @@ use crate::shared::provider_http::DispatchAuthority;
 
 use super::OpenAiResponsesReplay;
 
+#[derive(Clone)]
+pub(crate) struct ToolImage {
+    pub(crate) source: (uuid::Uuid, uuid::Uuid),
+    pub(crate) pixels: u64,
+    mime: &'static str,
+    bytes: tokio_util::bytes::Bytes,
+}
+
+impl ToolImage {
+    pub(crate) fn new(
+        source: (uuid::Uuid, uuid::Uuid),
+        mime: &str,
+        bytes: Vec<u8>,
+    ) -> Option<Self> {
+        use crate::integrations::extraction_protocol::MAX_PIXELS;
+        use image::ImageDecoder as _;
+        let (mime, format) = match mime {
+            "image/png" => ("image/png", image::ImageFormat::Png),
+            "image/jpeg" => ("image/jpeg", image::ImageFormat::Jpeg),
+            "image/webp" => ("image/webp", image::ImageFormat::WebP),
+            _ => return None,
+        };
+        if bytes.is_empty() || image::guess_format(&bytes).ok()? != format {
+            return None;
+        }
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(MAX_PIXELS * 8);
+        reader.limits(limits);
+        let decoder = reader.into_decoder().ok()?;
+        let (width, height) = decoder.dimensions();
+        let pixels = u64::from(width) * u64::from(height);
+        if !(1..=MAX_PIXELS).contains(&pixels) {
+            return None;
+        }
+        image::DynamicImage::from_decoder(decoder).ok()?;
+        Some(Self { source, pixels, mime, bytes: bytes.into() })
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(super) fn data_url(&self) -> String {
+        super::request::image_data_url(self.mime, &self.bytes)
+    }
+}
+
+impl std::fmt::Debug for ToolImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolImage(<redacted>)")
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ChatRequest {
     pub provider_kind: String,
@@ -146,6 +200,9 @@ pub struct ChatMessage {
     #[serde(skip)]
     #[schema(ignore)]
     pub responses_replay: Option<OpenAiResponsesReplay>,
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub(crate) tool_image: Option<ToolImage>,
     /// Tool calls produced by the assistant on its previous turn.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tool_calls: Vec<ChatToolCall>,
@@ -165,6 +222,7 @@ impl ChatMessage {
             content: Some(content.into()),
             reasoning_content: None,
             responses_replay: None,
+            tool_image: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
@@ -178,6 +236,7 @@ impl ChatMessage {
             content: Some(content.into()),
             reasoning_content: None,
             responses_replay: None,
+            tool_image: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
@@ -191,6 +250,7 @@ impl ChatMessage {
             content: Some(content.into()),
             reasoning_content: None,
             responses_replay: None,
+            tool_image: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
@@ -204,6 +264,7 @@ impl ChatMessage {
             content: None,
             reasoning_content: None,
             responses_replay: None,
+            tool_image: None,
             tool_calls,
             tool_call_id: None,
             name: None,
@@ -223,6 +284,7 @@ impl ChatMessage {
             content: None,
             reasoning_content,
             responses_replay: None,
+            tool_image: None,
             tool_calls,
             tool_call_id: None,
             name: None,
@@ -240,6 +302,7 @@ impl ChatMessage {
             content: Some(content.into()),
             reasoning_content: None,
             responses_replay: None,
+            tool_image: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             name: Some(tool_name.into()),
@@ -362,6 +425,14 @@ pub struct VisionRequest {
     #[serde(skip)]
     #[schema(ignore)]
     pub(crate) dispatch: Option<DispatchAuthority>,
+}
+
+#[cfg(feature = "test-support")]
+impl VisionRequest {
+    #[must_use]
+    pub fn test_dispatch_authority(&self) -> Option<&DispatchAuthority> {
+        self.dispatch.as_ref()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

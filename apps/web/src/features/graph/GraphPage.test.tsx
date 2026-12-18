@@ -134,6 +134,14 @@ describe('GraphPage', () => {
     mocks.getDocument.mockResolvedValue({})
   })
 
+  it('renders the graph when the summary response omits document counts', async () => {
+    mocks.getSummary.mockResolvedValue({})
+
+    renderGraph()
+
+    expect(await screen.findByTestId('graph-canvas')).toHaveTextContent('Pipeline')
+  })
+
   it('explains partial coverage and links to all uncovered ready documents', async () => {
     mocks.getSummary.mockResolvedValue({
       ...readySummary,
@@ -267,7 +275,7 @@ describe('GraphPage', () => {
       expect(alert).toHaveTextContent('Не удалось загрузить граф')
       expect(alert).not.toHaveTextContent('Invalid graph terminal counts')
     } finally {
-      await i18n.changeLanguage('en')
+      await act(() => i18n.changeLanguage('en'))
     }
   })
 
@@ -285,7 +293,7 @@ describe('GraphPage', () => {
     renderGraph('/graph?nodeId=entity-1')
 
     expect(await screen.findByRole('complementary', { name: 'Selected node' })).toBeInTheDocument()
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await userEvent.setup().keyboard('{Escape}')
     await waitFor(() => {
       expect(screen.queryByRole('complementary', { name: 'Selected node' })).toBeNull()
     })

@@ -15,7 +15,10 @@ use uuid::Uuid;
 
 use crate::{
     app::config::Settings,
-    domains::deployment::{ContentStorageProvider, DeploymentTopology},
+    domains::{
+        content::ContentRevision,
+        deployment::{ContentStorageProvider, DeploymentTopology},
+    },
     services::content::error::ContentServiceError,
 };
 
@@ -307,31 +310,15 @@ impl ContentStorageService {
 
     /// Removes exactly one revision-source object.
     ///
-    /// This is the compensating action for a staged blob whose admission never
-    /// committed: `PersistedRevisionSourceGuard` reaches it through the
-    /// reclaimer on abnormal drop, and that reclaimer holds the per-library
-    /// content storage advisory lock across the reference check and this delete,
-    /// so no concurrent admission of the same content-addressed key can be
-    /// between its blob write and its commit. The key is accepted only when it
-    /// belongs to the supplied workspace/library (revision keys are
-    /// `content/{workspace}/{library}/{digest}-{name}`), so a mistaken caller
-    /// cannot delete another tenant's object. Returns whether an object was
-    /// removed; deleting an absent key is not an error.
-    ///
+    /// Keep the object or exclusive library lock from the reference check
+    /// through deletion. A foreign key is rejected; an absent object is a no-op.
     pub async fn delete_revision_source(
         &self,
         workspace_id: Uuid,
         library_id: Uuid,
         storage_key: &str,
     ) -> Result<bool, ContentServiceError> {
-        let expected_prefix = format!("content/{workspace_id}/{library_id}/");
-        if !storage_key.starts_with(&expected_prefix) {
-            return Err(ContentServiceError::InvalidRequest {
-                message: format!(
-                    "content storage key does not belong to workspace {workspace_id} library {library_id}"
-                ),
-            });
-        }
+        validate_revision_storage_key(workspace_id, library_id, storage_key)?;
         match &self.backend {
             ContentStorageBackend::Filesystem(provider) => provider.delete(storage_key).await,
             ContentStorageBackend::S3(provider) => provider.delete(storage_key).await,
@@ -368,6 +355,19 @@ impl ContentStorageService {
         }
     }
 
+    pub(crate) async fn read_verified_image_source(
+        &self,
+        revision: &ContentRevision,
+    ) -> Result<Vec<u8>, ContentServiceError> {
+        let key = revision.storage_key.as_deref().filter(|key| !key.trim().is_empty()).ok_or_else(
+            || ContentServiceError::InvalidRequest {
+                message: "document revision has no stored image source".to_owned(),
+            },
+        )?;
+        validate_revision_storage_key(revision.workspace_id, revision.library_id, key)?;
+        self.read_verified_revision_source(key, &revision.checksum, revision.byte_size).await
+    }
+
     /// Reads a revision source through the bounded read and returns its bytes
     /// only when they match the persisted admission identity.
     ///
@@ -382,11 +382,6 @@ impl ContentStorageService {
         expected_checksum: &str,
         expected_size: i64,
     ) -> Result<Vec<u8>, ContentServiceError> {
-        if !self.has_revision_source(storage_key).await? {
-            return Err(ContentServiceError::NotFound {
-                message: "stored content source not found".to_string(),
-            });
-        }
         let Ok(expected_size) = usize::try_from(expected_size) else {
             return Err(stored_source_identity_mismatch(
                 "stored content source size does not match the revision admission identity",
@@ -541,8 +536,28 @@ impl ContentStorageService {
     }
 }
 
+fn stored_source_not_found() -> ContentServiceError {
+    ContentServiceError::NotFound { message: "stored content source not found".to_owned() }
+}
+
 fn stored_source_identity_mismatch(message: &str) -> ContentServiceError {
     ContentServiceError::StateConflict { message: message.to_string() }
+}
+
+pub(crate) fn validate_revision_storage_key(
+    workspace_id: Uuid,
+    library_id: Uuid,
+    key: &str,
+) -> Result<(), ContentServiceError> {
+    validate_raw_storage_key(key)?;
+    if !key.starts_with(&format!("content/{workspace_id}/{library_id}/")) {
+        return Err(ContentServiceError::InvalidRequest {
+            message: format!(
+                "content storage key does not belong to workspace {workspace_id} library {library_id}"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn validate_graph_topology_key(
@@ -973,12 +988,17 @@ mod tests {
             .await
             .expect("persist image");
 
-        let result = storage
-            .read_revision_source_bounded(storage_key, 11)
-            .await
-            .expect("read bounded image");
-
-        assert_eq!(result, BoundedRevisionSource::Complete(b"image bytes".to_vec()));
+        for limit in [11, 1 << 20] {
+            let BoundedRevisionSource::Complete(bytes) = storage
+                .read_revision_source_bounded(storage_key, limit)
+                .await
+                .expect("read bounded image")
+            else {
+                panic!("image must fit the limit");
+            };
+            assert_eq!(bytes, b"image bytes");
+            assert!(bytes.capacity() <= bytes.len() + 1, "capacity: {}", bytes.capacity());
+        }
     }
 
     #[tokio::test]

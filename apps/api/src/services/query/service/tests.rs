@@ -38,11 +38,13 @@ use super::{
         map_execution_runtime_summary, map_relation_references, parse_query_verification_state,
     },
     session::{
+        admitted_search_chunk_is_readable, admitted_search_execution_is_hidden,
         build_conversation_runtime_context,
         build_conversation_runtime_context_with_external_history,
         build_prior_grounded_answer_context, derive_conversation_title,
+        filter_bound_replay_candidate_refs, filter_prior_replay_candidate_refs,
         normalize_explicit_conversation_title, prior_replay_candidate_refs,
-        select_prior_grounded_answer_replay_executions,
+        replay_protected_documents, select_prior_grounded_answer_replay_executions,
     },
 };
 

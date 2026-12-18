@@ -3,6 +3,47 @@ use super::{
     VisionRequest,
 };
 
+pub(super) fn raster_bytes(format: image::ImageFormat) -> Vec<u8> {
+    let mut output = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1).write_to(&mut output, format).unwrap();
+    output.into_inner()
+}
+
+pub(super) fn assert_png_data_url(url: &serde_json::Value) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let data = url.as_str().unwrap().strip_prefix("data:image/png;base64,").unwrap();
+    assert_eq!(STANDARD.decode(data).unwrap(), raster_bytes(image::ImageFormat::Png));
+}
+
+#[test]
+fn tool_image_is_validated_ephemeral_and_redacted() {
+    use super::{ChatMessage, ToolImage};
+
+    let source = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    for (mime, format) in [
+        ("image/png", image::ImageFormat::Png),
+        ("image/jpeg", image::ImageFormat::Jpeg),
+        ("image/webp", image::ImageFormat::WebP),
+    ] {
+        let bytes = raster_bytes(format);
+        let image = ToolImage::new(source, mime, bytes.clone()).unwrap();
+        assert_eq!(image.pixels, 1);
+        assert_eq!(image.byte_len(), bytes.len());
+        assert_eq!(format!("{image:?}"), "ToolImage(<redacted>)");
+        let mut message = ChatMessage::tool_result("call", "view", "result");
+        message.tool_image = Some(image.clone());
+        let serialized = serde_json::to_value(&message).unwrap();
+        assert!(serialized.get("tool_image").is_none());
+        let restored: ChatMessage = serde_json::from_value(serialized).unwrap();
+        assert!(restored.tool_image.is_none());
+        assert!(ToolImage::new(source, "image/gif", bytes.clone()).is_none());
+        assert!(ToolImage::new(source, "image/svg+xml", bytes).is_none());
+    }
+    assert!(ToolImage::new(source, "image/png", vec![]).is_none());
+    assert!(ToolImage::new(source, "image/png", b"not an image".to_vec()).is_none());
+    assert!(ToolImage::new(source, "image/jpeg", raster_bytes(image::ImageFormat::Png)).is_none());
+}
+
 fn assert_runtime_secret_is_redacted(
     value: &(impl serde::Serialize + std::fmt::Debug),
     secret: &str,

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import sys
@@ -22,34 +21,24 @@ from apps.api.benchmarks.grounded_query.run_live_benchmark import (
     CACHE_POLICIES,
     CASE_ORDER_POLICY,
     BenchmarkCase,
-    answer_item_failures,
     build_answer_latency_summary,
     build_completeness_summary,
     build_conversation_cost_summary,
     build_cost_summary,
     build_matrix_integrity,
     case_definition_sha256,
-    clarification_expectation_matches,
-    compute_marker_rank_metrics,
-    compute_rank_metrics,
-    contains_all,
-    contains_any,
-    contains_any_whole_word,
     conversation_cost_records,
     cost_decimal,
-    evaluate_answer_items,
+    evaluate_execution_detail,
     evaluate_host_snapshot,
     evaluate_host_snapshot_sequence,
-    first_answer_sentence,
-    lower_text,
-    matches_any_regex,
-    normalize_relevant_keys,
+    http_turn_in_session,
+    is_http_turn,
     normalized_artifact_digest,
+    parse_verified_catalog,
     permute_case_ids_for_round,
     preceding_turn_case,
-    references_contain_all_labels,
-    relation_references_contain_all_text,
-    summarize_search_hits,
+    same_query_turn,
     valid_artifact_digest,
     validate_answer_items,
     validate_data_state_identity,
@@ -60,6 +49,9 @@ from apps.api.benchmarks.grounded_query.run_live_benchmark import (
 from apps.api.benchmarks.lifecycle_state import (
     TREATMENT_INVARIANT_FIELDS,
     canonical_turn_payload,
+    evidence_sha256,
+    finite_number,
+    same_json_evidence,
 )
 from apps.api.benchmarks.dependency_identity import (
     PINNED_ATTESTATION_MODE,
@@ -72,17 +64,6 @@ DEFAULT_MAX_LATENCY_REGRESSION_PERCENT = 10.0
 DEFAULT_MAX_CANDIDATE_P50_MS = 12_000.0
 DEFAULT_MAX_CANDIDATE_P95_MS = 30_000.0
 COMPARISON_KINDS = ("code_change", "data_lifecycle")
-
-
-def stable_json_sha256(payload: Any) -> str:
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def valid_sha256(value: Any) -> bool:
@@ -182,21 +163,25 @@ def load_matrix(result_dir: Path) -> dict[str, Any]:
 
 def raw_evaluation_evidence(
     case: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    *, search_required: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, Any]:
     """Unpack the recorded API evidence, refusing anything the recomputation cannot redo."""
-    policy = case.get("casePolicy")
     raw = case.get("rawEvaluationEvidence")
-    if not isinstance(policy, dict) or not isinstance(raw, dict):
+    if not isinstance(raw, dict):
         raise ValueError("canonical comparison requires casePolicy and rawEvaluationEvidence")
-    if set(raw) != {"turnPayload", "executionDetail", "searchPayload"}:
+    if set(raw) != {"turnPayload", "executionDetail", "searchPayload", "verifiedChunkDocuments"}:
         raise ValueError("rawEvaluationEvidence schema is incomplete")
     turn = raw.get("turnPayload")
     detail = raw.get("executionDetail")
     search_evidence = raw.get("searchPayload")
+    if not isinstance(turn, dict) or not isinstance(detail, dict):
+        raise ValueError("rawEvaluationEvidence does not contain complete API evidence")
+    if not search_required:
+        if search_evidence is not None:
+            raise ValueError("unexpected search evidence for preceding HTTP turn")
+        return turn, detail, None, raw["verifiedChunkDocuments"]
     if (
-        not isinstance(turn, dict)
-        or not isinstance(detail, dict)
-        or not isinstance(search_evidence, dict)
+        not isinstance(search_evidence, dict)
         or set(search_evidence)
         != {"workspaceId", "libraryId", "queryText", "responsePayload"}
     ):
@@ -204,7 +189,7 @@ def raw_evaluation_evidence(
     search = search_evidence.get("responsePayload")
     if not isinstance(search, dict) or not isinstance(search.get("documentHits"), list):
         raise ValueError("rawEvaluationEvidence search response is incomplete")
-    return policy, turn, detail, search_evidence, search
+    return turn, detail, search_evidence, raw["verifiedChunkDocuments"]
 
 
 def verified_case_binding(
@@ -234,28 +219,6 @@ def verified_case_binding(
     ):
         raise ValueError("search evidence workspace differs from selected workspace")
     return expected_question
-
-
-def answer_policy_verdicts(
-    answer: str, policy: dict[str, Any]
-) -> tuple[bool, bool, bool]:
-    """Whether the answer satisfies the required, opening and forbidden clauses."""
-    required = contains_all(answer, policy.get("answer_required_all", []))
-    required = required and (
-        not policy.get("answer_required_any")
-        or contains_any(answer, policy.get("answer_required_any", []))
-    )
-    required = required and (
-        not policy.get("answer_required_regex_any")
-        or matches_any_regex(answer, policy.get("answer_required_regex_any", []))
-    )
-    opening_ok = not policy.get("answer_opening_required_any") or contains_any(
-        first_answer_sentence(answer), policy.get("answer_opening_required_any", [])
-    )
-    forbidden = contains_any_whole_word(
-        answer, policy.get("answer_forbidden_any", [])
-    ) or matches_any_regex(answer, policy.get("answer_forbidden_regex_any", []))
-    return required, opening_ok, forbidden
 
 
 def verified_case_definition(case: dict[str, Any]) -> BenchmarkCase:
@@ -322,11 +285,10 @@ def turn_history_failures(
             recorded,
             expected_library_id=expected_library_id,
             expected_workspace_id=expected_workspace_id,
+            search_required=not (index < len(turns) and is_http_turn(case)),
         )
         execution = recorded["rawEvaluationEvidence"]["turnPayload"]["execution"]
-        if execution["id"] in seen or (
-            turns and execution["conversationId"] != case.get("querySessionId")
-        ):
+        if execution["id"] in seen or not http_turn_in_session(recorded, case.get("querySessionId")):
             raise ValueError("turn history execution/session identity differs")
         seen.add(execution["id"])
         if index < len(turns):
@@ -334,7 +296,7 @@ def turn_history_failures(
                 f"turn:{expected.case_id}:{failure}"
                 for failure in verdict["failedChecks"]
             )
-        elif recorded["rawEvaluationEvidence"] != case["rawEvaluationEvidence"]:
+        elif not same_json_evidence(recorded["rawEvaluationEvidence"], case["rawEvaluationEvidence"]):
             raise ValueError("final turn history differs from final query evidence")
     return failures
 
@@ -354,7 +316,11 @@ def recompute_case_evaluation(
     )
     history = case.get("turnExecutions")
     if "turnExecutions" in case or turns:
-        if not isinstance(history, list) or len(history) != len(turns) + 1:
+        if (
+            not isinstance(history, list)
+            or len(history) != len(turns) + 1
+            or not all(isinstance(turn, dict) for turn in history)
+        ):
             raise ValueError("missing or incomplete turn history")
     final = recompute_turn_evaluation(
         case,
@@ -382,99 +348,56 @@ def recompute_turn_evaluation(
     *,
     expected_library_id: str | None = None,
     expected_workspace_id: str | None = None,
+    search_required: bool = True,
 ) -> dict[str, Any]:
-    verified_case_definition(case)
-    policy, turn, detail, search_evidence, search = raw_evaluation_evidence(case)
-    expected_question = verified_case_binding(
-        case,
-        search_evidence,
-        expected_library_id=expected_library_id,
-        expected_workspace_id=expected_workspace_id,
+    definition = verified_case_definition(case)
+    turn, detail, search_evidence, verified_record = raw_evaluation_evidence(
+        case, search_required=search_required
     )
-    canonical_turn = canonical_turn_payload(
+    expected_question = (
+        verified_case_binding(
+            case,
+            search_evidence,
+            expected_library_id=expected_library_id,
+            expected_workspace_id=expected_workspace_id,
+        )
+        if search_evidence is not None else definition.question
+    )
+    canonical_turn_payload(
         turn,
         expected_question=expected_question,
         expected_library_id=expected_library_id,
         expected_workspace_id=expected_workspace_id,
     )
-    canonical_detail = canonical_turn_payload(
+    if is_http_turn(case):
+        if not http_turn_in_session(case, case.get("querySessionId")):
+            raise ValueError("turn differs from the submitted query or session")
+    elif not same_query_turn(detail, turn):
+        raise ValueError("execution detail belongs to another turn")
+    validate_answer_items(
+        definition.expected_facts, definition.mandatory_caveats, root=Path(__file__).resolve().parent
+    )
+    canonical_turn_payload(
         detail,
         expected_question=expected_question,
         expected_library_id=expected_library_id,
         expected_workspace_id=expected_workspace_id,
     )
-    if (
-        canonical_detail["executionId"] != canonical_turn["executionId"]
-        or detail["execution"] != turn["execution"]
-        or detail["responseTurn"] != turn["responseTurn"]
-    ):
-        raise ValueError("execution detail belongs to another turn")
-    answer = canonical_turn["answerText"]
-    facts = policy.get("expected_facts", [])
-    caveats = policy.get("mandatory_caveats", [])
-    validate_answer_items(facts, caveats, root=Path(__file__).resolve().parent)
-    completeness = evaluate_answer_items(answer, facts, caveats)
-    summaries, search_text, ranked_documents, ranked_chunks = summarize_search_hits(search)
-    top_title = summaries[0]["title"] if summaries else None
-    top_ok = not policy.get("expected_documents_contains") or any(
-        lower_text(needle) in lower_text(top_title)
-        for needle in policy.get("expected_documents_contains", [])
+    if verified_record is None and detail["chunkReferences"]:
+        raise ValueError("missing verified chunk identities")
+    result = evaluate_execution_detail(
+        definition,
+        detail,
+        search_payload=search_evidence["responsePayload"] if search_evidence is not None else None,
+        search_required=search_required,
+        turn_payload=turn,
+        verified_catalog=parse_verified_catalog(verified_record, detail["chunkReferences"]),
     )
-    required, opening_ok, forbidden = answer_policy_verdicts(answer, policy)
-    chunk_refs = detail.get("chunkReferences", [])
-    prepared_refs = detail.get("preparedSegmentReferences", [])
-    fact_refs = detail.get("technicalFactReferences", [])
-    entity_refs = detail.get("entityReferences", [])
-    relation_refs = detail.get("relationReferences", [])
-    verification_state = detail.get("verificationState") or "not_run"
-    checks = {
-        "top_document": top_ok,
-        "retrieval_contains_required": contains_all(
-            search_text, policy.get("search_required_all", [])
-        ),
-        "answer_required": required,
-        "answer_opening_required": opening_ok,
-        "answer_forbidden": not forbidden,
-        "answer_clarification": clarification_expectation_matches(
-            policy.get("expected_clarification"), detail
-        ),
-        "chunk_references": len(chunk_refs) >= policy.get("min_chunk_reference_count", 0),
-        "prepared_segment_references": len(prepared_refs)
-        >= policy.get("min_prepared_segment_reference_count", 0),
-        "technical_fact_references": len(fact_refs)
-        >= policy.get("min_technical_fact_reference_count", 0),
-        "entity_references": len(entity_refs) >= policy.get("min_entity_reference_count", 0),
-        "relation_references": len(relation_refs)
-        >= policy.get("min_relation_reference_count", 0),
-        "entity_reference_labels": references_contain_all_labels(
-            entity_refs, policy.get("expected_entity_reference_labels_contains", [])
-        ),
-        "relation_reference_text": relation_references_contain_all_text(
-            relation_refs, policy.get("expected_relation_reference_text_contains", [])
-        ),
-        "verification_state": verification_state
-        in policy.get("allowed_verification_states", []),
-    }
-    rank_metrics = {
-        key: value
-        for key, value in {
-            "documents": compute_rank_metrics(
-                ranked_documents,
-                normalize_relevant_keys(policy.get("relevant_documents", [])),
-            ),
-            "chunks": compute_marker_rank_metrics(
-                ranked_chunks, policy.get("relevant_chunks", [])
-            ),
-        }.items()
-        if value is not None
-    }
-    for failure in answer_item_failures(completeness):
-        checks[failure] = False
     return {
-        "passed": all(checks.values()),
-        "failedChecks": [name for name, passed in checks.items() if not passed],
-        "rankMetrics": rank_metrics,
-        "answerCompleteness": completeness,
+        "passed": result["strictCasePass"],
+        "failedChecks": result["failedChecks"],
+        "rankMetrics": result["rankMetrics"],
+        "answerCompleteness": result["answerCompleteness"],
     }
 
 
@@ -1084,11 +1007,16 @@ def integrity_gate_passed(
 def build_benchmark_integrity_gate(
     baseline_matrix: dict[str, Any],
     candidate_matrix: dict[str, Any],
+    input_digests: dict[str, str | None],
     comparison_kind: str = "code_change",
 ) -> dict[str, Any]:
     """Require identical benchmark definitions, runtime knobs, and corpus bytes."""
     invalid_baseline: list[str] = []
     invalid_candidate: list[str] = []
+    if input_digests["baseline"] is None:
+        invalid_baseline.append("baseline.inputMatrixSha256")
+    if input_digests["candidate"] is None:
+        invalid_candidate.append("candidate.inputMatrixSha256")
     mismatches: list[str] = []
     baseline_integrity = validate_matrix_integrity(
         "baseline", baseline_matrix, invalid_baseline
@@ -1170,15 +1098,7 @@ def build_benchmark_integrity_gate(
     }
 
 def valid_case_latency(case: dict[str, Any]) -> float | None:
-    value = case.get("answerLatencyMs")
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(float(value))
-        or float(value) < 0.0
-    ):
-        return None
-    return float(value)
+    return finite_number(case.get("answerLatencyMs"), minimum=0.0)
 
 
 def paired_latency_summaries(
@@ -1242,37 +1162,19 @@ def build_latency_gate(
     breached_absolute_percentiles: list[str] = []
 
     for percentile in LATENCY_PERCENTILE_KEYS:
-        baseline_value = baseline.get(percentile)
-        candidate_value = candidate.get(percentile)
-        valid = (
-            not isinstance(baseline_value, bool)
-            and isinstance(baseline_value, (int, float))
-            and math.isfinite(float(baseline_value))
-            and float(baseline_value) >= 0.0
-            and not isinstance(candidate_value, bool)
-            and isinstance(candidate_value, (int, float))
-            and math.isfinite(float(candidate_value))
-            and float(candidate_value) >= 0.0
-        )
+        baseline_value = finite_number(baseline.get(percentile), minimum=0.0)
+        candidate_value = finite_number(candidate.get(percentile), minimum=0.0)
+        absolute_budget = absolute_budgets.get(percentile)
         regression_percent: float | None = None
         relative_passed = False
-        if valid:
-            regression_percent = latency_regression_percent(
-                float(baseline_value),
-                float(candidate_value),
-            )
+        absolute_passed = False
+        if baseline_value is not None and candidate_value is not None:
+            regression_percent = latency_regression_percent(baseline_value, candidate_value)
             relative_passed = (
                 regression_percent is not None
                 and regression_percent <= max_latency_regression_percent + 1e-9
             )
-        absolute_budget = absolute_budgets.get(percentile)
-        absolute_passed = (
-            valid
-            and (
-                absolute_budget is None
-                or float(candidate_value) <= absolute_budget + 1e-9
-            )
-        )
+            absolute_passed = absolute_budget is None or candidate_value <= absolute_budget + 1e-9
         percentile_passed = relative_passed and absolute_passed
         if not percentile_passed:
             regressed_percentiles.append(percentile)
@@ -1314,12 +1216,7 @@ def build_latency_gate(
 
 
 def valid_aggregate_rank_metric(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    normalized = float(value)
-    if not math.isfinite(normalized) or not 0.0 <= normalized <= 1.0:
-        return None
-    return normalized
+    return finite_number(value, minimum=0.0, maximum=1.0)
 
 
 def evaluate_aggregate_rank_metrics(
@@ -1490,10 +1387,7 @@ def build_retrieval_quality_gate(
 def normalized_case_rank_metric(value: Any) -> float | None:
     if isinstance(value, bool):
         return 1.0 if value else 0.0
-    if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
-        return None
-    normalized = float(value)
-    return normalized if 0.0 <= normalized <= 1.0 else None
+    return valid_aggregate_rank_metric(value)
 
 
 def build_correctness_gate(
@@ -1781,10 +1675,12 @@ def build_comparison_report(
 ) -> dict[str, Any]:
     if comparison_kind not in COMPARISON_KINDS:
         raise ValueError(f"unsupported comparison kind: {comparison_kind}")
+    input_digests = {
+        "baseline": evidence_sha256(baseline_matrix),
+        "candidate": evidence_sha256(candidate_matrix),
+    }
     benchmark_integrity_gate = build_benchmark_integrity_gate(
-        baseline_matrix,
-        candidate_matrix,
-        comparison_kind,
+        baseline_matrix, candidate_matrix, input_digests, comparison_kind
     )
     baseline_latency, candidate_latency, missing_paired_samples = (
         paired_latency_summaries(
@@ -1825,10 +1721,7 @@ def build_comparison_report(
         ),
         "executionCost": cost_comparison,
         "conversationCost": conversation_cost,
-        "inputMatrixSha256": {
-            "baseline": stable_json_sha256(baseline_matrix),
-            "candidate": stable_json_sha256(candidate_matrix),
-        },
+        "inputMatrixSha256": input_digests,
         "benchmarkIntegrityGate": benchmark_integrity_gate,
         "latencyGate": latency_gate,
         "correctnessGate": correctness_gate,
@@ -1871,8 +1764,11 @@ def print_rank_metric_delta(
         candidate_cases = int(candidate_family.get("caseCount", 0))
         print(f"  {family} cases: {baseline_cases} -> {candidate_cases}")
         for key in RANK_METRIC_KEYS:
-            baseline_value = float(baseline_family.get(key, 0.0))
-            candidate_value = float(candidate_family.get(key, 0.0))
+            baseline_value = valid_aggregate_rank_metric(baseline_family.get(key))
+            candidate_value = valid_aggregate_rank_metric(candidate_family.get(key))
+            if baseline_value is None or candidate_value is None:
+                print(f"    {key:6s} unavailable")
+                continue
             delta = candidate_value - baseline_value
             print(
                 f"    {key:6s} {baseline_value:.6f} -> "

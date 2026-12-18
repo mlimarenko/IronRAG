@@ -1,6 +1,116 @@
 use super::literal_coverage::literal_revision_targets;
 use super::*;
 
+#[tokio::test]
+async fn fixing_an_unsupported_literal_cannot_drop_a_required_transition() {
+    let question = "Which transitions are valid from Queued?";
+    let evidence = "FlowStage::Queued => &[FlowStage::Running, FlowStage::Aborted],";
+    let draft = "- `FlowStage::Running`\n- `FlowStage::Aborted`\n- `FlowStage::Invented`";
+    let mut generation =
+        evidence_reproduction_tests::verification_stage(draft.into(), evidence.into()).generation;
+    generation.query_ir = sample_ir_with_act(QueryAct::Enumerate, 0.9, None);
+    generation.query_ir.target_types = vec![QueryTargetKind::State];
+    generation.query_ir.literal_constraints =
+        vec![LiteralSpan { kind: LiteralKind::Identifier, text: "Queued".into() }];
+    generation.primary_answer_chunks[0].excerpt = evidence.into();
+    generation.primary_answer_chunks[0].source_text = evidence.into();
+    let mut stage =
+        verification::verify_generated_answer(Uuid::nil(), question, generation).await.unwrap();
+    assert!(literal_coverage::answer_needs_literal_revision(&stage));
+    let short = "- `FlowStage::Running`";
+    let mut shortened = stage.generation.clone();
+    shortened.answer = short.into();
+    let check =
+        verification::verify_generated_answer(Uuid::nil(), question, shortened).await.unwrap();
+    assert!(!literal_coverage::answer_needs_literal_revision(&check));
+    assert!(check.verification.warnings.iter().any(|w| w.code == "partial_coverage"));
+    assert!(
+        !literal_revision::accept_literal_revision(
+            Uuid::nil(),
+            question,
+            &mut stage,
+            short.into(),
+            &[],
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(stage.generation.answer, draft);
+}
+
+#[tokio::test]
+async fn subject_restoration_cannot_reintroduce_an_unquoted_result_as_a_source_literal() {
+    let question = "What does the label function return by default?";
+    let evidence = "function renderLabel(size = 3) {\n  return `${size} items`;\n}";
+    let draft = "The result is a count followed by the word items.";
+    let mut generation =
+        evidence_reproduction_tests::verification_stage(draft.into(), evidence.into()).generation;
+    generation.intent_profile.exact_literal_technical = true;
+    generation.query_ir = sample_ir_with_act(QueryAct::RetrieveValue, 0.9, None);
+    generation.query_ir.target_entities =
+        vec![EntityMention { label: "renderLabel".into(), role: EntityRole::Subject }];
+    generation.primary_answer_chunks[0].excerpt = evidence.into();
+    generation.primary_answer_chunks[0].source_text = evidence.into();
+    let mut stage =
+        verification::verify_generated_answer(Uuid::nil(), question, generation).await.unwrap();
+    let required = declared_subject_literal_revision_targets(
+        draft,
+        &stage.generation.query_ir,
+        evidence,
+        false,
+    );
+    assert_eq!(required, ["renderLabel"]);
+    for candidate in [
+        "The function returns the size followed by items.",
+        "renderLabel_preview appends the word items.",
+        "prerenderLabel appends the word items.",
+        "`renderLabel` returns `3 items`.",
+        "`renderLabel` returns 57 items by default.",
+    ] {
+        assert!(
+            !literal_revision::accept_literal_revision(
+                Uuid::nil(),
+                question,
+                &mut stage,
+                candidate.into(),
+                &required,
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(stage.generation.answer, draft);
+    }
+    let supported = "`renderLabel` uses `${size} items`. Substituting 3 for size gives 3 items.";
+    assert!(
+        literal_revision::accept_literal_revision(
+            Uuid::nil(),
+            question,
+            &mut stage,
+            supported.into(),
+            &required,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(stage.generation.answer, supported);
+    assert!(stage.verification.unsupported_literals.is_empty());
+}
+
+#[test]
+fn fidelity_preserves_all_named_subjects_without_adding_unrelated_declarations() {
+    let mut ir = sample_ir_with_act(QueryAct::Describe, 0.9, None);
+    ir.target_entities = ["WorkerPool", "TaskQueue", "RetryLoop"]
+        .map(|label| EntityMention { label: label.into(), role: EntityRole::Subject })
+        .into();
+    let evidence = "class WorkerPool:\n  pass\nclass TaskQueue:\n  pass\nclass RetryLoop:\n  pass";
+    let draft = "WorkerPool uses TaskQueue. RetryLoopStub is not a subject.";
+    assert!(declared_subject_literal_revision_targets(draft, &ir, evidence, false).is_empty());
+    assert_eq!(
+        declared_subject_literal_revision_targets(draft, &ir, evidence, true),
+        ["WorkerPool", "TaskQueue"]
+    );
+}
+
 #[test]
 fn literal_revision_rejects_internal_query_block_replacement() {
     let draft = "- `alpha-one` — supported item.\n- `alpha-two` — supported item.";
@@ -57,6 +167,7 @@ fn declared_subject_literal_revision_surfaces_evidence_spelling() {
             "The guard tracks failures and changes state.",
             &query_ir,
             evidence,
+            false,
         ),
         vec!["RequestGuard".to_string()],
     );
@@ -79,6 +190,7 @@ fn declared_subject_literal_revision_uses_typed_identifier_literals_only() {
             "The pool owns a bounded worker set.",
             &query_ir,
             evidence,
+            false,
         ),
         vec!["WorkerPool".to_string()],
     );
@@ -95,6 +207,7 @@ fn declared_subject_literal_revision_requires_a_declaration_and_total_omission()
             "RequestGuard tracks failures.",
             &query_ir,
             "class RequestGuard:\n    failure_count: int",
+            false,
         )
         .is_empty()
     );
@@ -103,6 +216,7 @@ fn declared_subject_literal_revision_requires_a_declaration_and_total_omission()
             "The guard tracks failures.",
             &query_ir,
             "RequestGuard is referenced here without a declaration body.",
+            false,
         )
         .is_empty()
     );
@@ -126,7 +240,8 @@ fn declared_subject_literal_revision_is_bounded_per_answer() {
         declared_subject_literal_revision_targets(
             "The handlers track state.",
             &query_ir,
-            &evidence
+            &evidence,
+            false,
         )
         .len(),
         8,
@@ -158,14 +273,14 @@ fn restoration_targets_only_the_questions_declared_subject() {
     // carries the subject identifier, so nothing is missing.
     let paraphrasing_answer = "The alpha_gateway runs in active mode with cache 4812.";
     assert!(
-        declared_subject_literal_revision_targets(paraphrasing_answer, &query_ir, evidence)
+        declared_subject_literal_revision_targets(paraphrasing_answer, &query_ir, evidence, false)
             .is_empty()
     );
 
     // Dropping the subject's own declared identifier still is.
     let subjectless_answer = "It runs in active mode with cache 4812.";
     assert_eq!(
-        declared_subject_literal_revision_targets(subjectless_answer, &query_ir, evidence),
+        declared_subject_literal_revision_targets(subjectless_answer, &query_ir, evidence, false),
         vec!["alpha_gateway".to_string()]
     );
 }

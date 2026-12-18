@@ -42,19 +42,25 @@ fn a_permitted_catalogue_without_the_server_answer_tool_is_usable() {
     assert!(validate_agent_tool_definitions(&[]).is_some());
 }
 
-#[test]
-fn child_execution_identity_comes_only_from_the_explicit_server_answer_result() {
-    let query = Uuid::from_u128(71);
-    let runtime = Uuid::from_u128(72);
-    let value = json!({
-        "executionId": query,
-        "runtimeExecutionId": runtime,
-        "items": [{ "executionId": Uuid::from_u128(73), "runtimeExecutionId": Uuid::from_u128(74) }]
-    });
-    assert_eq!(extract_child_query_execution_ids(GROUNDED_ANSWER_TOOL_NAME, &value), [query]);
-    assert_eq!(extract_child_runtime_execution_ids(GROUNDED_ANSWER_TOOL_NAME, &value), [runtime]);
-    assert!(extract_child_query_execution_ids(READ_DOCUMENT_TOOL_NAME, &value).is_empty());
-    assert!(extract_child_runtime_execution_ids(SEARCH_DOCUMENTS_TOOL_NAME, &value).is_empty());
+#[tokio::test]
+async fn tool_result_cannot_supply_a_missing_execution_receipt() {
+    let result = async {
+        let mut outcome = synthetic_success_outcome();
+        outcome.result_json = Some(json!({
+            "structuredContent": {"executionId": Uuid::now_v7(), "runtimeExecutionId": Uuid::now_v7()}
+        }));
+        outcome
+    };
+    let outcome = run_tool_call_within_budget(
+        &test_invocation(),
+        result,
+        Duration::from_secs(1),
+        GROUNDED_ANSWER_TOOL_NAME,
+        1,
+    )
+    .await;
+    assert!(outcome.is_error);
+    assert!(outcome.child.is_none());
 }
 
 #[test]

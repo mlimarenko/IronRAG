@@ -32,6 +32,7 @@ pub(super) fn build_structured_list_grounded_answer(
     let focused_document_id = focused_answer_document_id(question, chunks);
     let mut candidates = chunks
         .iter()
+        .filter(|chunk| !super::is_source_unit_runtime_chunk(chunk))
         .filter(|chunk| {
             focused_document_id.is_none_or(|document_id| chunk.document_id == document_id)
         })

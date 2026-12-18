@@ -1,7 +1,7 @@
 import { act, renderHook } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { MemoryRouter, useNavigate } from 'react-router-dom'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { useQueuedSearchParams } from './useQueuedSearchParams'
 
@@ -24,6 +24,15 @@ function paramsHook() {
 }
 
 describe('useQueuedSearchParams', () => {
+  it('ignores a late refresh after leaving the route', () => {
+    const { result, unmount } = paramsHook()
+    const refresh = result.current.update
+    const update = vi.fn(() => new URLSearchParams())
+    unmount()
+    refresh(update)
+    expect(update).not.toHaveBeenCalled()
+  })
+
   it('merges updates before a render without mutating the committed URL', () => {
     const { result } = paramsHook()
     const committed = result.current.params

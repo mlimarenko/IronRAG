@@ -3,18 +3,24 @@ mod formatting;
 mod session;
 mod turn;
 
+pub(crate) use session::hidden_admitted_search_execution_ids;
 pub(crate) use turn::ASSISTANT_AGENT_LOOP_DEADLINE_MS;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, reason = "test assertions require descriptive failures")]
 mod tests;
 
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::OnceLock,
+};
 
 use uuid::Uuid;
 
+use super::provider_billing::QueryProviderExecutionContext;
 use crate::{
     domains::agent_runtime::{RuntimeExecutionSummary, RuntimeSurfaceKind},
+    domains::billing::{BillingExecutionOwnerKind, BillingExecutionRef},
     domains::query::{
         PreparedSegmentReference, QueryChunkReference, QueryClarification, QueryConversation,
         QueryExecution, QueryGraphEdgeReference, QueryGraphNodeReference, QueryRuntimeStageSummary,
@@ -22,6 +28,8 @@ use crate::{
     },
     domains::query_ir::QueryIR,
     infra::knowledge_rows::KnowledgeContextBundleReferenceSetRow,
+    interfaces::http::router_support::ApiError,
+    shared::provider_send::ProviderSendScope,
 };
 
 pub(crate) const MAX_LIBRARY_CONVERSATIONS: usize = 5;
@@ -204,11 +212,63 @@ pub struct ExecuteConversationTurnCommand {
     pub include_debug: bool,
 }
 
-/// Server-selected lineage of a grounded turn. The MCP repair variant can only
-/// be constructed from a committed admission.
-pub enum GroundedAnswerOrigin {
+/// One dispatch owns the receipt even if the tool times out after admission.
+pub struct UiToolInvocation {
+    pub(crate) parent: QueryProviderExecutionContext,
+    pub(crate) child: OnceLock<QueryProviderExecutionContext>,
+    billing: OnceLock<(BillingExecutionRef, ProviderSendScope)>,
+}
+
+impl UiToolInvocation {
+    pub(crate) fn new(parent: QueryProviderExecutionContext) -> Self {
+        Self { parent, child: OnceLock::new(), billing: OnceLock::new() }
+    }
+
+    pub(crate) fn track_send(
+        &self,
+        kind: BillingExecutionOwnerKind,
+        scope: ProviderSendScope,
+    ) -> Result<(), ApiError> {
+        let owner = scope.attribution();
+        if !self.matches_library(owner.workspace_id, owner.library_id)
+            || kind.as_str() != owner.owning_execution_kind
+        {
+            return Err(ApiError::Internal);
+        }
+        let execution = BillingExecutionRef {
+            owning_execution_kind: kind,
+            owning_execution_id: owner.owning_execution_id,
+        };
+        self.billing.set((execution, scope)).map_err(|_| ApiError::Internal)
+    }
+
+    pub(crate) fn billing_execution(&self) -> Option<BillingExecutionRef> {
+        let (execution, scope) = self.billing.get()?;
+        // A reservation alone costs nothing. A timeout during commit cannot prove refusal.
+        (scope.current_send_id().is_some() || scope.has_uncertain_admission()).then_some(*execution)
+    }
+
+    pub(crate) fn matches_library(&self, workspace_id: Uuid, library_id: Uuid) -> bool {
+        self.parent.workspace_id == workspace_id && self.parent.library_id == library_id
+    }
+
+    pub(crate) fn check_document_scope(
+        &self,
+        document_id: Uuid,
+        workspace_id: Uuid,
+        library_id: Uuid,
+    ) -> Result<(), ApiError> {
+        if !self.matches_library(workspace_id, library_id) {
+            return Err(ApiError::resource_not_found("document", document_id));
+        }
+        Ok(())
+    }
+}
+
+/// Server-selected lineage of a grounded turn.
+pub enum GroundedAnswerOrigin<'a> {
     Primary,
-    UiChild(Uuid),
+    UiChild(&'a UiToolInvocation),
     McpRepair(crate::infra::repositories::runtime_repository::mcp_repair::McpRepairAdmission),
 }
 

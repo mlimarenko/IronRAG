@@ -1,6 +1,8 @@
 mod identifiers;
 mod literals;
 
+pub(crate) use identifiers::environment_binding;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
@@ -41,8 +43,6 @@ use self::literals::{
 const TECHNICAL_FACT_NAMESPACE: Uuid = Uuid::from_u128(0x8c79_60e4_40fd_4ad8_b5d3_4d93_d93d_4021);
 const TECHNICAL_CONFLICT_NAMESPACE: Uuid =
     Uuid::from_u128(0x5a73_4a11_83fd_4f3b_abcd_c03f_f8f8_b9f0);
-const HTTP_METHODS: [&str; 8] =
-    ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT"];
 const PROTOCOLS: [&str; 8] = ["http", "https", "tcp", "udp", "ws", "wss", "grpc", "soap"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -128,23 +128,17 @@ impl TechnicalFactService {
         let mut candidates = Vec::new();
         for block in &command.blocks {
             ensure_not_cancelled(cancellation_token)?;
-            let block_text = preferred_block_text(block);
+            let block_text =
+                preferred_block_text(block.block_kind, &block.text, &block.normalized_text);
+            candidates.extend(extract_config_key_candidates(block, &block_text));
             let lines = logical_lines(&block_text);
             for line in &lines {
                 ensure_not_cancelled(cancellation_token)?;
-                // Block-family dispatch: each block kind runs only the
-                // extractors that are semantically relevant to it.
-                // The old loop called all 14 extractors on every line,
-                // producing false positives from cross-domain matching
-                // (e.g. URL extractor on code comments, code identifier
-                // extractor on prose text).
+                candidates.extend(extract_parameter_candidates(block, line));
                 match block.block_kind {
                     StructuredBlockKind::CodeBlock => {
-                        // Code blocks: identifiers (AST or heuristic),
-                        // env vars, config keys, URLs in comments, versions.
                         candidates.extend(extract_code_identifier_candidates(block, line));
                         candidates.extend(extract_environment_variable_candidates(block, line));
-                        candidates.extend(extract_config_key_candidates(block, line));
                         candidates.extend(extract_url_candidates(block, line));
                         candidates.extend(extract_version_candidates(block, line));
                         candidates.extend(extract_error_code_candidates(block, line));
@@ -156,47 +150,27 @@ impl TechnicalFactService {
                         candidates.extend(extract_port_candidates(block, line));
                         candidates.extend(extract_status_code_candidates(block, line));
                         candidates.extend(extract_protocol_candidates(block, line));
-                        candidates.extend(extract_parameter_candidates(block, line));
                         candidates.extend(extract_auth_rule_candidates(block, line));
                     }
                     StructuredBlockKind::Table | StructuredBlockKind::TableRow => {
-                        // Tables: full endpoint surface + config keys.
-                        // API reference docs commonly use tables for endpoint
-                        // catalogs, so HTTP methods and endpoints must run here.
+                        // API reference tables often contain endpoint catalogs.
                         candidates.extend(extract_url_candidates(block, line));
                         candidates.extend(extract_endpoint_candidates(block, line));
-                        candidates.extend(extract_parameter_candidates(block, line));
                         candidates.extend(extract_status_code_candidates(block, line));
                         candidates.extend(extract_port_candidates(block, line));
                         candidates.extend(extract_protocol_candidates(block, line));
-                        candidates.extend(extract_config_key_candidates(block, line));
                         candidates.extend(extract_version_candidates(block, line));
                     }
                     StructuredBlockKind::MetadataBlock | StructuredBlockKind::SourceUnit => {
-                        // Metadata-like source units: config keys, env vars, versioned identifiers.
-                        candidates.extend(extract_config_key_candidates(block, line));
                         candidates.extend(extract_environment_variable_candidates(block, line));
-                        // Branded identifier heuristics removed — they
-                        // produced noisy entity guesses from heading phrases.
-                        // Entity extraction is the LLM's job.
                         candidates.extend(extract_version_candidates(block, line));
                     }
                     StructuredBlockKind::Heading => {
-                        // Headings: branded identifiers, versions.
-                        // Branded identifier heuristics removed — they
-                        // produced noisy entity guesses from heading phrases.
-                        // Entity extraction is the LLM's job.
                         candidates.extend(extract_version_candidates(block, line));
                     }
                     StructuredBlockKind::ListItem => {
-                        // List items: catalog links, URLs, parameters, versions,
-                        // env vars, config keys, error codes.
-                        // Catalog link identifiers removed — same reason
-                        // as branded identifiers above.
                         candidates.extend(extract_url_candidates(block, line));
-                        candidates.extend(extract_parameter_candidates(block, line));
                         candidates.extend(extract_environment_variable_candidates(block, line));
-                        candidates.extend(extract_config_key_candidates(block, line));
                         candidates.extend(extract_version_candidates(block, line));
                         candidates.extend(extract_error_code_candidates(block, line));
                     }
@@ -256,36 +230,69 @@ impl TechnicalFactService {
     }
 }
 
-fn preferred_block_text(block: &StructuredBlockData) -> String {
-    if block.block_kind == StructuredBlockKind::Table {
-        return String::new();
-    }
-    if block.block_kind == StructuredBlockKind::TableRow {
-        return preferred_table_row_text(block);
-    }
-    if block.block_kind == StructuredBlockKind::MetadataBlock
-        && is_table_summary_text(&block.normalized_text)
-    {
-        return String::new();
-    }
-    if block.normalized_text.trim().is_empty() {
-        block.text.clone()
-    } else {
-        block.normalized_text.clone()
-    }
+pub(crate) fn block_fact_values(
+    fact: TechnicalFactKind,
+    kind: StructuredBlockKind,
+    text: &str,
+    normalized_text: &str,
+) -> BTreeSet<String> {
+    logical_lines(&preferred_block_text(kind, text, normalized_text))
+        .iter()
+        .flat_map(|line| match fact {
+            TechnicalFactKind::ParameterName => literals::parameter_names(kind, line),
+            TechnicalFactKind::Protocol => literals::protocol_values(line),
+            TechnicalFactKind::EndpointPath => {
+                literals::endpoint_paths(&literals::endpoint_tokens(line)).collect()
+            }
+            TechnicalFactKind::HttpMethod => {
+                literals::endpoint_methods(&literals::endpoint_tokens(line))
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            }
+            _ => BTreeSet::new(),
+        })
+        .collect()
 }
 
-fn preferred_table_row_text(block: &StructuredBlockData) -> String {
-    let normalized_text = block.normalized_text.trim();
+pub(crate) fn block_supports_endpoint_method(
+    kind: StructuredBlockKind,
+    text: &str,
+    normalized_text: &str,
+    path: &str,
+    method: &str,
+) -> bool {
+    logical_lines(&preferred_block_text(kind, text, normalized_text)).iter().any(|line| {
+        let tokens = literals::endpoint_tokens(line);
+        literals::endpoint_method_qualifier(&literals::endpoint_methods(&tokens)) == Some(method)
+            && literals::endpoint_paths(&tokens).any(|value| value == path)
+    })
+}
+
+fn preferred_block_text(kind: StructuredBlockKind, text: &str, normalized_text: &str) -> String {
+    if kind == StructuredBlockKind::Table {
+        return String::new();
+    }
+    if kind == StructuredBlockKind::TableRow {
+        return preferred_table_row_text(text, normalized_text);
+    }
+    if kind == StructuredBlockKind::MetadataBlock && is_table_summary_text(normalized_text) {
+        return String::new();
+    }
+    if normalized_text.trim().is_empty() { text.to_owned() } else { normalized_text.to_owned() }
+}
+
+fn preferred_table_row_text(text: &str, normalized_text: &str) -> String {
+    let normalized_text = normalized_text.trim();
     if normalized_text.is_empty() {
-        return block.text.clone();
+        return text.to_owned();
     }
     if !normalized_text.starts_with("Sheet: ")
         && !normalized_text.starts_with("Table: ")
         && !normalized_text.starts_with("Row ")
         && !normalized_text.contains(" | Row ")
     {
-        return block.text.clone();
+        return text.to_owned();
     }
     let mut pairs = Vec::<(String, String)>::new();
     let mut seen_row = false;
@@ -327,16 +334,16 @@ fn table_row_has_formal_technical_signal(pairs: &[(String, String)]) -> bool {
             return true;
         }
 
-        for token in technical_tokens(value) {
-            if let Some(url) = extract_url_like_token(&token) {
+        for token in value.split_whitespace() {
+            if let Some(url) = extract_url_like_token(token) {
                 has_url = true;
                 has_explicit_port |= extract_port_from_url(&url).is_some();
             }
-            has_http_method |= normalize_http_method(&token).is_some();
-            has_endpoint_path |= extract_path_like_token(&token).is_some();
+            has_http_method |= normalize_http_method(token).is_some();
+            has_endpoint_path |= extract_path_like_token(token).is_some();
             has_protocol |=
-                PROTOCOLS.contains(&trim_technical_token(&token).to_ascii_lowercase().as_str());
-            has_prefixed_semver |= is_prefixed_semver_literal(trim_technical_token(&token));
+                PROTOCOLS.contains(&trim_technical_token(token).to_ascii_lowercase().as_str());
+            has_prefixed_semver |= is_prefixed_semver_literal(trim_technical_token(token));
         }
     }
 
@@ -534,7 +541,6 @@ fn normalize_scope_anchor(
     fact_kind: TechnicalFactKind,
     normalized_value: &str,
 ) -> String {
-    let mut anchor = collapse_literal_whitespace(anchor_line).to_ascii_lowercase();
     let placeholder = match fact_kind {
         TechnicalFactKind::Url => "<url>",
         TechnicalFactKind::EndpointPath => "<path>",
@@ -548,17 +554,26 @@ fn normalize_scope_anchor(
         TechnicalFactKind::EnvironmentVariable => "<envvar>",
         TechnicalFactKind::VersionNumber => "<version>",
         TechnicalFactKind::DatabaseName => "<database>",
-        TechnicalFactKind::ConfigurationKey => "<configkey>",
+        // A parsed key names the field, not a competing value of that field.
+        TechnicalFactKind::ConfigurationKey => return normalized_value.to_owned(),
         TechnicalFactKind::ErrorCode => "<errorcode>",
         TechnicalFactKind::RateLimit => "<ratelimit>",
         TechnicalFactKind::DependencyDeclaration => "<dependency>",
         TechnicalFactKind::CodeIdentifier => "<codeident>",
     };
+    let anchor = collapse_literal_whitespace(anchor_line).to_ascii_lowercase();
     let raw_lower = normalized_value.to_ascii_lowercase();
-    if !raw_lower.is_empty() {
-        anchor = anchor.replace(&raw_lower, placeholder);
+    if raw_lower.is_empty() {
+        return anchor;
     }
-    anchor
+    if fact_kind == TechnicalFactKind::EnvironmentVariable
+        && environment_binding(anchor_line, normalized_value).is_some()
+        && let Some(separator) = anchor.find([':', '='])
+    {
+        let (field, value) = anchor.split_at(separator);
+        return format!("{field}{}", value.replace(&raw_lower, placeholder));
+    }
+    anchor.replace(&raw_lower, placeholder)
 }
 
 fn normalize_qualifiers(

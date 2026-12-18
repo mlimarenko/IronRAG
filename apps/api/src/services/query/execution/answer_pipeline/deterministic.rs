@@ -195,24 +195,43 @@ async fn try_procedural_deterministic_answer(
     let prepared = context.prepared;
     let execution_id = context.snapshot_context.execution_id();
     let library_id = context.snapshot_context.library_id();
+    let selected_chunks = selected_runtime_answer_chunks(prepared);
+    if !requires_remediation_synthesis
+        && let Some(mapping) = super::super::answer::build_structural_identifier_mapping_answer(
+            generation_question,
+            &prepared.query_ir,
+            &prepared.structured.context_chunks,
+        )
+    {
+        log_structured_deterministic(execution_id, library_id);
+        return context
+            .finish(
+                mapping,
+                selected_chunks,
+                serde_json::json!({
+                    "deterministic": true,
+                    "answer_kind": AnswerKind::DeterministicGroundedAnswer.as_str(),
+                }),
+            )
+            .await
+            .map(Some);
+    }
+
+    // A setup or procedure extracted from a record also needs the owning
+    // block checked in preflight, just like a field inventory.
+    if selected_chunks.iter().any(super::super::source_context::is_source_unit_runtime_chunk) {
+        return Ok(None);
+    }
     let deterministic_setup_answer =
         build_deterministic_setup_answer(prepared, generation_question);
-    let selected_update_answer_chunks = selected_runtime_answer_chunks(prepared);
 
     if deterministic_setup_answer.is_none()
         && let Some((update_answer, update_answer_chunks)) =
             build_update_procedure_answer_with_source_context_fallback(
                 &prepared.query_ir,
-                &selected_update_answer_chunks,
+                &selected_chunks,
             )
     {
-        let update_answer =
-            super::super::answer::augment_deterministic_grounded_answer_with_evidence(
-                update_answer,
-                generation_question,
-                &prepared.query_ir,
-                &update_answer_chunks,
-            );
         log_update_procedure_deterministic(execution_id, library_id);
         return context
             .finish(
@@ -232,7 +251,7 @@ async fn try_procedural_deterministic_answer(
         return context
             .finish(
                 setup_answer,
-                selected_runtime_answer_chunks(prepared),
+                selected_chunks,
                 serde_json::json!({
                     "deterministic": true,
                     "answer_kind": AnswerKind::SetupConfigurationAnchor.as_str(),
@@ -242,24 +261,6 @@ async fn try_procedural_deterministic_answer(
             .map(Some);
     }
 
-    if let Some(source_unit_answer) = build_structural_source_unit_answer(
-        prepared,
-        generation_question,
-        requires_remediation_synthesis,
-    ) {
-        log_structured_deterministic(execution_id, library_id);
-        return context
-            .finish(
-                source_unit_answer,
-                selected_runtime_answer_chunks(prepared),
-                serde_json::json!({
-                    "deterministic": true,
-                    "answer_kind": AnswerKind::DeterministicGroundedAnswer.as_str(),
-                }),
-            )
-            .await
-            .map(Some);
-    }
     Ok(None)
 }
 
@@ -281,36 +282,6 @@ fn build_deterministic_setup_answer(
         answer.should_use_as_direct_answer(&prepared.query_ir, &prepared.structured.context_chunks)
     })
     .map(super::super::answer::SetupConfigurationAnchorCandidate::into_answer)
-}
-
-/// The structured identifier-mapping or source-unit inventory answer, gated on
-/// the act, an absent source slice and no remediation-synthesis requirement.
-fn build_structural_source_unit_answer(
-    prepared: &PreparedAnswerQueryResult,
-    generation_question: &str,
-    requires_remediation_synthesis: bool,
-) -> Option<String> {
-    if requires_remediation_synthesis
-        || prepared.query_ir.source_slice.is_some()
-        || !matches!(
-            prepared.query_ir.act,
-            QueryAct::Compare | QueryAct::Describe | QueryAct::Enumerate | QueryAct::RetrieveValue
-        )
-    {
-        return None;
-    }
-    super::super::answer::build_structural_identifier_mapping_answer(
-        generation_question,
-        &prepared.query_ir,
-        &prepared.structured.context_chunks,
-    )
-    .or_else(|| {
-        super::super::answer::build_structured_source_unit_inventory_answer(
-            generation_question,
-            &prepared.query_ir,
-            &prepared.structured.context_chunks,
-        )
-    })
 }
 
 fn log_exact_version_deterministic(execution_id: Uuid, library_id: Uuid) {

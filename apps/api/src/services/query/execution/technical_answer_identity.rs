@@ -77,7 +77,7 @@ fn least_document_frequency_terms(
 }
 
 fn chunk_fields(chunk: &RuntimeMatchedChunk) -> impl Iterator<Item = &str> {
-    [chunk.document_label.as_str(), chunk.source_text.as_str(), chunk.excerpt.as_str()].into_iter()
+    [chunk.document_label.as_str(), chunk.source_text.as_str()].into_iter()
 }
 
 pub(super) fn has_complete_token_or_structural_match(haystack: &str, term: &str) -> bool {
@@ -88,18 +88,39 @@ pub(super) fn has_complete_token_or_structural_match(haystack: &str, term: &str)
     if term.chars().all(char::is_alphanumeric) {
         return normalized_alnum_tokens(haystack, 1).contains(&term.to_lowercase());
     }
-    let haystack = haystack.to_lowercase();
-    let term = term.to_lowercase();
-    haystack.match_indices(&term).any(|(start, matched)| {
+    contains_exact_identifier(&haystack.to_lowercase(), &term.to_lowercase())
+}
+
+pub(super) fn contains_exact_identifier(haystack: &str, term: &str) -> bool {
+    preferred_keyword_match(haystack, term).is_some_and(|hit| hit.exact)
+}
+
+pub(crate) struct KeywordMatch {
+    pub(crate) span: std::ops::Range<usize>,
+    pub(crate) exact: bool,
+}
+
+pub(crate) fn preferred_keyword_match(haystack: &str, term: &str) -> Option<KeywordMatch> {
+    if term.is_empty() {
+        return None;
+    }
+    let mut first = None;
+    for (start, matched) in haystack.match_indices(term) {
         let end = start + matched.len();
         let before = haystack[..start].chars().next_back();
         let after = haystack[end..].chars().next();
-        !before.is_some_and(is_identity_character) && !after.is_some_and(is_identity_character)
-    })
+        if !before.is_some_and(is_identity_character) && !after.is_some_and(is_identity_character) {
+            return Some(KeywordMatch { span: start..end, exact: true });
+        }
+        first.get_or_insert(KeywordMatch { span: start..end, exact: false });
+    }
+    first
 }
 
 fn is_identity_character(character: char) -> bool {
-    character.is_alphanumeric() || character == '_'
+    character.is_alphanumeric()
+        || character == '_'
+        || unicode_normalization::char::is_combining_mark(character)
 }
 
 #[cfg(test)]

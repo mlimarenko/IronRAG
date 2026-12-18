@@ -144,10 +144,19 @@ pub struct BillingCharge {
     pub priced_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BillingExecutionRef {
+    pub owning_execution_kind: BillingExecutionOwnerKind,
+    pub owning_execution_id: Uuid,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BillingExecutionCost {
     pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub library_id: Uuid,
     pub owning_execution_kind: BillingExecutionOwnerKind,
     pub owning_execution_id: Uuid,
     /// Confirmed cost or a positive lower bound. Unknown cost has no amount or currency.

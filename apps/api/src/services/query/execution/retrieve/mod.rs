@@ -5,8 +5,6 @@ use futures::{future::join_all, stream};
 use uuid::Uuid;
 
 use super::chunk_support::chunk_answer_source_text;
-#[cfg(test)]
-use super::chunk_support::chunk_own_source_text;
 pub(crate) use super::chunk_support::{
     chunk_is_setup_focus_command_path_anchor, command_dense_excerpt_for,
     current_document_revision_id, excerpt_for, focused_excerpt_for, map_chunk_hit,
@@ -45,10 +43,8 @@ use super::types::{
 use super::{
     GraphTargetEntityCoverageField, GraphTargetEntityCoverageFieldKind, GraphTargetEntityProfile,
     associative_edges_for_entities, focus_token_overlap_count, graph_target_entity_coverage_score,
-    load_initial_table_rows_for_documents, load_table_rows_for_documents,
-    load_table_section_sibling_chunks, load_table_summary_chunks_for_documents,
-    merge_table_aggregation_chunks, query_ir_requests_table_section_siblings,
-    query_relevant_graph_evidence_target_hits, question_asks_table_aggregation,
+    load_table_section_sibling_chunks, merge_table_aggregation_chunks,
+    query_ir_requests_table_section_siblings, question_asks_table_aggregation,
     requested_initial_table_row_count, resolve_scoped_target_document_ids,
 };
 use crate::{
@@ -101,6 +97,8 @@ use crate::{
     },
     shared::extraction::text_render::repair_technical_layout_noise,
 };
+
+pub(super) const MAX_CONCURRENT_LEXICAL_QUERIES: usize = 4;
 
 mod chunk_budget;
 mod chunk_reservations;
@@ -215,11 +213,11 @@ use indexes::{
     CONTENT_ANCHOR_SEARCH_PREFIX_CHARS, CONTENT_ANCHOR_SEARCH_PREFIX_MIN_CHARS,
     CONTENT_ANCHOR_SEARCH_TERM_CAP, CONTENT_ANCHOR_SEQUENCE_CAP, CONTENT_ANCHOR_SEQUENCE_MIN_CHARS,
     CONTENT_ANCHOR_TOKEN_MIN_CHARS, DIRECT_TABLE_AGGREGATION_CHUNK_LIMIT,
-    DIRECT_TABLE_AGGREGATION_ROW_LIMIT, DIRECT_TABLE_AGGREGATION_SUMMARY_LIMIT,
-    DOCUMENT_EVIDENCE_ANCHOR_CANDIDATE_LIMIT, DOCUMENT_EVIDENCE_ANCHOR_CHUNKS_PER_DOCUMENT,
-    DOCUMENT_EVIDENCE_CONTEXT_RESERVATION_LIMIT, DOCUMENT_IDENTITY_CHUNKS_PER_DOCUMENT,
-    DOCUMENT_IDENTITY_FOCUS_PREFIX_CHARS, DOCUMENT_IDENTITY_FOCUSED_CHUNKS_PER_DOCUMENT,
-    ENTITY_BIO_CHUNK_CAP, ENTITY_BIO_CHUNK_SCORE_BASE, ENTITY_BIO_CHUNK_SCORE_STEP,
+    DIRECT_TABLE_AGGREGATION_ROW_LIMIT, DOCUMENT_EVIDENCE_ANCHOR_CANDIDATE_LIMIT,
+    DOCUMENT_EVIDENCE_ANCHOR_CHUNKS_PER_DOCUMENT, DOCUMENT_EVIDENCE_CONTEXT_RESERVATION_LIMIT,
+    DOCUMENT_IDENTITY_CHUNKS_PER_DOCUMENT, DOCUMENT_IDENTITY_FOCUS_PREFIX_CHARS,
+    DOCUMENT_IDENTITY_FOCUSED_CHUNKS_PER_DOCUMENT, ENTITY_BIO_CHUNK_CAP,
+    ENTITY_BIO_CHUNK_SCORE_BASE, ENTITY_BIO_CHUNK_SCORE_STEP,
     EXACT_LITERAL_CONTEXT_RESERVATION_LIMIT, GRAPH_EVIDENCE_CHUNK_CAP,
     GRAPH_EVIDENCE_CHUNK_SCORE_BASE, GRAPH_EVIDENCE_CHUNK_SCORE_STEP,
     GRAPH_EVIDENCE_CONTEXT_EVIDENCE_FIELD_WEIGHT, GRAPH_EVIDENCE_CONTEXT_FETCH_MULTIPLIER,
@@ -271,13 +269,12 @@ pub(crate) use indexes::{
 };
 pub(crate) use lane_execution::{
     DocumentChunkRetrievalOutcome, DocumentChunkRetrievalRequest, retrieve_document_chunks,
-    should_broaden_focus,
+    should_broaden_focus, timed_stage,
 };
 use lane_execution::{
     FinalChunkShapingRequest, InitialCompanionChunks, InitialCompanionRequest,
     MergedCompanionChunks, PostMergeCompanionRequest, RetrievalExecutionRequest,
     RetrievalLaneContext, record_stage_elapsed, resolve_planned_chunk_lane, run_planned_chunk_lane,
-    timed_stage,
 };
 use latest_version_loading::{
     LatestVersionSemanticRequest, load_latest_version_document_chunks,
@@ -304,9 +301,7 @@ use primary_lanes::{
 };
 #[cfg(test)]
 use primary_lanes::{combine_chunk_retrieval_lanes, document_identity_focus_terms};
-use query_builders::{
-    MAX_CHUNKS_PER_DOCUMENT, MAX_CONCURRENT_LEXICAL_QUERIES, diversify_chunks_by_document,
-};
+use query_builders::{MAX_CHUNKS_PER_DOCUMENT, diversify_chunks_by_document};
 pub(crate) use query_builders::{
     build_graph_evidence_text_queries, build_lexical_queries, explicit_calendar_dates,
     graph_evidence_db_text_queries, text_satisfies_evidence_need,
@@ -391,7 +386,7 @@ mod test_prelude {
         SETUP_FOCUS_DOCUMENT_SCORE_BASE, SETUP_VARIANT_CHUNKS_PER_DOCUMENT, Utc, Uuid,
         artifact_sibling_source_chunk_score, artifact_sibling_source_document_ids,
         artifact_sibling_source_revision_ids, build_lexical_queries, chunk_answer_source_text,
-        chunk_own_source_text, combine_chunk_retrieval_lanes, combine_lexical_query_results,
+        combine_chunk_retrieval_lanes, combine_lexical_query_results,
         combine_query_ir_focus_search_results, command_dense_excerpt_for, compare_version_desc,
         content_anchor_revision_ids, content_anchor_row_score, current_document_revision_id,
         dedupe_latest_version_documents, diversify_chunks_by_document,

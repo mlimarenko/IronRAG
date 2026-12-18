@@ -1,13 +1,15 @@
 use super::*;
+use crate::shared::extraction::technical_facts::{
+    HTTP_METHODS, trim_address_literal, url_request_target,
+};
 
 pub(super) fn extract_url_candidates(
     block: &StructuredBlockData,
     line: &str,
 ) -> Vec<FactCandidate> {
-    technical_tokens(line)
-        .into_iter()
+    line.split_whitespace()
         .filter_map(|token| {
-            extract_url_like_token(&token).and_then(|url| {
+            extract_url_like_token(token).and_then(|url| {
                 build_candidate(
                     block,
                     TechnicalFactKind::Url,
@@ -25,11 +27,8 @@ pub(super) fn extract_endpoint_candidates(
     block: &StructuredBlockData,
     line: &str,
 ) -> Vec<FactCandidate> {
-    let descriptors = line_descriptors(line);
-    let methods = descriptors
-        .iter()
-        .filter_map(|descriptor| normalize_http_method(&descriptor.value))
-        .collect::<Vec<_>>();
+    let descriptors = endpoint_tokens(line);
+    let methods = endpoint_methods(&descriptors);
     let mut facts = methods
         .iter()
         .filter_map(|method| {
@@ -44,24 +43,13 @@ pub(super) fn extract_endpoint_candidates(
         })
         .collect::<Vec<_>>();
 
-    let method_qualifiers = if methods.len() == 1 {
-        vec![TechnicalFactQualifier { key: "method".to_string(), value: methods[0].to_string() }]
+    let method_qualifiers = if let Some(method) = endpoint_method_qualifier(&methods) {
+        vec![TechnicalFactQualifier { key: "method".to_string(), value: method.to_string() }]
     } else {
         Vec::new()
     };
 
-    let path_descriptors = descriptors
-        .iter()
-        .filter_map(|descriptor| {
-            extract_path_like_token(&descriptor.value)
-                .or_else(|| {
-                    extract_url_like_token(&descriptor.value).and_then(|url| extract_url_path(&url))
-                })
-                .map(|path| (descriptor.value.as_str(), path))
-        })
-        .collect::<Vec<_>>();
-
-    for (_, path) in path_descriptors {
+    for path in endpoint_paths(&descriptors) {
         if let Some(candidate) = build_candidate(
             block,
             TechnicalFactKind::EndpointPath,
@@ -118,12 +106,28 @@ pub(super) fn extract_status_code_candidates(
         .collect()
 }
 
-pub(super) fn extract_protocol_candidates(
-    block: &StructuredBlockData,
-    line: &str,
-) -> Vec<FactCandidate> {
+// HCL resource type and name are labels, not transports. Keep inline assignments.
+fn protocol_payload(line: &str) -> &str {
+    let Some((declaration, body)) = line.split_once('{') else { return line };
+    let mut fields = declaration.split_whitespace();
+    if !matches!(fields.next(), Some("resource" | "data" | "ephemeral")) {
+        return line;
+    }
+    let identifier = |label: &str| {
+        let name = label.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(label);
+        let mut chars = name.chars();
+        chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+            && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+    };
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(kind), Some(name), None) if identifier(kind) && identifier(name) => body,
+        _ => line,
+    }
+}
+
+pub(super) fn protocol_values(line: &str) -> BTreeSet<String> {
     let mut protocols = BTreeSet::<String>::new();
-    for token in technical_tokens(line) {
+    for token in technical_tokens(protocol_payload(line)) {
         if let Some(url) = extract_url_like_token(&token)
             && let Some((scheme, _)) = url.split_once("://")
             && PROTOCOLS.iter().any(|protocol| protocol == &scheme)
@@ -137,6 +141,13 @@ pub(super) fn extract_protocol_candidates(
     }
 
     protocols
+}
+
+pub(super) fn extract_protocol_candidates(
+    block: &StructuredBlockData,
+    line: &str,
+) -> Vec<FactCandidate> {
+    protocol_values(line)
         .into_iter()
         .filter_map(|protocol| {
             build_candidate(
@@ -151,11 +162,16 @@ pub(super) fn extract_protocol_candidates(
         .collect()
 }
 
-pub(super) fn extract_parameter_candidates(
-    block: &StructuredBlockData,
-    line: &str,
-) -> Vec<FactCandidate> {
+pub(super) fn parameter_names(kind: StructuredBlockKind, line: &str) -> BTreeSet<String> {
     let mut parameters = BTreeSet::<String>::new();
+    if !matches!(
+        kind,
+        StructuredBlockKind::EndpointBlock
+            | StructuredBlockKind::TableRow
+            | StructuredBlockKind::ListItem
+    ) {
+        return parameters;
+    }
 
     for token in technical_tokens(line) {
         if let Some(url) = extract_url_like_token(&token) {
@@ -167,23 +183,25 @@ pub(super) fn extract_parameter_candidates(
 
     let cells = table_cells(line);
     if cells.len() >= 2
-        && let Some(parameter_name) = leading_identifier(&cells[0])
-        && is_parameter_name_like(&parameter_name)
+        && let Some(name) = parameter_label(&cells[0])
     {
-        parameters.insert(parameter_name);
+        parameters.insert(name);
     }
 
-    let cleaned = strip_leading_marker(&collapse_literal_whitespace(line));
-    for separator in [":", "="] {
-        if let Some((left, _right)) = cleaned.split_once(separator)
-            && let Some(parameter_name) = leading_identifier(left)
-            && is_parameter_name_like(&parameter_name)
-        {
-            parameters.insert(parameter_name);
-        }
+    if let Some((left, _)) = line.split_once([':', '='])
+        && let Some(name) = parameter_label(left)
+    {
+        parameters.insert(name);
     }
 
     parameters
+}
+
+pub(super) fn extract_parameter_candidates(
+    block: &StructuredBlockData,
+    line: &str,
+) -> Vec<FactCandidate> {
+    parameter_names(block.block_kind, line)
         .into_iter()
         .filter_map(|parameter_name| {
             build_candidate(
@@ -239,24 +257,46 @@ pub(super) fn technical_tokens(line: &str) -> Vec<String> {
         .collect()
 }
 
-#[derive(Debug, Clone)]
-struct LineDescriptor {
-    value: String,
-}
-
-fn line_descriptors(line: &str) -> Vec<LineDescriptor> {
-    let mut descriptors = technical_tokens(line)
-        .into_iter()
-        .map(|value| LineDescriptor { value })
-        .collect::<Vec<_>>();
-
-    for cell in table_cells(line) {
-        if !descriptors.iter().any(|descriptor| descriptor.value == cell) {
-            descriptors.push(LineDescriptor { value: cell });
+pub(super) fn endpoint_tokens(line: &str) -> Vec<String> {
+    let mut tokens =
+        crate::shared::extraction::address_tokens(line).map(str::to_owned).collect::<Vec<_>>();
+    for cell in table_cells(crate::shared::extraction::slash_comment_body(line).unwrap_or(line)) {
+        if crate::shared::extraction::slash_comment_body(trim_address_literal(&cell)).is_none()
+            && !tokens.contains(&cell)
+        {
+            tokens.push(cell);
         }
     }
+    tokens
+}
 
-    descriptors
+pub(super) fn endpoint_paths(tokens: &[String]) -> impl Iterator<Item = String> {
+    tokens.iter().filter_map(|token| {
+        extract_path_like_token(token)
+            .or_else(|| extract_url_like_token(token).and_then(|url| extract_url_path(&url)))
+    })
+}
+
+pub(super) fn endpoint_methods(tokens: &[String]) -> BTreeSet<&'static str> {
+    let mut fields = tokens.iter().filter(|token| token.as_str() != "|").peekable();
+    let mut methods = BTreeSet::new();
+    while let Some(token) = fields.next() {
+        let Some(method) = normalize_http_method(token) else { continue };
+        // "Get the current state" is prose. A mixed-case verb needs a request target.
+        if trim_technical_token(token) == method
+            || fields.peek().is_some_and(|target| {
+                extract_path_like_token(target).is_some()
+                    || extract_url_like_token(target).is_some()
+            })
+        {
+            methods.insert(method);
+        }
+    }
+    methods
+}
+
+pub(super) fn endpoint_method_qualifier(methods: &BTreeSet<&'static str>) -> Option<&'static str> {
+    methods.first().copied().filter(|_| methods.len() == 1)
 }
 
 fn table_cells(line: &str) -> Vec<String> {
@@ -276,19 +316,13 @@ fn table_cells(line: &str) -> Vec<String> {
 /// to contain "http://" and missed edge cases like trailing parens,
 /// angle brackets, and percent-encoded paths.
 pub(super) fn extract_url_like_token(token: &str) -> Option<String> {
-    let trimmed = trim_technical_token(token);
+    let trimmed = trim_address_literal(token);
     let parsed = url::Url::parse(trimmed).ok()?;
     matches!(parsed.scheme(), "http" | "https").then(|| trimmed.to_string())
 }
 
-/// Extracts the path component from a URL via RFC-compliant parsing.
 fn extract_url_path(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw).ok()?;
-    let path = parsed.path();
-    if path == "/" || path.is_empty() {
-        return None;
-    }
-    extract_path_like_token(path)
+    extract_path_like_token(url_request_target(raw)?)
 }
 
 /// Extracts query parameter keys from a URL via the `url` crate's
@@ -306,17 +340,35 @@ fn extract_query_parameter_keys(raw: &str) -> Vec<String> {
 }
 
 pub(super) fn extract_path_like_token(token: &str) -> Option<String> {
-    let trimmed = trim_technical_token(token);
+    let trimmed = trim_address_literal(token);
     if !trimmed.starts_with('/') || trimmed.len() < 2 {
         return None;
     }
     let path = trimmed.split(['?', '#']).next().unwrap_or_default();
-    path.chars()
-        .all(|character| {
-            character.is_ascii_alphanumeric()
-                || matches!(character, '/' | '_' | '-' | '.' | '{' | '}')
-        })
-        .then(|| collapse_literal_whitespace(path).replace(' ', ""))
+    path.split('/').all(valid_route_segment).then(|| path.to_owned())
+}
+
+fn valid_route_segment(segment: &str) -> bool {
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    };
+    if let Some(name) = segment.strip_prefix(':') {
+        return is_name(name);
+    }
+    let mut rest = segment;
+    while let Some((prefix, tail)) = rest.split_once('{') {
+        let Some((name, suffix)) = tail.split_once('}') else { return false };
+        if !is_name(name) || !prefix.chars().all(route_literal_char) {
+            return false;
+        }
+        rest = suffix;
+    }
+    rest.chars().all(route_literal_char)
+}
+
+fn route_literal_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
 }
 
 pub(super) fn extract_port_from_url(url: &str) -> Option<String> {
@@ -393,9 +445,10 @@ pub(super) fn normalize_http_method(value: &str) -> Option<&'static str> {
     HTTP_METHODS.into_iter().find(|method| method == &upper)
 }
 
-fn leading_identifier(value: &str) -> Option<String> {
-    let trimmed = strip_leading_marker(value);
-    let candidate = trim_technical_token(trimmed.split_whitespace().next().unwrap_or_default());
+fn parameter_label(value: &str) -> Option<String> {
+    // A colon in prose or an embedded URL does not make the first word a parameter.
+    let trimmed = strip_leading_marker(value.trim());
+    let candidate = trim_technical_token(&trimmed);
     is_parameter_name_like(candidate).then(|| candidate.to_string())
 }
 
@@ -418,12 +471,11 @@ fn is_parameter_name_like(candidate: &str) -> bool {
 }
 
 fn strip_leading_marker(value: &str) -> String {
-    value
-        .trim_start_matches(|character: char| {
-            matches!(character, '-' | '*' | '+' | '#' | '>' | '"' | '\'')
-        })
-        .trim()
-        .to_string()
+    let mut label = value.trim();
+    while let Some(("-" | "*" | "+" | ">" | "#", rest)) = label.split_once(char::is_whitespace) {
+        label = rest.trim_start();
+    }
+    label.to_owned()
 }
 
 pub(super) fn trim_technical_token(token: &str) -> &str {

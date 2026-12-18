@@ -194,6 +194,7 @@ fn configure_how_follow_up_with_anchor_requests_setup_literal_context() {
 #[test]
 fn configure_how_follow_up_keeps_setup_literals_across_neighbor_chunks() {
     let document_id = Uuid::now_v7();
+    let revision_id = Uuid::now_v7();
     let mut ir = query_ir_with_act_scope_and_target_types(
         QueryAct::ConfigureHow,
         QueryScope::SingleDocument,
@@ -210,7 +211,7 @@ fn configure_how_follow_up_keeps_setup_literals_across_neighbor_chunks() {
         &[
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id,
                 chunk_index: 1,
                 chunk_kind: Some("paragraph".to_string()),
                 document_id,
@@ -224,7 +225,7 @@ fn configure_how_follow_up_keeps_setup_literals_across_neighbor_chunks() {
             },
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id,
                 chunk_index: 2,
                 chunk_kind: Some("table_row".to_string()),
                 document_id,
@@ -248,6 +249,7 @@ fn configure_how_follow_up_keeps_setup_literals_across_neighbor_chunks() {
 #[test]
 fn build_exact_technical_literals_section_keeps_neighbor_config_chunks_for_single_document() {
     let document_id = Uuid::now_v7();
+    let revision_id = Uuid::now_v7();
     let section = build_exact_technical_literals_section(
         "How do I configure Provider Alpha package and configuration file?",
         &query_ir_with_act_scope_and_target_types(
@@ -258,7 +260,7 @@ fn build_exact_technical_literals_section_keeps_neighbor_config_chunks_for_singl
         &[
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id,
                 chunk_index: 2,
                 chunk_kind: Some("table_row".to_string()),
                 document_id,
@@ -272,7 +274,7 @@ fn build_exact_technical_literals_section_keeps_neighbor_config_chunks_for_singl
             },
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id,
                 chunk_index: 1,
                 chunk_kind: Some("paragraph".to_string()),
                 document_id,
@@ -297,6 +299,7 @@ fn build_exact_technical_literals_section_keeps_neighbor_config_chunks_for_singl
 #[test]
 fn build_exact_technical_literals_section_keeps_config_chunks_for_configure_scope() {
     let document_id = Uuid::now_v7();
+    let revision_id = Uuid::now_v7();
     let section = build_exact_technical_literals_section(
         "How do I configure Provider Alpha package, file, and parameters?",
         &query_ir_with_act_scope_and_target_types(
@@ -312,7 +315,7 @@ fn build_exact_technical_literals_section_keeps_config_chunks_for_configure_scop
         &[
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id,
                 chunk_index: 0,
                 chunk_kind: Some("paragraph".to_string()),
                 document_id,
@@ -326,7 +329,7 @@ fn build_exact_technical_literals_section_keeps_config_chunks_for_configure_scop
             },
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id,
                 chunk_index: 1,
                 chunk_kind: Some("table_row".to_string()),
                 document_id,
@@ -340,7 +343,7 @@ fn build_exact_technical_literals_section_keeps_config_chunks_for_configure_scop
             },
             RuntimeMatchedChunk {
                 chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
+                revision_id,
                 chunk_index: 2,
                 chunk_kind: Some("table_row".to_string()),
                 document_id,

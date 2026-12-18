@@ -10,6 +10,7 @@ export {
   textFacet,
 } from './gridUrl'
 export { GRID_PAGE_SIZES, gridFacetKey, gridFacetValue } from './model'
+export type { TableColumnPreferences } from '@/components/ui'
 export type {
   GridColumn,
   GridFacetOption,

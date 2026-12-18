@@ -29,6 +29,13 @@ pub struct RuntimeGraphProjectionIdentity {
 }
 
 impl RuntimeGraphSnapshotRow {
+    pub(crate) fn has_valid_topology(&self) -> bool {
+        self.projection_version > 0
+            && self.topology_generation > 0
+            && self.node_count >= 0
+            && self.edge_count >= 0
+    }
+
     /// Carries this snapshot's identity through loading, caching and final
     /// publication-membership validation without resolving a successor snapshot.
     pub fn projection_identity(&self) -> RuntimeGraphProjectionIdentity {
@@ -378,6 +385,28 @@ pub async fn invalidate_unpublished_runtime_graph_snapshot(
             .await?;
     }
     Ok(())
+}
+
+/// A withdrawal changes the source generation even if the snapshot survives.
+/// A graph publisher can replace the snapshot without changing its version.
+pub(crate) async fn published_graph_fence(
+    connection: &mut sqlx::PgConnection,
+    library_id: Uuid,
+) -> Result<Option<(i64, RuntimeGraphProjectionIdentity)>, sqlx::Error> {
+    let fence = sqlx::query_as::<_, (i64, i64, i64)>(
+        "select l.source_truth_version, s.projection_version, s.topology_generation
+         from catalog_library l join runtime_graph_snapshot s on s.library_id = l.id
+         where l.id = $1 and s.graph_status in ('ready', 'empty')",
+    )
+    .bind(library_id)
+    .fetch_optional(connection)
+    .await?;
+    Ok(fence.map(|(source, projection_version, topology_generation)| {
+        (
+            source,
+            RuntimeGraphProjectionIdentity { library_id, projection_version, topology_generation },
+        )
+    }))
 }
 
 #[cfg(test)]

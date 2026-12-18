@@ -12,11 +12,7 @@ pub(crate) fn extract_environment_variable_candidates(
     block: &StructuredBlockData,
     line: &str,
 ) -> Vec<FactCandidate> {
-    let mut env_vars = BTreeSet::<String>::new();
-    collect_token_environment_variables(line, &mut env_vars);
-    collect_quoted_environment_variables(line, &mut env_vars);
-
-    env_vars
+    environment_variables(line)
         .into_iter()
         .filter_map(|var| {
             build_candidate(
@@ -29,6 +25,36 @@ pub(crate) fn extract_environment_variable_candidates(
             )
         })
         .collect()
+}
+
+fn environment_variables(line: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    collect_token_environment_variables(line, &mut names);
+    collect_quoted_environment_variables(line, &mut names);
+    names
+}
+
+/// A field name is not a second occurrence of its environment lookup.
+pub(crate) fn environment_binding<'a>(text: &'a str, variable: &str) -> Option<&'a str> {
+    let mut lines = text.lines().filter(|line| line.contains(variable));
+    let (lhs, value) = lines.next()?.trim().split_once([':', '='])?;
+    let words = lhs.split_whitespace().collect::<Vec<_>>();
+    let (&key, prefix) = words.split_last()?;
+    if lines.next().is_some()
+        || !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !matches!(
+            prefix,
+            [] | ["let" | "const" | "var" | "export" | "-"]
+                | ["let", "mut"]
+                | ["export", "const" | "let" | "var"]
+        )
+        || value.trim_start().starts_with([':', '=', '>'])
+    {
+        return None;
+    }
+    let names = environment_variables(value);
+    (names.len() == 1 && names.contains(variable)).then_some(key)
 }
 
 fn collect_token_environment_variables(line: &str, env_vars: &mut BTreeSet<String>) {

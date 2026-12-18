@@ -10,7 +10,7 @@ pub(crate) async fn configure_ingest_ai(
     workspace_id: Uuid,
     library_id: Uuid,
     fixture_label: &str,
-) -> Result<()> {
+) -> Result<std::sync::Arc<ingest_ai_support::IngestAiGateway>> {
     seed_clean_v1_ai_catalog(&state.persistence.postgres)
         .await
         .context("failed to seed web-ingest AI catalog")?;

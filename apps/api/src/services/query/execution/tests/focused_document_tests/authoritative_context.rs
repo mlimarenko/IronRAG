@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::query::execution::SelectedGraphContextLine;
 
 #[test]
 fn build_authoritative_answer_context_does_not_filter_on_weak_document_focus() {
@@ -174,6 +175,27 @@ fn build_authoritative_answer_context_keeps_unfocused_procedure_variants_across_
 }
 
 #[test]
+fn value_focus_distinguishes_service_names_from_files_and_quoted_titles() {
+    let ir = query_ir_with_act_scope_and_target_types(
+        QueryAct::RetrieveValue,
+        QueryScope::SingleDocument,
+        ["endpoint", "port"],
+    );
+    let config = Uuid::now_v7();
+    let guide = Uuid::now_v7();
+    let targets = |question| {
+        crate::services::query::execution::document_target::answer_target_document_ids(
+            question,
+            &ir,
+            [(config, "north_proxy.yaml"), (guide, "Network Guide")],
+        )
+    };
+    assert!(targets("Which port does North Proxy use?").is_empty());
+    assert_eq!(targets("Which port is in north_proxy.yaml?"), [config].into());
+    assert_eq!(targets("Which port is in «Network Guide»?"), [guide].into());
+}
+
+#[test]
 fn build_authoritative_answer_context_keeps_value_queries_broad_without_explicit_document() {
     let dominant_document_id = Uuid::now_v7();
     let value_document_id = Uuid::now_v7();
@@ -183,60 +205,71 @@ fn build_authoritative_answer_context_keeps_value_queries_broad_without_explicit
         ["table_row", "table_summary"],
     );
 
-    let context = build_authoritative_answer_context(
-        "Which value is reported for the target row?",
-        &query_ir,
-        None,
-        &AuthoritativeAnswerEvidence {
-            bundle: None,
-            chunk_rows: Vec::new(),
-            structured_blocks: Vec::new(),
-            technical_facts: Vec::new(),
+    let chunks = [
+        RuntimeMatchedChunk {
+            chunk_id: Uuid::now_v7(),
+            revision_id: Uuid::now_v7(),
+            chunk_index: 0,
+            chunk_kind: Some("table_row".to_string()),
+            document_id: dominant_document_id,
+            document_label: "dominant-table.csv".to_string(),
+            excerpt: "Sheet: Main | Row 1 | Name: Alpha | Value: 10".to_string(),
+            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
+            score: Some(10.0),
+            source_text: "Sheet: Main | Row 1 | Name: Alpha | Value: 10".to_string(),
         },
-        &[
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: Some("table_row".to_string()),
-                document_id: dominant_document_id,
-                document_label: "dominant-table.csv".to_string(),
-                excerpt: "Sheet: Main | Row 1 | Name: Alpha | Value: 10".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(10.0),
-                source_text: "Sheet: Main | Row 1 | Name: Alpha | Value: 10".to_string(),
+        RuntimeMatchedChunk {
+            chunk_id: Uuid::now_v7(),
+            revision_id: Uuid::now_v7(),
+            chunk_index: 1,
+            chunk_kind: Some("table_row".to_string()),
+            document_id: dominant_document_id,
+            document_label: "dominant-table.csv".to_string(),
+            excerpt: "Sheet: Main | Row 2 | Name: Beta | Value: 20".to_string(),
+            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
+            score: Some(9.0),
+            source_text: "Sheet: Main | Row 2 | Name: Beta | Value: 20".to_string(),
+        },
+        RuntimeMatchedChunk {
+            chunk_id: Uuid::now_v7(),
+            revision_id: Uuid::now_v7(),
+            chunk_index: 0,
+            chunk_kind: Some("table_row".to_string()),
+            document_id: value_document_id,
+            document_label: "value-table.csv".to_string(),
+            excerpt: "Sheet: Detail | Row 1 | Name: Target | Value: 42".to_string(),
+            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
+            score: Some(1.0),
+            source_text: "Sheet: Detail | Row 1 | Name: Target | Value: 42".to_string(),
+        },
+    ];
+    let render = |question| {
+        build_authoritative_answer_context(
+            question,
+            &query_ir,
+            None,
+            &AuthoritativeAnswerEvidence {
+                bundle: None,
+                chunk_rows: Vec::new(),
+                structured_blocks: Vec::new(),
+                technical_facts: Vec::new(),
             },
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 1,
-                chunk_kind: Some("table_row".to_string()),
-                document_id: dominant_document_id,
-                document_label: "dominant-table.csv".to_string(),
-                excerpt: "Sheet: Main | Row 2 | Name: Beta | Value: 20".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(9.0),
-                source_text: "Sheet: Main | Row 2 | Name: Beta | Value: 20".to_string(),
-            },
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: Some("table_row".to_string()),
-                document_id: value_document_id,
-                document_label: "value-table.csv".to_string(),
-                excerpt: "Sheet: Detail | Row 1 | Name: Target | Value: 42".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(1.0),
-                source_text: "Sheet: Detail | Row 1 | Name: Target | Value: 42".to_string(),
-            },
-        ],
-        &[],
-    );
-
-    assert!(!context.contains("Focused grounded document"));
-    assert!(context.contains("Name: Alpha"));
-    assert!(context.contains("Name: Target"));
+            &chunks,
+            &[],
+        )
+    };
+    for question in [
+        "Which value is reported for the target row?",
+        "Which value does the Dominant Table service report for the target row?",
+    ] {
+        let context = render(question);
+        assert!(!context.contains("Focused grounded document"), "{question}");
+        assert!(context.contains("Name: Alpha"));
+        assert!(context.contains("Name: Target"));
+    }
+    let named = render("Which value does dominant-table.csv report for Alpha?");
+    assert!(named.contains("Focused grounded document"));
+    assert!(!named.contains("Name: Target"));
 }
 
 #[test]
@@ -372,8 +405,14 @@ fn build_authoritative_answer_context_uses_query_ir_focus_for_follow_up_document
             },
         ],
         &[
-            "[graph-evidence target=\"Provider Beta setup\"] Install beta-adapter.pkg".to_string(),
-            "[graph-evidence target=\"Provider Alpha setup\"] apiUrl is required".to_string(),
+            SelectedGraphContextLine::passage(
+                "[graph-evidence target=\"Provider Beta setup\"] Install beta-adapter.pkg".into(),
+                "Install beta-adapter.pkg".into(), other_document_id, other_revision_id, None,
+            ),
+            SelectedGraphContextLine::passage(
+                "[graph-evidence target=\"Provider Alpha setup\"] apiUrl is required".into(),
+                "apiUrl is required".into(), focused_document_id, focused_revision_id, None,
+            ),
         ],
     );
 
@@ -487,10 +526,14 @@ fn build_authoritative_answer_context_keeps_unhydrated_graph_evidence_lines() {
             technical_facts: Vec::new(),
         },
         &[],
-        &[
-            "[graph-evidence target=\"Project Omega\"]".to_string(),
-            "Rare runtime evidence: omega.flag=enabled.".to_string(),
-        ],
+        &[SelectedGraphContextLine::passage(
+            "[graph-evidence target=\"Project Omega\"]\nRare runtime evidence: omega.flag=enabled."
+                .into(),
+            "Rare runtime evidence: omega.flag=enabled.".into(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            None,
+        )],
     );
 
     assert!(context.contains("Retrieved graph evidence"));

@@ -17,6 +17,7 @@ function createController(overrides: Partial<UploadDialogController> = {}): Uplo
       onDrop: vi.fn(),
     },
     duplicateConflict: null,
+    duplicatePending: false,
     fileInputRef: createRef<HTMLInputElement>(),
     folderInputRef: createRef<HTMLInputElement>(),
     handleFileSelect: vi.fn(),

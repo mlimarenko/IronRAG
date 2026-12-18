@@ -86,7 +86,7 @@ pub(crate) fn descriptor(name: &str) -> Option<McpToolDescriptor> {
         }),
         "cancel_ingest_job" => Some(McpToolDescriptor {
             name: "cancel_ingest_job",
-            description: "Cancel one queued or running ingest job. Already terminal jobs are rejected.",
+            description: "Cancel one queued, paused or running job before handoff. Web discovery and page jobs require library write access. Use cancel_web_run to stop an entire import.",
             input_schema: json!({
                 "type": "object",
                 "required": ["jobId"],

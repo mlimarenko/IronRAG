@@ -324,8 +324,7 @@ impl CatalogService {
         library_id: Uuid,
     ) -> Result<CatalogLibrary, ApiError> {
         let library = self.get_library(state, library_id).await?;
-        self.delete_library_at(state, library.workspace_id, library.id, CatalogDeleteFence::Loaded)
-            .await?;
+        delete_catalog_storage(state, library.workspace_id, Some(library.id)).await?;
         Ok(library)
     }
 
@@ -345,74 +344,7 @@ impl CatalogService {
         workspace_id: Uuid,
         library_id: Uuid,
     ) -> Result<(), ApiError> {
-        self.delete_library_at(state, workspace_id, library_id, CatalogDeleteFence::Coordinates)
-            .await
-    }
-
-    /// Stash → durable catalog delete → purge, shared by the operator delete
-    /// and the restore compensation. Coordinates come from the caller so the
-    /// compensated path never reads the library row (or its derived readiness).
-    async fn delete_library_at(
-        &self,
-        state: &AppState,
-        workspace_id: Uuid,
-        library_id: Uuid,
-        fence: CatalogDeleteFence,
-    ) -> Result<(), ApiError> {
-        let stashed_directory =
-            state.content_storage.stash_library_storage(workspace_id, library_id).await.map_err(
-                |storage_error| {
-                    error!(
-                        workspace_id = %workspace_id,
-                        library_id = %library_id,
-                        error = ?storage_error,
-                        "failed to stash library storage before delete"
-                    );
-                    ApiError::Internal
-                },
-            )?;
-
-        let repository_delete = match fence {
-            CatalogDeleteFence::Loaded => {
-                catalog_repository::delete_library(&state.persistence.postgres, library_id).await
-            }
-            CatalogDeleteFence::Coordinates => {
-                catalog_repository::delete_library_for_restore(
-                    &state.persistence.postgres,
-                    library_id,
-                    workspace_id,
-                )
-                .await
-            }
-        };
-        let delete_outcome = match repository_delete {
-            Ok(delete_outcome) => delete_outcome,
-            Err(delete_error) => {
-                restore_stashed_directory(state, stashed_directory.as_ref()).await;
-                error!(
-                    workspace_id = %workspace_id,
-                    library_id = %library_id,
-                    error = ?delete_error,
-                    "failed to delete library"
-                );
-                return Err(ApiError::Internal);
-            }
-        };
-
-        match delete_outcome {
-            catalog_repository::CatalogLibraryDeleteOutcome::Deleted => {}
-            catalog_repository::CatalogLibraryDeleteOutcome::NotFound => {
-                restore_stashed_directory(state, stashed_directory.as_ref()).await;
-                return Err(ApiError::resource_not_found("library", library_id));
-            }
-            catalog_repository::CatalogLibraryDeleteOutcome::Blocked(blockers) => {
-                restore_stashed_directory(state, stashed_directory.as_ref()).await;
-                return Err(map_catalog_delete_blockers("library", blockers));
-            }
-        }
-
-        purge_stashed_directory(state, stashed_directory.as_ref()).await;
-        Ok(())
+        delete_catalog_storage(state, workspace_id, Some(library_id)).await
     }
 
     /// Admits a library deletion as a shared async operation.
@@ -601,18 +533,6 @@ impl CatalogService {
 
         Ok(readiness)
     }
-}
-
-/// Which repository delete the shared removal runs.
-///
-/// The operator path loads the library first, so its `workspace_id` is the
-/// row's own and the delete needs no further fence. The restore compensation
-/// only has the coordinates captured at provisioning and must never load the
-/// row, so its delete is fenced to that exact `(library_id, workspace_id)` pair.
-#[derive(Clone, Copy)]
-enum CatalogDeleteFence {
-    Loaded,
-    Coordinates,
 }
 
 fn default_ingestion_readiness() -> CatalogLibraryIngestionReadiness {

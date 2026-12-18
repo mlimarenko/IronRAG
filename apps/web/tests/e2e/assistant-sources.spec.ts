@@ -20,6 +20,7 @@ const longTitle = 'retention-policy-revision-'.repeat(9)
 const longExcerpt = 'devicePolicyIdentifier'.repeat(11)
 const documentId = '00000000-0000-7000-8000-00000000000e'
 const revisionId = '00000000-0000-7000-8000-00000000000f'
+const citedHref = '/v1/content/documents/handbook/source?revisionId=revision-5'
 const canonicalExcerpt = 'Retention applies to all profiles.\n  Preserve the policy ID.'
 const evidence: AssistantEvidenceBundle = {
   answerDisposition: 'non_terminal',
@@ -67,6 +68,18 @@ const evidence: AssistantEvidenceBundle = {
       rank: 2,
       score: 0.71,
       sectionPath: ['Device settings'],
+      sourceAccess: null,
+    },
+    {
+      chunkId: 'handbook-chunk',
+      documentId: 'handbook',
+      revisionId: 'revision-5',
+      documentTitle: 'Device handbook',
+      excerpt: 'Exceptions require approval.',
+      executionId,
+      rank: null,
+      score: null,
+      sourceAccess: { kind: 'stored_document', href: citedHref },
     },
   ],
   runtimeSummary: {
@@ -124,12 +137,16 @@ test.describe('citation pagination on touch screens', () => {
     const drawer = page.getByRole('dialog', { name: 'Sources · 27' })
     await open.tap()
     await expect(drawer.getByRole('article')).toHaveCount(12)
+    const shown = drawer.getByRole('status')
+    await expect(shown).toHaveText('Shown 12 of 27')
     const more = drawer.getByRole('button', { name: 'Show more' })
     expect((await more.boundingBox())?.height).toBeGreaterThanOrEqual(44)
     await more.tap()
     await expect(drawer.getByRole('article').nth(12)).toBeFocused()
     await expect(drawer.getByRole('article').nth(12)).toBeInViewport()
-    await expect(drawer.getByText('Shown 15 of 27')).toBeVisible()
+    await expect(shown).toHaveText('Shown 15 of 27')
+    await shown.scrollIntoViewIfNeeded()
+    await expect(shown).toBeInViewport()
     await expect(more).toHaveCount(0)
     expect(
       await drawer.evaluate((node) => node.scrollWidth - node.clientWidth),
@@ -137,10 +154,10 @@ test.describe('citation pagination on touch screens', () => {
     await page.screenshot({ path: testInfo.outputPath('citations-expanded.png') })
     await page.keyboard.press('Escape')
     await expect(open).toBeFocused()
-    await page.getByRole('button', { name: 'Show 3 sources' }).tap()
-    const other = page.getByRole('dialog', { name: 'Sources · 3' })
-    await expect(other.getByRole('article')).toHaveCount(3)
-    await expect(other.getByRole('link')).toHaveAttribute('href', sourceHref)
+    await page.getByRole('button', { name: 'Show 4 sources' }).tap()
+    const other = page.getByRole('dialog', { name: 'Sources · 4' })
+    await expect(other.getByRole('article')).toHaveCount(4)
+    await expect(other.getByRole('link')).toHaveCount(2)
     await other.getByRole('button', { name: 'Close' }).tap()
     await open.tap()
     await expect(drawer.getByRole('article')).toHaveCount(12)
@@ -191,21 +208,21 @@ for (const [width, theme] of [
     const mobile = width <= 390
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
     await selectAssistantConversation(page, session.title)
-    const opener = page.getByRole('button', { name: 'Show 3 sources' })
+    const opener = page.getByRole('button', { name: 'Show 4 sources' })
     await opener.focus()
     await page.keyboard.press('Enter')
 
-    const drawer = page.getByRole('dialog', { name: 'Sources · 3' })
+    const drawer = page.getByRole('dialog', { name: 'Sources · 4' })
     await expect(drawer).toBeVisible()
     await expect(drawer.getByRole('button', { name: 'Close' })).toBeFocused()
     const summary = drawer.locator('dl.evidence-summary')
     await expect(summary.locator('dt')).toHaveText(['Excerpt', 'Segment', 'Chunk'])
-    await expect(summary.locator('dd')).toHaveText(['1', '1', '1'])
+    await expect(summary.locator('dd')).toHaveText(['1', '1', '2'])
     const rowCount = await summary
       .locator(':scope > div')
       .evaluateAll((cells) => new Set(cells.map((cell) => cell.getBoundingClientRect().top)).size)
     expect(rowCount).toBe(1)
-    await expect(drawer.getByText('Shown 3 of 3')).toHaveCount(0)
+    await expect(drawer.getByText('Shown 4 of 4')).toHaveCount(0)
     expect(
       await drawer.getByText('Published policy excerpt', { exact: true }).evaluate((title) => {
         return title.getBoundingClientRect().top < window.innerHeight / 3
@@ -215,7 +232,15 @@ for (const [width, theme] of [
     await expect(windowRow.getByText(`${documentId}@${revisionId}`, { exact: true })).toBeVisible()
     await expect(windowRow.getByRole('link')).toHaveCount(0)
     expect(await windowRow.locator('.evidence-exact-text').textContent()).toBe(canonicalExcerpt)
-    const sourceLink = drawer.getByRole('link', { name: 'Open source document' })
+    const ranked = drawer.getByRole('article').filter({ hasText: 'Retention configuration' })
+    await expect(ranked.getByText('Chunk 2')).toBeVisible()
+    await expect(ranked.getByText(/71\s*%/)).toBeVisible()
+    await expect(ranked.getByRole('link')).toHaveCount(0)
+    const cited = drawer.getByRole('article').filter({ hasText: 'Device handbook' })
+    await expect(cited.locator('.evidence-meta')).toHaveText('Chunk')
+    const citedLink = cited.getByRole('link', { name: 'Open source document' })
+    await expect(citedLink).toHaveAttribute('href', citedHref)
+    const sourceLink = drawer.getByRole('article').filter({ hasText: longTitle }).getByRole('link')
     await page.keyboard.press('Tab')
     await expect(sourceLink).toBeFocused()
     await expect(sourceLink).toHaveAttribute('href', sourceHref)
@@ -239,6 +264,8 @@ for (const [width, theme] of [
     const linkBounds = await sourceLink.boundingBox()
     expect.soft(linkBounds?.height).toBeGreaterThanOrEqual(mobile ? 44 : 36)
     await page.screenshot({ path: testInfo.outputPath(`sources-${width}-${theme}.png`) })
+    await page.keyboard.press('Tab')
+    await expect(citedLink).toBeFocused()
 
     await page.keyboard.press('Escape')
     await expect(drawer).toBeHidden()

@@ -1,7 +1,7 @@
 use super::scope_resolution::{
     document_candidate_is_matchable_for_surface, document_candidate_length_score,
 };
-use super::{BTreeSet, HashMap, Uuid, current_question_segment};
+use super::{BTreeSet, HashMap, LiteralKind, QueryIR, QueryScope, Uuid, current_question_segment};
 
 pub(super) const DOMINANT_DOCUMENT_SCORE_MULTIPLIER: f32 = 1.2;
 pub(super) const COMPARISON_DOCUMENT_TARGET_MIN_TOKENS: usize = 2;
@@ -21,6 +21,48 @@ pub(super) struct DocumentTargetCandidate {
     pub(super) priority: usize,
 }
 
+pub(super) fn value_requires_explicit_document(ir: &super::QueryIR) -> bool {
+    // A service name can match a filename stem without restricting the answer to that file.
+    ir.act == super::QueryAct::RetrieveValue
+        && ir.document_focus.is_none()
+        && !ir.targets(super::QueryTargetKind::Document)
+        && ir.source_slice.is_none()
+}
+
+pub(crate) fn answer_target_document_ids<'a>(
+    question: &str,
+    ir: &super::QueryIR,
+    values: impl IntoIterator<Item = (Uuid, &'a str)>,
+) -> BTreeSet<Uuid> {
+    if !value_requires_explicit_document(ir) {
+        return match_document_names(question, values, super::focused_document_phrase(ir));
+    }
+    let question = current_question_segment(question);
+    let values = values.into_iter().collect::<Vec<_>>();
+    let targets =
+        explicit_document_reference_target_ids_from_values(question, values.iter().copied());
+    if !targets.is_empty() || !explicit_document_reference_literals(question).is_empty() {
+        return targets;
+    }
+    let normalized = normalize_document_target_text(question);
+    let quoted = crate::services::query::effective_query::quoted_question_spans(question)
+        .map(normalize_document_target_text)
+        .collect::<BTreeSet<_>>();
+    values
+        .into_iter()
+        .filter_map(|(id, raw)| {
+            normalized_document_identity_variants(raw)
+                .into_iter()
+                .any(|name| {
+                    quoted.contains(&name)
+                        || (name.contains('.')
+                            && normalized_surface_contains_token_sequence(&normalized, &name))
+                })
+                .then_some(id)
+        })
+        .collect()
+}
+
 pub(crate) fn explicit_target_document_ids_from_values<'a, I>(
     question: &str,
     values: I,
@@ -28,6 +70,58 @@ pub(crate) fn explicit_target_document_ids_from_values<'a, I>(
 where
     I: IntoIterator<Item = (Uuid, &'a str)>,
 {
+    match_document_names(question, values, None)
+}
+
+/// Binds a single-document lookup only through an explicit `Path` literal
+/// that names a stored document identity. A section or another ambiguous hint
+/// keeps the broader evidence set.
+pub(crate) fn explicit_literal_document_target_ids<'a, I>(
+    query_ir: &QueryIR,
+    values: I,
+) -> BTreeSet<Uuid>
+where
+    I: IntoIterator<Item = (Uuid, &'a str)>,
+{
+    if query_ir.comparison.is_some() {
+        return BTreeSet::new();
+    }
+    let Some(name) = explicit_focus_filename(query_ir) else { return BTreeSet::new() };
+    explicit_document_reference_matching_document_ids(
+        &[normalize_document_target_text(name)],
+        values,
+    )
+}
+
+pub(crate) fn explicit_focus_filename(query_ir: &QueryIR) -> Option<&str> {
+    let focus = query_ir.document_focus.as_ref()?;
+    if query_ir.scope != QueryScope::SingleDocument || query_ir.is_follow_up() {
+        return None;
+    }
+    let mut paths =
+        query_ir.literal_constraints.iter().filter(|literal| literal.kind == LiteralKind::Path);
+    let path = paths.next()?;
+    // A path can also denote an endpoint or a configuration value. Only a
+    // filename independently named in the document hint selects evidence.
+    let name = path.text.trim();
+    if paths.next().is_some()
+        || name.contains(['/', '\\', ':'])
+        || !name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        || !normalized_surface_contains_token_sequence(
+            &normalize_document_target_text(&focus.hint),
+            &normalize_document_target_text(name),
+        )
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn match_document_names<'a>(
+    question: &str,
+    values: impl IntoIterator<Item = (Uuid, &'a str)>,
+    lookup_phrase: Option<&str>,
+) -> BTreeSet<Uuid> {
     let question = current_question_segment(question);
     let normalized_question = normalize_document_target_text(question);
     if normalized_question.is_empty() {
@@ -54,6 +148,8 @@ where
         }
     }
 
+    let phrase =
+        lookup_phrase.map(normalize_document_target_text).filter(|phrase| !phrase.is_empty());
     let mut best_match_scores = HashMap::<Uuid, (usize, usize)>::new();
     for (document_id, raw_value) in concrete_values {
         for candidate in ranked_document_target_candidates([raw_value]) {
@@ -64,6 +160,17 @@ where
                     "",
                 )
             {
+                if phrase.as_ref().is_some_and(|phrase| {
+                    !independent_document_name(
+                        question,
+                        &normalized_question,
+                        phrase,
+                        raw_value,
+                        &candidate.text,
+                    )
+                }) {
+                    continue;
+                }
                 let score = (document_candidate_length_score(&candidate.text), candidate.priority);
                 best_match_scores
                     .entry(document_id)
@@ -81,6 +188,28 @@ where
     }
 
     BTreeSet::new()
+}
+
+// Neither a lone question word nor a fragment of a section name identifies its file.
+fn independent_document_name(
+    question: &str,
+    normalized: &str,
+    phrase: &str,
+    raw: &str,
+    name: &str,
+) -> bool {
+    if name == phrase
+        || crate::services::query::effective_query::quoted_question_spans(question)
+            .any(|title| normalize_document_target_text(title) == name)
+    {
+        return true;
+    }
+    let full_filename = name.contains('.') && name == normalize_document_target_text(raw);
+    (full_filename || name.split_whitespace().nth(1).is_some())
+        && (!normalized_surface_contains_token_sequence(phrase, name)
+            || normalized
+                .split(phrase)
+                .any(|part| normalized_surface_contains_token_sequence(part, name)))
 }
 
 pub(super) fn explicit_multi_token_target_document_ids_from_values<'a, I>(

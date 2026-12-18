@@ -2163,7 +2163,7 @@ async fn authoritative_content_lifecycle_concurrent_identical_uploads_admit_one_
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!first_upload.is_finished(), "first upload bypassed the library lock");
         assert!(!second_upload.is_finished(), "second upload bypassed the library lock");
-        blocker.commit().await.context("failed to release duplicate-upload test blocker")?;
+        blocker.close().await.context("failed to release duplicate-upload test blocker")?;
 
         let first_result = first_upload.await.context("first upload task panicked")?;
         let second_result = second_upload.await.context("second upload task panicked")?;

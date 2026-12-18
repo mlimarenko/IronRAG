@@ -12,7 +12,6 @@ use crate::{
         retry::{ProviderCallError, ProviderRateLimit},
     },
     services::content::error::ContentServiceError,
-    services::ingest::cancellation::anyhow_is_cancelled,
     shared::{
         extraction::{chunking::StructuredChunkingError, file_extract::UploadAdmissionError},
         provider_failure::{ProviderFailure, ProviderFailureKind},
@@ -402,26 +401,6 @@ pub(super) fn check_job_cancellation(
         ))
     } else {
         Ok(())
-    }
-}
-
-pub(super) fn map_stage_error(
-    error: anyhow::Error,
-    user_cancel_requested: &AtomicBool,
-    operator_pause_requested: &AtomicBool,
-    lease_lost_requested: &AtomicBool,
-    job_id: Uuid,
-    context: &'static str,
-) -> anyhow::Error {
-    if anyhow_is_cancelled(&error) {
-        job_cancellation_error(
-            job_id,
-            user_cancel_requested,
-            operator_pause_requested,
-            lease_lost_requested,
-        )
-    } else {
-        error.context(context)
     }
 }
 

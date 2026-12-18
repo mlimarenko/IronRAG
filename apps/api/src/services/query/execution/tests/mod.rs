@@ -38,6 +38,51 @@ mod setup_configuration_variant_tests;
 mod technical_literal_tests;
 mod verification_tests;
 
+fn add_get_endpoint(
+    evidence: &mut AuthoritativeAnswerEvidence,
+    (document_id, revision_id, label): (Uuid, Uuid, &str),
+    index: i32,
+    score: f32,
+    path: &str,
+    text: &str,
+) -> RuntimeMatchedChunk {
+    let chunk_id = Uuid::now_v7();
+    let mut block = sample_structured_block_row(Uuid::now_v7(), document_id, revision_id);
+    if let Some(first) = evidence.structured_blocks.first() {
+        block.workspace_id = first.workspace_id;
+        block.library_id = first.library_id;
+    }
+    block.ordinal = index;
+    block.block_kind = "endpoint_block".into();
+    block.text = text.into();
+    block.normalized_text = text.into();
+    evidence.technical_facts.push(KnowledgeTechnicalFactRow {
+        workspace_id: block.workspace_id,
+        library_id: block.library_id,
+        normalized_value_text: path.into(),
+        normalized_value_exact: path.into(),
+        normalized_value_json: json!(path),
+        display_value: path.into(),
+        qualifiers_json: json!([{ "key": "method", "value": "GET" }]),
+        support_block_ids: vec![block.block_id],
+        support_chunk_ids: vec![chunk_id],
+        ..sample_technical_fact_row(Uuid::now_v7(), document_id, revision_id)
+    });
+    evidence.structured_blocks.push(block);
+    RuntimeMatchedChunk {
+        chunk_id,
+        revision_id,
+        chunk_index: index,
+        chunk_kind: Some("endpoint_block".into()),
+        document_id,
+        document_label: label.into(),
+        excerpt: focused_excerpt_for(text, &[], 25),
+        score_kind: RuntimeChunkScoreKind::Relevance,
+        score: Some(score),
+        source_text: text.into(),
+    }
+}
+
 /// Descriptive/lenient QueryIR for test callsites that don't care about
 /// IR-driven filtering.
 fn generic_query_ir() -> QueryIR {

@@ -1,13 +1,14 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import type { TFunction } from 'i18next'
 import { toast } from 'sonner'
 
-import { type DocumentHintBase, documentsApi, getApiProblem, queries } from '@/shared/api'
+import { type DocumentHintBase, documentsApi, queries } from '@/shared/api'
 import { downloadBlob } from '@/shared/lib/downloadBlob'
 import type { DocumentItem } from '@/shared/types'
 
-import { documentEditConflict, reprocessFailureReason } from './documentsPageState'
+import { documentEditConflict } from './documentsPageState'
+import { commandUnconfirmed, useDocumentCommands } from './useDocumentCommands'
 
 type Section = 'pipeline' | 'revisions' | 'segments' | 'facts'
 
@@ -24,6 +25,11 @@ type Input = {
 
 const PAGE_LIMIT = 50
 
+function commandFailure(error: unknown, fallback: string) {
+  if (documentEditConflict(error) === 'busy') return 'documents.mutationConflict'
+  return commandUnconfirmed(error) ? 'documents.commandUnconfirmed' : fallback
+}
+
 export function revisionFileName(fileName: string, revisionNumber: number): string {
   const lastDot = fileName.lastIndexOf('.')
   const suffix = ` (v${revisionNumber})`
@@ -34,8 +40,14 @@ export function revisionFileName(fileName: string, revisionNumber: number): stri
 export function useDocumentInspectorController(input: Input) {
   const queryClient = useQueryClient()
   const id = input.document?.id ?? ''
+  const { isPending, pendingIds, reprocessDocument, submit } = useDocumentCommands(input)
   const [segmentOffset, setSegmentOffset] = useState(0)
   const [factOffset, setFactOffset] = useState(0)
+  const downloads = useRef(new Set<string>())
+  const [errorKeys, setOperationErrors] = useState<Record<string, string>>({})
+  const operationErrors = Object.fromEntries(
+    Object.entries(errorKeys).map(([action, key]) => [action, key ? input.t(key) : '']),
+  )
   const revisions = useQuery({
     ...queries.listContentRevisionsOptions({ path: { documentId: id } }),
     enabled: !!id && input.section === 'revisions',
@@ -92,50 +104,59 @@ export function useDocumentInspectorController(input: Input) {
     [id, input, queryClient],
   )
 
-  const retry = useCallback(async () => {
-    if (!id) return
-    try {
-      await documentsApi.reprocess(id)
-      input.activateListPollGrace()
-      await refreshDocument()
-    } catch (error) {
-      toast.error(
-        reprocessFailureReason(getApiProblem(error)?.code, input.t) ??
-          input.t('documents.reprocessFailed'),
-      )
-    }
-  }, [id, input, refreshDocument])
-
   const replace = useCallback(
-    async (file: File) => {
+    async (file: File, key: string) => {
       if (!id) return false
       try {
-        await documentsApi.replace(id, file)
-        await refreshAfterReplacement()
-        toast.success(input.t('documents.replaceFileSuccess'))
-        return true
+        return await submit(
+          [id],
+          async () => {
+            await documentsApi.replace(id, file, key)
+            setOperationErrors((errors) => ({ ...errors, replace: '' }))
+            toast.success(input.t('documents.replaceFileSuccess'))
+          },
+          refreshAfterReplacement,
+        )
       } catch (error) {
-        toast.error(input.errorMessage(error, input.t('documents.replaceFileFailed')))
+        setOperationErrors((errors) => ({
+          ...errors,
+          replace: commandFailure(error, 'documents.replaceFileFailed'),
+        }))
         return false
       }
     },
-    [id, input, refreshAfterReplacement],
+    [id, input, refreshAfterReplacement, submit],
   )
 
-  const remove = useCallback(async () => {
-    if (!id) return
-    try {
-      await documentsApi.delete(id)
-      input.onClose()
-      await input.loadFirstPage()
-    } catch (error) {
-      toast.error(input.errorMessage(error, input.t('documents.deleteFailed')))
-    }
-  }, [id, input])
+  const remove = useCallback(
+    async (key: string) => {
+      if (!id) return
+      try {
+        await submit(
+          [id],
+          async () => {
+            await documentsApi.delete(id, key)
+            setOperationErrors((errors) => ({ ...errors, remove: '' }))
+            input.onClose()
+          },
+          input.loadFirstPage,
+        )
+      } catch (error) {
+        setOperationErrors((errors) => ({
+          ...errors,
+          remove: commandFailure(error, 'documents.deleteFailed'),
+        }))
+      }
+    },
+    [id, input, submit],
+  )
 
   const download = useCallback(
     async (revision?: { id: string; revisionNumber: number }) => {
       if (!id || !input.document) return
+      const action = `download:${revision?.id ?? ''}`
+      if (downloads.current.has(action)) return
+      downloads.current.add(action)
       try {
         const blob = await documentsApi.getSourceBlob(id, revision?.id)
         // An absent publication name must not be reconstructed from identity.
@@ -146,19 +167,22 @@ export function useDocumentInspectorController(input: Input) {
             ? revisionFileName(fileName, revision.revisionNumber)
             : (fileName ?? ''),
         )
+        setOperationErrors((errors) => ({ ...errors, [action]: '' }))
       } catch {
-        const fallback = revision
-          ? input.t('documents.revisionDownloadFailed')
-          : input.t('documents.failedToLoad')
-        toast.error(fallback)
+        setOperationErrors((errors) => ({ ...errors, [action]: 'documents.downloadFailed' }))
+      } finally {
+        downloads.current.delete(action)
       }
     },
     [id, input],
   )
 
   return {
+    commandPending: pendingIds.has(id),
+    isCommandPending: () => isPending(new Set([id])),
     download,
     errorMessage: input.errorMessage,
+    operationErrors,
     factOffset,
     facts,
     PAGE_LIMIT,
@@ -166,7 +190,7 @@ export function useDocumentInspectorController(input: Input) {
     refreshDocument,
     remove,
     replace,
-    retry,
+    retry: () => reprocessDocument(id),
     revisions,
     saveHint,
     segmentOffset,

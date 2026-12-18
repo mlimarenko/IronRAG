@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import type { BrowserMockConfig } from '../../src/shared/api/mocks/e2e'
 import type { IngestQueueItemResponse } from '../../src/shared/api/generated'
 import { catalogLibrary } from '../../src/shared/api/mocks/fixtures/catalog-library'
@@ -111,23 +111,43 @@ const libraryQueue: NonNullable<BrowserMockConfig['libraryQueue']> = {
   },
 }
 
-test('library queue count opens its exact scope and survives reload on desktop and mobile', async ({
-  page,
-}, testInfo) => {
-  const issues = watchBrowserIssues(page, { readOnly: true })
-  const paused: IngestQueueItemResponse = {
-    ...items[1]!,
-    jobId: 'queue-job-paused',
-    documentName: 'Paused document',
-    queueState: 'paused',
-    canPause: false,
-    canResume: true,
-  }
-  const activityQueue = { ...libraryQueue, items: [...items, paused] }
-  for (const [viewport, width] of [
-    ['desktop', 1280],
-    ['mobile', 320],
-  ] as const) {
+function isTargetQueue(url: URL) {
+  return (
+    url.pathname === '/v1/ingest/queue' &&
+    url.searchParams.get('libraryId') === 'queue-library-0' &&
+    !url.searchParams.has('workspaceId')
+  )
+}
+
+function openQueue(page: Page, queue = libraryQueue) {
+  return waitForRouteData(
+    page,
+    () =>
+      openMockedApp(page, '/admin/queue?libraryId=queue-library-0&status=all', {
+        authenticated: true,
+        libraryQueue: queue,
+      }),
+    isTargetQueue,
+  )
+}
+
+for (const [viewport, width] of [
+  ['desktop', 1280],
+  ['mobile', 320],
+] as const) {
+  test(`library queue count opens its exact scope and survives reload on ${viewport}`, async ({
+    page,
+  }, testInfo) => {
+    const issues = watchBrowserIssues(page, { readOnly: true })
+    const paused: IngestQueueItemResponse = {
+      ...items[1]!,
+      jobId: 'queue-job-paused',
+      documentName: 'Paused document',
+      queueState: 'paused',
+      canPause: false,
+      canResume: true,
+    }
+    const activityQueue = { ...libraryQueue, items: [...items, paused] }
     await page.setViewportSize({ width, height: 844 })
     await waitForRouteData(
       page,
@@ -248,42 +268,32 @@ test('library queue count opens its exact scope and survives reload on desktop a
       url.searchParams.set('mocks', '1')
       history.replaceState(null, '', url)
     })
-    await waitForRouteData(
-      page,
-      () => page.reload(),
-      (url) =>
-        url.pathname === '/v1/ingest/queue' &&
-        url.searchParams.get('libraryId') === 'queue-library-0' &&
-        !url.searchParams.has('workspaceId'),
-    )
+    await waitForRouteData(page, () => page.reload(), isTargetQueue)
     await expect(queueLibrary).toBeVisible()
     await expect(page.locator('main')).not.toContainText('Queued document 1')
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     await page.locator('main').screenshot({ path: testInfo.outputPath(`queue-${viewport}.png`) })
     await page.getByRole('link', { name: 'Back to libraries' }).click()
     await expect(page.getByRole('heading', { name: 'Libraries', exact: true })).toBeVisible()
-  }
-  await issues.assertClean()
-})
+    await issues.assertClean()
+  })
+}
 
-test('queue grid searches, sorts and value-filters the scoped set without a live write', async ({
-  page,
-}, testInfo) => {
-  const issues = watchBrowserIssues(page, { readOnly: true })
-  for (const [viewport, width, theme] of [
-    ['desktop-light', 1440, 'light'],
-    ['desktop-dark', 1440, 'dark'],
-    ['mobile-light', 320, 'light'],
-    ['mobile-dark', 320, 'dark'],
-  ] as const) {
+for (const [viewport, width, theme] of [
+  ['desktop-light', 1440, 'light'],
+  ['desktop-dark', 1440, 'dark'],
+  ['mobile-light', 320, 'light'],
+  ['mobile-dark', 320, 'dark'],
+] as const) {
+  test(`queue grid searches, sorts and filters without a write on ${viewport}`, async ({
+    page,
+  }, testInfo) => {
+    const issues = watchBrowserIssues(page, { readOnly: true })
     await page.setViewportSize({ width, height: 844 })
     await page.addInitScript((theme) => {
       localStorage.setItem('ironrag.v1.theme', JSON.stringify(theme))
     }, theme)
-    await openMockedApp(page, '/admin/queue?libraryId=queue-library-0&status=all', {
-      authenticated: true,
-      libraryQueue,
-    })
+    await openQueue(page)
 
     const table = page.getByRole('table')
     await expect(table).toBeVisible()
@@ -297,7 +307,6 @@ test('queue grid searches, sorts and value-filters the scoped set without a live
     await search.fill('')
     await expect(table.getByText('Queued document 0', { exact: true })).toBeVisible()
 
-    // Every data header sorts.
     const position = table.getByRole('columnheader', { name: /Position/i })
     const descending = position.getByRole('button', { name: /Sort descending/ })
     if ((await descending.count()) === 0)
@@ -305,8 +314,6 @@ test('queue grid searches, sorts and value-filters the scoped set without a live
     await descending.click()
     await expect(position).toHaveAttribute('aria-sort', 'descending')
 
-    // Every data header filters by value; the queued row survives, then the
-    // empty paused bucket empties the table.
     await table.getByRole('button', { name: /^Values in Status/ }).click()
     const queued = page
       .getByRole('dialog', { name: 'Status' })
@@ -327,8 +334,8 @@ test('queue grid searches, sorts and value-filters the scoped set without a live
     })
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     await issues.assertClean()
-  }
-})
+  })
+}
 
 for (const fixture of malformedQueueFixtures) {
   for (const [locale, fallback, retryLabel] of malformedQueueLocales) {
@@ -342,10 +349,7 @@ for (const fixture of malformedQueueFixtures) {
           (value) => localStorage.setItem('ironrag.v1.locale', value),
           locale,
         )
-        await openMockedApp(page, '/admin/queue?libraryId=queue-library-0&status=all', {
-          authenticated: true,
-          libraryQueue: { ...libraryQueue, items: [...fixture.items] },
-        })
+        await openQueue(page, { ...libraryQueue, items: [...fixture.items] })
 
         // The boundary refuses the response before the renderer sees it: the
         // localized load failure is the message, the raw field diagnostic is
@@ -374,10 +378,7 @@ test('a malformed refetch gates the inspector, bulk actions and counts until the
   page,
 }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  await openMockedApp(page, '/admin/queue?libraryId=queue-library-0&status=all', {
-    authenticated: true,
-    libraryQueue,
-  })
+  await openQueue(page)
 
   const table = page.getByRole('table')
   await expect(table.getByText('Queued document 0', { exact: true })).toBeVisible()

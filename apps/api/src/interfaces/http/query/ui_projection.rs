@@ -1,13 +1,11 @@
 use std::collections::HashMap;
 
-use ironrag_contracts::assistant::semantic_verification::{
-    SemanticClaimSupport, SemanticVerificationOutcome, SemanticVerificationReport,
-};
+use ironrag_contracts::assistant::semantic_verification::SemanticVerificationReport;
 
 use crate::services::query::reference_selection::{
     ClaimReferenceIdentity, ReferenceSelectionCandidate, chunk_group_key, document_group_key,
     entity_group_key, relation_group_key, revision_group_key, segment_group_key,
-    select_reference_indices,
+    select_reference_indices, semantic_evidence_needs,
 };
 
 use super::*;
@@ -77,7 +75,7 @@ pub(super) fn project_ui_reference_arrays(
         let index = references.len();
         identities.insert(ClaimReferenceIdentity::Chunk(reference.chunk_id), index);
         candidates.push(ReferenceSelectionCandidate {
-            rank: reference.rank,
+            rank: reference.rank.unwrap_or(i32::MAX),
             kind_order: 0,
             group: reference
                 .document_id
@@ -189,21 +187,15 @@ fn ui_claim_units(
     report: &SemanticVerificationReport,
     identities: &HashMap<ClaimReferenceIdentity, usize>,
 ) -> Vec<Vec<usize>> {
-    let SemanticVerificationOutcome::Completed { assessment } = &report.outcome else {
-        return Vec::new();
-    };
     let sources = report
         .sources
         .iter()
         .map(|source| (source.source_id.as_str(), source))
         .collect::<HashMap<_, _>>();
-    assessment
-        .units
-        .iter()
-        .filter(|unit| unit.support != SemanticClaimSupport::NoFactualClaims)
-        .map(|unit| {
+    semantic_evidence_needs(report)
+        .map(|(_, evidence_links)| {
             let mut indices = Vec::new();
-            for evidence in &unit.evidence {
+            for evidence in evidence_links {
                 let Some(source) = sources.get(evidence.source_id.as_str()).copied() else {
                     continue;
                 };

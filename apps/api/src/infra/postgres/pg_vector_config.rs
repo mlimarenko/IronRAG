@@ -279,8 +279,9 @@ pub(crate) async fn ensure_vector_relation_library_cascade(
 /// this repair before opening its parent-row transaction, so snapshot restore
 /// cannot form a catalog-row -> DDL / DDL -> catalog-row lock cycle.
 pub(crate) async fn lock_and_ensure_all_vector_relation_library_cascades(
-    postgres: &sqlx::PgPool,
+    postgres: &mut sqlx::PgConnection,
 ) -> anyhow::Result<()> {
+    use sqlx::Connection as _;
     let mut transaction =
         postgres.begin().await.context("begin vector cascade repair before catalog deletion")?;
     sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text, 0))")

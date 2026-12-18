@@ -50,6 +50,16 @@ for (const role of ['admin', 'operator', 'viewer'] as const) {
           'true',
         )
         const documentLink = page.getByRole('button', { name: /^Row document 00/ })
+        if (role === 'admin') {
+          for (const index of [0, 2]) {
+            await expect(
+              page.getByRole('button', {
+                name: `Reprocess · ${items[index]!.fileName}`,
+                exact: true,
+              }),
+            ).toBeVisible()
+          }
+        }
         await documentLink.click()
         const inspector = page.getByRole('dialog', { name: 'Document inspector' })
         await expect(inspector.getByRole('button', { name: 'Close', exact: true })).toBeFocused()
@@ -64,7 +74,9 @@ for (const role of ['admin', 'operator', 'viewer'] as const) {
 }
 
 for (const theme of ['light', 'dark'] as const) {
-  test(`inspector returns focus to the second document initiator in ${theme}`, async ({ page }) => {
+  test(`inspector keeps focus across layout changes and returns it to the second row in ${theme}`, async ({
+    page,
+  }) => {
     const issues = watchBrowserIssues(page, { readOnly: true })
     await page.setViewportSize({ width: 1440, height: 844 })
     await page.addInitScript((value) => {
@@ -80,12 +92,19 @@ for (const theme of ['light', 'dark'] as const) {
     const first = page.getByRole('button', { name: /^Row document 00/ })
     await first.click()
     const inspector = page.getByRole('dialog', { name: 'Document inspector' })
-    await expect(inspector.getByRole('button', { name: 'Close', exact: true })).toBeFocused()
+    const close = inspector.getByRole('button', { name: 'Close', exact: true })
+    await expect(close).toBeFocused()
 
     const second = page.getByRole('button', { name: /^Row document 01/ })
     await second.click()
     await expect(inspector.getByRole('heading', { name: items[1]!.fileName! })).toBeVisible()
-    await expect(inspector.getByRole('button', { name: 'Close', exact: true })).toBeFocused()
+    await expect(close).toBeFocused()
+    await page.setViewportSize({ width: 1279, height: 844 })
+    await expect(second).toBeHidden()
+    await expect(close).toBeFocused()
+    await page.setViewportSize({ width: 1280, height: 844 })
+    await expect(second).toBeVisible()
+    await expect(close).toBeFocused()
     await page.keyboard.press('Escape')
     await expect(inspector).toBeHidden()
     await expect(second).toBeFocused()
@@ -135,7 +154,53 @@ for (const theme of ['light', 'dark'] as const) {
   })
 }
 
+test('resizing keeps the file picker above the inspector until Escape', async ({ page }) => {
+  const issues = watchBrowserIssues(page, { readOnly: true })
+  await page.setViewportSize({ width: 1440, height: 844 })
+  await loadDocumentGrid(page, '/documents', (path) =>
+    openMockedApp(page, path, { authenticated: true, telemetryConsent: 'denied', documents }),
+  )
+  const opener = page.getByRole('button', { name: /^Row document 00/ })
+  const inspector = page.getByRole('dialog', { name: 'Document inspector' })
+  const picker = page.getByRole('dialog', { name: 'Replace File', exact: true })
+  for (const width of [375, 1440]) {
+    await opener.press('Enter')
+    await inspector.getByRole('button', { name: 'Replace File' }).click()
+    await expect(picker.locator(':focus')).toHaveCount(1)
+    await page.setViewportSize({ width, height: 844 })
+    await page.keyboard.press('Tab')
+    await expect(picker.locator(':focus')).toHaveCount(1)
+    await page.keyboard.press('Escape')
+    await expect(picker).toBeHidden()
+    await expect(inspector.getByRole('button', { name: 'Close', exact: true })).toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(inspector).toBeHidden()
+    await expect(opener).toBeFocused()
+  }
+  await issues.assertClean()
+})
+
 for (const width of [1440, 390]) {
+  test(`delete asks once and starts on Cancel at ${width}px`, async ({ page }) => {
+    const issues = watchBrowserIssues(page, { readOnly: true })
+    await page.setViewportSize({ width, height: 844 })
+    await loadDocumentGrid(page, '/documents', (path) =>
+      openMockedApp(page, path, { authenticated: true, telemetryConsent: 'denied', documents }),
+    )
+    await page.getByRole('button', { name: /^Row document 00/ }).click()
+    const inspector = page.getByRole('dialog', { name: 'Document inspector' })
+    await inspector.getByLabel('More actions', { exact: true }).click()
+    const remove = inspector.getByRole('button', { name: 'Delete', exact: true })
+    await remove.press('Enter')
+    const confirm = page.getByRole('dialog', { name: 'Delete Document' })
+    await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeFocused()
+    await expect(confirm.getByText('This will permanently remove', { exact: false })).toHaveCount(1)
+    await page.keyboard.press('Escape')
+    await expect(confirm).toBeHidden()
+    await expect(remove).toBeFocused()
+    await issues.assertClean()
+  })
+
   test(`shows why a bulk retry failed without hiding the documents at ${width}px`, async ({
     page,
   }, testInfo) => {
@@ -151,7 +216,7 @@ for (const width of [1440, 390]) {
         documents: {
           ...documents,
           items: [items[0]!],
-          batchReprocess: {
+          batchOperation: {
             accepted: { batchOperationId: operationId, total: 1, workspaceId, libraryId },
             operation: {
               id: operationId,
@@ -168,7 +233,10 @@ for (const width of [1440, 390]) {
       }),
     )
     const rows = page.getByRole('table').locator('tbody')
-    await rows.getByRole('checkbox').press('Space')
+    const selection = rows.getByRole('checkbox')
+    await selection.press('Space')
+    await expect(selection).toBeChecked()
+    await expect(selection).toBeFocused()
     await page.getByRole('button', { name: 'Retry selected', exact: true }).press('Enter')
 
     const outcome = page.locator('.bulk-progress')
@@ -182,9 +250,113 @@ for (const width of [1440, 390]) {
     await page.screenshot({ path: testInfo.outputPath(`reprocess-failure-${width}.png`) })
     await outcome.getByRole('button', { name: 'Dismiss' }).press('Enter')
     await expect(outcome).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeFocused()
     await issues.assertClean()
   })
 }
+
+test('a partial cancellation keeps only the refused document selected until the filter changes', async ({
+  page,
+}) => {
+  const issues = watchBrowserIssues(page)
+  await page.setViewportSize({ width: 320, height: 844 })
+  await loadDocumentGrid(page, '/documents', (path) =>
+    openMockedApp(page, path, {
+      authenticated: true,
+      telemetryConsent: 'denied',
+      documents: {
+        ...documents,
+        items: items.slice(0, 2),
+        batchCancel: {
+          cancelledCount: 1,
+          failedCount: 1,
+          results: [
+            { documentId: items[1]!.id, success: false, jobsCancelled: 0, error: 'PRIVATE' },
+            { documentId: items[0]!.id, success: true, jobsCancelled: 3 },
+          ],
+        },
+      },
+    }),
+  )
+  const table = page.getByRole('table')
+  const selectPage = table.locator('thead').getByRole('checkbox')
+  await expect(selectPage).toBeEnabled()
+  await selectPage.press('Space')
+  const cancel = page.getByRole('button', { name: 'Cancel processing', exact: true })
+  await cancel.press('Enter')
+  const toast = page.locator('[data-sonner-toast]')
+  for (const report of [page.locator('.bulk-progress'), toast]) {
+    await expect(report).toContainText('Cancellation confirmed: 1 of 2.')
+    await expect(report).toContainText('Jobs cancelled: 3. Failed: 1.')
+    await expect(report).not.toContainText('PRIVATE')
+  }
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect(page.locator('[data-sonner-toaster]')).toHaveAttribute(
+      'data-sonner-theme',
+      colorScheme,
+    )
+    const [text, background] = await toast.evaluate((element) => {
+      const { color, backgroundColor } = getComputedStyle(element)
+      return [color, backgroundColor] as const
+    })
+    expect(contrast(text, background)).toBeGreaterThanOrEqual(4.5)
+  }
+  await expect(cancel).toBeFocused()
+  await page.keyboard.press('Alt+t')
+  await expect(page.locator('[data-sonner-toaster]')).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(toast).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(cancel).toBeFocused()
+  const row = (name: string) =>
+    table.getByRole('row').filter({ hasText: name }).getByRole('checkbox')
+  await expect(row('Row document 00.txt')).not.toBeChecked()
+  await expect(row('Row document 01.txt')).toBeChecked()
+  await page.getByRole('searchbox', { name: 'Search documents' }).fill('No such document')
+  await expect(page.locator('.bulk-bar')).toHaveCount(0)
+  await expect(page.locator('.bulk-progress')).toBeVisible()
+  await issues.assertClean()
+})
+
+test('a failed batch deletion is not reported as a completed deletion', async ({ page }) => {
+  const issues = watchBrowserIssues(page)
+  const id = '019f8aad-86a5-7183-bb73-000000000104'
+  const scope = { workspaceId: 'workspace-alpha', libraryId: 'library-demo-1' }
+  await page.addInitScript(() => localStorage.setItem('ironrag.v1.locale', 'ru'))
+  await loadDocumentGrid(page, '/documents', (path) =>
+    openMockedApp(page, path, {
+      authenticated: true,
+      telemetryConsent: 'denied',
+      documents: {
+        ...documents,
+        items: items.slice(0, 1),
+        batchOperation: {
+          accepted: { ...scope, batchOperationId: id, total: 1 },
+          operation: {
+            ...scope,
+            id,
+            operationKind: 'batch_delete_documents',
+            status: 'failed',
+            createdAt: '2026-10-01T12:00:00Z',
+            progress: { completed: 0, failed: 1, inFlight: 0, total: 1 },
+          },
+        },
+      },
+    }),
+  )
+  await page.getByRole('table').locator('tbody').getByRole('checkbox').press('Space')
+  await page.getByRole('button', { name: 'Удалить выбранные' }).press('Enter')
+  const modal = page.getByRole('dialog', { name: 'Удалить выбранные' })
+  await modal.getByRole('button', { name: 'Удалить', exact: true }).press('Enter')
+  await expect(modal).toBeHidden()
+  await expect(page.getByRole('button', { name: 'Обновить', exact: true })).toBeFocused()
+  for (const report of [page.locator('.bulk-progress'), page.locator('[data-sonner-toast]')]) {
+    await expect(report).toContainText('Не удалось удалить документы')
+    await expect(report).toContainText('С ошибками: 1.')
+  }
+  await issues.assertClean()
+})
 
 test('the document inspector shows a safe reason when a retry is refused', async ({ page }) => {
   await loadDocumentGrid(page, '/documents', (path) =>
@@ -475,8 +647,57 @@ for (const [width, height] of [
   })
 }
 
-test.describe('document pagination on touch screens', () => {
+test.describe('document grid on touch screens', () => {
   test.use({ hasTouch: true })
+  for (const theme of ['light', 'dark'] as const) {
+    test(`keeps a row checkbox below the narrow column header on a short screen in ${theme}`, async ({
+      page,
+    }, testInfo) => {
+      await page.addInitScript((value) => {
+        localStorage.setItem('ironrag.v1.theme', JSON.stringify(value))
+      }, theme)
+      const { table, issues } = await openDocumentGrid(page, 320, '/documents', 568)
+      await page.getByRole('button', { name: 'Columns', exact: true }).click()
+      const columns = page.getByRole('dialog', { name: 'Columns' })
+      await columns.getByRole('spinbutton', { name: 'Width of Name column' }).fill('80')
+      await page.keyboard.press('Escape')
+      const header = table.getByRole('columnheader', { name: /^Name/ })
+      await expect.poll(() => header.evaluate((el) => el.getBoundingClientRect().width)).toBe(80)
+      const checkbox = table.locator('tbody label').first().getByRole('checkbox')
+      await checkbox.focus()
+      await expect(checkbox).toBeFocused()
+      await expect(checkbox).toBeInViewport({ ratio: 1 })
+      await expect
+        .poll(() =>
+          checkbox.evaluate((el) => {
+            const rect = el.getBoundingClientRect()
+            const header = el.closest('table')!.tHead!.getBoundingClientRect()
+            const region = el.closest('[role="region"]')!.getBoundingClientRect()
+            return Math.min(rect.top - header.bottom, region.bottom - rect.bottom)
+          }),
+        )
+        .toBeGreaterThanOrEqual(3)
+      await page.screenshot({ path: testInfo.outputPath('narrow-name-checkbox.png') })
+      await issues.assertClean()
+    })
+  }
+
+  test('keeps the focused checkbox in view when bulk actions move the table', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('ironrag.v1.locale', 'ru'))
+    const { table, issues } = await openDocumentGrid(page, 320, '/documents', 568)
+    const target = table.locator('tbody label').first()
+    const checkbox = target.getByRole('checkbox')
+    await checkbox.press('Space')
+    await expect(checkbox).toBeChecked()
+    await expect(checkbox).toBeFocused()
+    await expect(target).toBeInViewport({ ratio: 1 })
+    await page.keyboard.press('Escape')
+    await expect(checkbox).not.toBeChecked()
+    await expect(checkbox).toBeFocused()
+    await expect(target).toBeInViewport({ ratio: 1 })
+    await issues.assertClean()
+  })
+
   test('keeps only useful controls when changing the page size or finding a single row', async ({
     page,
   }, testInfo) => {
@@ -533,6 +754,82 @@ test.describe('document pagination on touch screens', () => {
   })
 })
 
+test('a linked filter temporarily reveals a hidden column and returns focus to the grid', async ({
+  page,
+}) => {
+  const { table, issues } = await openDocumentGrid(page, 320, '/documents?pageSize=25')
+  await page.getByRole('button', { name: 'Columns', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Columns' })
+  await dialog.getByRole('checkbox', { name: 'Show Status column' }).click()
+  await dialog.getByRole('button', { name: 'Pin Name column' }).click()
+  await expect(dialog.getByRole('status')).toContainText('Not enough space')
+  await dialog.getByRole('spinbutton', { name: 'Width of Name column' }).fill('80')
+  await expect(dialog.getByRole('status')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  const title = table.locator('tbody tr').first().locator('.cell-title')
+  expect(
+    await title.evaluate(
+      (el) => el.getBoundingClientRect().right <= el.closest('td')!.getBoundingClientRect().right,
+    ),
+  ).toBe(true)
+  const status = table.getByRole('columnheader', { name: /Status/ })
+  await expect(status).toHaveCount(0)
+  const linked = new URL(page.url())
+  linked.searchParams.set('status', 'failed')
+  await loadDocumentGrid(page, linked.href, (path) => page.goto(path))
+  await expect(status).toBeVisible()
+  await page.getByRole('button', { name: 'Clear column: Status' }).press('Enter')
+  await expect(status).toHaveCount(0)
+  await expect(page.locator('.pui-data-table__region')).toBeFocused()
+  await loadDocumentGrid(page, linked.href, (path) => page.goto(path))
+  await status.getByRole('button', { name: /Values in Status/ }).click()
+  await page
+    .getByRole('dialog', { name: 'Status', exact: true })
+    .getByRole('checkbox', { name: /^Failed/ })
+    .press('Space')
+  await expect(status).toHaveCount(0)
+  await expect(page.locator('.pui-data-table__region')).toBeFocused()
+  await issues.assertClean()
+})
+
+test('moving unpinned columns on a phone preserves the preferred pin when space returns', async ({
+  page,
+}) => {
+  const { table, issues } = await openDocumentGrid(page, 320, '/documents')
+  await page.getByRole('button', { name: 'Columns', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Columns' })
+  await dialog.getByRole('button', { name: 'Pin Name column' }).click()
+  await dialog.getByRole('button', { name: 'Pin Type column' }).click()
+  const pinned = table.locator('thead th[data-pinned]')
+  await expect(pinned).toHaveAccessibleName(/Type/)
+  await dialog.getByRole('button', { name: 'Move Uploaded column earlier' }).click()
+  await page.keyboard.press('Escape')
+  await page.setViewportSize({ width: 360, height: 844 })
+  await expect(pinned).toHaveAccessibleName(/Name/)
+  await expect(
+    table.locator('thead th:not(.pui-data-table__selection)').nth(2),
+  ).toHaveAccessibleName(/Uploaded/)
+  await issues.assertClean()
+})
+
+test('swapping visible pins keeps a skipped wider pin out of the group', async ({ page }) => {
+  const { table, issues } = await openDocumentGrid(page, 452, '/documents')
+  await page.getByRole('button', { name: 'Columns', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Columns' })
+  for (const name of ['Name', 'Type', 'Size']) {
+    await dialog.getByRole('button', { name: `Pin ${name} column` }).click()
+  }
+  const pinned = table.locator('thead th[data-pinned]')
+  await expect(pinned).toHaveCount(2)
+  await expect(pinned.first()).toHaveAccessibleName(/Name/)
+  await expect(pinned.last()).toHaveAccessibleName(/Size/)
+  await dialog.getByRole('button', { name: 'Move Name column later' }).click()
+  await page.keyboard.press('Escape')
+  await expect(pinned.first()).toHaveAccessibleName(/Size/)
+  await expect(pinned.last()).toHaveAccessibleName(/Name/)
+  await issues.assertClean()
+})
+
 test('a linked document status is selected and can be cleared from the grid', async ({ page }) => {
   const { table, issues } = await openDocumentGrid(
     page,
@@ -556,6 +853,79 @@ test('a linked document status is selected and can be cleared from the grid', as
   await issues.assertClean()
 })
 
+for (const locale of ['ru', 'en'] as const) {
+  test(`document headers, dates and exact costs fit the full grid in ${locale}`, async ({
+    page,
+  }, testInfo) => {
+    const issues = watchBrowserIssues(page, { readOnly: true })
+    await page.setViewportSize({ width: 1854, height: 1195 })
+    await page.addInitScript((lang) => localStorage.setItem('ironrag.v1.locale', lang), locale)
+    const cost = '0.00272187'
+    await loadDocumentGrid(page, '/documents?sort=pipeline_time%3Adesc', (path) =>
+      openMockedApp(page, path, {
+        authenticated: true,
+        telemetryConsent: 'denied',
+        documents: { ...documents, items: items.map((item) => ({ ...item, cost })) },
+      }),
+    )
+    const table = page.locator('.pui-data-table__table')
+    const firstRow = table.locator('tbody tr').first()
+    const price = firstRow.getByRole('cell', { name: `$${cost}`, exact: true })
+    const dates = firstRow.getByRole('cell').filter({ hasText: /^\d{2}[./]\d{2}[./]\d{4},/ })
+    await expect(price).toBeVisible()
+    await expect(dates).toHaveCount(2)
+    await expect(
+      table.getByRole('columnheader', { name: locale === 'ru' ? /Длительность/ : /Duration/ }),
+    ).toHaveAttribute('aria-sort', 'descending')
+    await expect(
+      table.getByRole('columnheader', {
+        name: locale === 'ru' ? 'Повторная обработка' : 'Reprocess',
+      }),
+    ).toBeVisible()
+    await page.evaluate(() => document.fonts.ready)
+    await expect
+      .poll(() => table.evaluate((el) => el.clientWidth - el.parentElement!.clientWidth))
+      .toBe(0)
+    for (const [width, scale] of [
+      [1854, 100],
+      [320, 100],
+      [320, 200],
+    ] as const) {
+      await page.setViewportSize({ width, height: 1195 })
+      if (scale === 200) await page.addStyleTag({ content: 'html {font-size:200%}' })
+      await expect
+        .poll(() =>
+          price.or(dates).evaluateAll((cells) =>
+            cells.map((cell) => {
+              const range = document.createRange()
+              range.selectNodeContents(cell.querySelector('time') ?? cell)
+              return range.getClientRects().length
+            }),
+          ),
+        )
+        .toEqual([1, 1, 1])
+      if (width === 320) await price.scrollIntoViewIfNeeded()
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+      const broken = await table.locator('.pui-data-table__heading').evaluateAll((headings) =>
+        headings
+          .filter((heading) => {
+            const { left, right, top } = heading.getBoundingClientRect()
+            return Array.from(heading.children).some((control) => {
+              const box = control.getBoundingClientRect()
+              return box.left < left - 1 || box.right > right + 1 || box.top > top + 1
+            })
+          })
+          .map((heading) => heading.textContent),
+      )
+      expect(broken).toEqual([])
+      await page.screenshot({
+        path: testInfo.outputPath(`document-columns-${locale}-${width}-${scale}.png`),
+      })
+    }
+    await issues.assertClean()
+  })
+}
+
 test('a linked sort stays in the last document header and remains reachable on a phone', async ({
   page,
 }, testInfo) => {
@@ -566,7 +936,7 @@ test('a linked sort stays in the last document header and remains reachable on a
   const finished = table.getByRole('columnheader', { name: /Finished/ })
   await expect(finished).toHaveAttribute('aria-sort', 'descending')
   const toolbar = page.locator('.pui-data-table__toolbar')
-  await expect(toolbar.getByRole('button')).toHaveCount(0)
+  await expect(toolbar.getByRole('button')).toHaveAccessibleName('Columns')
   const sort = finished.getByRole('button', { name: /Clear sort/ })
   await sort.focus()
   await expect(sort).toBeInViewport({ ratio: 1 })
@@ -587,7 +957,7 @@ test('a linked sort stays in the last document header and remains reachable on a
   await sort.press('Enter')
   await expect(finished).not.toHaveAttribute('aria-sort')
   await expect(page).not.toHaveURL(/[?&]sort=/)
-  await expect(toolbar.getByRole('button')).toHaveCount(0)
+  await expect(toolbar.getByRole('button')).toHaveAccessibleName('Columns')
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
   await page.setViewportSize({ width: 1920, height: 900 })
   await expect(region).not.toHaveAttribute('data-overflow-start', '')
@@ -645,16 +1015,13 @@ for (const width of [1728, 320]) {
       localStorage.setItem('ironrag.v1.theme', JSON.stringify('dark'))
       localStorage.setItem('ironrag.v1.locale', 'ru')
     })
-    const rows = Array.from({ length: 1158 }, (_, index) => ({
-      ...items[0]!,
-      id: `row-${index}`,
-      fileName: `Document ${index}.txt`,
-    }))
-    await openMockedApp(page, '/documents?pageSize=200', {
-      authenticated: true,
-      telemetryConsent: 'denied',
-      documents: { ...documents, items: rows },
-    })
+    await loadDocumentGrid(page, '/documents?pageSize=200', (path) =>
+      openMockedApp(page, path, {
+        authenticated: true,
+        telemetryConsent: 'denied',
+        documents: { ...documents, items: largeList },
+      }),
+    )
     const pager = page.locator('.data-grid__pagination')
     const count = page.locator('.data-grid__count')
     const number = (page: number) => pager.getByRole('button', { name: `Страница ${page}` })
@@ -773,16 +1140,18 @@ const expenseScenarios: {
   },
 ]
 
-for (const [locale, label] of [
-  ['en', 'Clear selection'],
-  ['ru', 'Снять выделение'],
+for (const [locale, label, deleteSelected, cancel] of [
+  ['en', 'Clear selection', 'Delete selected', 'Cancel'],
+  ['ru', 'Снять выделение', 'Удалить выбранные', 'Отменить'],
 ] as const) {
   test(`selection reset is named and keyboard-operable in ${locale}`, async ({
     page,
   }, testInfo) => {
     const issues = watchBrowserIssues(page, { readOnly: true })
     await page.addInitScript((value) => localStorage.setItem('ironrag.v1.locale', value), locale)
-    await openMockedApp(page, '/documents', { authenticated: true, documents })
+    await loadDocumentGrid(page, '/documents', (path) =>
+      openMockedApp(page, path, { authenticated: true, documents }),
+    )
     const checkbox = page.getByRole('table').locator('tbody').getByRole('checkbox').first()
     for (const width of [1280, 390, 320]) {
       await page.setViewportSize({ width, height: 844 })
@@ -796,11 +1165,22 @@ for (const [locale, label] of [
           await action.evaluate((el) => el.getBoundingClientRect().height),
         ).toBeLessThanOrEqual(44)
       }
+      const remove = bulk.getByRole('button', { name: deleteSelected })
+      await remove.press('Enter')
+      const dialog = page.getByRole('dialog', { name: deleteSelected })
+      await expect(dialog.getByRole('button', { name: cancel })).toBeFocused()
+      await page.keyboard.press('Escape')
+      await expect(dialog).toBeHidden()
+      await expect(remove).toBeFocused()
+      await expect(checkbox).toBeChecked()
       await clear.focus()
       await expect(clear).toBeFocused()
       await page.screenshot({ path: testInfo.outputPath(`selection-${locale}-${width}.png`) })
       await page.keyboard.press('Enter')
       await expect(bulk).toHaveCount(0)
+      await expect(
+        page.getByRole('button', { name: locale === 'ru' ? 'Обновить' : 'Refresh', exact: true }),
+      ).toBeFocused()
       await expect(checkbox).not.toBeChecked()
     }
     await issues.assertClean()
@@ -812,13 +1192,15 @@ for (const [locale, label] of [
     }, testInfo) => {
       const issues = watchBrowserIssues(page, { readOnly: true })
       await page.addInitScript((value) => localStorage.setItem('ironrag.v1.locale', value), locale)
-      await openMockedApp(page, '/documents', {
-        authenticated: true,
-        documents: {
-          ...documents,
-          ...(scenario.costSummaries ? { costSummaries: scenario.costSummaries } : {}),
-        },
-      })
+      await loadDocumentGrid(page, '/documents', (path) =>
+        openMockedApp(page, path, {
+          authenticated: true,
+          documents: {
+            ...documents,
+            ...(scenario.costSummaries ? { costSummaries: scenario.costSummaries } : {}),
+          },
+        }),
+      )
       const strip = page.locator('.cost-strip')
       const cells = strip.locator('.cost-strip__item')
       await expect(cells.locator('strong')).toHaveText(scenario.totals[locale])
@@ -984,10 +1366,10 @@ for (const [viewport, width] of [
     const nameHeader = table.getByRole('columnheader', { name: /Name|Document/i }).first()
     const toolbar = page.locator('.pui-data-table__toolbar')
     await expect(toolbar.getByRole('searchbox', { name: 'Search documents' })).toBeVisible()
-    await expect(toolbar.getByRole('button')).toHaveCount(0)
+    await expect(toolbar.getByRole('button')).toHaveAccessibleName('Columns')
     await nameHeader.getByRole('button', { name: /Sort ascending/ }).click()
     await expect(nameHeader).toHaveAttribute('aria-sort', 'ascending')
-    await expect(toolbar.getByRole('button')).toHaveCount(0)
+    await expect(toolbar.getByRole('button')).toHaveAccessibleName('Columns')
     await expect(table.getByRole('row').nth(1)).toContainText('Needle document.pdf')
     expect(
       requests.some(
@@ -1027,7 +1409,7 @@ for (const [viewport, width] of [
       .toBe(true)
     await expect(page).toHaveURL(/snapshotAt=2026-10-01/)
     const restoreUrl = page.url()
-    await page.reload()
+    await loadDocumentGrid(page, restoreUrl, () => page.reload())
     await expect(table.getByText('Needle document.pdf', { exact: true })).toBeVisible()
     expect(page.url()).toBe(restoreUrl)
     await typeFilter.click()
@@ -1074,7 +1456,7 @@ for (const [viewport, width] of [
     const cleanUrl = new URL(page.url())
     cleanUrl.searchParams.delete('filters')
     cleanUrl.searchParams.set('snapshotAt', '2020-01-01T00:00:00Z')
-    await page.goto(cleanUrl.toString())
+    await loadDocumentGrid(page, cleanUrl.toString(), (path) => page.goto(path))
     await expect(table).toBeVisible()
     const requestStart = requests.length
     await switchLibrary('Default Library')
@@ -1118,4 +1500,120 @@ for (const [viewport, width] of [
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
     await issues.assertClean()
   })
+}
+
+const largeList = Array.from({ length: 1158 }, (_, index) => ({
+  ...items[0]!,
+  id: `row-${index}`,
+  fileName: `Document ${index}.txt`,
+}))
+
+for (const theme of ['light', 'dark'] as const) {
+  for (const width of [1280, 320]) {
+    test(`columns keep visibility, order and pinning across reload in ${theme} at ${width}px`, async ({
+      page,
+    }, testInfo) => {
+      const issues = watchBrowserIssues(page, { readOnly: true })
+      await page.setViewportSize({ width, height: 844 })
+      await page.addInitScript((value) => {
+        localStorage.setItem('ironrag.v1.theme', JSON.stringify(value))
+      }, theme)
+      await loadDocumentGrid(page, '/documents?pageSize=25', (path) =>
+        openMockedApp(page, path, {
+          authenticated: true,
+          telemetryConsent: 'denied',
+          documents: { ...documents, items: largeList },
+        }),
+      )
+      const table = page.getByRole('table')
+      await expect(table).toBeVisible()
+
+      const columnsButton = page.getByRole('button', { name: 'Columns', exact: true })
+      await columnsButton.press('Enter')
+      const columnsMenu = page.getByRole('dialog', { name: 'Columns' })
+      const cost = columnsMenu.getByRole('checkbox', { name: 'Show Cost column' })
+      await expect(cost).toBeChecked()
+      await cost.click()
+      await expect(cost).not.toBeChecked()
+      const sizeWidth = columnsMenu.getByRole('spinbutton', { name: 'Width of Size column' })
+      await sizeWidth.fill('126')
+      await sizeWidth.press('ArrowUp')
+      await expect(sizeWidth).toBeFocused()
+      await page.keyboard.press('ArrowUp')
+      await expect(sizeWidth).toHaveValue('128')
+      await columnsMenu.getByRole('button', { name: 'Move Type column earlier' }).click()
+      await expect(
+        columnsMenu.getByRole('button', { name: 'Move Type column later' }),
+      ).toBeFocused()
+      await columnsMenu.getByRole('button', { name: 'Pin Size column' }).click()
+      await expect(
+        columnsMenu.getByRole('button', { name: 'Move Size column later' }),
+      ).toBeDisabled()
+      await page.screenshot({ path: testInfo.outputPath('columns.png') })
+      await page.keyboard.press('Escape')
+      await expect(columnsButton).toBeFocused()
+      const headers = table.locator('thead th:not(.pui-data-table__selection)')
+      await expect(headers.first()).toHaveAccessibleName(/Size/)
+      await expect(headers.nth(1)).toHaveAccessibleName(/Type/)
+      const order = await headers.allTextContents()
+      await loadDocumentGrid(page, page.url(), () => page.reload())
+      await expect(table.locator('tbody tr')).toHaveCount(25)
+      expect(await headers.allTextContents()).toEqual(order)
+      await expect(table.getByRole('columnheader', { name: /Cost/ })).toHaveCount(0)
+      const cell = table.locator('tbody tr').first().locator('td[data-pinned]')
+      const region = page.locator('.pui-data-table__region')
+      const left = await region.evaluate((el) => el.getBoundingClientRect().left + el.clientLeft)
+      await region.evaluate((el) => {
+        el.scrollLeft = el.scrollWidth
+      })
+      await expect.poll(() => region.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0)
+      for (const pinned of [headers.first(), cell]) {
+        await expect(pinned).toHaveAttribute('data-pinned', 'true')
+        await expect
+          .poll(() => pinned.evaluate((el) => Math.round(el.getBoundingClientRect().width)))
+          .toBe(128)
+        expect(await pinned.evaluate((el) => el.getBoundingClientRect().left)).toBeCloseTo(left, 0)
+      }
+      await page.screenshot({ path: testInfo.outputPath('pinned.png') })
+      const pager = page.locator('.data-grid__pagination')
+      const next = pager.getByRole('button', { name: 'Next', exact: true })
+      await expect(next).toBeEnabled()
+      await next.click()
+      await expect(pager.getByRole('button', { name: 'Page 2', exact: true })).toHaveAttribute(
+        'aria-current',
+        'page',
+      )
+      await region.evaluate((el) => {
+        el.scrollTop = 64
+      })
+      await expect.poll(() => region.evaluate((el) => el.scrollTop)).toBe(64)
+      const typeFilter = table.getByRole('button', { name: /^Values in Type/ })
+      await typeFilter.focus()
+      await expect
+        .poll(() => typeFilter.evaluate((el) => el.getBoundingClientRect().left))
+        .toBeGreaterThanOrEqual(left + 128)
+      await typeFilter.press('Enter')
+      const filter = page.getByRole('dialog', { name: 'Type', exact: true })
+      await filter.getByRole('checkbox', { name: /^application\/pdf/ }).click()
+      await page.keyboard.press('Escape')
+      await page.getByRole('button', { name: 'Clear column: Type' }).click()
+      const name = table.getByRole('columnheader', { name: /^Name/ })
+      await name.getByRole('button', { name: /Sort ascending/ }).click()
+      await expect(name).toHaveAttribute('aria-sort', 'ascending')
+      const search = page.getByRole('searchbox', { name: 'Search documents' })
+      await search.fill('Document 1157.txt')
+      await expect(table.locator('tbody tr')).toHaveCount(1)
+      await table.getByRole('button', { name: /^Document 1157.txt/ }).click()
+      await expect(page.getByRole('dialog', { name: 'Document inspector' })).toBeVisible()
+      await page.keyboard.press('Escape')
+      await columnsButton.click()
+      await columnsMenu.getByRole('button', { name: 'Unpin Size column' }).click()
+      await columnsMenu.getByRole('button', { name: 'Reset columns' }).click()
+      await page.keyboard.press('Escape')
+      await expect(headers.first()).toHaveAccessibleName(/Name/)
+      await expect(table.getByRole('columnheader', { name: /Cost/ })).toBeVisible()
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+      await issues.assertClean()
+    })
+  }
 }

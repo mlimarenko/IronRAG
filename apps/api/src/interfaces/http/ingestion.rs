@@ -22,10 +22,14 @@ use crate::{
             IngestAttemptListCursor, IngestJobListCursor, decode_page_cursor, encode_page_cursor,
             parse_ingest_queue_state_filter,
         },
+        middleware::benchmark_guard::BENCHMARK_REFUSED,
         router_support::ApiError,
     },
     services::ingest::service::QUEUE_STALE_LEASE_SECONDS,
 };
+
+const INGEST_READ_REQUIRED: &str = "Authentication or read access to the job's library is missing";
+const QUEUE_READ_REQUIRED: &str = "Authentication or queue read access is missing";
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -235,8 +239,8 @@ pub fn router() -> Router<AppState> {
     responses(
         (status = 200, description = "Paginated ingest jobs for the library, newest first", body = IngestJobListPageResponse),
         (status = 400, description = "Invalid cursor or status filter value"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 401, description = INGEST_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Library not found"),
     ),
 )]
@@ -313,8 +317,8 @@ pub async fn list_jobs(
     params(("jobId" = uuid::Uuid, Path, description = "Ingest job identifier")),
     responses(
         (status = 200, description = "Ingest job with latest attempt and async operation", body = IngestJobResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the job's library"),
+        (status = 401, description = INGEST_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Job not found"),
     ),
 )]
@@ -355,8 +359,8 @@ pub async fn get_job(
     responses(
         (status = 200, description = "Paginated attempt history for the job, newest first", body = IngestAttemptListPageResponse),
         (status = 400, description = "Invalid cursor"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the job's library"),
+        (status = 401, description = INGEST_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Job not found"),
     ),
 )]
@@ -423,8 +427,8 @@ pub async fn list_job_attempts(
     params(("attemptId" = uuid::Uuid, Path, description = "Ingest attempt identifier")),
     responses(
         (status = 200, description = "Ingest attempt detail with parent job and async operation", body = IngestAttemptResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the attempt's library"),
+        (status = 401, description = INGEST_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Attempt not found"),
     ),
 )]
@@ -461,8 +465,8 @@ pub async fn get_attempt(
     params(("attemptId" = uuid::Uuid, Path, description = "Ingest attempt identifier")),
     responses(
         (status = 200, description = "Stage timeline for the attempt", body = IngestStageTimelineResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the attempt's library"),
+        (status = 401, description = INGEST_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Attempt not found"),
     ),
 )]
@@ -512,8 +516,9 @@ pub async fn list_stage_events(
     params(IngestQueueQuery),
     responses(
         (status = 200, description = "Active ingest queue visible to the caller", body = IngestQueueResponse),
-        (status = 401, description = "Authentication or queue read access is missing"),
-        (status = 403, description = "Request policy forbids reading the queue"),
+        (status = 401, description = QUEUE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "The library selected by libraryId was not found"),
     ),
 )]
 #[tracing::instrument(
@@ -581,8 +586,8 @@ const INGEST_ACTIVITY_WINDOW_MINUTES: i64 = 15;
     operation_id = "getIngestActivity",
     responses(
         (status = 200, description = "Live ingest activity for authorized libraries", body = IngestActivityResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized to read operations"),
+        (status = 401, description = QUEUE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
     ),
 )]
 #[tracing::instrument(

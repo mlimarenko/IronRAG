@@ -1,4 +1,5 @@
 import type { Dispatch, ReactNode, Ref, SetStateAction } from 'react'
+import type { TableColumnPreferences } from '@/components/ui'
 
 /**
  * A value a grid column can sort, filter and search on. Dates travel as the
@@ -56,6 +57,8 @@ export interface GridColumn<Row> {
    */
   sortValue?: (row: Row) => string
   align?: 'start' | 'end'
+  /** Suggested width in pixels before the user overrides it. */
+  width?: number
 }
 
 /**
@@ -67,6 +70,7 @@ export interface GridServiceColumn<Row> {
   label: string
   cell: (row: Row) => ReactNode
   align?: 'start' | 'end'
+  width?: number
 }
 
 export interface GridFacetOption {
@@ -168,6 +172,8 @@ export type DataGridProps<Row> = {
   rowId: (row: Row) => string
   columns: GridColumn<Row>[]
   serviceColumns?: GridServiceColumn<Row>[]
+  columnPreferences?: TableColumnPreferences
+  onColumnPreferencesChange?: (next: TableColumnPreferences) => void
   selection?: GridSelection<Row>
   /** Opens the row's details without changing its checkbox selection. */
   onOpenRow?: (row: Row) => void

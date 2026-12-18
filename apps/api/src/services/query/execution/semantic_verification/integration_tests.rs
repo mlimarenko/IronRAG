@@ -84,6 +84,158 @@ fn warning(code: &str) -> QueryVerificationWarning {
 }
 
 #[test]
+fn complete_abstention_without_document_absence_unit_is_rejected() -> TestResult {
+    let prepared = fixture(
+        "Who is the approver?",
+        "The source does not identify a name. The extension requires approval. The corpus does not name an approver. `source`",
+        "The document does not identify a name.",
+    )?;
+    assert_eq!(prepared.units().len(), 4);
+    let passage = &prepared.passages()[0].handle;
+    let units: Vec<_> = prepared
+        .units()
+        .iter()
+        .enumerate()
+        .map(|(index, unit)| {
+            let factual = index < 3;
+            json!({
+                "unitId": unit.unit_id,
+                "support": if factual { "supported" } else { "no_factual_claims" },
+                "assertsDocumentAbsence": false,
+                "evidence": if factual { json!([{"passageId": passage}]) } else { json!([]) },
+                "mustPreservePassages": []
+            })
+        })
+        .collect();
+    let raw = json!({
+        "protocolVersion": SEMANTIC_VERIFICATION_PROTOCOL_VERSION,
+        "questionSha256": prepared.question_sha256(),
+        "checkedAnswerSha256": prepared.answer_sha256(),
+        "evidenceManifestSha256": prepared.manifest_sha256(),
+        "units": units,
+        "completeness": "complete",
+        "missingCaveats": [],
+        "responseClassification": "correct_source_bounded_abstention"
+    })
+    .to_string();
+    let result = prepared.parse_response(
+        StructuredSemanticOutput {
+            json: &raw,
+            status: SemanticOutputStatus::Complete,
+            output_tokens: Some(100),
+        },
+        3,
+        None,
+    );
+    assert!(matches!(result, Err(SemanticValidationError::IncoherentAssessment)));
+    Ok(())
+}
+
+#[test]
+fn selected_window_address_is_structural_not_factual_evidence() -> TestResult {
+    use crate::services::query::{
+        assistant_grounding::{AssistantGroundingDocumentReference, AssistantGroundingEvidence},
+        execution::{
+            types::AuthoritativeAnswerEvidence,
+            verification::{
+                AnswerVerificationRequest, reconcile_checked_evidence,
+                verify_answer_against_authoritative_evidence,
+            },
+        },
+        planner::QueryIntentProfile,
+    };
+
+    let document = Uuid::parse_str("01a26579-34a6-72f7-b4f1-0b6131cdbf5d")?;
+    let revision = Uuid::parse_str("01a26579-34d8-720b-bb93-7e23b24b629c")?;
+    let other_document = Uuid::from_u128(3);
+    let other_revision = Uuid::from_u128(4);
+    let quote =
+        "This corpus does not identify a named human approver for Gamma Endpoint retention.";
+    let address = format!("{document}@{revision}");
+    let answer = format!(
+        "The source does not identify a personal name for the human approver. It says Gamma Endpoint retention extensions require Privacy Board approval, and explicitly notes that the corpus does not name a human approver. `{address}` (“{quote}”)"
+    );
+    let reference = |document_id, revision_id| AssistantGroundingDocumentReference {
+        exact_chunk_window: None,
+        document_id,
+        revision_id: Some(revision_id),
+        document_title: String::new(),
+        source_uri: None,
+        source_access: None,
+        slice_start_offset: 0,
+        slice_end_offset: quote.len(),
+        excerpt: quote.into(),
+        rank: 1,
+    };
+    let grounding = AssistantGroundingEvidence {
+        document_references: vec![
+            reference(document, revision),
+            reference(other_document, other_revision),
+        ],
+        ..Default::default()
+    };
+    let evidence = AuthoritativeAnswerEvidence {
+        bundle: None,
+        chunk_rows: Vec::new(),
+        structured_blocks: Vec::new(),
+        technical_facts: Vec::new(),
+    };
+    let intent = QueryIntentProfile { exact_literal_technical: true, ..Default::default() };
+    let check = |candidate: &str| {
+        verify_answer_against_authoritative_evidence(AnswerVerificationRequest {
+            question: "Who is the named human approver?",
+            answer: candidate,
+            intent_profile: &intent,
+            evidence: &evidence,
+            chunks: &[],
+            assistant_grounding: &grounding,
+        })
+    };
+    let result = check(&answer);
+    assert!(!result.unsupported_literals.contains(&address));
+    assert_ne!(result.state, State::Verified);
+    for (candidate, literal) in [
+        (
+            answer.replace(&address, &format!("{document}@{other_revision}")),
+            format!("{document}@{other_revision}"),
+        ),
+        (
+            answer.replace(&address, &format!("{revision}@{document}")),
+            format!("{revision}@{document}"),
+        ),
+        (format!("{answer}\n```\n{address}\n```"), address.clone()),
+        (format!("{answer} The release is `9.9.9`."), "9.9.9".to_string()),
+    ] {
+        assert!(check(&candidate).unsupported_literals.contains(&literal));
+    }
+    let false_claim = check(&format!("The approver is Alice. Source: `{address}`."));
+    assert_ne!(false_claim.state, State::Verified);
+    let mut failed = check(&answer);
+    let report = fixture("Who is the named human approver?", &answer, quote)?.failed(
+        SemanticFailureCode::InvalidProvenance,
+        3,
+        Some(Uuid::from_u128(8)),
+    );
+    reconcile_checked_evidence(
+        AnswerVerificationRequest {
+            question: "Who is the named human approver?",
+            answer: &answer,
+            intent_profile: &intent,
+            evidence: &evidence,
+            chunks: &[],
+            assistant_grounding: &grounding,
+        },
+        &mut failed,
+        &report,
+    );
+    apply_semantic_report(&mut failed, report);
+    assert!(!failed.unsupported_literals.contains(&address));
+    assert_eq!(failed.state, State::Failed);
+    assert!(failed.warnings.iter().any(|w| w.code == "semantic_operational_failure"));
+    Ok(())
+}
+
+#[test]
 fn pinned_source_addresses_are_not_mistaken_for_source_text() -> TestResult {
     use crate::services::query::{
         assistant_grounding::AssistantGroundingEvidence,
@@ -188,6 +340,7 @@ fn completed_assessments_map_without_conflating_caveats_refusals_or_operations()
         ("supported", "missing_essential_caveats", "factual_answer", State::PartiallySupported),
         ("supported", "undetermined", "factual_answer", State::PartiallySupported),
         ("no_factual_claims", "undetermined", "false_refusal", State::NotRun),
+        ("contradicted", "undetermined", "false_refusal", State::Conflicting),
         ("supported", "complete", "correct_source_bounded_abstention", State::NotRun),
     ] {
         let mut verification = formal();
@@ -196,6 +349,10 @@ fn completed_assessments_map_without_conflating_caveats_refusals_or_operations()
             report(&prepared, support, completeness, response)?,
         );
         assert_eq!(verification.state, expected);
+        assert_eq!(
+            verification.warnings.iter().any(|w| w.code == "semantic_false_refusal"),
+            response == "false_refusal"
+        );
         assert!(
             !verification
                 .warnings
@@ -204,20 +361,26 @@ fn completed_assessments_map_without_conflating_caveats_refusals_or_operations()
         );
     }
     let mut failed = formal();
+    failed.warnings.push(warning("semantic_evidence_need_unverified"));
     apply_semantic_report(&mut failed, prepared.failed(SemanticFailureCode::Timeout, 12, None));
     assert_eq!(failed.state, State::Failed);
+    assert!(failed.warnings.iter().any(|w| w.code == "semantic_evidence_need_unverified"));
+    assert!(failed.warnings.iter().any(|w| w.code == "semantic_operational_failure"));
+    assert!(!failed.warnings.iter().any(|w| w.code == "semantic_verification_not_run"));
     assert!(matches!(
         failed.semantic_verification.as_ref().map(|report| &report.outcome),
         Some(SemanticVerificationOutcome::Failed { code: SemanticFailureCode::Timeout })
     ));
     let mut not_run = formal();
+    not_run.warnings = vec![warning("semantic_verification_partial")];
     not_run.state = State::Verified;
     apply_semantic_report(
         &mut not_run,
         prepared.not_run(SemanticNotRunReason::UnsupportedStructuredTransport, 0),
     );
     assert_eq!(not_run.state, State::NotRun);
-    assert!(not_run.warnings.iter().any(|warning| warning.code == "semantic_not_run"));
+    assert_eq!(not_run.warnings.len(), 1);
+    assert_eq!(not_run.warnings[0].code, "semantic_not_run");
     let mut blocked_not_run = formal();
     blocked_not_run.state = State::Verified;
     blocked_not_run.warnings.push(warning("partial_coverage"));
@@ -331,6 +494,7 @@ async fn selected_dispatch_occurs_once_and_exact_receipt_reuse_does_not_dispatch
                 report: completed.clone(),
                 provider_call: None,
                 iteration: None,
+                clarification_resolutions: Vec::new(),
                 completion_error: None,
             })
         },
@@ -348,6 +512,7 @@ async fn selected_dispatch_occurs_once_and_exact_receipt_reuse_does_not_dispatch
                 report: completed.clone(),
                 provider_call: None,
                 iteration: None,
+                clarification_resolutions: Vec::new(),
                 completion_error: None,
             })
         },
@@ -373,6 +538,7 @@ async fn selected_dispatch_occurs_once_and_exact_receipt_reuse_does_not_dispatch
                     report: changed_report,
                     provider_call: None,
                     iteration: None,
+                    clarification_resolutions: Vec::new(),
                     completion_error: None,
                 })
             },
@@ -380,6 +546,55 @@ async fn selected_dispatch_occurs_once_and_exact_receipt_reuse_does_not_dispatch
         .await?;
     }
     assert_eq!(invoked.get(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn clarification_input_never_reuses_a_receipt() -> TestResult {
+    let prepared = prepare_with_clarifications(
+        "Which route should I use?",
+        "Use route A.",
+        vec![AuthorizedSemanticSource {
+            document_id: Uuid::from_u128(1),
+            document_revision_id: Uuid::from_u128(2),
+            locator: SemanticSourceLocator::DocumentSlice { start: 0, end: 4 },
+            text: "Road".into(),
+            complete_document: None,
+        }],
+        vec![SemanticClarification {
+            clarification_id: "c0".to_string(),
+            child_query_execution_id: Uuid::from_u128(70),
+            question: "Which route should I use?".to_string(),
+            candidates: vec![SemanticClarificationCandidate {
+                candidate_id: "c0_0".to_string(),
+                label: "route-a".to_string(),
+                kind: "document".to_string(),
+            }],
+        }],
+    )?;
+    let reuse = prepared.failed(SemanticFailureCode::ProviderError, 1, None);
+    let invoked = Cell::new(0);
+    let mut calls = Vec::new();
+    let mut iterations = Vec::new();
+    let (_, resolutions) = super::orchestration::dispatch_selected_with_clarifications(
+        &prepared,
+        Some(&reuse),
+        &mut calls,
+        &mut iterations,
+        || async {
+            invoked.set(invoked.get() + 1);
+            Ok(SemanticProviderAttempt {
+                report: reuse.clone(),
+                provider_call: None,
+                iteration: None,
+                clarification_resolutions: Vec::new(),
+                completion_error: None,
+            })
+        },
+    )
+    .await?;
+    assert_eq!(invoked.get(), 1);
+    assert!(resolutions.is_empty());
     Ok(())
 }
 
@@ -431,6 +646,7 @@ async fn paid_attempt_is_retained_before_completion_failure_is_propagated() -> T
                 ),
                 provider_call: Some(call.clone()),
                 iteration: Some(debug),
+                clarification_resolutions: Vec::new(),
                 completion_error: Some(ApiError::Conflict("completion failed".into())),
             })
         },
@@ -512,6 +728,108 @@ fn document_character_offsets_are_converted_without_inventing_complete_scope() -
     assert!(super::evidence::canonical_document_slice(&text, 0, usize::MAX).is_err());
     assert!(super::evidence::canonical_document_slice(&text, end_chars, start_chars).is_err());
     Ok(())
+}
+
+#[test]
+fn selected_rows_do_not_certify_an_aggregate_even_after_a_supported_verdict() -> TestResult {
+    use crate::domains::{
+        query::QueryAnswerDisposition,
+        query_ir::{QueryAct, QueryIR, QueryScope, QueryTargetKind, TemporalConstraint},
+    };
+    use crate::services::query::execution::{
+        table_summary_answer::check_table_aggregate_support,
+        types::{RuntimeChunkScoreKind, RuntimeMatchedChunk},
+    };
+    use crate::shared::extraction::table_summary::{
+        build_table_column_summaries, render_table_column_summary,
+    };
+
+    let question = "What is the average Stock?";
+    let answer = "The average Stock is 13.";
+    let summaries = build_table_column_summaries(
+        Default::default(),
+        &["Stock".into()],
+        &[vec!["7".into()], vec!["19".into()]],
+    );
+    let summary = RuntimeMatchedChunk {
+        chunk_id: Uuid::now_v7(),
+        document_id: Uuid::now_v7(),
+        revision_id: Uuid::now_v7(),
+        chunk_index: 3,
+        chunk_kind: Some("metadata_block".into()),
+        document_label: "Inventory".into(),
+        excerpt: String::new(),
+        score_kind: RuntimeChunkScoreKind::Relevance,
+        score: None,
+        source_text: render_table_column_summary(&summaries[0]),
+    };
+    let row = RuntimeMatchedChunk {
+        chunk_id: Uuid::now_v7(),
+        chunk_index: 1,
+        chunk_kind: Some("table_row".into()),
+        source_text: "Row 1 | Stock: 7".into(),
+        ..summary.clone()
+    };
+    let mut ir = QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.target_types = vec![QueryTargetKind::TableAverage];
+    let check = |ir: &QueryIR, cited: &RuntimeMatchedChunk, expected| -> TestResult {
+        let prepared = prepare(
+            question,
+            answer,
+            vec![AuthorizedSemanticSource {
+                document_id: cited.document_id,
+                document_revision_id: cited.revision_id,
+                locator: SemanticSourceLocator::Chunk { chunk_id: cited.chunk_id },
+                text: cited.source_text.clone(),
+                complete_document: None,
+            }],
+        )?;
+        let mut verification = formal();
+        apply_semantic_report(
+            &mut verification,
+            report(&prepared, "supported", "complete", "factual_answer")?,
+        );
+        assert_eq!(verification.state, State::Verified);
+        check_table_aggregate_support(
+            question,
+            ir,
+            &[row.clone(), summary.clone()],
+            &mut verification,
+        );
+        for level in
+            [VerificationLevel::Strict, VerificationLevel::Moderate, VerificationLevel::Lenient]
+        {
+            let result = finalize_answer_visibility(
+                level,
+                verification.state,
+                &verification.warnings,
+                QueryLanguage::En,
+                answer,
+                AnswerVisibilityKind::FactualCandidate,
+            );
+            assert_eq!(result.disposition, expected);
+            assert_eq!(
+                result.visible_answer == answer,
+                expected == QueryAnswerDisposition::FactualReady
+            );
+        }
+        Ok(())
+    };
+    check(&ir, &row, QueryAnswerDisposition::SafeFallback)?;
+    check(&ir, &summary, QueryAnswerDisposition::FactualReady)?;
+    let stale = RuntimeMatchedChunk { revision_id: Uuid::now_v7(), ..summary.clone() };
+    check(&ir, &stale, QueryAnswerDisposition::SafeFallback)?;
+    ir.target_types.push(QueryTargetKind::TableFrequency);
+    check(&ir, &summary, QueryAnswerDisposition::SafeFallback)?;
+    ir.target_types = vec![QueryTargetKind::TableRow];
+    check(&ir, &row, QueryAnswerDisposition::FactualReady)?;
+    ir.target_types = vec![QueryTargetKind::TableAverage];
+    ir.temporal_constraints.push(TemporalConstraint {
+        surface: "March".into(),
+        start: Some("2026-03-01T00:00:00Z".into()),
+        end: Some("2026-04-01T00:00:00Z".into()),
+    });
+    check(&ir, &summary, QueryAnswerDisposition::SafeFallback)
 }
 
 #[test]

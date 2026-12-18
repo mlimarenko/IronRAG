@@ -228,7 +228,11 @@ async fn dispatch_content_mutation(lifecycle: &IngestAttemptLifecycle<'_>) -> an
     .await
     .map_err(|_| anyhow::anyhow!("failed to load document"))?;
     if !document.as_ref().is_some_and(|document| document.document_state == "deleted") {
-        Box::pin(run_ingest_pipeline(lifecycle.stage_context(document_id, revision_id))).await?;
+        Box::pin(run_ingest_pipeline(
+            lifecycle.stage_context(document_id, revision_id),
+            lifecycle.initial_stage,
+        ))
+        .await?;
         return Ok(());
     }
     if let Some(mutation_id) = lifecycle.job.mutation_id {
@@ -331,7 +335,7 @@ async fn lease_ingest_attempt(
     job_id: Uuid,
     initial_stage: &str,
     expected_queue_lease_token: &str,
-) -> anyhow::Result<Option<Uuid>> {
+) -> anyhow::Result<Option<(Uuid, String)>> {
     match state
         .application_services
         .ingest
@@ -348,7 +352,10 @@ async fn lease_ingest_attempt(
         )
         .await
     {
-        Ok(attempt) => Ok(Some(attempt.id)),
+        Ok(attempt) => Ok(Some((
+            attempt.id,
+            attempt.current_stage.context("leased worker attempt has no starting stage")?,
+        ))),
         Err(ApiError::Conflict(message)) => {
             warn!(%worker_id, %job_id, %message, "queue lease moved before ingest attempt creation");
             Ok(None)
@@ -370,12 +377,11 @@ pub(crate) async fn execute_ingest_job(
     let job_id = job.id;
     let expected_queue_lease_token =
         job.queue_lease_token.clone().context("claimed ingest job is missing queue lease token")?;
-    let initial_stage = initial_ingest_stage(&job.job_kind)?.to_string();
-    let Some(attempt_id) = lease_ingest_attempt(
+    let Some((attempt_id, initial_stage)) = lease_ingest_attempt(
         &state,
         worker_id,
         job_id,
-        &initial_stage,
+        initial_ingest_stage(&job.job_kind)?,
         &expected_queue_lease_token,
     )
     .await?

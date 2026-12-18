@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { createElement } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -14,22 +14,14 @@ const mocks = vi.hoisted(() => ({
   reprocess: vi.fn(),
 }))
 
-// The controller's only network boundary is `documentsApi`; the bulk-operation
-// query stays inert because these tests never start one.
 vi.mock('@/shared/api', () => ({
-  ASYNC_OPERATION_TERMINAL_STATES: new Set(['ready', 'failed', 'canceled']),
+  getApiProblem: (error: unknown) => error,
   documentsApi: {
     batchCancel: mocks.batchCancel,
     batchDelete: mocks.batchDelete,
     batchReprocess: mocks.batchReprocess,
     list: mocks.list,
     reprocess: mocks.reprocess,
-  },
-  queries: {
-    getAsyncOperationOptions: (options: { path: { operationId: string } }) => ({
-      queryKey: ['async-operation', options.path.operationId],
-      queryFn: () => Promise.reject(new Error('not exercised by this test')),
-    }),
   },
 }))
 
@@ -90,6 +82,7 @@ const input: ControllerInput = {
   items: [],
   loadFirstPage: vi.fn(async () => undefined),
   pageSize: 25,
+  selectionScope: 'invoice',
   sortBy: 'file_name',
   sortOrder: 'asc',
   indexing: 'graph_gap',
@@ -120,7 +113,156 @@ function selected(result: { current: { selectedIds: Set<string> } }): string[] {
 
 describe('useDocumentsListController selection scope', () => {
   beforeEach(() => {
+    vi.clearAllMocks()
     mocks.list.mockReset()
+  })
+
+  it('blocks overlapping commands before render without blocking other rows or clearing a later selection', async () => {
+    let finish!: () => void
+    mocks.batchCancel.mockReturnValueOnce(
+      new Promise<void>((resolve) => (finish = resolve)).then(() => ({
+        cancelledCount: 1,
+        failedCount: 1,
+        results: [
+          { documentId: 'b', success: false, jobsCancelled: 0 },
+          { documentId: 'a', success: true, jobsCancelled: 1 },
+        ],
+      })),
+    )
+    const { result, unmount, queryClient } = renderController()
+    try {
+      act(() => result.current.setSelectedIds(new Set(['a', 'b'])))
+      let first!: Promise<void>
+      await act(async () => {
+        first = result.current.handleBulkCancel()
+        await Promise.all([
+          result.current.handleBulkReprocess(),
+          result.current.handleBulkDelete(),
+          result.current.reprocessDocument('b'),
+          result.current.reprocessDocument('c'),
+        ])
+      })
+      expect(mocks.batchCancel).toHaveBeenCalledExactlyOnceWith(['a', 'b'])
+      expect(mocks.batchDelete).not.toHaveBeenCalled()
+      expect(mocks.batchReprocess).not.toHaveBeenCalled()
+      expect(mocks.reprocess).toHaveBeenCalledExactlyOnceWith('c')
+      await waitFor(() => expect(result.current.pendingIds).toEqual(new Set(['a', 'b'])))
+
+      act(() => result.current.setSelectedIds(new Set(['b', 'c'])))
+      await act(async () => {
+        await result.current.handleBulkReprocess()
+        finish()
+        await first
+      })
+      expect(mocks.batchReprocess).not.toHaveBeenCalled()
+      expect(selected(result)).toEqual(['b', 'c'])
+      expect(result.current.batches).toMatchObject([{ kind: 'cancel', completed: 1, failed: 1 }])
+      await waitFor(() => expect(result.current.pendingIds.size).toBe(0))
+    } finally {
+      finish()
+      unmount()
+      queryClient.clear()
+    }
+  })
+
+  it('keeps the selection on refusal and permits a deliberate retry', async () => {
+    mocks.batchCancel.mockRejectedValueOnce({ status: 409 }).mockResolvedValueOnce({
+      cancelledCount: 1,
+      failedCount: 0,
+      results: [{ documentId: 'a', success: true, jobsCancelled: 0 }],
+    })
+    const { result, unmount, queryClient } = renderController()
+    try {
+      act(() => result.current.toggleSelection('a'))
+      await act(async () => {
+        await Promise.all([result.current.handleBulkCancel(), result.current.handleBulkCancel()])
+      })
+      expect(mocks.batchCancel).toHaveBeenCalledOnce()
+      expect(selected(result)).toEqual(['a'])
+      await act(() => result.current.handleBulkCancel())
+      expect(mocks.batchCancel).toHaveBeenCalledTimes(2)
+      expect(selected(result)).toEqual([])
+      expect(result.current.batches).toMatchObject([{ kind: 'cancel', completed: 1, jobs: 0 }])
+    } finally {
+      unmount()
+      queryClient.clear()
+    }
+  })
+
+  it('keeps refused and missing IDs selected after a partial cancellation', async () => {
+    mocks.batchCancel.mockResolvedValueOnce({
+      cancelledCount: 1,
+      failedCount: 1,
+      results: [
+        { documentId: 'b', success: true, jobsCancelled: 3 },
+        { documentId: 'a', success: false, jobsCancelled: 0, error: 'private' },
+      ],
+    })
+    const { result, unmount, queryClient } = renderController()
+    try {
+      act(() => result.current.setSelectedIds(new Set(['a', 'b', 'c'])))
+      await act(() => result.current.handleBulkCancel())
+      expect(selected(result)).toEqual(['a', 'c'])
+      expect(result.current.batches).toMatchObject([
+        { kind: 'cancel', total: 3, completed: 1, failed: 1, jobs: 3 },
+      ])
+      expect(input.loadFirstPage).toHaveBeenCalledOnce()
+    } finally {
+      unmount()
+      queryClient.clear()
+    }
+  })
+
+  it('tracks disjoint acceptances separately and refuses a receipt from another scope', async () => {
+    const receipt = { total: 1, libraryId: library.id, workspaceId: library.workspaceId }
+    mocks.batchReprocess.mockResolvedValueOnce({ ...receipt, batchOperationId: 'first' })
+    mocks.batchDelete
+      .mockResolvedValueOnce({ ...receipt, batchOperationId: 'second' })
+      .mockResolvedValueOnce({ ...receipt, batchOperationId: 'third', libraryId: 'another' })
+    const { result, unmount, queryClient } = renderController()
+    try {
+      act(() => result.current.toggleSelection('a'))
+      await act(() => result.current.handleBulkReprocess())
+      act(() => result.current.toggleSelection('b'))
+      await act(() => result.current.handleBulkDelete())
+      act(() => result.current.toggleSelection('c'))
+      await act(() => result.current.handleBulkDelete())
+      expect(selected(result)).toEqual(['c'])
+      expect(result.current.batches.map(({ id }) => id)).toEqual(['first', 'second'])
+      act(() => result.current.dismissBatch('second'))
+      expect(result.current.batches.map(({ id }) => id)).toEqual(['first'])
+    } finally {
+      unmount()
+      queryClient.clear()
+    }
+  })
+
+  it('stops collecting pages when the user replaces the selection', async () => {
+    let finish!: (page: ReturnType<typeof listPage>) => void
+    mocks.list.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+    const { result, unmount, queryClient } = renderController()
+    try {
+      act(() => result.current.toggleSelection('a'))
+      let pending!: Promise<void>
+      act(() => {
+        pending = result.current.selectAllMatching()
+      })
+      act(() => {
+        result.current.clearSelection()
+        result.current.toggleSelection('b')
+      })
+      expect(mocks.list.mock.calls[0]?.[1].aborted).toBe(true)
+      await act(async () => {
+        finish(listPage([documentItem('c')], 'next', '2026-11-18T00:00:00Z'))
+        await pending
+      })
+      expect(mocks.list).toHaveBeenCalledOnce()
+      expect(selected(result)).toEqual(['b'])
+      expect(result.current.expandingSelection).toBe(false)
+    } finally {
+      unmount()
+      queryClient.clear()
+    }
   })
 
   it('selects every matching page by walking the same filter, search and sort scope', async () => {
@@ -143,7 +285,7 @@ describe('useDocumentsListController selection scope', () => {
       expect(mocks.list).toHaveBeenCalledTimes(2)
       // Absent scopes stay absent on the wire instead of travelling as empty
       // values, and the walk counts no total it does not display.
-      expect(mocks.list).toHaveBeenNthCalledWith(1, {
+      expect(mocks.list.mock.calls[0]?.[0]).toEqual({
         libraryId: 'library-1',
         limit: 25,
         sortBy: 'file_name',
@@ -157,7 +299,7 @@ describe('useDocumentsListController selection scope', () => {
       })
       // The second page reuses the snapshot captured by the first one, so both
       // pages describe the same read.
-      expect(mocks.list).toHaveBeenNthCalledWith(2, {
+      expect(mocks.list.mock.calls[1]?.[0]).toEqual({
         libraryId: 'library-1',
         limit: 25,
         sortBy: 'file_name',

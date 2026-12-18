@@ -85,7 +85,6 @@ pub(super) fn source_context_focus_keywords(
 pub(super) fn select_query_focused_source_rows(
     rows: &[KnowledgeChunkRow],
     focus_keywords: &[String],
-    pagination_requested: bool,
     anchors: &[SourceContextAnchor],
     limit: usize,
 ) -> Vec<KnowledgeChunkRow> {
@@ -93,7 +92,6 @@ pub(super) fn select_query_focused_source_rows(
     super::super::source_focus_selection::select_query_focused_source_rows_with_declaration_reach(
         rows,
         focus_keywords,
-        pagination_requested,
         &anchor_indexes,
         SourceFocusLimits {
             limit,
@@ -148,7 +146,7 @@ pub(super) fn fallback_structured_search_score(
     if !text_has_structured_literal_surface(&text) {
         return None;
     }
-    let focus_score = technical_chunk_selection_score(&text, focus_keywords, false);
+    let focus_score = technical_chunk_selection_score(&text, focus_keywords);
     if focus_score == 0 {
         return None;
     }

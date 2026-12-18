@@ -154,6 +154,7 @@ async fn run_grounded_assemble_stage(
         bundle_id: input.execution_context_bundle_id,
         query_text: &input.conversation_context.current_question_text,
         query_ir: &prepared.query_ir,
+        explicit_document_scope: prepared.structured.explicit_document_scope,
         requested_mode: GROUNDED_ANSWER_QUERY_MODE,
         top_k: input.top_k,
         include_debug: input.include_debug,

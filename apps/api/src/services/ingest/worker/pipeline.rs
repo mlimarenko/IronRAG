@@ -8,9 +8,10 @@ use crate::{
     infra::repositories::ingest_repository,
     services::{
         content::service::{GRAPH_STATE_DEGRADED, graph_state_after_successful_extract},
-        ingest::service::INGEST_STAGE_FINALIZING,
+        ingest::service::{INGEST_STAGE_EMBED_CHUNK, INGEST_STAGE_FINALIZING},
         query::vector_dimensions::{
-            ensure_active_embedding_profile_key, invalidate_library_embedding_profile_inventory,
+            invalidate_library_embedding_profile_inventory, load_active_embedding_profile_key,
+            validate_active_embedding_profile_key,
         },
     },
 };
@@ -30,8 +31,18 @@ pub(super) enum ContentPipelineOutcome {
 
 pub(super) async fn run_ingest_pipeline(
     context: IngestStageContext<'_>,
+    initial_stage: &str,
 ) -> anyhow::Result<ContentPipelineOutcome> {
-    let Some(revision) = prepare_and_publish_base(&context).await? else {
+    let revision = if initial_stage == INGEST_STAGE_EMBED_CHUNK {
+        context
+            .state
+            .document_store
+            .get_revision(context.revision_id)
+            .await?
+            .context("published revision missing during enrichment retry")?
+    } else if let Some(revision) = prepare_and_publish_base(&context).await? {
+        revision
+    } else {
         return Ok(ContentPipelineOutcome::LifecyclePublished);
     };
 
@@ -435,11 +446,16 @@ async fn validate_embedding_execution_profile(
     library_id: uuid::Uuid,
     embedding_profile_key: Option<&str>,
 ) -> anyhow::Result<()> {
-    if let Some(embedding_profile_key) = embedding_profile_key
-        && let Err(error) =
-            ensure_active_embedding_profile_key(context.state, library_id, embedding_profile_key)
-                .await
-    {
+    let Some(expected) = embedding_profile_key else {
+        return Ok(());
+    };
+    let active = load_active_embedding_profile_key(
+        context.state,
+        &context.state.persistence.postgres,
+        library_id,
+    )
+    .await?;
+    if let Err(error) = validate_active_embedding_profile_key(library_id, expected, &active) {
         let reason =
             format!("embedding execution profile changed before revision readiness: {error:#}");
         return Err(anyhow::Error::new(ContentPipelineFailure {

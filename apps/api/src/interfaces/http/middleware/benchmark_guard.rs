@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     app::state::AppState,
+    domains::billing::BillingExecutionOwnerKind,
     infra::process_witness::scope_ordinary_guard,
     interfaces::http::{
         authorization::authorize_benchmark_witness, benchmark_witness,
@@ -35,6 +36,7 @@ use crate::{
 pub(crate) const BENCHMARK_IDENTITY_HEADER: &str = "x-ironrag-benchmark-identity";
 pub(crate) const BENCHMARK_NONCE_HEADER: &str = "x-ironrag-benchmark-nonce";
 pub(crate) const BENCHMARK_MEDIA_TYPE: &str = "application/vnd.ironrag.benchmark";
+pub(crate) const BENCHMARK_REFUSED: &str = "The ordinary benchmark does not permit this request";
 
 pub fn apply(router: axum::Router<AppState>, state: AppState) -> axum::Router<AppState> {
     apply_with_identity(router, state, ReleaseIdentity::current())
@@ -115,7 +117,13 @@ fn allowed_guarded_route(method: &Method, path: &str) -> bool {
             || (segments.len() == 5
                 && segments[1] == "billing"
                 && segments[2] == "executions"
-                && segments[3] == "query_execution"
+                && [
+                    BillingExecutionOwnerKind::QueryExecution,
+                    BillingExecutionOwnerKind::KnowledgeSearch,
+                    BillingExecutionOwnerKind::McpDocumentRead,
+                ]
+                .iter()
+                .any(|kind| kind.as_str() == segments[3])
                 && uuid_at(4));
     }
     if method == Method::POST {
@@ -261,7 +269,7 @@ pub(crate) fn test_auth_context(
         token_kind: if session {
             AuthTokenKind::Session
         } else {
-            AuthTokenKind::Principal(PrincipalKind::User)
+            AuthTokenKind::Principal(PrincipalKind::User, 1)
         },
         scopes: Vec::new(),
         grants: Vec::new(),
@@ -285,7 +293,7 @@ mod tests {
         extract::State,
         http::{Request, StatusCode, header},
         middleware::{self, Next},
-        routing::post,
+        routing::{get, post},
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::{Value, json};
@@ -377,6 +385,7 @@ mod tests {
         });
         let router = Router::new()
             .route("/query/libraries/{library_id}/sessions", post(handler))
+            .route("/billing/executions/{kind}/{id}", get(|| async { StatusCode::NOT_FOUND }))
             .route(
                 "/query/sessions/{session_id}/turns",
                 post(|| async { (StatusCode::BAD_REQUEST, Json(json!({"error": "rejected"}))) }),
@@ -404,6 +413,43 @@ mod tests {
             .header(BENCHMARK_NONCE_HEADER, nonce)
             .body(Body::from("{}"))
             .expect("request")
+    }
+
+    #[tokio::test]
+    async fn only_turn_billing_gets_receive_a_benchmark_receipt() {
+        let state = state(witness());
+        let identity = benchmark_witness::snapshot_with_identity(&state, identified())
+            .expect("identity")
+            .identity_sha256;
+        let router = guarded_router(
+            state,
+            test_auth_context(true, true),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        for (kind, allowed) in [
+            ("query_execution", true),
+            ("knowledge_search", true),
+            ("mcp_document_read", true),
+            ("ingest_attempt", false),
+            ("graph_extraction_attempt", false),
+        ] {
+            let nonce = Uuid::now_v7().to_string();
+            let request = Request::get(format!("/billing/executions/{kind}/{}", Uuid::now_v7()))
+                .header(BENCHMARK_IDENTITY_HEADER, &identity)
+                .header(BENCHMARK_NONCE_HEADER, &nonce)
+                .body(Body::empty())
+                .expect("billing request");
+            let response = router.clone().oneshot(request).await.expect("response");
+            if allowed {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{kind}");
+                assert_eq!(response.headers()[BENCHMARK_NONCE_HEADER], nonce);
+                assert_eq!(response.headers()[BENCHMARK_IDENTITY_HEADER], identity);
+            } else {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{kind}");
+                assert!(!response.headers().contains_key(BENCHMARK_NONCE_HEADER));
+            }
+        }
     }
 
     #[tokio::test]

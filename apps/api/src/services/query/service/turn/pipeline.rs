@@ -284,7 +284,7 @@ impl QueryService {
         &self,
         state: &AppState,
         command: ExecuteConversationTurnCommand,
-        origin: super::super::GroundedAnswerOrigin,
+        origin: super::super::GroundedAnswerOrigin<'_>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<QueryTurnExecutionResult, ApiError> {
         // Mark this scope as the latency-sensitive query lane so its provider
@@ -364,8 +364,9 @@ impl QueryService {
         .map_err(|e| ApiError::internal_with_log(e, "internal"))?
         .ok_or_else(|| ApiError::resource_not_found("workspace", library.workspace_id))?;
         let library_ref = library_catalog_ref(&workspace.slug, &library.slug);
-        let prior_grounded_answer_context = prior_agent_grounded_answer_context(
+        let mut prior_grounded_answer_context = prior_agent_grounded_answer_context(
             state,
+            auth,
             &conversation,
             &library,
             &conversation_context,
@@ -410,6 +411,21 @@ impl QueryService {
             async_operation.id,
         );
 
+        if !prior_grounded_answer_context.protected_documents.is_empty() {
+            let binding = query_repository::record_execution_protected_documents(
+                &state.persistence.postgres,
+                execution.id,
+                execution.workspace_id,
+                execution.library_id,
+                &prior_grounded_answer_context.protected_documents,
+            )
+            .await;
+            if !matches!(binding, Ok(true)) {
+                tracing::warn!(execution_id = %execution.id, "prior replay document binding failed");
+                prior_grounded_answer_context = super::preparation::replay_unavailable_context();
+            }
+        }
+
         let stages = Box::pin(execute_agent_answer_stages(AgentAnswerStageInput {
             state,
             auth,
@@ -430,7 +446,7 @@ impl QueryService {
             top_k,
             runtime_session: &mut runtime_session,
         }));
-        let outcome = crate::services::query::provider_billing::with_portal_count_dispatch(
+        let outcome = crate::services::query::provider_billing::with_portal_dispatch(
             state,
             auth,
             provider_execution_context,
@@ -496,16 +512,16 @@ impl QueryService {
         &self,
         state: &AppState,
         command: ExecuteConversationTurnCommand,
-        origin: super::super::GroundedAnswerOrigin,
+        origin: super::super::GroundedAnswerOrigin<'_>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<QueryTurnExecutionResult, ApiError> {
         use super::super::GroundedAnswerOrigin;
 
         let (accepted_execution_id, parent_runtime_execution_id) =
-            match (command.surface_kind, origin) {
+            match (command.surface_kind, &origin) {
                 (_, GroundedAnswerOrigin::Primary) => (None, None),
-                (RuntimeSurfaceKind::Ui, GroundedAnswerOrigin::UiChild(parent)) => {
-                    (None, Some(parent))
+                (RuntimeSurfaceKind::Ui, GroundedAnswerOrigin::UiChild(call)) => {
+                    (None, Some(call.parent.runtime_execution_id))
                 }
                 (RuntimeSurfaceKind::Mcp, GroundedAnswerOrigin::McpRepair(repair)) => {
                     (Some(repair.query_execution_id()), Some(repair.parent_runtime_execution_id()))
@@ -592,6 +608,9 @@ impl QueryService {
             parent_runtime_execution_id,
         })
         .await?;
+        if let GroundedAnswerOrigin::UiChild(call) = origin {
+            call.child.set(provider_execution_context).map_err(|_| ApiError::Internal)?;
+        }
         telemetry::bind_execution(execution.id);
         let async_operation = open_query_execution_operation(
             state,

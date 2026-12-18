@@ -445,8 +445,9 @@ export class Billing {
     /**
      * Get the cost of an execution.
      *
-     * `partial` includes only confirmed charges. With `unknown`, `totalCost`
-     * and `currencyCode` are `null`. Mixed currencies return HTTP 409.
+     * Covers one execution, excluding child executions. With `partial`, the
+     * total is a lower bound. With `unknown`, `totalCost` and `currencyCode`
+     * are `null`.
      */
     public static getBillingExecutionCost<ThrowOnError extends boolean = false>(options: Options<GetBillingExecutionCostData, ThrowOnError>): RequestResult<GetBillingExecutionCostResponses, GetBillingExecutionCostErrors, ThrowOnError> {
         return (options.client ?? client).get<GetBillingExecutionCostResponses, GetBillingExecutionCostErrors, ThrowOnError>({
@@ -459,8 +460,8 @@ export class Billing {
     /**
      * List billing charges for an execution.
      *
-     * Each charge links a usage record to its unit price, total and currency.
-     * Set `includeTotal=true` to request a row count.
+     * Lists confirmed charges by usage record, newest first. An empty page
+     * does not establish a zero cost. Check `costCoverage` on the execution.
      */
     public static listBillingCharges<ThrowOnError extends boolean = false>(options: Options<ListBillingChargesData, ThrowOnError>): RequestResult<ListBillingChargesResponses, ListBillingChargesErrors, ThrowOnError> {
         return (options.client ?? client).get<ListBillingChargesResponses, ListBillingChargesErrors, ThrowOnError>({
@@ -473,8 +474,8 @@ export class Billing {
     /**
      * List provider calls for an execution.
      *
-     * Each call records its model, state and timing. A recorded call does
-     * not by itself confirm a charge.
+     * Includes all call states, newest first. An execution with no calls
+     * returns an empty page. A recorded call does not confirm a charge.
      */
     public static listBillingProviderCalls<ThrowOnError extends boolean = false>(options: Options<ListBillingProviderCallsData, ThrowOnError>): RequestResult<ListBillingProviderCallsResponses, ListBillingProviderCallsErrors, ThrowOnError> {
         return (options.client ?? client).get<ListBillingProviderCallsResponses, ListBillingProviderCallsErrors, ThrowOnError>({
@@ -488,7 +489,6 @@ export class Billing {
      * Get the cost of a library.
      *
      * Wait for `costRollupFreshness: current` before reading the total.
-     * Mixed currencies return HTTP 409.
      */
     public static getLibraryCostSummary<ThrowOnError extends boolean = false>(options: Options<GetLibraryCostSummaryData, ThrowOnError>): RequestResult<GetLibraryCostSummaryResponses, GetLibraryCostSummaryErrors, ThrowOnError> {
         return (options.client ?? client).get<GetLibraryCostSummaryResponses, GetLibraryCostSummaryErrors, ThrowOnError>({
@@ -502,7 +502,6 @@ export class Billing {
      * List per-document cost summaries for a library.
      *
      * While `costRollupFreshness` is `reconciling`, the page is empty.
-     * Charges in different currencies for the same document return HTTP 409.
      */
     public static listBillingLibraryDocumentCosts<ThrowOnError extends boolean = false>(options: Options<ListBillingLibraryDocumentCostsData, ThrowOnError>): RequestResult<ListBillingLibraryDocumentCostsResponses, ListBillingLibraryDocumentCostsErrors, ThrowOnError> {
         return (options.client ?? client).get<ListBillingLibraryDocumentCostsResponses, ListBillingLibraryDocumentCostsErrors, ThrowOnError>({
@@ -515,8 +514,7 @@ export class Billing {
     /**
      * Get the cost of a workspace.
      *
-     * The summary covers all libraries in the workspace. Confirmed charges
-     * in different currencies cannot be added and return `409`.
+     * The summary covers all libraries in the workspace.
      */
     public static getWorkspaceCostSummary<ThrowOnError extends boolean = false>(options: Options<GetWorkspaceCostSummaryData, ThrowOnError>): RequestResult<GetWorkspaceCostSummaryResponses, GetWorkspaceCostSummaryErrors, ThrowOnError> {
         return (options.client ?? client).get<GetWorkspaceCostSummaryResponses, GetWorkspaceCostSummaryErrors, ThrowOnError>({
@@ -1518,9 +1516,10 @@ export class Iam {
     /**
      * Mint an API token.
      *
-     * Supply `workspaceId`, a nonempty label and permissions valid for
-     * the selected workspace or libraries. Only this response includes
-     * the plaintext token.
+     * Supply `workspaceId` and a nonempty label. If `libraryIds` is omitted
+     * or empty, permissions apply to the entire workspace. Otherwise, supply
+     * at least one library permission in `permissionKinds`. Save the token
+     * now: this is the only response that includes its value.
      */
     public static mintIamToken<ThrowOnError extends boolean = false>(options: Options<MintIamTokenData, ThrowOnError>): RequestResult<MintIamTokenResponses, MintIamTokenErrors, ThrowOnError> {
         return (options.client ?? client).post<MintIamTokenResponses, MintIamTokenErrors, ThrowOnError>({
@@ -1954,8 +1953,8 @@ export class Knowledge {
     /**
      * Check document and graph coverage.
      *
-     * Check `graphStatus` before using the stored node and edge counts.
-     * The summary also reports document counts by status and the latest generation.
+     * Check `graphStatus` before comparing graph sizes. A stale graph includes
+     * only nodes and edges backed by current sources and may be incomplete.
      */
     public static getKnowledgeLibrarySummary<ThrowOnError extends boolean = false>(options: Options<GetKnowledgeLibrarySummaryData, ThrowOnError>): RequestResult<GetKnowledgeLibrarySummaryResponses, GetKnowledgeLibrarySummaryErrors, ThrowOnError> {
         return (options.client ?? client).get<GetKnowledgeLibrarySummaryResponses, GetKnowledgeLibrarySummaryErrors, ThrowOnError>({
@@ -2152,8 +2151,8 @@ export class Ops {
     /**
      * Get the library dashboard.
      *
-     * Returns document status counts, graph coverage, recent documents,
-     * web import summaries and items that need attention.
+     * For document counts and graph coverage without operations access,
+     * use `GET /v1/knowledge/libraries/{libraryId}/summary`.
      */
     public static getLibraryDashboard<ThrowOnError extends boolean = false>(options: Options<GetLibraryDashboardData, ThrowOnError>): RequestResult<GetLibraryDashboardResponses, GetLibraryDashboardErrors, ThrowOnError> {
         return (options.client ?? client).get<GetLibraryDashboardResponses, GetLibraryDashboardErrors, ThrowOnError>({

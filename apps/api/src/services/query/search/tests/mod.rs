@@ -115,10 +115,6 @@ fn cancellation_preserves_committed_attempt_vectors_without_cleanup() {
     let error = fail_embed_chunks_if_cancelled(Uuid::from_u128(49), &cancellation)
         .expect_err("cancelled embedding must stop");
     assert!(matches!(error, QueryServiceError::Cancelled));
-    assert!(
-        !error.preserves_partial_vectors(),
-        "cancellation preservation is a lifecycle race invariant, not provider retry policy",
-    );
 }
 
 fn technical_fact_hit(

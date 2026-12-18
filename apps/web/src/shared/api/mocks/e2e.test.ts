@@ -17,6 +17,24 @@ it.each([
   await expect(response.json()).resolves.toEqual([])
 })
 
+it('serves a contract-shaped library summary without graph topology overrides', async () => {
+  server.use(...createBrowserMockHandlers({ authenticated: true }))
+
+  const response = await fetch('/v1/knowledge/libraries/library-demo-1/summary')
+
+  expect(response.status).toBe(200)
+  await expect(response.json()).resolves.toMatchObject({
+    libraryId: 'library-demo-1',
+    graphStatus: 'ready',
+    documentCountsByStatus: { ready: 2 },
+    graphReadyDocumentCount: 1,
+    graphSparseDocumentCount: 1,
+    typedFactDocumentCount: 2,
+    nodeCount: 2,
+    edgeCount: 1,
+  })
+})
+
 it('acknowledges web ingest and cancellation without reporting completion', async () => {
   const runs = '/v1/content/web-runs'
   const libraryId = catalogLibrary().id

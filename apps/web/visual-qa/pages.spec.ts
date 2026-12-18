@@ -1,5 +1,9 @@
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
+import { GRAPH_EDGE_RENDER_CAP } from '../src/features/graph/model/config'
+import { watchBrowserIssues } from '../tests/e2e/mock-app'
+import { firstGraphFrame, graphCounts } from './graph'
+import { configureScope, openLibraryPage } from './scope'
 
 const workspaceId = process.env.QA_WORKSPACE_ID?.trim()
 const libraryId = process.env.QA_LIBRARY_ID?.trim()
@@ -8,16 +12,6 @@ if (Boolean(workspaceId) !== Boolean(libraryId)) {
   throw new Error('QA_WORKSPACE_ID and QA_LIBRARY_ID must be configured together')
 }
 
-/**
- * Visual QA against the live backend. Every scenario uses the authenticated
- * session persisted by `global-setup.ts` and waits for a page-specific final
- * state. Polling pages deliberately do not use `networkidle`: they may never
- * become idle, and reaching a quiet network does not prove that the UI left
- * its loading state.
- *
- * Screenshots land under `visual-qa/screenshots/{project}-{scenario}.png`.
- */
-
 type Scenario = {
   name: string
   path: string
@@ -25,138 +19,40 @@ type Scenario = {
   requiresConfiguredLibraryRequest?: boolean
 }
 
-type RuntimeFailures = {
-  browser: string[]
-  api: string[]
-}
-
 const heading = (page: Page, name: RegExp) =>
   expect(page.getByRole('heading', { level: 1, name })).toBeVisible()
-
-function isApiUrl(url: string): boolean {
-  try {
-    const pathname = new URL(url).pathname
-    return pathname === '/v1' || pathname.startsWith('/v1/')
-  } catch {
-    return false
-  }
-}
-
-function requestLabel(method: string, url: string): string {
-  try {
-    const parsed = new URL(url)
-    return `${method} ${parsed.pathname}`
-  } catch {
-    return `${method} <invalid URL>`
-  }
-}
-
-function collectRuntimeFailures(page: Page): RuntimeFailures {
-  const failures: RuntimeFailures = { browser: [], api: [] }
-
-  page.on('pageerror', (error) => {
-    failures.browser.push(error.stack ?? error.message)
-  })
-
-  page.on('console', (message) => {
-    if (message.type() !== 'error') return
-    const text = message.text()
-    if (text.includes('[vite] connecting') || text.includes('[vite] connected')) return
-    failures.browser.push(text)
-  })
-
-  page.on('requestfailed', (request) => {
-    if (!isApiUrl(request.url())) return
-    failures.api.push(
-      `${requestLabel(request.method(), request.url())} request failed: ${request.failure()?.errorText ?? 'unknown error'}`,
-    )
-  })
-
-  page.on('response', (response) => {
-    if (!isApiUrl(response.url()) || response.status() < 400) return
-    failures.api.push(
-      `${requestLabel(response.request().method(), response.url())} returned HTTP ${response.status()}`,
-    )
-  })
-
-  return failures
-}
 
 async function expectAuthenticatedPage(page: Page) {
   await expect(page.getByRole('heading', { name: /Вход|Login/i })).toHaveCount(0)
 }
 
-async function configureScope(page: Page) {
-  if (!workspaceId || !libraryId) return
-  await page.addInitScript(
-    ({ selectedWorkspaceId, selectedLibraryId }) => {
-      localStorage.setItem('ironrag.v1.active-workspace', selectedWorkspaceId)
-      localStorage.setItem('ironrag.v1.active-library', selectedLibraryId)
-    },
-    { selectedWorkspaceId: workspaceId, selectedLibraryId: libraryId },
+async function expectLiveDistributions(page: Page) {
+  const distributions = page.locator(
+    '.coverage-panel .dashboard-distribution-trigger, .coverage-panel .dashboard-distribution-empty',
   )
-}
-
-async function expectConfiguredScope(page: Page) {
-  if (!workspaceId || !libraryId) return
-  await expect
-    .poll(() =>
-      page.evaluate(() => ({
-        workspaceId: localStorage.getItem('ironrag.v1.active-workspace'),
-        libraryId: localStorage.getItem('ironrag.v1.active-library'),
-      })),
-    )
-    .toEqual({ workspaceId, libraryId })
-}
-
-function waitForSessionResolution(page: Page) {
-  return page.waitForResponse((response) => {
-    const url = new URL(response.url())
-    return response.request().method() === 'GET' && url.pathname === '/v1/iam/context'
-  })
-}
-
-function observeConfiguredLibraryRequest(page: Page) {
-  let observed = false
-  page.on('request', (request) => {
-    if (!libraryId) return
-    const url = new URL(request.url())
-    if (url.pathname.startsWith('/v1/iam/')) return
-    observed ||=
-      url.pathname.split('/').includes(libraryId) || url.searchParams.get('libraryId') === libraryId
-  })
-  return () => observed
-}
-
-async function expectLiveCoverageDonut(page: Page) {
-  const donut = page.getByRole('progressbar', {
-    name: /Share of all library documents ready for answers|Доля готовых к ответам документов во всей библиотеке/i,
-  })
-  await expect(donut).toBeVisible()
-  await expect(donut).toHaveAttribute('aria-valuemin', '0')
-  await expect(donut).toHaveAttribute('aria-valuemax', '100')
-  const valueText = await donut.getAttribute('aria-valuenow')
-  expect(valueText).toMatch(/^\d+$/u)
-  const value = Number(valueText)
-  expect(value).toBeGreaterThanOrEqual(0)
-  expect(value).toBeLessThanOrEqual(100)
-  await expect(donut).toContainText(`${value}%`)
-
-  const visual = await donut.evaluate((element) => {
-    const inline = element as HTMLElement
-    return {
-      coverage: inline.style.getPropertyValue('--coverage-percent'),
-      backgroundImage: getComputedStyle(element).backgroundImage,
+  await expect(distributions).toHaveCount(2)
+  await expect(distributions.nth(0).locator('strong')).toHaveText(/Answer-ready|К ответам/i)
+  await expect(distributions.nth(1).locator('strong')).toHaveText(/Graph-ready|К графу/i)
+  for (const distribution of await distributions.all()) {
+    await expect(distribution).toBeVisible()
+    await expect(distribution.locator('strong')).not.toBeEmpty()
+    if (await distribution.evaluate((element) => element.tagName === 'BUTTON')) {
+      const segments = distribution.locator(
+        '.dashboard-distribution-track .dashboard-distribution-segment',
+      )
+      expect(await segments.count()).toBeGreaterThan(0)
+      const widths = await segments.evaluateAll((elements) =>
+        elements.map((element) => Number.parseFloat((element as HTMLElement).style.width)),
+      )
+      expect(widths.every((width) => width > 0 && width <= 100)).toBe(true)
+      expect(widths.reduce((sum, width) => sum + width, 0)).toBeCloseTo(100, 3)
+      await distribution.click()
+      await expect(page.locator('.dashboard-distribution-details:visible li')).toHaveCount(
+        widths.length,
+      )
+      await distribution.click()
     }
-  })
-  expect(visual.coverage).toBe(`${value}%`)
-  const stops = visual.backgroundImage.match(
-    /^conic-gradient\((.+?) 0deg, \1 ([\d.]+)%, (.+?) ([\d.]+)%, \3 100%\)$/u,
-  )
-  expect(stops).not.toBeNull()
-  expect(Number(stops?.[2])).toBe(value)
-  expect(Number(stops?.[4])).toBe(value)
-  expect(stops?.[1]).not.toBe(stops?.[3])
+  }
 }
 
 async function expectNoErrorState(page: Page) {
@@ -175,7 +71,7 @@ const scenarios: Scenario[] = [
       if (libraryId) {
         await expect(page.locator('.dashboard-metrics')).toBeVisible()
         await expect(page.locator('.coverage-panel')).toBeVisible()
-        await expectLiveCoverageDonut(page)
+        await expectLiveDistributions(page)
       } else {
         await expect(
           page.locator('.dashboard-metrics, .state-card:not(.state-card--error)').first(),
@@ -195,7 +91,7 @@ const scenarios: Scenario[] = [
       if (libraryId) {
         await expect(page.getByRole('searchbox')).toBeVisible()
         await expect(
-          page.getByRole('table').locator('tbody .data-grid__row-open').first(),
+          page.getByRole('table').locator('tbody [data-slot="row-opener"]').first(),
         ).toBeVisible()
       } else {
         await expect(
@@ -213,8 +109,7 @@ const scenarios: Scenario[] = [
       await expect(page.locator('.graph-loading')).toHaveCount(0, { timeout: 120_000 })
       if (libraryId) {
         await expect(page.locator('.graph-workbench')).toBeVisible({ timeout: 120_000 })
-        await expect(page.locator('.graph-canvas__preparing')).toHaveCount(0, { timeout: 120_000 })
-        await expect(page.locator('.graph-canvas__runtime canvas').first()).toBeVisible()
+        await firstGraphFrame(page, 120_000)
       } else {
         await expect(
           page
@@ -227,6 +122,7 @@ const scenarios: Scenario[] = [
   {
     name: 'assistant',
     path: '/assistant',
+    requiresConfiguredLibraryRequest: true,
     ready: async (page) => {
       await expect(page.locator('.assistant-layout .chat-surface')).toBeVisible()
       await expect(page.locator('.chat-surface .composer textarea')).toBeVisible()
@@ -241,15 +137,18 @@ const scenarios: Scenario[] = [
     ready: async (page) => {
       await heading(page, /Libraries|Библиотеки/i)
       await expect(page.locator('.admin-metrics')).toBeVisible({ timeout: 30_000 })
-      await expect(page.locator('.admin-fetching')).toHaveCount(0)
+      await expect(page.getByRole('table', { name: /Libraries|Библиотеки/i })).toBeVisible()
     },
   },
   {
     name: 'admin-queue',
     path: '/admin/queue',
+    requiresConfiguredLibraryRequest: true,
     ready: async (page) => {
       await heading(page, /Processing queue|Очередь обработки/i)
-      await expect(page.locator('.queue-summary')).toBeVisible({ timeout: 30_000 })
+      await expect(
+        page.getByRole('region', { name: /Processing queue|Очередь обработки/i }),
+      ).toHaveAttribute('aria-busy', 'false')
       await expect(page.locator('.queue-polling-indicator')).toHaveCount(0)
     },
   },
@@ -260,7 +159,6 @@ const scenarios: Scenario[] = [
     ready: async (page) => {
       await heading(page, /Models and providers|Модели и провайдеры/i)
       await expect(page).toHaveURL(/[?&]section=bindings(?:&|$)/)
-      await expect(page.locator('.aicfg-loading-state')).toHaveCount(0, { timeout: 30_000 })
       await expect(page.locator('.settings-list > .settings-row').first()).toBeVisible()
     },
   },
@@ -271,7 +169,6 @@ const scenarios: Scenario[] = [
     ready: async (page) => {
       await heading(page, /Models and providers|Модели и провайдеры/i)
       await expect(page).toHaveURL(/[?&]section=accounts(?:&|$)/)
-      await expect(page.locator('.aicfg-loading-state')).toHaveCount(0, { timeout: 30_000 })
       await expect(
         page.getByRole('heading', { level: 2, name: /Accounts in this scope|Учётные записи/i }),
       ).toBeVisible()
@@ -294,7 +191,6 @@ const scenarios: Scenario[] = [
     ready: async (page) => {
       await heading(page, /Models and providers|Модели и провайдеры/i)
       await expect(page).toHaveURL(/[?&]section=catalog(?:&|$)/)
-      await expect(page.locator('.aicfg-loading-state')).toHaveCount(0, { timeout: 30_000 })
       await page.getByRole('tab', { name: /Providers|Провайдеры/i }).click()
       await expect(
         page.getByRole('heading', { level: 2, name: /Providers|Провайдеры/i }),
@@ -319,7 +215,7 @@ const scenarios: Scenario[] = [
     path: '/admin/access',
     ready: async (page) => {
       await heading(page, /API tokens|API-токены/i)
-      await expect(page.locator('.aicfg-loading-state')).toHaveCount(0, { timeout: 30_000 })
+      await expect(page.getByRole('table', { name: /API tokens|API-токены/i })).toBeVisible()
       await expect(page.getByRole('searchbox')).toBeVisible()
     },
   },
@@ -328,8 +224,7 @@ const scenarios: Scenario[] = [
     path: '/admin/users',
     ready: async (page) => {
       await heading(page, /Users|Пользователи/i)
-      await expect(page.locator('.aicfg-loading-state')).toHaveCount(0, { timeout: 30_000 })
-      await expect(page.locator('.aicfg-readable-labels > .toolbar')).toBeVisible()
+      await expect(page.locator('.toolbar').getByRole('searchbox')).toBeVisible()
     },
   },
   {
@@ -337,31 +232,27 @@ const scenarios: Scenario[] = [
     path: '/admin/system',
     ready: async (page) => {
       await heading(page, /System|Система/i)
-      await expect(page.locator('.system-status-banner--loading')).toHaveCount(0, {
-        timeout: 30_000,
-      })
       await expect(page.locator('.health-list > div').first()).toBeVisible()
       await expect(page.locator('.mcp-capability-summary .badge')).toBeVisible()
-      await expect(page.locator('.system-prompt details.aicfg-system-prompt')).toBeVisible()
+      await expect(
+        page.getByRole('listitem', { name: /System prompt|Системный промпт/i }),
+      ).toBeVisible()
     },
   },
 ]
 
-test.describe('wave-2 visual QA (live backend)', () => {
+test.describe('Visual QA (live backend)', () => {
   for (const scenario of scenarios) {
     test(scenario.name, async ({ page }, testInfo) => {
       test.setTimeout(scenario.name === 'graph' ? 180_000 : 60_000)
-      const failures = collectRuntimeFailures(page)
-      await configureScope(page)
-      const sessionResolution = waitForSessionResolution(page)
-      const configuredLibraryWasRequested = observeConfiguredLibraryRequest(page)
-      await page.goto(scenario.path, { waitUntil: 'domcontentloaded' })
-      expect((await sessionResolution).ok()).toBe(true)
+      const issues = watchBrowserIssues(page, { failOnAbortedGet: true })
+      await configureScope(page, workspaceId, libraryId)
+      await openLibraryPage(
+        page,
+        scenario.path,
+        scenario.requiresConfiguredLibraryRequest ? libraryId : undefined,
+      )
       await scenario.ready(page)
-      await expectConfiguredScope(page)
-      if (libraryId && scenario.requiresConfiguredLibraryRequest) {
-        expect(configuredLibraryWasRequested()).toBe(true)
-      }
       await expectAuthenticatedPage(page)
       await expectNoErrorState(page)
 
@@ -371,35 +262,30 @@ test.describe('wave-2 visual QA (live backend)', () => {
         fullPage: true,
       })
       expect(screenshot).not.toHaveLength(0)
-      expect(failures.browser).toEqual([])
-      expect(failures.api).toEqual([])
+      await issues.assertClean()
     })
   }
 
   test('admin-library-detail', async ({ page }, testInfo) => {
     test.setTimeout(60_000)
-    const failures = collectRuntimeFailures(page)
-    await configureScope(page)
-    const sessionResolution = waitForSessionResolution(page)
-    await page.goto('/admin/libraries', { waitUntil: 'domcontentloaded' })
-    expect((await sessionResolution).ok()).toBe(true)
+    const issues = watchBrowserIssues(page, { failOnAbortedGet: true })
+    await configureScope(page, workspaceId, libraryId)
+    await openLibraryPage(page, '/admin/libraries')
     await heading(page, /Libraries|Библиотеки/i)
     await expect(page.locator('.admin-metrics')).toBeVisible({ timeout: 30_000 })
-    await expectConfiguredScope(page)
     await expectAuthenticatedPage(page)
 
     const firstLibrary = page
-      .locator(
-        '.admin-libraries-table tbody .table-link:visible, .mobile-card-list .mobile-data-card:visible',
-      )
+      .getByRole('table', { name: /Libraries|Библиотеки/i })
+      .locator('tbody [data-slot="row-opener"]')
       .first()
     await expect(firstLibrary).toBeVisible()
     await firstLibrary.click()
 
     const dialog = page.getByRole('dialog')
     await expect(dialog).toBeVisible()
-    await expect(dialog.locator('.library-inspector-state')).toHaveCount(0, { timeout: 30_000 })
     await expect(dialog.locator('.library-settings-form')).toBeVisible()
+    await expect(dialog.locator('.connector-health')).toBeVisible()
     await expect(dialog.locator('.connector-health')).not.toContainText(/Loading|Загрузка/i, {
       timeout: 30_000,
     })
@@ -410,17 +296,15 @@ test.describe('wave-2 visual QA (live backend)', () => {
       fullPage: true,
     })
     expect(screenshot).not.toHaveLength(0)
-    expect(failures.browser).toEqual([])
-    expect(failures.api).toEqual([])
+    await issues.assertClean()
   })
 
-  test('safe dashboard and document interactions', async ({ page }, testInfo) => {
-    test.skip(testInfo.project.name !== 'desktop', 'One desktop pass covers non-mutating controls')
+  test('safe dashboard and document interactions', async ({ page }) => {
     test.setTimeout(90_000)
-    const failures = collectRuntimeFailures(page)
-    await configureScope(page)
+    const issues = watchBrowserIssues(page)
+    await configureScope(page, workspaceId, libraryId)
 
-    await page.goto('/dashboard', { waitUntil: 'domcontentloaded' })
+    await openLibraryPage(page, '/dashboard', libraryId)
     await expect(page.locator('.dashboard-skeleton')).toHaveCount(0, { timeout: 30_000 })
     const dashboardRefresh = page.waitForResponse(
       (response) =>
@@ -430,59 +314,57 @@ test.describe('wave-2 visual QA (live backend)', () => {
     )
     await page.getByRole('button', { name: /Refresh|Обновить/i }).click()
     expect((await dashboardRefresh).ok()).toBe(true)
-    await page.getByRole('button', { name: /Ask a question|Задать вопрос/i }).click()
+    await page.getByRole('link', { name: /Ask a question|Задать вопрос/i }).click()
     await expect(page).toHaveURL(/\/assistant$/)
     await expect(page.locator('.chat-surface .composer textarea')).toBeVisible()
 
-    await page.goto('/documents', { waitUntil: 'domcontentloaded' })
+    await openLibraryPage(page, '/documents', libraryId)
     const table = page.getByRole('table', { name: /Documents|Документы/ })
     await expect(table).toBeVisible({ timeout: 30_000 })
-    const documentRefresh = page.waitForResponse(
-      (response) =>
-        response.request().method() === 'GET' &&
-        response.url().includes('/v1/content/libraries/') &&
-        response.url().includes('/documents'),
-    )
-    await page
-      .getByRole('button', { name: /Refresh|Обновить/i })
-      .first()
-      .click()
-    expect((await documentRefresh).ok()).toBe(true)
+    const opener = table.locator('tbody [data-slot="row-opener"]').first()
+    await opener.click()
+    const inspector = page.getByRole('dialog')
+    const close = inspector.getByRole('button', { name: /^(Close|Закрыть)$/i })
+    await expect(close).toBeFocused()
+    const viewport = page.viewportSize()!
+    const expand = viewport.width < 1280
+    await page.setViewportSize({ width: expand ? 1440 : 320, height: viewport.height })
+    if (expand) await expect(opener).toBeVisible()
+    else await expect(opener).toBeHidden()
+    await expect(close).toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(inspector).toHaveCount(0)
+    await expect(opener).toBeFocused()
+    await page.setViewportSize(viewport)
 
     const selection = table.locator('tbody').getByRole('checkbox').first()
-    await selection.check()
+    await selection.click()
     await expect(selection).toBeChecked()
-    await selection.uncheck()
+    await selection.click()
     await expect(selection).not.toBeChecked()
 
     const cost = table.getByRole('columnheader', { name: /Cost|Стоимость/ })
-    const direction = await cost.getAttribute('aria-sort')
+    await expect(cost).not.toHaveAttribute('aria-sort')
     await cost.locator('.pui-data-table__sort').click()
-    expect(await cost.getAttribute('aria-sort')).not.toBe(direction)
+    await expect(cost).toHaveAttribute('aria-sort', 'ascending')
     await expect(page.locator('.pui-data-table__toolbar').getByRole('button')).toHaveCount(0)
     await expectNoErrorState(page)
-    expect(failures.browser).toEqual([])
-    // This scenario deliberately navigates while dashboard/session polling is
-    // active. Chromium reports those superseded GETs as ERR_ABORTED; all other
-    // transport and HTTP failures remain actionable.
-    expect(failures.api.filter((failure) => !failure.endsWith('net::ERR_ABORTED'))).toEqual([])
+    await issues.assertClean()
   })
 
   test('safe AI scope and catalog interactions', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== 'desktop', 'One desktop pass covers non-mutating controls')
     test.setTimeout(90_000)
-    const failures = collectRuntimeFailures(page)
-    await configureScope(page)
-    await page.goto('/admin/ai?scope=library&section=accounts', {
-      waitUntil: 'domcontentloaded',
-    })
-    await expect(page.locator('.aicfg-loading-state')).toHaveCount(0, { timeout: 30_000 })
-    const scopes = page.locator('.inheritance-ladder')
-    const scopeButtons = scopes.getByRole('button')
-    await scopeButtons.first().click()
+    const issues = watchBrowserIssues(page, { failOnAbortedGet: true })
+    await configureScope(page, workspaceId, libraryId)
+    await openLibraryPage(page, '/admin/ai?scope=library&section=accounts', libraryId)
+    const scope = page.getByRole('combobox', { name: /Scope|Область/i })
+    await scope.click()
+    await page.getByRole('option', { name: /^Instance$|^Инстанс$/i }).click()
     await expect(page).toHaveURL(/[?&]scope=instance(?:&|$)/)
     await expect(page.locator('.settings-list > .settings-row').first()).toBeVisible()
-    await scopeButtons.last().click()
+    await scope.click()
+    await page.getByRole('option', { name: /^Library:|^Библиотека:/i }).click()
     await expect(page).toHaveURL(/[?&]scope=library(?:&|$)/)
 
     await page.getByRole('tab', { name: /Catalog|Каталог/i }).click()
@@ -505,34 +387,32 @@ test.describe('wave-2 visual QA (live backend)', () => {
     await expect(page).toHaveURL(/[?&]section=accounts(?:&|$)/)
     await expect(page.locator('.settings-list > .settings-row').first()).toBeVisible()
     await expectNoErrorState(page)
-    expect(failures.browser).toEqual([])
-    expect(failures.api).toEqual([])
+    await issues.assertClean()
   })
 
   test('safe graph controls', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== 'desktop', 'One desktop pass covers non-mutating controls')
     test.setTimeout(180_000)
-    const failures = collectRuntimeFailures(page)
-    await configureScope(page)
-    await page.goto('/graph', { waitUntil: 'domcontentloaded' })
+    const issues = watchBrowserIssues(page, { failOnAbortedGet: true })
+    await configureScope(page, workspaceId, libraryId)
+    await openLibraryPage(page, '/graph', libraryId)
     await expect(page.locator('.graph-loading')).toHaveCount(0, { timeout: 120_000 })
-    await expect(page.locator('.graph-canvas__runtime canvas').first()).toBeVisible({
-      timeout: 120_000,
-    })
+    await firstGraphFrame(page, 120_000)
 
-    // The desktop legend is always visible, so its filter drawer trigger is
-    // intentionally hidden at this breakpoint. Exercise the controls that are
-    // actually available in the rendered toolbar.
+    const { edges } = await graphCounts(page)
     const density = page.getByRole('button', { name: /Edge density|Плотность связей/i })
-    await expect(density).toHaveAttribute('aria-pressed', 'false')
-    await density.click()
-    await expect(density).toHaveAttribute('aria-pressed', 'true')
-    await density.click()
-    await expect(density).toHaveAttribute('aria-pressed', 'false')
+    if (edges > GRAPH_EDGE_RENDER_CAP) {
+      await expect(density).toHaveAttribute('aria-pressed', 'false')
+      await density.click()
+      await expect(density).toHaveAttribute('aria-pressed', 'true')
+      await density.click()
+      await expect(density).toHaveAttribute('aria-pressed', 'false')
+    } else {
+      await expect(density).toHaveCount(0)
+    }
     await page.getByRole('button', { name: /Fit graph|Вписать граф/i }).click()
-    await expect(page.locator('.graph-canvas__runtime canvas').first()).toBeVisible()
+    await expect(page.locator('.graph-canvas__gl')).toBeVisible()
     await expectNoErrorState(page)
-    expect(failures.browser).toEqual([])
-    expect(failures.api).toEqual([])
+    await issues.assertClean()
   })
 })

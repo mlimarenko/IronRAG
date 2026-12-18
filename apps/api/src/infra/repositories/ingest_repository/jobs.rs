@@ -10,6 +10,40 @@ use sqlx::{Acquire, Executor, FromRow, PgPool, Postgres};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
+/// Queue-state changes write the library projection from an AFTER trigger.
+/// Lock its parent first, then recheck the job's membership under the job lock.
+pub(super) async fn lock_job_parent_library(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    job_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select library.id from catalog_library library
+         join ingest_job job on job.library_id = library.id and job.workspace_id = library.workspace_id
+         where job.id = $1 for no key update of library",
+    )
+    .bind(job_id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+async fn begin_job_control(
+    postgres: &PgPool,
+    job_id: Uuid,
+) -> Result<Option<sqlx::Transaction<'static, Postgres>>, sqlx::Error> {
+    let mut tx = postgres.begin().await?;
+    let Some(library_id) = lock_job_parent_library(&mut tx, job_id).await? else {
+        return Ok(None);
+    };
+    let locked = sqlx::query_scalar::<_, Uuid>(
+        "select id from ingest_job where id = $1 and library_id = $2 for update",
+    )
+    .bind(job_id)
+    .bind(library_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(locked.map(|_| tx))
+}
+
 /// Bound background cleanup of unfinished preparations after failure or cancellation.
 pub const TERMINAL_PREPARATION_RECONCILE_BATCH: u32 = 256;
 

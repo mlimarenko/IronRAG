@@ -449,7 +449,7 @@ impl RerankFixture {
 #[ignore = "requires local postgres service"]
 async fn semantic_rerank_does_not_fall_back_to_the_compile_binding() -> anyhow::Result<()> {
     let fixture = RerankFixture::create().await?;
-    fixture.add_binding("query_compile", "openai", "gpt-6-astra").await?;
+    fixture.add_binding("query_compile", "openai", "gpt-6.3-astra").await?;
 
     let attempt = execute_semantic_rerank(
         &fixture.state,
@@ -483,7 +483,7 @@ async fn semantic_rerank_does_not_fall_back_to_the_compile_binding() -> anyhow::
 #[ignore = "requires local postgres service"]
 async fn semantic_rerank_invokes_the_provider_tied_to_the_rerank_binding() -> anyhow::Result<()> {
     let fixture = RerankFixture::create().await?;
-    fixture.add_binding("query_compile", "openai", "gpt-6-astra").await?;
+    fixture.add_binding("query_compile", "openai", "gpt-6.3-astra").await?;
     fixture.add_binding("query_rerank", "deepseek", "deepseek-v4-pro").await?;
 
     let attempt = execute_semantic_rerank(

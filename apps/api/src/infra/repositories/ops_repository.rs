@@ -685,9 +685,10 @@ pub async fn get_library_facts(
     library_id: Uuid,
 ) -> Result<Option<OpsLibraryFactsRow>, sqlx::Error> {
     // Queue-health-only aggregate. Document-level counts are NOT part
-    // of this row — they live in `aggregate_library_document_metrics`
-    // as the single source of truth, and `map_library_facts_from_aggregate`
-    // combines both aggregates into the service-layer `OpsLibraryState`.
+    // of this row — they live in the metrics returned by
+    // `load_library_dashboard_snapshot` as the single source of truth, and
+    // `map_library_facts_from_aggregate` combines both aggregates into the
+    // service-layer `OpsLibraryState`.
     sqlx::query_as::<_, OpsLibraryFactsRow>(
         "select
             $1 as library_id,

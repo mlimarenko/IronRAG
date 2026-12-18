@@ -1,8 +1,5 @@
-//! `rebuild.*` operator-only sweepers.
-//!
-//! Heavy / cost-sensitive operations that must never run from the
-//! background scheduler. Each entry point requires an explicit operator
-//! invocation through `ironrag-maintenance rebuild …`.
+//! `ironrag-maintenance rebuild` reuses stored graph extractions, but the
+//! vector commands can send billable requests to the embedding provider.
 
 use anyhow::Context;
 use tracing::{info, warn};
@@ -17,12 +14,7 @@ use crate::{
     services::graph::{error::GraphServiceError, service::GraphRebuildRecovery},
 };
 
-/// Reconcile per-dim vector relation dimensions with a source library's active
-/// vector binding and rebuild all library vector material that must share those
-/// indexes.
-///
-/// Wraps the shared `search.rebuild_vector_plane_for_library` so the
-/// CLI surface mirrors the in-process service call.
+/// Rebuild chunk and entity vectors only for the selected library.
 pub async fn vector_plane(state: &AppState, source_library_id: Uuid) -> anyhow::Result<()> {
     let outcome = state
         .application_services
@@ -148,16 +140,9 @@ fn log_runtime_graph_rebuild_skipped(
     );
 }
 
-/// Re-embed every entity node in `library_id` into the per-dim
-/// `knowledge_entity_vector_d*` `PostgreSQL` relations.
-///
-/// Fails loudly if no active `EmbedChunk` binding is configured for the
-/// library (`binding=embed_chunk`, `reason=not_configured`).  The underlying
-/// `search.rebuild_graph_node_embeddings` upserts by
-/// `(entity_id, model_catalog_id, freshness_generation)`, so the
-/// operation is idempotent and safe to re-run.
+/// Recompute entity vectors. Replacing stored vectors does not deduplicate
+/// provider charges across runs.
 pub async fn entity_embeddings(state: &AppState, library_id: Uuid) -> anyhow::Result<usize> {
-    // Fail-loud guard: check the binding before the heavy rebuild path.
     let binding = state
         .application_services
         .ai_catalog

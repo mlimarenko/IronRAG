@@ -1,3 +1,5 @@
+use crate::temp_postgres_database::TempPostgresDatabase;
+
 use anyhow::{Context, Result};
 use chrono::Utc;
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -15,58 +17,8 @@ use ironrag_backend::{
     },
 };
 
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base_database_url: &str) -> Result<Self> {
-        let admin_url = replace_database_name(base_database_url, "postgres")?;
-        let database_name = format!("extract_graph_{}", Uuid::now_v7().simple());
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .context("failed to connect extract_graph admin postgres")?;
-
-        terminate_database_connections(&admin_pool, &database_name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop stale test database {database_name}"))?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("create database \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to create test database {database_name}"))?;
-        admin_pool.close().await;
-
-        Ok(Self {
-            name: database_name.clone(),
-            admin_url,
-            database_url: replace_database_name(base_database_url, &database_name)?,
-        })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .context("failed to reconnect extract_graph admin postgres for cleanup")?;
-        terminate_database_connections(&admin_pool, &self.name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop test database {}", self.name))?;
-        admin_pool.close().await;
-        Ok(())
-    }
-}
-
 struct ExtractGraphFixture {
-    temp_database: TempDatabase,
+    temp_database: TempPostgresDatabase,
     state: AppState,
     workspace_id: Uuid,
     library_id: Uuid,
@@ -81,7 +33,8 @@ impl ExtractGraphFixture {
     async fn create() -> Result<Self> {
         let mut settings =
             Settings::from_env().context("failed to load settings for extract_graph test")?;
-        let temp_database = TempDatabase::create(&settings.database_url).await?;
+        let temp_database =
+            TempPostgresDatabase::create(&settings.database_url, "extract_graph").await?;
         settings.database_url = temp_database.database_url.clone();
 
         let postgres = PgPoolOptions::new()
@@ -320,35 +273,6 @@ async fn build_test_state(mut settings: Settings, postgres: PgPool) -> Result<Ap
     settings.credential_master_key =
         Some("KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=".to_string());
     AppState::from_dependencies(settings, persistence)
-}
-
-fn replace_database_name(database_url: &str, new_database: &str) -> Result<String> {
-    let (without_query, query_suffix) = database_url
-        .split_once('?')
-        .map_or((database_url, None), |(prefix, suffix)| (prefix, Some(suffix)));
-    let slash_index = without_query
-        .rfind('/')
-        .with_context(|| format!("database url is missing database name: {database_url}"))?;
-    let mut rebuilt = format!("{}{new_database}", &without_query[..=slash_index]);
-    if let Some(query) = query_suffix {
-        rebuilt.push('?');
-        rebuilt.push_str(query);
-    }
-    Ok(rebuilt)
-}
-
-async fn terminate_database_connections(postgres: &PgPool, database_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid)
-         from pg_stat_activity
-         where datname = $1
-           and pid <> pg_backend_pid()",
-    )
-    .bind(database_name)
-    .execute(postgres)
-    .await
-    .with_context(|| format!("failed to terminate connections for {database_name}"))?;
-    Ok(())
 }
 
 async fn assert_legacy_truth_tables_absent(pool: &PgPool) -> Result<()> {

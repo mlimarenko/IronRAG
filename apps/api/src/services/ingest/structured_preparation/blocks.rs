@@ -628,7 +628,9 @@ fn is_code_fence(line: &ExtractionLineHint) -> bool {
 }
 
 fn is_heading_line(line: &ExtractionLineHint) -> bool {
-    has_signal(line, ExtractionLineSignal::Heading) || line.text.trim().starts_with('#')
+    let text = line.text.trim();
+    !crate::shared::extraction::is_bracket_attribute(text)
+        && (has_signal(line, ExtractionLineSignal::Heading) || text.starts_with('#'))
 }
 
 fn is_table_row_line(line: &ExtractionLineHint) -> bool {

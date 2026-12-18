@@ -46,8 +46,6 @@ use super::command_shape::{
 };
 use super::source_excerpt::{salient_source_excerpt_for, structured_literal_excerpt_for};
 use super::technical_answer::build_exact_technical_literal_answer;
-#[cfg(test)]
-use super::technical_literals::technical_chunk_selection_score;
 use super::technical_literals::{
     DocumentBalancedChunkSelection, extract_config_assignment_literals,
     extract_explicit_path_literals, extract_http_methods, extract_package_command_literals,
@@ -65,9 +63,7 @@ use super::{
     question_asks_table_aggregation, source_context, source_profile, source_slice_requested_count,
 };
 use crate::services::query::latest_versions::{
-    ReleaseSourceIdentity, compare_version_desc, extract_release_context_version,
     extract_semver_like_version, is_version_token_continuation, query_requests_latest_versions,
-    requested_latest_version_count,
 };
 
 mod comparison_context;
@@ -88,10 +84,7 @@ mod structured_list;
 mod version_changes;
 
 use comparison_context::comparison_declaration_chunks;
-use context_rendering::{
-    ParsedSourceUnitText, indent_source_unit_body, is_source_profile_runtime_chunk,
-    is_structured_source_unit_runtime_chunk, parse_source_unit_text,
-};
+use context_rendering::is_source_profile_runtime_chunk;
 use procedure_intent::{
     UpdateProcedureFocusModel, update_procedure_focus_model,
     update_procedure_text_has_bound_target_identity_runbook,
@@ -125,7 +118,10 @@ use setup_literals::{
     setup_configuration_default_value_is_assignment_scalar, setup_configuration_label_focus_score,
     setup_configuration_literal_key, setup_configuration_variant_score,
 };
-use source_slice::score_value;
+use source_context::is_source_unit_runtime_chunk;
+fn score_value(score: Option<f32>) -> f32 {
+    score.unwrap_or(f32::NEG_INFINITY)
+}
 use source_unit_focus::{
     StructuredSourceUnitFocus, expand_structured_source_unit_sibling_fields,
     source_unit_inventory_focused_document_ids,
@@ -134,6 +130,7 @@ use source_unit_focus::{
     structured_source_unit_inventory_matches_specific_terms,
     structured_source_unit_inventory_too_broad,
 };
+pub(super) use source_unit_inventory::has_complete_record_chunks;
 #[cfg(test)]
 use source_unit_inventory::query_ir_allows_structured_source_unit_inventory;
 use source_unit_inventory::{SourceUnitField, query_ir_has_typed_table_column_inventory_intent};
@@ -148,20 +145,16 @@ use procedure_intent::render_update_procedure_step;
 #[cfg(test)]
 use setup_configuration::question_requests_lifecycle_update_procedure;
 #[cfg(test)]
-use source_slice::build_ordered_source_units_answer;
-#[cfg(test)]
-use source_unit_focus::build_structured_source_unit_field_answer;
-#[cfg(test)]
 use structured_list::{
     StructuredListCandidate, extract_comment_list_candidates,
     structured_list_source_addresses_question_focus,
 };
 
 pub(crate) use context_rendering::{
-    render_authoritative_technical_fact_section, render_prepared_segment_section,
-    render_primary_chunk_section, render_targeted_evidence_chunk_section,
+    prepared_segment_anchor_ranks, render_authoritative_technical_fact_section,
+    render_prepared_segment_section, render_primary_chunk_section,
+    render_targeted_evidence_chunk_section,
 };
-pub(super) use deterministic::augment_deterministic_grounded_answer_with_evidence;
 pub(crate) use deterministic::build_deterministic_grounded_answer;
 pub(super) use procedure_intent::build_update_procedure_sequence_answer;
 #[cfg(test)]
@@ -172,7 +165,7 @@ pub(super) use setup_configuration::{
     SetupConfigurationAnchorCandidate, build_setup_configuration_anchor_candidate,
 };
 pub(crate) use source_slice::build_ordered_source_slice_answer;
-pub(super) use source_unit_inventory::build_structured_source_unit_inventory_answer;
+use source_unit_inventory::build_structured_source_unit_inventory_answer;
 pub(crate) use structural_identifiers::{
     answer_omits_structural_identifier_mapping_target, build_structural_identifier_mapping_answer,
 };

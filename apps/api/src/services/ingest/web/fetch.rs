@@ -103,43 +103,74 @@ impl WebIngestService {
                 ),
             })?;
         let byte_size = i64::try_from(payload_bytes.len()).unwrap_or(i64::MAX);
-        let checksum = format!(
-            "sha256:{}",
-            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&payload_bytes))
-        );
-        let storage_key = ContentStorageService::build_web_snapshot_storage_key(
-            workspace_id,
-            library_id,
-            &final_url,
-            &checksum,
-        );
-        let guard =
-            PersistedRevisionSourceGuard::arm(state, workspace_id, library_id, storage_key.clone())
-                .await?;
-        let persisted_storage_key = state
-            .content_storage
-            .persist_web_snapshot(workspace_id, library_id, &final_url, &checksum, &payload_bytes)
-            .await
-            .map_err(|error| {
-                ApiError::internal_with_log(error, "persist refetched web snapshot")
-            })?;
-        debug_assert_eq!(
-            persisted_storage_key, storage_key,
-            "persisted key must match the key armed on the guard",
-        );
+        let resource = FetchedWebResource {
+            final_url,
+            content_type,
+            http_status: i32::from(http_status.as_u16()),
+            payload_bytes,
+        };
+        let checksum = resource.checksum();
+        let (storage_key, guard) = resource
+            .stage_snapshot(state, workspace_id, library_id, &checksum, SourceWrite::Admission)
+            .await?;
         Ok((
             RefetchedWebDocumentSource {
                 file_name: super::support::source_file_name_from_url(
-                    &final_url,
-                    content_type.as_deref(),
+                    &resource.final_url,
+                    resource.content_type.as_deref(),
                 ),
                 storage_key,
                 checksum,
                 byte_size,
-                mime_type: content_type,
-                final_url,
+                mime_type: resource.content_type,
+                final_url: resource.final_url,
             },
             guard,
         ))
+    }
+}
+
+impl FetchedWebResource {
+    pub(super) fn checksum(&self) -> String {
+        format!("sha256:{}", hex::encode(Sha256::digest(&self.payload_bytes)))
+    }
+
+    pub(super) async fn stage_snapshot(
+        &self,
+        state: &AppState,
+        workspace_id: Uuid,
+        library_id: Uuid,
+        checksum: &str,
+        writer: SourceWrite,
+    ) -> Result<(String, PersistedRevisionSourceGuard), ApiError> {
+        let storage_key = ContentStorageService::build_web_snapshot_storage_key(
+            workspace_id,
+            library_id,
+            &self.final_url,
+            checksum,
+        );
+        let guard = PersistedRevisionSourceGuard::arm(
+            state,
+            workspace_id,
+            library_id,
+            storage_key.clone(),
+            writer,
+        )
+        .await?;
+        let persisted_storage_key = state
+            .content_storage
+            .persist_web_snapshot(
+                workspace_id,
+                library_id,
+                &self.final_url,
+                checksum,
+                &self.payload_bytes,
+            )
+            .await
+            .map_err(|error| ApiError::internal_with_log(error, "persist web snapshot"))?;
+        if persisted_storage_key != storage_key {
+            return Err(ApiError::Internal);
+        }
+        Ok((storage_key, guard))
     }
 }

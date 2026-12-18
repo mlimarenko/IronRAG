@@ -206,6 +206,13 @@ pub(crate) fn decide_focus(
     let aggregates = aggregate_by_document(&bundle.chunks, question);
     log_decide_focus_inputs(&aggregates, top_k);
 
+    // Packing a high-scoring title can displace the section in a different document.
+    if aggregates.len() > 1
+        && super::super::document_target::focused_document_phrase(query_ir).is_some()
+    {
+        return None;
+    }
+
     // Priority order: explicit hint → structural runbook evidence →
     // single-doc subject → only retrieved document → evidence
     // dominance. The first match wins; later branches do not run.

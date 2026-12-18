@@ -9,7 +9,7 @@ use crate::{
     interfaces::http::{
         auth::AuthContext,
         authorization::{
-            POLICY_RUNTIME_READ, ensure_runtime_count_scope_visible,
+            POLICY_RUNTIME_READ, ensure_runtime_query_scope_visible,
             load_runtime_execution_and_authorize,
         },
         router_support::{ApiError, map_runtime_execution_row, map_runtime_trace_view},
@@ -33,7 +33,7 @@ pub(crate) async fn get_runtime_execution(
     )
     .await
     .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
-    ensure_runtime_count_scope_visible(auth, state, &row).await?;
+    ensure_runtime_query_scope_visible(auth, state, &row).await?;
     Ok(map_mcp_runtime_execution(
         map_runtime_execution_row(row)?,
         map_runtime_policy_summary(&policy_rows),
@@ -62,7 +62,7 @@ pub(crate) async fn get_runtime_execution_trace(
     )
     .await
     .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
-    ensure_runtime_count_scope_visible(auth, state, &execution_row).await?;
+    ensure_runtime_query_scope_visible(auth, state, &execution_row).await?;
     Ok(map_mcp_runtime_trace(map_runtime_trace_view(
         execution_row,
         stage_rows,

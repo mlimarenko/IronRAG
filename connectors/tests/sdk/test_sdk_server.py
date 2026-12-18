@@ -1,19 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sqlite3
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Any, ClassVar
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from sdk_dependent_fixtures import DependentPageAdapter, DependentSpec, echo_page, seed_document
 from test_sdk_orchestrator import FakeIronRag
 
 from ironrag_connector.config import BaseConnectorSettings, RunMode
 from ironrag_connector.ironrag import IronRagCatalogError, IronRagError
+from ironrag_connector.pidfile import PidfileBusyError, PidfileLock
 from ironrag_connector.routing import PolicyOverrides, ResolvedLibraryTarget, RoutingError
-from ironrag_connector.server import build_app
+from ironrag_connector.server import WebhookHandler, _mount_webhook, build_app
 from ironrag_connector.source import SourceFetchDeferred, SourceFetchResult, SourceItemRef
 from ironrag_connector.sources.bookstack.config import BookStackSettings
 from ironrag_connector.sources.bookstack.webhook import make_bookstack_handler
@@ -96,6 +105,189 @@ def _settings(tmp_path: Path) -> BaseConnectorSettings:
 
 
 @pytest.mark.asyncio
+async def test_webhook_rejects_non_object_json_before_handler(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.admin_bearer_token = "test-admin"
+    handle = AsyncMock(return_value={"action": "ignored"})
+    reloader = Mock()
+    reloader.reload_if_changed = AsyncMock()
+    cleanup = asyncio.Event()
+    app = FastAPI()
+    _mount_webhook(app, settings, WebhookHandler("test", handle), reloader, cleanup)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://connector.invalid"
+    ) as client:
+        for body in ("[]", '"text"', "1", "true", "null"):
+            unauthorized = await client.post("/webhook/test", content=body)
+            assert unauthorized.status_code == 401
+            response = await client.post(
+                "/webhook/test", content=body, headers={"Authorization": "Bearer test-admin"}
+            )
+            assert response.status_code == 400
+            assert response.json()["detail"] == "invalid JSON payload: expected an object"
+        handle.assert_not_awaited()
+        assert not cleanup.is_set()
+        response = await client.post(
+            "/webhook/test", json={}, headers={"Authorization": "Bearer test-admin"}
+        )
+        assert response.status_code == 202
+        handle.assert_awaited_once_with({})
+        assert cleanup.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["page_create", "page_update", "page_delete"])
+async def test_bookstack_invalid_related_item_never_dispatches(tmp_path: Path, event: str) -> None:
+    base = _settings(tmp_path)
+    settings = BookStackSettings(
+        **base.model_dump(),
+        bookstack_base_url="https://bookstack.invalid",
+        bookstack_token_id="test-id",
+        bookstack_token_secret="test-secret",
+    )
+    adapter = Mock()
+    adapter._routing_facts_for_page = AsyncMock(return_value={})
+    orchestrator = Mock()
+    orchestrator.push_ref = AsyncMock()
+    orchestrator.delete_by_ref = AsyncMock()
+    handler = make_bookstack_handler(settings, adapter, orchestrator)
+
+    for item in (
+        None,
+        [],
+        [1],
+        "page",
+        1,
+        {},
+        {"id": True},
+        {"id": False},
+        {"id": 0},
+        {"id": -1},
+        {"id": "1"},
+        {"id": 1.5},
+    ):
+        result = await handler.handler({"event": event, "related_item": item})
+        assert result == {"action": "ignored", "reason": "missing related_item.id"}
+    assert await handler.handler({}) == {"action": "ignored", "reason": "non-page event"}
+    adapter._routing_facts_for_page.assert_not_awaited()
+    orchestrator.push_ref.assert_not_awaited()
+    orchestrator.delete_by_ref.assert_not_awaited()
+    outcome = Mock(action="processed", library_id=None, ironrag_document_id=None, detail=None)
+    outcome.ref.external_key = "bookstack:page:1"
+    outcome.rule_description = None
+    orchestrator.push_ref.return_value = outcome
+    orchestrator.delete_by_ref.return_value = outcome
+    result = await handler.handler({"event": event, "related_item": {"id": 1}})
+    assert result["action"] == "processed"
+    assert result["page_id"] == 1
+    if event == "page_delete":
+        orchestrator.delete_by_ref.assert_awaited_once()
+        orchestrator.push_ref.assert_not_awaited()
+    else:
+        orchestrator.push_ref.assert_awaited_once()
+        orchestrator.delete_by_ref.assert_not_awaited()
+
+
+def test_pidfile_recovers_after_crash_and_pid_reuse(tmp_path: Path) -> None:
+    path = tmp_path / "connector.pid"
+    code = """
+import os, sys
+from pathlib import Path
+from ironrag_connector.pidfile import PidfileBusyError, PidfileLock
+lock = PidfileLock(Path(sys.argv[1]))
+try:
+    lock.acquire()
+except PidfileBusyError:
+    sys.exit(23)
+os._exit(17)
+"""
+    cmd = [sys.executable, "-c", code, str(path)]
+    lock = PidfileLock(path)
+    lock.acquire()
+    try:
+        assert subprocess.run(cmd, timeout=10).returncode == 23
+        assert path.read_text() == str(os.getpid())
+    finally:
+        lock.release()
+    assert subprocess.run(cmd, timeout=10).returncode == 17
+    assert path.read_text().isdigit()
+    lock.acquire()
+    lock.release()
+    path.write_text(str(os.getpid()))
+    lock.acquire()
+    lock.release()
+
+
+def test_simultaneous_starts_grant_exactly_one_lock(tmp_path: Path) -> None:
+    path = tmp_path / "connector.pid"
+    writers = [PidfileLock(path), PidfileLock(path)]
+    start = Barrier(len(writers), timeout=5)
+
+    def enter(writer: PidfileLock) -> bool:
+        start.wait()
+        try:
+            writer.acquire()
+        except PidfileBusyError:
+            return False
+        return True
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(writers)) as pool:
+            assert sum(pool.map(enter, writers)) == 1
+    finally:
+        for writer in writers:
+            writer.release()
+
+
+def test_writer_excludes_another_instance_before_sqlite_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    settings.pidfile_path = None
+    path = tmp_path / "ironrag-connector-server-test.pid"
+    monkeypatch.setattr("ironrag_connector.server.IronRagClient", FakeIronRagClient)
+    owner = PidfileLock(path)
+    owner.acquire()
+    try:
+        with pytest.raises(PidfileBusyError):
+            build_app(settings, EmptyAdapter().factory)
+        assert not settings.state_db_path.exists()
+        assert path.read_text().strip() == str(os.getpid())
+        with pytest.raises(PidfileBusyError):
+            PidfileLock(path).acquire()
+    finally:
+        owner.release()
+
+
+def test_failed_initialization_releases_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    monkeypatch.setattr("ironrag_connector.server.IronRagClient", FakeIronRagClient)
+    settings.state_db_path.mkdir()
+    with pytest.raises(sqlite3.OperationalError):
+        build_app(settings, EmptyAdapter().factory)
+    settings.state_db_path.rmdir()
+    with pytest.raises(ValueError, match="bad webhook"):
+        build_app(
+            settings,
+            EmptyAdapter().factory,
+            webhook_factory=Mock(side_effect=ValueError("bad webhook")),
+        )
+    StateStore.open_writer(settings, "server-test").close()
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
+def test_writer_rejects_sqlite_files_as_pidfile(tmp_path: Path, suffix: str) -> None:
+    settings = _settings(tmp_path)
+    settings.pidfile_path = Path(str(settings.state_db_path) + suffix)
+    with pytest.raises(ValueError, match="PIDFILE_PATH"):
+        StateStore.open_writer(settings, "server-test")
+    assert not settings.pidfile_path.exists()
+
+
+@pytest.mark.asyncio
 async def test_lifespan_resolves_routing_before_serving(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -115,7 +307,7 @@ async def test_lifespan_resolves_routing_before_serving(
 
     assert client.closed
     assert adapter.closed
-    assert settings.pidfile_path is not None and not settings.pidfile_path.exists()
+    assert settings.pidfile_path is not None and not settings.pidfile_path.read_text()
 
 
 @pytest.mark.asyncio
@@ -137,7 +329,10 @@ async def test_lifespan_resolution_failure_aborts_and_cleans_resources(
     assert client.resolution_calls == [{LIBRARY_REF}]
     assert client.closed
     assert adapter.closed
-    assert settings.pidfile_path is not None and not settings.pidfile_path.exists()
+    assert settings.pidfile_path is not None
+    next_owner = PidfileLock(settings.pidfile_path)
+    next_owner.acquire()
+    next_owner.release()
 
 
 def test_build_app_hands_the_live_policy_table_to_the_adapter_factory(

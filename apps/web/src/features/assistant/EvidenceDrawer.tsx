@@ -4,11 +4,10 @@ import { useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 
-import type { AssistantEvidenceView } from '@/features/assistant/model/assistantAdapter'
 import { useApp } from '@/shared/contexts/app-context'
 import { humanizeToken, technicalFactKindLabel } from '@/shared/lib/enumLabels'
 import { Button, Drawer, ScreenState } from '@/shared/ui'
-import type { EvidenceBundle } from '@/shared/types'
+import type { EvidenceBundle, SourceAccess } from '@/shared/types'
 import { ExecutionTimeline } from './ExecutionTimeline'
 import { SemanticVerificationDetails } from './SemanticVerificationDetails'
 
@@ -21,13 +20,12 @@ type EvidenceDrawerProps = Readonly<{
 type EvidenceItem = {
   detail?: string
   entityType?: string
-  href?: string
   id: string
   nodeId?: string
-  rank: number
-  score?: number
+  rank: number | null
+  score: number | null
   sectionPath?: string
-  sourceKind?: 'external_url' | 'stored_document'
+  sourceAccess?: SourceAccess | null
   title: string
   type: 'chunk' | 'segment' | 'documentWindow' | 'fact' | 'entity' | 'relation'
   window?: EvidenceBundle['documentWindowRefs'][number]
@@ -35,12 +33,10 @@ type EvidenceItem = {
 
 const REFERENCES_PAGE_SIZE = 12
 
-function evidenceItems(evidence: AssistantEvidenceView, t: TFunction): EvidenceItem[] {
+function evidenceItems(evidence: EvidenceBundle, t: TFunction): EvidenceItem[] {
   const segments = evidence.segmentRefs.map<EvidenceItem>((reference) => ({
     ...(reference.excerpt ? { detail: reference.excerpt } : {}),
-    ...(reference.sourceAccess
-      ? { href: reference.sourceAccess.href, sourceKind: reference.sourceAccess.kind }
-      : {}),
+    sourceAccess: reference.sourceAccess,
     id: `segment-${reference.segmentId}-${reference.segmentOrdinal}`,
     rank: reference.segmentOrdinal,
     score: reference.relevance,
@@ -49,20 +45,20 @@ function evidenceItems(evidence: AssistantEvidenceView, t: TFunction): EvidenceI
   }))
   const windows = evidence.documentWindowRefs.map<EvidenceItem>((reference) => ({
     detail: reference.excerpt,
-    ...(reference.sourceAccess
-      ? { href: reference.sourceAccess.href, sourceKind: reference.sourceAccess.kind }
-      : {}),
+    sourceAccess: reference.sourceAccess,
     id: `window-${reference.documentId}@${reference.revisionId}:${reference.sliceStartOffset}:${reference.sliceEndOffset}`,
     rank: reference.rank,
+    score: null,
     title: reference.documentTitle,
     type: 'documentWindow',
     window: reference,
   }))
-  const chunks = (evidence.chunkRefs ?? []).map<EvidenceItem>((reference) => ({
+  const chunks = evidence.chunkRefs.map<EvidenceItem>((reference) => ({
     ...(reference.excerpt ? { detail: reference.excerpt } : {}),
     id: `chunk-${reference.chunkId}`,
     rank: reference.rank,
     score: reference.score,
+    sourceAccess: reference.sourceAccess,
     ...(reference.sectionPath.length > 0 ? { sectionPath: reference.sectionPath.join(' / ') } : {}),
     title: reference.documentTitle ?? '',
     type: 'chunk',
@@ -98,9 +94,8 @@ function evidenceItems(evidence: AssistantEvidenceView, t: TFunction): EvidenceI
   return [...windows, ...segments, ...chunks, ...facts, ...entities, ...relations]
 }
 
-export function EvidenceDrawer({ evidence, open, onOpenChange }: EvidenceDrawerProps) {
+export function EvidenceDrawer({ evidence: view, open, onOpenChange }: EvidenceDrawerProps) {
   const { t } = useTranslation()
-  const view = evidence as AssistantEvidenceView | null
   const items = useMemo(() => (view ? evidenceItems(view, t) : []), [t, view])
   const total = Math.max(view?.referenceSummary?.totalCount ?? 0, items.length)
   const reportOnly = items.length === 0 && Boolean(view?.semanticVerification)
@@ -111,7 +106,7 @@ export function EvidenceDrawer({ evidence, open, onOpenChange }: EvidenceDrawerP
       {view?.semanticVerification ? (
         <SemanticVerificationDetails
           report={view.semanticVerification}
-          sourceReferences={[...view.segmentRefs, ...view.documentWindowRefs]}
+          sourceReferences={[...view.segmentRefs, ...view.documentWindowRefs, ...view.chunkRefs]}
           showTitle={!reportOnly}
         />
       ) : null}
@@ -169,10 +164,11 @@ function EvidenceList({ items, total }: Readonly<{ items: EvidenceItem[]; total:
           >
             <div className="evidence-meta">
               <span>
-                {t(`assistant.evidenceTypes.${item.type}`)} {item.rank > 0 && item.rank}
+                {t(`assistant.evidenceTypes.${item.type}`)}{' '}
+                {item.rank != null && item.rank > 0 && item.rank}
               </span>
               {/* Raw ranking scores outside the unit interval are not percentages. */}
-              {item.score !== undefined && item.score >= 0 && item.score <= 1 && (
+              {item.score != null && item.score >= 0 && item.score <= 1 && (
                 <span>{percent.format(item.score)}</span>
               )}
             </div>
@@ -205,15 +201,15 @@ function EvidenceList({ items, total }: Readonly<{ items: EvidenceItem[]; total:
                 </Link>
               </Button>
             )}
-            {item.href && (
+            {item.sourceAccess && (
               <Button asChild size="sm" variant="link">
                 <a
-                  href={item.href}
-                  target={item.href.startsWith('http') ? '_blank' : undefined}
-                  rel={item.href.startsWith('http') ? 'noreferrer' : undefined}
+                  href={item.sourceAccess.href}
+                  target={item.sourceAccess.kind === 'external_url' ? '_blank' : undefined}
+                  rel={item.sourceAccess.kind === 'external_url' ? 'noreferrer' : undefined}
                 >
                   <ExternalLink aria-hidden="true" />
-                  {item.sourceKind === 'stored_document'
+                  {item.sourceAccess.kind === 'stored_document'
                     ? t('assistant.openSourceDocument')
                     : t('assistant.openSourceLink')}
                 </a>
@@ -235,12 +231,12 @@ function EvidenceList({ items, total }: Readonly<{ items: EvidenceItem[]; total:
         </Button>
       )}
       {visibleItems.length < total && (
-        <p className="evidence-truncated" role="status">
+        <output className="evidence-truncated">
           {t('assistant.sourcesShown', {
             shown: visibleItems.length,
             total,
           })}
-        </p>
+        </output>
       )}
     </>
   )

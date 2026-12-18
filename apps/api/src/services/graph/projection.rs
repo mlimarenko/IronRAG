@@ -16,7 +16,10 @@ use crate::{
             GraphViewData, GraphViewEdgeWrite, GraphViewNodeWrite, GraphViewWriteError,
             sanitize_graph_view_writes,
         },
-        repositories::{self, RuntimeGraphSnapshotRow, content_document_list_repository},
+        repositories::{
+            self, RuntimeGraphSnapshotRow, content_document_list_repository,
+            content_fingerprint_repository, runtime_graph_repository::RuntimeGraphRebuildGuard,
+        },
     },
     services::graph::{error::GraphServiceError, quality_guard::GraphQualityGuardService},
     services::knowledge::preparation,
@@ -341,21 +344,36 @@ pub(crate) async fn project_normalized_graph(
     })
 }
 
-/// Projects a full-library rebuild inside the caller's transaction.
-///
-/// The caller must already hold both library graph advisory locks and must
-/// supply a `REPEATABLE READ` connection. This routine neither opens another
-/// transaction nor acquires or releases locks. Any error is left for the
-/// caller to roll back, including the non-terminal snapshot claim.
-pub(crate) async fn project_rebuild_normalized_graph_with_connection(
+/// Prepare and validate the projection in the rebuild's repeatable-read snapshot.
+pub(super) async fn project_rebuilt_graph(
     state: &AppState,
-    connection: &mut PgConnection,
+    guard: &mut RuntimeGraphRebuildGuard,
     scope: &GraphProjectionScope,
 ) -> Result<GraphProjectionOutcome, GraphServiceError> {
+    let connection = guard.connection();
+    let t0 = std::time::Instant::now();
     synchronize_rebuilt_graph_support_with_connection(connection, scope).await?;
-    let (node_count, edge_count) = prune_rebuilt_graph_projection(state, connection, scope).await?;
+    let sync_ms = t0.elapsed().as_millis();
 
-    publish_rebuilt_graph_projection(connection, scope, node_count, edge_count).await
+    let t1 = std::time::Instant::now();
+    let (node_count, edge_count) = prune_rebuilt_graph_projection(state, connection, scope).await?;
+    let prune_ms = t1.elapsed().as_millis();
+
+    let t2 = std::time::Instant::now();
+    let outcome = publish_rebuilt_graph_projection(guard, scope, node_count, edge_count).await?;
+    let publish_ms = t2.elapsed().as_millis();
+
+    tracing::info!(
+        library_id = %scope.library_id,
+        projection_version = scope.projection_version,
+        node_count,
+        edge_count,
+        sync_ms,
+        prune_ms,
+        publish_ms,
+        "runtime graph rebuild projection phases complete",
+    );
+    Ok(outcome)
 }
 
 /// Synchronizes rebuilt-graph support counts and logs the prune outcome.
@@ -515,42 +533,62 @@ async fn prune_rebuilt_graph_projection(
 
 /// Publishes the rebuilt graph projection and its terminal snapshot.
 async fn publish_rebuilt_graph_projection(
-    connection: &mut PgConnection,
+    guard: &mut RuntimeGraphRebuildGuard,
     scope: &GraphProjectionScope,
     node_count: usize,
     edge_count: usize,
 ) -> Result<GraphProjectionOutcome, GraphServiceError> {
     let provenance_coverage_percent = provenance_coverage_percent_with_connection(
-        connection,
+        guard.connection(),
         scope.library_id,
         scope.projection_version,
     )
     .await?;
-    let snapshot_node_count = i32::try_from(node_count).unwrap_or(i32::MAX);
-    let snapshot_edge_count = i32::try_from(edge_count).unwrap_or(i32::MAX);
     let graph_status = rebuilt_graph_status(node_count, edge_count);
-
-    persist_rebuild_runtime_graph_snapshot_with_connection(
-        connection,
-        scope,
-        "building",
-        snapshot_node_count,
-        snapshot_edge_count,
-        provenance_coverage_percent,
-    )
-    .await
-    .context("failed to claim rebuilt graph snapshot")?;
-
-    persist_rebuild_runtime_graph_snapshot_with_connection(
-        connection,
-        scope,
+    let candidate = repositories::RuntimeGraphSnapshotInput {
+        library_id: scope.library_id,
+        projection_version: scope.projection_version,
+        build_epoch: scope.build_epoch,
         graph_status,
-        snapshot_node_count,
-        snapshot_edge_count,
-        provenance_coverage_percent,
+        node_count: i32::try_from(node_count).unwrap_or(i32::MAX),
+        edge_count: i32::try_from(edge_count).unwrap_or(i32::MAX),
+        provenance_coverage_percent: Some(provenance_coverage_percent),
+        last_error_message: None,
+    };
+    if !content_fingerprint_repository::rebuild_sources_match_projection(
+        guard.connection(),
+        &candidate,
     )
-    .await
-    .context("failed to publish rebuilt graph snapshot")?;
+    .await?
+    {
+        return Err(GraphServiceError::PersistenceIntegrity {
+            message: "rebuilt graph does not match its published sources and topology".to_owned(),
+        });
+    }
+
+    // Text writers invalidate the snapshot while holding the catalog row.
+    // Take the same order, only after the last full evidence scan.
+    guard.advance_source_truth().await?;
+    for status in ["building", graph_status] {
+        repositories::upsert_runtime_graph_snapshot_with_executor(
+            guard.connection(),
+            repositories::RuntimeGraphSnapshotInput { graph_status: status, ..candidate },
+        )
+        .await?
+        .filter(|row| {
+            row.library_id == scope.library_id
+                && row.projection_version == scope.projection_version
+                && row.graph_status == status
+                && row.node_count == candidate.node_count
+                && row.edge_count == candidate.edge_count
+        })
+        .ok_or_else(|| GraphServiceError::StateConflict {
+            message: format!(
+                "runtime graph rebuild snapshot conflict for library {} projection {} build {}",
+                scope.library_id, scope.projection_version, scope.build_epoch
+            ),
+        })?;
+    }
 
     Ok(GraphProjectionOutcome {
         projection_version: scope.projection_version,
@@ -667,37 +705,6 @@ fn trace_disallowed_projection_prune(
         deleted_summaries = outcome.deleted_summary_count,
         "atomically pruned disallowed graph projection rows",
     );
-}
-
-async fn persist_rebuild_runtime_graph_snapshot_with_connection(
-    connection: &mut PgConnection,
-    scope: &GraphProjectionScope,
-    graph_status: &str,
-    node_count: i32,
-    edge_count: i32,
-    provenance_coverage_percent: f64,
-) -> Result<(), GraphServiceError> {
-    repositories::upsert_runtime_graph_snapshot_with_executor(
-        &mut *connection,
-        repositories::RuntimeGraphSnapshotInput {
-            library_id: scope.library_id,
-            graph_status,
-            projection_version: scope.projection_version,
-            build_epoch: scope.build_epoch,
-            node_count,
-            edge_count,
-            provenance_coverage_percent: Some(provenance_coverage_percent),
-            last_error_message: None,
-        },
-    )
-    .await?
-    .ok_or_else(|| GraphServiceError::StateConflict {
-        message: format!(
-            "runtime graph rebuild snapshot conflict for library {} projection {} build {}",
-            scope.library_id, scope.projection_version, scope.build_epoch
-        ),
-    })?;
-    Ok(())
 }
 
 /// Publication only admits durable demand; the worker owns preparation.

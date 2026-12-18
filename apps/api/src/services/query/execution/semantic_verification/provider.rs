@@ -32,8 +32,9 @@ use crate::{
 };
 
 use super::{
-    MAX_OUTPUT_TOKENS, MAX_OUTPUT_UTF8_BYTES, PreparedSemanticVerification, SYSTEM_PROMPT,
-    SemanticOutputStatus, StructuredSemanticOutput, response_json_schema,
+    CLARIFICATION_INSTRUCTIONS, ClarificationResolution, MAX_OUTPUT_TOKENS, MAX_OUTPUT_UTF8_BYTES,
+    PreparedSemanticVerification, SYSTEM_PROMPT, SemanticOutputStatus, StructuredSemanticOutput,
+    response_json_schema,
 };
 
 pub(crate) const SEMANTIC_PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,6 +94,7 @@ pub(crate) struct SemanticProviderAttempt {
     pub(crate) report: SemanticVerificationReport,
     pub(crate) provider_call: Option<QueryProviderCall>,
     pub(crate) iteration: Option<LlmIterationDebug>,
+    pub(crate) clarification_resolutions: Vec<ClarificationResolution>,
     /// A paid response is retained even if durable completion failed. Callers
     /// retain its attribution/debug payload and then fail the query closed.
     pub(crate) completion_error: Option<ApiError>,
@@ -100,7 +102,13 @@ pub(crate) struct SemanticProviderAttempt {
 
 impl SemanticProviderAttempt {
     fn without_response(report: SemanticVerificationReport) -> Self {
-        Self { report, provider_call: None, iteration: None, completion_error: None }
+        Self {
+            report,
+            provider_call: None,
+            iteration: None,
+            clarification_resolutions: Vec::new(),
+            completion_error: None,
+        }
     }
 }
 
@@ -144,11 +152,16 @@ pub(super) fn build_verification_request(
     let mut seed = binding.chat_request_seed();
     protect_semantic_wire_controls(&mut seed.extra_parameters_json)?;
     // Generation-specific operator prose cannot replace this machine protocol.
-    seed.system_prompt = Some(if prepared.word_counts.is_empty() {
-        SYSTEM_PROMPT.to_owned()
-    } else {
-        format!("{SYSTEM_PROMPT}\n{}", super::word_count::WORD_COUNT_INSTRUCTIONS)
-    });
+    let mut system_prompt = SYSTEM_PROMPT.to_owned();
+    if !prepared.word_counts.is_empty() {
+        system_prompt.push('\n');
+        system_prompt.push_str(super::word_count::WORD_COUNT_INSTRUCTIONS);
+    }
+    if !prepared.clarifications.is_empty() {
+        system_prompt.push('\n');
+        system_prompt.push_str(CLARIFICATION_INSTRUCTIONS);
+    }
+    seed.system_prompt = Some(system_prompt);
     seed.max_output_tokens_override = Some(max_tokens);
     disable_bounded_answer_reasoning(&binding.provider_kind, &mut seed.extra_parameters_json);
     let request = build_structured_chat_request(seed, prompt, response_format);
@@ -360,13 +373,21 @@ async fn execute_reserved_request(
     // owns exact usage before validation or any terminal result is produced.
     let completion = reservation.complete(&response.usage_json).await;
     let provider_call = attribution.record(provider_call_id, response.usage_json.clone());
-    let report = if completion.is_ok() {
-        validate_response(prepared, &response, elapsed_ms(started), provider_call_id)
-    } else {
-        prepared.failed(
-            SemanticFailureCode::ProviderError,
+    let (report, clarification_resolutions) = if completion.is_ok() {
+        validate_response_with_clarifications(
+            prepared,
+            &response,
             elapsed_ms(started),
-            Some(provider_call_id),
+            provider_call_id,
+        )
+    } else {
+        (
+            prepared.failed(
+                SemanticFailureCode::ProviderError,
+                elapsed_ms(started),
+                Some(provider_call_id),
+            ),
+            Vec::new(),
         )
     };
     let iteration = LlmIterationDebug {
@@ -386,31 +407,48 @@ async fn execute_reserved_request(
         report,
         provider_call: Some(provider_call),
         iteration: Some(iteration),
+        clarification_resolutions,
         completion_error: completion.err(),
     })
 }
 
+#[cfg(test)]
 pub(super) fn validate_response(
     prepared: &PreparedSemanticVerification,
     response: &ChatResponse,
     elapsed: u64,
     provider_call_id: uuid::Uuid,
 ) -> SemanticVerificationReport {
+    validate_response_with_clarifications(prepared, response, elapsed, provider_call_id).0
+}
+
+pub(super) fn validate_response_with_clarifications(
+    prepared: &PreparedSemanticVerification,
+    response: &ChatResponse,
+    elapsed: u64,
+    provider_call_id: uuid::Uuid,
+) -> (SemanticVerificationReport, Vec<ClarificationResolution>) {
     let status = match response.completion_status {
         ChatCompletionStatus::Complete => SemanticOutputStatus::Complete,
         ChatCompletionStatus::Truncated => SemanticOutputStatus::Truncated,
         ChatCompletionStatus::Refused => {
-            return prepared.failed(
-                SemanticFailureCode::ProviderRefusal,
-                elapsed,
-                Some(provider_call_id),
+            return (
+                prepared.failed(
+                    SemanticFailureCode::ProviderRefusal,
+                    elapsed,
+                    Some(provider_call_id),
+                ),
+                Vec::new(),
             );
         }
         ChatCompletionStatus::Unknown => {
-            return prepared.failed(
-                SemanticFailureCode::InvalidResponse,
-                elapsed,
-                Some(provider_call_id),
+            return (
+                prepared.failed(
+                    SemanticFailureCode::InvalidResponse,
+                    elapsed,
+                    Some(provider_call_id),
+                ),
+                Vec::new(),
             );
         }
     };
@@ -421,7 +459,7 @@ pub(super) fn validate_response(
         .and_then(serde_json::Value::as_u64)
         .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
     prepared
-        .parse_response(
+        .parse_response_with_clarifications(
             StructuredSemanticOutput { json: &response.output_text, status, output_tokens },
             elapsed,
             Some(provider_call_id),
@@ -432,7 +470,7 @@ pub(super) fn validate_response(
                 error = ?error,
                 "semantic verification response validation failed"
             );
-            prepared.failed(error.failure_code(), elapsed, Some(provider_call_id))
+            (prepared.failed(error.failure_code(), elapsed, Some(provider_call_id)), Vec::new())
         })
 }
 

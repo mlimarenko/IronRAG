@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { TFunction } from 'i18next'
 import { toast } from 'sonner'
 
 import {
-  ASYNC_OPERATION_TERMINAL_STATES,
   documentsApi,
   getApiProblem,
   type DocumentColumnFilters,
@@ -15,13 +14,13 @@ import {
 import type { DocumentItem, Library } from '@/shared/types'
 import type { DocumentSearchRanges } from '@/shared/api/generated'
 
+import { cancellationResult, type DocumentBatch } from './documentBatch'
 import {
   reprocessFailureReason,
   selectAllMatchingAvailable,
-  type BulkRerunState,
   type PageSizeOption,
 } from './documentsPageState'
-import { useBulkRerunProgressQuery } from './useBulkRerunProgressQuery'
+import { commandUnconfirmed, useDocumentCommands } from './useDocumentCommands'
 
 type DocumentsListControllerInput = {
   activeLibrary: Library
@@ -37,6 +36,7 @@ type DocumentsListControllerInput = {
   items: DocumentItem[]
   loadFirstPage: () => Promise<void>
   pageSize: PageSizeOption
+  selectionScope: string
   sortBy: DocumentListSortKey
   sortOrder: DocumentListSortOrder
   indexing: DocumentIndexingFilter | undefined
@@ -48,59 +48,6 @@ type DocumentsListControllerInput = {
   searchRanges: DocumentSearchRanges | null
   snapshotAt: string | null
   t: TFunction
-}
-
-type BulkOperationOutcomeDetail = {
-  status: string
-  failureCode?: string | null
-  progress: {
-    completed: number
-    failed: number
-  }
-}
-
-function notifyBulkOperationOutcome(
-  detail: BulkOperationOutcomeDetail,
-  bulkRerun: BulkRerunState,
-  t: TFunction,
-): void {
-  const isDelete = bulkRerun.kind === 'delete'
-  const reason = isDelete ? undefined : reprocessFailureReason(detail.failureCode, t)
-  const details = reason ? { description: reason } : undefined
-  if (!isDelete && detail.progress.completed + detail.progress.failed < bulkRerun.total) {
-    toast.error(t('documents.bulkReprocessFailed'), {
-      description: t('documents.bulkReprocessUnconfirmed'),
-    })
-    return
-  }
-  if (detail.status === 'ready') {
-    toast.success(
-      isDelete
-        ? t('documents.bulkDeleteSuccess', { count: detail.progress.completed })
-        : t('documents.bulkReprocessSuccess', { count: detail.progress.completed }),
-    )
-    return
-  }
-  if (detail.progress.completed > 0) {
-    toast.warning(
-      isDelete
-        ? t('documents.bulkDeletePartial', {
-            ok: detail.progress.completed,
-            failed: detail.progress.failed,
-          })
-        : t('documents.bulkReprocessPartial', {
-            ok: detail.progress.completed,
-            failed: detail.progress.failed,
-          }),
-      details,
-    )
-    return
-  }
-  const count = detail.progress.failed || bulkRerun.total
-  const message = isDelete
-    ? t('documents.bulkDeleteAllFailed', { count })
-    : t('documents.bulkReprocessAllFailed', { count })
-  toast.error(message, details)
 }
 
 type DocumentListRequest = Parameters<typeof documentsApi.list>[0]
@@ -151,6 +98,7 @@ export function useDocumentsListController({
   items,
   loadFirstPage,
   pageSize,
+  selectionScope,
   sortBy,
   sortOrder,
   indexing,
@@ -163,18 +111,29 @@ export function useDocumentsListController({
   t,
 }: DocumentsListControllerInput) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [scope, setScope] = useState(selectionScope)
+  if (scope !== selectionScope) {
+    setScope(selectionScope)
+    setSelectedIds(new Set())
+  }
   const [expandingSelection, setExpandingSelection] = useState(false)
-  const [bulkRerun, setBulkRerun] = useState<BulkRerunState | null>(null)
-  const terminalToastFiredRef = useRef(false)
-  const bulkQuery = useBulkRerunProgressQuery(bulkRerun)
+  const expansion = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => expansion.current?.abort(), [selectedIds])
+  const [batches, setBatches] = useState<DocumentBatch[]>([])
+  const { isPending, pendingIds, reprocessDocument, submit } = useDocumentCommands({
+    activateListPollGrace,
+    loadFirstPage,
+    t,
+  })
 
   const clearSelection = useCallback(() => {
     setSelectedIds(new Set())
-    setExpandingSelection(false)
   }, [])
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && selectedIds.size > 0) clearSelection()
+      if (event.key !== 'Escape' || event.defaultPrevented || !selectedIds.size) return
+      if (event.target instanceof Element && event.target.closest('[role="dialog"]')) return
+      clearSelection()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
@@ -209,7 +168,9 @@ export function useDocumentsListController({
    * filters, typed search and indexing scope.
    */
   const selectAllMatching = useCallback(async () => {
-    if (expandingSelection) return
+    if (expansion.current) return
+    const request = new AbortController()
+    expansion.current = request
     setExpandingSelection(true)
     try {
       const collected = new Set(selectedIds)
@@ -231,23 +192,25 @@ export function useDocumentsListController({
             columnFilters,
             indexing,
           }),
+          request.signal,
         )
+        if (request.signal.aborted) return
         for (const row of page.items) collected.add(row.id)
         selectionSnapshot ??= page.snapshotAt
         if (!page.nextCursor) break
         cursor = page.nextCursor
       }
-      setSelectedIds(collected)
+      setSelectedIds((current) => (current === selectedIds ? collected : current))
     } catch (err) {
-      toast.error(errorMessage(err, t('documents.failedToLoad')))
+      if (!request.signal.aborted) toast.error(errorMessage(err, t('documents.failedToLoad')))
     } finally {
+      expansion.current = null
       setExpandingSelection(false)
     }
   }, [
     activeLibrary.id,
     columnFilters,
     errorMessage,
-    expandingSelection,
     indexing,
     normalizedSearch,
     pageSize,
@@ -261,102 +224,84 @@ export function useDocumentsListController({
     t,
   ])
 
-  const startBulkRerun = useCallback(
-    (kind: BulkRerunState['kind'], operationId: string, total: number) => {
-      activateListPollGrace()
-      clearSelection()
-      terminalToastFiredRef.current = false
-      setBulkRerun({
-        kind,
-        operationId,
-        total,
-        completed: 0,
-        failed: 0,
-        inFlight: total,
-        status: 'processing',
-      })
-    },
-    [activateListPollGrace, clearSelection],
-  )
-  const handleBulkDelete = useCallback(async () => {
-    if (!confirm(t('documents.confirmBulkDelete', { count: selectedIds.size }))) return
-    const ids = Array.from(selectedIds)
-    if (ids.length === 0) return
-    try {
-      const accepted = await documentsApi.batchDelete(ids)
-      startBulkRerun('delete', accepted.batchOperationId, accepted.total)
-    } catch (err) {
-      toast.error(errorMessage(err, t('documents.bulkDeleteFailed')))
-    }
-  }, [errorMessage, selectedIds, startBulkRerun, t])
-  const handleBulkCancel = useCallback(async () => {
-    try {
-      await documentsApi.batchCancel(Array.from(selectedIds))
-      toast.success(t('documents.bulkCancelSuccess', { count: selectedIds.size }))
-      clearSelection()
-      await loadFirstPage()
-    } catch {
-      toast.error(t('documents.bulkCancelFailed'))
-    }
-  }, [clearSelection, loadFirstPage, selectedIds, t])
-  const handleBulkReprocess = useCallback(async () => {
-    const ids = Array.from(selectedIds)
-    if (ids.length === 0) return
-    try {
-      const accepted = await documentsApi.batchReprocess(ids)
-      startBulkRerun('reprocess', accepted.batchOperationId, accepted.total)
-    } catch (error) {
-      toast.error(
-        reprocessFailureReason(getApiProblem(error)?.code, t) ?? t('documents.bulkReprocessFailed'),
-      )
-    }
-  }, [selectedIds, startBulkRerun, t])
-  const reprocessDocument = useCallback(
-    async (documentId: string) => {
-      try {
-        await documentsApi.reprocess(documentId)
-        activateListPollGrace()
-        await loadFirstPage()
-      } catch (err) {
-        toast.error(
-          reprocessFailureReason(getApiProblem(err)?.code, t) ?? t('documents.reprocessFailed'),
-        )
-      }
-    },
-    [activateListPollGrace, loadFirstPage, t],
-  )
+  const dismissBatch = useCallback((id: string) => {
+    setBatches((current) => current.filter((batch) => batch.id !== id))
+  }, [])
 
-  useEffect(() => {
-    const detail = bulkQuery.operationQuery.data
-    if (!detail || !bulkRerun) return
-    if (!ASYNC_OPERATION_TERMINAL_STATES.has(detail.status) || terminalToastFiredRef.current) return
-    terminalToastFiredRef.current = true
-    notifyBulkOperationOutcome(detail, bulkRerun, t)
-    void loadFirstPage()
-    if (bulkRerun.kind === 'reprocess' && detail.status !== 'ready') return
-    const timeoutId = window.setTimeout(() => setBulkRerun(null), 4000)
-    return () => window.clearTimeout(timeoutId)
-  }, [bulkQuery.operationQuery.data, bulkRerun, loadFirstPage, t])
+  async function runBatch(kind: DocumentBatch['kind']) {
+    const ids = Array.from(selectedIds)
+    try {
+      await submit(
+        ids,
+        async () => {
+          let batch: DocumentBatch
+          let remaining: Set<string>
+          if (kind === 'cancel') {
+            const response = cancellationResult(selectedIds, await documentsApi.batchCancel(ids))
+            batch = { ...response.result, id: crypto.randomUUID() }
+            remaining = response.remaining
+          } else {
+            const request =
+              kind === 'delete' ? documentsApi.batchDelete : documentsApi.batchReprocess
+            const accepted = await request(ids)
+            if (
+              typeof accepted?.batchOperationId !== 'string' ||
+              !accepted.batchOperationId.trim() ||
+              accepted.total !== ids.length ||
+              accepted.libraryId !== activeLibrary.id ||
+              accepted.workspaceId !== activeLibrary.workspaceId
+            ) {
+              toast.warning(t('documents.commandUnconfirmed'))
+              return
+            }
+            batch = {
+              id: accepted.batchOperationId,
+              kind,
+              total: ids.length,
+              libraryId: accepted.libraryId,
+              workspaceId: accepted.workspaceId,
+            }
+            remaining = new Set()
+            activateListPollGrace()
+          }
+          setBatches((current) =>
+            current.some(({ id }) => id === batch.id) ? current : [...current, batch],
+          )
+          setSelectedIds((current) => (current === selectedIds ? remaining : current))
+        },
+        kind === 'cancel' ? loadFirstPage : undefined,
+      )
+    } catch (error) {
+      if (commandUnconfirmed(error)) {
+        toast.warning(t('documents.commandUnconfirmed'))
+        return
+      }
+      if (kind === 'reprocess') {
+        toast.error(
+          reprocessFailureReason(getApiProblem(error)?.code, t) ??
+            t('documents.bulkReprocessFailed'),
+        )
+      } else {
+        const fallback =
+          kind === 'cancel' ? t('documents.bulkCancelFailed') : t('documents.bulkDeleteFailed')
+        toast.error(errorMessage(error, fallback))
+      }
+    }
+  }
 
   return {
-    bulkProgress: bulkQuery.progress
-      ? {
-          ...bulkQuery.progress,
-          failureReason:
-            bulkQuery.progress.kind === 'reprocess'
-              ? reprocessFailureReason(bulkQuery.operationQuery.data?.failureCode, t)
-              : undefined,
-        }
-      : null,
+    batches,
     clearSelection,
+    dismissBatch,
     expandingSelection,
-    handleBulkCancel,
-    handleBulkDelete,
-    handleBulkReprocess,
+    handleBulkCancel: () => runBatch('cancel'),
+    handleBulkDelete: () => runBatch('delete'),
+    handleBulkReprocess: () => runBatch('reprocess'),
+    isSelectionPending: () => isPending(selectedIds),
+    pendingIds,
     reprocessDocument,
     selectAllMatching,
     selectedIds,
-    setBulkRerun,
     setSelectedIds,
     showSelectAllMatching: selectAllMatchingAvailable({
       allVisibleSelected: items.length > 0 && items.every((doc) => selectedIds.has(doc.id)),

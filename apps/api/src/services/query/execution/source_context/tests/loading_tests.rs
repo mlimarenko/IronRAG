@@ -1,4 +1,64 @@
 use super::*;
+use crate::infra::knowledge_rows::KnowledgeChunkSearchRow;
+use loading::structured_probe_scores;
+
+#[tokio::test(start_paused = true)]
+async fn structured_probes_run_four_at_a_time_and_keep_the_best_score_per_key() {
+    use tokio::time::{Duration, Instant, sleep};
+
+    let revision_id = Uuid::now_v7();
+    let chunk_ids = [Uuid::now_v7(), Uuid::now_v7()];
+    let active = &std::cell::Cell::new(0);
+    let searches = || {
+        [2, 4, 9, 3, 5, 6, 1, 2].into_iter().enumerate().map(|(index, score)| async move {
+            active.set(active.get() + 1);
+            assert!(active.get() <= 4);
+            sleep(Duration::from_millis(50)).await;
+            active.set(active.get() - 1);
+            Ok(vec![KnowledgeChunkSearchRow {
+                chunk_id: chunk_ids[index % 2],
+                revision_id,
+                workspace_id: Uuid::nil(),
+                library_id: Uuid::nil(),
+                content_text: String::new(),
+                normalized_text: String::new(),
+                section_path: Vec::new(),
+                heading_trail: Vec::new(),
+                score: f64::from(score),
+                exact_identifier_rarity: 0.0,
+                exact_identifier_terms: Vec::new(),
+                rare_exact_identifier_terms: Vec::new(),
+                quality_score: None,
+            }])
+        })
+    };
+    let start = Instant::now();
+    let chunks = structured_probe_scores(searches(), |row| row.chunk_id).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_millis(100));
+    assert_eq!(chunks, HashMap::from([(chunk_ids[0], 9.0), (chunk_ids[1], 6.0)]));
+    let revisions = structured_probe_scores(searches(), |row| row.revision_id).await.unwrap();
+    assert_eq!(revisions, HashMap::from([(revision_id, 9.0)]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn structured_probes_fail_in_term_order_without_waiting_for_unrelated_work() {
+    use tokio::time::{Duration, timeout};
+
+    let searches = (0..4).map(|index| async move {
+        match index {
+            0 => Ok(Vec::new()),
+            1 => {
+                tokio::task::yield_now().await;
+                anyhow::bail!("earlier term")
+            }
+            2 => anyhow::bail!("later term"),
+            _ => std::future::pending().await,
+        }
+    });
+    let scores = structured_probe_scores(searches, |row| row.chunk_id);
+    let error = timeout(Duration::from_secs(1), scores).await.unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "earlier term");
+}
 
 #[test]
 fn natural_language_diagnostic_literal_does_not_request_code_pattern_context() {

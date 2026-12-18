@@ -1,12 +1,26 @@
 use std::collections::BTreeSet;
 
 use futures::stream::BoxStream;
-use sqlx::{Executor, PgPool, Postgres};
+use sqlx::{Executor, PgConnection, PgPool, Postgres};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::shared::text_tokens::normalized_alnum_token_sequence_by;
 
 use super::types::{RuntimeGraphEvidenceRow, RuntimeGraphEvidenceSearchQuery};
+
+// Reject stale passages before per-lane limits and body deduplication.
+fn current_passage(offset: &str) -> String {
+    format!(
+        "exists (
+    select 1 from content_current_revision published
+    where published.library_id = evidence.library_id
+      and published.document_id = evidence.document_id
+      and published.revision_id = evidence.revision_id
+    {offset}
+)"
+    )
+}
 
 pub(super) const RUNTIME_GRAPH_EVIDENCE_TEXT_SEARCH_QUERY_CAP: usize = 6;
 const RUNTIME_GRAPH_EVIDENCE_LITERAL_SEARCH_QUERY_CAP: usize = 8;
@@ -19,11 +33,19 @@ const RUNTIME_GRAPH_EVIDENCE_LITERAL_SEARCH_MAX_TOKENS: usize = 20;
 const RUNTIME_GRAPH_EVIDENCE_LITERAL_SEARCH_MAX_CHARS: usize = 220;
 const RUNTIME_GRAPH_EVIDENCE_SCOPED_MATERIALIZATION_DOCUMENT_CAP: usize = 16;
 const RUNTIME_GRAPH_EVIDENCE_SCOPED_MATERIALIZATION_ROW_CAP: i64 = 40_000;
+const RUNTIME_GRAPH_EVIDENCE_SCOPED_TEXT_MATERIALIZATION_ROW_CAP: i64 = 2_000;
+const RUNTIME_GRAPH_EVIDENCE_TEXT_COUNT_ACQUIRE_STAGE: &str =
+    "retrieval.graph_evidence_text_count_acquire";
+const RUNTIME_GRAPH_EVIDENCE_TEXT_COUNT_STAGE: &str = "retrieval.graph_evidence_text_count";
+const RUNTIME_GRAPH_EVIDENCE_TEXT_SQL_ACQUIRE_STAGE: &str =
+    "retrieval.graph_evidence_text_sql_acquire";
+const RUNTIME_GRAPH_EVIDENCE_TEXT_SQL_STAGE: &str = "retrieval.graph_evidence_text_sql";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RuntimeGraphEvidenceSearchShape {
     Unscoped,
     ScopedMaterializedWithText,
+    ScopedMaterializedWithIndexedText,
     ScopedMaterializedLiteralOnly,
     ScopedPostFiltered,
 }
@@ -39,6 +61,10 @@ pub(super) fn runtime_graph_evidence_search_shape(
         || scoped_row_count > RUNTIME_GRAPH_EVIDENCE_SCOPED_MATERIALIZATION_ROW_CAP
     {
         RuntimeGraphEvidenceSearchShape::ScopedPostFiltered
+    } else if has_text_queries
+        && scoped_row_count > RUNTIME_GRAPH_EVIDENCE_SCOPED_TEXT_MATERIALIZATION_ROW_CAP
+    {
+        RuntimeGraphEvidenceSearchShape::ScopedMaterializedWithIndexedText
     } else if has_text_queries {
         RuntimeGraphEvidenceSearchShape::ScopedMaterializedWithText
     } else {
@@ -47,7 +73,7 @@ pub(super) fn runtime_graph_evidence_search_shape(
 }
 
 async fn runtime_graph_evidence_scoped_row_count(
-    pool: &PgPool,
+    connection: &mut PgConnection,
     library_id: Uuid,
     document_ids: &[Uuid],
 ) -> Result<i64, sqlx::Error> {
@@ -59,7 +85,7 @@ async fn runtime_graph_evidence_scoped_row_count(
     )
     .bind(library_id)
     .bind(document_ids)
-    .fetch_one(pool)
+    .fetch_one(&mut *connection)
     .await
 }
 
@@ -71,9 +97,8 @@ async fn runtime_graph_evidence_scoped_row_count(
 /// `idx_runtime_graph_evidence_library_document`, and the match is then
 /// filtered per fetched evidence row instead of served by the GIN index
 /// (worst measured call 110.65 s; 20 calls, 951.1 s total; IRG-128). `is true`
-/// keeps the match on `idx_runtime_graph_evidence_library_body_text_search` /
-/// `idx_runtime_graph_evidence_library_body_literal_trgm` in custom and generic
-/// plans and selects the same rows.
+/// keeps the match on `idx_runtime_graph_evidence_library_body_text_search` in
+/// custom and generic plans and selects the same rows.
 pub(super) fn runtime_graph_evidence_document_filter(
     document_ids: &[Uuid],
 ) -> Option<&'static str> {
@@ -90,7 +115,7 @@ where
     E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, RuntimeGraphEvidenceRow>(
-        "select id, library_id, target_kind, target_id, document_id, chunk_id, source_file_name,
+        "select id, library_id, target_kind, target_id, document_id, revision_id, chunk_id, source_file_name,
             page_ref, evidence_text, confidence_score, created_at
          from runtime_graph_evidence
          where library_id = $1 and target_kind = $2 and target_id = $3
@@ -147,32 +172,57 @@ pub async fn list_runtime_graph_evidence_by_targets(
              from unnest($2::text[], $3::uuid[]) with ordinality
                 as request(target_kind, target_id, ordinal)
          ),
-         ranked_evidence as (
+         raw_evidence as materialized (
              select
                 evidence.id,
                 evidence.library_id,
                 evidence.target_kind,
                 evidence.target_id,
                 evidence.document_id,
+                evidence.revision_id,
                 evidence.chunk_id,
                 evidence.source_file_name,
                 evidence.page_ref,
                 evidence.evidence_text,
                 evidence.confidence_score,
                 evidence.created_at,
-                requested.ordinal,
-                row_number() over (
-                    partition by requested.ordinal
-                    order by evidence.created_at desc, evidence.id desc
-                ) as target_rank
+                requested.ordinal
              from requested
              join runtime_graph_evidence as evidence
                on evidence.library_id = $1
               and evidence.target_kind = requested.target_kind
               and evidence.target_id = requested.target_id
+         ),
+         distinct_revisions as materialized (
+             select distinct document_id, revision_id
+             from raw_evidence
+             where document_id is not null and revision_id is not null
+         ),
+         published_revisions as materialized (
+             select d.document_id, d.revision_id
+             from distinct_revisions d
+             where exists (
+                 select 1 from content_current_revision published
+                 where published.library_id = $1
+                   and published.document_id = d.document_id
+                   and published.revision_id = d.revision_id
+                 offset 0
+             )
+         ),
+         ranked_evidence as (
+             select
+                evidence.*,
+                row_number() over (
+                    partition by evidence.ordinal
+                    order by evidence.created_at desc, evidence.id desc
+                ) as target_rank
+             from raw_evidence as evidence
+             join published_revisions published
+               on published.document_id = evidence.document_id
+              and published.revision_id = evidence.revision_id
          )
          select id, library_id, target_kind, target_id,
-            evidence.document_id, evidence.chunk_id, evidence.source_file_name,
+            document_id, revision_id, chunk_id, source_file_name,
             page_ref, evidence_text, confidence_score, created_at
          from ranked_evidence as evidence
          where target_rank <= $4
@@ -209,6 +259,7 @@ fn runtime_graph_evidence_scoped_cte(with_text_search: bool) -> String {
                 evidence.target_kind,
                 evidence.target_id,
                 evidence.document_id,
+                evidence.revision_id,
                 evidence.chunk_id,
                 evidence.source_file_name,
                 evidence.page_ref,
@@ -223,30 +274,43 @@ fn runtime_graph_evidence_scoped_cte(with_text_search: bool) -> String {
     )
 }
 
+fn runtime_graph_evidence_gin_text_lane(document_filter: &str) -> String {
+    // Prevent flattening current-revision lookup ahead of the text GIN scan,
+    // which otherwise scans each current document's evidence.
+    format!(
+        "from runtime_graph_evidence as evidence\n                 where evidence.library_id = $1\n                   and btrim(evidence.evidence_text) <> ''\n                   {document_filter}\n                   and to_tsvector('simple'::regconfig, evidence.evidence_text)\n                       @@ requested_text_query.ts_query\n                   and {}",
+        current_passage("offset 0")
+    )
+}
+
 pub(super) fn runtime_graph_evidence_search_fragments(
     shape: RuntimeGraphEvidenceSearchShape,
     document_filter: &str,
 ) -> (String, String, String) {
+    let current = current_passage("");
     match shape {
         RuntimeGraphEvidenceSearchShape::Unscoped
         | RuntimeGraphEvidenceSearchShape::ScopedPostFiltered => (
             String::new(),
+            runtime_graph_evidence_gin_text_lane(document_filter),
             format!(
-                "from runtime_graph_evidence as evidence\n                 where evidence.library_id = $1\n                   and btrim(evidence.evidence_text) <> ''\n                   {document_filter}\n                   and to_tsvector('simple'::regconfig, evidence.evidence_text)\n                       @@ requested_text_query.ts_query"
-            ),
-            format!(
-                "from runtime_graph_evidence as evidence\n                 where evidence.library_id = $1\n                   and btrim(evidence.evidence_text) <> ''\n                   {document_filter}\n                   and lower(evidence.evidence_text) like requested_literal_query.literal_pattern escape '~'"
+                "from runtime_graph_evidence as evidence\n                 where false and {current}"
             ),
         ),
         RuntimeGraphEvidenceSearchShape::ScopedMaterializedWithText => (
             runtime_graph_evidence_scoped_cte(true),
-            RUNTIME_GRAPH_EVIDENCE_SCOPED_TSV_TEXT_LANE.to_string(),
-            RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_LANE.to_string(),
+            format!("{RUNTIME_GRAPH_EVIDENCE_SCOPED_TSV_TEXT_LANE} and {current}"),
+            format!("{RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_LANE} and {current}"),
+        ),
+        RuntimeGraphEvidenceSearchShape::ScopedMaterializedWithIndexedText => (
+            runtime_graph_evidence_scoped_cte(false),
+            runtime_graph_evidence_gin_text_lane(document_filter),
+            format!("{RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_LANE} and {current}"),
         ),
         RuntimeGraphEvidenceSearchShape::ScopedMaterializedLiteralOnly => (
             runtime_graph_evidence_scoped_cte(false),
-            RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_ONLY_TEXT_LANE.to_string(),
-            RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_LANE.to_string(),
+            format!("{RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_ONLY_TEXT_LANE} and {current}"),
+            format!("{RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_LANE} and {current}"),
         ),
     }
 }
@@ -291,6 +355,7 @@ fn runtime_graph_evidence_text_search_sql(
                 evidence.target_kind,
                 evidence.target_id,
                 evidence.document_id,
+                evidence.revision_id,
                 evidence.chunk_id,
                 evidence.source_file_name,
                 evidence.page_ref,
@@ -309,6 +374,7 @@ fn runtime_graph_evidence_text_search_sql(
                     evidence.target_kind,
                     evidence.target_id,
                     evidence.document_id,
+                    evidence.revision_id,
                     evidence.chunk_id,
                     evidence.source_file_name,
                     evidence.page_ref,
@@ -334,6 +400,7 @@ fn runtime_graph_evidence_text_search_sql(
                 evidence.target_kind,
                 evidence.target_id,
                 evidence.document_id,
+                evidence.revision_id,
                 evidence.chunk_id,
                 evidence.source_file_name,
                 evidence.page_ref,
@@ -352,6 +419,7 @@ fn runtime_graph_evidence_text_search_sql(
                     evidence.target_kind,
                     evidence.target_id,
                     evidence.document_id,
+                    evidence.revision_id,
                     evidence.chunk_id,
                     evidence.source_file_name,
                     evidence.page_ref,
@@ -377,6 +445,7 @@ fn runtime_graph_evidence_text_search_sql(
                 evidence.target_kind,
                 evidence.target_id,
                 evidence.document_id,
+                evidence.revision_id,
                 evidence.chunk_id,
                 evidence.source_file_name,
                 evidence.page_ref,
@@ -405,6 +474,7 @@ fn runtime_graph_evidence_text_search_sql(
                 target_kind,
                 target_id,
                 document_id,
+                revision_id,
                 chunk_id,
                 source_file_name,
                 page_ref,
@@ -430,6 +500,7 @@ fn runtime_graph_evidence_text_search_sql(
             target_kind,
             target_id,
             document_id,
+            revision_id,
             chunk_id,
             source_file_name,
             page_ref,
@@ -446,6 +517,45 @@ fn runtime_graph_evidence_text_search_sql(
             id desc
          limit $4"
     )
+}
+
+/// Times one text-search stage and records cancellation when its future is
+/// dropped by the caller's timeout.
+struct GraphEvidenceTextStageObservation {
+    stage: &'static str,
+    started: Instant,
+    outcome: &'static str,
+}
+
+impl GraphEvidenceTextStageObservation {
+    fn new(stage: &'static str) -> Self {
+        Self { stage, started: Instant::now(), outcome: "cancelled" }
+    }
+}
+
+impl Drop for GraphEvidenceTextStageObservation {
+    fn drop(&mut self) {
+        let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            stage = self.stage,
+            outcome = self.outcome,
+            elapsed_ms,
+            "graph evidence text search stage completed"
+        );
+    }
+}
+
+async fn measure_graph_evidence_text_stage<T, F>(
+    stage: &'static str,
+    future: F,
+) -> Result<T, sqlx::Error>
+where
+    F: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    let mut observation = GraphEvidenceTextStageObservation::new(stage);
+    let result = future.await;
+    observation.outcome = if result.is_ok() { "completed" } else { "failed" };
+    result
 }
 
 /// Searches runtime graph evidence bodies using the same active evidence table
@@ -475,19 +585,32 @@ pub async fn search_runtime_graph_evidence_by_text(
     );
     let document_scope = runtime_graph_evidence_document_filter(document_ids);
     let document_filter = document_scope.unwrap_or_default();
+    let mut scoped_row_count = None;
     let shape = if document_ids.is_empty() {
         RuntimeGraphEvidenceSearchShape::Unscoped
     } else if document_ids.len() > RUNTIME_GRAPH_EVIDENCE_SCOPED_MATERIALIZATION_DOCUMENT_CAP {
         RuntimeGraphEvidenceSearchShape::ScopedPostFiltered
     } else {
-        let scoped_row_count =
-            runtime_graph_evidence_scoped_row_count(pool, library_id, document_ids).await?;
-        runtime_graph_evidence_search_shape(
-            document_ids.len(),
-            !search_queries.is_empty(),
-            scoped_row_count,
+        let mut connection = measure_graph_evidence_text_stage(
+            RUNTIME_GRAPH_EVIDENCE_TEXT_COUNT_ACQUIRE_STAGE,
+            pool.acquire(),
         )
+        .await?;
+        let count = measure_graph_evidence_text_stage(
+            RUNTIME_GRAPH_EVIDENCE_TEXT_COUNT_STAGE,
+            runtime_graph_evidence_scoped_row_count(&mut connection, library_id, document_ids),
+        )
+        .await?;
+        drop(connection);
+        scoped_row_count = Some(count);
+        runtime_graph_evidence_search_shape(document_ids.len(), !search_queries.is_empty(), count)
     };
+    tracing::info!(
+        stage = "retrieval.graph_evidence_search_shape",
+        shape = ?shape,
+        scoped_row_count = ?scoped_row_count,
+        "graph evidence search shape selected"
+    );
     let (scoped_cte, text_lane, literal_lane) =
         runtime_graph_evidence_search_fragments(shape, document_filter);
 
@@ -502,7 +625,18 @@ pub async fn search_runtime_graph_evidence_by_text(
     if document_scope.is_some() {
         query = query.bind(document_ids);
     }
-    query.fetch_all(pool).await
+    let mut connection = measure_graph_evidence_text_stage(
+        RUNTIME_GRAPH_EVIDENCE_TEXT_SQL_ACQUIRE_STAGE,
+        pool.acquire(),
+    )
+    .await?;
+    let rows = measure_graph_evidence_text_stage(
+        RUNTIME_GRAPH_EVIDENCE_TEXT_SQL_STAGE,
+        query.fetch_all(&mut *connection),
+    )
+    .await;
+    drop(connection);
+    rows
 }
 
 pub(super) fn runtime_graph_evidence_per_query_candidate_limit(
@@ -591,9 +725,20 @@ fn runtime_graph_evidence_literal_search_query_is_bounded(query_text: &str) -> b
         |token| !token.trim().is_empty(),
         Some(RUNTIME_GRAPH_EVIDENCE_LITERAL_SEARCH_MAX_TOKENS + 1),
     );
-    !tokens.is_empty()
-        && tokens.len() <= RUNTIME_GRAPH_EVIDENCE_LITERAL_SEARCH_MAX_TOKENS
-        && char_count <= RUNTIME_GRAPH_EVIDENCE_LITERAL_SEARCH_MAX_CHARS
+    if tokens.is_empty()
+        || tokens.len() > RUNTIME_GRAPH_EVIDENCE_LITERAL_SEARCH_MAX_TOKENS
+        || char_count > RUNTIME_GRAPH_EVIDENCE_LITERAL_SEARCH_MAX_CHARS
+    {
+        return false;
+    }
+    // A bare single alphabetic word (such as a product or library name) is too
+    // unselective for a trigram LIKE scan over runtime_graph_evidence and is
+    // already resolved through graph target lookup. Keep multi-token spans and
+    // single-token literals that carry digits or technical syntax.
+    if tokens.len() == 1 && query_text.chars().all(char::is_alphabetic) {
+        return false;
+    }
+    true
 }
 
 fn runtime_graph_evidence_text_search_query(tokens: &[String]) -> String {
@@ -752,6 +897,108 @@ fn runtime_graph_evidence_text_search_token_has_numeric(token: &str) -> bool {
 mod tests {
     use super::*;
 
+    struct LogBuffer(std::sync::Mutex<Vec<u8>>);
+
+    impl std::io::Write for &LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("stage log").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn capture_stage_log(future: impl std::future::Future<Output = ()>) -> String {
+        use tracing::instrument::WithSubscriber;
+
+        let log = std::sync::Arc::new(LogBuffer(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(std::sync::Arc::clone(&log))
+            .finish();
+        future.with_subscriber(subscriber).await;
+        String::from_utf8(log.0.lock().expect("stage log").clone()).expect("UTF-8 stage log")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn text_stage_measurement_distinguishes_completed_failed_and_timeout_cancelled() {
+        let log = capture_stage_log(async {
+            let value = measure_graph_evidence_text_stage("test.stage.completed", async {
+                Ok::<_, sqlx::Error>(7_i64)
+            })
+            .await
+            .expect("completed stage");
+            assert_eq!(value, 7);
+
+            let failed = measure_graph_evidence_text_stage::<(), _>("test.stage.failed", async {
+                Err(sqlx::Error::RowNotFound)
+            })
+            .await;
+            assert!(failed.is_err());
+
+            let timed = tokio::time::timeout(
+                std::time::Duration::from_millis(40),
+                measure_graph_evidence_text_stage::<(), _>(
+                    "test.stage.cancelled",
+                    std::future::pending::<Result<(), sqlx::Error>>(),
+                ),
+            )
+            .await;
+            assert!(timed.is_err());
+        })
+        .await;
+
+        let lines =
+            log.lines().filter(|line| line.contains("stage=\"test.stage.")).collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3, "unexpected stage log: {log}");
+        assert!(lines[0].contains("stage=\"test.stage.completed\""));
+        assert!(lines[0].contains("outcome=\"completed\""));
+        assert!(lines[1].contains("stage=\"test.stage.failed\""));
+        assert!(lines[1].contains("outcome=\"failed\""));
+        assert!(lines[2].contains("stage=\"test.stage.cancelled\""));
+        assert!(lines[2].contains("outcome=\"cancelled\""));
+        assert!(lines[2].contains("elapsed_ms=40.0"), "wrong cancelled duration: {log}");
+    }
+
+    #[tokio::test]
+    async fn closed_pool_records_only_the_failed_acquire_for_scoped_and_unscoped_search() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy("postgres://postgres@127.0.0.1:1/ironrag_unreachable")
+            .expect("lazy postgres pool");
+        pool.close().await;
+        let queries =
+            [RuntimeGraphEvidenceSearchQuery::Lexical("retention policy export quota".to_string())];
+        let log = capture_stage_log(async {
+            let scoped = search_runtime_graph_evidence_by_text(
+                &pool,
+                Uuid::nil(),
+                &queries,
+                &[Uuid::nil()],
+                10,
+            )
+            .await;
+            assert!(matches!(scoped, Err(sqlx::Error::PoolClosed)));
+            let unscoped =
+                search_runtime_graph_evidence_by_text(&pool, Uuid::nil(), &queries, &[], 10).await;
+            assert!(matches!(unscoped, Err(sqlx::Error::PoolClosed)));
+        })
+        .await;
+
+        let stages = log
+            .lines()
+            .filter(|line| line.contains("stage=\"retrieval.graph_evidence_text_"))
+            .collect::<Vec<_>>();
+        assert_eq!(stages.len(), 2, "only the failed acquire stages must be recorded: {log}");
+        assert!(stages[0].contains("stage=\"retrieval.graph_evidence_text_count_acquire\""));
+        assert!(stages[0].contains("outcome=\"failed\""));
+        assert!(stages[1].contains("stage=\"retrieval.graph_evidence_text_sql_acquire\""));
+        assert!(stages[1].contains("outcome=\"failed\""));
+    }
+
     #[test]
     fn search_shape_covers_unscoped_scoped_and_oversized_scope() {
         assert_eq!(
@@ -798,9 +1045,49 @@ mod tests {
             runtime_graph_evidence_search_shape(
                 12,
                 true,
-                RUNTIME_GRAPH_EVIDENCE_SCOPED_MATERIALIZATION_ROW_CAP
+                RUNTIME_GRAPH_EVIDENCE_SCOPED_TEXT_MATERIALIZATION_ROW_CAP
             ),
             RuntimeGraphEvidenceSearchShape::ScopedMaterializedWithText
+        );
+        assert_eq!(
+            runtime_graph_evidence_search_shape(
+                12,
+                true,
+                RUNTIME_GRAPH_EVIDENCE_SCOPED_TEXT_MATERIALIZATION_ROW_CAP + 1
+            ),
+            RuntimeGraphEvidenceSearchShape::ScopedMaterializedWithIndexedText
+        );
+        assert_eq!(
+            runtime_graph_evidence_search_shape(
+                12,
+                false,
+                RUNTIME_GRAPH_EVIDENCE_SCOPED_TEXT_MATERIALIZATION_ROW_CAP + 1
+            ),
+            RuntimeGraphEvidenceSearchShape::ScopedMaterializedLiteralOnly
+        );
+        assert_eq!(
+            runtime_graph_evidence_search_shape(
+                12,
+                true,
+                RUNTIME_GRAPH_EVIDENCE_SCOPED_MATERIALIZATION_ROW_CAP
+            ),
+            RuntimeGraphEvidenceSearchShape::ScopedMaterializedWithIndexedText
+        );
+        assert_eq!(
+            runtime_graph_evidence_search_shape(
+                12,
+                true,
+                RUNTIME_GRAPH_EVIDENCE_SCOPED_MATERIALIZATION_ROW_CAP + 1
+            ),
+            RuntimeGraphEvidenceSearchShape::ScopedPostFiltered
+        );
+        assert_eq!(
+            runtime_graph_evidence_search_shape(
+                RUNTIME_GRAPH_EVIDENCE_SCOPED_MATERIALIZATION_DOCUMENT_CAP + 1,
+                true,
+                RUNTIME_GRAPH_EVIDENCE_SCOPED_TEXT_MATERIALIZATION_ROW_CAP + 1
+            ),
+            RuntimeGraphEvidenceSearchShape::ScopedPostFiltered
         );
     }
 
@@ -818,8 +1105,30 @@ mod tests {
         ));
         assert!(!scoped_cte.contains("is true"));
         assert_eq!(scoped_cte.matches("$6").count(), 1);
-        assert_eq!(text_lane, RUNTIME_GRAPH_EVIDENCE_SCOPED_TSV_TEXT_LANE);
-        assert_eq!(literal_lane, RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_LANE);
+        assert!(text_lane.starts_with(RUNTIME_GRAPH_EVIDENCE_SCOPED_TSV_TEXT_LANE));
+        assert!(literal_lane.starts_with(RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_LANE));
+    }
+
+    #[test]
+    fn indexed_scoped_materialized_sql_keeps_literal_lane_and_uses_gin_text() {
+        let filter =
+            runtime_graph_evidence_document_filter(&[Uuid::nil()]).expect("document scope clause");
+        let (scoped_cte, text_lane, literal_lane) = runtime_graph_evidence_search_fragments(
+            RuntimeGraphEvidenceSearchShape::ScopedMaterializedWithIndexedText,
+            filter,
+        );
+        assert!(scoped_cte.contains("scoped as materialized"));
+        assert!(scoped_cte.contains("evidence.document_id = any($6::uuid[])"));
+        assert!(!scoped_cte.contains("as tsv"));
+        assert!(!scoped_cte.contains("is true"));
+        assert_eq!(scoped_cte.matches("$6").count(), 1);
+        assert!(text_lane.contains("to_tsvector('simple'::regconfig, evidence.evidence_text)"));
+        assert!(text_lane.contains("requested_text_query.ts_query"));
+        assert!(text_lane.contains("is true"));
+        assert!(text_lane.contains("published.revision_id = evidence.revision_id"));
+        assert_eq!(text_lane.matches("offset 0").count(), 1);
+        assert!(literal_lane.starts_with(RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_LANE));
+        assert!(literal_lane.contains("published.revision_id = evidence.revision_id"));
     }
 
     #[test]
@@ -830,8 +1139,8 @@ mod tests {
         );
         assert!(scoped_cte.contains("scoped as materialized"));
         assert!(!scoped_cte.contains("as tsv"));
-        assert_eq!(text_lane, RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_ONLY_TEXT_LANE);
-        assert_eq!(literal_lane, RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_LANE);
+        assert!(text_lane.starts_with(RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_ONLY_TEXT_LANE));
+        assert!(literal_lane.starts_with(RUNTIME_GRAPH_EVIDENCE_SCOPED_LITERAL_LANE));
     }
 
     #[test]
@@ -841,9 +1150,8 @@ mod tests {
         assert!(scoped_cte.is_empty());
         assert!(text_lane.contains("to_tsvector('simple'::regconfig, evidence.evidence_text)"));
         assert!(text_lane.contains("requested_text_query.ts_query"));
-        assert!(literal_lane.contains(
-            "lower(evidence.evidence_text) like requested_literal_query.literal_pattern"
-        ));
+        assert!(literal_lane.contains("where false"));
+        assert!(!literal_lane.contains("lower(evidence.evidence_text) like"));
         assert!(!text_lane.contains("is true"));
     }
 
@@ -867,6 +1175,7 @@ mod tests {
         bind_counts: &'a [(&'a str, usize)],
         required: &'a [&'a str],
         forbidden: &'a [&'a str],
+        offset_count: usize,
     }
 
     fn rendered_evidence_statement(shape: RuntimeGraphEvidenceSearchShape, filter: &str) -> String {
@@ -877,6 +1186,7 @@ mod tests {
 
     fn assert_rendered_evidence_statement(case: RenderedShapeCase<'_>) {
         let sql = rendered_evidence_statement(case.shape, case.filter);
+        assert_eq!(sql.matches("offset 0").count(), case.offset_count);
         for (placeholder, count) in case.bind_counts {
             assert_eq!(
                 sql.matches(*placeholder).count(),
@@ -903,34 +1213,51 @@ mod tests {
             RenderedShapeCase {
                 shape: RuntimeGraphEvidenceSearchShape::Unscoped,
                 filter: "",
-                bind_counts: &[("$1", 2), ("$2", 1), ("$3", 1), ("$4", 1), ("$5", 2), ("$6", 0)],
+                bind_counts: &[("$1", 1), ("$2", 1), ("$3", 1), ("$4", 1), ("$5", 2), ("$6", 0)],
                 required: &[],
                 forbidden: &[],
+                offset_count: 1,
             },
             RenderedShapeCase {
                 shape: RuntimeGraphEvidenceSearchShape::ScopedMaterializedWithText,
-                filter: "",
-                bind_counts: &[("$6", 1), ("$1", 1)],
+                filter: canonical_filter,
+                bind_counts: &[("$1", 1), ("$2", 1), ("$3", 1), ("$4", 1), ("$5", 2), ("$6", 1)],
                 required: &[
                     "scoped as materialized",
                     "as tsv",
                     "evidence.tsv @@ requested_text_query.ts_query",
                 ],
                 forbidden: &["is true"],
+                offset_count: 0,
+            },
+            RenderedShapeCase {
+                shape: RuntimeGraphEvidenceSearchShape::ScopedMaterializedWithIndexedText,
+                filter: canonical_filter,
+                bind_counts: &[("$1", 2), ("$2", 1), ("$3", 1), ("$4", 1), ("$5", 2), ("$6", 2)],
+                required: &[
+                    "scoped as materialized",
+                    "to_tsvector('simple'::regconfig, evidence.evidence_text)",
+                    "is true",
+                    "lower(evidence.evidence_text) like requested_literal_query.literal_pattern escape '~'",
+                ],
+                forbidden: &["as tsv", "evidence.tsv @@ requested_text_query.ts_query"],
+                offset_count: 1,
             },
             RenderedShapeCase {
                 shape: RuntimeGraphEvidenceSearchShape::ScopedMaterializedLiteralOnly,
                 filter: "",
-                bind_counts: &[("$6", 1)],
+                bind_counts: &[("$1", 1), ("$6", 1)],
                 required: &[],
                 forbidden: &["as tsv"],
+                offset_count: 0,
             },
             RenderedShapeCase {
                 shape: RuntimeGraphEvidenceSearchShape::ScopedPostFiltered,
                 filter: canonical_filter,
-                bind_counts: &[("$6", 2), ("$1", 2)],
+                bind_counts: &[("$6", 1), ("$1", 1)],
                 required: &["is true"],
                 forbidden: &["scoped as materialized"],
+                offset_count: 1,
             },
         ];
         for case in cases {

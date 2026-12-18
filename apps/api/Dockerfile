@@ -145,17 +145,15 @@ ADD --checksum=sha256:7789bf0b2338b781de388d83d7c473f9386c9ef638af110b5c1b3d1deb
 # ── Stage 3: native parsing runtime; image recognition uses LLM Vision ──
 FROM debian:trixie-slim AS runtime
 WORKDIR /app
-ARG APT_CACHEBUST=20261022
 COPY --from=sqlite-package /out/libsqlite3-0.deb /tmp/libsqlite3-0.deb
-# trixie main still ships libzstd1 1.5.7+dfsg-1; trixie-security publishes the
-# CVE-2026-124851 fix as 1.5.7+dfsg-1+deb13u1. apt-get upgrade remains the only
-# installer, and the floor below fails the build instead of shipping the
-# vulnerable revision while any later security revision still passes.
-RUN echo "apt cache bust: ${APT_CACHEBUST}" \
-    && apt-get update && apt-get upgrade -y \
+# Minimum trixie-security fixes for CVE-2026-124851 and CVE-2026-136270.
+RUN apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         adduser ca-certificates libssl3t64 libstdc++6 util-linux procps \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge "1.5.7+dfsg-1+deb13u1" \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc-bin)" ge "2.41-12+deb13u6" \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc6)" ge "2.41-12+deb13u6" \
+    && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Source)" = "sqlite3" \
     && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Version)" = "3.54.1-2" \
     && test "$(dpkg-deb -f /tmp/libsqlite3-0.deb Architecture)" = amd64 \
     && dpkg -i /tmp/libsqlite3-0.deb \

@@ -1,13 +1,28 @@
 use super::*;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use image::{
+    ExtendedColorType, ImageEncoder,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use ironrag_backend::{
     infra::repositories::{ai_repository, billing_repository},
-    integrations::llm::{
-        ChatRequest, ChatResponse, EmbeddingBatchRequest, EmbeddingBatchResponse, EmbeddingRequest,
-        EmbeddingResponse, LlmGateway, VisionRequest, VisionResponse,
+    integrations::{
+        llm::{
+            ChatRequest, ChatResponse, EmbeddingBatchRequest, EmbeddingBatchResponse,
+            EmbeddingRequest, EmbeddingResponse, LlmGateway, VisionRequest, VisionResponse,
+        },
+        provider_budget::ProviderBudgetError,
+        retry::ProviderCallError,
     },
-    shared::secret_encryption::SecretPurpose,
+    shared::{
+        provider_http::{
+            DispatchRequestEvidence, ProviderDispatchAdmission, ProviderDispatchAuthority,
+            ProviderSurface,
+        },
+        secret_encryption::SecretPurpose,
+    },
 };
 use std::sync::{
     Arc,
@@ -27,74 +42,6 @@ enum Outcome {
     Blocked,
 }
 
-/// One mock admission the real transport would perform for a mocked vision gateway.
-struct MockVisionSendAdmission<'a> {
-    workspace_id: Uuid,
-    library_id: Uuid,
-    read_id: Uuid,
-    binding_id: Uuid,
-    provider_catalog_id: Uuid,
-    model_catalog_id: Uuid,
-    model_name: &'a str,
-}
-
-/// Simulates the admission the real transport performs, so a mocked gateway can
-/// participate in the same send scope a product send would use.
-async fn admit_mock_vision_send(
-    pool: &sqlx::PgPool,
-    send: MockVisionSendAdmission<'_>,
-) -> Result<Uuid> {
-    let MockVisionSendAdmission {
-        workspace_id,
-        library_id,
-        read_id,
-        binding_id,
-        provider_catalog_id,
-        model_catalog_id,
-        model_name,
-    } = send;
-    let provider_call_id = Uuid::now_v7();
-    let attribution = ironrag_backend::shared::provider_send::ProviderSendAttribution {
-        workspace_id,
-        library_id,
-        owning_execution_kind: "mcp_document_read".to_string(),
-        owning_execution_id: read_id,
-        call_kind: ironrag_backend::domains::billing::MCP_SOURCE_IMAGE_DESCRIPTION_CALL_KIND
-            .to_string(),
-        binding_id: Some(binding_id),
-        provider_catalog_id,
-        model_catalog_id,
-        runtime_execution_id: None,
-        runtime_task_kind: None,
-    };
-    let body = serde_json::json!({"model": model_name});
-    ironrag_backend::infra::repositories::billing_repository::admit_provider_send(
-        pool,
-        ironrag_backend::infra::repositories::billing_repository::ProviderSendRequest {
-            required_scope: None,
-            caller: &ironrag_backend::shared::provider_http::DispatchCaller::Unattributed,
-            model: model_name,
-            endpoint: "https://provider.example/v1/chat/completions",
-            body: &body,
-            attribution: &attribution,
-            provider_call_id,
-        },
-    )
-    .await
-    .map_err(|error| {
-        // Mirror the real transport: a refused admission surfaces as the typed
-        // dispatch refusal, not as a generic fixture error.
-        anyhow::Error::new(ironrag_backend::integrations::retry::ProviderCallError::admission(
-            ironrag_backend::integrations::provider_budget::ProviderBudgetError::Dispatch(
-                ironrag_backend::shared::provider_http::ProviderDispatchRefusal::Admission,
-            ),
-        ))
-        .context(format!("mock admission failed: {error:?}"))
-    })?;
-    ironrag_backend::shared::provider_send::publish_test_send_row(provider_call_id);
-    Ok(provider_call_id)
-}
-
 struct RecordingVisionGateway {
     outcome: Outcome,
     attempts: AtomicUsize,
@@ -102,9 +49,9 @@ struct RecordingVisionGateway {
     entered: Notify,
     response_returned: Notify,
     pool: sqlx::PgPool,
-    workspace_id: Uuid,
-    library_id: Uuid,
+    admission: Arc<dyn ProviderDispatchAdmission>,
     binding_id: Uuid,
+    account_id: Uuid,
     provider_catalog_id: Uuid,
     model_catalog_id: Uuid,
 }
@@ -122,26 +69,19 @@ impl LlmGateway for RecordingVisionGateway {
     }
     async fn vision_extract(&self, request: VisionRequest) -> Result<VisionResponse> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
-        let read_id: Uuid = sqlx::query_scalar(
-            "select id from billing_document_read where workspace_id=$1 and library_id=$2 order by id desc limit 1",
-        )
-        .bind(self.workspace_id)
-        .bind(self.library_id)
-        .fetch_one(&self.pool)
-        .await?;
-        admit_mock_vision_send(
-            &self.pool,
-            MockVisionSendAdmission {
-                workspace_id: self.workspace_id,
-                library_id: self.library_id,
-                read_id,
-                binding_id: self.binding_id,
-                provider_catalog_id: self.provider_catalog_id,
-                model_catalog_id: self.model_catalog_id,
-                model_name: &request.model_name,
-            },
-        )
-        .await?;
+        let authority =
+            request.test_dispatch_authority().context("missing image dispatch authority")?;
+        assert_eq!(authority.kind(), ProviderDispatchAuthority::OrdinaryVision);
+        let context = authority.attest(ProviderSurface::Chat, None);
+        let evidence = DispatchRequestEvidence {
+            method: &reqwest::Method::POST,
+            url: &reqwest::Url::parse("https://provider.example/v1/chat/completions")?,
+            body: &json!({"model": request.model_name}),
+        };
+        let mut permit = self.admission.admit(&context, &evidence).await.map_err(|refusal| {
+            ProviderCallError::admission(ProviderBudgetError::Dispatch(refusal))
+        })?;
+        assert_eq!(context.account_id(), Some(self.account_id));
         // Admission is observed from a separate DB connection at the I/O boundary.
         let reserved: i64 = sqlx::query_scalar(
             "select count(*) from billing_provider_call where call_state='started'",
@@ -149,28 +89,29 @@ impl LlmGateway for RecordingVisionGateway {
         .fetch_one(&self.pool)
         .await?;
         assert_eq!(reserved, 1, "native image provider I/O must have a durable reservation");
-        let call_id = ironrag_backend::observability::current_provider_call_id()
-            .context("provider attempt must carry its durable event identity")?;
+        let call_id = Uuid::parse_str(
+            &ironrag_backend::observability::current_provider_call_id()
+                .context("provider attempt must carry its durable event identity")?,
+        )?;
+        assert_eq!(permit.send_id(), Some(call_id));
         let exists: bool =
             sqlx::query_scalar("select exists(select 1 from billing_provider_call where id=$1)")
-                .bind(Uuid::parse_str(&call_id)?)
+                .bind(call_id)
                 .fetch_one(&self.pool)
                 .await?;
         assert!(exists);
         if matches!(self.outcome, Outcome::Failure) {
             // Exercise the actual retry owner used by UnifiedGateway. A single
             // native reservation must not hide two transport dispatches.
-            ironrag_backend::integrations::retry::with_retry(
+            let failure = ironrag_backend::integrations::retry::with_retry(
                 || async {
                     self.dispatches.fetch_add(1, Ordering::SeqCst);
-                    Err::<(), _>(
-                        ironrag_backend::integrations::retry::ProviderCallError::http_status(
-                            "synthetic",
-                            reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                            &reqwest::header::HeaderMap::new(),
-                            "synthetic provider failure with unknown liability",
-                        ),
-                    )
+                    Err::<(), _>(ProviderCallError::http_status(
+                        "synthetic",
+                        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                        &reqwest::header::HeaderMap::new(),
+                        "synthetic provider failure with unknown liability",
+                    ))
                 },
                 ironrag_backend::integrations::retry::RetryPolicy::idempotent_provider_call(
                     2,
@@ -178,7 +119,9 @@ impl LlmGateway for RecordingVisionGateway {
                     std::time::Duration::ZERO,
                 ),
             )
-            .await?;
+            .await;
+            permit.fail_send();
+            failure?;
         }
         self.dispatches.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
@@ -194,6 +137,7 @@ impl LlmGateway for RecordingVisionGateway {
             }
             _ => json!({"prompt_tokens": 17, "completion_tokens": 5, "total_tokens":22}),
         };
+        permit.complete_send();
         self.response_returned.notify_one();
         Ok(VisionResponse {
             provider_kind: request.provider_kind.clone(),
@@ -222,13 +166,43 @@ async fn configure_vision(
     let model = ai_repository::list_model_catalog(pool, Some(provider.id))
         .await?
         .into_iter()
-        .find(|row| row.allowed_binding_purposes.iter().any(|purpose| purpose == "extract_text"))
+        .find(|row| {
+            ["extract_text", "agent"]
+                .into_iter()
+                .all(|wanted| row.allowed_binding_purposes.iter().any(|purpose| purpose == wanted))
+        })
         .context("seeded vision model")?;
-    let account_id = Uuid::now_v7();
     // Synthetic prices make full, partial and explicit-zero receipts observable
     // independently of changes to the seeded catalog's real model prices.
     sqlx::query("update ai_model_catalog set currency_code='USD', input_price_per_1m=1, cached_input_price_per_1m=3, output_price_per_1m=2, long_context_threshold_tokens=null, long_context_input_price_per_1m=null, long_context_cached_input_price_per_1m=null, long_context_output_price_per_1m=null where id=$1")
         .bind(model.id).execute(pool).await?;
+    let binding = bind_vision(fixture, provider.id, model.id, "extract_text", None).await?;
+    let gateway = Arc::new(RecordingVisionGateway {
+        outcome,
+        attempts: AtomicUsize::new(0),
+        dispatches: AtomicUsize::new(0),
+        entered: Notify::new(),
+        response_returned: Notify::new(),
+        pool: pool.clone(),
+        admission: Arc::clone(&fixture.state.dispatch_admission),
+        binding_id: binding.id,
+        account_id: binding.account_id,
+        provider_catalog_id: provider.id,
+        model_catalog_id: model.id,
+    });
+    fixture.state.llm_gateway = gateway.clone();
+    Ok(gateway)
+}
+
+async fn bind_vision(
+    fixture: &McpReadFixture,
+    provider_catalog_id: Uuid,
+    model_catalog_id: Uuid,
+    purpose: &str,
+    base_url: Option<&str>,
+) -> Result<ai_repository::AiBindingRow> {
+    let pool = &fixture.state.persistence.postgres;
+    let account_id = Uuid::now_v7();
     let encrypted = fixture.state.credential_cipher.encrypt(
         SecretPurpose::AiAccountApiKey,
         account_id,
@@ -241,24 +215,24 @@ async fn configure_vision(
             scope_kind: "workspace",
             workspace_id: Some(fixture.workspace_id),
             library_id: None,
-            provider_catalog_id: provider.id,
-            label: "IRG-315 recording fake only",
-            base_url: None,
+            provider_catalog_id,
+            label: &format!("Image read fixture {purpose}"),
+            base_url,
             created_by_principal_id: None,
         },
-        Some(&encrypted),
+        base_url.is_none().then_some(&encrypted),
     )
     .await?;
-    let binding = ai_repository::create_binding(
+    Ok(ai_repository::create_binding(
         pool,
         ai_repository::CreateAiBindingInput {
             scope_kind: "library",
             workspace_id: Some(fixture.workspace_id),
             library_id: Some(fixture.library_id),
-            binding_purpose: "extract_text",
+            binding_purpose: purpose,
             account_id: account.id,
-            provider_catalog_id: provider.id,
-            model_catalog_id: model.id,
+            provider_catalog_id,
+            model_catalog_id,
             system_prompt: None,
             temperature: None,
             top_p: None,
@@ -268,36 +242,25 @@ async fn configure_vision(
             updated_by_principal_id: None,
         },
     )
-    .await?;
-    let gateway = Arc::new(RecordingVisionGateway {
-        outcome,
-        attempts: AtomicUsize::new(0),
-        dispatches: AtomicUsize::new(0),
-        entered: Notify::new(),
-        response_returned: Notify::new(),
-        pool: pool.clone(),
-        workspace_id: fixture.workspace_id,
-        library_id: fixture.library_id,
-        binding_id: binding.id,
-        provider_catalog_id: provider.id,
-        model_catalog_id: model.id,
-    });
-    fixture.state.llm_gateway = gateway.clone();
-    Ok(gateway)
+    .await?)
+}
+
+fn grayscale_png(shade: u8) -> Result<Vec<u8>> {
+    // Different pixels must produce valid images of exactly the same length.
+    let mut bytes = Vec::new();
+    PngEncoder::new_with_quality(&mut bytes, CompressionType::Uncompressed, FilterType::NoFilter)
+        .write_image(&[shade; 64 * 64], 64, 64, ExtendedColorType::L8)?;
+    Ok(bytes)
 }
 
 async fn image_document(fixture: &McpReadFixture) -> Result<(Uuid, Uuid)> {
-    let key = format!("irg315/{}/source.png", Uuid::now_v7());
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(64, 64).write_to(&mut bytes, image::ImageFormat::Png)?;
-    fixture.state.content_storage.write_revision_source_raw(&key, bytes.get_ref()).await?;
     fixture
         .create_source_document_state(
             "irg315-image",
             "ready",
             Some("canonical OCR text"),
             "image/png",
-            Some(&key),
+            Some(&grayscale_png(0)?),
         )
         .await
 }
@@ -321,6 +284,79 @@ async fn cancel_native_read(
     ).await?;
     assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres and redis; recording fake makes no provider requests"]
+async fn image_tools_only_use_bytes_matching_the_published_revision() -> Result<()> {
+    let mut fixture = Box::pin(McpReadFixture::create(Settings::from_env()?)).await?;
+    let result: Result<()> = async {
+        let gateway = configure_vision(&mut fixture, Outcome::Success).await?;
+        bind_vision(&fixture, gateway.provider_catalog_id, gateway.model_catalog_id, "agent", None)
+            .await?;
+        let (document, revision) = image_document(&fixture).await?;
+        let token = fixture.bearer_token(&["documents:read"], "image-original").await?;
+        let row = content_revision_repository::get_revision_by_id(
+            &fixture.state.persistence.postgres,
+            revision,
+        )
+        .await?
+        .context("published image")?;
+        let key = row.storage_key.context("stored image")?;
+        let bytes = grayscale_png(0)?;
+        let different = grayscale_png(255)?;
+        assert_eq!(different.len(), bytes.len());
+        assert_ne!(different, bytes);
+        let args = json!({"documentId": document, "maxBytes": bytes.len()});
+        let read_args = json!({"documentId": document, "expectedRevisionId": revision});
+        let limited = fixture
+            .mcp_tool_call(
+                &token,
+                "view_document_image",
+                json!({"documentId": document, "maxBytes": bytes.len() - 1}),
+            )
+            .await?;
+        assert_eq!(limited["result"]["structuredContent"]["errorKind"], "bad_request");
+        assert!(limited["result"]["structuredContent"].get("data").is_none());
+
+        for invalid in [different.as_slice(), &bytes[..bytes.len() - 1]] {
+            fixture.state.content_storage.write_revision_source_raw(&key, invalid).await?;
+            let changed =
+                fixture.mcp_tool_call(&token, "view_document_image", args.clone()).await?;
+            let read = fixture.mcp_tool_call(&token, "read_document", read_args.clone()).await?;
+            assert_eq!(read["result"]["structuredContent"]["content"], "canonical OCR text");
+            assert!(read["result"]["structuredContent"]["visualDescription"].is_null());
+            assert_eq!(gateway.attempts.load(Ordering::SeqCst), 0);
+            assert!(calls(&fixture).await?.is_empty());
+            assert_eq!(changed["result"]["structuredContent"]["errorKind"], "conflict");
+            assert!(changed["result"]["structuredContent"].get("data").is_none());
+            assert!(changed["result"]["structuredContent"].get("imageUrl").is_none());
+        }
+
+        fixture.state.content_storage.write_revision_source_raw(&key, &bytes).await?;
+        sqlx::query("update knowledge_revision set storage_ref = null where revision_id = $1")
+            .bind(revision)
+            .execute(&fixture.state.persistence.postgres)
+            .await?;
+        let view = fixture.mcp_tool_call(&token, "view_document_image", args).await?;
+        assert_eq!(view["result"]["isError"], false);
+        assert_eq!(view["result"]["structuredContent"]["revisionId"], json!(revision));
+        assert_eq!(view["result"]["structuredContent"]["byteSize"], bytes.len());
+        assert_eq!(view["result"]["structuredContent"]["data"], STANDARD.encode(&bytes));
+        assert_eq!(gateway.attempts.load(Ordering::SeqCst), 0);
+        assert!(calls(&fixture).await?.is_empty());
+        let read = fixture.mcp_tool_call(&token, "read_document", read_args).await?;
+        assert_eq!(
+            read["result"]["structuredContent"]["visualDescription"],
+            "A separate visual description."
+        );
+        assert_eq!(gateway.dispatches.load(Ordering::SeqCst), 1);
+        assert_eq!(calls(&fixture).await?.len(), 1);
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
 }
 
 #[tokio::test]
@@ -360,7 +396,7 @@ async fn native_image_reads_account_success_failure_and_unknown_usage() -> Resul
             assert!(calls(&fixture).await?.is_empty());
             let response = fixture.mcp_tool_call(&token, "read_document", json!({"documentId":document,"mode":"full"})).await?;
             assert_eq!(gateway.attempts.load(Ordering::SeqCst), 1, "native read response: {response}");
-            assert_eq!(gateway.dispatches.load(Ordering::SeqCst), 1, "native image transport must not replay");
+            assert_eq!(gateway.dispatches.load(Ordering::SeqCst), 1, "expected one native image dispatch: {response}");
             assert_eq!(response["result"]["isError"], false);
             let payload = &response["result"]["structuredContent"];
             assert_eq!(payload["latestRevisionId"], json!(revision));
@@ -377,6 +413,10 @@ async fn native_image_reads_account_success_failure_and_unknown_usage() -> Resul
             let call = &rows[0];
             assert_eq!(call.workspace_id, fixture.workspace_id);
             assert_eq!(call.library_id, fixture.library_id);
+            assert_eq!(call.owning_execution_kind, "mcp_document_read");
+            assert_eq!(call.binding_id, Some(gateway.binding_id));
+            assert_eq!(call.provider_catalog_id, gateway.provider_catalog_id);
+            assert_eq!(call.model_catalog_id, gateway.model_catalog_id);
             assert_eq!(call.call_state, if matches!(outcome, Outcome::Failure) {"failed"} else {"completed"});
             let usage: Vec<(String, rust_decimal::Decimal)> = sqlx::query_as("select usage_kind::text, quantity from billing_usage where provider_call_id=$1 order by usage_kind")
                 .bind(call.id).fetch_all(&fixture.state.persistence.postgres).await?;
@@ -416,6 +456,156 @@ async fn native_image_reads_account_success_failure_and_unknown_usage() -> Resul
             assert_eq!(charge_count, i64::try_from(expected_usage.len())?);
             Ok(())
         }.await;
+        fixture.cleanup().await?;
+        result?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated postgres and redis; image requests stay on the local test server"]
+async fn native_image_send_requires_a_current_publication_until_body_handoff() -> Result<()> {
+    use ironrag_backend::{
+        infra::repositories::admission_repository::{
+            VisibilityAdmissionRequest, admit_visibility_intent_with_failpoint,
+        },
+        integrations::llm::UnifiedGateway,
+        shared::provider_http::{
+            ProviderDispatchContext, ProviderDispatchPermit, ProviderDispatchRefusal,
+        },
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HideAt {
+        Never,
+        BeforeAdmission,
+        AfterAdmission,
+    }
+
+    struct VisibilityGate {
+        admission: Arc<dyn ProviderDispatchAdmission>,
+        provider_origin: String,
+        pool: sqlx::PgPool,
+        intent: VisibilityAdmissionRequest,
+        boundary: HideAt,
+    }
+
+    #[async_trait]
+    impl ProviderDispatchAdmission for VisibilityGate {
+        async fn admit(
+            &self,
+            context: &ProviderDispatchContext,
+            evidence: &DispatchRequestEvidence<'_>,
+        ) -> Result<ProviderDispatchPermit, ProviderDispatchRefusal> {
+            assert_eq!(context.authority(), ProviderDispatchAuthority::OrdinaryVision);
+            assert_eq!(evidence.url.origin().ascii_serialization(), self.provider_origin);
+            let hide = || async {
+                admit_visibility_intent_with_failpoint(&self.pool, &self.intent, None)
+                    .await
+                    .expect("hide the image before transport");
+            };
+            if self.boundary == HideAt::BeforeAdmission {
+                hide().await;
+            }
+            let permit = self.admission.admit(context, evidence).await?;
+            if self.boundary == HideAt::AfterAdmission {
+                hide().await;
+            }
+            Ok(permit)
+        }
+    }
+
+    for boundary in [HideAt::Never, HideAt::AfterAdmission, HideAt::BeforeAdmission] {
+        let mut fixture = Box::pin(McpReadFixture::create(Settings::from_env()?)).await?;
+        let (listener, provider_origin) = crate::provider_listener::bind().await?;
+        let base_url = format!("{provider_origin}/v1");
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        let app =
+            axum::Router::new().fallback(move |axum::Json(body): axum::Json<Value>| async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                assert!(body.to_string().contains("data:image/"));
+                axum::Json(json!({
+                    "choices": [{"message": {"role":"assistant", "content":"Image received"}}],
+                    "usage": {"prompt_tokens": 17, "completion_tokens": 5}
+                }))
+            });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let result: Result<()> = async {
+            let pool = &fixture.state.persistence.postgres;
+            let provider = ai_repository::list_provider_catalog(pool)
+                .await?
+                .into_iter()
+                .find(|row| row.provider_kind == "ollama")
+                .context("local vision provider")?;
+            let model = ai_repository::create_model_catalog(
+                pool,
+                ai_repository::NewModelCatalog {
+                    provider_catalog_id: provider.id,
+                    model_name: "vision-fixture",
+                    context_window: Some(8192),
+                    max_output_tokens: None,
+                    lifecycle_state: "active",
+                    metadata_json: json!({"modalities":["text","image"]}),
+                    pricing: None,
+                    allowed_binding_purposes: &["extract_text".to_string()],
+                },
+            )
+            .await?;
+            bind_vision(&fixture, provider.id, model.id, "extract_text", Some(&base_url)).await?;
+            let (document, revision) = image_document(&fixture).await?;
+            let replacement =
+                content_revision_repository::get_revision_replacement_identity(pool, revision)
+                    .await?
+                    .context("image replacement")?;
+            let gate = VisibilityGate {
+                pool: pool.clone(),
+                provider_origin,
+                admission: Arc::clone(&fixture.state.dispatch_admission),
+                boundary,
+                intent: VisibilityAdmissionRequest {
+                    workspace_id: fixture.workspace_id,
+                    library_id: fixture.library_id,
+                    document_id: document,
+                    requested_by_principal_id: None,
+                    request_surface: "rest".to_string(),
+                    intent: ironrag_contracts::documents::CreateVisibilityIntentRequest {
+                        idempotency_key: "hide-image".to_string(),
+                        source_identity: "image-source".to_string(),
+                        materialization_token: None,
+                        replacement,
+                    },
+                },
+            };
+            fixture.state.llm_gateway =
+                Arc::new(UnifiedGateway::from_settings(&fixture.state.settings, Arc::new(gate))?);
+            let token = fixture.bearer_token(&["documents:read"], "image-publication").await?;
+            let response = fixture
+                .mcp_tool_call(&token, "read_document", json!({"documentId":document}))
+                .await?;
+            let rows = calls(&fixture).await?;
+            assert_eq!(
+                received.load(Ordering::SeqCst),
+                usize::from(boundary == HideAt::Never),
+                "provider received the wrong number of images at {boundary:?}"
+            );
+            assert_eq!(rows.len(), usize::from(boundary != HideAt::BeforeAdmission));
+            if boundary == HideAt::Never {
+                assert_eq!(
+                    response["result"]["structuredContent"]["visualDescription"],
+                    "Image received"
+                );
+                assert_eq!(rows[0].call_state, "completed");
+            } else {
+                assert!(response.to_string().contains("provider_admission_refused"));
+                if let Some(row) = rows.first() {
+                    assert_eq!(row.call_state, "failed");
+                }
+            }
+            Ok(())
+        }
+        .await;
+        server.abort();
         fixture.cleanup().await?;
         result?;
     }

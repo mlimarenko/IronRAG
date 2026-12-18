@@ -301,6 +301,9 @@ button.cost-strip__item:is(:hover, :active) {
 .revision-list > div > span {
   font-weight: 700;
 }
+.revision-list .pui-field__error {
+  grid-column: 1 / -1;
+}
 .revision-list div div {
   display: flex;
   flex-direction: column;
@@ -532,8 +535,13 @@ button.cost-strip__item:is(:hover, :active) {
 .select-all-banner span {
   flex: 1;
 }
+.bulk-progress {
+  flex-wrap: wrap;
+}
 .bulk-progress > div:first-child {
   min-width: 0;
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
 }
@@ -546,7 +554,7 @@ button.cost-strip__item:is(:hover, :active) {
   font-size: 0.75rem;
 }
 .bulk-progress .progress {
-  flex: 1;
+  flex: 1 1 8rem;
 }
 .upload-file-list > div > span {
   min-width: 0;

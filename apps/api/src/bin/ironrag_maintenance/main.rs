@@ -98,7 +98,7 @@ enum Command {
     /// run after success is a no-op.
     #[command(subcommand)]
     Migrate(MigrateCommand),
-    /// Heavy operator-only rebuild passes. Never recurring.
+    /// Rebuild a graph or recompute embeddings. Embedding requests may incur charges.
     #[command(subcommand)]
     Rebuild(RebuildCommand),
     /// Inspect and control the durable scheduler lease table.
@@ -549,18 +549,19 @@ enum MigrateCommand {
 
 #[derive(Subcommand)]
 enum RebuildCommand {
-    /// Reconcile per-dim vector relation dimensions with the source library's
-    /// active vector binding and rebuild all library vector material that must
-    /// share those indexes.
+    /// Recompute chunk and entity vectors for one library using its active
+    /// embedding model. The provider may charge for these requests.
     VectorPlane {
         /// Library whose active vector binding determines the target
         /// vector dimensions.
         #[arg(long)]
         source_library: Uuid,
     },
-    /// Re-run the active runtime-graph projection for one library
-    /// or for every library (batch mode tolerates per-library state
-    /// conflicts and surfaces a non-zero exit at the end).
+    /// Rebuild the graph from stored extractions without calling a model.
+    ///
+    /// Insufficient coverage leaves the published graph unchanged and does
+    /// not queue new extractions. In batch mode, a state conflict skips the
+    /// affected library and causes a nonzero exit after the remaining libraries.
     RuntimeGraph {
         /// Restrict to one library. Default: every library.
         #[arg(long)]
@@ -572,10 +573,8 @@ enum RebuildCommand {
         #[arg(long, requires = "fence_writers")]
         fence_deadline: Option<chrono::DateTime<chrono::Utc>>,
     },
-    /// Re-embed every entity node in the library into the per-dim
-    /// `knowledge_entity_vector_d*` PostgreSQL relations.
-    /// Fails loudly if no active EmbedChunk binding is configured.
-    /// Idempotent — safe to re-run after partial completion.
+    /// Recompute entity vectors using the active embed_chunk binding.
+    /// The provider may charge again if you repeat the command.
     EntityEmbeddings {
         /// Library whose entity nodes will be re-embedded.
         #[arg(long)]
@@ -622,12 +621,12 @@ enum LeaseCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Reset a dead-letter row back to pending so the scheduler resumes
-    /// processing. Use after fixing the root cause.
+    /// Return one dead_letter job to pending after fixing the cause.
+    /// The scheduler runs the job, not this command.
     ClearFailure {
         #[arg(long, value_parser = parse_class)]
         class: MaintenanceClass,
-        /// Optional library uuid. Omit for instance-scope classes.
+        /// Library UUID. Omit only for an instance-wide job.
         #[arg(long)]
         library: Option<Uuid>,
     },

@@ -26,6 +26,7 @@ pub use parsing::{
     structured_record_hint,
 };
 pub use projection::{extract_chunk_temporal_bounds, project_record_unit_values_for_graph};
+pub(crate) use projection::{record_field_pairs, record_unit_parts};
 
 /// Authoritative source-format token for the record-stream path.
 ///
@@ -36,12 +37,9 @@ pub use projection::{extract_chunk_temporal_bounds, project_record_unit_values_f
 /// value, so it is a single source of truth — do NOT introduce per-wire-format
 /// variants.
 pub const RECORD_JSONL_SOURCE_FORMAT: &str = "record_jsonl";
-const RECORD_JSONL_FIELD_VALUE_LIMIT: usize = 240;
-/// Free-text (prose) leaves render with a far higher cap than single-token
-/// fields so message/body text is not truncated to a config-value width.
-const RECORD_JSONL_FREE_TEXT_VALUE_LIMIT: usize = 8_000;
-const RECORD_JSONL_ARRAY_ITEM_LIMIT: usize = 8;
-const RECORD_JSONL_OBJECT_DEPTH_LIMIT: usize = 10;
+const INLINE_ARRAY_ITEMS: usize = 8;
+const MAX_PROJECTED_FIELD_BYTES: usize = 64 * 1024 * 1024;
+const RECORD_JSONL_OBJECT_DEPTH_LIMIT: usize = 64;
 
 #[cfg(test)]
 mod tests;

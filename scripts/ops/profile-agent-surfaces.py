@@ -31,6 +31,15 @@ from urllib import error as urllib_error
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
+REPOSITORY_ROOT = pathlib.Path(__file__).resolve().parents[2]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from apps.api.benchmarks.lifecycle_state import (  # noqa: E402
+    TURN_REFERENCES,
+    verify_document_window,
+)
+
 
 DEFAULT_BASE_URL = "http://127.0.0.1:19000"
 DEFAULT_LOGIN = "admin"
@@ -449,6 +458,37 @@ def read_native_agent_messages(session_id: str) -> list[dict[str, Any]]:
     raise RuntimeError("external agent pagination limit exceeded")
 
 
+def native_agent_code_mode_tool_completed(
+    part: dict[str, Any], ironrag_servers: tuple[str, ...], server_names: tuple[str, ...]
+) -> bool:
+    """True when a Code Mode `execute` part ran exactly one configured server tool.
+
+    OpenCode v2 records the executed call as `execute` with the nested tool name
+    and status under `state.metadata.toolCalls`. A window with no call, several
+    calls or a failed nested call cannot be attributed to one request.
+    """
+    if part.get("name") != "execute":
+        return False
+    state = part.get("state")
+    if not isinstance(state, dict) or state.get("status") != "completed":
+        return False
+    metadata = state.get("metadata")
+    calls = metadata.get("toolCalls") if isinstance(metadata, dict) else None
+    if not isinstance(calls, list) or len(calls) != 1:
+        return False
+    call = calls[0]
+    if not isinstance(call, dict) or call.get("status") != "completed":
+        return False
+    tool = call.get("tool")
+    if not isinstance(tool, str):
+        return False
+    matches = [server for server in server_names if tool.startswith(server + ".")]
+    if not matches:
+        return False
+    server = max(matches, key=len)
+    return server in ironrag_servers and len(tool) > len(server) + 1
+
+
 def extract_native_agent_terminal(
     messages: list[dict[str, Any]], question: str,
     ironrag_servers: tuple[str, ...], server_names: tuple[str, ...],
@@ -513,7 +553,10 @@ def extract_native_agent_terminal(
             if not isinstance(name, str) or not isinstance(state, dict) or state.get("status") != "completed":
                 continue
             candidates = [server for server in server_names if name.startswith(server + "_")]
-            if not candidates or max(candidates, key=len) not in ironrag_servers:
+            direct = bool(candidates) and max(candidates, key=len) in ironrag_servers
+            if not direct and not native_agent_code_mode_tool_completed(
+                part, ironrag_servers, server_names
+            ):
                 continue
             try:
                 ran = timestamp(part, "ran")
@@ -1487,16 +1530,8 @@ def summarize_tool_error(result: dict[str, Any]) -> ToolErrorSummary:
 
 
 def total_reference_count(payload: dict[str, Any]) -> int:
-    return sum(
-        len(payload.get(key) or [])
-        for key in (
-            "chunkReferences",
-            "technicalFactReferences",
-            "entityReferences",
-            "relationReferences",
-            "evidenceReferences",
-            "preparedSegmentReferences",
-        )
+    return len(payload.get("evidenceReferences") or []) + sum(
+        len(payload.get(fields.rows) or []) for fields in TURN_REFERENCES.values()
     )
 
 
@@ -1845,11 +1880,16 @@ def normalize_text_for_comparison(value: str) -> str:
     return " ".join(value.replace("\r\n", "\n").split())
 
 
-def _coerce_reference_token(*parts: Any) -> str | None:
-    values = [str(part).strip() for part in parts if str(part).strip()]
-    if not values:
+def _reference_token(kind: str, row: dict[str, Any]) -> str | None:
+    fields = TURN_REFERENCES.get(kind)
+    if fields is None:
         return None
-    return "|".join(values)
+    if kind == "document_window":
+        verify_document_window(row)
+    values = [row.get(key) for key in fields.identity]
+    if any(value is None or not str(value).strip() for value in values):
+        return None
+    return "|".join([kind, *(str(value).strip() for value in values)])
 
 
 def summarize_assistant_turn_artifacts(payload: dict[str, Any]) -> GroundedAnswerSummary:
@@ -1862,81 +1902,29 @@ def summarize_assistant_turn_artifacts(payload: dict[str, Any]) -> GroundedAnswe
     runtime_execution_id = execution.get("runtimeExecutionId")
     if not isinstance(runtime_execution_id, str):
         runtime_execution_id = None
-    references = tuple(
-        sorted(
-            {
-                value
-                for row in (payload.get("chunkReferences") or [])
-                if isinstance(row, dict)
-                for value in [_coerce_reference_token("chunk", row.get("chunkId"))]
-                if value is not None
-            }
-            | {
-                value
-                for row in (payload.get("entityReferences") or [])
-                if isinstance(row, dict)
-                for value in [_coerce_reference_token("entity", row.get("nodeId"))]
-                if value is not None
-            }
-            | {
-                value
-                for row in (payload.get("relationReferences") or [])
-                if isinstance(row, dict)
-                for value in [
-                    _coerce_reference_token(
-                        "relation",
-                        row.get("edgeId"),
-                    )
-                ]
-                if value is not None
-            }
-            | {
-                value
-                for row in (payload.get("preparedSegmentReferences") or [])
-                if isinstance(row, dict)
-                for value in [_coerce_reference_token("segment", row.get("segmentId"))]
-                if value is not None
-            }
-            | {
-                value
-                for row in (payload.get("technicalFactReferences") or [])
-                if isinstance(row, dict)
-                for value in [_coerce_reference_token("fact", row.get("factId"))]
-                if value is not None
-            }
-        )
-    )
+    references = {
+        token
+        for kind, fields in TURN_REFERENCES.items()
+        for row in payload.get(fields.rows) or []
+        if isinstance(row, dict) and (token := _reference_token(kind, row)) is not None
+    }
 
     return GroundedAnswerSummary(
         answer_text=answer_text,
         verifier_level=verifier_level,
         runtime_execution_id=runtime_execution_id,
-        references=references,
+        references=tuple(sorted(references)),
     )
 
 
 def _compact_reference_tokens(compact_references: Any) -> tuple[str, ...]:
-    reference_fields = {
-        "chunk": ("chunk", "chunkId"),
-        "prepared_segment": ("segment", "segmentId"),
-        "technical_fact": ("fact", "factId"),
-        "entity": ("entity", "nodeId"),
-        "relation": ("relation", "edgeId"),
-    }
     if not isinstance(compact_references, list):
         return ()
     references: set[str] = set()
     for reference in compact_references:
-        if not isinstance(reference, dict):
+        if not isinstance(reference, dict) or not isinstance(reference.get("kind"), str):
             continue
-        reference_field = reference_fields.get(reference.get("kind"))
-        if reference_field is None:
-            continue
-        reference_kind, identifier_field = reference_field
-        token = _coerce_reference_token(
-            reference_kind,
-            reference.get(identifier_field),
-        )
+        token = _reference_token(reference["kind"], reference)
         if token is not None:
             references.add(token)
     return tuple(sorted(references))

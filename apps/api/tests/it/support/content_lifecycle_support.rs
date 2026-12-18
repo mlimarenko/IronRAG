@@ -498,6 +498,10 @@ pub(crate) async fn seed_graph_document_revision(
 
 impl ContentLifecycleFixture {
     pub(crate) async fn create() -> Result<Self> {
+        Self::create_with_pool_limit(TempPostgresDatabase::DEFAULT_POOL_LIMIT).await
+    }
+
+    pub(crate) async fn create_with_pool_limit(limit: u32) -> Result<Self> {
         let mut settings =
             Settings::from_env().context("failed to load settings for content lifecycle test")?;
         let temp_database =
@@ -514,7 +518,7 @@ impl ContentLifecycleFixture {
         settings.content_storage_topology = "single_node".to_string();
         settings.content_storage_key_prefix.clear();
         settings.content_storage_root = content_storage_root.path().to_string_lossy().into_owned();
-        let postgres = temp_database.migrated_pool().await?;
+        let postgres = temp_database.migrated_pool_with_limit(limit).await?;
 
         let redis = redis::Client::open(settings.redis_url.clone())
             .context("failed to create redis client for content lifecycle test state")?;

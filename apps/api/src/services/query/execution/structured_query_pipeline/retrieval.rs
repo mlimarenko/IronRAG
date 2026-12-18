@@ -5,8 +5,8 @@ use crate::{app::state::AppState, domains::query::RuntimeQueryMode};
 use super::super::{
     document_target::resolve_scoped_target_document_ids,
     graph_retrieval::{
-        GraphRetrievalRequest, graph_target_entity_profiles, retrieve_global_bundle,
-        retrieve_local_bundle, retrieve_mixed_graph_bundle,
+        GraphQueryRelevance, GraphRetrievalRequest, graph_target_entity_profiles,
+        retrieve_global_bundle, retrieve_local_bundle, retrieve_mixed_graph_bundle,
     },
     retrieve::{
         DocumentChunkRetrievalRequest, GraphEvidenceScope, graph_evidence_context_top_k,
@@ -132,20 +132,21 @@ struct StructuredRetrievalContext<'a> {
     user_question: &'a str,
     planning: &'a StructuredQueryPlanningStage,
     query_ir: Option<&'a crate::domains::query_ir::QueryIR>,
-    target_entity_profiles: &'a [super::super::graph_retrieval::GraphTargetEntityProfile],
     locked_target_document_ids: Option<&'a std::collections::BTreeSet<Uuid>>,
 }
 
 impl StructuredRetrievalContext<'_> {
     /// The graph lane request every graph-backed mode shares.
-    fn graph_request(&self) -> GraphRetrievalRequest<'_> {
+    fn graph_request<'b>(
+        &'b self,
+        prepared_relevance: &'b GraphQueryRelevance<'b>,
+    ) -> GraphRetrievalRequest<'b> {
         let planning = self.planning;
         GraphRetrievalRequest {
             state: self.state,
             library_id: self.library_id,
             plan: &planning.plan,
             query_ir: self.query_ir,
-            target_entity_profiles: self.target_entity_profiles,
             limit: planning.candidate_limit,
             question_embedding: planning
                 .hyde_embedding
@@ -153,6 +154,7 @@ impl StructuredRetrievalContext<'_> {
                 .unwrap_or(&planning.question_embedding),
             vector_search_context: planning.vector_search_context.as_ref(),
             graph_index: &planning.graph_index,
+            prepared_relevance,
         }
     }
 
@@ -160,6 +162,7 @@ impl StructuredRetrievalContext<'_> {
     /// document-chunk leg is still deferred.
     async fn retrieve_mode_bundle(
         &self,
+        prepared_relevance: &GraphQueryRelevance<'_>,
     ) -> anyhow::Result<(
         RetrievalBundle,
         bool,
@@ -193,7 +196,7 @@ impl StructuredRetrievalContext<'_> {
             RuntimeQueryMode::Local => {
                 let (bundle, reasons) = run_graph_lane(
                     GraphRetrievalLane::Local,
-                    self.graph_request(),
+                    self.graph_request(prepared_relevance),
                     graph_primary_degradations(planning.vector_readiness),
                 )
                 .await?;
@@ -202,7 +205,7 @@ impl StructuredRetrievalContext<'_> {
             RuntimeQueryMode::Global => {
                 let (bundle, reasons) = run_graph_lane(
                     GraphRetrievalLane::Global,
-                    self.graph_request(),
+                    self.graph_request(prepared_relevance),
                     graph_primary_degradations(planning.vector_readiness),
                 )
                 .await?;
@@ -223,15 +226,21 @@ impl StructuredRetrievalContext<'_> {
                 ))
             }
             RuntimeQueryMode::Hybrid => {
-                let (bundle, reasons) =
-                    run_graph_lane(GraphRetrievalLane::Local, self.graph_request(), Vec::new())
-                        .await?;
+                let (bundle, reasons) = run_graph_lane(
+                    GraphRetrievalLane::Local,
+                    self.graph_request(prepared_relevance),
+                    Vec::new(),
+                )
+                .await?;
                 Ok((bundle, true, reasons, RetrievalCandidateTrace::default()))
             }
             RuntimeQueryMode::Mix => {
-                let (bundle, reasons) =
-                    run_graph_lane(GraphRetrievalLane::Mixed, self.graph_request(), Vec::new())
-                        .await?;
+                let (bundle, reasons) = run_graph_lane(
+                    GraphRetrievalLane::Mixed,
+                    self.graph_request(prepared_relevance),
+                    Vec::new(),
+                )
+                .await?;
                 Ok((bundle, true, reasons, RetrievalCandidateTrace::default()))
             }
         }
@@ -283,51 +292,72 @@ pub(crate) async fn retrieve_structured_query(
         user_question,
         planning: &planning,
         query_ir,
-        target_entity_profiles: &target_entity_profiles,
         locked_target_document_ids,
     };
-    let (mut bundle, needs_document_chunks, mut degradations, mut candidate_trace) =
-        retrieval_context.retrieve_mode_bundle().await?;
-    log_bundle_retrieved(
-        library_id,
-        plan.planned_mode,
-        bundle_retrieval_started.elapsed().as_millis(),
-        bundle.chunks.len(),
-        bundle.entities.len(),
-        bundle.relationships.len(),
-    );
-
-    // Document-chunk retrieval (Hybrid/Mix) and graph-evidence hydration
-    // are independent reads off the same graph bundle; overlap them so
-    // the turn pays the slower of the two, not their sum. Output is
-    // identical: `merge_graph_evidence_chunks` runs only after both
-    // complete and consumes both result sets explicitly.
-    let graph_evidence_started = std::time::Instant::now();
-    let document_chunks_future = document_lane_future(&retrieval_context, needs_document_chunks);
-    let graph_evidence_future = async {
-        if planning.graph_store_unavailable {
-            return Err(super::super::graph_retrieval_error::GraphStoreUnavailable.into());
-        }
-        load_graph_evidence_chunks_for_bundle(
-            GraphEvidenceScope {
-                state,
-                library_id,
-                question,
-                entities: &bundle.entities,
-                relationships: &bundle.relationships,
-                plan,
-                query_ir,
-                target_entity_profiles: &target_entity_profiles,
-                graph_index,
-            },
-            document_index,
-            &document_filter_ids,
-            &plan.keywords,
-        )
-        .await
+    let promote_graph_evidence = query_ir.is_some_and(query_ir_promotes_graph_evidence);
+    // For Hybrid/Mix, the deferred document-chunk lane depends only on the shared
+    // planning inputs (never on the graph bundle). Overlap it across BOTH the
+    // graph bundle retrieval and graph-evidence hydration so wall-clock time is
+    // max(document_lane, graph_bundle + graph_evidence).
+    let run_deferred_document_lane =
+        matches!(plan.planned_mode, RuntimeQueryMode::Hybrid | RuntimeQueryMode::Mix);
+    let document_chunks_future =
+        document_lane_future(&retrieval_context, run_deferred_document_lane);
+    let graph_leg_future = async {
+        let prepared_relevance =
+            GraphQueryRelevance::new(plan, query_ir, &target_entity_profiles, graph_index);
+        let (bundle, needs_document_chunks, degradations, candidate_trace) =
+            retrieval_context.retrieve_mode_bundle(&prepared_relevance).await?;
+        debug_assert_eq!(needs_document_chunks, run_deferred_document_lane);
+        log_bundle_retrieved(
+            library_id,
+            plan.planned_mode,
+            bundle_retrieval_started.elapsed().as_millis(),
+            bundle.chunks.len(),
+            bundle.entities.len(),
+            bundle.relationships.len(),
+        );
+        let graph_evidence_started = std::time::Instant::now();
+        let graph_evidence_result = if planning.graph_store_unavailable {
+            Err(super::super::graph_retrieval_error::GraphStoreUnavailable.into())
+        } else {
+            load_graph_evidence_chunks_for_bundle(
+                GraphEvidenceScope {
+                    state,
+                    library_id,
+                    question,
+                    entities: &bundle.entities,
+                    relationships: &bundle.relationships,
+                    plan,
+                    query_ir,
+                    target_entity_profiles: &target_entity_profiles,
+                    graph_index,
+                    prepared_relevance: prepared_relevance.get().await,
+                    promote_graph_evidence,
+                },
+                document_index,
+                &document_filter_ids,
+                &plan.keywords,
+            )
+            .await
+        };
+        Ok::<_, anyhow::Error>((
+            bundle,
+            degradations,
+            candidate_trace,
+            graph_evidence_result,
+            graph_evidence_started.elapsed().as_millis(),
+        ))
     };
-    let (document_chunks, graph_evidence_result) =
-        tokio::join!(document_chunks_future, graph_evidence_future);
+    let (graph_leg_result, document_chunks) =
+        tokio::join!(graph_leg_future, document_chunks_future);
+    let (
+        mut bundle,
+        mut degradations,
+        mut candidate_trace,
+        graph_evidence_result,
+        graph_evidence_elapsed_ms,
+    ) = graph_leg_result?;
     let document_chunks = document_chunks?;
     if let Some(outcome) = document_chunks.as_ref() {
         candidate_trace = outcome.candidate_trace.clone();
@@ -338,11 +368,10 @@ pub(crate) async fn retrieve_structured_query(
         if let Some(graph_evidence) = graph_evidence {
             log_graph_evidence_loaded(
                 library_id,
-                graph_evidence_started.elapsed().as_millis(),
+                graph_evidence_elapsed_ms,
                 graph_evidence.chunks.len(),
                 bundle.chunks.len(),
             );
-            let promote_graph_evidence = query_ir.is_some_and(query_ir_promotes_graph_evidence);
             if !graph_evidence.chunks.is_empty() && promote_graph_evidence {
                 bundle.chunks = merge_graph_evidence_chunks(
                     std::mem::take(&mut bundle.chunks),

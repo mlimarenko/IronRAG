@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -239,7 +239,7 @@ describe('AppShell compact hierarchy', () => {
     renderShell()
     const search = screen.getByRole('button', { name: /Search or jump to/ })
     expect(search).toHaveAttribute('aria-keyshortcuts', 'Control+K Meta+K')
-    search.focus()
+    act(() => search.focus())
     await user.keyboard('{Control>}k{/Control}')
     expect(screen.getByRole('dialog', { name: 'Search' })).toBeInTheDocument()
     expect(search).toHaveAttribute('aria-expanded', 'true')

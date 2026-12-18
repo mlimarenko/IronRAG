@@ -318,13 +318,19 @@ extract_latest_semver_tag_from_file() {
     || true
 }
 
-# Hex secret, length in bytes (output is 2*n hex chars).
 rand_hex_bytes() {
-  local nbytes="${1:-24}"
+  local nbytes="${1:-24}" hex
   if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex "$nbytes"; return
+    hex="$(openssl rand -hex "$nbytes")" || return 1
+  else
+    # Bound the read, not the output: an early pipe close fails under pipefail.
+    hex="$(od -An -v -tx1 -N "$nbytes" /dev/urandom | tr -d '[:space:]')" || return 1
   fi
-  LC_ALL=C tr -dc 'a-f0-9' </dev/urandom | head -c "$((nbytes * 2))"
+  if [ "${#hex}" -ne "$((nbytes * 2))" ] || [[ "$hex" == *[!0-9a-f]* ]]; then
+    err "Failed to generate the requested number of random bytes."
+    return 1
+  fi
+  printf '%s\n' "$hex"
 }
 
 # Normalized standard-base64 encoding of exactly 32 random bytes. The value is
@@ -812,25 +818,62 @@ write_network_settings() {
   fi
 }
 
+compose_identity() {
+  "${compose[@]}" config --format json 2>/dev/null | python3 -c '
+import hashlib, json, re, sys
+try:
+    config = json.load(sys.stdin)
+    project = config["name"]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project):
+        raise ValueError("invalid project")
+    names = []
+    for key in ("postgres_data", "content_storage_data"):
+        volume = config["volumes"][key]
+        name = volume["name"]
+        if volume.get("external") or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+            raise ValueError("unverified volume")
+        names.append(name)
+    if sys.argv[1] == "1":
+        for service, target, source in (
+            ("postgres", "/var/lib/postgresql", "postgres_data"),
+            ("startup", "/var/lib/ironrag/content-storage", "content_storage_data"),
+            ("backend", "/var/lib/ironrag/content-storage", "content_storage_data"),
+            ("worker", "/var/lib/ironrag/content-storage", "content_storage_data"),
+        ):
+            mounts = [v for v in config["services"][service].get("volumes", []) if v.get("target") == target]
+            if len(mounts) != 1 or mounts[0].get("type") != "volume" or mounts[0].get("source") != source:
+                raise ValueError("unverified data mount")
+    digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    print(project, *names, digest)
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+' "$IRONRAG_NEW_ENV_SECRETS"
+}
+
+compose_inputs_unambiguous() {
+  local assignment_status=0
+  env_assignments find COMPOSE_FILE "$env_file" || assignment_status=$?
+  [ "$assignment_status" = 1 ] || return 1
+  [ -z "${COMPOSE_FILE:-}" ] && [ ! -f "$INSTALL_DIR/docker-compose.override.yml" ] \
+    && [ ! -f "$INSTALL_DIR/docker-compose.override.yaml" ] && [ ! -f "$INSTALL_DIR/compose.yaml" ] \
+    && [ ! -f "$INSTALL_DIR/compose.yml" ] && [ ! -f "$INSTALL_DIR/compose.override.yaml" ] \
+    && [ ! -f "$INSTALL_DIR/compose.override.yml" ]
+}
+
+live_env_unchanged() {
+  [ ! -L "$live_env_file" ] || return 1
+  if [ "$IRONRAG_NEW_ENV_SECRETS" = 1 ]; then
+    [ ! -e "$live_env_file" ]
+  else
+    cmp -s "$IRONRAG_INSTALL_STAGE/original" "$live_env_file"
+  fi
+}
+
 # Refuse a fresh password next to existing PGDATA. Only the two standard
 # volume names for this project may be reset, never a custom cutover volume.
-# A name match is trusted only for a genuinely unlabeled default-project
-# volume; any Compose labels that do not match this project are refused.
+# A name match without matching Compose labels is not proof of ownership.
 stale_data_volumes() {
-  local dir="$1" file="$2" compose_project logical expected matches vol pg_volume by_name labels
-  compose_project="${COMPOSE_PROJECT_NAME:-$(env_literal COMPOSE_PROJECT_NAME "$file")}"
-  if [ -z "$compose_project" ]; then
-    compose_project="$(basename "$dir" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[-_]*//')"
-  fi
-  if ! [[ "$compose_project" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
-    err "Cannot identify the Compose project. Set COMPOSE_PROJECT_NAME."
-    return 2
-  fi
-  pg_volume="${IRONRAG_POSTGRES_VOLUME_NAME:-$(env_literal IRONRAG_POSTGRES_VOLUME_NAME "$file")}"
-  if [ -n "$pg_volume" ] && [ "$pg_volume" != "${compose_project}_postgres_data" ]; then
-    err "Restore the matching .env before using a custom PostgreSQL volume."
-    return 1
-  fi
+  local compose_project="$1" logical expected matches vol by_name
   for logical in postgres_data content_storage_data; do
     expected="${compose_project}_${logical}"
     matches="$(docker volume ls --filter "label=com.docker.compose.project=${compose_project}" \
@@ -844,19 +887,8 @@ stale_data_volumes() {
     if [ -z "$matches" ]; then
       by_name="$(docker volume ls --filter "name=^${expected}$" --format '{{.Name}}')" || return 1
       if [ -n "$by_name" ]; then
-        labels="$(docker volume inspect --format '{{json .Labels}}' "$by_name")" || return 1
-        case "$labels" in
-          null|'{}') ;;
-          *)
-            err "Cannot verify the Compose labels for ${by_name}. Restore the original .env instead of resetting it."
-            return 1
-            ;;
-        esac
-        if [ "$compose_project" != "ironrag" ]; then
-          err "Volume ${by_name} has no Compose labels for project ${compose_project}. Restore the original .env instead of resetting it."
-          return 1
-        fi
-        matches="$by_name"
+        err "Cannot verify the Compose labels for ${by_name}. Restore the original .env instead of resetting it."
+        return 1
       fi
     fi
     if [ "$matches" = "$expected" ]; then
@@ -871,13 +903,12 @@ stale_data_volumes() {
 # when startup restarts, so the installer owns the wait loop and reports the
 # actual startup failure instead of leaving `ironrag-startup-1 Waiting`.
 wait_for_startup_authority() {
-  local install_dir="$1"
   local wait_seconds="${IRONRAG_STARTUP_WAIT_SECS:-300}"
   local deadline=$(( $(date +%s) + wait_seconds ))
   local startup_id
 
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    startup_id="$(cd "$install_dir" && docker compose ps -a -q startup 2>/dev/null || true)"
+    startup_id="$("${compose[@]}" ps -a -q startup 2>/dev/null || true)"
     if [ -z "$startup_id" ]; then
       sleep 2
       continue
@@ -907,19 +938,19 @@ ${startup_logs}
 
 Stack is stopped now to avoid a silent restart loop.
 STARTUP_ERR
-      (cd "$install_dir" && docker compose stop startup backend worker frontend >/dev/null 2>&1 || true)
+      "${compose[@]}" stop startup backend worker frontend >/dev/null 2>&1 || true
       return 1
     fi
 
     sleep 3
   done
 
-  startup_id="$(cd "$install_dir" && docker compose ps -a -q startup 2>/dev/null || true)"
+  startup_id="$("${compose[@]}" ps -a -q startup 2>/dev/null || true)"
   if [ -n "$startup_id" ]; then
     docker logs "$startup_id" --tail 200 >&2 || true
   fi
   err "ironrag-startup-1 did not finish within ${wait_seconds}s."
-  (cd "$install_dir" && docker compose stop startup backend worker frontend >/dev/null 2>&1 || true)
+  "${compose[@]}" stop startup backend worker frontend >/dev/null 2>&1 || true
   return 1
 }
 
@@ -1313,26 +1344,37 @@ run_main() {
   if [ "${IRONRAG_INSTALL_SKIP_DEPLOY:-0}" = "1" ] && [ "${IRONRAG_RESET_VOLUMES:-0}" = "1" ]; then
     warn "Skipping the volume reset: IRONRAG_INSTALL_SKIP_DEPLOY=1 never removes Docker volumes."
   fi
-  local stale_volumes="" confirm_default=y
+  local stale_volumes="" confirm_default=y compose_identity compose_project current_identity
   local compose=(docker compose --project-directory "$INSTALL_DIR" --env-file "$env_file" -f "$artifacts/docker-compose.yml")
+  # COMPOSE_FILE in .env would select a different project for ordinary Compose
+  # commands even though this installer explicitly selects a single file.
+  local compose_file_status=0
+  env_assignments find COMPOSE_FILE "$env_file" || compose_file_status=$?
+  if [ "$compose_file_status" != 1 ] || [ -n "${COMPOSE_FILE:-}" ]; then
+    err "Remove COMPOSE_FILE from .env and the environment and resolve the intended Compose project before installing."
+    exit 1
+  fi
   if [ "${IRONRAG_INSTALL_SKIP_DEPLOY:-0}" != 1 ]; then
-    if ! "${compose[@]}" config --quiet 2>/dev/null; then
+    if ! compose_inputs_unambiguous; then
+      err "Cannot install with additional Compose files. Restore the original .env and use one Compose file."
+      exit 1
+    fi
+    require_command python3
+    if ! compose_identity="$(compose_identity)"; then
       err "Invalid Compose configuration. Check docker-compose.yml and .env before deploying."
       exit 2
     fi
+    compose_project="${compose_identity%% *}"
     if [ "$IRONRAG_NEW_ENV_SECRETS" = 1 ]; then
-      stale_volumes="$(stale_data_volumes "$INSTALL_DIR" "$env_file")"
+      if [ "$(printf '%s\n' "$compose_identity" | cut -d' ' -f2-3)" != "${compose_project}_postgres_data ${compose_project}_content_storage_data" ]; then
+        err "Cannot reset or create .env with nonstandard data volumes. Restore the original .env."
+        exit 1
+      fi
+      stale_volumes="$(stale_data_volumes "$compose_project")"
       if [ -n "$stale_volumes" ]; then
         if [ "${IRONRAG_RESET_VOLUMES:-0}" != 1 ]; then
           err ".env is missing but stale Docker volumes survive: ${stale_volumes//$'\n'/ }"
           err "Restore the original .env. Only use --reset-volumes to discard the data and start over."
-          exit 1
-        fi
-        if [ -n "${COMPOSE_FILE:-}" ] || [ -f "$INSTALL_DIR/docker-compose.override.yml" ] \
-          || [ -f "$INSTALL_DIR/docker-compose.override.yaml" ] || [ -f "$INSTALL_DIR/compose.yaml" ] \
-          || [ -f "$INSTALL_DIR/compose.yml" ] || [ -f "$INSTALL_DIR/compose.override.yaml" ] \
-          || [ -f "$INSTALL_DIR/compose.override.yml" ]; then
-          err "Cannot reset volumes with custom Compose files. Restore the original .env."
           exit 1
         fi
         warn "Applying this configuration will permanently delete: ${stale_volumes//$'\n'/ }"
@@ -1366,17 +1408,21 @@ run_main() {
   if [ "${IRONRAG_INSTALL_SKIP_DEPLOY:-0}" != 1 ]; then
     info "Pulling images…"
     "${compose[@]}" pull
+    current_identity="$(compose_identity)" || exit 1
+    if [ "$current_identity" != "$compose_identity" ]; then
+      err "Compose configuration changed during installation. Run the installer again."
+      exit 1
+    fi
     if [ "$IRONRAG_NEW_ENV_SECRETS" = 1 ]; then
       local current_volumes
-      current_volumes="$(stale_data_volumes "$INSTALL_DIR" "$env_file")"
+      current_volumes="$(stale_data_volumes "$compose_project")"
       if [ "$current_volumes" != "$stale_volumes" ]; then
         err "Data volumes changed during installation. Check the project and run the installer again."
         exit 1
       fi
     fi
   fi
-  if [ -L "$live_env_file" ] || { [ "$IRONRAG_NEW_ENV_SECRETS" = 1 ] && [ -e "$live_env_file" ]; } \
-    || { [ "$IRONRAG_NEW_ENV_SECRETS" = 0 ] && ! cmp -s "$IRONRAG_INSTALL_STAGE/original" "$live_env_file"; }; then
+  if ! live_env_unchanged; then
     err ".env changed during installation. Review the current file and run the installer again."
     exit 1
   fi
@@ -1394,6 +1440,17 @@ run_main() {
     if [ "$artifacts" = "$IRONRAG_INSTALL_STAGE" ]; then
       mv -f -- "$artifacts/docker-compose.yml" "$artifacts/.env.example" "$INSTALL_DIR/" || exit 10
     fi
+    if [ "${IRONRAG_INSTALL_SKIP_DEPLOY:-0}" != 1 ]; then
+      compose=(docker compose --project-directory "$INSTALL_DIR" --env-file "$env_file" -f "$INSTALL_DIR/docker-compose.yml")
+      compose_inputs_unambiguous || exit 13
+      current_identity="$(compose_identity)" || exit 13
+      [ "$current_identity" = "$compose_identity" ] || exit 13
+      if [ "$IRONRAG_NEW_ENV_SECRETS" = 1 ]; then
+        current_volumes="$(stale_data_volumes "$compose_project")" || exit 13
+        [ "$current_volumes" = "$stale_volumes" ] || exit 13
+      fi
+    fi
+    live_env_unchanged || exit 13
     if [ -n "$stale_volumes" ]; then
       docker volume rm "${reset_volumes[@]}" >/dev/null || exit 11
     fi
@@ -1402,6 +1459,8 @@ run_main() {
   if [ "$apply_rc" -ne 0 ]; then
     if [ "$apply_rc" = 10 ]; then
       err "Could not install docker-compose.yml and .env.example; no volumes were changed."
+    elif [ "$apply_rc" = 13 ]; then
+      err "Compose inputs changed before apply; no volumes or .env were changed."
     elif [ -n "$stale_volumes" ]; then
       local kept_env="$IRONRAG_INSTALL_STAGE/.env"
       IRONRAG_INSTALL_STAGE=""
@@ -1414,6 +1473,7 @@ run_main() {
   fi
   cleanup_env_stage
   env_file="$live_env_file"
+  compose=(docker compose --project-directory "$INSTALL_DIR" --env-file "$env_file" -f "$INSTALL_DIR/docker-compose.yml")
   install_env_cleanup_traps
   if [ "$apply_interrupted" = 1 ]; then
     if [ -n "$stale_volumes" ]; then
@@ -1434,23 +1494,19 @@ run_main() {
 
   say ""
   info "Starting PostgreSQL, Redis and the migrator…"
-  (
-    cd "$INSTALL_DIR"
-    docker compose up -d postgres redis startup
-  )
+  "${compose[@]}" up -d postgres redis startup
 
-  if ! wait_for_startup_authority "$INSTALL_DIR"; then
+  if ! wait_for_startup_authority; then
     exit 1
   fi
 
   info "Starting application services…"
   (
-    cd "$INSTALL_DIR"
-    docker compose up -d backend worker frontend
+    "${compose[@]}" up -d backend worker frontend
     # Nginx resolves the backend upstream at startup. If Compose recreated the
     # backend container but left the frontend untouched, /v1 proxying can keep a
     # stale Docker DNS target until nginx restarts.
-    docker compose restart frontend >/dev/null
+    "${compose[@]}" restart frontend >/dev/null
   )
 
   say ""

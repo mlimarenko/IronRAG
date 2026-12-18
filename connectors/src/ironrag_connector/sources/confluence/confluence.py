@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 
 from ironrag_connector.download_policy import DownloadPolicyError, fetch_within_origin
-from ironrag_connector.http_retry import RequestThrottle, retry_delay
+from ironrag_connector.http_retry import RequestThrottle
 from ironrag_connector.observability import get_logger
 
 from .config import ConfluenceSettings
@@ -76,29 +76,26 @@ class ConfluenceClient:
                     ),
                 )
 
-            if (
-                response.status_code in RETRYABLE_STATUS
-                and attempt < self._settings.confluence_retry_max
-            ):
-                delay = retry_delay(
-                    response.headers,
-                    attempt,
-                    backoff_seconds=self._settings.confluence_retry_backoff_seconds,
-                    max_sleep_seconds=self._settings.confluence_retry_max_sleep_seconds,
-                )
-                if response.status_code == 429:
-                    self._throttle.penalize(delay)
-                log.warning(
-                    "confluence.retry",
-                    status=response.status_code,
-                    attempt=attempt,
-                    delay_seconds=delay,
-                    path=path,
-                )
-                await asyncio.sleep(delay)
-                attempt += 1
-                continue
-            return response
+            if response.status_code not in RETRYABLE_STATUS:
+                return response
+            delay = self._throttle.retry_after_response(
+                response,
+                attempt,
+                retry_max=self._settings.confluence_retry_max,
+                backoff_seconds=self._settings.confluence_retry_backoff_seconds,
+                max_sleep_seconds=self._settings.confluence_retry_max_sleep_seconds,
+            )
+            if delay is None:
+                return response
+            log.warning(
+                "confluence.retry",
+                status=response.status_code,
+                attempt=attempt,
+                delay_seconds=delay,
+                path=path,
+            )
+            await asyncio.sleep(delay)
+            attempt += 1
 
     async def list_pages(self) -> AsyncIterator[dict[str, Any]]:
         async for item in self._search(

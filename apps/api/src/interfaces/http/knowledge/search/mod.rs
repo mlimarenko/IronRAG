@@ -10,9 +10,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{
-    KnowledgeDocumentProvenanceSummary, KnowledgeGraphEvidenceSummary,
-    KnowledgeTechnicalFactProvenanceSummary, load_chunks_by_ids, summarize_graph_evidence,
-    summarize_typed_technical_facts,
+    BENCHMARK_REFUSED, KNOWLEDGE_READ_REQUIRED, KnowledgeDocumentProvenanceSummary,
+    KnowledgeGraphEvidenceSummary, KnowledgeTechnicalFactProvenanceSummary, load_chunks_by_ids,
+    summarize_graph_evidence, summarize_typed_technical_facts,
 };
 use crate::{
     app::state::AppState,
@@ -479,8 +479,10 @@ struct DocumentIdentifierRankSignals {
     responses(
         (status = 200, description = "Hybrid lexical + vector search results for the library", body = KnowledgeDocumentSearchResponse),
         (status = 400, description = "text must not be empty"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library not found"),
+        (status = 409, description = "Search sources changed or the search index is not ready"),
     ),
 )]
 pub async fn search_library(

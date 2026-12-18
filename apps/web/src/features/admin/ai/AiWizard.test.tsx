@@ -91,7 +91,7 @@ const model: AdminModelOption = {
   },
 }
 
-function renderWizard(models: AdminModelOption[] = [model]) {
+function renderWizard(models: AdminModelOption[] = [model], providers: AIProvider[] = [provider]) {
   return render(
     <AiWizard
       onOpenChange={vi.fn()}
@@ -100,7 +100,7 @@ function renderWizard(models: AdminModelOption[] = [model]) {
       scopeContext={{}}
       data={{
         availableAccounts: [account],
-        providers: [provider],
+        providers,
         models,
         isLoading: false,
         error: null,
@@ -241,5 +241,23 @@ describe('AiWizard', () => {
     expect(baseUrlField).toHaveAccessibleDescription(
       'This endpoint is fixed by the provider catalog.',
     )
+  })
+
+  it('offers active and preview providers while excluding deprecated and disabled ones', async () => {
+    renderWizard([model], [
+      provider,
+      { ...provider, id: 'provider-preview', displayName: 'Preview One', lifecycleState: 'preview' },
+      { ...provider, id: 'provider-deprecated', displayName: 'Old One', lifecycleState: 'deprecated' },
+      { ...provider, id: 'provider-disabled', displayName: 'Off One', lifecycleState: 'disabled' },
+    ])
+    const user = await advanceToAccountStep()
+
+    await user.click(screen.getByRole('button', { name: 'Create new account' }))
+    await user.click(screen.getByRole('combobox', { name: 'Provider' }))
+
+    expect(screen.getByRole('option', { name: 'Provider One' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Preview One (Preview)' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /Old One/ })).toBeNull()
+    expect(screen.queryByRole('option', { name: /Off One/ })).toBeNull()
   })
 })

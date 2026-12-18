@@ -31,8 +31,8 @@ use crate::{
 use super::{
     ContentService, PrefetchedDocumentSummaryData, ReconcileFailedIngestMutationCommand,
     map_document_pipeline_job, map_document_row, map_knowledge_document_row,
-    map_knowledge_revision_readiness, map_knowledge_revision_row, map_mutation_row,
-    map_structured_revision_row, map_web_page_provenance_row, segment_excerpt,
+    map_knowledge_revision_readiness, map_mutation_row, map_structured_revision_row,
+    map_web_page_provenance_row, segment_excerpt,
 };
 
 mod deletion;

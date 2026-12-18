@@ -2,33 +2,19 @@ use super::*;
 
 #[test]
 fn build_preflight_answer_chunks_prioritizes_technical_literal_candidates() {
-    let document_id = Uuid::now_v7();
+    let (evidence, endpoint_chunk) = single_endpoint_fixture();
     let noisy_chunk = RuntimeMatchedChunk {
         chunk_id: Uuid::now_v7(),
-        revision_id: Uuid::now_v7(),
+        revision_id: endpoint_chunk.revision_id,
         chunk_index: 0,
         chunk_kind: None,
-        document_id,
-        document_label: "checkout_runtime_contract.md".to_string(),
+        document_id: endpoint_chunk.document_id,
+        document_label: endpoint_chunk.document_label.clone(),
         excerpt: "The checkout server exposes runtime metadata.".to_string(),
         score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
         score: Some(0.55),
         source_text: "Checkout runtime contract overview without the exact endpoint literal."
             .to_string(),
-    };
-    let endpoint_chunk = RuntimeMatchedChunk {
-        chunk_id: Uuid::now_v7(),
-        revision_id: Uuid::now_v7(),
-        chunk_index: 0,
-        chunk_kind: None,
-        document_id,
-        document_label: "checkout_runtime_contract.md".to_string(),
-        excerpt: "GET /system/info returns checkout server information.".to_string(),
-        score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-        score: Some(0.99),
-        source_text: repair_technical_layout_noise(
-            "http://demo.local:8080/checkout-api/rest/system/info\nGET\n/system/info",
-        ),
     };
 
     let query_ir = query_ir_with_act_scope_literals_and_target_types(
@@ -44,13 +30,13 @@ fn build_preflight_answer_chunks_prioritizes_technical_literal_candidates() {
         std::slice::from_ref(&noisy_chunk),
         std::slice::from_ref(&endpoint_chunk),
     );
-    let revision_id = Uuid::now_v7();
+    assert_eq!(merged.first().map(|chunk| chunk.chunk_id), Some(endpoint_chunk.chunk_id));
     let answer = build_evidence_preflight_answer(
         "Which endpoint returns the current checkout server info?",
         &query_ir,
         &QueryIntentProfile { exact_literal_technical: true, ..QueryIntentProfile::default() },
         None,
-        &single_endpoint_answer_evidence(document_id, revision_id),
+        &evidence,
         &merged,
     )
     .expect("single endpoint preflight answer from merged candidates");

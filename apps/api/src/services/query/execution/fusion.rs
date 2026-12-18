@@ -42,6 +42,7 @@ pub(crate) const fn score_kind_priority(kind: RuntimeChunkScoreKind) -> u8 {
         RuntimeChunkScoreKind::EntityBio
         | RuntimeChunkScoreKind::GraphEvidence
         | RuntimeChunkScoreKind::SourceContext
+        | RuntimeChunkScoreKind::OrderedSourceSlice
         | RuntimeChunkScoreKind::FocusedDocument => 1,
         RuntimeChunkScoreKind::QueryIrFocus => 2,
         RuntimeChunkScoreKind::DocumentIdentity | RuntimeChunkScoreKind::LatestVersion => 3,

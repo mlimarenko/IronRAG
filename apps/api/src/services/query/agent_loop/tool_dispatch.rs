@@ -1,4 +1,8 @@
 use super::*;
+use crate::integrations::llm::ToolImage;
+use crate::interfaces::http::mcp::tools::document_image::{
+    HARD_MAX_IMAGE_BYTES, VIEW_DOCUMENT_IMAGE_TOOL_NAME,
+};
 use crate::interfaces::http::mcp::tools::source_evidence::{
     admitted_search_document_references, admitted_source_texts,
 };
@@ -8,16 +12,81 @@ pub(super) struct ToolExecutionOutcome {
     pub(super) arguments_json: Option<String>,
     pub(super) requested_arguments_json: Option<String>,
     pub(super) message_content: String,
+    pub(super) image: Option<ToolImage>,
     pub(super) result_text: Option<String>,
     pub(super) result_json: Option<Value>,
     pub(super) source_texts: Vec<String>,
     pub(super) document_references: Vec<AssistantGroundingDocumentReference>,
+    pub(super) has_protected_documents: bool,
     pub(super) word_count: Option<Box<crate::mcp_types::McpWordCountResponse>>,
     pub(super) is_error: bool,
     pub(super) is_replay: bool,
     pub(super) duration_ms: u64,
-    pub(super) child_query_execution_ids: Vec<Uuid>,
-    pub(super) child_runtime_execution_ids: Vec<Uuid>,
+    pub(super) child: Option<QueryProviderExecutionContext>,
+    pub(super) billing_execution: Option<crate::domains::billing::BillingExecutionRef>,
+}
+
+/// All earlier tool images are still present in the same live model transcript.
+pub(super) struct ImageBudget {
+    bytes_left: usize,
+    images_left: usize,
+    pixels_left: u64,
+}
+
+impl ImageBudget {
+    pub(super) fn for_messages(messages: &[ChatMessage]) -> Self {
+        let mut budget = Self {
+            bytes_left: HARD_MAX_IMAGE_BYTES,
+            pixels_left: crate::integrations::extraction_protocol::MAX_PIXELS,
+            images_left:
+                crate::services::query::execution::semantic_verification::MAX_SOURCE_ENTRIES,
+        };
+        for image in messages.iter().filter_map(|message| message.tool_image.as_ref()) {
+            budget.bytes_left = budget.bytes_left.saturating_sub(image.byte_len());
+            budget.pixels_left = budget.pixels_left.saturating_sub(image.pixels);
+            budget.images_left = budget.images_left.saturating_sub(1);
+        }
+        budget
+    }
+
+    pub(super) fn admit(&mut self, outcome: &mut ToolExecutionOutcome) {
+        let Some(image) = &outcome.image else { return };
+        if !outcome.has_protected_documents || outcome.is_error {
+            *outcome = tool_execution_error("document binding failed");
+            return;
+        }
+        if self.images_left == 0
+            || image.byte_len() > self.bytes_left
+            || image.pixels > self.pixels_left
+        {
+            *outcome =
+                tool_execution_error("Image omitted: this turn's image budget is exhausted.");
+            return;
+        }
+        self.bytes_left -= image.byte_len();
+        self.pixels_left -= image.pixels;
+        self.images_left -= 1;
+    }
+}
+
+#[test]
+fn image_budget_charges_each_dimension_inclusively_across_calls() {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 3).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let image =
+        ToolImage::new((Uuid::now_v7(), Uuid::now_v7()), "image/png", bytes.into_inner()).unwrap();
+    let mut outcome = synthetic_success_outcome();
+    outcome.has_protected_documents = true;
+    outcome.image = Some(image.clone());
+    for (bytes_left, pixels_left) in [(image.byte_len(), 12), (image.byte_len() * 2, 6)] {
+        let mut budget = ImageBudget { bytes_left, images_left: 2, pixels_left };
+        let mut first = outcome.clone();
+        budget.admit(&mut first);
+        assert!(!first.is_error && first.image.is_some());
+        let mut next = outcome.clone();
+        budget.admit(&mut next);
+        assert!(next.is_error && next.image.is_none());
+    }
 }
 
 /// Per-iteration dispatch inputs for [`execute_tool_calls`]: the model's tool
@@ -28,6 +97,7 @@ pub(super) struct AgentToolDispatch<'a> {
     pub(super) max_parallel_actions: usize,
     pub(super) deadline_started: Instant,
     pub(super) allowed_tool_names: &'a BTreeSet<String>,
+    pub(super) image_budget: ImageBudget,
 }
 
 pub(super) async fn execute_tool_calls(
@@ -41,6 +111,7 @@ pub(super) async fn execute_tool_calls(
         max_parallel_actions,
         deadline_started,
         allowed_tool_names,
+        mut image_budget,
     } = dispatch;
     let mut outcomes: Vec<Option<ToolExecutionOutcome>> = vec![None; tool_calls.len()];
     let pending_calls = prepare_agent_tool_calls(
@@ -56,62 +127,78 @@ pub(super) async fn execute_tool_calls(
         &mut outcomes,
     );
 
-    let pending_results = stream::iter(pending_calls)
-        .map(|pending| {
-            let input = input.clone();
-            async move {
-                let started_at = Instant::now();
-                emit_activity(
-                    &input.activity_tx,
-                    AgentLoopActivityEvent::ToolCallStarted {
+    let has_images =
+        pending_calls.iter().any(|pending| pending.call.name == VIEW_DOCUMENT_IMAGE_TOOL_NAME);
+    let pending = stream::iter(pending_calls).map(|pending| {
+        let input = input.clone();
+        async move {
+            let started_at = Instant::now();
+            emit_activity(
+                &input.activity_tx,
+                AgentLoopActivityEvent::ToolCallStarted {
+                    iteration,
+                    tool_name: pending.call.name.clone(),
+                },
+            );
+            let outcome = match deadline_remaining(deadline_started, input.deadline) {
+                Some(remaining) => {
+                    // Bound the per-tool-call wait by the smaller of the
+                    // remaining turn deadline and the configured per-tool-call
+                    // max, so one hung tool future can never run past every
+                    // budget. On timeout produce a structured error outcome;
+                    // the error path clears the dedup fingerprint so a retry
+                    // of the same call is not suppressed.
+                    let per_call_wait = per_tool_call_wait_for_tool(&pending.call.name, remaining);
+                    let invocation = UiToolInvocation::new(input.execution_context);
+                    Box::pin(run_tool_call_within_budget(
+                        &invocation,
+                        execute_one_tool_call(
+                            &input,
+                            &pending.call,
+                            allowed_tool_names,
+                            &invocation,
+                        ),
+                        per_call_wait,
+                        &pending.call.name,
                         iteration,
-                        tool_name: pending.call.name.clone(),
-                    },
-                );
-                let mut outcome = match deadline_remaining(deadline_started, input.deadline) {
-                    Some(remaining) => {
-                        // Bound the per-tool-call wait by the smaller of the
-                        // remaining turn deadline and the configured per-tool-call
-                        // max, so one hung tool future can never run past every
-                        // budget. On timeout produce a structured error outcome;
-                        // the error path clears the dedup fingerprint so a retry
-                        // of the same call is not suppressed.
-                        let per_call_wait =
-                            per_tool_call_wait_for_tool(&pending.call.name, remaining);
-                        Box::pin(run_tool_call_within_budget(
-                            execute_one_tool_call(&input, &pending.call, allowed_tool_names),
-                            per_call_wait,
-                            &pending.call.name,
-                            iteration,
-                        ))
-                        .await
-                    }
-                    None => tool_execution_error(format!(
-                        "tool '{}' was not started because the assistant turn deadline expired",
-                        pending.call.name
-                    )),
-                };
-                let elapsed_ms = started_at.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-                outcome.duration_ms = elapsed_ms;
-                emit_activity(
-                    &input.activity_tx,
-                    AgentLoopActivityEvent::ToolCallFinished {
-                        iteration,
-                        tool_name: pending.call.name.clone(),
-                        elapsed_ms,
-                        is_error: outcome.is_error,
-                        child_execution_id: outcome.child_query_execution_ids.first().copied(),
-                    },
-                );
-                let raw_args_key = raw_tool_call_argument_key(&pending.call.arguments_json);
-                (pending.index, pending.fingerprint, raw_args_key, outcome)
-            }
-        })
-        .buffer_unordered(max_parallel_actions)
-        .collect::<Vec<_>>()
-        .await;
-
-    for (pending_index, fingerprint, raw_args_key, outcome) in pending_results {
+                    ))
+                    .await
+                }
+                None => tool_execution_error(format!(
+                    "tool '{}' was not started because the assistant turn deadline expired",
+                    pending.call.name
+                )),
+            };
+            let elapsed_ms = started_at.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+            let raw_args_key = raw_tool_call_argument_key(&pending.call.arguments_json);
+            (pending.index, pending.fingerprint, raw_args_key, outcome, elapsed_ms)
+        }
+    });
+    // Charge images in call order, discarding over-budget bytes before caching
+    // or accumulating the rest of the batch.
+    let mut pending_results = if has_images {
+        pending.buffered(max_parallel_actions).left_stream()
+    } else {
+        pending.buffer_unordered(max_parallel_actions).right_stream()
+    };
+    while let Some((pending_index, fingerprint, raw_args_key, mut outcome, elapsed_ms)) =
+        pending_results.next().await
+    {
+        image_budget.admit(&mut outcome);
+        outcome.duration_ms = elapsed_ms;
+        emit_activity(
+            &input.activity_tx,
+            AgentLoopActivityEvent::ToolCallFinished {
+                iteration,
+                tool_name: tool_calls[pending_index].name.clone(),
+                elapsed_ms,
+                is_error: outcome.is_error,
+                child_execution_id: outcome
+                    .child
+                    .filter(|_| !outcome.is_error)
+                    .map(|child| child.query_execution_id),
+            },
+        );
         if let Some(fingerprint) = fingerprint {
             record_effective_tool_payload_outcome(
                 seen_effective_payloads,
@@ -121,6 +208,26 @@ pub(super) async fn execute_tool_calls(
             );
         }
         outcomes[pending_index] = Some(outcome);
+    }
+
+    // A cached result was bound at acquisition, but its grants can change between calls.
+    for outcome in &mut outcomes {
+        let Some(cached) = outcome.as_ref().filter(|value| value.is_replay) else {
+            continue;
+        };
+        if cached.has_protected_documents
+            && crate::interfaces::http::authorization::ensure_live_query_admitted_search_visible(
+                input.auth,
+                input.state,
+                input.execution_context.query_execution_id,
+                input.execution_context.workspace_id,
+                input.library_id,
+            )
+            .await
+            .is_err()
+        {
+            *outcome = Some(tool_execution_error("document binding failed"));
+        }
     }
 
     outcomes
@@ -133,24 +240,10 @@ pub(super) async fn execute_tool_calls(
         .collect()
 }
 
-/// Replay payload cached for a successfully completed tool call so a later
-/// effective-duplicate of the same call replays the real data instead of
-/// dead-ending the agent with a refusal message.
-#[derive(Debug, Clone)]
-pub(super) struct CompletedToolPayload {
-    pub(super) message_content: String,
-    pub(super) result_text: Option<String>,
-    pub(super) result_json: Option<Value>,
-    pub(super) source_texts: Vec<String>,
-    pub(super) document_references: Vec<AssistantGroundingDocumentReference>,
-    pub(super) word_count: Option<Box<crate::mcp_types::McpWordCountResponse>>,
-    pub(super) child_query_execution_ids: Vec<Uuid>,
-}
-
 #[derive(Debug, Clone)]
 pub(super) enum EffectiveToolPayloadState {
     InFlight,
-    Completed(Box<CompletedToolPayload>),
+    Completed(Box<ToolExecutionOutcome>),
 }
 
 /// One entry in the cross-iteration dedup map keyed by the *effective*
@@ -172,7 +265,7 @@ pub(super) enum PreparedToolCallDisposition {
     /// Suppress as a genuine same-raw in-flight duplicate.
     SuppressDuplicate,
     /// Replay a prior successful call's cached result instead of executing.
-    Replay(Box<CompletedToolPayload>),
+    Replay(Box<ToolExecutionOutcome>),
 }
 
 #[derive(Debug, Clone)]
@@ -211,7 +304,7 @@ pub(super) fn prepare_agent_tool_calls(
                         return None;
                     }
                     PreparedToolCallDisposition::Replay(payload) => {
-                        outcomes[pending_index] = Some(replayed_tool_execution_outcome(*payload));
+                        outcomes[pending_index] = Some(*payload);
                         return None;
                     }
                     PreparedToolCallDisposition::Execute => {
@@ -277,14 +370,15 @@ pub(super) fn record_effective_tool_payload_outcome(
         fingerprint,
         EffectiveToolPayloadEntry {
             raw_args_key,
-            state: EffectiveToolPayloadState::Completed(Box::new(CompletedToolPayload {
-                message_content: outcome.message_content.clone(),
-                result_text: outcome.result_text.clone(),
-                result_json: outcome.result_json.clone(),
-                source_texts: outcome.source_texts.clone(),
-                document_references: outcome.document_references.clone(),
-                word_count: outcome.word_count.clone(),
-                child_query_execution_ids: outcome.child_query_execution_ids.clone(),
+            state: EffectiveToolPayloadState::Completed(Box::new(ToolExecutionOutcome {
+                arguments_json: None,
+                requested_arguments_json: None,
+                // The original image stays attached to its first call in this turn.
+                image: None,
+                is_replay: true,
+                duration_ms: 0,
+                billing_execution: None,
+                ..outcome.clone()
             })),
         },
     );
@@ -299,30 +393,6 @@ pub(super) fn raw_tool_call_argument_key(arguments_json: &str) -> String {
         Ok(value) => serde_json::to_string(&normalized_json_value(&value))
             .unwrap_or_else(|_| arguments_json.to_string()),
         Err(_) => arguments_json.to_string(),
-    }
-}
-
-/// Rebuild a successful tool-execution outcome from a cached replay payload so a
-/// later effective-duplicate call receives the same data the original produced
-/// instead of a refusal. Keep the child identity for evidence admission, but
-/// do not create a second runtime trace for the child.
-pub(super) fn replayed_tool_execution_outcome(
-    payload: CompletedToolPayload,
-) -> ToolExecutionOutcome {
-    ToolExecutionOutcome {
-        arguments_json: None,
-        requested_arguments_json: None,
-        message_content: payload.message_content,
-        result_text: payload.result_text,
-        result_json: payload.result_json,
-        source_texts: payload.source_texts,
-        document_references: payload.document_references,
-        word_count: payload.word_count,
-        is_error: false,
-        is_replay: true,
-        duration_ms: 0,
-        child_query_execution_ids: payload.child_query_execution_ids,
-        child_runtime_execution_ids: Vec::new(),
     }
 }
 
@@ -347,6 +417,7 @@ pub(super) async fn execute_one_tool_call(
     input: &McpToolAgentTurnInput<'_>,
     call: &ChatToolCall,
     allowed_tool_names: &BTreeSet<String>,
+    invocation: &UiToolInvocation,
 ) -> ToolExecutionOutcome {
     if let Err(message) = validate_ui_agent_tool_allowed(&call.name, allowed_tool_names) {
         return tool_execution_error(message);
@@ -381,29 +452,74 @@ pub(super) async fn execute_one_tool_call(
         state: input.state,
         request_id: input.request_id,
         surface_kind: RuntimeSurfaceKind::Ui,
-        ui_query_parent: Some(input.execution_context),
+        ui: Some(invocation),
         // The agent loop runs inside a UI turn, not on an MCP session, so no
         // session-derived caller identity exists to publish.
         mcp: None,
     };
-    let Some(result) = Box::pin(tools::call_named_tool(&call.name, context, &arguments)).await
+    let Some(output) = Box::pin(tools::call_named_tool(&call.name, context, &arguments)).await
     else {
         return tool_execution_error(format!("unsupported MCP answer tool '{}'", call.name));
     };
-    let result = result.result;
+    let candidates = output
+        .exact_chunk_windows
+        .into_iter()
+        .filter(|(window, _)| {
+            window.workspace_id == input.execution_context.workspace_id
+                && window.library_id == input.library_id
+        })
+        .collect::<Vec<_>>();
+    let result = output.result;
 
-    let result_text = tool_result_preview(&result.content);
-    let child_query_execution_ids =
-        extract_child_query_execution_ids(&call.name, &result.structured_content);
-    let child_runtime_execution_ids =
-        extract_child_runtime_execution_ids(&call.name, &result.structured_content);
-    let projection = source_tool_result_for_model(&call.name, &result);
+    let mut projection = source_tool_result_for_model(&call.name, &result);
+    let exact_chunk_windows = match projection.as_mut() {
+        Some(projected) if !projected.is_error && !candidates.is_empty() => {
+            project_whole_search_chunks(&mut projected.structured_content, &candidates)
+        }
+        _ => Vec::new(),
+    };
     let model_result = projection.as_ref().unwrap_or(&result);
     let is_error = model_result.is_error;
+    let result_text =
+        tool_result_preview(if is_error { &model_result.content } else { &result.content });
+    let mut image = None;
+    let bindings = if call.name == VIEW_DOCUMENT_IMAGE_TOOL_NAME && !is_error {
+        let Some(attachment) = output.document_image else {
+            return tool_execution_error("invalid document image result");
+        };
+        let (document_id, revision_id) = attachment.source;
+        image = Some(attachment);
+        vec![(document_id, Some(revision_id))]
+    } else if call.name == SEARCH_DOCUMENTS_TOOL_NAME && !is_error {
+        // Debug retains the native result, which may contain hits omitted from
+        // the bounded model projection. Bind those documents as well.
+        let Ok(response) = serde_json::from_value::<crate::mcp_types::McpSearchDocumentsResponse>(
+            result.structured_content.clone(),
+        ) else {
+            return tool_execution_error("invalid search document result");
+        };
+        response
+            .hits
+            .iter()
+            .map(|hit| (hit.document_id, hit.latest_revision_id))
+            .collect::<Vec<_>>()
+    } else if call.name == READ_DOCUMENT_TOOL_NAME && !is_error {
+        let Ok(response) = serde_json::from_value::<crate::mcp_types::McpReadDocumentResponse>(
+            result.structured_content.clone(),
+        ) else {
+            return tool_execution_error("invalid document read result");
+        };
+        vec![(response.document_id, response.latest_revision_id)]
+    } else {
+        Vec::new()
+    };
+    if !bindings.is_empty() && !bind_tool_documents(input, &bindings).await {
+        return tool_execution_error("document binding failed");
+    }
     let message_content = tool_result_model_message(&call.name, model_result);
     let source_texts = admitted_source_texts(&call.name, model_result);
     let word_count = native_word_count_observation(&call.name, &result, model_result).map(Box::new);
-    let document_references = match call.name.as_str() {
+    let mut document_references = match call.name.as_str() {
         SEARCH_DOCUMENTS_TOOL_NAME => admitted_search_document_references(model_result),
         READ_DOCUMENT_TOOL_NAME => {
             let reference = native_document_read_reference(&call.name, model_result);
@@ -421,6 +537,7 @@ pub(super) async fn execute_one_tool_call(
         }
         _ => Vec::new(),
     };
+    attach_exact_chunk_windows(&mut document_references, &exact_chunk_windows);
     let result_json = Some(debug_tool_result_json(if is_error { model_result } else { &result }));
     let arguments_json = Some(arguments.to_string());
     let requested_arguments_json =
@@ -430,15 +547,42 @@ pub(super) async fn execute_one_tool_call(
         arguments_json,
         requested_arguments_json,
         message_content,
+        image,
         result_text,
         result_json,
         source_texts,
         document_references,
+        has_protected_documents: !bindings.is_empty(),
         word_count,
         is_error,
         is_replay: false,
         duration_ms: 0,
-        child_query_execution_ids,
-        child_runtime_execution_ids,
+        child: None,
+        billing_execution: None,
+    }
+}
+
+pub(super) async fn bind_tool_documents(
+    input: &McpToolAgentTurnInput<'_>,
+    ids: &[(Uuid, Option<Uuid>)],
+) -> bool {
+    let execution = input.execution_context;
+    if input.library_id != execution.library_id {
+        return false;
+    }
+    match crate::infra::repositories::query_repository::record_execution_protected_documents(
+        &input.state.persistence.postgres,
+        execution.query_execution_id,
+        execution.workspace_id,
+        execution.library_id,
+        ids,
+    )
+    .await
+    {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            tracing::warn!(%error, "tool document binding failed");
+            false
+        }
     }
 }

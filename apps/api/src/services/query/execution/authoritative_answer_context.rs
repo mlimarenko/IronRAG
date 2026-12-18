@@ -17,14 +17,16 @@ use crate::{
 use super::{
     AuthoritativeAnswerEvidence, RuntimeChunkScoreKind, RuntimeMatchedChunk,
     build_table_row_grounded_answer, current_document_revision_id,
-    explicit_target_document_ids_from_values, focused_excerpt_for,
-    load_initial_table_rows_for_documents, load_table_rows_for_documents,
-    load_table_summary_chunks_for_documents, map_chunk_hit, merge_chunks,
+    document_target::answer_target_document_ids,
+    explicit_target_document_ids_from_values, focused_excerpt_for, map_chunk_hit, merge_chunks,
     merge_table_aggregation_chunks, question_asks_table_aggregation,
     question_asks_table_value_inventory, render_authoritative_technical_fact_section,
     render_prepared_segment_section, render_primary_chunk_section,
     render_table_summary_chunk_section, requested_initial_table_row_count, score_desc_chunks,
     score_value,
+    table_retrieval::{
+        TABLE_SUMMARY_LIMIT, TableChunks, TableSelection, load_table_chunks_for_documents,
+    },
     technical_literals::technical_chunk_selection_score,
     technical_literals::{extract_explicit_path_literals, extract_parameter_literals},
 };
@@ -45,12 +47,16 @@ mod source_coverage;
 #[cfg(test)]
 use answer_context::CURRENT_READABLE_PREPARED_SCOPES_SQL;
 #[cfg(test)]
+pub(crate) use answer_context::build_authoritative_answer_context;
+use answer_context::load_image_revision_ids;
+#[cfg(test)]
 pub(crate) use answer_context::selected_fact_ids_for_authoritative_evidence;
 pub(crate) use answer_context::{
-    build_authoritative_answer_context, deprioritize_image_source_chunks,
-    focus_token_overlap_count, load_authoritative_answer_evidence, query_ir_document_focus_tokens,
+    build_authoritative_answer_context_for_focus, deprioritize_image_source_chunks,
+    focus_document_id, focus_token_overlap_count, graph_anchor_candidates,
+    load_authoritative_answer_evidence, query_ir_document_focus_tokens, query_ir_focus_document_id,
+    retain_prepared_support,
 };
-use answer_context::{load_image_revision_ids, query_ir_focus_document_id};
 use source_coverage::{
     SourceCoverageInputs, align_chunks_to_bundle_ranking, augment_with_source_coverage_chunks,
     ranked_document_ids_from_chunks,
@@ -62,6 +68,11 @@ pub(crate) async fn load_direct_targeted_table_answer(
     ir: Option<&crate::domains::query_ir::QueryIR>,
     document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
 ) -> anyhow::Result<Option<String>> {
+    // Revision-wide table blocks have no event times. Dated answers must use
+    // the filtered chunks, not a direct override built from the first rows.
+    if ir.and_then(QueryIR::resolved_event_window).is_some() {
+        return Ok(None);
+    }
     let row_count = requested_initial_table_row_count(ir);
     let inventory_requested = question_asks_table_value_inventory(question, ir);
     if row_count.is_none() && !inventory_requested {
@@ -132,82 +143,13 @@ pub(crate) async fn load_direct_targeted_table_answer(
     Ok(build_table_row_grounded_answer(question, ir, &initial_rows))
 }
 
-struct TableAggregationChunks {
-    summaries: Vec<RuntimeMatchedChunk>,
-    rows: Vec<RuntimeMatchedChunk>,
-    initial_rows: Option<Vec<RuntimeMatchedChunk>>,
-}
-
-async fn load_table_aggregation_chunks(
-    state: &AppState,
-    question: &str,
-    query_ir: &QueryIR,
-    focused_document_id: Option<Uuid>,
-    document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
-    plan_keywords: &[String],
-) -> anyhow::Result<TableAggregationChunks> {
-    let Some(document_id) = focused_document_id else {
-        return Ok(TableAggregationChunks {
-            summaries: Vec::new(),
-            rows: Vec::new(),
-            initial_rows: None,
-        });
-    };
-    let targeted_document_ids = BTreeSet::from([document_id]);
-    let (summaries, rows) = if question_asks_table_aggregation(question, Some(query_ir)) {
-        let summaries = load_table_summary_chunks_for_documents(
-            state,
-            document_index,
-            &targeted_document_ids,
-            32,
-            plan_keywords,
-        )
-        .await
-        .context("failed to load focused table summaries for authoritative answer")?;
-        let rows = load_table_rows_for_documents(
-            state,
-            document_index,
-            &targeted_document_ids,
-            MAX_DIRECT_TABLE_ANALYTICS_ROWS,
-            plan_keywords,
-        )
-        .await
-        .context("failed to load focused table rows for computed aggregate answer")?;
-        (summaries, rows)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let initial_rows = load_requested_initial_table_rows(
-        state,
-        query_ir,
-        document_index,
-        &targeted_document_ids,
-        plan_keywords,
-    )
-    .await?;
-    Ok(TableAggregationChunks { summaries, rows, initial_rows })
-}
-
-async fn load_requested_initial_table_rows(
-    state: &AppState,
-    query_ir: &QueryIR,
-    document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
-    targeted_document_ids: &BTreeSet<Uuid>,
-    plan_keywords: &[String],
-) -> anyhow::Result<Option<Vec<RuntimeMatchedChunk>>> {
-    let Some(row_count) = requested_initial_table_row_count(Some(query_ir)) else {
-        return Ok(None);
-    };
-    let initial_rows = load_initial_table_rows_for_documents(
-        state,
-        document_index,
-        targeted_document_ids,
-        row_count,
-        plan_keywords,
-    )
-    .await
-    .context("failed to load direct initial table rows for authoritative answer")?;
-    Ok((initial_rows.len() >= row_count).then_some(initial_rows))
+pub(crate) fn document_focus_values(
+    document: &KnowledgeDocumentRow,
+) -> impl Iterator<Item = (Uuid, &str)> {
+    super::preflight::document_presence::document_identity_values(document)
+        .into_iter()
+        .flatten()
+        .map(move |value| (document.document_id, value))
 }
 
 pub(crate) async fn load_primary_answer_chunks(
@@ -218,38 +160,41 @@ pub(crate) async fn load_primary_answer_chunks(
     fallback_chunks: &[RuntimeMatchedChunk],
     document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
 ) -> anyhow::Result<Vec<RuntimeMatchedChunk>> {
-    let document_values = document_index
-        .values()
-        .flat_map(|document| {
-            [
-                document.file_name.as_deref(),
-                document.title.as_deref(),
-                Some(document.external_key.as_str()),
-            ]
-            .into_iter()
-            .flatten()
-            .map(move |value| (document.document_id, value))
-        })
-        .collect::<Vec<_>>();
+    let document_values =
+        document_index.values().flat_map(document_focus_values).collect::<Vec<_>>();
     let explicit_targeted_document_ids =
-        explicit_target_document_ids_from_values(question, document_values.iter().copied());
+        answer_target_document_ids(question, query_ir, document_values.iter().copied());
     let focused_document_id = (explicit_targeted_document_ids.len() == 1)
         .then(|| explicit_targeted_document_ids.iter().next().copied())
         .flatten()
         .or_else(|| query_ir_focus_document_id(query_ir, document_values));
     let plan_keywords = crate::services::query::planner::extract_keywords(question);
-    let mut table_chunks = load_table_aggregation_chunks(
-        state,
-        question,
-        query_ir,
-        focused_document_id,
-        document_index,
-        &plan_keywords,
-    )
-    .await?;
-    if let Some(mut initial_rows) = table_chunks.initial_rows.take() {
+    let row_count = requested_initial_table_row_count(Some(query_ir));
+    let table_chunks = if let Some(document_id) = focused_document_id {
+        let selection = TableSelection {
+            initial_rows: row_count.unwrap_or_default(),
+            aggregate_rows: if question_asks_table_aggregation(question, Some(query_ir)) {
+                MAX_DIRECT_TABLE_ANALYTICS_ROWS
+            } else {
+                0
+            },
+        };
+        load_table_chunks_for_documents(
+            state,
+            document_index,
+            &BTreeSet::from([document_id]),
+            selection,
+            &plan_keywords,
+            query_ir.resolved_event_window(),
+        )
+        .await?
+    } else {
+        TableChunks::default()
+    };
+    if row_count.is_some_and(|count| table_chunks.initial_rows.len() >= count) {
+        let mut initial_rows = table_chunks.initial_rows;
         if !table_chunks.summaries.is_empty() {
-            let chunk_limit = initial_rows.len().saturating_add(32);
+            let chunk_limit = initial_rows.len().saturating_add(TABLE_SUMMARY_LIMIT);
             initial_rows = merge_chunks(initial_rows, table_chunks.summaries, chunk_limit);
         }
         initial_rows.sort_by(score_desc_chunks);
@@ -292,8 +237,7 @@ pub(crate) async fn load_primary_answer_chunks(
             fallback_chunks,
         },
         chunk_references,
-        table_chunks.summaries,
-        table_chunks.rows,
+        table_chunks,
     )
     .await
 }
@@ -328,7 +272,7 @@ async fn primary_chunks_without_bundle(
         let mut aggregate_chunks = merge_chunks(
             aggregation_summary_chunks,
             aggregation_row_chunks,
-            MAX_DIRECT_TABLE_ANALYTICS_ROWS.saturating_add(32),
+            MAX_DIRECT_TABLE_ANALYTICS_ROWS.saturating_add(TABLE_SUMMARY_LIMIT),
         );
         aggregate_chunks.sort_by(score_desc_chunks);
         return Ok(aggregate_chunks);
@@ -378,8 +322,7 @@ async fn augment_source_coverage_bounded(
 async fn load_primary_bundle_chunks(
     context: PrimaryChunkLoadContext<'_>,
     chunk_references: Vec<KnowledgeBundleChunkReferenceRow>,
-    aggregation_summary_chunks: Vec<RuntimeMatchedChunk>,
-    aggregation_row_chunks: Vec<RuntimeMatchedChunk>,
+    table_chunks: TableChunks,
 ) -> anyhow::Result<Vec<RuntimeMatchedChunk>> {
     let PrimaryChunkLoadContext {
         state,
@@ -396,8 +339,14 @@ async fn load_primary_bundle_chunks(
         .list_chunks_by_ids(&chunk_ids)
         .await
         .context("failed to load authoritative answer chunks")?;
+    let window = query_ir.resolved_event_window();
     let mut chunks = rows
         .into_iter()
+        .filter(|row| {
+            window.is_none_or(|(start, end)| {
+                super::chunk_support::row_matches_temporal_bounds(row, start, end)
+            })
+        })
         .filter_map(|chunk| map_chunk_hit(chunk, 1.0, document_index, plan_keywords))
         .collect::<Vec<_>>();
     align_chunks_to_bundle_ranking(&mut chunks, &chunk_references);
@@ -409,9 +358,9 @@ async fn load_primary_bundle_chunks(
         chunks.retain(|chunk| chunk.document_id == document_id);
         chunks = merge_table_aggregation_chunks(
             chunks,
-            aggregation_summary_chunks,
-            aggregation_row_chunks,
-            MAX_DIRECT_TABLE_ANALYTICS_ROWS.saturating_add(32),
+            table_chunks.summaries,
+            table_chunks.rows,
+            MAX_DIRECT_TABLE_ANALYTICS_ROWS.saturating_add(TABLE_SUMMARY_LIMIT),
         );
     }
     if chunks.is_empty() {
@@ -435,15 +384,12 @@ async fn load_primary_bundle_chunks(
         )
         .await;
     }
-    chunks = merge_additional_initial_rows(
-        state,
-        query_ir,
-        focused_document_id,
-        document_index,
-        plan_keywords,
-        chunks,
-    )
-    .await?;
+    if !table_chunks.initial_rows.is_empty()
+        && let Some(count) = requested_initial_table_row_count(Some(query_ir))
+    {
+        let limit = chunks.len().max(count);
+        chunks = merge_chunks(chunks, table_chunks.initial_rows, limit);
+    }
     chunks = augment_source_coverage_bounded(
         SourceCoverageInputs {
             state,
@@ -471,34 +417,6 @@ async fn load_primary_bundle_chunks(
     Ok(chunks)
 }
 
-async fn merge_additional_initial_rows(
-    state: &AppState,
-    query_ir: &QueryIR,
-    focused_document_id: Option<Uuid>,
-    document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
-    plan_keywords: &[String],
-    chunks: Vec<RuntimeMatchedChunk>,
-) -> anyhow::Result<Vec<RuntimeMatchedChunk>> {
-    let Some(row_count) = requested_initial_table_row_count(Some(query_ir)) else {
-        return Ok(chunks);
-    };
-    let Some(document_id) = focused_document_id else {
-        return Ok(chunks);
-    };
-    let targeted_document_ids = BTreeSet::from([document_id]);
-    let chunk_limit = chunks.len().max(row_count);
-    let initial_rows = load_initial_table_rows_for_documents(
-        state,
-        document_index,
-        &targeted_document_ids,
-        row_count,
-        plan_keywords,
-    )
-    .await
-    .context("failed to load focused initial table rows for authoritative answer")?;
-    Ok(merge_chunks(chunks, initial_rows, chunk_limit))
-}
-
 pub(crate) fn apply_runtime_chunk_overlays(
     chunks: &mut [RuntimeMatchedChunk],
     runtime_chunks: &[RuntimeMatchedChunk],
@@ -518,6 +436,15 @@ fn apply_runtime_chunk_overlay(
 ) {
     if runtime_chunk.score_kind == RuntimeChunkScoreKind::GraphEvidence {
         apply_graph_evidence_overlay(chunk, runtime_chunk);
+        return;
+    }
+    if runtime_chunk.score_kind == RuntimeChunkScoreKind::OrderedSourceSlice {
+        if chunk.document_id == runtime_chunk.document_id
+            && chunk.revision_id == runtime_chunk.revision_id
+            && chunk.source_text == runtime_chunk.source_text
+        {
+            chunk.clone_from(runtime_chunk);
+        }
         return;
     }
     if runtime_chunk.score_kind != RuntimeChunkScoreKind::Relevance {
@@ -565,6 +492,7 @@ pub(crate) fn merge_runtime_context_chunks(
                 | RuntimeChunkScoreKind::FocusedDocument
                 | RuntimeChunkScoreKind::LatestVersion
                 | RuntimeChunkScoreKind::SourceContext
+                | RuntimeChunkScoreKind::OrderedSourceSlice
         ) || !seen_chunk_ids.insert(runtime_chunk.chunk_id)
         {
             continue;

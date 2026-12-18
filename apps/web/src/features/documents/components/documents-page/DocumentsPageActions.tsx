@@ -1,4 +1,5 @@
 import { FilePlus2, Link2, RefreshCw } from 'lucide-react'
+import type { Ref } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/shared/ui'
@@ -10,6 +11,7 @@ export function DocumentsPageActions({
   ingestionReady,
   onAdd,
   onRefresh,
+  refreshButton,
   refreshing,
   tab,
 }: Readonly<{
@@ -17,6 +19,7 @@ export function DocumentsPageActions({
   ingestionReady: boolean
   onAdd: () => void
   onRefresh: () => void
+  refreshButton: Ref<HTMLButtonElement>
   refreshing: boolean
   tab: DocumentsPageTab
 }>) {
@@ -24,7 +27,11 @@ export function DocumentsPageActions({
   const AddIcon = tab === 'documents' ? FilePlus2 : Link2
   return (
     <>
-      <Button onClick={onRefresh} disabled={refreshing}>
+      <Button
+        ref={refreshButton}
+        onClick={refreshing ? undefined : onRefresh}
+        aria-disabled={refreshing}
+      >
         <RefreshCw className={refreshing ? 'spin' : ''} size={15} />
         {t('common.refresh')}
       </Button>

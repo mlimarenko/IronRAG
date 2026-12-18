@@ -6,9 +6,9 @@ use uuid::Uuid;
 use super::scope_resolution::document_ids_with_focus_value_contained_in_hint;
 use super::{
     explicit_document_reference_literal_is_present, explicit_document_reference_literals,
-    explicit_target_document_ids_from_values, normalize_document_target_text,
-    normalized_document_target_candidates, query_ir_allows_document_focus_scope,
-    resolve_scoped_target_document_ids,
+    explicit_literal_document_target_ids, explicit_target_document_ids_from_values,
+    normalize_document_target_text, normalized_document_target_candidates,
+    query_ir_allows_document_focus_scope, resolve_scoped_target_document_ids,
 };
 use crate::domains::query_ir::{
     ConversationRefKind, DocumentHint, EntityMention, EntityRole, LiteralKind, LiteralSpan,
@@ -80,6 +80,68 @@ fn scoped_document_index<'a>(
         );
     }
     index
+}
+
+#[test]
+fn partial_subject_in_filename_cannot_pin_lookup_of_an_embedded_title() {
+    let related = Uuid::now_v7();
+    let index = scoped_document_index([
+        (related, "north_parcel_service.md", None, "north_parcel_service.md"),
+        (Uuid::now_v7(), "example.json", None, "example.json"),
+    ]);
+    let mut ir = scoped_query_ir(
+        QueryScope::SingleDocument,
+        Some("Specification of North Transit Service"),
+        &["North Transit Service"],
+    );
+    ir.target_types =
+        vec![QueryTargetKind::Document, QueryTargetKind::Version, QueryTargetKind::Url];
+    let resolve = |question| resolve_scoped_target_document_ids(question, Some(&ir), &index);
+    assert!(resolve("Which URL is in the specification of North Transit Service?").is_empty());
+    assert_eq!(resolve("Which URL is in north_parcel_service.md?"), BTreeSet::from([related]));
+}
+
+#[test]
+fn service_name_does_not_lock_value_retrieval_to_the_matching_filename_stem() {
+    let config = Uuid::now_v7();
+    let index = scoped_document_index([
+        (config, "north_proxy.yaml", None, "north_proxy.yaml"),
+        (Uuid::now_v7(), "ports.md", Some("Ports"), "ports.md"),
+    ]);
+    let mut ir = scoped_query_ir(QueryScope::SingleDocument, None, &["North Proxy"]);
+    ir.target_types = vec![QueryTargetKind::Port];
+    let targets = |question| resolve_scoped_target_document_ids(question, Some(&ir), &index);
+    assert!(targets("Which port does North Proxy use?").is_empty());
+    assert_eq!(targets("Which port is in north_proxy.yaml?"), BTreeSet::from([config]));
+}
+
+#[test]
+fn section_focus_hint_binds_document_only_through_explicit_path_literal() {
+    let target = Uuid::now_v7();
+    let foreign_id = Uuid::now_v7();
+    let mut ir = scoped_query_ir(
+        QueryScope::SingleDocument,
+        Some("client.txt, section Routes"),
+        &["lookup"],
+    );
+    ir.act = QueryAct::RetrieveValue;
+    let values = [(target, "code/client.txt"), (foreign_id, "Routes.md")];
+    ir.literal_constraints =
+        vec![LiteralSpan { text: "lookup".into(), kind: LiteralKind::Identifier }];
+    assert!(explicit_literal_document_target_ids(&ir, values).is_empty());
+    ir.literal_constraints.push(LiteralSpan { text: "client.txt".into(), kind: LiteralKind::Path });
+    assert_eq!(explicit_literal_document_target_ids(&ir, values), BTreeSet::from([target]));
+    assert_eq!(
+        explicit_literal_document_target_ids(
+            &ir,
+            [(target, "client.txt"), (foreign_id, "other/client.txt")],
+        ),
+        BTreeSet::from([target, foreign_id])
+    );
+    ir.literal_constraints[1].text = "/reports/client.txt".into();
+    assert!(explicit_literal_document_target_ids(&ir, values).is_empty());
+    ir.literal_constraints[1].text = "Routes.md".into();
+    assert!(explicit_literal_document_target_ids(&ir, values).is_empty());
 }
 
 #[test]

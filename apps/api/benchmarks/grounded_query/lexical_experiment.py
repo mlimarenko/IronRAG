@@ -13,9 +13,9 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 try:
-    from .run_live_benchmark import compute_rank_metrics, load_suite, normalize_relevant_keys, stable_key
+    from .run_live_benchmark import compute_rank_metrics, document_matches, load_suite, relevant_document_matchers, stable_key
 except ImportError:  # Direct script execution has no package context.
-    from run_live_benchmark import compute_rank_metrics, load_suite, normalize_relevant_keys, stable_key
+    from run_live_benchmark import compute_rank_metrics, document_matches, load_suite, relevant_document_matchers, stable_key
 
 
 ROOT = Path(__file__).resolve().parent
@@ -85,14 +85,17 @@ def corpus_documents(paths: list[Path]) -> tuple[list[dict[str, Any]], list[dict
 
 def case_query(case: Any, selected: dict[str, str]) -> dict[str, Any]:
     """Resolve the live runner's rank keys, not its alternative display titles."""
-    keys = normalize_relevant_keys(case.relevant_documents)
-    if not keys:
+    if not case.relevant_documents:
         raise ValueError("no document relevance")
-    if not keys <= selected.keys():
+    matches = [
+        [name for name in selected.values() if document_matches(None, name, matcher, set(), set())]
+        for matcher in (relevant_document_matchers([value]) for value in case.relevant_documents)
+    ]
+    if any(len(names) != 1 for names in matches):
         raise ValueError("relevant document outside UTF-8 corpus or unresolved")
     bm25 = ordinary_bm25(case.search_query)
     return {"id": case.case_id, "query": case.search_query, "bm25_query": bm25,
-            "relevant_documents": sorted(selected[key] for key in keys), "excluded_documents": []}
+            "relevant_documents": sorted({names[0] for names in matches}), "excluded_documents": []}
 
 
 def control_query(row: tuple[str, str, str, list[str], list[str]]) -> dict[str, Any]:

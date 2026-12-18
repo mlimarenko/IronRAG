@@ -234,6 +234,32 @@
   inset: 0;
 }
 
+.graph-node-selector {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.graph-node-selector button {
+  max-width: 100%;
+}
+
+.graph-node-selector button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graph-node-selector__help {
+  display: none;
+  margin-block-start: 6px;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.graph-node-selector:focus-within .graph-node-selector__help {
+  display: block;
+}
+
 .graph-canvas__gl,
 .graph-canvas__labels {
   position: absolute;
@@ -475,6 +501,7 @@
 
 .node-section-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;

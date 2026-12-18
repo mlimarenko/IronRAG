@@ -6,6 +6,8 @@ use rust_decimal::Decimal;
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+use crate::temp_postgres_database::TempPostgresDatabase;
+
 mod guarded_query_cap;
 
 use ironrag_backend::{
@@ -43,59 +45,9 @@ use ironrag_backend::{
     shared::{provider_http::DispatchCaller, provider_send::ProviderSendAttribution},
 };
 
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base_database_url: &str) -> Result<Self> {
-        let admin_url = replace_database_name(base_database_url, "postgres")?;
-        let database_name = format!("billing_rollups_{}", Uuid::now_v7().simple());
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .context("failed to connect admin postgres for billing_rollups test")?;
-
-        terminate_database_connections(&admin_pool, &database_name).await?;
-        sqlx::query(AssertSqlSafe(format!("drop database if exists \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop stale test database {database_name}"))?;
-        sqlx::query(AssertSqlSafe(format!("create database \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to create test database {database_name}"))?;
-        admin_pool.close().await;
-
-        Ok(Self {
-            name: database_name.clone(),
-            admin_url,
-            database_url: replace_database_name(base_database_url, &database_name)?,
-        })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .context("failed to reconnect admin postgres for billing_rollups cleanup")?;
-        terminate_database_connections(&admin_pool, &self.name).await?;
-        sqlx::query(AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop test database {}", self.name))?;
-        admin_pool.close().await;
-        Ok(())
-    }
-}
-
 struct BillingRollupsFixture {
     state: AppState,
-    temp_database: TempDatabase,
+    temp_database: TempPostgresDatabase,
     workspace_id: Uuid,
     library_id: Uuid,
     query_execution_id: Uuid,
@@ -113,7 +65,8 @@ impl BillingRollupsFixture {
     async fn create_with_max_connections(max_connections: u32) -> Result<Self> {
         let settings =
             Settings::from_env().context("failed to load settings for billing_rollups test")?;
-        let temp_database = TempDatabase::create(&settings.database_url).await?;
+        let temp_database =
+            TempPostgresDatabase::create(&settings.database_url, "billing_rollups").await?;
         let postgres = PgPoolOptions::new()
             .max_connections(max_connections)
             .connect(&temp_database.database_url)
@@ -450,14 +403,14 @@ fn send_attribution(
     }
 }
 
-struct SyntheticDisjointPricingCatalog {
-    provider_catalog_id: Uuid,
-    model_catalog_id: Uuid,
-    provider_kind: String,
-    model_name: String,
+pub(super) struct SyntheticDisjointPricingCatalog {
+    pub(super) provider_catalog_id: Uuid,
+    pub(super) model_catalog_id: Uuid,
+    pub(super) provider_kind: String,
+    pub(super) model_name: String,
 }
 
-async fn create_synthetic_disjoint_pricing_catalog(
+pub(super) async fn create_synthetic_disjoint_pricing_catalog(
     postgres: &PgPool,
 ) -> Result<SyntheticDisjointPricingCatalog> {
     let provider_catalog_id = Uuid::now_v7();
@@ -549,7 +502,7 @@ async fn create_synthetic_disjoint_pricing_catalog(
 
 /// Publishes an active chat admission for the synthetic catalog and returns the
 /// scope a physical send must be admitted under.
-async fn publish_synthetic_chat_admission(
+pub(super) async fn publish_synthetic_chat_admission(
     postgres: &PgPool,
     catalog: &SyntheticDisjointPricingCatalog,
     endpoint: &str,
@@ -616,35 +569,6 @@ fn build_test_state(mut settings: Settings, postgres: PgPool) -> Result<AppState
     settings.credential_master_key =
         Some("KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=".to_string());
     AppState::from_dependencies(settings, persistence)
-}
-
-fn replace_database_name(database_url: &str, new_database: &str) -> Result<String> {
-    let (without_query, query_suffix) = database_url
-        .split_once('?')
-        .map_or((database_url, None), |(prefix, suffix)| (prefix, Some(suffix)));
-    let slash_index = without_query
-        .rfind('/')
-        .with_context(|| format!("database url is missing database name: {database_url}"))?;
-    let mut rebuilt = format!("{}{new_database}", &without_query[..=slash_index]);
-    if let Some(query) = query_suffix {
-        rebuilt.push('?');
-        rebuilt.push_str(query);
-    }
-    Ok(rebuilt)
-}
-
-async fn terminate_database_connections(postgres: &PgPool, database_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid)
-         from pg_stat_activity
-         where datname = $1
-           and pid <> pg_backend_pid()",
-    )
-    .bind(database_name)
-    .execute(postgres)
-    .await
-    .with_context(|| format!("failed to terminate connections for {database_name}"))?;
-    Ok(())
 }
 
 #[tokio::test]
@@ -766,7 +690,8 @@ async fn cache_write_usage_keeps_an_explicit_zero_rate() -> Result<()> {
 #[ignore = "requires local postgres with required extensions"]
 async fn upgrade_preserves_ledger_and_distinguishes_seeded_from_operator_zero() -> Result<()> {
     let settings = Settings::from_env()?;
-    let database = TempDatabase::create(&settings.database_url).await?;
+    let database =
+        TempPostgresDatabase::create_empty(&settings.database_url, "billing_upgrade").await?;
     let pool = PgPoolOptions::new().max_connections(2).connect(&database.database_url).await?;
     let result = async {
         let migrations = sqlx::migrate!("./migrations");
@@ -821,7 +746,8 @@ async fn upgrade_preserves_ledger_and_distinguishes_seeded_from_operator_zero() 
                 )
                 .bind(model).execute(&mut *tx).await?;
             }
-            migrations.run(&mut *tx).await?;
+            // Replay only the pricing change. Later migrations require autocommit.
+            migrations.run_to(12, &mut *tx).await?;
             let ledger: (i64, Decimal, Decimal) = sqlx::query_as(
                 "select count(*), sum(quantity), sum(total_price) from billing_usage u
                  join billing_charge c on c.usage_id = u.id",
@@ -848,6 +774,7 @@ async fn upgrade_preserves_ledger_and_distinguishes_seeded_from_operator_zero() 
                 tx.rollback().await?;
             }
         }
+        migrations.run(&pool).await?;
         seed_clean_v1_ai_catalog(&pool).await?;
         let preserved = ironrag_backend::infra::repositories::ai_repository::get_model_pricing(&pool, model)
             .await?.pricing.into_pricing()?.context("operator price survives catalog refresh")?;
@@ -955,15 +882,15 @@ async fn responses_cache_writes_use_disjoint_ttls_and_the_catalog_context_tier()
         let (provider_catalog_id, model_catalog_id) = sqlx::query_as::<_, (Uuid, Uuid)>(
             "select provider.id, model.id from ai_provider_catalog provider
              join ai_model_catalog model on model.provider_catalog_id = provider.id
-             where provider.provider_kind = 'openai' and model.model_name = 'gpt-5.6-sol'",
+             where provider.provider_kind = 'openai' and model.model_name = 'gpt-6.2-sol'",
         )
         .fetch_one(pool)
         .await?;
         let mut total = Decimal::ZERO;
         for (input, manual, cost) in [
-            (12_000, false, Decimal::new(10575, 5)),
-            (282_000, false, Decimal::new(28965, 4)),
-            (12_000, true, Decimal::new(44, 3)),
+            (12_000, false, Decimal::new(399, 4)),
+            (282_000, false, Decimal::new(11548, 4)),
+            (12_000, true, Decimal::new(194, 4)),
         ] {
             if manual {
                 sqlx::query(
@@ -3265,12 +3192,12 @@ async fn runtime_execution_from_another_owner_writes_no_row() -> Result<()> {
         let body = serde_json::json!({"model": "unused-without-a-required-scope"});
         let endpoint = "https://provider.example/v1/chat/completions";
 
-        // The owning execution is the fixture's ingest attempt, while the named
-        // runtime execution still belongs to the query execution.
+        // This fixture has no published text. Vision runs before publication,
+        // so only the foreign query runtime should prevent its admission.
         let mut foreign_runtime = send_attribution(&fixture, provider_catalog_id, model_catalog_id);
         foreign_runtime.owning_execution_kind = "ingest_attempt".to_string();
         foreign_runtime.owning_execution_id = fixture.ingest_attempt_id;
-        foreign_runtime.call_kind = "extract_graph".to_string();
+        foreign_runtime.call_kind = "vision_extract".to_string();
 
         let requested_id = Uuid::now_v7();
         let outcome = billing_repository::admit_provider_send(
@@ -3536,11 +3463,7 @@ async fn a_retried_physical_send_owns_two_rows_and_two_debits() -> Result<()> {
 
     let fixture = BillingRollupsFixture::create().await?;
 
-    let route_probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    route_probe.connect("192.0.2.1:9")?;
-    let host = route_probe.local_addr()?.ip();
-    let listener = tokio::net::TcpListener::bind((host, 0)).await?;
-    let base_url = format!("http://{}", listener.local_addr()?);
+    let (listener, base_url) = crate::provider_listener::bind().await?;
     let dispatches = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&dispatches);
     let app = axum::Router::new().route(
@@ -3803,11 +3726,7 @@ async fn a_received_but_unsettled_send_terminalizes_without_usage() -> Result<()
 
     let fixture = BillingRollupsFixture::create().await?;
 
-    let route_probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    route_probe.connect("192.0.2.1:9")?;
-    let host = route_probe.local_addr()?.ip();
-    let listener = tokio::net::TcpListener::bind((host, 0)).await?;
-    let base_url = format!("http://{}", listener.local_addr()?);
+    let (listener, base_url) = crate::provider_listener::bind().await?;
     let dispatches = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&dispatches);
     let app = axum::Router::new().route(
@@ -3973,11 +3892,7 @@ async fn a_failed_admission_commit_dispatches_nothing_and_writes_nothing() -> Re
 
     let fixture = BillingRollupsFixture::create().await?;
 
-    let route_probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    route_probe.connect("192.0.2.1:9")?;
-    let host = route_probe.local_addr()?.ip();
-    let listener = tokio::net::TcpListener::bind((host, 0)).await?;
-    let base_url = format!("http://{}", listener.local_addr()?);
+    let (listener, base_url) = crate::provider_listener::bind().await?;
     let dispatches = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&dispatches);
     let app = axum::Router::new().route(
@@ -4129,11 +4044,7 @@ async fn a_lost_commit_ack_keeps_the_row_and_debit_without_dispatch() -> Result<
 
     let fixture = BillingRollupsFixture::create().await?;
 
-    let route_probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    route_probe.connect("192.0.2.1:9")?;
-    let host = route_probe.local_addr()?.ip();
-    let listener = tokio::net::TcpListener::bind((host, 0)).await?;
-    let base_url = format!("http://{}", listener.local_addr()?);
+    let (listener, base_url) = crate::provider_listener::bind().await?;
     let dispatches = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&dispatches);
     let app = axum::Router::new().route(
@@ -4359,11 +4270,7 @@ async fn aborting_a_suspended_body_read_terminalizes_the_admitted_row() -> Resul
 
     let fixture = BillingRollupsFixture::create().await?;
 
-    let route_probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    route_probe.connect("192.0.2.1:9")?;
-    let host = route_probe.local_addr()?.ip();
-    let listener = tokio::net::TcpListener::bind((host, 0)).await?;
-    let base_url = format!("http://{}", listener.local_addr()?);
+    let (listener, base_url) = crate::provider_listener::bind().await?;
     let app = axum::Router::new().route(
         "/v1/chat/completions",
         axum::routing::post(|| async {

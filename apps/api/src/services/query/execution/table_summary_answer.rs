@@ -1,29 +1,22 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
-
-use uuid::Uuid;
-
+use crate::domains::query::{QueryVerificationState, QueryVerificationWarning};
 use crate::domains::query_ir::{QueryAct, QueryIR, QueryTargetKind};
-use crate::shared::extraction::table_markdown::SemanticTableContext;
 use crate::shared::extraction::table_summary::{
-    TableColumnSummary, TableSummaryValueKind, build_table_column_summaries, format_numeric_value,
-    parse_table_column_summary, render_table_column_summary,
+    TableColumnSummary, TableSummaryValueKind, format_numeric_value, parse_table_column_summary,
 };
 
 use super::{
     focused_answer_document_id,
-    retrieve::{excerpt_for, score_value},
-    table_row_answer::parse_table_row_chunk,
-    table_row_identity::normalize_table_header,
-    types::RuntimeMatchedChunk,
+    retrieve::score_value,
+    types::{RuntimeAnswerVerification, RuntimeMatchedChunk},
+};
+use ironrag_contracts::assistant::semantic_verification::{
+    SemanticClaimSupport, SemanticSourceLocator, SemanticVerificationOutcome,
 };
 
-#[derive(Debug, Clone)]
-struct ScoredTableSummary {
-    document_id: Uuid,
+struct ScoredTableSummary<'a> {
     summary: TableColumnSummary,
     score: f32,
-    searchable_text: String,
-    source_text: String,
+    chunk: &'a RuntimeMatchedChunk,
 }
 
 pub(crate) fn build_table_summary_grounded_answer(
@@ -31,158 +24,49 @@ pub(crate) fn build_table_summary_grounded_answer(
     ir: Option<&QueryIR>,
     chunks: &[RuntimeMatchedChunk],
 ) -> Option<String> {
-    if !question_asks_table_aggregation(question, ir) {
+    if question_asks_average(ir) && question_asks_most_frequent(ir) {
         return None;
     }
-
-    let focused_document_id = focused_answer_document_id(question, chunks);
-    let summaries = collect_scored_table_summaries(chunks, focused_document_id);
-    if summaries.is_empty() {
-        return None;
-    }
-
+    let summaries = collect_scored_table_summaries(question, chunks, ir);
+    let summary = select_best_table_summary(question, &summaries)?;
     if question_asks_average(ir) {
-        let summary = select_best_table_summary(question, &summaries, |summary| {
-            summary.value_kind == TableSummaryValueKind::Numeric
-                && summary.average.is_some()
-                && summary.aggregation_priority > 0
-        })?;
-        return format_average_table_summary_answer(question, summary);
+        // A numeric column may also contain non-numeric cells. Non-empty
+        // count is not the denominator used for its average.
+        return Some(format!(
+            "The average of numeric values in `{}` is `{}`.",
+            summary.column_name,
+            format_numeric_value(summary.average?)
+        ));
     }
-
-    if question_asks_most_frequent(ir) {
-        let summary = select_best_table_summary(question, &summaries, |summary| {
-            summary.value_kind == TableSummaryValueKind::Categorical
-                && summary.most_frequent_count > 0
-                && summary.aggregation_priority > 0
-        })?;
-        return format_most_frequent_table_summary_answer(question, summary);
-    }
-
-    None
+    format_most_frequent_table_summary_answer(summary)
 }
 
-fn collect_scored_table_summaries(
-    chunks: &[RuntimeMatchedChunk],
-    focused_document_id: Option<Uuid>,
-) -> Vec<ScoredTableSummary> {
-    let scoped_chunks = chunks
-        .iter()
-        .filter(|chunk| {
-            focused_document_id.is_none() || Some(chunk.document_id) == focused_document_id
-        })
-        .collect::<Vec<_>>();
-    if scoped_chunks.is_empty() {
+fn collect_scored_table_summaries<'a>(
+    question: &str,
+    chunks: &'a [RuntimeMatchedChunk],
+    ir: Option<&QueryIR>,
+) -> Vec<ScoredTableSummary<'a>> {
+    // Ingest computes these summaries from the full table projection. Ranked
+    // rows prove neither full coverage nor the total for a time interval.
+    if !(question_asks_average(ir) || question_asks_most_frequent(ir))
+        || ir.and_then(QueryIR::resolved_event_window).is_some()
+    {
         return Vec::new();
     }
-
-    let mut summaries = scoped_chunks
+    let focused_document_id = focused_answer_document_id(question, chunks);
+    chunks
         .iter()
+        .filter(|chunk| focused_document_id.is_none_or(|id| chunk.document_id == id))
+        .filter(|chunk| chunk.chunk_kind.as_deref() == Some("metadata_block"))
         .filter_map(|chunk| {
-            parse_table_column_summary(&chunk.source_text).map(|summary| ScoredTableSummary {
-                document_id: chunk.document_id,
-                searchable_text: build_table_summary_searchable_text(&summary),
-                source_text: chunk.source_text.clone(),
+            let summary = parse_table_column_summary(&chunk.source_text)?;
+            summary_matches_requested_aggregation(&summary, ir).then_some(ScoredTableSummary {
+                chunk,
                 summary,
                 score: score_value(chunk.score),
             })
         })
-        .collect::<Vec<_>>();
-    let mut seen = summaries
-        .iter()
-        .map(|entry| (entry.document_id, table_summary_identity_key(&entry.summary)))
-        .collect::<HashSet<_>>();
-
-    for derived in derive_scored_table_summaries_from_rows(&scoped_chunks) {
-        if seen.insert((derived.document_id, table_summary_identity_key(&derived.summary))) {
-            summaries.push(derived);
-        }
-    }
-
-    summaries
-}
-
-fn derive_scored_table_summaries_from_rows(
-    chunks: &[&RuntimeMatchedChunk],
-) -> Vec<ScoredTableSummary> {
-    #[derive(Debug, Default)]
-    struct RowGroup {
-        headers: Vec<String>,
-        row_values: BTreeMap<usize, HashMap<String, String>>,
-        best_score: f32,
-    }
-
-    let mut groups = HashMap::<(Uuid, Option<i32>, String, Option<String>), RowGroup>::new();
-    for row in chunks.iter().filter_map(|chunk| parse_table_row_chunk(chunk)) {
-        let group_key =
-            (row.document_id, row.table_ref, row.sheet_name.clone(), row.table_name.clone());
-        let group = groups.entry(group_key).or_default();
-        group.best_score = group.best_score.max(row.score);
-        let values = group.row_values.entry(row.row_number).or_default();
-        for (header, value) in row.fields {
-            let normalized_header = normalize_table_header(&header);
-            if !group
-                .headers
-                .iter()
-                .any(|candidate| normalize_table_header(candidate) == normalized_header)
-            {
-                group.headers.push(header.clone());
-            }
-            values.insert(normalized_header, value);
-        }
-    }
-
-    let mut summaries = Vec::new();
-    for ((document_id, table_ref, sheet_name, table_name), group) in groups {
-        if group.headers.is_empty() || group.row_values.len() < 2 {
-            continue;
-        }
-        let rows = group
-            .row_values
-            .into_values()
-            .map(|values| {
-                group
-                    .headers
-                    .iter()
-                    .map(|header| {
-                        values.get(&normalize_table_header(header)).cloned().unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        for summary in build_table_column_summaries(
-            SemanticTableContext {
-                sheet_name: Some(sheet_name.as_str()),
-                table_name: table_name.as_deref(),
-                table_ref,
-            },
-            &group.headers,
-            &rows,
-        ) {
-            let source_text = render_table_column_summary(&summary);
-            summaries.push(ScoredTableSummary {
-                document_id,
-                searchable_text: build_table_summary_searchable_text(&summary),
-                score: group.best_score,
-                summary,
-                source_text,
-            });
-        }
-    }
-
-    summaries
-}
-
-fn table_summary_identity_key(
-    summary: &TableColumnSummary,
-) -> (Option<i32>, Option<String>, Option<String>, String, String) {
-    (
-        summary.table_ref,
-        summary.sheet_name.clone(),
-        summary.table_name.clone(),
-        summary.column_name.clone(),
-        summary.value_kind.as_str().to_string(),
-    )
+        .collect()
 }
 
 fn build_table_summary_searchable_text(summary: &TableColumnSummary) -> String {
@@ -198,12 +82,14 @@ fn build_table_summary_searchable_text(summary: &TableColumnSummary) -> String {
 
 fn select_best_table_summary<'a>(
     question: &str,
-    summaries: &'a [ScoredTableSummary],
-    predicate: impl Fn(&TableColumnSummary) -> bool,
+    summaries: &'a [ScoredTableSummary<'_>],
 ) -> Option<&'a TableColumnSummary> {
-    let eligible = summaries.iter().filter(|entry| predicate(&entry.summary)).collect::<Vec<_>>();
-    if eligible.len() == 1 {
-        return Some(&eligible[0].summary);
+    let eligible =
+        summaries.iter().filter(|entry| entry.summary.aggregation_priority > 0).collect::<Vec<_>>();
+    match eligible.as_slice() {
+        [] => return None,
+        [only] => return Some(&only.summary),
+        _ => {}
     }
 
     let literals = crate::services::query::planner::extract_keywords_preserving_case(question)
@@ -214,9 +100,10 @@ fn select_best_table_summary<'a>(
     let mut ranked = eligible
         .into_iter()
         .map(|entry| {
+            let searchable_text = build_table_summary_searchable_text(&entry.summary);
             let lexical_hits = literals
                 .iter()
-                .filter(|literal| entry.searchable_text.contains(literal.as_str()))
+                .filter(|literal| searchable_text.contains(literal.as_str()))
                 .count();
             let lexical_boost = lexical_hits as f32 * 10.0;
             let total_score = entry.score + lexical_boost;
@@ -242,23 +129,7 @@ fn select_best_table_summary<'a>(
     Some(&best.summary)
 }
 
-fn format_average_table_summary_answer(
-    question: &str,
-    summary: &TableColumnSummary,
-) -> Option<String> {
-    let _ = question;
-    let average = summary.average?;
-    let average_text = format_numeric_value(average);
-    Some(format!(
-        "The average `{}` is `{}` across `{}` rows.",
-        summary.column_name, average_text, summary.non_empty_count
-    ))
-}
-
-fn format_most_frequent_table_summary_answer(
-    question: &str,
-    summary: &TableColumnSummary,
-) -> Option<String> {
+fn format_most_frequent_table_summary_answer(summary: &TableColumnSummary) -> Option<String> {
     if summary.most_frequent_count == 0 {
         return None;
     }
@@ -280,7 +151,6 @@ fn format_most_frequent_table_summary_answer(
         .map(|value| format!("`{value}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    let _ = question;
     if summary.most_frequent_tie_count == 1 {
         Some(format!(
             "The most frequent `{}` value is {} (`{}` rows).",
@@ -313,14 +183,7 @@ pub(crate) fn render_table_summary_chunk_section(
     ir: Option<&QueryIR>,
     chunks: &[RuntimeMatchedChunk],
 ) -> String {
-    if !question_asks_table_aggregation(question, ir) {
-        return String::new();
-    }
-    let mut summaries =
-        collect_scored_table_summaries(chunks, focused_answer_document_id(question, chunks))
-            .into_iter()
-            .filter(|entry| summary_matches_requested_aggregation(&entry.summary, ir))
-            .collect::<Vec<_>>();
+    let mut summaries = collect_scored_table_summaries(question, chunks, ir);
     if summaries.is_empty() {
         return String::new();
     }
@@ -335,15 +198,24 @@ pub(crate) fn render_table_summary_chunk_section(
             .then_with(|| right.score.total_cmp(&left.score))
             .then_with(|| left.summary.column_name.cmp(&right.summary.column_name))
     });
-    let lines = summaries
-        .into_iter()
-        .take(8)
-        .map(|entry| format!("- {}", excerpt_for(&entry.source_text, 320)))
-        .collect::<Vec<_>>();
-    if lines.is_empty() {
-        return String::new();
+    // Frequencies and values are at the end of the record. Spend the same
+    // character budget on intact summaries rather than truncated prefixes.
+    const LIMIT: usize = 8;
+    let mut remaining = 2_560;
+    let mut lines = Vec::new();
+    for entry in summaries {
+        let text = &entry.chunk.source_text;
+        let length = text.chars().count();
+        if length > remaining {
+            continue;
+        }
+        remaining -= length;
+        lines.push(format!("- {text}"));
+        if lines.len() == LIMIT {
+            break;
+        }
     }
-    format!("Table summaries\n{}", lines.join("\n"))
+    if lines.is_empty() { String::new() } else { format!("Table summaries\n{}", lines.join("\n")) }
 }
 
 fn question_asks_average(ir: Option<&QueryIR>) -> bool {
@@ -354,48 +226,70 @@ fn question_asks_most_frequent(ir: Option<&QueryIR>) -> bool {
     ir.is_some_and(|ir| ir.targets(QueryTargetKind::TableFrequency))
 }
 
-pub(crate) fn summary_matches_requested_aggregation(
+fn summary_matches_requested_aggregation(
     summary: &TableColumnSummary,
     ir: Option<&QueryIR>,
 ) -> bool {
-    if question_asks_average(ir) {
-        return summary.value_kind == TableSummaryValueKind::Numeric && summary.average.is_some();
+    match summary.value_kind {
+        TableSummaryValueKind::Numeric => {
+            question_asks_average(ir) && summary.average.is_some_and(f64::is_finite)
+        }
+        TableSummaryValueKind::Categorical => {
+            question_asks_most_frequent(ir) && summary.most_frequent_count > 0
+        }
     }
-    if question_asks_most_frequent(ir) {
-        return summary.value_kind == TableSummaryValueKind::Categorical
-            && summary.most_frequent_count > 0;
-    }
-    false
 }
 
-#[cfg(test)]
-mod identity_tests {
-    use super::*;
+pub(super) const TABLE_AGGREGATE_UNPROVEN: &str = "table_aggregate_unproven";
 
-    #[test]
-    fn native_table_consumer_summary_identity_preserves_literal_boundaries() {
-        let headers = vec!["Stock".to_string()];
-        let rows = vec![vec!["7".to_string()], vec!["19".to_string()]];
-        let first = build_table_column_summaries(
-            SemanticTableContext {
-                sheet_name: Some("A|B"),
-                table_name: Some("C"),
-                table_ref: None,
-            },
-            &headers,
-            &rows,
-        )
-        .remove(0);
-        let second = build_table_column_summaries(
-            SemanticTableContext {
-                sheet_name: Some("A"),
-                table_name: Some("B|C"),
-                table_ref: None,
-            },
-            &headers,
-            &rows,
-        )
-        .remove(0);
-        assert_ne!(table_summary_identity_key(&first), table_summary_identity_key(&second));
+pub(super) fn check_table_aggregate_support(
+    question: &str,
+    ir: &QueryIR,
+    chunks: &[RuntimeMatchedChunk],
+    verification: &mut RuntimeAnswerVerification,
+) {
+    let mut needs_average = question_asks_average(Some(ir));
+    let mut needs_frequency = question_asks_most_frequent(Some(ir));
+    if !needs_average && !needs_frequency {
+        return;
+    }
+    // A summary elsewhere in the retrieval set cannot vouch for a generated
+    // claim that the verifier linked only to individual rows.
+    if let Some(report) = &verification.semantic_verification
+        && let SemanticVerificationOutcome::Completed { assessment } = &report.outcome
+    {
+        for ScoredTableSummary { chunk, summary, .. } in
+            collect_scored_table_summaries(question, chunks, Some(ir))
+        {
+            if report.sources.iter().any(|source| {
+                source.locator == SemanticSourceLocator::Chunk { chunk_id: chunk.chunk_id }
+                    && source.document_id == chunk.document_id
+                    && source.document_revision_id == chunk.revision_id
+                    && source.text == chunk.source_text
+                    && assessment.units.iter().any(|unit| {
+                        unit.support == SemanticClaimSupport::Supported
+                            && unit.evidence.iter().any(|link| link.source_id == source.source_id)
+                    })
+            }) {
+                match summary.value_kind {
+                    TableSummaryValueKind::Numeric => needs_average = false,
+                    TableSummaryValueKind::Categorical => needs_frequency = false,
+                }
+            }
+        }
+    }
+    if needs_average || needs_frequency {
+        verification.warnings.push(QueryVerificationWarning {
+            code: TABLE_AGGREGATE_UNPROVEN.into(),
+            message: "Selected rows do not establish the requested full-table aggregate.".into(),
+            related_segment_id: None,
+            related_fact_id: None,
+        });
+        if !matches!(
+            verification.state,
+            QueryVerificationState::Conflicting | QueryVerificationState::Failed
+        ) {
+            verification.state = QueryVerificationState::InsufficientEvidence;
+        }
     }
 }

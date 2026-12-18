@@ -272,6 +272,7 @@ pub struct IamGrantRow {
 
 #[derive(Debug, Clone, FromRow)]
 pub struct AuthenticatedApiTokenRow {
+    pub secret_version: i32,
     pub principal_id: Uuid,
     pub principal_kind: String,
     pub principal_status: String,

@@ -21,30 +21,10 @@ impl PgSearchStore {
         library_id: Uuid,
         expected_source_truth_version: i64,
     ) -> anyhow::Result<u64> {
-        let mut transaction = self.pool.begin().await.context("begin empty vector-plane purge")?;
         // Lock order for cross-process vector-plane mutations is always:
         // per-library data serializer -> AI-config serializer -> library row.
-        // Ordinary fenced writes use the shared form of this first lock.
-        lock_library_vector_plane_data(&mut transaction, library_id, true).await?;
-        sqlx::query(
-            "select pg_advisory_xact_lock(
-                hashtextextended('ironrag:ai-config-generation', 0)
-             )",
-        )
-        .execute(&mut *transaction)
-        .await
-        .context("serialize empty vector purge with AI configuration changes")?;
-        let observed_source_truth_version = sqlx::query_scalar::<_, i64>(
-            "select source_truth_version
-             from catalog_library
-             where id = $1
-             for update",
-        )
-        .bind(library_id)
-        .fetch_optional(&mut *transaction)
-        .await
-        .context("lock library source fence before empty vector purge")?
-        .ok_or_else(|| anyhow::anyhow!("library disappeared during empty vector purge"))?;
+        let (mut transaction, observed_source_truth_version) =
+            begin_exclusive_vector_mutation(&self.pool, library_id, true).await?;
         anyhow::ensure!(
             observed_source_truth_version == expected_source_truth_version,
             "library source truth changed before empty vector purge"
@@ -134,32 +114,13 @@ impl PgSearchStore {
             chunk_count,
             entity_count,
         } = input;
-        let mut transaction = self.pool.begin().await.context("begin staged vector promotion")?;
-        lock_library_vector_plane_data(&mut transaction, library_id, true).await?;
         // AI-binding trigger transactions acquire this serializer before
         // taking child and catalog-library locks. Promotion must enter the
         // same global order before comparing the source fence; otherwise a
         // binding change can wait behind the library row and commit an
         // obsolete vector profile immediately after promotion.
-        sqlx::query(
-            "select pg_advisory_xact_lock(
-                hashtextextended('ironrag:ai-config-generation', 0)
-             )",
-        )
-        .execute(&mut *transaction)
-        .await
-        .context("serialize staged promotion with AI configuration changes")?;
-        let observed_source_truth_version = sqlx::query_scalar::<_, i64>(
-            "select source_truth_version
-             from catalog_library
-             where id = $1
-             for update",
-        )
-        .bind(library_id)
-        .fetch_optional(&mut *transaction)
-        .await
-        .context("lock library source fence before staged vector promotion")?
-        .ok_or_else(|| anyhow::anyhow!("library disappeared during staged vector promotion"))?;
+        let (mut transaction, observed_source_truth_version) =
+            begin_exclusive_vector_mutation(&self.pool, library_id, true).await?;
         anyhow::ensure!(
             observed_source_truth_version == expected_source_truth_version,
             "library source truth changed during staged vector rebuild"

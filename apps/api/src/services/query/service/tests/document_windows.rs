@@ -16,6 +16,7 @@ fn grounding_reference(
     excerpt: &str,
 ) -> AssistantGroundingDocumentReference {
     AssistantGroundingDocumentReference {
+        exact_chunk_window: None,
         document_id,
         revision_id,
         document_title: "Runbook".to_string(),

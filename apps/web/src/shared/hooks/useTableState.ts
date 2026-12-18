@@ -15,10 +15,13 @@ type UseTableStateOptions<T> = {
   tableId: string
   defaultValue: T
   parse: (raw: unknown) => T
+  /** Table preferences belong to the signed-in principal, not the browser. */
+  principalId?: string | undefined
 }
 
-export function getTableStateStorageKey(tableId: string): string {
-  return `${TABLE_STATE_STORAGE_PREFIX}:${tableId}`
+export function getTableStateStorageKey(tableId: string, principalId?: string): string {
+  const key = `${TABLE_STATE_STORAGE_PREFIX}:${tableId}`
+  return principalId === undefined ? key : `${key}:${principalId}`
 }
 
 export function isStorageRecord(raw: unknown): raw is Record<string, unknown> {
@@ -63,7 +66,11 @@ export function useTableState<T>({
   tableId,
   defaultValue,
   parse,
+  principalId,
 }: UseTableStateOptions<T>): [T, Dispatch<SetStateAction<T>>] {
-  const storageKey = useMemo(() => getTableStateStorageKey(tableId), [tableId])
+  const storageKey = useMemo(
+    () => getTableStateStorageKey(tableId, principalId),
+    [principalId, tableId],
+  )
   return useLocalStorageState({ key: storageKey, defaultValue, parse })
 }

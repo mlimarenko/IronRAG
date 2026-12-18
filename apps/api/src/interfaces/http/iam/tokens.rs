@@ -12,8 +12,8 @@ use super::*;
     params(crate::interfaces::http::iam::types::ListTokensQuery),
     responses(
         (status = 200, description = "API tokens visible to the IAM administrator", body = [TokenResponse]),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not an IAM administrator"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
     ),
 )]
 #[tracing::instrument(
@@ -177,9 +177,10 @@ pub(crate) async fn build_mint_token_command(
 
 /// Mint an API token.
 ///
-/// Supply `workspaceId`, a nonempty label and permissions valid for
-/// the selected workspace or libraries. Only this response includes
-/// the plaintext token.
+/// Supply `workspaceId` and a nonempty label. If `libraryIds` is omitted
+/// or empty, permissions apply to the entire workspace. Otherwise, supply
+/// at least one library permission in `permissionKinds`. Save the token
+/// now: this is the only response that includes its value.
 #[utoipa::path(
     post,
     path = "/v1/iam/tokens",
@@ -188,9 +189,10 @@ pub(crate) async fn build_mint_token_command(
     request_body = crate::interfaces::http::iam::types::MintTokenRequest,
     responses(
         (status = 200, description = "Newly minted API token (plaintext only returned once)", body = MintTokenResponse),
-        (status = 400, description = "Invalid request payload"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not an IAM administrator"),
+        (status = 400, description = "Invalid token request or permission for the chosen scope"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "A requested library was not found"),
     ),
 )]
 #[tracing::instrument(
@@ -302,8 +304,8 @@ pub async fn mint_token(
     params(("tokenId" = uuid::Uuid, Path, description = "API token principal id")),
     responses(
         (status = 200, description = "API token detail (the plaintext secret is never returned)", body = TokenResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not an IAM administrator"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Token not found"),
     ),
 )]
@@ -371,8 +373,8 @@ pub async fn get_token(
     responses(
         (status = 200, description = "Updated API token detail", body = TokenResponse),
         (status = 400, description = "Invalid request payload"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not an IAM administrator"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Token not found"),
     ),
 )]
@@ -491,8 +493,8 @@ pub async fn patch_token(
     params(("tokenId" = uuid::Uuid, Path, description = "API token principal id to revoke and delete")),
     responses(
         (status = 204, description = "Token revoked and deleted"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not an IAM administrator"),
+        (status = 401, description = SYSTEM_ADMIN_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Token principal not found"),
     ),
 )]

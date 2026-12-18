@@ -9,51 +9,15 @@ import type { AssistantMessage, AssistantSession, EvidenceBundle } from '@/share
 
 type AssistantEvidenceTransport = AssistantEvidenceBundle | AssistantExecutionDetail
 
-type AssistantChunkCitation = {
-  chunkId: string
-  executionId: string
-  rank: number
-  score: number
-  /** Absent when the chunk's document has been deleted since the answer. */
-  documentId?: string
-  revisionId?: string
-  documentTitle?: string
-  sectionPath: string[]
-  excerpt?: string
-}
-
-export type AssistantEvidenceView = EvidenceBundle & {
-  chunkRefs: AssistantChunkCitation[]
-  referenceSummary: {
-    returnedCount: number
-    totalCount: number
-    truncated: boolean
-  } | null
-}
-
-export function mapAssistantTurnToEvidence(
-  resp: AssistantEvidenceTransport,
-): AssistantEvidenceView {
+export function mapAssistantTurnToEvidence(resp: AssistantEvidenceTransport): EvidenceBundle {
   return {
     ...(resp.semanticVerification ? { semanticVerification: resp.semanticVerification } : {}),
     chunkRefs: resp.chunkReferences.map((reference) => ({
-      chunkId: reference.chunkId,
-      executionId: reference.executionId,
-      rank: reference.rank,
-      score: reference.score,
-      ...(reference.documentId ? { documentId: reference.documentId } : {}),
-      ...(reference.revisionId ? { revisionId: reference.revisionId } : {}),
-      ...(reference.documentTitle ? { documentTitle: reference.documentTitle } : {}),
+      ...reference,
       sectionPath: reference.sectionPath ?? [],
-      ...(reference.excerpt ? { excerpt: reference.excerpt } : {}),
+      sourceAccess: mapSourceAccess(reference.sourceAccess) ?? null,
     })),
-    referenceSummary: resp.referenceSummary
-      ? {
-          returnedCount: resp.referenceSummary.returnedCount,
-          totalCount: resp.referenceSummary.totalCount,
-          truncated: resp.referenceSummary.truncated,
-        }
-      : null,
+    referenceSummary: resp.referenceSummary ?? null,
     segmentRefs: resp.preparedSegmentReferences.map((r) => {
       const trail = r.headingTrail
       const path = r.sectionPath

@@ -486,7 +486,7 @@ test('a failed first send restores the draft without trying to submit a turn', a
   await openMockedApp(page, '/assistant', {
     authenticated: true,
     telemetryConsent: 'denied',
-    querySessionCreateUnavailable: true,
+    querySessionCreation: 'unavailable',
   })
 
   const draft = 'A draft that never reached the model.'
@@ -502,6 +502,27 @@ test('a failed first send restores the draft without trying to submit a turn', a
   await expect(send).toBeEnabled()
   await expect(page.locator('.message-list').getByText(draft, { exact: true })).toHaveCount(0)
   expect(posts).toEqual([`/v1/query/libraries/${transportSession.libraryId}/sessions`])
+})
+
+test('a new conversation outside the selected library never receives the draft', async ({
+  page,
+}) => {
+  const turns: string[] = []
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && request.url().endsWith('/turns')) turns.push(request.url())
+  })
+  await page.addInitScript(() => localStorage.setItem('ironrag.v1.locale', 'en'))
+  await openMockedApp(page, '/assistant', {
+    authenticated: true,
+    telemetryConsent: 'denied',
+    querySessionCreation: { ...transportSession, id: crypto.randomUUID(), libraryId: 'other' },
+  })
+  const textarea = page.locator('.composer textarea')
+  await textarea.fill(queryQuestion)
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(page.locator('.chat-composer').getByRole('alert')).toBeVisible()
+  await expect(textarea).toHaveValue(queryQuestion)
+  expect(turns).toEqual([])
 })
 
 test('changing conversations cannot carry a failed question or retry into the next transcript', async ({

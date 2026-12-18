@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-
 use uuid::Uuid;
 
 use crate::domains::query_ir::{
@@ -135,6 +134,23 @@ pub(super) fn technical_literal_focus_keyword_segments(
     }
 }
 
+pub(super) fn chunks_by_document(
+    chunks: &[RuntimeMatchedChunk],
+) -> (Vec<Uuid>, HashMap<Uuid, Vec<&RuntimeMatchedChunk>>) {
+    let mut order = Vec::new();
+    let mut groups = HashMap::new();
+    for chunk in chunks {
+        groups
+            .entry(chunk.document_id)
+            .or_insert_with(|| {
+                order.push(chunk.document_id);
+                Vec::new()
+            })
+            .push(chunk);
+    }
+    (order, groups)
+}
+
 pub(super) fn document_local_focus_keywords(
     question: &str,
     ir: Option<&QueryIR>,
@@ -147,7 +163,7 @@ pub(super) fn document_local_focus_keywords(
 
     let document_text = chunks
         .iter()
-        .map(|chunk| format!("{} {}", chunk.excerpt, chunk.source_text))
+        .map(|chunk| chunk.source_text.as_str())
         .collect::<Vec<_>>()
         .join("\n")
         .to_lowercase();
@@ -182,11 +198,7 @@ pub(super) fn document_local_focus_keywords(
     if local_keywords.is_empty() { question_keywords.to_vec() } else { local_keywords }
 }
 
-pub(super) fn technical_chunk_selection_score(
-    text: &str,
-    keywords: &[String],
-    _pagination_requested: bool,
-) -> isize {
+pub(super) fn technical_chunk_selection_score(text: &str, keywords: &[String]) -> isize {
     let lowered = text.to_lowercase();
     let keyword_count = keywords.len();
     keywords
@@ -257,9 +269,10 @@ pub(super) struct DocumentBalancedChunkSelection<'query, 'chunks> {
     pub(super) ir: Option<&'query QueryIR>,
     pub(super) chunks: &'chunks [RuntimeMatchedChunk],
     pub(super) keywords: &'query [String],
-    pub(super) pagination_requested: bool,
     pub(super) max_total_chunks: usize,
-    pub(super) max_chunks_per_document: usize,
+    pub(super) max_chunks_per_group: usize,
+    // Inventories distinguish revisions. Primary answer slots remain a per-document budget.
+    pub(super) group_by_revision: bool,
 }
 
 pub(super) fn select_document_balanced_chunks<'chunks>(
@@ -270,38 +283,43 @@ pub(super) fn select_document_balanced_chunks<'chunks>(
         ir,
         chunks,
         keywords,
-        pagination_requested,
         max_total_chunks,
-        max_chunks_per_document,
+        max_chunks_per_group,
+        group_by_revision,
     } = request;
-    let mut ordered_document_ids = Vec::<Uuid>::new();
-    let mut per_document_chunks = HashMap::<Uuid, Vec<&RuntimeMatchedChunk>>::new();
+    let mut ordered_source_ids = Vec::new();
+    let mut per_source_chunks = HashMap::new();
 
     for chunk in chunks {
-        if !per_document_chunks.contains_key(&chunk.document_id) {
-            ordered_document_ids.push(chunk.document_id);
-        }
-        per_document_chunks.entry(chunk.document_id).or_default().push(chunk);
+        let source = (chunk.document_id, group_by_revision.then_some(chunk.revision_id));
+        per_source_chunks
+            .entry(source)
+            .or_insert_with(|| {
+                ordered_source_ids.push(source);
+                Vec::new()
+            })
+            .push(chunk);
     }
 
-    for document_chunks in per_document_chunks.values_mut() {
-        let local_keywords = document_local_focus_keywords(question, ir, document_chunks, keywords);
+    let lookup = ir.and_then(super::source_context::EvidenceLookup::from_ir);
+    for source_chunks in per_source_chunks.values_mut() {
+        let local_keywords = document_local_focus_keywords(question, ir, source_chunks, keywords);
         let literal_inventory_boost_multiplier = query_ir_literal_inventory_boost_multiplier(ir);
-        let score_by_chunk_id = document_chunks
+        let score_by_chunk_id = source_chunks
             .iter()
             .map(|chunk| {
-                let evidence_text =
-                    format!("{} {} {}", chunk.document_label, chunk.excerpt, chunk.source_text);
-                let match_score = technical_chunk_selection_score(
-                    &evidence_text,
-                    &local_keywords,
-                    pagination_requested,
-                );
-                let inventory_score = technical_literal_inventory_score(&evidence_text)
-                    .saturating_mul(literal_inventory_boost_multiplier);
+                let evidence_text = format!("{} {}", chunk.document_label, chunk.source_text);
+                let match_score = technical_chunk_selection_score(&evidence_text, &local_keywords);
+                let inventory_score = if literal_inventory_boost_multiplier == 0 {
+                    0
+                } else {
+                    technical_literal_inventory_score(&evidence_text)
+                        .saturating_mul(literal_inventory_boost_multiplier)
+                };
                 (
                     chunk.chunk_id,
                     (
+                        lookup.as_ref().map_or(0, |key| key.score_within_document(chunk)),
                         match_score + inventory_score,
                         match_score,
                         inventory_score,
@@ -310,13 +328,14 @@ pub(super) fn select_document_balanced_chunks<'chunks>(
                 )
             })
             .collect::<HashMap<_, _>>();
-        document_chunks.sort_by(|left, right| {
-            let (left_total, left_match, left_inventory, left_score) =
+        source_chunks.sort_by(|left, right| {
+            let (left_lookup, left_total, left_match, left_inventory, left_score) =
                 score_by_chunk_id.get(&left.chunk_id).copied().unwrap_or_default();
-            let (right_total, right_match, right_inventory, right_score) =
+            let (right_lookup, right_total, right_match, right_inventory, right_score) =
                 score_by_chunk_id.get(&right.chunk_id).copied().unwrap_or_default();
-            right_total
-                .cmp(&left_total)
+            right_lookup
+                .cmp(&left_lookup)
+                .then_with(|| right_total.cmp(&left_total))
                 .then_with(|| right_match.cmp(&left_match))
                 .then_with(|| right_inventory.cmp(&left_inventory))
                 .then_with(|| right_score.total_cmp(&left_score))
@@ -324,14 +343,14 @@ pub(super) fn select_document_balanced_chunks<'chunks>(
     }
 
     let mut selected = Vec::new();
-    for target_document_slot in 0..max_chunks_per_document {
-        for document_id in &ordered_document_ids {
+    for target_source_slot in 0..max_chunks_per_group {
+        for source in &ordered_source_ids {
             if selected.len() >= max_total_chunks {
                 return selected;
             }
-            if let Some(chunk) = per_document_chunks
-                .get(document_id)
-                .and_then(|document_chunks| document_chunks.get(target_document_slot))
+            if let Some(chunk) = per_source_chunks
+                .get(source)
+                .and_then(|source_chunks| source_chunks.get(target_source_slot))
             {
                 selected.push(*chunk);
             }
@@ -425,12 +444,13 @@ mod tests {
             0,
             "General behavior without settings.",
         );
-        let config = test_chunk(
+        let mut config = test_chunk(
             document_id,
             "Alpha Connector setup guide",
             1,
             "[Main]\nalphaMerchantId = 10\nsecretKey = value\npollInterval = 30",
         );
+        config.revision_id = overview.revision_id;
         let mut ir = test_query_ir();
         ir.target_types = vec![crate::domains::query_ir::QueryTargetKind::ConfigKey];
 
@@ -443,9 +463,9 @@ mod tests {
                 "Alpha Connector configuration parameters",
                 Some(&ir),
             ),
-            pagination_requested: false,
             max_total_chunks: 1,
-            max_chunks_per_document: 1,
+            max_chunks_per_group: 1,
+            group_by_revision: true,
         });
 
         assert_eq!(selected.len(), 1);
@@ -461,13 +481,14 @@ mod tests {
             0,
             "Alpha and Beta both describe threshold control behavior in prose.",
         );
-        let exact = test_chunk(
+        let mut exact = test_chunk(
             document_id,
             "Alpha Beta comparison",
             1,
             "AlphaLimitRequests: read SAMPLE_LIMIT_REQUESTS=100\n\
              AlphaLimitWindowSeconds: read SAMPLE_LIMIT_WINDOW_SECONDS=60",
         );
+        exact.revision_id = overview.revision_id;
         let mut ir = test_query_ir();
         ir.act = QueryAct::Compare;
         ir.comparison = Some(crate::domains::query_ir::ComparisonSpec {
@@ -485,13 +506,67 @@ mod tests {
                 "How do Alpha and Beta control thresholds?",
                 Some(&ir),
             ),
-            pagination_requested: false,
             max_total_chunks: 1,
-            max_chunks_per_document: 1,
+            max_chunks_per_group: 1,
+            group_by_revision: true,
         });
 
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].chunk_id, exact.chunk_id);
+    }
+
+    #[test]
+    fn cut_display_token_cannot_displace_the_matching_source() {
+        let document_id = Uuid::now_v7();
+        let mut partial = test_chunk(document_id, "Guide", 0, "inventoryworker");
+        partial.excerpt = crate::services::query::execution::focused_excerpt_for(
+            &partial.source_text,
+            &[],
+            "inventory".len(),
+        );
+        assert_eq!(partial.excerpt, "inventory...");
+        let mut exact = test_chunk(document_id, "Guide", 1, "inventory");
+        exact.revision_id = partial.revision_id;
+        exact.score = Some(0.1);
+        let chunks = [partial, exact];
+        let selected = select_document_balanced_chunks(DocumentBalancedChunkSelection {
+            question: "inventory",
+            ir: None,
+            chunks: &chunks,
+            keywords: &["inventory".into()],
+            max_total_chunks: 1,
+            max_chunks_per_group: 1,
+            group_by_revision: true,
+        });
+        assert_eq!(selected[0].chunk_id, chunks[1].chunk_id);
+    }
+
+    #[test]
+    fn document_balanced_selection_keeps_revision_sources_within_total_limit() {
+        let document_id = Uuid::now_v7();
+        let first = test_chunk(document_id, "Routes", 0, "GET /one");
+        let mut second = test_chunk(document_id, "Routes", 1, "GET /two");
+        second.revision_id = first.revision_id;
+        let other_first = test_chunk(document_id, "Routes", 0, "GET /three");
+        let mut other_second = test_chunk(document_id, "Routes", 1, "GET /four");
+        other_second.revision_id = other_first.revision_id;
+        let chunks = [first, second, other_first, other_second];
+
+        let selected = select_document_balanced_chunks(DocumentBalancedChunkSelection {
+            question: "Which endpoints are defined?",
+            ir: None,
+            chunks: &chunks,
+            keywords: &[],
+            max_total_chunks: 3,
+            max_chunks_per_group: 2,
+            group_by_revision: true,
+        });
+
+        let revisions = selected.iter().map(|chunk| chunk.revision_id).collect::<Vec<_>>();
+        assert_eq!(
+            revisions,
+            [chunks[0].revision_id, chunks[2].revision_id, chunks[0].revision_id]
+        );
     }
 
     #[test]

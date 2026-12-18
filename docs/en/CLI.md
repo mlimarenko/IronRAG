@@ -16,7 +16,7 @@ cargo build --release -p ironrag-backend --bin ironrag-cli --bin ironrag-mainten
 ```
 
 Both programs read server settings and connect directly to PostgreSQL.
-Check `IRONRAG_DATABASE_URL` first. Only `ironrag-cli version`, `probe` and
+Check `IRONRAG_DATABASE_URL` first. In `ironrag-cli`, `version`, `probe` and
 `financial-policy-fingerprint` need neither server settings nor a database.
 Append `--help` to any command for full syntax.
 
@@ -36,7 +36,7 @@ Run these commands after `ironrag-cli`:
 | `backfill-acronym-aliases <library>` | Add acronyms found in entity evidence |
 | `backfill-document-parents <library>` | Restore parent links and attachment roles. Check for unresolved child images |
 
-Both `backfill` commands take a library slug and are safe to repeat.
+Both `backfill` commands take a library `slug` and are safe to repeat.
 Change users, passwords, grants and tokens through [IAM](./IAM.md), not a
 direct database connection.
 
@@ -132,39 +132,91 @@ Recording non-delivery is different from retrying a delivery.
 
 ## Rebuilds and scheduled jobs
 
-Run `rebuild` manually. It can incur provider charges.
+### Resume a job
 
-| Command | When to use it |
-| --- | --- |
-| `rebuild vector-plane --source-library <uuid>` | After [changing an embedding model](./AI-BINDINGS.md#change-the-embedding-model) |
-| `rebuild entity-embeddings --library <uuid>` | Recompute entity vectors. Requires an active `embed_chunk` binding |
-| `rebuild runtime-graph --library <uuid>` | Rebuild the graph. Without `--library`, process all libraries. A `StateConflict` allows other libraries to proceed but results in a nonzero exit |
-
-The background `graph.projection` job rebuilds the graph from stored data.
-If the sources change during the rebuild, the scheduler rolls it back and
-tries again later. A write conflict does not count as a failed attempt.
-
-To block changes to one library during a manual rebuild, add
-`--fence-writers --fence-deadline <UTC>` with a future UTC deadline.
-Document submissions may return `503 database_contention` while the lock is held.
-If the deadline expires before publication, PostgreSQL rolls back the rebuild.
-
-`lease summary` counts `pending`, `leased` and `dead_letter` jobs for each
-class with at least one job in those states. Pass a class name from the
-summary to `lease show` to see attempts, `next_due_at` and the last error:
+`lease summary` counts jobs by class and state: `pending`, `leased` and
+`dead_letter`. The scheduler stops picking up a job in `dead_letter`.
+For example, to find out why a graph rebuild stopped:
 
 ```sh
 ironrag-maintenance lease show --class graph.projection --state dead_letter --json
 ```
 
-Both commands skip historical `completed` and `failed` rows. By default,
-`lease show` lists up to 100 jobs in `next_due_at` order.
+1. Find the library UUID in `scope_id`. Save `attempts`, `error_code` and
+   `error_text` before resetting the job. By default, `lease show` lists up
+   to 100 jobs in `next_due_at` order. Both commands skip historical
+   `completed` and `failed` rows.
+2. Fix the cause, then run `lease clear-failure --class graph.projection --library <uuid>`.
+   This clears the error and attempt count and returns one job to `pending`.
+   It does not run the job. Omitting `--library` selects an instance-wide job,
+   not every library.
+3. Repeat `lease show` without `--state dead_letter`. Increase `--limit` if
+   the library is not in the first 100 rows. A reset clears `last_started_at`
+   but keeps `last_completed_at` and `last_success_at`. After the next run,
+   check that `last_success_at` advanced. A deferral updates the completion
+   time, not the success time.
+4. Check `graphStatus` in the [library summary](./PIPELINE.md#check-through-the-api).
+   A successful check need not publish a new snapshot. The scheduler skips
+   the rebuild if the graph is already current.
 
-- After fixing the cause, `lease clear-failure --class <class> --library <uuid>`
-  returns a `dead_letter` job to `pending`. Omitting `--library` selects
-  instance scope, not every library.
-- `lease reap-stale --stale-after-secs 300` releases jobs with expired
-  heartbeats. The scheduler normally handles this.
+For jobs stuck in `leased`, `lease reap-stale --stale-after-secs 300` releases
+all jobs whose last heartbeat was over 300 seconds ago. The scheduler normally
+handles this.
+
+### Choose a manual rebuild
+
+| Command | When to use it |
+| --- | --- |
+| `rebuild runtime-graph --library <uuid>` | Build the graph from stored extractions without calling a model |
+| `rebuild vector-plane --source-library <uuid>` | Recompute chunk and entity vectors after [changing the model](./AI-BINDINGS.md#change-the-embedding-model) |
+| `rebuild entity-embeddings --library <uuid>` | Recompute entity vectors only |
+
+Both vector commands use the active `embed_chunk` binding. The provider may
+charge for each run, including retries.
+
+Without `--library`, `rebuild runtime-graph` processes **all libraries**.
+On `StateConflict` it continues with the next library and exits with a
+nonzero status at the end.
+
+### Why the graph did not update
+
+If `error_text` reports `EOF`, check the PostgreSQL log at the time of the
+failure. `terminating connection due to transaction timeout` means the whole
+transaction ran out of time. In the worker log, find the last
+`runtime graph rebuild phase` for that `library_id` during this attempt.
+The `phase` field identifies the last stage started. If the initial check
+for an up-to-date graph timed out, the attempt has no such entry.
+
+For `refused projection`, check which group fell short in the error message.
+Both `graph.projection` and `rebuild runtime-graph` reuse stored data
+(`DerivedOnly`). Publication requires at least 90% of the documents in
+each group to pass:
+
+| Document group | What IronRAG checks |
+| --- | --- |
+| Baseline | The rebuilt graph retains the document |
+| All readable documents | Extraction completed for the current revision |
+| Documents whose extraction produced data | The rebuilt graph includes the document |
+
+An empty group passes. For a `ready` graph, the baseline comes from the
+current or previous version, whichever has more readable documents after
+excluding confirmed zero results. An empty graph can replace a nonempty
+ready graph only if there are readable documents and the current extraction
+attempt confirmed a zero result for each one.
+
+If a check fails, IronRAG keeps the published graph and queues no new extractions.
+Check `missingCurrentExtractionDocumentCount` with
+`GET /v1/knowledge/libraries/{libraryId}/graph/reextract`. A `POST` to the
+same endpoint queues extractions and may incur charges.
+
+If sources change before publication, the scheduler rolls back the rebuild
+and tries again later. A write conflict does not count as a failed attempt.
+
+To block changes during a manual rebuild, use
+`rebuild runtime-graph --library <uuid> --fence-writers --fence-deadline <UTC>`.
+Both the library and a future UTC deadline are required.
+Document submissions may return `503 database_contention` while the lock is held.
+If the deadline expires before publication, PostgreSQL rolls back the rebuild.
 
 ## Schema rollout
 
@@ -184,8 +236,9 @@ the sequence and baseline checksum.
 Transitions between historical versions of `0001_init.sql` require the
 matching release command. Compare the exact source SHA-384 with the
 [baseline revisions](../../apps/api/src/services/maintenance/baseline_delta.rs).
-Stop API, workers, connectors and other writers. Verify a consistent backup
-of database, files and keys and the ability to restore in isolation.
+Before stopping any service, verify the [online backup](./INSTALL.md#upgrades)
+and confirm you can restore the database and files in isolation with the saved
+keys. Stop the API, workers, connectors and other writers for the migration.
 
 Without `--apply`, the command checks preconditions. Review the report before
 running the same command with `--apply` using the same image during the
@@ -214,7 +267,7 @@ filename or source identity from a mutable document title.
 
 Include `recoverySnapshotId`, `sourceBaselineSha384`, `admittedBy` and
 `revisions`. Each revision needs `revisionId`, `documentId`, `workspaceId`,
-`libraryId`, `storageKey`, a complete [replacement object](./PIPELINE.md#source-visibility-and-replacement)
+`libraryId`, `storageKey`, a complete [`replacement` object](./PIPELINE.md#source-visibility-and-replacement)
 with explicit `null` for absent metadata, and `sourceEvidence`:
 
 - `kind: source_blob` requires `storageKey` and verifies the source size and SHA-256.

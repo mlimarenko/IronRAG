@@ -120,13 +120,19 @@ pub struct KnowledgeChunkSupportReferenceRow {
 
 /// Text-free identity of one chunk used to select bounded references before
 /// reading any chunk bodies.
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone)]
 pub struct KnowledgeChunkReferenceMetadataRow {
     pub chunk_id: Uuid,
+    pub workspace_id: Uuid,
+    pub library_id: Uuid,
     pub document_id: Uuid,
     pub revision_id: Uuid,
     pub section_path: Vec<String>,
     pub heading_trail: Vec<String>,
+    pub document_title: Option<String>,
+    pub content_source_kind: String,
+    pub source_uri: Option<String>,
+    pub storage_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

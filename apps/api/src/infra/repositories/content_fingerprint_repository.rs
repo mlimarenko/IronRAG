@@ -13,8 +13,8 @@ pub async fn get_current_revision_id(
         .await
 }
 
-pub async fn revision_is_current(
-    postgres: &PgPool,
+pub async fn revision_is_current<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     document_id: Uuid,
     revision_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
@@ -24,7 +24,7 @@ pub async fn revision_is_current(
     )
     .bind(document_id)
     .bind(revision_id)
-    .fetch_one(postgres)
+    .fetch_one(executor)
     .await
 }
 
@@ -141,34 +141,28 @@ pub async fn graph_projection_is_current(
     graph_projection_is_current_with_executor(postgres, selected).await
 }
 
-/// Checks the same public membership on a writer's transaction before commit.
-pub async fn graph_projection_is_current_with_executor<'e, E>(
-    executor: E,
-    selected: super::RuntimeGraphProjectionIdentity,
-) -> Result<bool, sqlx::Error>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-{
-    // Keep stale-target existence checks as keyed probes: unrelated libraries
-    // must not become a full-table hashed subplan for this library's request.
-    sqlx::query_scalar(
-        "with selected_snapshot as materialized (
-             select library_id, projection_version, node_count, edge_count from runtime_graph_snapshot
+// Readers select a published identity. Rebuilds check the same evidence against
+// their staged counts before locking the catalog and replacing that identity.
+// Reject every stale binding first. Coverage then needs only the target IDs:
+// every remaining witness for a selected target is necessarily current.
+macro_rules! projection_membership_sql {
+    (published $(, $head:literal)?) => {
+        projection_membership_sql!(
+            "select library_id, projection_version, node_count, edge_count from runtime_graph_snapshot
              where library_id = $1 and projection_version = $2
-               and topology_generation = $3 and graph_status in ('ready', 'empty')
-         ), current_revisions as materialized (
+               and topology_generation = $3 and graph_status in ('ready', 'empty')"
+            $(, $head)?
+        )
+    };
+    ($snapshot:literal $(, $head:literal)?) => {
+        concat!(
+            "with selected_snapshot as materialized (",
+            $snapshot,
+            "), current_revisions as materialized (
              select document_id, revision_id, library_id from content_current_revision
-             where library_id = $1 and exists (select 1 from selected_snapshot)
-         ), evidence_targets as materialized (
-             select evidence.target_id, evidence.target_kind,
-                    bool_or(coalesce((evidence.document_id, evidence.revision_id, evidence.library_id)
-                        in (select document_id, revision_id, library_id from current_revisions), false)) as has_current,
-                    bool_or(not coalesce((evidence.document_id, evidence.revision_id, evidence.library_id)
-                        in (select document_id, revision_id, library_id from current_revisions), false)) as has_stale
-             from runtime_graph_evidence evidence
-             where evidence.library_id = $1 and exists (select 1 from selected_snapshot)
-             group by evidence.target_id, evidence.target_kind
-         )
+             where library_id = $1 and exists (select 1 from selected_snapshot) ",
+            $($head,)?
+            ")
          select exists (select 1 from selected_snapshot) and not exists (
             select 1 from selected_snapshot snapshot
             where (snapshot.node_count > 0) <> exists (
@@ -196,32 +190,78 @@ where
                     and evidence.revision_id = current_revision.revision_id
               ))
          ) and not exists (
-            (select node.id from runtime_graph_node node
-             where node.library_id = $1 and node.projection_version = $2)
-            except
-            (select evidence.target_id from evidence_targets evidence
-             where evidence.target_kind = 'node' and evidence.has_current)
-         ) and not exists (
-            (select edge.id from runtime_graph_edge edge
-             where edge.library_id = $1 and edge.projection_version = $2)
-            except
-            (select evidence.target_id from evidence_targets evidence
-             where evidence.target_kind = 'edge' and evidence.has_current)
-         ) and not exists (
-            select 1 from evidence_targets evidence
-            where evidence.has_stale and exists (select 1 from selected_snapshot)
+            select 1 from runtime_graph_evidence evidence
+            where evidence.library_id = $1 and exists (select 1 from selected_snapshot)
+              and not coalesce((evidence.document_id, evidence.revision_id, evidence.library_id)
+                  in (select document_id, revision_id, library_id from current_revisions), false)
               and ((evidence.target_kind = 'node' and exists (
                     select 1 from runtime_graph_node node
                     where node.id = evidence.target_id and node.projection_version = $2 offset 0))
                 or (evidence.target_kind = 'edge' and exists (
                     select 1 from runtime_graph_edge edge
                     where edge.id = evidence.target_id and edge.projection_version = $2 offset 0)))
-         )",
-    )
+         ) and not exists (
+            (select id from runtime_graph_node where library_id = $1 and projection_version = $2)
+            except
+            (select target_id from runtime_graph_evidence where library_id = $1 and target_kind = 'node')
+         ) and not exists (
+            (select id from runtime_graph_edge where library_id = $1 and projection_version = $2)
+            except
+            (select target_id from runtime_graph_evidence where library_id = $1 and target_kind = 'edge')
+         )"
+        )
+    };
+}
+
+pub async fn graph_projection_is_current_with_executor<'e, E>(
+    executor: E,
+    selected: super::RuntimeGraphProjectionIdentity,
+) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query_scalar(projection_membership_sql!(published))
+        .bind(selected.library_id)
+        .bind(selected.projection_version)
+        .bind(selected.topology_generation)
+        .fetch_one(executor)
+        .await
+}
+
+pub(crate) async fn rebuild_sources_match_projection(
+    connection: &mut sqlx::PgConnection,
+    candidate: &super::RuntimeGraphSnapshotInput<'_>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(projection_membership_sql!(
+        "select $1::uuid as library_id, $2::bigint as projection_version,
+                $3::integer as node_count, $4::integer as edge_count"
+    ))
+    .bind(candidate.library_id)
+    .bind(candidate.projection_version)
+    .bind(candidate.node_count)
+    .bind(candidate.edge_count)
+    .fetch_one(connection)
+    .await
+}
+
+/// Evaluate the same projection with one prospective readable head. The
+/// publisher must verify the source generation, snapshot and actual head.
+pub(crate) async fn projection_matches_proposed_head(
+    connection: &mut sqlx::PgConnection,
+    selected: super::RuntimeGraphProjectionIdentity,
+    document_id: Uuid,
+    revision_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(projection_membership_sql!(
+        published,
+        "and document_id <> $4 union all select $4::uuid, $5::uuid, $1"
+    ))
     .bind(selected.library_id)
     .bind(selected.projection_version)
     .bind(selected.topology_generation)
-    .fetch_one(executor)
+    .bind(document_id)
+    .bind(revision_id)
+    .fetch_one(connection)
     .await
 }
 

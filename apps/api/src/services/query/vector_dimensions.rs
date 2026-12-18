@@ -34,7 +34,8 @@ mod validation;
 pub(crate) use inventory::{
     ensure_active_embedding_profile_key, ensure_embedding_profile_inventory_version_current,
     ensure_library_embedding_profile_indexed, inspect_library_embedding_profile_indexed_uncached,
-    load_embedding_profile_inventory_version, validate_active_embedding_profile_key,
+    load_active_embedding_profile_key, load_embedding_profile_inventory_version,
+    validate_active_embedding_profile_key,
 };
 pub(crate) use validation::{
     validate_embedding_batch_dimensions, validate_embedding_vector_dimensions,

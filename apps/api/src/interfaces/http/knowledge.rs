@@ -25,6 +25,7 @@ use crate::{
         authorization::{
             POLICY_KNOWLEDGE_READ, POLICY_KNOWLEDGE_WRITE, load_library_and_authorize,
         },
+        middleware::benchmark_guard::BENCHMARK_REFUSED,
         router_support::ApiError,
     },
     services::{
@@ -43,6 +44,9 @@ use crate::{
         },
     },
 };
+
+const KNOWLEDGE_READ_REQUIRED: &str = "Check credentials and access to this library: document_read, library_read, query_run or workspace_admin";
+const GRAPH_NOT_READY: &str = "The graph snapshot is unavailable or changed during the request";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -164,8 +168,8 @@ pub struct GraphReextractBatchResponse {
     params(("libraryId" = uuid::Uuid, Path, description = "Library identifier")),
     responses(
         (status = 200, description = "Current graph extraction coverage and recovery queue depth", body = GraphReextractProgressResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Library not found"),
     ),
 )]
@@ -199,8 +203,8 @@ pub async fn get_graph_reextract_progress(
     responses(
         (status = 200, description = "Bounded graph_refresh batch enqueued", body = GraphReextractBatchResponse),
         (status = 400, description = "batchSize is outside the supported range"),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 401, description = "Authentication or permission to update documents in this library is missing"),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Library not found"),
     ),
 )]
@@ -239,7 +243,9 @@ pub async fn enqueue_graph_reextract_batch(
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
 pub struct KnowledgeListPageQuery {
+    /// Omit for the first page. Pass the previous page's `nextCursor` unchanged.
     pub cursor: Option<String>,
+    /// Page size. Defaults to 50. The server clamps values to 1–500.
     pub limit: Option<u32>,
 }
 
@@ -308,11 +314,11 @@ pub struct KnowledgeRelationDetailResponse {
 pub struct KnowledgeLibrarySummaryResponse {
     library_id: Uuid,
     document_counts_by_status: BTreeMap<String, i64>,
-    /// Effective publication status, including denial before derived cleanup.
+    /// Graph status after checking the current source revisions.
     graph_status: ironrag_contracts::graph::GraphStatus,
-    /// Last stored count; only usable when graphStatus is ready, partial or empty.
+    /// Nodes in the readable graph, including document nodes. Zero without a readable graph.
     node_count: i64,
-    /// Last stored count; only usable when graphStatus is ready, partial or empty.
+    /// Directed edges in the readable graph. Zero without a readable graph.
     edge_count: i64,
     graph_ready_document_count: i64,
     graph_sparse_document_count: i64,
@@ -514,8 +520,8 @@ impl From<KnowledgeChunkRow> for KnowledgeMentionedChunkRow {
     responses(
         (status = 200, description = "Existing terminal graph preparation", body = KnowledgeGraphPreparationResponse),
         (status = 202, description = "Graph preparation admitted in the background", body = KnowledgeGraphPreparationResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Library not found"),
         (status = 409, description = "Graph projection is not published"),
         (status = 503, description = "Preparation capacity is temporarily awaiting cleanup"),
@@ -557,9 +563,9 @@ pub async fn create_graph_preparation(
     ),
     responses(
         (status = 200, description = "Small graph preparation status and validated identity", body = KnowledgeGraphPreparationResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
-        (status = 404, description = "Preparation not found in this library"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library or preparation not found in the requested scope"),
     ),
 )]
 pub async fn get_graph_preparation(
@@ -589,9 +595,9 @@ pub async fn get_graph_preparation(
     ),
     responses(
         (status = 200, description = "Complete compact NDJSON graph with validated terminal frame", content_type = "application/x-ndjson", body = String),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
-        (status = 404, description = "Preparation not found in this library"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library or preparation not found in the requested scope"),
         (status = 409, description = "Preparation is not ready or is superseded"),
         (status = 410, description = "Preparation has expired"),
     ),
@@ -656,9 +662,10 @@ fn preparation_api_error(error: PreparationError) -> ApiError {
     ),
     responses(
         (status = 200, description = "Knowledge entity detail", body = KnowledgeEntityDetailResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the entity"),
-        (status = 404, description = "Entity not found"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library not found or entity unavailable in this graph"),
+        (status = 409, description = GRAPH_NOT_READY),
     ),
 )]
 pub async fn get_entity(
@@ -761,8 +768,11 @@ pub struct KnowledgeRelationListResponse {
     ),
     responses(
         (status = 200, description = "Knowledge relations for the library", body = KnowledgeRelationListResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 400, description = "Invalid cursor or limit"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library not found"),
+        (status = 409, description = GRAPH_NOT_READY),
     ),
 )]
 pub async fn list_relations(
@@ -834,9 +844,10 @@ pub async fn list_relations(
     ),
     responses(
         (status = 200, description = "Knowledge relation detail", body = KnowledgeRelationDetailResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the relation"),
-        (status = 404, description = "Relation not found"),
+        (status = 401, description = KNOWLEDGE_READ_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
+        (status = 404, description = "Library not found or relation unavailable in this graph"),
+        (status = 409, description = GRAPH_NOT_READY),
     ),
 )]
 pub async fn get_relation(

@@ -49,6 +49,7 @@ pub(crate) async fn resolve_search_embedding_context(
     state: &AppState,
     library_id: Uuid,
     query_text: &str,
+    ui: Option<&UiToolInvocation>,
 ) -> Result<SearchEmbeddingResolution, ApiError> {
     let _vector_guard = state
         .application_services
@@ -78,6 +79,9 @@ pub(crate) async fn resolve_search_embedding_context(
     // provider ledger can attribute every physical send instead of refusing it.
     let mut provider_call =
         ProviderCallReservation::reserve_knowledge_search(state, library_id, &binding).await?;
+    if let Some(call) = ui {
+        call.track_send(BillingExecutionOwnerKind::KnowledgeSearch, provider_call.send_scope())?;
+    }
     let embedding_result = with_single_provider_attempt(provider_call.scoped(
         state.llm_gateway.embed(EmbeddingRequest {
             provider_kind: binding.provider_kind.clone(),

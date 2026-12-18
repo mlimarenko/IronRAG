@@ -125,7 +125,7 @@ pub(super) async fn prepare_conversation_turn(
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
 
     conversation = refresh_conversation_title(state, conversation, &content_text).await?;
-    let conversation_turns = load_replayable_history_turns(state, conversation.id).await?;
+    let conversation_turns = load_replayable_history_turns(state, &conversation).await?;
     let conversation_context = conversation_runtime_context(
         &conversation_turns,
         request_turn.id,
@@ -160,20 +160,50 @@ pub(super) async fn prepare_conversation_turn(
 /// portal turn's history.
 async fn load_replayable_history_turns(
     state: &AppState,
-    conversation_id: Uuid,
+    conversation: &query_repository::QueryConversationRow,
 ) -> Result<Vec<query_repository::QueryTurnRow>, ApiError> {
     let mut turns =
-        query_repository::list_turns_by_conversation(&state.persistence.postgres, conversation_id)
+        query_repository::list_turns_by_conversation(&state.persistence.postgres, conversation.id)
             .await
             .map_err(|error| {
                 ApiError::internal_with_log(error, "conversation history lookup failed")
             })?;
     let execution_ids = turns.iter().filter_map(|turn| turn.execution_id).collect::<Vec<_>>();
-    let excluded =
+    let mut excluded =
         crate::services::mcp::access::non_replayable_count_execution_ids(state, &execution_ids)
             .await?;
+    let rows = query_repository::list_execution_protected_documents(
+        &state.persistence.postgres,
+        &execution_ids,
+    )
+    .await
+    .map_err(|error| ApiError::internal_with_log(error, "conversation history lookup failed"))?;
+    excluded.extend(protected_history_execution_ids(
+        &execution_ids,
+        rows,
+        conversation.workspace_id,
+        conversation.library_id,
+    ));
     turns.retain(|turn| turn.execution_id.is_none_or(|id| !excluded.contains(&id)));
     Ok(turns)
+}
+
+pub(super) fn protected_history_execution_ids(
+    execution_ids: &[Uuid],
+    rows: Vec<query_repository::ExecutionProtectedDocuments>,
+    workspace_id: Uuid,
+    library_id: Uuid,
+) -> std::collections::BTreeSet<Uuid> {
+    let mut protected = execution_ids.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    for row in rows {
+        if row.workspace_id == workspace_id
+            && row.library_id == library_id
+            && row.documents.is_empty()
+        {
+            protected.remove(&row.execution_id);
+        }
+    }
+    protected
 }
 
 fn conversation_runtime_context(
@@ -193,6 +223,7 @@ fn conversation_runtime_context(
 
 pub(super) async fn prior_agent_grounded_answer_context(
     state: &AppState,
+    auth: &AuthContext,
     conversation: &query_repository::QueryConversationRow,
     library: &CatalogLibrary,
     conversation_context: &ConversationRuntimeContext,
@@ -202,7 +233,7 @@ pub(super) async fn prior_agent_grounded_answer_context(
     }
     prior_replay_context(
         conversation.id,
-        load_prior_grounded_answer_context(state, conversation.id, library.id).await,
+        load_prior_grounded_answer_context(state, auth, conversation.id, library.id).await,
     )
 }
 
@@ -233,5 +264,6 @@ pub(super) fn replay_unavailable_context() -> PriorGroundedAnswerContext {
     PriorGroundedAnswerContext {
         messages: Vec::new(),
         manifest: AgentEvidenceManifest { sources: Vec::new(), selection_bounded: true },
+        protected_documents: Vec::new(),
     }
 }

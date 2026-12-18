@@ -16,17 +16,16 @@ pub(crate) fn apply_semantic_report(
     report: SemanticVerificationReport,
 ) {
     let formal_blocked = has_formal_blocker(verification);
+    // A typed outcome supersedes the formal pass's provisional semantic status.
+    verification.warnings.retain(|warning| match warning.code.as_str() {
+        "semantic_verification_not_run" | "semantic_verification_partial" | "semantic_not_run" => {
+            false
+        }
+        "semantic_evidence_need_unverified" => !matches!(report.outcome, Outcome::Completed { .. }),
+        _ => true,
+    });
     match &report.outcome {
         Outcome::Completed { assessment } => {
-            verification.warnings.retain(|warning| {
-                !matches!(
-                    warning.code.as_str(),
-                    "semantic_not_run"
-                        | "semantic_verification_not_run"
-                        | "semantic_verification_partial"
-                        | "semantic_evidence_need_unverified"
-                )
-            });
             let (state, warning) = assessment_state(assessment);
             verification.state = preserve_formal_floor(verification, state, formal_blocked);
             if let Some(code) = warning {
@@ -116,6 +115,43 @@ pub(crate) fn has_formal_blocker(verification: &RuntimeAnswerVerification) -> bo
         })
 }
 
+/// A completed semantic judgment may replace the draft with a typed
+/// clarification only when insufficient evidence is the sole formal blocker.
+/// Failed verification, invalid provenance, literals and non-semantic blockers
+/// keep their ordinary refusal path.
+pub(crate) fn completed_semantic_insufficient_evidence_only(
+    verification: &RuntimeAnswerVerification,
+) -> bool {
+    matches!(
+        verification.semantic_verification.as_ref().map(|report| &report.outcome),
+        Some(Outcome::Completed { assessment })
+            if assessment.claim_support == Support::InsufficientEvidence
+    ) && verification.state == State::InsufficientEvidence
+        && verification.unsupported_literals.is_empty()
+        && !verification.warnings.iter().any(|warning| {
+            !warning.code.starts_with("semantic_")
+                && verification_warning_blocks_factual_readiness(&warning.code)
+        })
+}
+
+/// The same rule for a purely semantic contradiction: `Completed` with
+/// `Contradicted` sets `Conflicting`, but a formal conflicting-source warning
+/// or literal blocker still keeps the ordinary refusal path.
+pub(crate) fn completed_semantic_contradiction_only(
+    verification: &RuntimeAnswerVerification,
+) -> bool {
+    matches!(
+        verification.semantic_verification.as_ref().map(|report| &report.outcome),
+        Some(Outcome::Completed { assessment })
+            if assessment.claim_support == Support::Contradicted
+    ) && verification.state == State::Conflicting
+        && verification.unsupported_literals.is_empty()
+        && !verification.warnings.iter().any(|warning| {
+            !warning.code.starts_with("semantic_")
+                && verification_warning_blocks_factual_readiness(&warning.code)
+        })
+}
+
 fn append_warning(verification: &mut RuntimeAnswerVerification, code: &str) {
     if !verification.warnings.iter().any(|warning| warning.code == code) {
         verification.warnings.push(QueryVerificationWarning {
@@ -124,6 +160,28 @@ fn append_warning(verification: &mut RuntimeAnswerVerification, code: &str) {
             related_segment_id: None,
             related_fact_id: None,
         });
+    }
+}
+
+/// Strict visibility otherwise replaces a supported excerpt-only answer with
+/// a generic refusal. Never reinterpret a stored receipt or a lenient list.
+pub(super) fn preserve_strict_excerpt_answer(report: &mut SemanticVerificationReport) {
+    use ironrag_contracts::assistant::semantic_verification::SemanticEvidenceScope;
+    let Outcome::Completed { assessment } = &mut report.outcome else { return };
+    if assessment.response_classification == Response::FactualAnswer
+        && assessment.claim_support == Support::Supported
+        && assessment.completeness == Completeness::Undetermined
+        && report
+            .sources
+            .iter()
+            .all(|source| source.scope == SemanticEvidenceScope::SelectedExcerpt)
+        && assessment.units.iter().all(|unit| {
+            !unit.asserts_document_absence
+                && unit.word_count_claims.is_empty()
+                && unit.word_document_count_claims.is_empty()
+        })
+    {
+        assessment.response_classification = Response::CorrectSourceBoundedAbstention;
     }
 }
 

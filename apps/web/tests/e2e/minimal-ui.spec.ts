@@ -8,6 +8,7 @@ import {
   chooseOption,
   contrast,
   expectSelectToFit,
+  openLibraryBindings,
   openMockedApp,
   watchBrowserIssues,
 } from './mock-app'
@@ -25,6 +26,155 @@ async function graphFixture() {
       .map((frame: unknown) => JSON.stringify(frame))
       .join('\n') + '\n'
   )
+}
+
+for (const theme of ['light', 'dark'] as const) {
+  for (const width of [1440, 820, 320]) {
+    test(`selects graph nodes by keyboard at ${width}px in ${theme}`, async ({
+      page,
+    }, testInfo) => {
+      const issues = watchBrowserIssues(page)
+      await page.setViewportSize({ width, height: 800 })
+      await page.addInitScript((value) => {
+        localStorage.setItem('ironrag.v1.theme', JSON.stringify(value))
+        localStorage.setItem('ironrag.v1.locale', 'en')
+      }, theme)
+      const graphNdjson = await graphFixture()
+      const frames = graphNdjson
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+      const chosen = frames
+        .find((frame) => frame.s === 'nodes')
+        .d.find((node: { l: string }) => node.l === 'Chosen node')
+      const ids = frames.find((frame) => frame.s === 'id_map').m
+      const entityId = Object.keys(ids).find((id) => ids[id] === chosen.i)!
+      const timestamp = '2026-01-01T00:00:00Z'
+      await openMockedApp(page, '/graph', {
+        authenticated: true,
+        telemetryConsent: 'denied',
+        graphNdjson,
+        graphEntity: {
+          entity: {
+            entityId,
+            libraryId: catalogLibrary().id,
+            canonicalLabel: chosen.l,
+            entityType: chosen.t,
+            entityState: chosen.es,
+            supportCount: chosen.s,
+            aliases: [],
+            freshnessGeneration: 1,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+            summary: 'Details from the selected entity',
+          },
+          graphEvidenceSummary: {
+            blockBackedCount: 0,
+            chunkBackedCount: 0,
+            evidenceCount: 0,
+            factBackedCount: 0,
+          },
+          mentionEdges: [],
+          mentionedChunks: [],
+          supportingEvidence: [],
+          supportingEvidenceEdges: [],
+          supportingTypedFacts: [],
+        },
+        dashboard: opsLibraryDashboard({
+          graph: { ...opsLibraryDashboard().graph, nodeCount: 30, edgeCount: 20 },
+        }),
+      })
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+      const search = page.getByRole('searchbox', { name: 'Search nodes' })
+      const selector = page.locator('.graph-node-selector button')
+      await expect(selector).toBeEnabled()
+      const canvas = page.locator('.graph-canvas__gl')
+      await canvas.scrollIntoViewIfNeeded()
+      await expect
+        .poll(() =>
+          canvas.evaluate((el) => {
+            const rect = el.getBoundingClientRect()
+            return (
+              document.elementFromPoint(
+                rect.left + rect.width / 2,
+                Math.min(rect.bottom - 10, innerHeight - 10),
+              ) === el
+            )
+          }),
+        )
+        .toBe(true)
+      await selector.focus()
+      await expect(selector).toHaveCSS('outline-style', 'solid')
+      const colors = await selector.evaluate((button) => {
+        const style = getComputedStyle(button)
+        const toolbar = getComputedStyle(button.closest('.graph-toolbar')!)
+        return {
+          text: style.color,
+          background: style.backgroundColor,
+          focus: style.outlineColor,
+          help: getComputedStyle(button.nextElementSibling!).color,
+          surface: toolbar.backgroundColor,
+        }
+      })
+      expect(contrast(colors.text, colors.background)).toBeGreaterThanOrEqual(4.5)
+      expect(contrast(colors.focus, colors.surface)).toBeGreaterThanOrEqual(3)
+      expect(contrast(colors.help, colors.surface)).toBeGreaterThanOrEqual(4.5)
+      const first = await selector.innerText()
+      await selector.press('End')
+      await expect(selector).not.toHaveText(first)
+      await selector.press('Home')
+      await expect(selector).toHaveText(first)
+      await selector.press('ArrowDown')
+      await expect(selector).not.toHaveText(first)
+      await search.fill('Chosen node')
+      await selector.focus()
+      await expect(selector).toContainText('Chosen node')
+      await expect(selector).toHaveAttribute('title', /^Chosen node \([a-f0-9-]{36}\)$/)
+      await page.screenshot({ path: testInfo.outputPath('graph-keyboard.png') })
+      await selector.press('Enter')
+      const inspector = page.locator('.graph-inspector')
+      await expect(inspector.locator('h2')).toHaveText('Chosen node')
+      await expect(inspector.locator('.node-summary')).toHaveText(
+        'Details from the selected entity',
+      )
+      expect(new URL(page.url()).searchParams.get('nodeId')).toBe(entityId)
+      await expect(selector).toBeFocused()
+      const selectorBox = (await selector.boundingBox())!
+      const inspectorBox = (await inspector.boundingBox())!
+      expect(selectorBox.y + selectorBox.height).toBeLessThanOrEqual(inspectorBox.y)
+      await page.screenshot({ path: testInfo.outputPath('graph-inspector-focus.png') })
+      await inspector.getByRole('button', { name: 'Close', exact: true }).focus()
+      await page.keyboard.press('Escape')
+      await expect(inspector).toBeHidden()
+      await expect(selector).toBeFocused()
+      await selector.press('Space')
+      await expect(inspector.locator('h2')).toHaveText('Chosen node')
+      await page.keyboard.press('Escape')
+      await page.keyboard.press('Tab')
+      await expect(selector).not.toBeFocused()
+      await search.clear()
+      await canvas.scrollIntoViewIfNeeded()
+      const box = (await canvas.boundingBox())!
+      const x = box.x + box.width / 2
+      const y = box.y + box.height - 16
+      await page.mouse.move(x, y)
+      const beforeZoom = await canvas.screenshot()
+      await page.mouse.wheel(0, -180)
+      await expect.poll(async () => !(await canvas.screenshot()).equals(beforeZoom)).toBe(true)
+      const beforePan = await canvas.screenshot()
+      await page.mouse.down()
+      await page.mouse.move(x + 40, y - 45, { steps: 6 })
+      await page.mouse.up()
+      await expect.poll(async () => !(await canvas.screenshot()).equals(beforePan)).toBe(true)
+      await expect(inspector).toBeHidden()
+      await search.fill('no-such-node')
+      await expect(selector).toBeDisabled()
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+        true,
+      )
+      await issues.assertClean()
+    })
+  }
 }
 
 for (const width of [1440, 820, 390, 320]) {
@@ -535,7 +685,7 @@ for (const width of [1440, 320]) {
     await expect(page.getByRole('tabpanel', { name: 'List', exact: true })).toBeVisible()
     await page.screenshot({ path: `test-results/e2e/documents-tabs-${width}.png` })
 
-    await openMockedApp(page, '/admin/ai?scope=library&section=bindings', config)
+    await openLibraryBindings(page, config)
     const bindings = page.getByRole('tab', { name: 'Bindings', exact: true })
     await expect(bindings).toBeVisible()
     await bindings.focus()

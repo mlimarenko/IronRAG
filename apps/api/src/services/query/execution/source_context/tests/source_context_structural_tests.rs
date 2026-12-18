@@ -34,7 +34,6 @@ fn document_scoped_query_reaches_a_matching_declaration_block_in_a_long_document
     let selected = select_query_focused_source_rows(
         &rows,
         &["bindings".to_string(), "restricted".to_string()],
-        false,
         &[],
         1,
     );
@@ -75,8 +74,7 @@ fn query_focused_source_rows_do_not_widen_to_unrelated_declarations() {
             "bindings:\n  public:\n    driver: shared\n  private:\n    restricted: true",
         ),
     ];
-    let selected =
-        select_query_focused_source_rows(&rows, &["retention".to_string()], false, &[], 1);
+    let selected = select_query_focused_source_rows(&rows, &["retention".to_string()], &[], 1);
 
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].chunk_index, HEAD_CHUNK_INDEX);
@@ -109,7 +107,7 @@ fn late_matching_declaration_wins_a_slot_within_the_caller_limit() {
         "summary".to_string(),
     ];
 
-    let selected = select_query_focused_source_rows(&rows, &focus, false, &[], 1);
+    let selected = select_query_focused_source_rows(&rows, &focus, &[], 1);
 
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].chunk_index, TAIL_CHUNK_INDEX);
@@ -149,7 +147,6 @@ fn declaration_free_prose_keeps_exactly_the_existing_evidence_selection() {
     let without_declaration = select_query_focused_source_rows_with_declaration_reach(
         &rows_without_declaration,
         &focus,
-        false,
         &[],
         SourceFocusLimits { limit: 1, additional_limit: 1 },
         &HashSet::new(),
@@ -157,7 +154,6 @@ fn declaration_free_prose_keeps_exactly_the_existing_evidence_selection() {
     let with_declaration = select_query_focused_source_rows_with_declaration_reach(
         &rows_with_declaration,
         &focus,
-        false,
         &[],
         SourceFocusLimits { limit: 1, additional_limit: 1 },
         &HashSet::new(),

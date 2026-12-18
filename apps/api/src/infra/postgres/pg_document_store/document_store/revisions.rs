@@ -1,12 +1,16 @@
 use super::*;
+use crate::infra::postgres::GRAPH_LANE_READINESS;
 
-// Readiness is part of content_current_revision membership, independently of
-// head-pointer publication. Fence only a membership transition so operational
-// timestamps and updates to a nonpublic revision do not churn source receipts.
+pub(super) struct RevisionReadability {
+    library_id: Uuid,
+    // None means no readable text. A readable revision may still lack graph support.
+    graph_eligible: Option<bool>,
+}
+
 pub(super) async fn lock_revision_readability(
     connection: &mut sqlx::PgConnection,
     revision_id: Uuid,
-) -> anyhow::Result<Option<(Uuid, bool)>> {
+) -> anyhow::Result<Option<RevisionReadability>> {
     let library_id = sqlx::query_scalar::<_, Uuid>(
         "select library.id from catalog_library library
          join content_revision revision on revision.library_id = library.id
@@ -18,34 +22,38 @@ pub(super) async fn lock_revision_readability(
     let Some(library_id) = library_id else {
         return Ok(None);
     };
-    Ok(Some((library_id, revision_is_readable(connection, revision_id).await?)))
+    let graph_eligible = current_revision_graph_eligibility(connection, revision_id).await?;
+    Ok(Some(RevisionReadability { library_id, graph_eligible }))
 }
 
 pub(super) async fn invalidate_changed_revision_readability(
     connection: &mut sqlx::PgConnection,
     revision_id: Uuid,
-    before: Option<(Uuid, bool)>,
+    before: Option<RevisionReadability>,
 ) -> anyhow::Result<()> {
-    if let Some((library_id, was_readable)) = before
-        && was_readable != revision_is_readable(connection, revision_id).await?
+    if let Some(before) = before
+        && before.graph_eligible
+            != current_revision_graph_eligibility(connection, revision_id).await?
     {
         catalog_repository::touch_library_source_truth_version_with_executor(
-            connection, library_id,
+            connection,
+            before.library_id,
         )
         .await?;
     }
     Ok(())
 }
 
-async fn revision_is_readable(
+async fn current_revision_graph_eligibility(
     connection: &mut sqlx::PgConnection,
     revision_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "select exists (select 1 from content_current_revision where revision_id = $1)",
-    )
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select {GRAPH_LANE_READINESS} from content_current_revision current_revision
+         where current_revision.revision_id = $1"
+    )))
     .bind(revision_id)
-    .fetch_one(connection)
+    .fetch_optional(connection)
     .await
 }
 

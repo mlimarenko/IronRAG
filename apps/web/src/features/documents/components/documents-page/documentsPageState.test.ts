@@ -1,18 +1,21 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { act, renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { createElement } from 'react'
 import { MemoryRouter, useNavigate } from 'react-router-dom'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   documentsEmptyMessageKey,
   hasRecordedSpend,
   isLibraryEmpty,
   selectAllMatchingAvailable,
+  useDocumentsColumnPreferences,
   useDocumentsPageUrlState,
+  useDocumentsTableState,
 } from './documentsPageState'
+import { getTableStateStorageKey } from '@/shared/hooks/useTableState'
 import { gridFacetKey, parseGridFilters, serializeGridFilters } from '@/shared/data-grid'
 import { reduceGridState } from '@/shared/data-grid/model'
 import { documentFacetDecoders } from '@/features/documents/model/documentsGrid'
@@ -398,6 +401,94 @@ describe('selectAllMatchingAvailable', () => {
     expect(selectAllMatchingAvailable({ ...base, filteredTotal: null, hasMorePages: false })).toBe(
       false,
     )
+  })
+})
+
+describe('document table column preferences', () => {
+  beforeEach(() => {
+    localStorage.clear()
+  })
+
+  it('restores width separately while keeping existing pagination and sort storage', () => {
+    localStorage.setItem(
+      getTableStateStorageKey('documents.list'),
+      JSON.stringify({ pageSize: 100, sort: { key: 'cost', direction: 'asc' } }),
+    )
+    localStorage.setItem(
+      getTableStateStorageKey('documents.list.columns', 'principal-a'),
+      JSON.stringify({
+        hidden: ['cost', 'removed'],
+        order: ['status', 'file_name', 'removed'],
+        widths: { status: 9999, file_name: 240, cost: 'wide' },
+        pinned: ['file_name', 'removed'],
+      }),
+    )
+
+    const table = renderHook(() => useDocumentsTableState())
+    const columns = renderHook(() => useDocumentsColumnPreferences('principal-a'))
+
+    expect(table.result.current[0]).toEqual({
+      pageSize: 100,
+      sort: { key: 'cost', direction: 'asc' },
+    })
+    expect(columns.result.current[0]).toEqual({
+      hidden: ['cost'],
+      order: ['status', 'file_name'],
+      widths: { status: 600, file_name: 240 },
+      pinned: ['file_name'],
+    })
+  })
+
+  it('does not fall back to columns stored with the old table state', () => {
+    localStorage.setItem(
+      getTableStateStorageKey('documents.list'),
+      JSON.stringify({
+        pageSize: 50,
+        sort: { key: 'uploaded_at', direction: 'desc' },
+        columns: { hidden: [], order: [], widths: { file_name: 420 }, pinned: [] },
+      }),
+    )
+
+    const columns = renderHook(() => useDocumentsColumnPreferences('principal-a'))
+    expect(columns.result.current[0].widths).toEqual({})
+  })
+
+  it('switches principal on rerender without writing the first user settings to the second', async () => {
+    const keyA = getTableStateStorageKey('documents.list.columns', 'principal-a')
+    const keyB = getTableStateStorageKey('documents.list.columns', 'principal-b')
+    const settingsA = {
+      hidden: [],
+      order: ['status', 'file_name'],
+      widths: { status: 140 },
+      pinned: [],
+    }
+    localStorage.setItem(keyA, JSON.stringify(settingsA))
+
+    const view = renderHook(({ principalId }) => useDocumentsColumnPreferences(principalId), {
+      initialProps: { principalId: 'principal-a' },
+    })
+    expect(view.result.current[0]).toEqual(settingsA)
+
+    view.rerender({ principalId: 'principal-b' })
+    expect(view.result.current[0]).toEqual({
+      hidden: [],
+      order: [],
+      widths: {},
+      pinned: [],
+    })
+    expect(localStorage.getItem(keyB)).toBeNull()
+
+    const settingsB = {
+      hidden: ['status'],
+      order: ['file_name', 'cost'],
+      widths: { file_name: 300 },
+      pinned: ['file_name'],
+    }
+    act(() => view.result.current[1](settingsB))
+    await waitFor(() => {
+      expect(JSON.parse(localStorage.getItem(keyB) ?? 'null')).toEqual(settingsB)
+    })
+    expect(JSON.parse(localStorage.getItem(keyA) ?? 'null')).toEqual(settingsA)
   })
 })
 

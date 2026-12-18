@@ -1,11 +1,8 @@
 use super::{
-    HashMap, HashSet, KnowledgeChunkRow, KnowledgeDocumentRow, RuntimeMatchedChunk,
-    SOURCE_PROFILE_CHUNK_KIND, Uuid, excerpt_for, extract_config_assignment_literals,
-    extract_config_section_literals, extract_explicit_path_literals,
-    extract_package_command_literals, extract_parameter_literals, focused_excerpt_for,
-    is_source_profile_chunk_row, is_source_profile_runtime_chunk, map_chunk_hit,
-    repair_technical_layout_noise, score_value, structured_literal_excerpt_for,
-    structured_literal_line_score,
+    HashMap, KnowledgeChunkRow, KnowledgeDocumentRow, RuntimeMatchedChunk,
+    SOURCE_PROFILE_CHUNK_KIND, Uuid, excerpt_for, extract_explicit_path_literals,
+    focused_excerpt_for, is_source_profile_chunk_row, is_source_profile_runtime_chunk,
+    map_chunk_hit, score_value, structured_literal_excerpt_for,
     types::{
         SOURCE_CONTEXT_EXCERPT_CHARS, SOURCE_CONTEXT_PROFILE_ANCHOR_SCORE_CAP,
         SOURCE_CONTEXT_STRUCTURED_PROFILE_SCORE_BONUS, StructuredSourceCompanion,
@@ -20,23 +17,11 @@ pub(super) fn map_companion_chunk(
     plan_keywords: &[String],
 ) -> Option<RuntimeMatchedChunk> {
     let is_source_profile = is_source_profile_chunk_row(&row);
-    let content_text = row.content_text.clone();
-    let companion_visible_text =
-        (!is_source_profile).then(|| source_context_companion_visible_text(&row));
+    // Companions may focus the excerpt, but the verifier charges this chunk's own text.
     let mut chunk = map_chunk_hit(row, score, document_index, plan_keywords)?;
     if is_source_profile {
         chunk.chunk_kind = Some(SOURCE_PROFILE_CHUNK_KIND.to_string());
     }
-    if let Some(companion_visible_text) = companion_visible_text
-        && source_context_companion_text_should_replace(&companion_visible_text, &chunk.source_text)
-    {
-        chunk.source_text = companion_visible_text;
-    }
-    let repaired_content_text = repair_technical_layout_noise(&content_text);
-    if source_context_content_preserves_missing_paths(&repaired_content_text, &chunk.source_text) {
-        chunk.source_text = repaired_content_text;
-    }
-    chunk.score = Some(score);
     chunk.score_kind = crate::services::query::execution::RuntimeChunkScoreKind::SourceContext;
     chunk.excerpt = if is_source_profile_runtime_chunk(&chunk) {
         source_profile_excerpt(&chunk.source_text)
@@ -68,90 +53,6 @@ pub(super) fn source_context_content_preserves_missing_paths(
 ) -> bool {
     let paths = extract_explicit_path_literals(content_text, 8);
     !paths.is_empty() && paths.iter().any(|path| !source_text.contains(path))
-}
-
-pub(super) fn source_context_companion_visible_text(row: &KnowledgeChunkRow) -> String {
-    const MAX_VISIBLE_TEXT_CHARS: usize = 16_000;
-
-    let mut parts = Vec::new();
-    let mut seen = HashSet::new();
-    for value in
-        [Some(row.content_text.as_str()), Some(row.normalized_text.as_str())].into_iter().flatten()
-    {
-        let repaired = repair_technical_layout_noise(value);
-        let trimmed = repaired.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-        if seen.insert(normalized) {
-            parts.push(trimmed.to_string());
-        }
-    }
-    let joined = parts.join("\n");
-    if joined.chars().count() <= MAX_VISIBLE_TEXT_CHARS {
-        return joined;
-    }
-    structured_literal_excerpt_for(&joined, &[], MAX_VISIBLE_TEXT_CHARS)
-        .unwrap_or_else(|| excerpt_for(&joined, MAX_VISIBLE_TEXT_CHARS))
-}
-
-pub(super) fn source_context_companion_text_should_replace(candidate: &str, current: &str) -> bool {
-    let candidate_score = structured_literal_text_score(candidate);
-    if candidate_score == 0 {
-        return false;
-    }
-    let current_score = structured_literal_text_score(current);
-    candidate_score > current_score
-        || source_context_text_preserves_missing_structured_literals(candidate, current)
-}
-
-pub(super) fn source_context_text_preserves_missing_structured_literals(
-    candidate: &str,
-    current: &str,
-) -> bool {
-    source_context_structured_literals(candidate, 32)
-        .iter()
-        .any(|literal| !current.contains(literal))
-}
-
-pub(super) fn structured_literal_text_score(text: &str) -> usize {
-    text.lines().map(str::trim).map(structured_literal_line_score).sum()
-}
-
-pub(super) fn source_context_structured_literals(text: &str, limit: usize) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut seen = HashSet::new();
-    for value in extract_config_assignment_literals(text, limit) {
-        push_unique_literal(&mut values, &mut seen, value, limit);
-    }
-    for value in extract_config_section_literals(text, limit) {
-        push_unique_literal(&mut values, &mut seen, value, limit);
-    }
-    for value in extract_explicit_path_literals(text, limit) {
-        push_unique_literal(&mut values, &mut seen, value, limit);
-    }
-    for value in extract_package_command_literals(text, limit) {
-        push_unique_literal(&mut values, &mut seen, value, limit);
-    }
-    for value in extract_parameter_literals(text, limit) {
-        push_unique_literal(&mut values, &mut seen, value, limit);
-    }
-    values
-}
-
-pub(super) fn push_unique_literal(
-    values: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-    value: String,
-    limit: usize,
-) {
-    if values.len() >= limit {
-        return;
-    }
-    if seen.insert(value.to_lowercase()) {
-        values.push(value);
-    }
 }
 
 pub(super) fn apply_structured_source_companions(

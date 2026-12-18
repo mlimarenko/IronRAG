@@ -309,18 +309,75 @@ async fn seed_completed_mcp_conversation(
     Ok((conversation.id, execution_id))
 }
 
+const GROUNDING_IMAGE_NAME: &str = "grounding-source.png";
+
 struct QueryGroundingAppFixture {
     temp_postgres: TempPostgresDatabase,
     state: AppState,
     workspace_id: Uuid,
     library_id: Uuid,
     conversation_id: Uuid,
+    source_png: Option<Vec<u8>>,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; synthetic in-process provider"]
+async fn grounded_answer_event_window_boundaries() -> Result<()> {
+    Box::pin(repair::check_event_window_boundaries()).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "requires PostgreSQL and Redis"]
 async fn portal_tool_evidence_is_readable_by_accepted_execution_id() -> Result<()> {
     Box::pin(repair::check_portal_evidence_readback()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn portal_search_drops_reprepared_chunk_window_but_keeps_document_evidence() -> Result<()> {
+    Box::pin(repair::check_portal_reprepared_chunk()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; synthetic model and image"]
+async fn portal_search_and_image_costs_are_scoped_to_the_dispatch() -> Result<()> {
+    Box::pin(repair::check_portal_tool_costs()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn portal_existing_child_chunk_keeps_rank_and_gains_admission_protection() -> Result<()> {
+    Box::pin(repair::check_portal_existing_child_chunk()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn portal_locked_revision_fails_without_losing_references_silently() -> Result<()> {
+    Box::pin(repair::check_portal_revision_lock_conflict()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn portal_concurrent_grant_revocation_rolls_back_both_references() -> Result<()> {
+    Box::pin(repair::check_portal_grant_lock_conflict()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn portal_chunk_projection_failure_rolls_back_both_references() -> Result<()> {
+    Box::pin(repair::check_portal_atomic_persistence(true)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn portal_chunk_is_not_persisted_after_publication_changes() -> Result<()> {
+    Box::pin(repair::check_portal_atomic_persistence(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn portal_denied_source_has_no_chunk_reference() -> Result<()> {
+    Box::pin(repair::check_portal_denied_source_has_no_chunk_reference()).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -348,15 +405,40 @@ async fn portal_count_tool_result_preview_never_leaks_or_survives_revocation() -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-#[ignore = "requires PostgreSQL and Redis; the provider HTTP endpoint is synthetic loopback"]
+#[ignore = "requires PostgreSQL and Redis; the provider HTTP endpoint is a local test server"]
 async fn counted_send_retry_after_revocation_is_refused_before_wire() -> Result<()> {
     Box::pin(count_retry_revocation::check_retry_after_revocation()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; the provider HTTP endpoint is a local test server"]
+async fn portal_image_attachment_wire_is_metadata_only_and_retry_rechecks_publication() -> Result<()>
+{
+    Box::pin(count_retry_revocation::check_image_attachment_wire()).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "requires PostgreSQL and Redis; the provider gateway is synthetic in-process"]
 async fn completeness_repair_accepts_supported_incomplete_answer_in_one_execution() -> Result<()> {
     Box::pin(repair::check_completeness_repair_acceptance()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; the provider gateway is synthetic in-process"]
+async fn ui_agent_preserved_passage_repair_reverifies_and_fails_closed() -> Result<()> {
+    Box::pin(repair::check_ui_agent_preserved_passage_repair()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; the provider gateway is synthetic in-process"]
+async fn parent_clarification_survives_execution_readback() -> Result<()> {
+    Box::pin(repair::check_parent_clarification_readback(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires PostgreSQL and Redis; the provider gateway is synthetic in-process"]
+async fn charged_child_failure_survives_successful_retry() -> Result<()> {
+    Box::pin(repair::check_parent_clarification_readback(true)).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -641,7 +723,25 @@ impl QueryGroundingAppFixture {
             workspace_id: workspace.id,
             library_id: library.id,
             conversation_id: conversation.id,
+            source_png: None,
         })
+    }
+
+    async fn create_with_filesystem_image() -> Result<(Self, tempfile::TempDir, Vec<u8>)> {
+        let storage = tempfile::tempdir()?;
+        let mut image = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(64, 64).write_to(&mut image, image::ImageFormat::Png)?;
+        let png = image.into_inner();
+        let mut fixture = Box::pin(Self::create_with_settings(|settings| {
+            settings.dependency_object_storage_mode = "disabled".into();
+            settings.content_storage_provider = "filesystem".into();
+            settings.content_storage_topology = "single_node".into();
+            settings.content_storage_key_prefix.clear();
+            settings.content_storage_root = storage.path().to_string_lossy().into_owned();
+        }))
+        .await?;
+        fixture.source_png = Some(png.clone());
+        Ok((fixture, storage, png))
     }
 
     async fn cleanup(self) -> Result<()> {
@@ -884,6 +984,29 @@ impl QueryGroundingAppFixture {
                 .cloned()
                 .collect::<Vec<_>>();
 
+            let (storage_ref, mime_type, checksum, byte_size) = if let Some(png) = &self.source_png
+            {
+                let checksum = format!("sha256:{}", hex::encode(Sha256::digest(png)));
+                let key = self
+                    .state
+                    .content_storage
+                    .persist_revision_source(
+                        self.workspace_id,
+                        self.library_id,
+                        GROUNDING_IMAGE_NAME,
+                        &checksum,
+                        png,
+                    )
+                    .await?;
+                (key, "image/png", checksum, i64::try_from(png.len())?)
+            } else {
+                (
+                    format!("memory://query-grounding/{revision_id}"),
+                    "text/plain",
+                    format!("sha256:{}", hex::encode(Sha256::digest(query_text.as_bytes()))),
+                    i64::try_from(query_text.len())?,
+                )
+            };
             self.state
                 .document_store
                 .upsert_revision(&KnowledgeRevisionRow {
@@ -894,13 +1017,13 @@ impl QueryGroundingAppFixture {
                     revision_number: 1,
                     revision_state: "active".to_string(),
                     revision_kind: "upload".to_string(),
-                    storage_ref: Some(format!("memory://query-grounding/{revision_id}")),
+                    storage_ref: Some(storage_ref),
                     source_uri: Some(format!("memory://query-grounding/source/{revision_id}")),
                     document_hint: None,
-                    mime_type: "text/plain".to_string(),
-                    checksum: format!("sha256:{0}{0}", revision_id.simple()),
+                    mime_type: mime_type.to_string(),
+                    checksum,
                     title: Some("Grounding Detail Revision".to_string()),
-                    byte_size: 128,
+                    byte_size,
                     normalized_text: Some(query_text.to_string()),
                     text_checksum: Some(hex::encode(Sha256::digest(query_text.as_bytes()))),
                     image_checksum: None,
@@ -926,7 +1049,12 @@ impl QueryGroundingAppFixture {
                         document_id: *document_id,
                         preparation_state: "prepared".to_string(),
                         normalization_profile: "authoritative".to_string(),
-                        source_format: "pdf".to_string(),
+                        source_format: if self.source_png.is_some() {
+                            "image"
+                        } else {
+                            "text_like"
+                        }
+                        .into(),
                         language_code: Some("ru".to_string()),
                         block_count: i32::try_from(revision_blocks.len()).unwrap_or(i32::MAX),
                         chunk_count: i32::try_from(chunk_count).unwrap_or(i32::MAX),
@@ -961,14 +1089,15 @@ impl QueryGroundingAppFixture {
         let admission = crate::content_repository::imported_knowledge_revision_admission(
             pg,
             revision_id,
-            "grounding-source.txt",
+            if self.source_png.is_some() { GROUNDING_IMAGE_NAME } else { "grounding-source.txt" },
         )
         .await?;
         sqlx::query(
             "insert into content_revision (id,document_id,workspace_id,library_id,revision_number,
-                content_source_kind,checksum,mime_type,byte_size,title,source_uri,document_hint,admission_identity)
+                content_source_kind,checksum,mime_type,byte_size,title,source_uri,document_hint,admission_identity,storage_key)
              select revision_id,document_id,workspace_id,library_id,revision_number::integer,
-                'upload',checksum,mime_type,byte_size,title,source_uri,document_hint,$2
+                'upload',checksum,mime_type,byte_size,title,source_uri,document_hint,$2,
+                case when mime_type='image/png' then storage_ref end
              from knowledge_revision where revision_id=$1",
         )
         .bind(revision_id)
@@ -4971,7 +5100,8 @@ async fn execution_detail_surfaces_noisy_layout_segments_and_technical_facts() -
             revision_id,
             ordinal: 0,
             block_kind: "table_row",
-            text: "pageNu mber | pageS ize | withCar ds | number_start ing",
+            text: "pageNu mber | pageS ize | withCar ds | number_start ing\n\
+                   https://demo.local/accounts?pageNumber=1&pageSize=10&withCards=true",
             heading_trail: vec!["Accounts".to_string(), "Pagination".to_string()],
             section_path: vec!["accounts".to_string(), "pagination".to_string()],
         });
@@ -5006,6 +5136,17 @@ async fn execution_detail_surfaces_noisy_layout_segments_and_technical_facts() -
                 fact_kind: TechnicalFactKind::ParameterName,
                 normalized_value: "withCards",
                 display_value: "withCards",
+                support_block_ids: vec![parameter_block.block_id],
+                support_chunk_ids: vec![chunk_id],
+            }),
+            sample_technical_fact_row(TechnicalFactRowSeed {
+                workspace_id: fixture.workspace_id,
+                library_id: fixture.library_id,
+                document_id,
+                revision_id,
+                fact_kind: TechnicalFactKind::ParameterName,
+                normalized_value: "number_starting",
+                display_value: "number_starting",
                 support_block_ids: vec![parameter_block.block_id],
                 support_chunk_ids: vec![chunk_id],
             }),

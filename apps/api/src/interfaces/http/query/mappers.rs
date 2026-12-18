@@ -599,6 +599,7 @@ pub(super) fn map_chunk_reference(
         document_title: reference.document_title,
         section_path: reference.section_path,
         excerpt: reference.excerpt,
+        source_access: reference.source_access.map(map_content_source_access),
     }
 }
 

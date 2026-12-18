@@ -121,7 +121,6 @@ fn query_ir_target_types_expand_technical_literal_selection() {
         top_k: 8,
         literal_focus_keywords: &focus_keywords,
         preferred_document_ids: &[],
-        pagination_requested: false,
     });
     assert!(
         !default_selected.iter().any(|chunk| chunk.chunk_id == target_chunk_id),
@@ -143,7 +142,6 @@ fn query_ir_target_types_expand_technical_literal_selection() {
         top_k: 8,
         literal_focus_keywords: &focus_keywords,
         preferred_document_ids: &[],
-        pagination_requested: false,
     });
 
     assert!(

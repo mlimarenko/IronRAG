@@ -43,6 +43,54 @@ fn bounded_context_uses_first_block_excerpt_when_nothing_fits() {
     assert!(!context.is_empty());
     assert!(context.contains("only-oversized-block"), "{context}");
     assert!(context.len() <= 80, "{context}");
+
+    let multibyte = "例".repeat(90);
+    let fallback = interleave_bounded_context_lines(&[], &[multibyte], 81, false, &[]);
+    assert!(fallback.starts_with('例') && fallback.ends_with("..."));
+    assert!(fallback.len() <= 81);
+}
+
+#[test]
+fn ordered_context_counts_only_whole_units_within_budget() {
+    let ir = source_slice_ir(SourceSliceDirection::Tail, 2);
+    let chunks = [
+        source_slice_unit(1, &format!("[unit_id=a] {}", "a".repeat(1_000))),
+        source_slice_unit(2, "[unit_id=b] final record\n\ncontinued"),
+    ];
+    let render = |budget_chars| {
+        assemble_bounded_context_for_query(BoundedContextQuery {
+            query_ir: &ir,
+            question: "show latest records",
+            entities: &[],
+            relationships: &[],
+            chunks: &chunks,
+            graph_evidence_lines: &[],
+            budget_chars,
+        })
+    };
+    let context = render(600);
+    assert!(context.contains("returned_unit_count: 1"), "{context}");
+    assert!(context.contains("[unit_id=b] final record"));
+    assert!(!context.contains("[unit_id=a]"));
+    assert!(!render(100).contains("coverage=ordered"));
+    let declaration = ordinary_chunk("declaration", "declaration");
+    let with_declaration = |budget_chars| {
+        assemble_bounded_context_for_query_with_inventory_candidates(BoundedContextInventoryQuery {
+            query_ir: &ir,
+            question: "show latest records",
+            entities: &[],
+            relationships: &[],
+            chunks: &chunks,
+            graph_evidence_lines: &[],
+            inventory_candidates: &[],
+            focused_document_id: None,
+            fallback_declaration_chunks: std::slice::from_ref(&declaration),
+            budget_chars,
+        })
+    };
+    assert_eq!(with_declaration(context.len()), context);
+    let expanded = with_declaration(600);
+    assert!(expanded.contains("declaration") && expanded.contains("final record\n\ncontinued"));
 }
 
 #[test]
@@ -72,8 +120,7 @@ fn source_slice_context_renders_ordered_units_not_chunks() {
 #[test]
 fn source_slice_context_prefers_source_units_over_fallback_chunks() {
     let query_ir = source_slice_ir(SourceSliceDirection::Tail, 1);
-    let mut selected_unit = source_slice_unit(7, "[unit_id=u-7] selected record");
-    selected_unit.chunk_kind = Some(super::super::super::SOURCE_UNIT_CHUNK_KIND.to_string());
+    let selected_unit = source_slice_unit(7, "[unit_id=u-7] selected record");
     let chunks = vec![ordinary_chunk("fallback paragraph", "fallback paragraph"), selected_unit];
 
     let context = assemble_bounded_context_for_query(BoundedContextQuery {
@@ -220,6 +267,28 @@ fn bounded_context_keeps_source_context_block_text() {
     assert!(context.contains("[document source_context"));
     assert!(context.contains("Device A"));
     assert!(context.contains("Device D"));
+}
+
+#[test]
+fn whole_source_context_keeps_room_for_lower_ranked_settings() {
+    let chunks = (0..6)
+        .map(|index| {
+            let text = format!("setting_{index}=enabled\n{}\nNext entry", "пример ".repeat(290));
+            let mut chunk = ordinary_chunk("preview", &text);
+            chunk.score_kind = RuntimeChunkScoreKind::SourceContext;
+            chunk.chunk_index = index;
+            chunk
+        })
+        .collect::<Vec<_>>();
+    for (budget, expected_whole) in [(22_000, 5), (24_000, 6)] {
+        let context = assemble_bounded_context(&[], &[], &chunks, budget);
+        assert!(context.len() <= budget);
+        for chunk in &chunks {
+            assert!(context.contains(&format!("setting_{}=enabled", chunk.chunk_index)));
+        }
+        assert_eq!(context.matches("Next entry").count(), expected_whole);
+        assert!(context.contains(&chunks[0].source_text));
+    }
 }
 
 #[test]

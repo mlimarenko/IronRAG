@@ -300,3 +300,147 @@ async fn recursive_crawl_keeps_redirect_alias_duplicates_without_failing_run() -
     fixture.cleanup().await?;
     result
 }
+
+async fn reject_page_job(fixture: &WebIngestFixture, seed: String) -> Result<uuid::Uuid> {
+    let run = fixture.submit_recursive_run(seed, "same_host", Some(1), Some(20)).await?;
+    let state = &fixture.state;
+    let pool = &state.persistence.postgres;
+    sqlx::query(
+        "alter table ingest_job add constraint reject_page_job
+         check (job_kind <> 'web_materialize_page') not valid",
+    )
+    .execute(pool)
+    .await?;
+    let web = &state.application_services.web_ingest;
+    Box::pin(web.execute_recursive_discovery_job(state, run.run_id))
+        .await
+        .expect_err("page job insertion must fail");
+    sqlx::query("alter table ingest_job drop constraint reject_page_job").execute(pool).await?;
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "select count(*) filter (where candidate_state='eligible' and snapshot_storage_key is not null),
+                count(*) filter (where candidate_state='queued'),
+                (select count(*) from ops_async_operation where subject_kind='content_web_discovered_page'),
+                (select count(*) from ingest_job where job_kind='web_materialize_page')
+         from content_web_discovered_page where run_id=$1",
+    )
+    .bind(run.run_id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(counts, (4, 0, 0, 0), "page job failure left a partial handoff");
+    Ok(run.run_id)
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn recursive_crawl_queue_atomic_rollback_retry_and_late_failure() -> Result<()> {
+    let fixture = WebIngestFixture::create("web_ingest_recursive_queue_atomic").await?;
+    let server = web_ingest_support::WebTestServer::start().await?;
+    let result = Box::pin(async {
+        let run_id = reject_page_job(&fixture, server.url("/recursive/seed")).await?;
+        let pool = &fixture.state.persistence.postgres;
+        let mut state = fixture.state.clone();
+        state.persistence.postgres = crate::postgres_activity::single_connection_pool(pool).await?;
+        let web = &state.application_services.web_ingest;
+        let retry = || Box::pin(web.execute_recursive_discovery_job(&state, run_id));
+        tokio::try_join!(
+            retry(),
+            Box::pin(web.execute_recursive_discovery_job(&fixture.state, run_id))
+        )?;
+        retry().await?;
+        web.fail_recursive_discovery_job(&state, run_id, "web_discovery_failed").await?;
+        let queued: (i64, i64, i64, i64) = sqlx::query_as(
+            "select count(distinct p.id), count(o.id), count(j.id),
+                    count(*) filter (where j.queue_state='queued' and o.status='accepted')
+             from content_web_ingest_run r join content_web_discovered_page p on p.run_id=r.id
+             join content_mutation m on m.id=r.mutation_id
+             join ops_async_operation parent on parent.id=r.async_operation_id
+             left join ops_async_operation o on o.subject_id=p.id
+             left join ingest_job j on j.async_operation_id=o.id
+             where r.id=$1 and r.run_state='processing' and r.failure_code is null
+               and m.mutation_state in ('accepted','running') and parent.status='processing'
+               and p.candidate_state='queued' and p.snapshot_storage_key is not null",
+        )
+        .bind(run_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(queued, (4, 4, 4, 4));
+        state.persistence.postgres.close().await;
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let worker = worker::spawn_ingestion_worker(fixture.state.clone(), shutdown_rx);
+        let settled = fixture.wait_for_run_terminal(run_id, Duration::from_secs(20)).await;
+        let _ = shutdown_tx.send(());
+        let _ = time::timeout(Duration::from_secs(5), worker).await;
+        let settled = settled?;
+        assert_eq!(settled.run_state, "completed_partial");
+        assert_eq!(settled.counts.processed, 4);
+        Ok(())
+    })
+    .await;
+    server.shutdown().await?;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn cancel_run_fences_an_already_waiting_page_handoff() -> Result<()> {
+    use crate::postgres_activity::{single_connection_pool, wait_for_backend_lock};
+    use ironrag_backend::infra::repositories::ingest_repository;
+
+    let fixture = WebIngestFixture::create("web_queue_cancel").await?;
+    let server = web_ingest_support::WebTestServer::start().await?;
+    let result = Box::pin(async {
+        let run_id = reject_page_job(&fixture, server.url("/recursive/seed")).await?;
+        let pool = &fixture.state.persistence.postgres;
+        let mut state = fixture.state.clone();
+        state.persistence.postgres = single_connection_pool(pool).await?;
+        let worker_pid = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&state.persistence.postgres)
+            .await?;
+        let mut parent = pool.begin().await?;
+        let blocker = sqlx::query_scalar(
+            "select pg_backend_pid() from catalog_library where id=$1 for no key update",
+        )
+        .bind(fixture.library_id)
+        .fetch_one(&mut *parent)
+        .await?;
+        let race = async {
+            crate::postgres_activity::wait_for_blocked_query(pool, blocker, "from catalog_library")
+                .await?;
+            let release = async {
+                wait_for_backend_lock(pool, worker_pid, "from catalog_library").await?;
+                parent.commit().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let web = &state.application_services.web_ingest;
+            let (queued, released) = tokio::join!(
+                Box::pin(web.execute_recursive_discovery_job(&state, run_id)),
+                release
+            );
+            released?;
+            queued?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(
+            ingest_repository::request_web_run_cancellation(pool, run_id, chrono::Utc::now()),
+            race
+        )?;
+        let canceled: (i64, i64, i64) = sqlx::query_as(
+            "select count(*) filter (where p.candidate_state='canceled'), count(o.id), count(j.id)
+             from content_web_discovered_page p join content_web_ingest_run r on r.id=p.run_id
+             left join ops_async_operation o on o.subject_id=p.id
+             left join ingest_job j on j.async_operation_id=o.id
+             where r.id=$1 and r.run_state='canceled'",
+        )
+        .bind(run_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(canceled, (4, 0, 0));
+        state.persistence.postgres.close().await;
+        Ok(())
+    })
+    .await;
+    server.shutdown().await?;
+    fixture.cleanup().await?;
+    result
+}

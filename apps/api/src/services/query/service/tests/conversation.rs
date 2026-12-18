@@ -1,5 +1,14 @@
 use super::*;
 
+use crate::{
+    domains::iam::PrincipalKind,
+    interfaces::http::{
+        auth::{AuthContext, AuthGrant, AuthTokenKind},
+        authorization::POLICY_MCP_MEMORY_READ,
+    },
+    services::query::execution::semantic_verification::EvidenceBudget,
+};
+
 #[test]
 fn explicit_conversation_title_is_trimmed_and_collapsed() {
     let title = normalize_explicit_conversation_title("  Durable\n  session   title  ")
@@ -513,6 +522,247 @@ fn prior_grounded_answer_context_messages_filter_foreign_library_chunks() {
 }
 
 #[test]
+fn revoked_admitted_search_chunk_is_omitted_from_replay_evidence() {
+    let workspace_id = Uuid::now_v7();
+    let library_id = Uuid::now_v7();
+    let document_id = Uuid::now_v7();
+    let chunk_id = Uuid::now_v7();
+    let reference = KnowledgeBundleChunkReferenceRow {
+        bundle_id: Uuid::now_v7(),
+        chunk_id,
+        rank: 1,
+        score: 1.0,
+        inclusion_reason: Some("admitted_search_chunk".to_string()),
+        created_at: Utc::now(),
+    };
+    let mut chunk = test_chunk_row(library_id, chunk_id, "admitted search chunk text", &["Setup"]);
+    chunk.workspace_id = workspace_id;
+    chunk.document_id = document_id;
+
+    let authorized = test_auth_with_grants(vec![AuthGrant {
+        id: Uuid::now_v7(),
+        resource_kind: "library".to_string(),
+        resource_id: library_id,
+        permission_kind: POLICY_MCP_MEMORY_READ[0].to_string(),
+        workspace_id: Some(workspace_id),
+        library_id: Some(library_id),
+        document_id: None,
+    }]);
+    let revoked = test_auth_with_grants(Vec::new());
+
+    assert!(admitted_search_chunk_is_readable(
+        &reference,
+        std::slice::from_ref(&chunk),
+        workspace_id,
+        library_id,
+        Some(&authorized),
+    ));
+    // Revocation removes the grant, so the saved admitted link must not replay.
+    assert!(!admitted_search_chunk_is_readable(
+        &reference,
+        std::slice::from_ref(&chunk),
+        workspace_id,
+        library_id,
+        Some(&revoked),
+    ));
+
+    let revoked_kept = filter_prior_replay_candidate_refs(
+        vec![reference.clone()],
+        std::slice::from_ref(&chunk),
+        workspace_id,
+        library_id,
+        Some(&revoked),
+    );
+    assert!(revoked_kept.is_empty());
+    let mut budget = EvidenceBudget::new();
+    assert!(
+        build_prior_grounded_answer_context(
+            library_id,
+            Uuid::now_v7(),
+            "revoked follow-up question",
+            &revoked_kept,
+            std::slice::from_ref(&chunk),
+            &mut budget,
+        )
+        .is_none(),
+        "a revoked admitted reference never reaches replay messages or the manifest"
+    );
+
+    let authorized_kept = filter_prior_replay_candidate_refs(
+        vec![reference.clone()],
+        std::slice::from_ref(&chunk),
+        workspace_id,
+        library_id,
+        Some(&authorized),
+    );
+    let mut budget = EvidenceBudget::new();
+    let replay = build_prior_grounded_answer_context(
+        library_id,
+        Uuid::now_v7(),
+        "authorized follow-up question",
+        &authorized_kept,
+        std::slice::from_ref(&chunk),
+        &mut budget,
+    )
+    .expect("authorized admitted reference replays");
+    assert_eq!(replay.manifest.sources.len(), 1);
+    assert_eq!(replay.manifest.sources[0].chunk_id, chunk_id);
+
+    let mut not_ready = chunk.clone();
+    not_ready.chunk_state = "indexing".to_string();
+    assert!(!admitted_search_chunk_is_readable(
+        &reference,
+        std::slice::from_ref(&not_ready),
+        workspace_id,
+        library_id,
+        Some(&authorized),
+    ));
+
+    let mut composite = reference.clone();
+    composite.inclusion_reason =
+        Some("retrieval+admitted_search_chunk+document_window".to_string());
+    assert!(!admitted_search_chunk_is_readable(
+        &composite,
+        std::slice::from_ref(&chunk),
+        workspace_id,
+        library_id,
+        Some(&revoked),
+    ));
+    assert!(admitted_search_chunk_is_readable(
+        &composite,
+        std::slice::from_ref(&chunk),
+        workspace_id,
+        library_id,
+        Some(&authorized),
+    ));
+    // Matching is by exact `+` component, never by substring.
+    let mut near_miss = reference.clone();
+    near_miss.inclusion_reason = Some("admitted_search_chunk_like".to_string());
+    assert!(admitted_search_chunk_is_readable(
+        &near_miss,
+        std::slice::from_ref(&chunk),
+        workspace_id,
+        library_id,
+        Some(&revoked),
+    ));
+
+    let mut legacy = reference;
+    legacy.inclusion_reason = Some("synthetic".to_string());
+    assert!(admitted_search_chunk_is_readable(
+        &legacy,
+        std::slice::from_ref(&chunk),
+        workspace_id,
+        library_id,
+        Some(&revoked),
+    ));
+}
+
+#[test]
+fn mixed_admitted_search_execution_is_hidden_when_one_admitted_link_is_revoked() {
+    use crate::interfaces::http::authorization::POLICY_MCP_MEMORY_READ;
+
+    let workspace_id = Uuid::now_v7();
+    let library_id = Uuid::now_v7();
+    let readable_document = Uuid::now_v7();
+    let revoked_document = Uuid::now_v7();
+
+    let auth = test_auth_with_grants(vec![AuthGrant {
+        id: Uuid::now_v7(),
+        resource_kind: "document".to_string(),
+        resource_id: readable_document,
+        permission_kind: POLICY_MCP_MEMORY_READ[0].to_string(),
+        workspace_id: Some(workspace_id),
+        library_id: Some(library_id),
+        document_id: Some(readable_document),
+    }]);
+
+    assert!(!admitted_search_execution_is_hidden(
+        &[(readable_document, None)],
+        true,
+        workspace_id,
+        library_id,
+        &auth,
+    ));
+    assert!(
+        admitted_search_execution_is_hidden(
+            &[(readable_document, None), (revoked_document, None)],
+            true,
+            workspace_id,
+            library_id,
+            &auth,
+        ),
+        "one revoked admitted link must hide the whole execution, including its other sources and answer body"
+    );
+    assert!(admitted_search_execution_is_hidden(
+        &[(readable_document, None)],
+        false,
+        workspace_id,
+        library_id,
+        &auth,
+    ));
+}
+
+#[test]
+fn protected_replay_survives_two_hops_and_revocation_hides_the_entire_execution() {
+    use crate::interfaces::http::authorization::POLICY_MCP_MEMORY_READ;
+
+    let workspace_id = Uuid::now_v7();
+    let library_id = Uuid::now_v7();
+    let protected_id = Uuid::now_v7();
+    let mut protected = test_chunk_row(library_id, Uuid::now_v7(), "protected", &[]);
+    protected.workspace_id = workspace_id;
+    protected.document_id = protected_id;
+    let mut ordinary = test_chunk_row(library_id, Uuid::now_v7(), "ordinary", &[]);
+    ordinary.workspace_id = workspace_id;
+    let references = vec![
+        test_chunk_reference(protected.chunk_id, 1, 1.0),
+        test_chunk_reference(ordinary.chunk_id, 2, 0.9),
+    ];
+    let chunks = vec![protected.clone(), ordinary];
+    let binding = query_repository::ExecutionProtectedDocuments {
+        execution_id: Uuid::now_v7(),
+        workspace_id,
+        library_id,
+        documents: vec![(protected_id, Some(protected.revision_id))],
+        current: true,
+    };
+    let auth = test_auth_with_grants(vec![AuthGrant {
+        id: Uuid::now_v7(),
+        resource_kind: "document".to_string(),
+        resource_id: protected_id,
+        permission_kind: POLICY_MCP_MEMORY_READ[0].to_string(),
+        workspace_id: Some(workspace_id),
+        library_id: Some(library_id),
+        document_id: Some(protected_id),
+    }]);
+    let allowed =
+        filter_bound_replay_candidate_refs(references.clone(), &chunks, &binding, Some(&auth));
+    assert_eq!(allowed.len(), 2);
+    let replay = build_prior_grounded_answer_context(
+        library_id,
+        binding.execution_id,
+        "question",
+        &allowed,
+        &chunks,
+        &mut Default::default(),
+    )
+    .expect("replay includes both sources");
+    let first = replay_protected_documents(&replay.manifest, &allowed, &binding.documents);
+    let second = replay_protected_documents(
+        &replay.manifest,
+        &allowed,
+        &first.iter().copied().collect::<Vec<_>>(),
+    );
+    assert_eq!(first, BTreeSet::from([(protected_id, Some(protected.revision_id))]));
+    assert_eq!(second, first);
+
+    let revoked = test_auth_with_grants(Vec::new());
+    let remaining =
+        filter_bound_replay_candidate_refs(references, &chunks, &binding, Some(&revoked));
+    assert!(remaining.is_empty());
+}
+
+#[test]
 fn prior_grounded_answer_replay_and_new_reads_share_one_budget() {
     let library_id = Uuid::now_v7();
     let execution_id = Uuid::now_v7();
@@ -687,6 +937,22 @@ fn prior_grounded_answer_replay_selection_preserves_newest_first_order() {
 
     let selected_ids = selected.iter().map(|execution| execution.id).collect::<Vec<_>>();
     assert_eq!(selected_ids, vec![latest_id, older_id]);
+}
+
+fn test_auth_with_grants(grants: Vec<AuthGrant>) -> AuthContext {
+    AuthContext {
+        token_id: Uuid::nil(),
+        principal_id: Uuid::nil(),
+        parent_principal_id: None,
+        workspace_id: None,
+        token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
+        scopes: Vec::new(),
+        grants,
+        workspace_memberships: Vec::new(),
+        visible_workspace_ids: std::collections::BTreeSet::new(),
+        is_system_admin: false,
+        system_role: None,
+    }
 }
 
 fn test_chunk_reference(chunk_id: Uuid, rank: i32, score: f64) -> KnowledgeBundleChunkReferenceRow {

@@ -14,9 +14,8 @@ use crate::{
 use super::super::types::QueryExecutionReference;
 use super::super::types::{
     QueryExecutionEnrichment, QueryGraphIndex, RetrievalBundle, RuntimeMatchedChunk,
-    RuntimeMatchedEntity, RuntimeMatchedRelationship, RuntimeQueryLibraryContext,
-    RuntimeQueryWarning, RuntimeStructuredQueryDiagnostics, RuntimeStructuredQueryLibrarySummary,
-    RuntimeStructuredQueryReferenceCounts,
+    RuntimeMatchedEntity, RuntimeMatchedRelationship, RuntimeQueryWarning,
+    RuntimeStructuredQueryDiagnostics, RuntimeStructuredQueryReferenceCounts,
 };
 
 #[cfg(test)]
@@ -146,28 +145,7 @@ pub(crate) fn build_structured_query_diagnostics(
         context_text: include_debug.then(|| context_text.to_string()),
         warning: None,
         warning_kind: None,
-        library_summary: None,
     }
-}
-
-pub(crate) fn apply_query_execution_library_summary(
-    diagnostics: &mut RuntimeStructuredQueryDiagnostics,
-    context: Option<&RuntimeQueryLibraryContext>,
-) {
-    if let Some(context) = context {
-        let summary = &context.summary;
-        diagnostics.library_summary = Some(RuntimeStructuredQueryLibrarySummary {
-            document_count: summary.document_count,
-            graph_ready_count: summary.graph_ready_count,
-            processing_count: summary.processing_count,
-            failed_count: summary.failed_count,
-            graph_status: summary.graph_status,
-            recent_documents: context.recent_documents.clone(),
-        });
-        return;
-    }
-
-    diagnostics.library_summary = None;
 }
 
 pub(crate) fn apply_query_execution_warning(

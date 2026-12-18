@@ -7,7 +7,8 @@ use super::{
     associative_edges_for_entities, entities_from_relationships, graph_relevance_profile,
     graph_target_entity_coverage_score, graph_target_entity_profiles, lexical_entity_hits,
     lexical_relationship_hits, merge_entity_retrieval_lane_slices, merge_entity_retrieval_lanes,
-    merge_primary_then_expanded_entities, query_relevant_entity_hits, score_value,
+    merge_primary_then_expanded_entities, prepare_graph_query_relevance,
+    query_relevant_entity_hits, score_value,
 };
 use crate::{
     domains::query_ir::{
@@ -30,27 +31,18 @@ mod retrieval_tests;
 mod target_profiles_tests;
 
 fn graph_index_with_nodes(nodes: Vec<RuntimeGraphQueryNodeRow>) -> QueryGraphIndex {
-    let positions = nodes.iter().enumerate().map(|(position, node)| (node.id, position)).collect();
-    QueryGraphIndex::new(
-        std::sync::Arc::new(ActiveRuntimeGraphProjection { nodes, edges: Vec::new() }),
-        positions,
-        Default::default(),
-    )
+    QueryGraphIndex::from_projection(std::sync::Arc::new(
+        ActiveRuntimeGraphProjection::from_unfiltered_parts(nodes, Vec::new()),
+    ))
 }
 
 fn graph_index_with_projection(
     nodes: Vec<RuntimeGraphQueryNodeRow>,
     edges: Vec<RuntimeGraphQueryEdgeRow>,
 ) -> QueryGraphIndex {
-    let node_positions =
-        nodes.iter().enumerate().rev().map(|(position, node)| (node.id, position)).collect();
-    let edge_positions =
-        edges.iter().enumerate().rev().map(|(position, edge)| (edge.id, position)).collect();
-    QueryGraphIndex::new(
-        std::sync::Arc::new(ActiveRuntimeGraphProjection { nodes, edges }),
-        node_positions,
-        edge_positions,
-    )
+    QueryGraphIndex::from_projection(std::sync::Arc::new(
+        ActiveRuntimeGraphProjection::from_unfiltered_parts(nodes, edges),
+    ))
 }
 
 fn node(label: &str, node_type: &str, summary: Option<&str>) -> RuntimeGraphQueryNodeRow {

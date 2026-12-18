@@ -1,4 +1,4 @@
-import { chromium, type FullConfig } from '@playwright/test'
+import { request } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises'
 import { isIP } from 'node:net'
@@ -151,15 +151,7 @@ export async function writeQaStorageState(
   }
 }
 
-/**
- * Log in to the real backend once before the visual QA run, and persist
- * the session cookies so every scenario renders against the live API. We
- * talk through the vite dev server (which proxies `/v1` to the backend
- * at 127.0.0.1:19000) so the cookie domain matches the test's baseURL.
- *
- * Credentials are injected via `QA_LOGIN` / `QA_PASSWORD` env vars.
- */
-async function globalSetup(_config: FullConfig) {
+async function globalSetup() {
   const login = process.env.QA_LOGIN ?? 'admin'
   const password = process.env.QA_PASSWORD
   const baseURL = process.env.QA_BASE_URL ?? 'http://127.0.0.1:4173'
@@ -169,27 +161,35 @@ async function globalSetup(_config: FullConfig) {
     throw new Error('QA_PASSWORD is required for visual QA login')
   }
 
-  const browser = await chromium.launch()
+  const context = await request.newContext({ baseURL })
+  const logout = async () => {
+    try {
+      const response = await context.delete('/v1/iam/session')
+      if (!response.ok()) throw new Error(`Logout failed: HTTP ${response.status()}`)
+    } finally {
+      await context.dispose()
+    }
+  }
+  let signedIn = false
   try {
-    const context = await browser.newContext({ baseURL })
-    const response = await context.request.post(`${baseURL}/v1/iam/sessions`, {
+    const response = await context.post('/v1/iam/sessions', {
       data: { login, password },
-      headers: { 'content-type': 'application/json' },
+      maxRedirects: 0,
     })
     if (!response.ok()) {
       throw new Error(`Login failed: HTTP ${response.status()}`)
     }
-    // Fetch /iam/session/resolve so we have a fresh session record and the
-    // backend sees one full round-trip before the scenarios run.
-    const resolve = await context.request.get(`${baseURL}/v1/iam/context`)
+    signedIn = true
+    const resolve = await context.get('/v1/iam/context')
     if (!resolve.ok()) {
       throw new Error(`Session resolve failed: HTTP ${resolve.status()}`)
     }
-    const storageState = await context.storageState()
-    await writeQaStorageState(storageStatePath, storageState)
-    await context.close()
-  } finally {
-    await browser.close()
+    await writeQaStorageState(storageStatePath, await context.storageState())
+    return logout
+  } catch (error) {
+    if (signedIn) await logout()
+    else await context.dispose()
+    throw error
   }
 }
 

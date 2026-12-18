@@ -1,3 +1,6 @@
+use super::super::context::{
+    context_label, preferred_chunk_text, source_slice_content, source_slice_direction_label,
+};
 use super::{
     BTreeSet, DocumentBalancedChunkSelection, HashMap, HashSet, KnowledgeStructuredBlockRow,
     KnowledgeTechnicalFactRow, QueryAct, QueryIR, QueryScope, QueryTargetKind,
@@ -89,7 +92,14 @@ fn prepared_segment_answer_text(
     block: &KnowledgeStructuredBlockRow,
     focus_keywords: &[String],
 ) -> String {
-    let repaired = repair_technical_layout_noise(&block.normalized_text);
+    let repaired = if block.block_kind == super::SOURCE_UNIT_CHUNK_KIND {
+        std::borrow::Cow::Borrowed(super::super::chunk_support::source_unit_text(
+            &block.text,
+            &block.normalized_text,
+        ))
+    } else {
+        std::borrow::Cow::Owned(repair_technical_layout_noise(&block.normalized_text))
+    };
     let max_chars = if prepared_segment_is_structural(block) {
         PREPARED_STRUCTURAL_BLOCK_CHARS
     } else {
@@ -120,13 +130,76 @@ fn prepared_segment_answer_coverage(
     }
 }
 
+/// Match the complete requested name in the body, not a component of a file
+/// name or a heading inherited by every block in a section.
+pub(crate) fn prepared_segment_anchor_ranks(
+    ir: &QueryIR,
+    blocks: &[KnowledgeStructuredBlockRow],
+    focus: Option<(uuid::Uuid, uuid::Uuid)>,
+) -> Vec<usize> {
+    use super::super::{
+        chunk_support::bounded_evidence_text, technical_answer_identity::contains_exact_identifier,
+    };
+    use crate::domains::query_ir::LiteralKind;
+
+    if ir.act != QueryAct::RetrieveValue
+        || ir.scope != QueryScope::SingleDocument
+        || ir.source_slice.is_some()
+        || !ir.temporal_constraints.is_empty()
+        || ir.comparison.is_some()
+        || ir.is_follow_up()
+        || match focus {
+            Some((document_id, revision_id)) => blocks
+                .iter()
+                .any(|block| block.document_id == document_id && block.revision_id != revision_id),
+            None => blocks.windows(2).any(|pair| {
+                pair[0].document_id != pair[1].document_id
+                    || pair[0].revision_id != pair[1].revision_id
+            }),
+        }
+    {
+        return Vec::new();
+    }
+    let targets = ir
+        .target_entities
+        .iter()
+        .map(|entity| entity.label.trim())
+        .chain(
+            ir.literal_constraints
+                .iter()
+                .filter(|literal| literal.kind == LiteralKind::Identifier)
+                .map(|literal| literal.text.trim()),
+        )
+        .filter(|name| {
+            name.chars().any(char::is_alphabetic)
+                && ir.document_focus.as_ref().is_none_or(|focus| focus.hint.trim() != *name)
+        })
+        .collect::<BTreeSet<_>>();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| {
+            if focus.is_some_and(|(document_id, _)| block.document_id != document_id) {
+                return None;
+            }
+            let text = bounded_evidence_text(&block.text);
+            targets.iter().any(|name| contains_exact_identifier(text, name)).then_some(index)
+        })
+        .collect()
+}
+
 fn rank_prepared_segments_for_answer<'a>(
     question: &str,
-    query_ir: Option<&crate::domains::query_ir::QueryIR>,
+    query_ir: Option<&QueryIR>,
     blocks: &'a [KnowledgeStructuredBlockRow],
 ) -> Vec<&'a KnowledgeStructuredBlockRow> {
+    let anchors =
+        query_ir.map(|ir| prepared_segment_anchor_ranks(ir, blocks, None)).unwrap_or_default();
     let focus_tokens = prepared_segment_answer_focus_tokens(question, query_ir);
-    if focus_tokens.is_empty() {
+    if focus_tokens.is_empty() && anchors.is_empty() {
         return blocks.iter().collect();
     }
 
@@ -134,14 +207,15 @@ fn rank_prepared_segments_for_answer<'a>(
     let candidate_count = blocks.len().max(1);
     let mut ranked = blocks
         .iter()
-        .map(|block| {
+        .enumerate()
+        .map(|(index, block)| {
             let score = prepared_segment_answer_score(
                 block,
                 &focus_tokens,
                 &token_frequencies,
                 candidate_count,
             );
-            (block, score)
+            (block, (anchors.binary_search(&index).is_ok(), score))
         })
         .collect::<Vec<_>>();
     ranked.sort_by(|(left, left_score), (right, right_score)| {
@@ -292,12 +366,15 @@ fn select_primary_answer_chunks(
         ir: Some(query_ir),
         chunks: filtered_chunks,
         keywords: question_keywords,
-        pagination_requested: false,
         max_total_chunks,
-        max_chunks_per_document,
+        max_chunks_per_group: max_chunks_per_document,
+        group_by_revision: false,
     });
     if query_ir.requests_document_overview_evidence() {
         retain_openings_in_document_samples(filtered_chunks, &mut balanced);
+    }
+    if max_chunks_per_document == 2 {
+        retain_split_definition(query_ir, filtered_chunks, &mut balanced);
     }
     let mut selected = comparison_declaration_chunks(
         query_ir,
@@ -318,6 +395,111 @@ fn select_primary_answer_chunks(
     }
     append_missing_overview_openings(query_ir, filtered_chunks, &mut selected, max_total_chunks);
     selected
+}
+
+// Call sites and sibling methods can crowd out the requested implementation.
+// Replace the two slots only for an unambiguous split in the admitted source.
+fn retain_split_definition<'a>(
+    ir: &QueryIR,
+    chunks: &'a [RuntimeMatchedChunk],
+    selected: &mut [&'a RuntimeMatchedChunk],
+) {
+    use crate::domains::query_ir::{EntityRole, LiteralKind};
+    use crate::shared::ast_extraction::continues_definition_docstring;
+
+    if !matches!(ir.act, QueryAct::RetrieveValue | QueryAct::Describe)
+        || ir.scope != QueryScope::SingleDocument
+        || ir.source_slice.is_some()
+        || ir.is_follow_up()
+    {
+        return;
+    }
+    let mut subjects = ir.target_entities.iter().filter(|e| e.role == EntityRole::Subject);
+    let Some(subject) = subjects.next() else { return };
+    if subjects.next().is_some() {
+        return;
+    }
+    let mut path = None;
+    let mut identifiers = Vec::new();
+    for literal in &ir.literal_constraints {
+        match literal.kind {
+            LiteralKind::Path if path.is_none() => path = Some(literal.text.as_str()),
+            LiteralKind::Identifier => identifiers.push(literal.text.as_str()),
+            _ => return,
+        }
+    }
+    if identifiers.is_empty() {
+        return;
+    }
+    let mut pairs = chunks.iter().filter_map(|anchor| {
+        if anchor.chunk_kind.as_deref() != Some("code_block")
+            || path.is_some_and(|label| label != anchor.document_label)
+        {
+            return None;
+        }
+        let next = adjacent_code_chunk(chunks, anchor)?;
+        if ir.act == QueryAct::RetrieveValue
+            && identifiers == [subject.label.as_str()]
+            && selected.iter().any(|c| c.chunk_id == anchor.chunk_id)
+            && continues_definition_docstring(
+                &anchor.source_text,
+                &next.source_text,
+                &subject.label,
+            )
+        {
+            return Some((anchor, next));
+        }
+        path?;
+        let tail = adjacent_code_chunk(chunks, next).map_or("", |c| c.source_text.as_str());
+        let matched = subject.label.split_whitespace().any(|name| {
+            crate::shared::ast_extraction::callable_continuation(
+                &anchor.source_text,
+                &next.source_text,
+                tail,
+                name,
+            )
+            .is_some_and(|body| continuation_matches(ir, &identifiers, name, body))
+        });
+        matched.then_some((anchor, next))
+    });
+    let Some((anchor, next)) = pairs.next() else { return };
+    if pairs.next().is_some() {
+        return;
+    }
+    let mut slots = selected
+        .iter_mut()
+        .filter(|c| c.document_id == anchor.document_id && c.revision_id == anchor.revision_id);
+    if let (Some(first), Some(second)) = (slots.next(), slots.next()) {
+        *first = anchor;
+        *second = next;
+    }
+}
+
+fn adjacent_code_chunk<'a>(
+    chunks: &'a [RuntimeMatchedChunk],
+    anchor: &RuntimeMatchedChunk,
+) -> Option<&'a RuntimeMatchedChunk> {
+    let index = anchor.chunk_index.checked_add(1)?;
+    chunks.iter().find(|c| {
+        c.document_id == anchor.document_id
+            && c.revision_id == anchor.revision_id
+            && c.chunk_index == index
+            && c.chunk_kind.as_deref() == Some("code_block")
+    })
+}
+
+fn continuation_matches(ir: &QueryIR, identifiers: &[&str], name: &str, body: &str) -> bool {
+    use super::super::technical_answer_identity::contains_exact_identifier;
+    use crate::domains::query_ir::EntityRole;
+
+    if identifiers != [name] {
+        return identifiers.iter().all(|id| *id == name || contains_exact_identifier(body, id));
+    }
+    let terms = normalized_alnum_tokens(body, 4);
+    ir.target_entities
+        .iter()
+        .filter(|e| e.role == EntityRole::Object)
+        .any(|e| !normalized_alnum_tokens(&e.label, 4).is_disjoint(&terms))
 }
 
 /// A version-qualified `Describe` overview takes the narrow per-document cap,
@@ -592,15 +774,7 @@ pub(super) fn render_ordered_source_slice_unit_section(
     let slice = query_ir.source_slice.as_ref()?;
     let mut source_profile_chunks =
         chunks.iter().filter(|chunk| is_source_profile_runtime_chunk(chunk)).collect::<Vec<_>>();
-    let mut content_chunks =
-        chunks.iter().filter(|chunk| !is_source_profile_runtime_chunk(chunk)).collect::<Vec<_>>();
-    if content_chunks.iter().any(|chunk| super::source_context::is_source_unit_runtime_chunk(chunk))
-    {
-        content_chunks.retain(|chunk| super::source_context::is_source_unit_runtime_chunk(chunk));
-    }
-    if content_chunks.is_empty() {
-        return None;
-    }
+    let mut content_chunks = source_slice_content(query_ir, chunks)?;
     source_profile_chunks.sort_by_key(|chunk| (chunk.document_label.clone(), chunk.chunk_index));
     content_chunks.sort_by_key(|chunk| (chunk.document_label.clone(), chunk.chunk_index));
     let requested_count = super::source_slice_requested_count(query_ir).unwrap_or_default();
@@ -619,7 +793,7 @@ pub(super) fn render_ordered_source_slice_unit_section(
         ));
     }
     for chunk in content_chunks {
-        let text = chunk_text_for_source_slice(chunk);
+        let text = preferred_chunk_text(chunk);
         lines.push(format!(
             "- [SOURCE_SLICE_UNIT direction={} requested_count={} document=\"{}\" ordinal={} coverage=ordered] {}",
             source_slice_direction_label(slice.direction),
@@ -630,14 +804,6 @@ pub(super) fn render_ordered_source_slice_unit_section(
         ));
     }
     Some(lines.join("\n"))
-}
-
-fn chunk_text_for_source_slice(chunk: &RuntimeMatchedChunk) -> String {
-    let source = chunk.source_text.trim();
-    if !source.is_empty() {
-        return source.to_string();
-    }
-    chunk.excerpt.trim().to_string()
 }
 
 pub(crate) fn render_targeted_evidence_chunk_section(
@@ -720,7 +886,7 @@ fn source_unit_scope_and_excerpt(
     chunk: &RuntimeMatchedChunk,
     question_keywords: &[String],
 ) -> Option<(&'static str, String)> {
-    if !is_structured_source_unit_runtime_chunk(chunk) {
+    if !super::is_source_unit_runtime_chunk(chunk) {
         return None;
     }
     let source_text = chunk.source_text.trim();
@@ -800,10 +966,6 @@ fn nonempty_excerpt_or_fallback(excerpt: String, source_text: &str, max_chars: u
     if excerpt.trim().is_empty() { excerpt_for(source_text, max_chars) } else { excerpt }
 }
 
-pub(super) fn is_structured_source_unit_runtime_chunk(chunk: &RuntimeMatchedChunk) -> bool {
-    chunk.chunk_kind.as_deref() == Some(super::SOURCE_UNIT_CHUNK_KIND)
-}
-
 pub(super) fn is_source_profile_runtime_chunk(chunk: &RuntimeMatchedChunk) -> bool {
     super::source_profile::is_source_profile_runtime_chunk(chunk)
 }
@@ -816,65 +978,4 @@ fn source_profile_excerpt(chunk: &RuntimeMatchedChunk) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or_else(|| chunk.source_text.trim())
         .to_string()
-}
-
-fn source_slice_direction_label(
-    direction: crate::domains::query_ir::SourceSliceDirection,
-) -> &'static str {
-    match direction {
-        crate::domains::query_ir::SourceSliceDirection::Head => "head",
-        crate::domains::query_ir::SourceSliceDirection::Tail => "tail",
-        crate::domains::query_ir::SourceSliceDirection::All => "all",
-    }
-}
-
-fn context_label(label: &str) -> String {
-    label.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-#[derive(Debug, Default)]
-pub(super) struct ParsedSourceUnitText {
-    pub(super) header: Option<String>,
-    fields: HashMap<String, String>,
-    pub(super) body: String,
-}
-
-impl ParsedSourceUnitText {
-    pub(super) fn field(&self, name: &str) -> Option<&str> {
-        self.fields.get(name).map(String::as_str).filter(|value| !value.trim().is_empty())
-    }
-}
-
-pub(super) fn parse_source_unit_text(text: &str) -> ParsedSourceUnitText {
-    let trimmed = text.trim();
-    let Some(rest) = trimmed.strip_prefix('[') else {
-        return ParsedSourceUnitText {
-            header: None,
-            fields: HashMap::new(),
-            body: trimmed.to_string(),
-        };
-    };
-    let Some((header, body)) = rest.split_once(']') else {
-        return ParsedSourceUnitText {
-            header: None,
-            fields: HashMap::new(),
-            body: trimmed.to_string(),
-        };
-    };
-    let fields = header
-        .split_whitespace()
-        .filter_map(|token| {
-            let (key, value) = token.split_once('=')?;
-            Some((key.to_string(), value.to_string()))
-        })
-        .collect::<HashMap<_, _>>();
-    ParsedSourceUnitText {
-        header: Some(header.trim().to_string()),
-        fields,
-        body: body.trim().to_string(),
-    }
-}
-
-pub(super) fn indent_source_unit_body(body: &str) -> String {
-    body.lines().map(|line| format!("   {}", line)).collect::<Vec<_>>().join("\n")
 }

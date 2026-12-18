@@ -149,10 +149,7 @@ impl WebIngestService {
 
     pub async fn get_run(&self, state: &AppState, run_id: Uuid) -> Result<WebIngestRun, ApiError> {
         self.reconcile_terminal_materialized_pages(state, run_id).await?;
-        let row = ingest_repository::get_web_ingest_run_by_id(&state.persistence.postgres, run_id)
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-            .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", run_id))?;
+        let row = self.get_run_row(state, run_id).await?;
         self.build_run(state, row).await
     }
 
@@ -186,7 +183,7 @@ impl WebIngestService {
         .map_err(|error| ApiError::internal_with_log(error, "settle materialized web page"))
     }
 
-    async fn reconcile_terminal_materialized_pages(
+    pub(super) async fn reconcile_terminal_materialized_pages(
         &self,
         state: &AppState,
         run_id: Uuid,
@@ -212,29 +209,16 @@ impl WebIngestService {
         run_id: Uuid,
     ) -> Result<WebIngestRunReceipt, ApiError> {
         let existing = self.get_run(state, run_id).await?;
-        if matches!(
-            existing.run_state.as_str(),
-            "completed" | "completed_partial" | "failed" | "canceled"
-        ) {
+        if web_run_is_terminal(&existing.run_state) {
             return Ok(map_web_run_receipt(existing));
         }
-        let row = self.get_run_row(state, run_id).await?;
-        if row.cancel_requested_at.is_none() {
-            let _ = ingest_repository::update_web_ingest_run(
-                &state.persistence.postgres,
-                run_id,
-                &UpdateWebIngestRun {
-                    run_state: row.run_state.as_str(),
-                    completed_at: row.completed_at,
-                    failure_code: row.failure_code.as_deref(),
-                    cancel_requested_at: Some(Utc::now()),
-                },
-            )
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-            .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", run_id))?;
-        }
-        self.mark_pending_pages_canceled(state, run_id).await?;
+        ingest_repository::request_web_run_cancellation(
+            &state.persistence.postgres,
+            run_id,
+            Utc::now(),
+        )
+        .await
+        .map_err(|e| ApiError::internal_with_log(e, "request web run cancellation"))?;
         let refreshed = self.get_run(state, run_id).await?;
         telemetry::web_cancel_event(
             "cancel_requested",
@@ -244,21 +228,6 @@ impl WebIngestService {
             refreshed.cancel_requested_at,
             &refreshed.counts,
         );
-        let completed_at = refreshed.completed_at;
-        let updated = ingest_repository::update_web_ingest_run(
-            &state.persistence.postgres,
-            run_id,
-            &UpdateWebIngestRun {
-                run_state: refreshed.run_state.as_str(),
-                completed_at,
-                failure_code: refreshed.failure_code.as_deref(),
-                cancel_requested_at: refreshed.cancel_requested_at,
-            },
-        )
-        .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-        .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", run_id))?;
-
-        Ok(map_web_run_receipt(self.build_run(state, updated).await?))
+        Ok(map_web_run_receipt(refreshed))
     }
 }

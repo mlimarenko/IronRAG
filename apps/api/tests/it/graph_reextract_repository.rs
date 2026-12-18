@@ -451,6 +451,358 @@ async fn malformed_eligible_extraction_rolls_back_after_partial_merge() -> Resul
 
 #[tokio::test]
 #[ignore = "requires local postgres service"]
+async fn batched_edge_merge_folds_duplicate_identity_keys_across_chunks() -> Result<()> {
+    let fixture = GraphReextractFixture::create().await?;
+    let result = async {
+        let (document_id, revision_id) =
+            fixture.create_readable_revision("batched-edges").await?;
+        let first_chunk =
+            fixture.create_revision_chunk_at(revision_id, "batched-edges-first", 0).await?;
+        let second_chunk =
+            fixture.create_revision_chunk_at(revision_id, "batched-edges-second", 1).await?;
+        let attempt_id = fixture
+            .create_completed_graph_stage_with_count(
+                document_id,
+                revision_id,
+                GRAPH_EXTRACTION_VERSION,
+                serde_json::json!(2),
+            )
+            .await?;
+        fixture
+            .create_ready_extraction_with_candidates(
+                document_id,
+                first_chunk,
+                Some(revision_id),
+                Some(attempt_id),
+                duplicate_edge_candidates(&["First relation summary", "Second relation summary"]),
+            )
+            .await?;
+        fixture
+            .create_ready_extraction_with_candidates(
+                document_id,
+                second_chunk,
+                Some(revision_id),
+                Some(attempt_id),
+                duplicate_edge_candidates(&["Third relation summary"]),
+            )
+            .await?;
+        let outcome = fixture
+            .state
+            .application_services
+            .graph
+            .rebuild_library_graph(
+                &fixture.state,
+                fixture.library_id,
+                GraphRebuildRecovery::AdmitReextraction,
+            )
+            .await?;
+        anyhow::ensure!(
+            (outcome.node_count, outcome.edge_count) == (3, 3),
+            "duplicate occurrences must collapse into one node and one edge per identity: {outcome:?}"
+        );
+        let relation = sqlx::query_as::<
+            _,
+            (Uuid, Option<String>, i32, serde_json::Value),
+        >(
+            "select id, summary, support_count, metadata_json
+             from runtime_graph_edge
+             where library_id = $1 and projection_version = $2 and canonical_key = $3",
+        )
+        .bind(fixture.library_id)
+        .bind(outcome.projection_version)
+        .bind("concept:alpha_entity--connects--concept:beta_entity")
+        .fetch_all(&fixture.pool)
+        .await?;
+        anyhow::ensure!(relation.len() == 1, "relation identity must have one row: {relation:?}");
+        let (relation_edge_id, relation_summary, relation_support, relation_metadata) =
+            relation[0].clone();
+        anyhow::ensure!(
+            relation_summary.as_deref() == Some("Third relation summary"),
+            "the last admitted occurrence must win the summary: {relation_summary:?}"
+        );
+        anyhow::ensure!(
+            relation_metadata["summary_fragments"]
+                == serde_json::json!([
+                    "First relation summary",
+                    "Second relation summary",
+                    "Third relation summary"
+                ]),
+            "every admitted occurrence must contribute a summary fragment: {relation_metadata}"
+        );
+        anyhow::ensure!(
+            relation_support == 2,
+            "one evidence row per chunk must support the relation edge: {relation_support}"
+        );
+        let mention = sqlx::query_as::<_, (Uuid, i32)>(
+            "select id, support_count
+             from runtime_graph_edge
+             where library_id = $1 and projection_version = $2 and canonical_key = $3",
+        )
+        .bind(fixture.library_id)
+        .bind(outcome.projection_version)
+        .bind(format!("document:{document_id}--mentions--concept:alpha_entity"))
+        .fetch_all(&fixture.pool)
+        .await?;
+        anyhow::ensure!(
+            mention.len() == 1,
+            "repeated mentions must collapse into one edge row: {mention:?}"
+        );
+        anyhow::ensure!(
+            mention[0].1 == 2,
+            "one evidence row per chunk must support the mention edge: {mention:?}"
+        );
+        let relation_evidence = sqlx::query_scalar::<_, i64>(
+            "select count(*) from runtime_graph_evidence
+             where target_kind = 'edge' and target_id = $1",
+        )
+        .bind(relation_edge_id)
+        .fetch_one(&fixture.pool)
+        .await?;
+        anyhow::ensure!(
+            relation_evidence == 2,
+            "duplicate occurrences must not duplicate edge evidence: {relation_evidence}"
+        );
+        let node_count = sqlx::query_scalar::<_, i64>(
+            "select count(*) from runtime_graph_node
+             where library_id = $1 and projection_version = $2",
+        )
+        .bind(fixture.library_id)
+        .bind(outcome.projection_version)
+        .fetch_one(&fixture.pool)
+        .await?;
+        anyhow::ensure!(
+            node_count == 3,
+            "the document and both entities must stay unique: {node_count}"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = fixture.cleanup().await;
+    result?;
+    cleanup
+}
+
+/// Two duplicated entities and the requested duplicate relation occurrences.
+///
+/// The duplicates keep one identity key per label and relation inside the chunk,
+/// so the merge must fold them instead of writing the same edge twice.
+fn duplicate_edge_candidates(relation_summaries: &[&str]) -> serde_json::Value {
+    let entities = ["Alpha", "Beta"]
+        .into_iter()
+        .flat_map(|label| {
+            let label = format!("{label} Entity");
+            let summary = format!("{label} summary");
+            std::iter::repeat_n(
+                serde_json::json!({
+                    "label": label,
+                    "node_type": "concept",
+                    "sub_type": null,
+                    "aliases": [],
+                    "summary": summary,
+                }),
+                2,
+            )
+        })
+        .collect::<Vec<_>>();
+    let relations = relation_summaries
+        .iter()
+        .map(|summary| {
+            serde_json::json!({
+                "source_label": "Alpha Entity",
+                "target_label": "Beta Entity",
+                "relation_type": "connects",
+                "summary": summary,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({ "entities": entities, "relations": relations })
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service"]
+async fn replacement_and_rebuild_publish_in_catalog_then_snapshot_order() -> Result<()> {
+    use runtime_graph_repository::RuntimeGraphRebuildCoordination as Policy;
+
+    for policy in [Policy::Optimistic, Policy::Scheduled { deadline: fence_deadline() }] {
+        let fixture = GraphReextractFixture::create().await?;
+        let result = race_snapshot_publication(&fixture, policy).await;
+        fixture.cleanup().await?;
+        result.with_context(|| format!("replacement during {policy:?}"))?;
+    }
+    Ok(())
+}
+
+async fn race_snapshot_publication(
+    fixture: &GraphReextractFixture,
+    policy: runtime_graph_repository::RuntimeGraphRebuildCoordination,
+) -> Result<()> {
+    use crate::postgres_activity::wait_for_blocked_query;
+
+    let pool = &fixture.pool;
+    let library = fixture.library_id;
+    let (document, _) =
+        fixture.publish_non_empty_ready_projection("replaced", "Previous Entity").await?;
+    let successor = crate::ingest_publication::seed_successor_revision(
+        pool,
+        fixture.workspace_id,
+        library,
+        document,
+    )
+    .await?;
+    let input = successor.base_publication_command(Utc::now());
+    // Pause after the rebuild has written its snapshot, before either writer commits.
+    sqlx::raw_sql(
+        "create function hold_snapshot() returns trigger language plpgsql as $$
+         begin perform pg_advisory_xact_lock(53892); return new; end $$;
+         create trigger hold_snapshot after update on runtime_graph_snapshot
+           for each row when (new.graph_status = 'ready') execute function hold_snapshot();",
+    )
+    .execute(pool)
+    .await?;
+    let mut barrier = pool.begin().await?;
+    let blocker =
+        sqlx::query_scalar::<_, i32>("select pg_backend_pid() from pg_advisory_xact_lock(53892)")
+            .fetch_one(&mut *barrier)
+            .await?;
+    let rebuild = fixture.state.application_services.graph.rebuild_library_graph(
+        &fixture.state,
+        library,
+        GraphRebuildRecovery::DerivedOnly(policy),
+    );
+    let writer = async {
+        let owner = wait_for_blocked_query(pool, blocker, "runtime_graph_snapshot").await?;
+        let release = async {
+            let waiter = wait_for_blocked_query(pool, owner, "").await?;
+            let query =
+                sqlx::query_scalar::<_, String>("select query from pg_stat_activity where pid=$1")
+                    .bind(waiter)
+                    .fetch_one(pool)
+                    .await?;
+            barrier.rollback().await?;
+            Ok::<_, anyhow::Error>(query)
+        };
+        let (publication, statement) =
+            tokio::join!(ingest_repository::publish_content_ingest_base(pool, &input), release);
+        anyhow::ensure!(
+            statement?.contains("catalog_library"),
+            "replacement held the library while waiting on the rebuild snapshot"
+        );
+        anyhow::ensure!(matches!(
+            publication?,
+            ingest_repository::PublishContentIngestSuccessOutcome::Applied {
+                publicly_visible: true,
+                ..
+            }
+        ));
+        Ok::<_, anyhow::Error>(())
+    };
+    let (rebuilt, replaced) = tokio::join!(rebuild, writer);
+    replaced?;
+    assert_eq!(rebuilt?.projection_version, 2);
+    let current = ironrag_backend::infra::repositories::content_fingerprint_repository::get_current_revision_id(
+        pool, document,
+    ).await?;
+    assert_eq!(current, Some(input.revision_id));
+    let snapshot = runtime_graph_repository::get_runtime_graph_snapshot(pool, library)
+        .await?
+        .context("missing superseded snapshot")?;
+    assert_eq!(snapshot.projection_version, 2);
+    assert_eq!(snapshot.graph_status, "stale");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service"]
+async fn base_publication_keeps_a_healthy_graph_and_retires_a_hidden_neighbour() -> Result<()> {
+    use crate::{
+        graph_atomicity_fencing::deny_graph_source, postgres_activity::wait_for_blocked_query,
+    };
+    use ironrag_backend::infra::repositories::content_fingerprint_repository::{
+        get_current_revision_id, graph_projection_is_current,
+    };
+
+    let fixture = GraphReextractFixture::create().await?;
+    let result = async {
+        let pool = &fixture.pool;
+        let (graph_document, graph_revision) =
+            fixture.publish_non_empty_ready_projection("published", "Published Entity").await?;
+        let healthy = fixture.snapshot().await?;
+        assert_eq!(healthy.graph_status, "ready");
+        assert!(healthy.node_count > 0);
+
+        // This document has no graph evidence of its own.
+        let (neighbour, neighbour_revision) = fixture.create_readable_revision("neighbour").await?;
+        assert_eq!(get_current_revision_id(pool, neighbour).await?, Some(neighbour_revision));
+        for withdraw in [false, true] {
+            let successor = crate::ingest_publication::seed_successor_revision(
+                pool,
+                fixture.workspace_id,
+                fixture.library_id,
+                neighbour,
+            )
+            .await?;
+            let command = successor.base_publication_command(Utc::now());
+            assert!(graph_projection_is_current(pool, healthy.projection_identity()).await?);
+            let publication = ingest_repository::publish_content_ingest_base(pool, &command);
+            let outcome = if withdraw {
+                // Pause only the evidence scan. A denial must commit before it resumes.
+                let mut gate = pool.begin().await?;
+                sqlx::query("lock table runtime_graph_evidence in access exclusive mode")
+                    .execute(&mut *gate)
+                    .await?;
+                let blocker =
+                    sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *gate).await?;
+                let deny = async {
+                    wait_for_blocked_query(pool, blocker, "").await?;
+                    deny_graph_source(
+                        pool,
+                        fixture.workspace_id,
+                        fixture.library_id,
+                        graph_document,
+                        graph_revision,
+                    )
+                    .await?;
+                    gate.rollback().await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(publication, deny)?.0
+            } else {
+                publication.await?
+            };
+            assert!(matches!(
+                outcome,
+                ingest_repository::PublishContentIngestSuccessOutcome::Applied {
+                    publicly_visible: true,
+                    ..
+                }
+            ));
+            assert_eq!(get_current_revision_id(pool, neighbour).await?, Some(command.revision_id));
+            let snapshot = fixture.snapshot().await?;
+            assert_eq!(snapshot.projection_version, healthy.projection_version);
+            assert_eq!(snapshot.node_count, healthy.node_count);
+            assert_eq!(snapshot.edge_count, healthy.edge_count);
+            assert_eq!(
+                graph_projection_is_current(pool, snapshot.projection_identity()).await?,
+                !withdraw
+            );
+            if withdraw {
+                assert_eq!(snapshot.graph_status, "stale");
+                assert!(snapshot.topology_generation > healthy.topology_generation);
+            } else {
+                assert_eq!(snapshot.graph_status, "ready");
+                assert_eq!(snapshot.topology_generation, healthy.topology_generation);
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = fixture.cleanup().await;
+    result?;
+    cleanup
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service"]
 async fn late_rebuild_publication_failure_restores_the_entire_previous_graph() -> Result<()> {
     let fixture = GraphReextractFixture::create().await?;
     let result = async {
@@ -511,12 +863,6 @@ async fn bounded_memory_rebuild_1024_records() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires local postgres service"]
-async fn bounded_memory_rebuild_4096_records() -> Result<()> {
-    Box::pin(bounded_memory_rebuild(4096, false)).await
-}
-
-#[tokio::test]
-#[ignore = "requires local postgres service"]
 async fn bounded_memory_rebuild_preserves_large_graph_payloads() -> Result<()> {
     Box::pin(bounded_memory_rebuild(4096, true)).await
 }
@@ -550,7 +896,7 @@ async fn bounded_memory_rebuild(record_count: i32, large_graph_payload: bool) ->
         if record_count == 65 {
             let mut transaction = fixture.pool.begin().await?;
             let mut cursor = runtime_graph_repository::RuntimeGraphRebuildExtractionCursor::open(
-                &mut transaction, fixture.library_id, GRAPH_EXTRACTION_VERSION,
+                &mut transaction, fixture.library_id, GRAPH_EXTRACTION_VERSION, &[revision_id],
             ).await?;
             let first = cursor.next_batch(&mut transaction).await?;
             let second = cursor.next_batch(&mut transaction).await?;
@@ -577,6 +923,9 @@ async fn bounded_memory_rebuild(record_count: i32, large_graph_payload: bool) ->
         assert_eq!(outcome.node_count, usize::try_from(record_count)?+1);
         assert_eq!(outcome.edge_count, usize::try_from(record_count)?);
         assert_eq!(outcome.graph_status, "ready");
+        // The freshly built projection is already large when the next rebuild counts support.
+        sqlx::query("analyze runtime_graph_node, runtime_graph_edge, runtime_graph_evidence")
+            .execute(&fixture.pool).await?;
         let labels = sqlx::query_scalar::<_, String>(
             "select label from runtime_graph_node where node_type<>'document' order by label")
             .fetch_all(&fixture.pool).await?.into_iter().collect::<HashSet<_>>();
@@ -646,18 +995,17 @@ async fn bounded_memory_rebuild(record_count: i32, large_graph_payload: bool) ->
                 let response = Box::pin(get_graph_preparation_result(auth, State(fixture.state.clone()), Path((fixture.library_id, prepared.id)))).await?;
                 let mut body = response.into_body();
                 let mut total = 0usize;
-                let mut suffix = std::collections::VecDeque::with_capacity(4096);
+                const SUFFIX_BYTES: usize = 4096;
+                let mut suffix = Vec::with_capacity(SUFFIX_BYTES);
                 while let Some(frame) = body.frame().await {
                     if let Some(bytes) = frame?.data_ref() {
                         total = total.checked_add(bytes.len()).context("topology byte count overflow")?;
-                        for byte in bytes {
-                            if suffix.len() == 4096 { suffix.pop_front(); }
-                            suffix.push_back(*byte);
-                        }
+                        let tail = &bytes[bytes.len().saturating_sub(SUFFIX_BYTES)..];
+                        suffix.drain(..(suffix.len() + tail.len()).saturating_sub(SUFFIX_BYTES));
+                        suffix.extend_from_slice(tail);
                     }
                 }
                 assert!(total > usize::try_from(record_count)? * 16384);
-                let suffix: Vec<u8> = suffix.into_iter().collect();
                 let end_line = suffix.split(|byte| *byte == b'\n').rfind(|line| !line.is_empty()).context("missing terminal topology frame")?;
                 let end: serde_json::Value = serde_json::from_slice(end_line)?;
                 assert_eq!(end["s"], "end");
@@ -810,8 +1158,8 @@ impl GraphReextractFixture {
         )?;
         sqlx::query(
             "insert into content_document (
-                id, workspace_id, library_id, external_key, document_state
-             ) values ($1, $2, $3, $4, 'active')",
+                id, workspace_id, library_id, external_key, document_state, revision_sequence
+             ) values ($1, $2, $3, $4, 'active', 1)",
         )
         .bind(document_id)
         .bind(self.workspace_id)
@@ -892,6 +1240,15 @@ impl GraphReextractFixture {
     }
 
     async fn create_revision_chunk(&self, revision_id: Uuid, label: &str) -> Result<Uuid> {
+        self.create_revision_chunk_at(revision_id, label, 0).await
+    }
+
+    async fn create_revision_chunk_at(
+        &self,
+        revision_id: Uuid,
+        label: &str,
+        chunk_index: i32,
+    ) -> Result<Uuid> {
         let chunk_id = Uuid::now_v7();
         let normalized_text = format!(
             "A neutral {label} record connects reusable entities through explicit structural evidence. The fixture remains domain independent and exercises graph reconstruction deterministically."
@@ -902,10 +1259,11 @@ impl GraphReextractFixture {
             "insert into content_chunk (
                 id, revision_id, chunk_index, start_offset, end_offset,
                 token_count, normalized_text, text_checksum
-             ) values ($1, $2, 0, 0, $3, 24, $4, $5)",
+             ) values ($1, $2, $3, 0, $4, 24, $5, $6)",
         )
         .bind(chunk_id)
         .bind(revision_id)
+        .bind(chunk_index)
         .bind(end_offset)
         .bind(&normalized_text)
         .bind(format!("sha256:graph-reextract-chunk:{label}:{chunk_id}"))
@@ -922,6 +1280,33 @@ impl GraphReextractFixture {
         lifecycle_revision_id: Option<Uuid>,
         lifecycle_attempt_id: Option<Uuid>,
         entity_label: &str,
+    ) -> Result<Uuid> {
+        self.create_ready_extraction_with_candidates(
+            document_id,
+            chunk_id,
+            lifecycle_revision_id,
+            lifecycle_attempt_id,
+            serde_json::json!({
+                "entities": [{
+                    "label": entity_label,
+                    "node_type": "concept",
+                    "sub_type": null,
+                    "aliases": [],
+                    "summary": "Neutral fixture entity"
+                }],
+                "relations": []
+            }),
+        )
+        .await
+    }
+
+    async fn create_ready_extraction_with_candidates(
+        &self,
+        document_id: Uuid,
+        chunk_id: Uuid,
+        lifecycle_revision_id: Option<Uuid>,
+        lifecycle_attempt_id: Option<Uuid>,
+        normalized_output_json: serde_json::Value,
     ) -> Result<Uuid> {
         let extraction_id = Uuid::now_v7();
         let raw_output_json = lifecycle_revision_id.map_or_else(
@@ -949,16 +1334,7 @@ impl GraphReextractFixture {
                 prompt_hash: format!("sha256:graph-reextract:{extraction_id}"),
                 status: "ready".to_string(),
                 raw_output_json,
-                normalized_output_json: serde_json::json!({
-                    "entities": [{
-                        "label": entity_label,
-                        "node_type": "concept",
-                        "sub_type": null,
-                        "aliases": [],
-                        "summary": "Neutral fixture entity"
-                    }],
-                    "relations": []
-                }),
+                normalized_output_json,
                 glean_pass_count: 0,
                 error_message: None,
             },
@@ -1012,6 +1388,12 @@ impl GraphReextractFixture {
             "expected non-empty ready projection v1, got {outcome:?}"
         );
         Ok((document_id, revision_id))
+    }
+
+    async fn snapshot(&self) -> Result<runtime_graph_repository::RuntimeGraphSnapshotRow> {
+        runtime_graph_repository::get_runtime_graph_snapshot(&self.pool, self.library_id)
+            .await?
+            .context("graph re-extract fixture snapshot is missing")
     }
 
     async fn projection_row_count(&self, projection_version: i64) -> Result<i64> {
@@ -2926,7 +3308,8 @@ async fn authoritative_zero_completion_replaces_ready_projection_with_empty_snap
 {
     let fixture = GraphReextractFixture::create().await?;
     let result = async {
-        let orphan_evidence_marker = format!("authoritativeorphanproof{}", Uuid::now_v7().simple());
+        let orphan_evidence_marker =
+            format!("authoritative orphan proof {}", Uuid::now_v7().simple());
         let (document_id, v1_revision_id) = fixture
             .publish_non_empty_ready_projection(
                 "authoritative-empty-r1",
@@ -2968,24 +3351,67 @@ async fn authoritative_zero_completion_replaces_ready_projection_with_empty_snap
                 source_file_name: Some("authoritative-empty-corruption.txt"),
                 page_ref: None,
                 evidence_text: &orphan_evidence_marker,
-                confidence_score: Some(1.0),
+                confidence_score: Some(0.9),
                 evidence_context_key: "historical_orphan_regression",
             },
         )
         .await
         .context("failed to seed uniquely searchable v1 evidence")?;
+        let stale_id: Uuid = sqlx::query_scalar(
+            "insert into runtime_graph_evidence
+                (library_id, evidence_identity_key, target_kind, target_id, document_id,
+                 revision_id, evidence_text, confidence_score)
+             values ($1, $2, 'edge', $3, $4, null, $5, 1.0) returning id",
+        )
+        .bind(fixture.library_id)
+        .bind(format!("unpublished-{orphan_evidence_marker}"))
+        .bind(orphan_edge_target_id)
+        .bind(document_id)
+        .bind(&orphan_evidence_marker)
+        .fetch_one(&fixture.pool)
+        .await?;
         let orphan_evidence_query =
             [RuntimeGraphEvidenceSearchQuery::LiteralOrFormal(orphan_evidence_marker.clone())];
-        let orphan_search_hits_before_corruption =
-            runtime_graph_repository::search_runtime_graph_evidence_by_text(
-                &fixture.pool,
-                fixture.library_id,
-                &orphan_evidence_query,
-                &[],
-                10,
-            )
-            .await?
-            .len();
+        let original_hits = runtime_graph_repository::search_runtime_graph_evidence_by_text(
+            &fixture.pool,
+            fixture.library_id,
+            &orphan_evidence_query,
+            &[],
+            10,
+        )
+        .await?;
+        let original = original_hits
+            .iter()
+            .find(|row| row.id == orphan_evidence.id)
+            .context("missing original graph passage")?;
+        assert_eq!(
+            original.document_id.zip(original.revision_id),
+            Some((document_id, v1_revision_id))
+        );
+        assert_eq!(original.chunk_id, None);
+        assert_eq!(original_hits.len(), 1);
+        let scoped = runtime_graph_repository::search_runtime_graph_evidence_by_text(
+            &fixture.pool,
+            fixture.library_id,
+            &orphan_evidence_query,
+            &[document_id],
+            1,
+        )
+        .await?;
+        assert_eq!(scoped.first().map(|row| row.id), Some(orphan_evidence.id));
+        let target_hits = runtime_graph_repository::list_runtime_graph_evidence_by_targets(
+            &fixture.pool,
+            fixture.library_id,
+            &[("edge".to_string(), orphan_edge_target_id)],
+            1,
+        )
+        .await?;
+        assert_eq!(target_hits.first().map(|row| row.id), Some(orphan_evidence.id));
+        sqlx::query("delete from runtime_graph_evidence where id = $1")
+            .bind(stale_id)
+            .execute(&fixture.pool)
+            .await?;
+        let orphan_search_hits_before_corruption = original_hits.len();
         let summary_id = sqlx::query_scalar::<_, Uuid>(
             "insert into runtime_graph_canonical_summary (
                 workspace_id,

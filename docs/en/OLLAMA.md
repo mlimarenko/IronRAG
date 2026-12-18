@@ -48,15 +48,10 @@ time and check `ollama ps` and processing time.
 | Slow first request after idle time | Check `ollama ps` for the model. Increase `OLLAMA_KEEP_ALIVE` if memory allows |
 | Missing entities near the end of a chunk | Compare the prompt and text length with the context window. Increase context on the Ollama server and check memory use |
 | Reasoning text or Markdown instead of JSON | Try the same chunk and output limit. If needed, choose another `extract_graph` model |
-| `graph extraction idle timeout: no chunk completed for revision` | Check GPU queues and how long one chunk takes |
+| `graph extraction idle timeout: no chunk completed for revision` | Find `extract_graph: chunk progress` in the [worker logs](./OBSERVABILITY.md) for the same `revision_id`. Compare `done` with `total` |
 
-`IRONRAG_RUNTIME_GRAPH_EXTRACT_IDLE_TIMEOUT_SECONDS` limits time **without
-a chunk completing**, not total processing time. It defaults to 300 seconds.
-If individual chunks need longer, set it to a higher value such as `1800`
-in the IronRAG `.env`. Apply it to the API and worker, then restart nginx
-to refresh the API address:
-
-```sh
-docker compose up -d backend worker
-docker compose restart frontend
-```
+`IRONRAG_RUNTIME_GRAPH_EXTRACT_IDLE_TIMEOUT_SECONDS` limits idle time during
+graph extraction (default 300 seconds). The timer pauses while the worker waits
+for provider admission or a model response. It starts afresh when the last
+active provider call ends or a chunk finishes. Raising this limit does not
+extend the HTTP request to Ollama.

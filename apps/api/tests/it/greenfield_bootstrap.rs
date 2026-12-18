@@ -1361,6 +1361,15 @@ async fn run_postgres_migrations_applies_pending_incremental_migration_on_existi
             "unexpected pending migration error: {pending_err:#}"
         );
 
+        migrations.run_to(14, &pool).await?;
+        let (id, prior): (Uuid, serde_json::Value) = sqlx::query_as(
+            "insert into maintenance_job_run as run
+                 (class, scope_kind, scope_id, last_completed_at, attempts, error_code)
+             values ('gc.superseded-vectors', 'library', uuidv7(), now(), 1, 'vector_plane')
+             returning id, to_jsonb(run)",
+        )
+        .fetch_one(&pool)
+        .await?;
         persistence::run_postgres_migrations(&pool)
             .await
             .context("incremental migration on existing database must succeed")?;
@@ -1368,6 +1377,15 @@ async fn run_postgres_migrations_applies_pending_incremental_migration_on_existi
             .await
             .context("idempotent re-run on up-to-date database must succeed")?;
 
+        let (unchanged, unknown): (bool, bool) = sqlx::query_as(
+            "select to_jsonb(run) - 'last_success_at' = $2, last_success_at is null
+             from maintenance_job_run run where id = $1",
+        )
+        .bind(id)
+        .bind(prior)
+        .fetch_one(&pool)
+        .await?;
+        assert!(unchanged && unknown);
         let applied_versions: Vec<i64> = sqlx::query_scalar(
             "select version from _sqlx_migrations where success order by version",
         )

@@ -1,8 +1,5 @@
 use super::{
-    failures::{
-        fail_embed_chunks_after_cleanup, fail_embed_chunks_by_typed_policy,
-        fail_embed_chunks_cancelled, fail_embed_chunks_if_cancelled,
-    },
+    failures::{fail_embed_chunks_after_cleanup, fail_embed_chunks_if_cancelled},
     persistence::resolve_active_embedding_binding,
     reuse::{
         ResolveReusedRevisionChunkIdsInput, chunk_ids_missing_vectors, embed_coverage_is_complete,
@@ -15,20 +12,18 @@ use crate::{
     services::ops::billing::provider_reservation::ProviderCallReservation,
     shared::provider_send::ProviderSendScope,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-struct RevisionChunkEmbeddingBatchWrite<'a> {
-    state: &'a AppState,
-    library_id: Uuid,
-    chunks: &'a [&'a KnowledgeChunkRow],
-    batch: &'a [usize],
-    batch_response: &'a EmbeddingBatchResponse,
-    embedding_profile_key: &'a str,
-    freshness_generation: i64,
-    expected_dimensions: Option<EmbeddingDimensions>,
-    expected_source_truth_version: i64,
-    ingest_attempt: IngestVectorWriteFence,
-    cleanup_owned_vector_ids: &'a mut BTreeSet<Uuid>,
-    cancellation_token: &'a CancellationToken,
+struct RevisionChunkEmbeddingReply {
+    batch: Vec<usize>,
+    response: EmbeddingBatchResponse,
+    provider_call: ProviderCallReservation,
+}
+
+struct PersistedChunkEmbeddingBatch {
+    vector_ids: Vec<Uuid>,
+    dimensions: EmbeddingDimensions,
+    usage_json: serde_json::Value,
 }
 
 pub(super) fn take_dimension_learning_batch(
@@ -58,90 +53,143 @@ struct RevisionChunkEmbeddingRun<'a> {
 }
 
 impl RevisionChunkEmbeddingRun<'_> {
-    async fn resolve_request_result(
-        &self,
-        cleanup_owned_vector_ids: &BTreeSet<Uuid>,
-        result: AnyhowResult<(Vec<usize>, EmbeddingBatchResponse)>,
-    ) -> std::result::Result<(Vec<usize>, EmbeddingBatchResponse), QueryServiceError> {
-        match result {
-            Ok(result) => Ok(result),
-            Err(error) if anyhow_is_cancelled(&error) => {
-                fail_embed_chunks_cancelled(self.revision_id)
-            }
-            Err(error) => {
-                fail_embed_chunks_by_typed_policy(
-                    self.state,
-                    self.revision_id,
-                    self.source_truth_version,
-                    self.ingest_attempt,
-                    cleanup_owned_vector_ids,
-                    error,
-                )
-                .await
-            }
-        }
-    }
-
-    async fn persist_batch(
+    async fn request_and_persist_batch(
         &self,
         chunks: &[&KnowledgeChunkRow],
-        batch: &[usize],
-        response: &EmbeddingBatchResponse,
+        batch: Vec<usize>,
         expected_dimensions: Option<EmbeddingDimensions>,
-        cleanup_owned_vector_ids: &mut BTreeSet<Uuid>,
-    ) -> std::result::Result<(usize, EmbeddingDimensions), QueryServiceError> {
-        let result = self
-            .service
-            .persist_revision_chunk_embedding_batch(RevisionChunkEmbeddingBatchWrite {
-                state: self.state,
+    ) -> AnyhowResult<PersistedChunkEmbeddingBatch> {
+        let mut reply = request_revision_chunk_embedding_batch(
+            self.state,
+            self.state.llm_gateway.as_ref(),
+            RevisionChunkEmbeddingBatch {
                 library_id: self.library_id,
+                attempt_id: self.attempt_id,
+                revision_id: self.revision_id,
                 chunks,
                 batch,
-                batch_response: response,
-                embedding_profile_key: self.embedding_profile_key,
-                freshness_generation: self.freshness_generation,
-                expected_dimensions,
-                expected_source_truth_version: self.source_truth_version,
-                ingest_attempt: self.ingest_attempt,
-                cleanup_owned_vector_ids: &mut *cleanup_owned_vector_ids,
-                cancellation_token: self.cancellation_token,
-            })
-            .await;
-        match result {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                fail_embed_chunks_by_typed_policy(
-                    self.state,
-                    self.revision_id,
-                    self.source_truth_version,
-                    self.ingest_attempt,
-                    cleanup_owned_vector_ids,
-                    error,
-                )
-                .await
-            }
+                binding: self.binding,
+            },
+            self.cancellation_token,
+        )
+        .await?;
+        let result = self.persist_reply(chunks, &mut reply, expected_dimensions).await;
+        if result.is_err() {
+            // A rejected profile, invalid response or rolled-back write does not
+            // undo the provider's work. Drop reconciliation covers cancellation.
+            reply.provider_call.complete(&reply.response.usage_json).await?;
         }
+        result
     }
 
-    async fn cleanup_error<T>(
+    async fn persist_reply(
+        &self,
+        chunks: &[&KnowledgeChunkRow],
+        reply: &mut RevisionChunkEmbeddingReply,
+        expected_dimensions: Option<EmbeddingDimensions>,
+    ) -> AnyhowResult<PersistedChunkEmbeddingBatch> {
+        let RevisionChunkEmbeddingReply { batch, response, provider_call } = reply;
+        let dimensions = validate_embedding_batch_dimensions(
+            batch.len(),
+            response.dimensions,
+            &response.embeddings,
+            expected_dimensions,
+            "revision chunk batch",
+        )?;
+        let mut rows = Vec::with_capacity(batch.len());
+        for (index, vector) in batch.iter().zip(std::mem::take(&mut response.embeddings)) {
+            let chunk = chunks[*index];
+            rows.push(KnowledgeChunkVectorRow {
+                vector_id: Uuid::now_v7(),
+                workspace_id: chunk.workspace_id,
+                library_id: chunk.library_id,
+                chunk_id: chunk.chunk_id,
+                revision_id: chunk.revision_id,
+                embedding_model_key: self.embedding_profile_key.to_owned(),
+                vector_kind: KNOWLEDGE_CHUNK_VECTOR_KIND.to_owned(),
+                dimensions: validate_embedding_vector_dimensions(
+                    dimensions.get(),
+                    &vector,
+                    format!("chunk {}", chunk.chunk_id),
+                )?,
+                vector,
+                freshness_generation: self.freshness_generation,
+                created_at: Utc::now(),
+                occurred_at: chunk.occurred_at,
+                occurred_until: chunk.occurred_until,
+            });
+        }
+        let _guard = self.service.vector_plane_read_guard(self.state, self.library_id).await?;
+        ensure_active_embedding_profile_key(
+            self.state,
+            self.library_id,
+            self.embedding_profile_key,
+        )
+        .await?;
+        self.state.search_store.ensure_chunk_vector_shard(dimensions.get()).await?;
+        let mut tx = self.state.persistence.postgres.begin().await?;
+        self.state
+            .search_store
+            .upsert_ingest_chunk_vectors_bulk_fenced_in_transaction(
+                &mut tx,
+                &rows,
+                &VectorWriteFence {
+                    expected_source_truth_version: self.source_truth_version,
+                    embedding_profile_key: self.embedding_profile_key.to_owned(),
+                    ingest_attempt: Some(self.ingest_attempt),
+                    advance_source_truth_version: false,
+                },
+                self.state,
+            )
+            .await?;
+        let committed = provider_call.commit_with_result(tx).await;
+        invalidate_library_vector_index_dimensions(self.library_id);
+        if let Err(error) = committed {
+            // Only our freshly allocated vector IDs prove an unacknowledged
+            // commit. A matching chunk written by another attempt is not ours.
+            let ids = rows.iter().map(|row| row.chunk_id).collect::<Vec<_>>();
+            let saved = self
+                .state
+                .search_store
+                .list_chunk_vectors_by_chunks(
+                    &ids,
+                    self.embedding_profile_key,
+                    KNOWLEDGE_CHUNK_VECTOR_KIND,
+                )
+                .await?;
+            if !rows.iter().all(|row| {
+                saved.iter().any(|item| {
+                    item.vector_id == row.vector_id
+                        && item.chunk_id == row.chunk_id
+                        && item.revision_id == self.revision_id
+                        && item.freshness_generation == self.freshness_generation
+                })
+            }) {
+                return Err(error.into());
+            }
+            provider_call.complete(&response.usage_json).await?;
+        }
+        Ok(PersistedChunkEmbeddingBatch {
+            vector_ids: rows.into_iter().map(|row| row.vector_id).collect(),
+            dimensions,
+            usage_json: std::mem::take(&mut response.usage_json),
+        })
+    }
+
+    async fn fail_coverage<T>(
         &self,
         cleanup_owned_vector_ids: &BTreeSet<Uuid>,
-        result: AnyhowResult<T>,
+        error: anyhow::Error,
     ) -> std::result::Result<T, QueryServiceError> {
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                fail_embed_chunks_after_cleanup(
-                    self.state,
-                    self.revision_id,
-                    self.source_truth_version,
-                    self.ingest_attempt,
-                    cleanup_owned_vector_ids,
-                    error,
-                )
-                .await
-            }
-        }
+        fail_embed_chunks_after_cleanup(
+            self.state,
+            self.revision_id,
+            self.source_truth_version,
+            self.ingest_attempt,
+            cleanup_owned_vector_ids,
+            error,
+        )
+        .await
     }
 
     async fn sync_progress(&self, chunks_embedded: usize) {
@@ -193,12 +241,12 @@ pub(super) struct RevisionChunkEmbeddingBatch<'a> {
     pub(super) binding: &'a ResolvedRuntimeBinding,
 }
 
-pub(super) async fn request_revision_chunk_embedding_batch(
+async fn request_revision_chunk_embedding_batch(
     state: &AppState,
     gateway: &dyn LlmGateway,
     embedding_batch: RevisionChunkEmbeddingBatch<'_>,
     cancellation_token: &CancellationToken,
-) -> AnyhowResult<(Vec<usize>, EmbeddingBatchResponse)> {
+) -> AnyhowResult<RevisionChunkEmbeddingReply> {
     let RevisionChunkEmbeddingBatch { library_id, attempt_id, revision_id, chunks, batch, binding } =
         embedding_batch;
     ensure_not_cancelled(cancellation_token)?;
@@ -224,7 +272,6 @@ pub(super) async fn request_revision_chunk_embedding_batch(
     let mut provider_call =
         reserve_embedding_provider_call(state, attempt_id, library_id, binding, cancellation_token)
             .await?;
-    let provider_call_id = provider_call.provider_call_id();
     let response = match dispatch_revision_chunk_embedding_batch(
         gateway,
         provider_call.send_scope(),
@@ -236,21 +283,16 @@ pub(super) async fn request_revision_chunk_embedding_batch(
         Ok(response) => response,
         Err(error) if anyhow_is_cancelled(&error) => return Err(error),
         Err(error) => {
+            let provider_call_id = provider_call
+                .send_scope()
+                .current_send_id()
+                .unwrap_or_else(|| provider_call.provider_call_id());
             tracing::warn!(%attempt_id, %revision_id, %provider_call_id, first_offset, "embed_chunk provider call failed");
             return Err(fail_embedding_provider_call(provider_call, error, provider_call_id).await);
         }
     };
-    // Settle the exact response usage before the batch may publish success.
-    complete_embedding_provider_call(
-        &mut provider_call,
-        attempt_id,
-        revision_id,
-        provider_call_id,
-        &response.usage_json,
-    )
-    .await?;
-    ensure_not_cancelled(cancellation_token)?;
-    Ok((batch, response))
+    provider_call.observe_response_usage(&response.usage_json)?;
+    Ok(RevisionChunkEmbeddingReply { batch, response, provider_call })
 }
 
 /// Reserves one durable ledger row for this batch before the paid request; a
@@ -281,27 +323,6 @@ async fn fail_embedding_provider_call(
         return anyhow::Error::new(settlement_error);
     }
     embedding_provider_failure(error, provider_call_id)
-}
-
-/// Settles the exact response usage. A failure keeps the response unpublished.
-async fn complete_embedding_provider_call(
-    provider_call: &mut ProviderCallReservation,
-    attempt_id: Uuid,
-    revision_id: Uuid,
-    provider_call_id: Uuid,
-    usage_json: &serde_json::Value,
-) -> AnyhowResult<()> {
-    provider_call.complete(usage_json).await.map_err(|error| {
-        tracing::error!(
-            %attempt_id,
-            %revision_id,
-            %provider_call_id,
-            %error,
-            "embed_chunk usage completion failed; response must not be published"
-        );
-        error
-    })?;
-    Ok(())
 }
 
 pub(super) fn embedding_provider_failure(
@@ -366,7 +387,7 @@ async fn learn_revision_embedding_dimensions(
     batches: &mut Vec<ChunkEmbeddingBatch>,
     observed_dimensions: Option<EmbeddingDimensions>,
     usage: &mut EmbeddingUsageTotals,
-    cleanup_owned_vector_ids: &mut BTreeSet<Uuid>,
+    persisted_vector_ids: &mut BTreeSet<Uuid>,
 ) -> std::result::Result<(EmbeddingDimensions, usize), QueryServiceError> {
     if let Some(dimensions) = observed_dimensions {
         return Ok((dimensions, 0));
@@ -379,28 +400,13 @@ async fn learn_revision_embedding_dimensions(
             ),
         }
     })?;
-    let request = Box::pin(request_revision_chunk_embedding_batch(
-        run.state,
-        run.state.llm_gateway.as_ref(),
-        RevisionChunkEmbeddingBatch {
-            library_id: run.library_id,
-            attempt_id: run.attempt_id,
-            revision_id: run.revision_id,
-            chunks,
-            batch: first_batch,
-            binding: run.binding,
-        },
-        run.cancellation_token,
-    ))
-    .await;
-    let (first_batch, response) =
-        run.resolve_request_result(cleanup_owned_vector_ids, request).await?;
-    let (persisted, learned_dimensions) =
-        run.persist_batch(chunks, &first_batch, &response, None, cleanup_owned_vector_ids).await?;
-    usage.record(&response.usage_json);
-    run.sync_progress(persisted).await;
+    let persisted = run.request_and_persist_batch(chunks, first_batch, None).await?;
+    usage.record(&persisted.usage_json);
+    let count = persisted.vector_ids.len();
+    persisted_vector_ids.extend(persisted.vector_ids);
+    run.sync_progress(count).await;
     fail_embed_chunks_if_cancelled(run.revision_id, run.cancellation_token)?;
-    Ok((learned_dimensions, persisted))
+    Ok((persisted.dimensions, count))
 }
 
 /// Inputs for [`persist_revision_embedding_batches`].
@@ -412,7 +418,7 @@ struct PersistRevisionEmbeddingBatchesInput<'a> {
     parallelism: usize,
     initial_chunks_embedded: usize,
     usage: &'a mut EmbeddingUsageTotals,
-    cleanup_owned_vector_ids: &'a mut BTreeSet<Uuid>,
+    persisted_vector_ids: &'a mut BTreeSet<Uuid>,
 }
 
 async fn persist_revision_embedding_batches(
@@ -426,48 +432,44 @@ async fn persist_revision_embedding_batches(
         parallelism,
         initial_chunks_embedded,
         usage,
-        cleanup_owned_vector_ids,
+        persisted_vector_ids,
     } = input;
-    let batch_responses = stream::iter(batches.into_iter().map(|batch| {
-        request_revision_chunk_embedding_batch(
-            run.state,
-            run.state.llm_gateway.as_ref(),
-            RevisionChunkEmbeddingBatch {
-                library_id: run.library_id,
-                attempt_id: run.attempt_id,
-                revision_id: run.revision_id,
-                chunks,
-                batch,
-                binding: run.binding,
-            },
-            run.cancellation_token,
-        )
-    }))
-    .buffer_unordered(parallelism)
-    .collect::<Vec<_>>()
-    .await;
-    let mut chunks_embedded = initial_chunks_embedded;
-    for batch_result in batch_responses {
-        fail_embed_chunks_if_cancelled(run.revision_id, run.cancellation_token)?;
-        let (batch, response) =
-            run.resolve_request_result(cleanup_owned_vector_ids, batch_result).await?;
-        let (persisted, _) = run
-            .persist_batch(
-                chunks,
-                &batch,
-                &response,
-                Some(expected_dimensions),
-                cleanup_owned_vector_ids,
-            )
-            .await?;
-        usage.record(&response.usage_json);
-        chunks_embedded = chunks_embedded.saturating_add(persisted);
-        if persisted > 0 {
-            run.sync_progress(chunks_embedded).await;
-            fail_embed_chunks_if_cancelled(run.revision_id, run.cancellation_token)?;
+    let remaining = batches.into_iter().take_while(|_| !run.cancellation_token.is_cancelled());
+    let chunks_embedded = AtomicUsize::new(initial_chunks_embedded);
+    let mut pending = stream::iter(remaining)
+        .map(|batch| async {
+            let persisted =
+                run.request_and_persist_batch(chunks, batch, Some(expected_dimensions)).await?;
+            let count = persisted.vector_ids.len();
+            let before = chunks_embedded.fetch_add(count, Ordering::Relaxed);
+            // Progress updates lock the attempt. Keep polling sibling admissions
+            // and writes so they can release their SHARE locks on that row.
+            if !run.cancellation_token.is_cancelled() {
+                run.sync_progress(before + count).await;
+            }
+            Ok::<_, anyhow::Error>(persisted)
+        })
+        .buffer_unordered(parallelism);
+    let mut failure = None;
+    while let Some(batch_result) = pending.next().await {
+        match batch_result {
+            Ok(persisted) => {
+                usage.record(&persisted.usage_json);
+                persisted_vector_ids.extend(persisted.vector_ids);
+            }
+            Err(error) => {
+                // Drain paid responses. Failure of another batch does not
+                // invalidate vectors that passed their own checks and committed.
+                failure.get_or_insert(error);
+                run.cancellation_token.cancel();
+            }
         }
     }
-    Ok(chunks_embedded)
+    if let Some(error) = failure {
+        return Err(error.into());
+    }
+    fail_embed_chunks_if_cancelled(run.revision_id, run.cancellation_token)?;
+    Ok(chunks_embedded.load(Ordering::Relaxed))
 }
 
 async fn verify_revision_embedding_coverage(
@@ -478,50 +480,46 @@ async fn verify_revision_embedding_coverage(
     fail_embed_chunks_if_cancelled(run.revision_id, run.cancellation_token)?;
     if !embed_coverage_is_complete(chunks_embedded, run.reused_chunk_count, run.total_chunk_count) {
         return run
-            .cleanup_error(
+            .fail_coverage(
                 cleanup_owned_vector_ids,
-                Err(anyhow!(
+                anyhow!(
                     "embedding coverage mismatch for revision {}: {} chunks, {} embedded, {} reused",
                     run.revision_id,
                     run.total_chunk_count,
                     chunks_embedded,
                     run.reused_chunk_count,
-                )),
+                ),
             )
             .await;
     }
     let persisted_vector_count = run
-        .cleanup_error(
-            cleanup_owned_vector_ids,
-            run.state
-                .search_store
-                .count_chunk_vectors_by_revision(
-                    run.revision_id,
-                    run.embedding_profile_key,
-                    KNOWLEDGE_CHUNK_VECTOR_KIND,
-                    run.freshness_generation,
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to verify persisted chunk-vector coverage for revision {}",
-                        run.revision_id
-                    )
-                }),
+        .state
+        .search_store
+        .count_chunk_vectors_by_revision(
+            run.revision_id,
+            run.embedding_profile_key,
+            KNOWLEDGE_CHUNK_VECTOR_KIND,
+            run.freshness_generation,
         )
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "failed to verify persisted chunk-vector coverage for revision {}",
+                run.revision_id
+            )
+        })?;
     ensure_not_cancelled(run.cancellation_token)?;
     if persisted_vector_count == run.total_chunk_count {
         return Ok(());
     }
-    run.cleanup_error(
+    run.fail_coverage(
         cleanup_owned_vector_ids,
-        Err(anyhow!(
+        anyhow!(
             "persisted chunk-vector coverage mismatch for revision {}: {} chunks, {} current vectors",
             run.revision_id,
             run.total_chunk_count,
             persisted_vector_count,
-        )),
+        ),
     )
     .await
 }
@@ -557,81 +555,6 @@ pub struct EmbedRevisionChunksInput<'a> {
 }
 
 impl SearchService {
-    async fn persist_revision_chunk_embedding_batch(
-        &self,
-        write: RevisionChunkEmbeddingBatchWrite<'_>,
-    ) -> AnyhowResult<(usize, EmbeddingDimensions)> {
-        let RevisionChunkEmbeddingBatchWrite {
-            state,
-            library_id,
-            chunks,
-            batch,
-            batch_response,
-            embedding_profile_key,
-            freshness_generation,
-            expected_dimensions,
-            expected_source_truth_version,
-            ingest_attempt,
-            cleanup_owned_vector_ids,
-            cancellation_token,
-        } = write;
-        let dimensions = validate_embedding_batch_dimensions(
-            batch.len(),
-            batch_response.dimensions,
-            &batch_response.embeddings,
-            expected_dimensions,
-            "revision chunk batch",
-        )?;
-        let _vector_guard = self.vector_plane_read_guard(state, library_id).await?;
-        ensure_active_embedding_profile_key(state, library_id, embedding_profile_key).await?;
-        ensure_not_cancelled(cancellation_token)?;
-
-        let mut rows = Vec::with_capacity(batch.len());
-        for (chunk_index, vector) in batch.iter().zip(batch_response.embeddings.iter()) {
-            let chunk = chunks[*chunk_index];
-            rows.push(KnowledgeChunkVectorRow {
-                vector_id: Uuid::now_v7(),
-                workspace_id: chunk.workspace_id,
-                library_id: chunk.library_id,
-                chunk_id: chunk.chunk_id,
-                revision_id: chunk.revision_id,
-                embedding_model_key: embedding_profile_key.to_string(),
-                vector_kind: KNOWLEDGE_CHUNK_VECTOR_KIND.to_string(),
-                dimensions: validate_embedding_vector_dimensions(
-                    dimensions.get(),
-                    vector,
-                    format!("chunk {}", chunk.chunk_id),
-                )?,
-                vector: vector.clone(),
-                freshness_generation,
-                created_at: Utc::now(),
-                occurred_at: chunk.occurred_at,
-                occurred_until: chunk.occurred_until,
-            });
-        }
-        state
-            .search_store
-            .upsert_ingest_chunk_vectors_bulk_fenced(
-                &rows,
-                &VectorWriteFence {
-                    expected_source_truth_version,
-                    embedding_profile_key: embedding_profile_key.to_string(),
-                    ingest_attempt: Some(ingest_attempt),
-                    advance_source_truth_version: false,
-                },
-                state,
-            )
-            .await
-            .context("failed to authority/profile-fenced bulk-persist chunk vectors")?;
-        cleanup_owned_vector_ids.extend(rows.iter().map(|row| row.vector_id));
-        // `Unobserved` is cached as healthy dimension state. Evict it as soon
-        // as the first exact-profile manifest claim and its real vectors are
-        // durable, so query/entity paths cannot falsely fail closed.
-        invalidate_library_vector_index_dimensions(library_id);
-        ensure_not_cancelled(cancellation_token)?;
-        Ok((rows.len(), dimensions))
-    }
-
     /// Embeds every chunk of a single revision using the library's active
     /// EmbedChunk binding, persists the vectors into per-dim vector relations,
     /// and returns per-stage usage
@@ -681,7 +604,7 @@ impl SearchService {
             });
         }
         let ingest_attempt = IngestVectorWriteFence { attempt_id, revision_id };
-        let mut cleanup_owned_vector_ids = BTreeSet::new();
+        let mut persisted_vector_ids = BTreeSet::new();
         let binding = resolve_active_embedding_binding(state, library_id).await?;
         ensure_not_cancelled(cancellation_token)?;
         let embedding_model_key = binding.embedding_execution_profile_key();
@@ -699,7 +622,7 @@ impl SearchService {
                 freshness_generation,
                 source_truth_version: vector_write_source_truth_version,
                 ingest_attempt,
-                cleanup_owned_vector_ids: &mut cleanup_owned_vector_ids,
+                cleanup_owned_vector_ids: &mut persisted_vector_ids,
             })
             .await?;
         ensure_not_cancelled(cancellation_token)?;
@@ -727,6 +650,7 @@ impl SearchService {
             EmbeddingDimensionState::Unobserved => None,
         };
         let mut usage = EmbeddingUsageTotals::default();
+        let batch_cancellation = cancellation_token.child_token();
         let run = RevisionChunkEmbeddingRun {
             service: self,
             state,
@@ -734,7 +658,7 @@ impl SearchService {
             revision_id,
             attempt_id,
             source_truth_version: vector_write_source_truth_version,
-            cancellation_token,
+            cancellation_token: &batch_cancellation,
             binding: &binding,
             embedding_profile_key: &embedding_model_key,
             freshness_generation,
@@ -749,7 +673,7 @@ impl SearchService {
                 &mut batches,
                 observed_dimensions,
                 &mut usage,
-                &mut cleanup_owned_vector_ids,
+                &mut persisted_vector_ids,
             ))
             .await?;
         let chunks_embedded =
@@ -761,11 +685,10 @@ impl SearchService {
                 parallelism,
                 initial_chunks_embedded: learned_chunk_count,
                 usage: &mut usage,
-                cleanup_owned_vector_ids: &mut cleanup_owned_vector_ids,
+                persisted_vector_ids: &mut persisted_vector_ids,
             })
             .await?;
-        verify_revision_embedding_coverage(&run, chunks_embedded, &cleanup_owned_vector_ids)
-            .await?;
+        verify_revision_embedding_coverage(&run, chunks_embedded, &persisted_vector_ids).await?;
 
         let (prompt_tokens, completion_tokens, total_tokens) = embedding_usage_token_counts(&usage);
 

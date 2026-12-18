@@ -29,6 +29,7 @@ pub(super) async fn load_initial_companion_chunks(
         library_id,
         question,
         targeted_document_ids,
+        primary_document_ids,
         plan_keywords,
         document_index,
         query_ir,
@@ -167,7 +168,12 @@ pub(super) async fn load_initial_companion_chunks(
         run_planned_chunk_lane(
             &retrieval_plan,
             RetrievalLane::ContentAnchor,
-            load_content_anchor_chunks(lane_context, query_ir, targeted_document_ids),
+            load_content_anchor_chunks(
+                lane_context,
+                query_ir,
+                targeted_document_ids,
+                primary_document_ids,
+            ),
         ),
         run_planned_chunk_lane(
             &retrieval_plan,

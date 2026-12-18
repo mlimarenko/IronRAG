@@ -194,9 +194,45 @@ fn content_anchor_revision_ids_respect_target_scope() {
     document_index.insert(second.document_id, second.clone());
     let targeted_document_ids = BTreeSet::from([second.document_id]);
 
-    let revision_ids = content_anchor_revision_ids(&document_index, &targeted_document_ids);
+    let revision_ids =
+        content_anchor_revision_ids(&document_index, &targeted_document_ids, &BTreeSet::new());
 
     assert_eq!(revision_ids, vec![expected_revision]);
+}
+
+#[test]
+fn content_anchor_revision_ids_bound_large_libraries_to_primary_documents() {
+    let mut small_index = HashMap::new();
+    let mut primary_ids = BTreeSet::new();
+    for idx in 0..8 {
+        let doc = sample_document_row(&format!("doc-{idx}.md"), &format!("Doc {idx}"));
+        if idx == 0 {
+            primary_ids.insert(doc.document_id);
+        }
+        small_index.insert(doc.document_id, doc);
+    }
+    let empty_targets = BTreeSet::new();
+    assert_eq!(
+        content_anchor_revision_ids(&small_index, &empty_targets, &primary_ids).len(),
+        8,
+        "small libraries keep full content_anchor recall"
+    );
+
+    let mut large_index = HashMap::new();
+    let mut expected_revision = None;
+    for idx in 0..70 {
+        let doc = sample_document_row(&format!("large-{idx}.md"), &format!("Large {idx}"));
+        if idx == 3 {
+            expected_revision = current_document_revision_id(&doc);
+            primary_ids = BTreeSet::from([doc.document_id]);
+        }
+        large_index.insert(doc.document_id, doc);
+    }
+    assert_eq!(
+        content_anchor_revision_ids(&large_index, &empty_targets, &primary_ids),
+        vec![expected_revision.unwrap()],
+        "large libraries without target_documents must bound content_anchor to primary candidates"
+    );
 }
 
 pub(super) fn exact_error_code_query_ir() -> QueryIR {

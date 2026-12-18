@@ -5,9 +5,9 @@ mod target_profiles;
 mod tests;
 
 pub(super) use relevance::GraphQueryRelevanceProfile;
+pub(crate) use relevance::{GraphQueryRelevance, PreparedGraphQueryRelevance};
 #[cfg(test)]
-pub(crate) use relevance::query_relevant_entity_hits;
-pub(crate) use relevance::query_relevant_graph_evidence_target_hits;
+pub(crate) use relevance::{prepare_graph_query_relevance, query_relevant_entity_hits};
 // Preserve the crate-visible function surface across the mechanical split.
 #[allow(unused_imports)]
 pub(crate) use retrieval::{

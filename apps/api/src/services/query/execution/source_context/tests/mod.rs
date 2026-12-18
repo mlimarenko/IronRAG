@@ -1,11 +1,14 @@
 use chrono::Utc;
 
-use crate::domains::query_ir::{LiteralKind, LiteralSpan, QueryAct, QueryLanguage, QueryScope};
+use crate::domains::query_ir::{
+    LiteralKind, LiteralSpan, QueryAct, QueryLanguage, QueryScope, SourceSliceDirection,
+};
 
 use super::*;
 
 mod budgeting_tests;
 mod candidates_tests;
+mod companions_tests;
 mod loading_tests;
 mod rendering_tests;
 mod selection_tests;

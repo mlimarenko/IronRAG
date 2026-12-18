@@ -62,7 +62,7 @@ pub(super) async fn finalize_successful_ingest_job(
     if !matches!(error, ApiError::Conflict(_)) {
         return Err(error).context("failed to finalize ingest attempt as succeeded");
     }
-    if !preserve_paused_success(lifecycle).await {
+    if !abandon_paused_attempt(lifecycle).await {
         log_success_after_lease_loss(lifecycle, &error);
     }
     Ok(())
@@ -73,43 +73,25 @@ fn log_ingest_completed(lifecycle: &IngestAttemptLifecycle<'_>) {
         attempt_id = %lifecycle.attempt_id, "ingest job completed");
 }
 
-async fn preserve_paused_success(lifecycle: &IngestAttemptLifecycle<'_>) -> bool {
-    match ingest_repository::get_ingest_job_by_id(
-        &lifecycle.state.persistence.postgres,
-        lifecycle.job.id,
-    )
-    .await
-    {
-        Ok(Some(row)) if row.queue_state == "paused" => {
-            abandon_paused_success(lifecycle).await;
-            true
-        }
-        Err(reload_error) => {
-            warn!(attempt_id = %lifecycle.attempt_id, ?reload_error,
-                "failed to reload ingest job after finalize conflict");
-            false
-        }
-        Ok(_) => false,
-    }
-}
-
-async fn abandon_paused_success(lifecycle: &IngestAttemptLifecycle<'_>) {
-    if let Err(abandon_error) = ingest_repository::abandon_paused_ingest_attempt(
+async fn abandon_paused_attempt(lifecycle: &IngestAttemptLifecycle<'_>) -> bool {
+    match ingest_repository::abandon_paused_ingest_attempt(
         &lifecycle.state.persistence.postgres,
         lifecycle.attempt_id,
     )
     .await
     {
-        warn!(attempt_id = %lifecycle.attempt_id, ?abandon_error,
-            "failed to finalize paused ingest attempt after successful pipeline return");
+        Ok(true) => {
+            info!(worker_id = %lifecycle.worker_id, job_id = %lifecycle.job.id,
+                attempt_id = %lifecycle.attempt_id, "ingest attempt stopped for operator pause");
+            true
+        }
+        Err(error) => {
+            warn!(attempt_id = %lifecycle.attempt_id, ?error,
+                "failed to finalize paused ingest attempt");
+            false
+        }
+        Ok(false) => false,
     }
-    log_paused_success(lifecycle);
-}
-
-fn log_paused_success(lifecycle: &IngestAttemptLifecycle<'_>) {
-    info!(worker_id = %lifecycle.worker_id, job_id = %lifecycle.job.id,
-        attempt_id = %lifecycle.attempt_id,
-        "ingest job completed after operator pause; preserving paused queue state");
 }
 
 fn log_success_after_lease_loss(lifecycle: &IngestAttemptLifecycle<'_>, error: &ApiError) {
@@ -126,12 +108,11 @@ async fn handle_cooperative_failure(
         log_user_cancellation(lifecycle);
         return Ok(true);
     }
-    if error.downcast_ref::<JobPausedByOperator>().is_some() {
-        abandon_operator_paused_attempt(lifecycle).await;
-        return Ok(true);
-    }
-    if error.downcast_ref::<JobLeaseLost>().is_some() {
-        log_attempt_lease_loss(lifecycle);
+    // A write fence may observe a pause before the heartbeat signals it.
+    if error.is::<JobPausedByOperator>() || error.is::<JobLeaseLost>() {
+        if !abandon_paused_attempt(lifecycle).await {
+            log_attempt_lease_loss(lifecycle);
+        }
         return Ok(true);
     }
     Ok(false)
@@ -141,24 +122,6 @@ fn log_user_cancellation(lifecycle: &IngestAttemptLifecycle<'_>) {
     info!(worker_id = %lifecycle.worker_id, job_id = %lifecycle.job.id,
         attempt_id = %lifecycle.attempt_id,
         "ingest job observed user cancel request and stopped cooperatively");
-}
-
-async fn abandon_operator_paused_attempt(lifecycle: &IngestAttemptLifecycle<'_>) {
-    if let Err(abandon_error) = ingest_repository::abandon_paused_ingest_attempt(
-        &lifecycle.state.persistence.postgres,
-        lifecycle.attempt_id,
-    )
-    .await
-    {
-        warn!(attempt_id = %lifecycle.attempt_id, ?abandon_error, "failed to finalize paused ingest attempt");
-    }
-    log_operator_pause(lifecycle);
-}
-
-fn log_operator_pause(lifecycle: &IngestAttemptLifecycle<'_>) {
-    info!(worker_id = %lifecycle.worker_id, job_id = %lifecycle.job.id,
-        attempt_id = %lifecycle.attempt_id,
-        "ingest job observed operator pause request and stopped cooperatively");
 }
 
 fn log_attempt_lease_loss(lifecycle: &IngestAttemptLifecycle<'_>) {
@@ -278,7 +241,13 @@ async fn finalize_shutdown_cancellation(lifecycle: &IngestAttemptLifecycle<'_>) 
         )
         .await
     {
+        if matches!(finalize_error, ApiError::Conflict(_))
+            && abandon_paused_attempt(lifecycle).await
+        {
+            return;
+        }
         warn!(attempt_id = %lifecycle.attempt_id, ?finalize_error, "failed to requeue shutdown-canceled attempt");
+        return;
     }
     log_shutdown_cancellation(lifecycle);
 }
@@ -400,7 +369,9 @@ async fn publish_content_ingest_failure(
             Ok(())
         }
         Ok(ingest_repository::FailContentIngestAttemptOutcome::AuthorityLost { .. }) => {
-            log_content_failure_authority_loss(lifecycle);
+            if !abandon_paused_attempt(lifecycle).await {
+                log_content_failure_authority_loss(lifecycle);
+            }
             Ok(())
         }
         Err(publication_error) => {

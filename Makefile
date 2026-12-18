@@ -226,29 +226,29 @@ BACKEND_FAST_TEST_COUNT ?= 44
 
 BACKEND_INTEGRATION_SUITES ?= ai_catalog_repository:3 ai_catalog_service:7 ai_config_generation_fencing:4 \
   atomic_admission:40 audit_events:17 billing_rollups:29 billing_rollups::guarded_query_cap:2 \
-  bootstrap_stack:7 cancellation_class:15 canonical_read_visibility:9 \
-  catalog_repository:16 content_document_graph_coverage:8 content_lifecycle:23 \
-  content_repository:24 content_revision_lineage:1 credential_encryption:1 \
+  bootstrap_stack:7 cancellation_class:20 canonical_read_visibility:10 \
+  catalog_repository:16 content_document_graph_coverage:9 content_lifecycle:23 \
+  content_repository:25 content_revision_lineage:1 credential_encryption:1 \
   document_external_key_reclaim:4 extract_graph:1 extract_repository:1 \
   governance_auth:13 graph_atomicity_fencing:19 graph_projection_repository:3 \
-  graph_rebuild_guard_lifecycle:3 graph_reextract_repository:25 graph_snapshot_fencing:7 \
+  graph_rebuild_guard_lifecycle:3 graph_reextract_repository:27 graph_snapshot_fencing:7 \
   graph_summary_executor_fencing:5 graph_visibility_race:2 topology_preparation:10 greenfield_bootstrap:37 \
   greenfield_bootstrap::billing_document_read:3 greenfield_bootstrap::billing_knowledge_search:3 \
   greenfield_bootstrap::user_preference:1 greenfield_bootstrap::vision_recognition:2 \
   greenfield_bootstrap::xberg_recognition:1 iam_preferences:1 iam_user_repository:2 \
   incremental_graph_reconcile:2 \
-  ingest_attempts:6 ingest_cancellation:2 ingest_execute_response:4 ingest_preparation_fencing:4 \
-  ingest_publication:23 ingest_repository:20 ingest_unit_fencing:1 \
-  knowledge_lifecycle:22 knowledge_revision_states:1 knowledge_search:29 \
-  knowledge_search::embedding_accounting:15 knowledge_search::lexical_intent:1 login_rate_limit:3 \
-  mcp_knowledge:3 mcp_memory_contracts:6 mcp_memory_permissions:8 \
-  mcp_memory_reads:10 mcp_memory_reads::image_accounting:4 mcp_memory_search:11 \
+  ingest_attempts:6 ingest_cancellation:2 ingest_execute_response:6 ingest_preparation_fencing:15 \
+  ingest_publication:30 ingest_repository:22 ingest_unit_fencing:1 \
+  knowledge_lifecycle:23 knowledge_revision_states:1 knowledge_search:31 \
+  knowledge_search::embedding_accounting:18 knowledge_search::lexical_intent:1 login_rate_limit:3 \
+  mcp_knowledge:3 mcp_memory_contracts:6 mcp_memory_permissions:10 \
+  mcp_memory_reads:10 mcp_memory_reads::image_accounting:6 mcp_memory_search:13 \
   mcp_public_writers:3 oidc_sso:10 ops_state:6 \
-  provider_batch_resolution:1 query_grounding:32 revision_prefix_fetch:1 \
+  provider_batch_resolution:1 query_grounding:45 revision_prefix_fetch:1 \
   runtime_graph_extraction_repository:8 runtime_graph_node_hints:1 runtime_orphan_reconcile:18 \
-  snapshot_transfer:32 stranded_fan_out_repair:11 structured_block_repository:1 \
-  terminal_graph_state_repair:6 text_publication_schema:1 web_ingest_recursive_crawl:5 web_ingest_repository:8 \
-  web_ingest_single_page:6 web_ingest_visibility:2 webhook_delivery:15 \
+  snapshot_transfer:33 stranded_fan_out_repair:11 structured_block_repository:1 \
+  terminal_graph_state_repair:7 text_publication_schema:1 web_ingest_recursive_crawl:7 web_ingest_repository:9 \
+  web_ingest_single_page:8 web_ingest_visibility:6 webhook_delivery:15 \
   webhook_outbound:15 workspace_restore_atomicity:3
 
 # `--features test-support` is required, not optional: six suites are entirely
@@ -667,13 +667,15 @@ enterprise-validate:
 audit: backend-audit-strict
 
 benchmark-grounded benchmark-grounded-seed:
-	@set -- \
-	  --base-url "$(IRONRAG_BENCHMARK_BASE_URL)" \
-	  --workspace-id "$(IRONRAG_BENCHMARK_WORKSPACE_ID)" \
-	  --output-dir "$(IRONRAG_BENCHMARK_OUTPUT_DIR)"; \
+	@set --; \
 	for suite in $(IRONRAG_BENCHMARK_SUITES); do \
 	  set -- "$$@" --suite "$$suite"; \
 	done; \
+	test "$$#" -gt 0 || { echo "No benchmark suites selected." >&2; exit 2; }; \
+	set -- "$$@" \
+	  --base-url "$(IRONRAG_BENCHMARK_BASE_URL)" \
+	  --workspace-id "$(IRONRAG_BENCHMARK_WORKSPACE_ID)" \
+	  --output-dir "$(IRONRAG_BENCHMARK_OUTPUT_DIR)"; \
 	if [ -n "$(IRONRAG_BENCHMARK_LIBRARY_ID)" ]; then \
 	  set -- "$$@" --library-id "$(IRONRAG_BENCHMARK_LIBRARY_ID)"; \
 	fi; \
@@ -704,10 +706,10 @@ benchmark-grounded-technical-seed:
 	@$(MAKE) benchmark-grounded-seed IRONRAG_BENCHMARK_SUITES="apps/api/benchmarks/grounded_query/golden_technical_contract_suite.json" IRONRAG_BENCHMARK_OUTPUT_DIR="tmp-technical-benchmarks" IRONRAG_BENCHMARK_LIBRARY_NAME="Technical Benchmark Seed"
 
 benchmark-golden:
-	@$(MAKE) benchmark-grounded IRONRAG_BENCHMARK_SUITES="$(IRONRAG_GOLDEN_SUITES)" IRONRAG_BENCHMARK_OUTPUT_DIR="$(IRONRAG_GOLDEN_OUTPUT_DIR)" IRONRAG_BENCHMARK_LIBRARY_NAME="Golden Benchmark"
+	@$(MAKE) benchmark-grounded IRONRAG_BENCHMARK_OUTPUT_DIR="$(IRONRAG_GOLDEN_OUTPUT_DIR)" IRONRAG_BENCHMARK_LIBRARY_NAME="Golden Benchmark"
 
 benchmark-golden-seed:
-	@$(MAKE) benchmark-grounded-seed IRONRAG_BENCHMARK_SUITES="$(IRONRAG_GOLDEN_SUITES)" IRONRAG_BENCHMARK_OUTPUT_DIR="$(IRONRAG_GOLDEN_OUTPUT_DIR)" IRONRAG_BENCHMARK_LIBRARY_NAME="Golden Benchmark Seed"
+	@$(MAKE) benchmark-grounded-seed IRONRAG_BENCHMARK_OUTPUT_DIR="$(IRONRAG_GOLDEN_OUTPUT_DIR)" IRONRAG_BENCHMARK_LIBRARY_NAME="Golden Benchmark Seed"
 
 BENCHMARK_CONTRACT_SUITES := grounded_query chunking semantic_rerank atomic_assertions
 BENCHMARK_TEST_PYTHON ?= python3

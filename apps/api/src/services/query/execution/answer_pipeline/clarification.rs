@@ -82,7 +82,7 @@ pub(super) fn disposition_clarification(question: &str, variants: &[String]) -> 
     }
 }
 
-pub(super) fn render_typed_clarification_answer(
+pub(crate) fn render_typed_clarification_answer(
     language: QueryLanguage,
     clarification: &QueryClarification,
 ) -> String {
@@ -106,17 +106,19 @@ pub(super) fn render_typed_clarification_answer(
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(super) enum ClarificationPromptKind {
+pub(crate) enum ClarificationPromptKind {
     Source,
+    SourceOrCriterion,
 }
 
-pub(super) fn deterministic_clarification_question(
+pub(crate) fn deterministic_clarification_question(
     language: QueryLanguage,
     kind: ClarificationPromptKind,
 ) -> &'static str {
     let messages = deterministic_query_messages(language);
     match kind {
         ClarificationPromptKind::Source => messages.clarify_source,
+        ClarificationPromptKind::SourceOrCriterion => messages.clarify_source_or_criterion,
     }
 }
 
@@ -135,7 +137,7 @@ pub(super) fn clarification_not_answer_verification() -> RuntimeAnswerVerificati
     }
 }
 
-pub(super) async fn finalize_typed_clarification_verification(
+pub(crate) async fn finalize_typed_clarification_verification(
     state: &AppState,
     execution_id: Uuid,
     question: &str,

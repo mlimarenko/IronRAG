@@ -15,6 +15,6 @@ curl -fsS http://127.0.0.1:8088/health
 проверьте [права на том состояния](../../README.md#state-volume-permissions).
 Вместо `bookstack-connector` укажите `confluence-connector`.
 
-Для ручной проверки API IronRAG используйте [вход по паролю](../../../docs/ru/IAM.md#маршруты-сессии-и-токенов)
-и сессионную cookie `ironrag_ui_session`. Для синхронизации коннектору нужен
-отдельный `IRONRAG_API_TOKEN`.
+Для синхронизации коннектору нужен отдельный `IRONRAG_API_TOKEN`.
+Для ручной проверки API IronRAG можно [войти по паролю](../../../docs/ru/IAM.md#сессия)
+и использовать cookie `ironrag_ui_session`.

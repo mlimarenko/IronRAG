@@ -1,11 +1,12 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { createElement, type ReactNode } from 'react'
+import { createElement, type ReactNode, useLayoutEffect } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, queries, type DocumentListPageResponse } from '@/shared/api'
 import { Content, type ListContentDocumentsData } from '@/shared/api/generated'
+import documentGridItems from '@/shared/api/mocks/fixtures/document-grid'
 import i18n from '@/shared/i18n'
 import { useDocumentsPageUrlState, type PageSizeOption } from './documentsPageState'
 import { useDocumentsQueries } from './useDocumentsQueries'
@@ -40,6 +41,7 @@ function mount(
       { client },
       createElement(MemoryRouter, { initialEntries: [initialEntry] }, children),
     )
+  const ready: boolean[] = []
   const hook = renderHook(
     () => {
       const url = useDocumentsPageUrlState({
@@ -67,11 +69,14 @@ function mount(
         ...url,
         t: i18n.t,
       })
+      useLayoutEffect(() => {
+        ready.push(!documents.isLoading && !documents.isScopePending)
+      })
       return documents
     },
     { wrapper },
   )
-  return { ...hook, client, listSpy }
+  return { ...hook, client, listSpy, ready }
 }
 
 const reconciling: DocumentListPageResponse = {
@@ -89,6 +94,41 @@ const currentEmpty: DocumentListPageResponse = {
   scopePending: false,
   costRollupFreshness: 'current',
 }
+
+it('does not unmount the first selectable rows while pinning the server snapshot', async () => {
+  const page = { ...currentEmpty, items: documentGridItems().slice(0, 1), totalCount: 1 }
+  const { result, ready, listSpy } = mount(() => page, 'uploaded_at')
+  await waitFor(() => {
+    expect(listSpy.mock.lastCall?.[0].query?.snapshotAt).toBe(snapshot)
+    expect(result.current.items).toHaveLength(1)
+    expect(result.current.isScopePending).toBe(false)
+  })
+  expect(ready).toContain(true)
+  expect(ready.slice(ready.indexOf(true))).not.toContain(false)
+})
+
+it('shows an actionable conflict or the localized fallback, never server diagnostics', () => {
+  const { result } = mount(() => currentEmpty, 'uploaded_at', snapshot)
+  const message = result.current.errorMessage
+  const busy = new ApiError(409, { code: 'conflicting_mutation', detail: 'private' })
+  expect(message(busy, 'fallback')).toBe(i18n.t('documents.mutationConflict'))
+  expect(message(new ApiError(409, { detail: 'private' }), 'fallback')).toBe('fallback')
+  expect(message(new Error('private'), 'fallback')).toBe('fallback')
+})
+
+it('does not close a different inspector when the previous delete settles', async () => {
+  const page = { ...currentEmpty, items: documentGridItems().slice(0, 2), totalCount: 2 }
+  const { result } = mount(() => page, 'uploaded_at', snapshot)
+  await waitFor(() => expect(result.current.items).toHaveLength(2))
+  const [first, second] = result.current.items
+  act(() => result.current.selectDoc(first!))
+  const closeFirst = result.current.clearSelectedDoc
+  act(() => result.current.selectDoc(second!))
+  act(closeFirst)
+  expect(result.current.selectedDoc?.id).toBe(second!.id)
+  act(result.current.clearSelectedDoc)
+  expect(result.current.selectedDoc).toBeNull()
+})
 
 describe('cost-dependent list pending vs empty', () => {
   it('restarts a pending cost cursor chain without resetting the pinned clock', async () => {
@@ -320,41 +360,35 @@ describe('document page navigation', () => {
     expect(result.current.pagination.paginationError).toBeNull()
   })
 
-  it('resets like an invalid list cursor when the interval cursor is rejected', async () => {
-    vi.spyOn(Content, 'listContentDocuments').mockRejectedValue(
-      new ApiError(400, { detail: 'invalid cursor' }),
-    )
+  it.each(['invalid cursor', 'no continuation'])('resets a page 6 jump on %s', async (reason) => {
     const state = { total: 1158, version: 'v1' }
+    const interval = intervalMock(state)
     const { result } = mount(controllerFor(state), 'uploaded_at', snapshot, 200)
     await waitFor(() => expect(result.current.pagination.totalPages).toBe(6))
     await act(async () => {
       result.current.pagination.goToPage(2)
     })
-    await waitFor(() => expect(result.current.pagination.currentPageNumber).toBe(2))
+    await waitFor(() => {
+      expect(result.current.pagination.currentPageNumber).toBe(2)
+      expect(result.current.isScopePending).toBe(false)
+    })
+
+    interval.mockClear()
+    if (reason === 'invalid cursor') {
+      interval.mockRejectedValueOnce(new ApiError(400, { detail: 'invalid cursor' }))
+    } else {
+      interval.mockResolvedValueOnce({
+        data: { ...pageResponse(1158, 'v1', 0, 200), nextCursor: null },
+      } as never)
+    }
 
     await act(async () => {
       result.current.pagination.goToPage(6)
     })
     await waitFor(() => expect(result.current.pagination.currentPageNumber).toBe(1))
-    expect(result.current.pagination.paginationError).toBeNull()
-  })
-
-  it('actualizes from the first page when the interval has no continuation', async () => {
-    vi.spyOn(Content, 'listContentDocuments').mockResolvedValue({
-      data: { ...pageResponse(1158, 'v1', 0, 200), nextCursor: null },
-    } as never)
-    const state = { total: 1158, version: 'v1' }
-    const { result } = mount(controllerFor(state), 'uploaded_at', snapshot, 200)
-    await waitFor(() => expect(result.current.pagination.totalPages).toBe(6))
-    await act(async () => {
-      result.current.pagination.goToPage(2)
-    })
-    await waitFor(() => expect(result.current.pagination.currentPageNumber).toBe(2))
-
-    await act(async () => {
-      result.current.pagination.goToPage(6)
-    })
-    await waitFor(() => expect(result.current.pagination.currentPageNumber).toBe(1))
+    expect(interval).toHaveBeenCalledOnce()
+    const jump = interval.mock.calls[0]![0].query
+    expect(cursorOffset(jump?.cursor) + (jump?.limit ?? 0)).toBe(1000)
     expect(result.current.pagination.paginationError).toBeNull()
   })
 

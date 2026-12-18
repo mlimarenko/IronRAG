@@ -10,13 +10,14 @@
 use std::time::Duration;
 
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
     domains::agent_runtime::RuntimeSurfaceKind,
     infra::repositories::{
         ai_repository::{self, FinancialAdmissionError, RequiredFinancialScope},
+        ingest_repository,
         runtime_repository::{self, RuntimeExecutionRow},
     },
     shared::{provider_http::DispatchCaller, provider_send::ProviderSendAttribution},
@@ -43,6 +44,7 @@ pub enum ProviderSendAdmissionError {
 pub struct AdmittedProviderSend {
     pub provider_call_id: Uuid,
     pub scope_id: Option<Uuid>,
+    pub(crate) content: Option<ContentSendAuthority>,
 }
 
 /// Per-send commit-fault arm set used only by product tests.
@@ -75,14 +77,15 @@ mod committed_ack_fault {
     }
 }
 
-/// Arms one committed-but-unacknowledged admission for the exact send row id.
-///
-/// Test-only: production builds do not contain the hook, and an armed id is
-/// consumed by the first admission that reaches the commit boundary with that
-/// id, so it cannot leak into an unrelated call.
+/// Lose the next admission or result commit acknowledgement for this send only.
 #[cfg(feature = "test-support")]
 pub fn arm_lost_commit_ack(provider_call_id: Uuid) {
     committed_ack_fault::arm(provider_call_id);
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn take_lost_commit_ack(provider_call_id: Uuid) -> bool {
+    committed_ack_fault::take(provider_call_id)
 }
 
 /// Owns a send row id across the admission transaction.
@@ -186,7 +189,6 @@ pub async fn admit_provider_send(
         attribution,
         provider_call_id,
     } = send;
-    let mut pending = PendingSendRow::new(postgres, provider_call_id);
     let owning_scope = resolve_billing_execution_scope(
         postgres,
         &attribution.owning_execution_kind,
@@ -204,6 +206,10 @@ pub async fn admit_provider_send(
 
     let mut transaction =
         postgres.begin().await.map_err(ProviderSendAdmissionError::Persistence)?;
+    let content = ContentSendAuthority::for_send(attribution, *caller)?;
+    if let Some(owner) = content {
+        owner.lock(&mut transaction).await?;
+    }
     let scope_id = match required_scope {
         Some(required) => {
             let permit = ai_repository::evaluate_financial_attempt(
@@ -265,10 +271,11 @@ pub async fn admit_provider_send(
     .await
     .map_err(ProviderSendAdmissionError::Persistence)?;
     #[cfg(feature = "test-support")]
-    let lost_ack = committed_ack_fault::take(provider_call_id);
+    let lost_ack = take_lost_commit_ack(provider_call_id);
     #[cfg(not(feature = "test-support"))]
     let lost_ack = false;
 
+    let mut pending = PendingSendRow::new(postgres, provider_call_id);
     if let Err(error) = transaction.commit().await {
         // The commit outcome is ambiguous: a server-side commit with a lost
         // acknowledgement must not leave an undeclared debit and an orphan row.
@@ -288,7 +295,115 @@ pub async fn admit_provider_send(
     }
     // No await between the durable commit and disarming the reconciliation.
     pending.disarm();
-    Ok(AdmittedProviderSend { provider_call_id, scope_id })
+    Ok(AdmittedProviderSend { provider_call_id, scope_id, content })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContentSendAuthority {
+    workspace_id: Uuid,
+    library_id: Uuid,
+    owner_id: Uuid,
+    send: ContentSend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentSend {
+    Enrichment(ingest_repository::EnrichmentSend, DispatchCaller),
+    ImageDescription,
+}
+
+impl ContentSendAuthority {
+    fn for_send(
+        attribution: &ProviderSendAttribution,
+        caller: DispatchCaller,
+    ) -> Result<Option<Self>, ProviderSendAdmissionError> {
+        use crate::domains::billing::MCP_SOURCE_IMAGE_DESCRIPTION_CALL_KIND;
+        use ContentSend::{Enrichment, ImageDescription};
+        use ProviderSendAdmissionError::Attribution;
+        use ingest_repository::EnrichmentSend;
+        let send =
+            match (attribution.owning_execution_kind.as_str(), attribution.call_kind.as_str()) {
+                // Vision prepares the text before there is a readable head.
+                ("ingest_attempt", "vision_extract") => return Ok(None),
+                ("ingest_attempt", "embed_chunk") => Enrichment(EnrichmentSend::Embedding, caller),
+                ("ingest_attempt", "graph_extract") => Enrichment(EnrichmentSend::Graph, caller),
+                ("graph_extraction_attempt", "graph_entity_type" | "graph_extract") => {
+                    let runtime = attribution.runtime_execution_id.ok_or(Attribution)?;
+                    Enrichment(EnrichmentSend::Extraction(runtime), caller)
+                }
+                ("mcp_document_read", MCP_SOURCE_IMAGE_DESCRIPTION_CALL_KIND) => ImageDescription,
+                ("ingest_attempt" | "graph_extraction_attempt" | "mcp_document_read", _) => {
+                    return Err(Attribution);
+                }
+                _ => return Ok(None),
+            };
+        Ok(Some(Self {
+            workspace_id: attribution.workspace_id,
+            library_id: attribution.library_id,
+            owner_id: attribution.owning_execution_id,
+            send,
+        }))
+    }
+
+    pub(crate) async fn lock(
+        self,
+        transaction: &mut Transaction<'_, Postgres>,
+    ) -> Result<(), ProviderSendAdmissionError> {
+        let current = match self.send {
+            ContentSend::Enrichment(send, caller) => {
+                ingest_repository::lock_enrichment_send(
+                    transaction,
+                    self.workspace_id,
+                    self.library_id,
+                    self.owner_id,
+                    caller,
+                    send,
+                )
+                .await
+            }
+            ContentSend::ImageDescription => self.lock_image_publication(transaction).await,
+        }
+        .map_err(ProviderSendAdmissionError::Persistence)?;
+        if !current {
+            return Err(ProviderSendAdmissionError::Attribution);
+        }
+        Ok(())
+    }
+
+    async fn lock_image_publication(
+        self,
+        transaction: &mut Transaction<'_, Postgres>,
+    ) -> Result<bool, sqlx::Error> {
+        // Ingest may lock the knowledge revision before the head. Never wait
+        // with a partial set of locks. Recheck the public view after locking.
+        let locked: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "select b.document_id, b.revision_id from billing_document_read b
+             join catalog_library l on l.id = b.library_id and l.workspace_id = b.workspace_id
+             join content_document d on d.id = b.document_id
+             join content_document_head h on h.document_id = d.id
+             join content_revision r on r.id = b.revision_id and r.document_id = d.id
+             join knowledge_revision k on k.revision_id = r.id
+             where b.id = $1 and b.workspace_id = $2 and b.library_id = $3
+               and l.lifecycle_state = 'active'
+             for share of b, l, d, h, r, k nowait",
+        )
+        .bind(self.owner_id)
+        .bind(self.workspace_id)
+        .bind(self.library_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        let Some((document_id, revision_id)) = locked else { return Ok(false) };
+        sqlx::query_scalar(
+            "select exists (select 1 from content_current_revision
+             where document_id = $1 and revision_id = $2 and workspace_id = $3 and library_id = $4)",
+        )
+        .bind(document_id)
+        .bind(revision_id)
+        .bind(self.workspace_id)
+        .bind(self.library_id)
+        .fetch_one(&mut **transaction)
+        .await
+    }
 }
 
 async fn validated_send_runtime(

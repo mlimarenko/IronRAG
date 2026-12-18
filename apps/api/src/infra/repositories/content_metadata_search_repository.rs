@@ -182,7 +182,7 @@ pub async fn search_document_metadata_rows(
            and d.document_state = 'active'
             and d.deleted_at is null
             and not (",
-        super::content_document_head_repository::unresolved_head_suppression!(),
+        super::content_document_head_repository::unresolved_head_suppression!(current_revision),
         r")
            and (current_revision.revision_id is null or r.id is not null)
            and (
@@ -224,13 +224,6 @@ pub async fn search_document_metadata_rows(
                     )
                 )
            )
-        ), ranked_candidate as (
-         select candidate.*,
-            regexp_match(
-                candidate.matched_text,
-                '([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?'
-            ) as version_parts
-         from candidate
         )
          select
             document_id,
@@ -241,13 +234,23 @@ pub async fn search_document_metadata_rows(
             revision_title,
             metadata_score,
             matched_text
-         from ranked_candidate
+         from candidate
          order by
             metadata_score desc,
-            coalesce((version_parts[1])::integer, -1) desc,
-            coalesce((version_parts[2])::integer, -1) desc,
-            coalesce((version_parts[3])::integer, -1) desc,
-            coalesce((version_parts[4])::integer, -1) desc,
+            -- Match whole tokens before applying the four-component limit, as in dotted_version_key.
+            (select parts
+               from regexp_matches(matched_text, '[0-9]+(?:\.[0-9]+)+', 'g')
+                    with ordinality as token(digits, pos)
+               cross join lateral (
+                   select array_agg(case when length(ltrim(part, '0')) <= 10
+                                         then part::bigint end order by ord) as parts
+                   from unnest(string_to_array(token.digits[1], '.')) with ordinality as v(part, ord)
+               ) parsed
+              where cardinality(parts) <= 4 and $7 >= all(parts)
+                and not (parts[1] between 1 and 31 and parts[2] between 1 and 12
+                         and coalesce(parts[3], 0) >= 1900)
+              order by token.pos limit 1
+            ) desc nulls last,
             document_id desc
          limit $6",
     ))
@@ -257,6 +260,7 @@ pub async fn search_document_metadata_rows(
     .bind(&search_terms.version)
     .bind(&search_terms.identifier_stems)
     .bind(i64::from(limit))
+    .bind(i64::from(u32::MAX))
     .fetch_all(postgres)
     .await
 }

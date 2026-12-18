@@ -1,15 +1,24 @@
 //! Neutral chunk mapping and evidence-text policy shared by retrieval and answer stages.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
+use chrono::{DateTime, Utc};
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
-use crate::infra::knowledge_rows::{KnowledgeChunkRow, KnowledgeDocumentRow};
+use crate::infra::knowledge_rows::{
+    KnowledgeChunkRow, KnowledgeDocumentRow, KnowledgeStructuredBlockRow,
+};
 use crate::shared::extraction::{
-    record_jsonl::focused_record_unit_excerpt, text_render::repair_technical_layout_noise,
+    record_jsonl::{focused_record_unit_excerpt, record_field_pairs},
+    text_render::{matches_block_layout, repair_technical_layout_noise},
 };
 
 use super::command_shape::content_is_command_dense;
+use super::technical_answer_identity::preferred_keyword_match;
 use super::technical_literals::{
     extract_config_assignment_literals, extract_config_section_literals,
     extract_explicit_path_literals, extract_package_command_literals, extract_parameter_literals,
@@ -29,20 +38,39 @@ pub(crate) const MAX_EVIDENCE_SOURCE_UTF8_BYTES: usize = 16_000;
 /// Longest prefix of `text` that fits `max_bytes` without splitting a code
 /// point. Callers that need a closing marker add it themselves.
 pub(crate) fn bounded_utf8_prefix(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
+    &text[..text.floor_char_boundary(max_bytes)]
+}
+
+fn without_cut_tail<'a>(prefix: &'a str, rest: &str) -> &'a str {
+    if rest.starts_with(|c: char| !c.is_whitespace()) {
+        prefix.trim_end_matches(|c: char| !c.is_whitespace())
+    } else {
+        prefix
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// Canonical bounded evidence text for one selected source. Generation and the
 /// semantic verifier both read exactly this value.
-pub(crate) fn bounded_evidence_text(text: &str) -> String {
-    bounded_utf8_prefix(text.trim(), MAX_EVIDENCE_SOURCE_UTF8_BYTES).trim_end().to_string()
+pub(crate) fn bounded_evidence_text(text: &str) -> &str {
+    let prefix = bounded_utf8_prefix(text, MAX_EVIDENCE_SOURCE_UTF8_BYTES);
+    let complete = without_cut_tail(prefix, &text[prefix.len()..]);
+    let tail = &prefix[complete.len()..];
+    // A whole line of prose can have word boundaries but no spaces. Never
+    // split a technical token such as a path or assignment at punctuation.
+    if !tail.is_empty()
+        && complete.rsplit(['\n', '\r']).next().is_none_or(|line| line.trim().is_empty())
+        && !tail.contains(|c: char| c.is_ascii_punctuation())
+    {
+        let next = text.ceil_char_boundary(prefix.len() + 1);
+        let line = &text[complete.len()..next];
+        if let Some((end, _)) = line.split_word_bound_indices().next_back() {
+            if end == 0 && complete.is_empty() && tail.chars().all(char::is_alphabetic) {
+                return prefix;
+            }
+            return text[..complete.len() + end].trim_end();
+        }
+    }
+    complete.trim_end()
 }
 
 /// Maps a stored knowledge chunk into answer evidence.
@@ -57,7 +85,7 @@ pub(crate) fn map_chunk_hit(
         return None;
     }
     let source_text = chunk_answer_source_text(&chunk);
-    let excerpt = if chunk.chunk_kind.as_deref() == Some("source_unit") {
+    let excerpt = if chunk.chunk_kind.as_deref() == Some(super::SOURCE_UNIT_CHUNK_KIND) {
         focused_record_unit_excerpt(&source_text, keywords, 280)
             .unwrap_or_else(|| focused_excerpt_for(&source_text, keywords, 280))
     } else {
@@ -93,90 +121,91 @@ pub(super) fn document_has_exact_readable_revision(
     document.is_query_readable() && document.readable_revision_id == Some(revision_id)
 }
 
+// Rendered record fields are not prose with broken line wraps.
+pub(super) fn source_unit_text<'a>(content: &'a str, normalized: &'a str) -> &'a str {
+    if content.trim().is_empty() { normalized } else { content }
+}
+
+/// A split chunk can carry a valid-looking `fields: key=` prefix but not the
+/// complete value. Only a whole, attributable block can supply a direct answer.
+pub(super) fn complete_source_unit_text<'a>(
+    row: &'a KnowledgeChunkRow,
+    block: &KnowledgeStructuredBlockRow,
+) -> Option<&'a str> {
+    if row.chunk_kind.as_deref() != Some(super::SOURCE_UNIT_CHUNK_KIND)
+        || block.block_kind != super::SOURCE_UNIT_CHUNK_KIND
+        || row.workspace_id != block.workspace_id
+        || row.library_id != block.library_id
+        || row.document_id != block.document_id
+        || row.revision_id != block.revision_id
+        || !row.support_block_ids.contains(&block.block_id)
+    {
+        return None;
+    }
+    let text = source_unit_text(&row.content_text, &row.normalized_text);
+    if text.trim().is_empty()
+        || text.len() > MAX_EVIDENCE_SOURCE_UTF8_BYTES
+        || text.trim() != source_unit_text(&block.text, &block.normalized_text).trim()
+    {
+        return None;
+    }
+    // Older projections clipped scalars at 240 or 8,000 characters before
+    // building both copies. Inline arrays can put the marker before a comma.
+    if text.contains("...")
+        && record_field_pairs(text).any(|(_, value)| {
+            (value.ends_with("...") || value.contains("..., ")) && value.chars().count() >= 243
+        })
+    {
+        return None;
+    }
+    Some(text.trim_end())
+}
+
 /// The chunk's own text, shared by both answer generation and semantic
-/// verification so the generator never cites neighboring `window_text` that
-/// the verifier cannot attribute to this chunk id.
-pub(super) fn chunk_own_source_text(chunk: &KnowledgeChunkRow) -> String {
-    chunk_answer_source_text(chunk)
-}
-
+/// verification. Neighboring `window_text` cannot be attributed to this ID.
 pub(super) fn chunk_answer_source_text(chunk: &KnowledgeChunkRow) -> String {
-    if chunk.chunk_kind.as_deref() == Some("table_row") {
-        return bounded_evidence_text(&repair_technical_layout_noise(&chunk.normalized_text));
+    let kind = chunk.chunk_kind.as_deref();
+    if kind == Some(super::SOURCE_UNIT_CHUNK_KIND) {
+        return bounded_evidence_text(source_unit_text(
+            &chunk.content_text,
+            &chunk.normalized_text,
+        ))
+        .to_owned();
     }
-    if chunk.chunk_kind.as_deref() == Some("source_unit") {
-        if !chunk.content_text.trim().is_empty() {
-            return bounded_evidence_text(&repair_technical_layout_noise(&chunk.content_text));
-        }
-        if !chunk.normalized_text.trim().is_empty() {
-            return bounded_evidence_text(&repair_technical_layout_noise(&chunk.normalized_text));
-        }
+    if kind == Some("table_row") || chunk.content_text.trim().is_empty() {
+        return bounded_evidence_text(&repair_technical_layout_noise(&chunk.normalized_text))
+            .to_owned();
     }
-    let content_text = (!chunk.content_text.trim().is_empty())
-        .then(|| repair_technical_layout_noise(&chunk.content_text));
-    let normalized_text = (!chunk.normalized_text.trim().is_empty())
-        .then(|| repair_technical_layout_noise(&chunk.normalized_text));
-    let fallback = content_text
-        .or(normalized_text)
-        .or_else(|| chunk.window_text.as_deref().map(repair_technical_layout_noise))
-        .unwrap_or_default();
-    bounded_evidence_text(
-        &chunk_literal_preserving_source_text(chunk, &fallback).unwrap_or(fallback),
-    )
+    // A window can begin inside a code block, with no opening fence to parse.
+    let content = if kind == Some("code_block") {
+        std::borrow::Cow::Borrowed(chunk.content_text.as_str())
+    } else {
+        std::borrow::Cow::Owned(repair_technical_layout_noise(&chunk.content_text))
+    };
+    let combined = chunk_literal_preserving_source_text(&content, &chunk.normalized_text);
+    bounded_evidence_text(combined.as_deref().unwrap_or(&content)).to_owned()
 }
 
-fn chunk_literal_preserving_source_text(
-    chunk: &KnowledgeChunkRow,
-    fallback: &str,
-) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut seen = HashSet::new();
-    for value in [Some(chunk.content_text.as_str()), Some(chunk.normalized_text.as_str())]
-        .into_iter()
-        .flatten()
-    {
-        let repaired = repair_technical_layout_noise(value);
-        let trimmed = repaired.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-        if seen.insert(normalized) {
-            parts.push(trimmed.to_string());
-        }
-    }
-    if parts.len() <= 1 {
+fn chunk_literal_preserving_source_text(content: &str, normalized: &str) -> Option<String> {
+    if normalized.trim().is_empty() || matches_block_layout(content, normalized) {
         return None;
     }
-    let candidate = parts.join("\n");
-    let candidate_score = chunk_structured_literal_text_score(&candidate);
-    if candidate_score == 0 {
+    let repaired = repair_technical_layout_noise(normalized);
+    if content.split_whitespace().eq(repaired.split_whitespace()) {
         return None;
     }
-    let fallback_score = chunk_structured_literal_text_score(fallback);
-    if candidate_score <= fallback_score
-        && !chunk_text_preserves_missing_structured_literals(&candidate, fallback)
-    {
+    // Normalization can drop the marker before a bracketed code attribute.
+    // This is a lossy copy, not a second source of literals.
+    let without_attribute_markers = content.lines().map(str::trim).map(|line| {
+        if crate::shared::extraction::is_bracket_attribute(line) { &line[1..] } else { line }
+    });
+    if without_attribute_markers.eq(repaired.lines().map(str::trim)) {
         return None;
     }
-    if candidate.len() <= MAX_EVIDENCE_SOURCE_UTF8_BYTES {
-        return Some(candidate);
+    if !chunk_text_preserves_missing_structured_literals(&repaired, content) {
+        return None;
     }
-    Some(bounded_utf8_prefix(&candidate, MAX_EVIDENCE_SOURCE_UTF8_BYTES).to_string())
-}
-
-fn chunk_structured_literal_text_score(text: &str) -> usize {
-    text.lines().map(str::trim).map(chunk_structured_literal_line_score).sum()
-}
-
-fn chunk_structured_literal_line_score(line: &str) -> usize {
-    extract_config_assignment_literals(line, 4).len().saturating_mul(8)
-        + extract_config_section_literals(line, 4).len().saturating_mul(6)
-        + extract_explicit_path_literals(line, 4).len().saturating_mul(5)
-        + extract_package_command_literals(line, 2).len().saturating_mul(5)
-        + extract_parameter_literals(line, 8).len().saturating_mul(3)
-        + usize::from(chunk_line_has_key_value_literal_surface(line)).saturating_mul(3)
-        + usize::from(chunk_line_has_table_like_literal_surface(line)).saturating_mul(2)
+    Some(format!("{}\n{}", content.trim_end(), repaired.trim_end()))
 }
 
 fn chunk_line_has_key_value_literal_surface(line: &str) -> bool {
@@ -199,42 +228,31 @@ fn chunk_line_has_table_like_literal_surface(line: &str) -> bool {
 }
 
 fn chunk_text_preserves_missing_structured_literals(candidate: &str, fallback: &str) -> bool {
-    chunk_structured_literals(candidate, 32).iter().any(|literal| !fallback.contains(literal))
-}
-
-fn chunk_structured_literals(text: &str, limit: usize) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut seen = HashSet::new();
-    for value in extract_config_assignment_literals(text, limit) {
-        push_unique_chunk_literal(&mut values, &mut seen, value, limit);
+    let existing = fallback.lines().map(str::trim).collect::<HashSet<_>>();
+    if candidate.lines().map(str::trim).any(|line| {
+        !existing.contains(line)
+            && (chunk_line_has_key_value_literal_surface(line)
+                || chunk_line_has_table_like_literal_surface(line))
+    }) {
+        return true;
     }
-    for value in extract_config_section_literals(text, limit) {
-        push_unique_chunk_literal(&mut values, &mut seen, value, limit);
-    }
-    for value in extract_explicit_path_literals(text, limit) {
-        push_unique_chunk_literal(&mut values, &mut seen, value, limit);
-    }
-    for value in extract_package_command_literals(text, limit) {
-        push_unique_chunk_literal(&mut values, &mut seen, value, limit);
-    }
-    for value in extract_parameter_literals(text, limit) {
-        push_unique_chunk_literal(&mut values, &mut seen, value, limit);
-    }
-    values
-}
-
-fn push_unique_chunk_literal(
-    values: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-    value: String,
-    limit: usize,
-) {
-    if values.len() >= limit {
-        return;
-    }
-    if seen.insert(value.to_lowercase()) {
-        values.push(value);
-    }
+    // A route such as /items is not covered by a reference to /items/123.
+    [
+        extract_config_assignment_literals,
+        extract_config_section_literals,
+        extract_explicit_path_literals,
+        extract_package_command_literals,
+        extract_parameter_literals,
+    ]
+    .into_iter()
+    .any(|extract| {
+        let literals = extract(candidate, usize::MAX);
+        if literals.is_empty() {
+            return false;
+        }
+        let known = extract(fallback, usize::MAX).into_iter().collect::<HashSet<_>>();
+        literals.iter().any(|literal| !known.contains(literal))
+    })
 }
 
 /// Returns true when a chunk contains both an executable package command and
@@ -276,82 +294,161 @@ pub(crate) fn excerpt_for(content: &str, max_chars: usize) -> String {
 
 /// Selects a bounded line window centered on the strongest keyword match.
 pub(crate) fn focused_excerpt_for(content: &str, keywords: &[String], max_chars: usize) -> String {
-    let trimmed = content.trim();
-    let lines = trimmed.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>();
-    if lines.is_empty() {
-        return String::new();
+    focused_window(content, keywords, max_chars).display()
+}
+
+pub(super) struct FocusedWindow<'a> {
+    text: Cow<'a, str>,
+    range: Range<usize>,
+}
+
+impl FocusedWindow<'_> {
+    pub(super) fn display(&self) -> String {
+        ContextExcerpt {
+            source: &self.text[self.range.clone()],
+            truncated: self.range.end < self.text.len(),
+        }
+        .to_string()
     }
+
+    /// Literal parsers must never see a cut token or a display ellipsis.
+    pub(super) fn literal_source(&self) -> &str {
+        let mut text = &self.text[self.range.clone()];
+        if self.text[..self.range.start].ends_with(|c: char| !c.is_whitespace()) {
+            text = text.trim_start_matches(|c: char| !c.is_whitespace());
+        }
+        without_cut_tail(text, &self.text[self.range.end..]).trim()
+    }
+}
+
+pub(super) fn focused_window<'a>(
+    content: &'a str,
+    keywords: &[String],
+    max_chars: usize,
+) -> FocusedWindow<'a> {
+    if max_chars == 0 {
+        return FocusedWindow { text: Cow::Borrowed(""), range: 0..0 };
+    }
+    let trimmed = content.trim();
     let normalized_keywords = keywords
         .iter()
         .map(|keyword| keyword.trim())
         .filter(|keyword| keyword.chars().count() >= 3)
         .map(str::to_lowercase)
         .collect::<Vec<_>>();
-    let Some(center_index) = strongest_keyword_line(&lines, &normalized_keywords) else {
-        return excerpt_for(trimmed, max_chars);
+    let prefix = |text: Cow<'a, str>| {
+        let end = ContextExcerpt::new(&text, max_chars).source.len();
+        FocusedWindow { text, range: 0..end }
     };
-    focused_line_window(&lines, center_index, max_chars)
+    if normalized_keywords.is_empty() {
+        return prefix(Cow::Borrowed(trimmed));
+    }
+    let lines = trimmed.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>();
+    let Some((center_index, anchor)) =
+        strongest_keyword_line(&lines, &normalized_keywords, max_chars)
+    else {
+        return prefix(Cow::Borrowed(trimmed));
+    };
+    let line = lines[center_index];
+    let Some(mut remaining) = max_chars.checked_sub(line.chars().count()) else {
+        return FocusedWindow {
+            text: Cow::Borrowed(line),
+            range: lowercase_match_window(line, anchor, max_chars),
+        };
+    };
+
+    // Keep the entire match line. Spend only the remaining space on neighbors.
+    let mut start = center_index;
+    let end = (center_index + 3).max(5).min(lines.len());
+    while start > end.saturating_sub(5) {
+        let Some(left) = remaining.checked_sub(lines[start - 1].chars().count() + 1) else {
+            break;
+        };
+        remaining = left;
+        start -= 1;
+    }
+    prefix(Cow::Owned(lines[start..end].join(" ")))
 }
 
-fn strongest_keyword_line(lines: &[&str], keywords: &[String]) -> Option<usize> {
-    if keywords.is_empty() {
-        return None;
-    }
+fn strongest_keyword_line(
+    lines: &[&str],
+    keywords: &[String],
+    max_chars: usize,
+) -> Option<(usize, Range<usize>)> {
     lines
         .iter()
         .enumerate()
-        .fold(None, |strongest, (index, line)| {
-            let score = keyword_line_score(line, keywords);
-            match strongest {
-                Some((_, strongest_score)) if score <= strongest_score => strongest,
-                _ if score > 0 => Some((index, score)),
-                _ => strongest,
-            }
+        .filter_map(|(index, line)| {
+            let lowered = line.to_lowercase();
+            let mut score = 0;
+            let mut exact_score = 0;
+            let ((fits, ..), span) = keywords
+                .iter()
+                .filter_map(|keyword| {
+                    let hit = preferred_keyword_match(&lowered, keyword)?;
+                    let length = keyword.chars().count();
+                    score += length.min(24);
+                    if hit.exact {
+                        exact_score += length.min(24);
+                    }
+                    let fits = lowercase_match_fits(line, &hit.span, length, max_chars);
+                    let rank = (fits, hit.exact, length, Reverse(hit.span.start));
+                    Some((rank, hit.span))
+                })
+                .max_by_key(|(rank, _)| *rank)?;
+            Some(((fits, score, exact_score, Reverse(index)), span))
         })
-        .map(|(index, _)| index)
+        .max_by_key(|(rank, _)| *rank)
+        .map(|((.., Reverse(index)), span)| (index, span))
 }
 
-fn keyword_line_score(line: &str, keywords: &[String]) -> usize {
-    let lowered = line.to_lowercase();
-    keywords
-        .iter()
-        .filter(|keyword| lowered.contains(keyword.as_str()))
-        .map(|keyword| keyword.chars().count().min(24))
-        .sum()
-}
-
-fn focused_line_window(lines: &[&str], center_index: usize, max_chars: usize) -> String {
-    let mut selected = BTreeSet::from([center_index]);
-    let mut radius = 1usize;
-    loop {
-        let excerpt = selected.iter().map(|&index| lines[index]).collect::<Vec<_>>().join(" ");
-        if excerpt.chars().count() >= max_chars
-            || selected.len() >= 5
-            || selected.len() == lines.len()
-        {
-            return excerpt_for(&excerpt, max_chars);
-        }
-        if !expand_focused_line_window(&mut selected, center_index, radius, lines.len()) {
-            return excerpt_for(&excerpt, max_chars);
-        }
-        radius += 1;
-    }
-}
-
-fn expand_focused_line_window(
-    selected: &mut BTreeSet<usize>,
-    center_index: usize,
-    radius: usize,
-    line_count: usize,
+pub(crate) fn lowercase_match_fits(
+    text: &str,
+    span: &Range<usize>,
+    lowercase_chars: usize,
+    max_chars: usize,
 ) -> bool {
-    let mut expanded = false;
-    if center_index >= radius {
-        expanded |= selected.insert(center_index - radius);
+    // Lowercasing can expand a scalar (İ → i + combining dot), never erase it.
+    lowercase_chars <= max_chars
+        || (!text.is_ascii() && original_character_span(text, span).len() <= max_chars)
+}
+
+fn original_character_span(text: &str, span: &Range<usize>) -> Range<usize> {
+    let mut folded = 0;
+    let mut first = 0;
+    let mut last = 0;
+    for ch in text.chars() {
+        folded += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        last += 1;
+        if folded <= span.start {
+            first = last;
+        }
+        if folded >= span.end {
+            break;
+        }
     }
-    if center_index + radius < line_count {
-        expanded |= selected.insert(center_index + radius);
+    first..last
+}
+
+/// Map the byte span of a lowercase match back to a byte window in the original text.
+pub(crate) fn lowercase_match_window(
+    text: &str,
+    span: Range<usize>,
+    max_chars: usize,
+) -> Range<usize> {
+    if text.is_ascii() {
+        let before = max_chars.saturating_sub(span.len()) / 2;
+        let start = span.start.saturating_sub(before).min(text.len().saturating_sub(max_chars));
+        return start..start.saturating_add(max_chars).min(text.len());
     }
-    expanded
+    let original = original_character_span(text, &span);
+    let before = max_chars.saturating_sub(original.len()) / 2;
+    let offset =
+        original.start.saturating_sub(before).min(text.chars().count().saturating_sub(max_chars));
+    let start = text.char_indices().nth(offset).map_or(text.len(), |(byte, _)| byte);
+    let end =
+        text[start..].char_indices().nth(max_chars).map_or(text.len(), |(byte, _)| start + byte);
+    start..end
 }
 
 /// Builds a bounded command-dense excerpt through the shared evidence policy.
@@ -362,6 +459,17 @@ pub(crate) fn command_dense_excerpt_for(content: &str, max_chars: usize) -> Opti
     let repaired = repair_technical_layout_noise(content);
     let excerpt = excerpt_for(&repaired, max_chars);
     (!excerpt.trim().is_empty()).then_some(excerpt)
+}
+
+/// A chunk's first and last event form a closed interval that must overlap `[start, end)`.
+pub(super) fn row_matches_temporal_bounds(
+    row: &KnowledgeChunkRow,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> bool {
+    row.occurred_at.is_some_and(|occurred_at| {
+        row.occurred_until.unwrap_or(occurred_at) >= start && occurred_at < end
+    })
 }
 
 #[cfg(test)]
@@ -406,6 +514,66 @@ mod tests {
     }
 
     #[test]
+    fn markdown_chunk_keeps_literal_paths_in_fenced_and_split_code() {
+        let path = "cat /etc/app.d/conf/main.toml";
+        let body = format!("## Read\n```sh\n  {path}\n```");
+        let mixed = chunk_row("heading", &body, &format!("Read\n\n{path}"));
+        let split = chunk_row("code_block", &format!("  {path}"), path);
+        for row in [mixed, split] {
+            let source = crate::services::query::execution::semantic_verification::admitted_source_from_chunk_row(&row);
+            assert_eq!(source.text, row.content_text);
+        }
+    }
+
+    #[test]
+    fn markdown_chunk_retains_fences_and_indentation_without_repeating_literals() {
+        let body = "## Settings\nExample:\n\n```toml\nmode = \"fast\"\n  limit = 2\n```\n\nDone.";
+        let normalized = "Settings\n\nExample:\n\nmode = \"fast\"\n  limit = 2\n\nDone.";
+        let row = chunk_row("code_block", body, normalized);
+        assert_eq!(chunk_answer_source_text(&row), body);
+        let extra = chunk_row("code_block", body, &format!("{normalized}\npath=/srv/data"));
+        assert!(chunk_answer_source_text(&extra).contains("path=/srv/data"));
+    }
+
+    #[test]
+    fn heading_markup_does_not_duplicate_the_published_chunk() {
+        let body = "### Client\n\nUse HTTP/2 with /status.\n\n## Server\n\nSet mode=fast.";
+        let normalized = "Client\n\nUse HTTP/2 with /status.\n\nServer\n\nSet mode=fast.";
+        let row = chunk_row("heading", body, normalized);
+        assert_eq!(chunk_answer_source_text(&row), body);
+        let extra = chunk_row("heading", body, &format!("{normalized}\npath=/private/health"));
+        assert!(chunk_answer_source_text(&extra).contains("path=/private/health"));
+    }
+
+    #[test]
+    fn code_attributes_do_not_duplicate_source_but_new_literals_are_retained() {
+        let body = "```rust\n#[derive(Debug)]\nfn run() { let path = \"/srv/data\"; }\n```";
+        let normalized = "```rust\n[derive(Debug)]\nfn run() { let path = \"/srv/data\"; }\n```";
+        assert_eq!(chunk_answer_source_text(&chunk_row("code_block", body, normalized)), body);
+        let extra = format!("{normalized}\npath=/private/health");
+        assert_eq!(
+            chunk_answer_source_text(&chunk_row("code_block", body, &extra)),
+            format!("{body}\n{extra}")
+        );
+        let table = chunk_row("paragraph", "| one | two |", "| three | four |");
+        assert_eq!(chunk_answer_source_text(&table), "| one | two |\n| three | four |");
+        let value = chunk_row("code_block", "pattern=#[x]", "pattern=[x]");
+        assert_eq!(chunk_answer_source_text(&value), "pattern=#[x]\npattern=[x]");
+    }
+
+    #[test]
+    fn shorter_route_is_not_covered_by_a_longer_route() {
+        for original in ["GET /items/123", "GET   /items/123"] {
+            let row = chunk_row("code_block", original, "GET /items");
+            assert_eq!(chunk_answer_source_text(&row), format!("{original}\nGET /items"));
+        }
+        let routes = (0..32).map(|i| format!("GET /items/{i}")).collect::<Vec<_>>().join("\n");
+        let extended = format!("{routes}\nGET /items");
+        let row = chunk_row("code_block", &routes, &extended);
+        assert!(chunk_answer_source_text(&row).ends_with("\nGET /items"));
+    }
+
+    #[test]
     fn long_russian_source_is_bounded_by_utf8_bytes_not_characters() {
         let russian = "Привет, мир! Это длинный русский источник. ".repeat(800);
         assert!(russian.len() > MAX_EVIDENCE_SOURCE_UTF8_BYTES * 2);
@@ -422,6 +590,20 @@ mod tests {
         let text = chunk_answer_source_text(&chunk_row("paragraph", &ascii, &ascii));
         assert_within_bound(&text);
         assert_eq!(text.len(), MAX_EVIDENCE_SOURCE_UTF8_BYTES);
+    }
+
+    #[test]
+    fn byte_limit_preserves_unspaced_prose_but_not_partial_technical_tokens() {
+        for (heading, prose) in [("説明:\n", "界"), ("説明:\n  ", "東京。"), ("", "東京。")]
+        {
+            let text = format!("{heading}{}", prose.repeat(6000));
+            let prefix = bounded_utf8_prefix(&text, MAX_EVIDENCE_SOURCE_UTF8_BYTES);
+            assert_eq!(bounded_evidence_text(&text), prefix);
+        }
+        for start in ["GET /", "NAME=", "NAME = "] {
+            let text = format!("見出し\n{start}{}", "東京".repeat(3000));
+            assert!(!bounded_evidence_text(&text).contains("東京"));
+        }
     }
 
     #[test]

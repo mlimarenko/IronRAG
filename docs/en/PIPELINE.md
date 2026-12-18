@@ -2,24 +2,45 @@
 
 ## Check the result
 
-A successful upload means the server accepted the data. Check text, vectors
-and graph readiness separately. In `GET /v1/ingest/attempts/{attemptId}`,
-look at `readiness`:
+Open **Readiness** on the library dashboard:
 
-| Field | What is ready |
-| --- | --- |
-| `textReady` | Revision text |
-| `vectorReady` | Search vectors |
-| `graphReady` | Graph of facts and relationships |
+- **Answer-ready** groups all documents by status. Its count can differ from
+  **Available to read**: during reprocessing (`status: "processing"`) the
+  previous text may still be readable.
+- **Graph-ready** appears once a document is ready. It counts documents, not
+  relationships. Full coverage requires ready vectors and graph data, plus a
+  document node backed by evidence from the current readable revision. Other
+  answer-ready documents appear under **Missing some or all relationships**.
 
-For example, `attempt.failure_code = graph_degraded` can accompany a
-`succeeded` attempt and a `completed` job. The text is readable but the graph
-is not ready. Check `readiness.graphState` and `graph_refresh` before
-reprocessing the entire document.
+Hover over a segment for its count and percentage. Click the bar and select
+a status to list matching documents. Click a row to open a document or a
+column header to change the sort order.
 
-For a background operation, request `GET /v1/ops/operations/{operationId}`.
-Check `status` and, on failure, `failureCode`. `superseded` with
-`publication_withheld` means this replacement was not published.
+### Check through the API
+
+For document counts and graph coverage, call
+`GET /v1/knowledge/libraries/{libraryId}/summary`. Check `graphStatus` and
+`graphReadyDocumentCount`. The dashboard requires [different permissions](./IAM.md#check-library-access).
+
+| Question | Request | What to check |
+| --- | --- | --- |
+| How many ready documents lack full graph coverage? | `GET /v1/ops/libraries/{libraryId}/dashboard` | In `documentMetrics`, subtract `graphReady` from `ready`. Unlike `graphSparse`, this difference includes documents still awaiting graph processing. |
+| Which documents are they? | `GET /v1/content/libraries/{libraryId}/documents?indexing=graph_gap` | `readableRevisionId` identifies the published revision. `status` describes processing; `readiness` describes what you can use. |
+| Did the replacement go live? | `GET /v1/ops/operations/{operationId}` | `ready` confirms text publication, not vector or graph readiness. `superseded` with `failureCode: "publication_withheld"` means the replacement was not published. |
+| What did the worker finish? | `GET /v1/ingest/attempts/{attemptId}` | Check `textReady`, `vectorReady` and `graphReady` separately under `readiness`. |
+
+Check `graph.status` in the same dashboard response. Even with full document
+coverage, the library graph can lag behind (`stale`). In that case,
+[MCP search and read](./MCP.md#working-with-sources) omit entity and relation
+references.
+
+`attempt.failure_code = graph_degraded` can accompany a `succeeded`
+attempt and a `completed` job. The text is readable. Check `readiness.graphState`
+and the `graph_refresh` job before reprocessing the document.
+
+If a retry is already scheduled, do not upload the file again. For the current
+readable revision, the worker requests only missing vectors for the active
+profile. If the worker could not save a response, the provider may charge again.
 
 Before retrying a replacement, compare `revisionAdmission.requestFingerprint`
 with the receipt. A `null` value in `revisionAdmission.enrichmentScope` means
@@ -27,6 +48,18 @@ the request omitted the plan. Do not send `full` instead under the same key:
 the processing is the same, but the requests differ. `text_and_embedding`
 skips the summary and graph. Without `revisionAdmission`, the response does
 not establish the original plan.
+
+### Graph size
+
+In `GET /v1/ops/libraries/{libraryId}/dashboard`, `graph.nodeCount` includes
+document nodes. `graph.edgeCount` counts directed edges and
+`graph.relationCount` counts distinct edge types. Three edges of one type give
+`edgeCount: 3` and `relationCount: 1`. The dashboard does not load the edge list.
+
+When `graph.status` is `stale`, the counts include only data backed by current
+sources. The graph may be incomplete. `graph.updatedAt` tells you when the graph
+snapshot was saved (`null` if none exists). `graph.readinessSummary.updatedAt`
+tells you when the summary was calculated.
 
 ## Import data
 
@@ -36,7 +69,6 @@ not establish the original plan.
 | Replace a file or text, or append text | `POST /v1/content/documents/{documentId}/revisions` |
 | Change or clear the document hint | `PATCH /v1/content/documents/{documentId}` |
 | Reprocess a source | `POST /v1/content/documents/{documentId}/reprocess` |
-| Reprocess a batch | `POST /v1/content/documents/batch-reprocess` |
 | Import a page or crawl a site | `POST /v1/content/web-runs` |
 
 JSON document creation accepts metadata only. To write text, create a revision:
@@ -62,13 +94,41 @@ Extracted text from PDFs, office documents and web pages is read-only.
 Starting a web import or requesting cancellation with
 `POST /v1/content/web-runs/{runId}/cancel` returns `202` and a `runId`.
 This confirms acceptance. Check `runState` with `GET /v1/content/web-runs/{runId}`
-for the outcome.
+for the outcome. Canceling discovery in the queue does not stop page jobs
+already queued. Canceling one page leaves the others alone. To stop the entire
+import, cancel it by `runId`. Documents already admitted are preserved.
 
-For batches, send `documentIds`. The `202` response includes `batchOperationId`
-and `total`. Use that ID to check the parent operation. Its `progress` counts
-existing child operations: `total`, `completed`, `failed`, `inFlight`.
-While the server creates children, `progress.total` may be smaller than the
-batch. Zero active children does not prove completion.
+### Batch commands
+
+The header checkbox selects documents on the current page. Your selection
+persists across pages and clears when you change the search or filters.
+After a partial cancellation, documents with failed or unconfirmed results
+remain selected.
+
+- If the status request fails or pauses, click **Try again**. This checks
+  the status without resending the command.
+- If the response does not confirm the result, for example because the counts
+  disagree, only **Dismiss** is available. Check the document status before
+  sending the command again.
+
+In the API, send 1 to 100,000 IDs in `documentIds`. For deletion and
+reprocessing, select documents from one library.
+
+| Action | Request | Response |
+| --- | --- | --- |
+| Cancel processing | `POST /v1/content/documents/batch-cancel` | `200`: result for each document |
+| Delete documents | `POST /v1/content/documents/batch-delete` | `202`: request accepted |
+| Reprocess documents | `POST /v1/content/documents/batch-reprocess` | `202`: request accepted |
+
+For cancellation, match `results` by `documentId`, not by position.
+`cancelledCount` and `failedCount` count documents. A row with `success: true`
+can have `jobsCancelled: 0`, meaning no jobs were canceled.
+
+After a `202`, use `batchOperationId` in `GET /v1/ops/operations/{operationId}`.
+The batch succeeded if `status: "ready"` and `progress.completed` equals
+`total` from the `POST` response. Check `progress.failed` for failures.
+`progress.total` counts only child operations created so far, so `inFlight: 0`
+does not prove completion. If the status check fails, retry the `GET`.
 
 ### When to retry
 
@@ -122,15 +182,46 @@ with pgvector stores search data and the graph.
 
 ## Search
 
-Submit questions to `POST /v1/query/sessions/{sessionId}/turns`. The web app
-and [MCP](./MCP.md) use the same text, vector and graph search. Follow the
-citations to check an answer against its sources.
+The assistant and [MCP](./MCP.md#working-with-sources) search text, vectors
+and the graph. Follow the citations to check an answer against its sources.
 
 Both `GET` and `PUT` on `/v1/catalog/libraries/{libraryId}/retrieval-config`
 require library write access. `lexical.textSearchConfig` selects a PostgreSQL
 full-text search configuration. It defaults to `simple`. For example,
 `english` applies English stemming. A name missing from `pg_ts_config`
 returns HTTP 400.
+
+### Conversations and interrupted answers
+
+1. Choose a conversation from `GET /v1/query/libraries/{libraryId}/sessions`
+   or send `POST` to the same URL with `{}` to create one. Use the `id`
+   from the `201` response.
+2. Send `POST /v1/query/sessions/{sessionId}/turns` with `contentText`.
+   Keep the same `sessionId` for follow-up questions.
+3. The default response is JSON. To stream it, set `Accept: text/event-stream`.
+   Save the `x-ironrag-query-execution-id` header and read `assistant_turn`
+   events until `completed` or `failed`.
+
+If the stream breaks, use the header ID in `GET /v1/query/executions/{executionId}`.
+Do not repeat the `POST`: resubmitting the question can [incur charges](./BILLING-COSTS.md#cost-of-an-assistant-turn).
+Without the execution ID, do not assume the last message is your answer.
+
+- Retry a `404` on the `GET` only before the first successful read. While
+  `execution.lifecycleState` is `accepted` or `running`, the reply is pending.
+- On `failed` or `canceled`, stop. Check `execution.failureCode`.
+- On `completed` or `recovered`, match `execution.id` to the header and
+  `conversationId` on the execution and both turns to `sessionId`. In `execution`,
+  match `requestTurnId` and `responseTurnId` to `requestTurn.id` and `responseTurn.id`.
+  Check that `responseTurn.executionId` matches `execution.id`.
+
+Use the nonempty `responseTurn.contentText` only if all IDs match. It may be
+a clarification or a refusal. Check `answerDisposition` and `verificationState`.
+
+The list shows up to five recently updated conversations per library, not
+per user. Creating a conversation, including in Golden, can delete older ones
+and their messages. Save important answers first. `grounded_answer` conversations
+count separately and never appear in the list, even when the web assistant
+calls the tool.
 
 ## Source visibility and replacement
 

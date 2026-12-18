@@ -58,6 +58,9 @@ pub const MCP_COMPACT_DEFAULT_REFERENCES: usize = 8;
 /// remains available through the returned execution identifiers.
 pub const MCP_COMPACT_MAX_REFERENCES: usize = 16;
 
+/// Search hints must also work in the agent's shorter first read.
+pub(crate) const AGENT_READ_WINDOW_CHARS: u64 = 3_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct McpWorkspaceDescriptor {
@@ -200,6 +203,23 @@ pub struct McpChunkReference {
     pub inclusion_reason: Option<String>,
 }
 
+/// Exact provenance of one search excerpt that is the selected lexical/vector
+/// chunk in full, without trimming or projection. It is proven while the chunk
+/// row and the canonical revision text are both available, and carried only
+/// in-process: it is not part of the MCP response and never changes the wire
+/// JSON. A reference without this window keeps its plain document-slice
+/// identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpExactChunkWindow {
+    pub workspace_id: Uuid,
+    pub library_id: Uuid,
+    pub document_id: Uuid,
+    pub revision_id: Uuid,
+    pub chunk_id: Uuid,
+    pub start_offset: usize,
+    pub end_offset: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct McpEntityReference {
@@ -327,7 +347,13 @@ pub struct McpSearchDocumentsResponse {
     pub hits: Vec<McpDocumentHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degradations: Vec<McpSearchDegradation>,
+    /// Full candidates for the in-process projection, not evidence until shown in full.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub exact_chunk_windows: Vec<(McpExactChunkWindow, String)>,
 }
+
+pub(crate) const MAX_WORD_COUNT_PAGE_SIZE: u64 = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -336,11 +362,18 @@ pub struct McpWordCountResponse {
     pub word: String,
     pub complete: bool,
     pub total: Option<u64>,
+    /// Distinct documents with at least one occurrence; null when the scan is incomplete.
+    #[serde(default)]
+    pub matching_documents: Option<u64>,
     pub countable_documents: u64,
     pub incomplete_documents: u64,
     /// True if the population is limited to individual document grants.
     pub document_grants_only: bool,
     pub evidence: Vec<ironrag_contracts::assistant::semantic_verification::WordCountDocument>,
+    /// Zero-based position among matching documents in UUID order.
+    pub evidence_offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_token: Option<String>,
     pub evidence_truncated: bool,
     /// Present only for a complete observation; includes nonmatching documents.
     pub witness: Option<McpWordCountWitness>,
@@ -358,10 +391,25 @@ pub struct McpWordCountWitness {
     pub source_truth_version: i64,
 }
 
+impl McpWordCountWitness {
+    /// A consistency check, not a grant. Each page reauthorizes and rescans the corpus.
+    pub(crate) fn continuation(&self, offset: u64) -> String {
+        use sha2::{Digest, Sha256};
+
+        let binding = serde_json::to_vec(&(offset, self)).expect("word count witness is JSON");
+        format!("{offset}.{}", hex::encode(Sha256::digest(binding)))
+    }
+}
+
 impl McpWordCountResponse {
     /// An incomplete observation never certifies a total, including zero.
     pub(crate) fn exact_total(&self) -> Option<u64> {
         self.total.filter(|_| self.complete && self.incomplete_documents == 0)
+    }
+
+    /// An incomplete observation never certifies a matching-document count, including zero.
+    pub(crate) fn exact_matching_documents(&self) -> Option<u64> {
+        self.matching_documents.filter(|_| self.complete && self.incomplete_documents == 0)
     }
 }
 

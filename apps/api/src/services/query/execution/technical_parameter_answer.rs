@@ -36,12 +36,9 @@ pub(super) fn build_exact_parameter_answer(
     let target_parameter =
         select_exact_parameter_literal(question, query_ir, evidence, chunks, &explicit_parameters)?;
     let parameter_meaning =
-        extract_parameter_meaning(question, &target_parameter, evidence, chunks);
+        extract_parameter_meaning(question, &target_parameter, evidence, chunks)?;
 
-    Some(match parameter_meaning {
-        Some(meaning) => format!("Parameter `{target_parameter}`: {meaning}."),
-        None => format!("Parameter `{target_parameter}`."),
-    })
+    Some(format!("Parameter `{target_parameter}`: {parameter_meaning}."))
 }
 
 fn select_exact_parameter_literal(
@@ -109,6 +106,7 @@ fn extract_parameter_meaning(
     let structured_block_match = evidence
         .structured_blocks
         .iter()
+        .filter(|block| block.block_kind != super::SOURCE_UNIT_CHUNK_KIND)
         .filter_map(|block| {
             let meaning = extract_parameter_meaning_from_text(
                 parameter,
@@ -130,9 +128,9 @@ fn extract_parameter_meaning(
 
     chunks
         .iter()
+        .filter(|chunk| !super::source_context::is_source_unit_runtime_chunk(chunk))
         .filter_map(|chunk| {
-            let meaning = extract_parameter_meaning_from_text(parameter, &chunk.source_text)
-                .or_else(|| extract_parameter_meaning_from_text(parameter, &chunk.excerpt))?;
+            let meaning = extract_parameter_meaning_from_text(parameter, &chunk.source_text)?;
             Some((chunk.document_id, meaning))
         })
         .max_by_key(|(document_id, _)| document_focus_preference(*document_id, focused_document_id))

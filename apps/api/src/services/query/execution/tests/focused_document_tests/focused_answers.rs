@@ -264,6 +264,42 @@ fn build_focused_document_answer_does_not_classify_untyped_headings_by_english_p
 }
 
 #[test]
+fn heading_lookup_rejects_punctuation_and_does_not_replace_a_value_request() {
+    let mut chunk = RuntimeMatchedChunk {
+        chunk_id: Uuid::now_v7(),
+        revision_id: Uuid::now_v7(),
+        chunk_index: 0,
+        chunk_kind: Some("heading".into()),
+        document_id: Uuid::now_v7(),
+        document_label: "client.txt".into(),
+        excerpt: String::new(),
+        score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
+        score: Some(1.0),
+        source_text: ");\n\n}\nHEAD\n# OPTIONS\n## CONNECT".into(),
+    };
+    for target in ["primary_heading", "secondary_heading"] {
+        let ir = query_ir_with_scope_and_target_types(QueryScope::SingleDocument, [target]);
+        assert!(
+            build_focused_document_answer("Heading?", &ir, std::slice::from_ref(&chunk)).is_none()
+        );
+    }
+    chunk.source_text = "# Limits".into();
+    let secondary =
+        query_ir_with_scope_and_target_types(QueryScope::SingleDocument, ["secondary_heading"]);
+    assert!(
+        build_focused_document_answer("Second heading?", &secondary, std::slice::from_ref(&chunk))
+            .is_none()
+    );
+    chunk.source_text.push_str("\n\n## Retries");
+    let ir = query_ir_with_act_scope_and_target_types(
+        QueryAct::RetrieveValue,
+        QueryScope::SingleDocument,
+        ["configuration_file", "primary_heading", "value"],
+    );
+    assert!(build_focused_document_answer("Which delay under Limits?", &ir, &[chunk]).is_none());
+}
+
+#[test]
 fn build_focused_document_answer_excludes_typed_metadata_blocks_from_headings() {
     let document_id = Uuid::now_v7();
     let revision_id = Uuid::now_v7();

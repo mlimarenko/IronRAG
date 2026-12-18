@@ -439,13 +439,72 @@ async fn leaves_positive_contribution_revision_untouched() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires local postgres service"]
+async fn repair_rechecks_publication_after_waiting_for_the_library() -> Result<()> {
+    let fixture = TerminalGraphStateFixture::create().await?;
+    let (document, revision) = fixture.create_processing_revision("publishing").await?;
+    let (withdrawn, hidden) = fixture.create_processing_revision("withdrawn").await?;
+    fixture.plant_completed_extraction(document, revision, 0, false).await?;
+    fixture.plant_completed_extraction(withdrawn, hidden, 0, false).await?;
+    sqlx::query(
+        "update knowledge_revision set text_readable_at = null where revision_id in ($1, $2)",
+    )
+    .bind(revision)
+    .bind(hidden)
+    .execute(&fixture.pool)
+    .await?;
+
+    let mut writer = fixture.pool.begin().await?;
+    let published = catalog_repository::touch_library_source_truth_version_with_executor(
+        &mut *writer,
+        fixture.library_id,
+    )
+    .await?;
+    let pid = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *writer).await?;
+    let publish = async {
+        crate::postgres_activity::wait_for_blocked_query(&fixture.pool, pid, "latest_completion")
+            .await?;
+        sqlx::query(
+            "update knowledge_revision set text_readable_at = now() where revision_id = $1",
+        )
+        .bind(revision)
+        .execute(&mut *writer)
+        .await?;
+        sqlx::query("update content_document set deleted_at = now() where id = $1")
+            .bind(withdrawn)
+            .execute(&mut *writer)
+            .await?;
+        writer.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (report, ()) = tokio::try_join!(
+        repair::reconcile_terminal_graph_states(&fixture.state, Some(fixture.library_id), false),
+        publish
+    )?;
+    let after =
+        catalog_repository::get_library_source_truth_version(&fixture.pool, fixture.library_id)
+            .await?;
+    assert!(after > published, "repair must invalidate the newly readable revision");
+    assert_eq!(report.updated, 1);
+    assert_eq!(fixture.graph_state(revision).await?, "graph_degraded");
+    assert_eq!(fixture.graph_state(hidden).await?, "processing");
+    fixture.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres service"]
 async fn second_run_is_idempotent() -> Result<()> {
     let fixture = TerminalGraphStateFixture::create().await?;
     let (document_id, revision_id) = fixture.create_processing_revision("idempotent").await?;
     fixture.plant_completed_extraction(document_id, revision_id, 0, false).await?;
 
+    let version =
+        || catalog_repository::get_library_source_truth_version(&fixture.pool, fixture.library_id);
+    let before = version().await?;
     let first = repair::reconcile_terminal_graph_states(&fixture.state, None, false).await?;
+    let repaired = version().await?;
+    assert!(repaired > before, "the current revision now admits graph evidence");
     let second = repair::reconcile_terminal_graph_states(&fixture.state, None, false).await?;
+    assert_eq!(version().await?, repaired);
 
     assert_eq!(first.updated, 1);
     assert_eq!(second.updated, 0, "the terminal transition must not repeat");

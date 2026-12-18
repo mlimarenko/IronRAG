@@ -389,7 +389,7 @@ fn spawn_semantic_rerank_shadow(
             ),
         }
     };
-    tokio::spawn(crate::services::query::provider_billing::inherit_portal_count_dispatch(shadow));
+    tokio::spawn(crate::services::query::provider_billing::inherit_portal_dispatch(shadow));
     true
 }
 

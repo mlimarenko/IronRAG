@@ -47,11 +47,9 @@ class BookStackSettings(BaseConnectorSettings):
     silently widening or narrowing source scope.
     """
 
-    # --- BookStack webhook signing ---
-    # Either or both: HMAC-SHA256 (X-BookStack-Signature) and a fixed
-    # bearer. At least one is required for the /webhook/bookstack route
-    # to be considered safe to mount.
+    # Optional signature in addition to the framework's ADMIN_BEARER_TOKEN.
     bookstack_webhook_secret: str | None = None
+    # Checked for incompatible guest settings, not used to authorize requests.
     bookstack_webhook_bearer: str | None = None
 
     @model_validator(mode="after")

@@ -1,28 +1,21 @@
-import { expect, test } from '@playwright/test'
-import type { Page } from '@playwright/test'
+import { devices, expect, test } from '@playwright/test'
+import { completedAssistantReply, watchBrowserIssues } from '../tests/e2e/mock-app'
+import {
+  configureScope,
+  guardAssistantTurn,
+  openLibraryPage,
+  requireSingleAssistantRun,
+} from './scope'
 
-const workspaceId = process.env.QA_WORKSPACE_ID?.trim()
-const libraryId = process.env.QA_LIBRARY_ID?.trim()
-const assistantQuestion = process.env.QA_ASSISTANT_QUESTION?.trim()
-const expectedAnswerText = process.env.QA_ASSISTANT_EXPECTED_TEXT?.trim()
+const workspaceId = process.env.QA_WORKSPACE_ID?.trim() ?? ''
+const libraryId = process.env.QA_LIBRARY_ID?.trim() ?? ''
+const assistantQuestion = process.env.QA_ASSISTANT_QUESTION?.trim() ?? ''
+const expectedAnswerText = process.env.QA_ASSISTANT_EXPECTED_TEXT?.trim() ?? ''
 const timeoutMs = Number(process.env.QA_ASSISTANT_TIMEOUT_MS ?? 180_000)
 const isConfigured = Boolean(workspaceId && libraryId && assistantQuestion && expectedAnswerText)
 
-function collectRuntimeErrors(page: Page) {
-  const runtimeErrors: string[] = []
-
-  page.on('pageerror', (error) => {
-    runtimeErrors.push(error.stack ?? error.message)
-  })
-
-  page.on('console', (message) => {
-    if (message.type() === 'error') runtimeErrors.push(message.text())
-  })
-
-  return runtimeErrors
-}
-
 test.use({
+  serviceWorkers: 'block',
   trace: 'retain-on-failure',
   screenshot: 'only-on-failure',
 })
@@ -34,50 +27,46 @@ test.describe('assistant smoke (live backend)', () => {
     'Set QA_WORKSPACE_ID, QA_LIBRARY_ID, QA_ASSISTANT_QUESTION, and QA_ASSISTANT_EXPECTED_TEXT to run the live assistant smoke test.',
   )
 
-  test('returns a visible answer without a terminal request error', async ({ page }) => {
+  test('returns a visible answer without a terminal request error', async ({ page }, testInfo) => {
+    requireSingleAssistantRun(testInfo)
     test.setTimeout(timeoutMs + 30_000)
-    const runtimeErrors = collectRuntimeErrors(page)
+    const issues = watchBrowserIssues(page)
 
-    await page.addInitScript(
-      ({ selectedWorkspaceId, selectedLibraryId }) => {
-        localStorage.setItem('ironrag.v1.active-workspace', selectedWorkspaceId)
-        localStorage.setItem('ironrag.v1.active-library', selectedLibraryId)
-      },
-      { selectedWorkspaceId: workspaceId!, selectedLibraryId: libraryId! },
-    )
-    const selectedLibrarySessionsPromise = page.waitForResponse(
-      (response) =>
-        response.request().method() === 'GET' &&
-        new URL(response.url()).pathname === `/v1/query/libraries/${libraryId}/sessions`,
-    )
-    await page.goto('/assistant', { waitUntil: 'domcontentloaded' })
-    const selectedLibrarySessions = await selectedLibrarySessionsPromise
-    expect(selectedLibrarySessions.ok()).toBe(true)
+    await configureScope(page, workspaceId, libraryId)
+    const previous = await openLibraryPage(page, '/assistant', libraryId)
+    if (!previous || previous.some((item) => item.workspaceId !== workspaceId)) {
+      throw new Error('Could not confirm the workspace of the conversation list')
+    }
     await expect(page.getByRole('heading', { name: /Вход|Login/i })).toHaveCount(0)
 
-    const editor = page.getByRole('textbox', { name: /Задайте вопрос|Ask a question/i })
-    await editor.fill(assistantQuestion!)
-
-    const turnResponsePromise = page.waitForResponse(
-      (response) =>
-        response.request().method() === 'POST' &&
-        /\/v1\/query\/sessions\/[^/]+\/turns$/.test(new URL(response.url()).pathname),
-      { timeout: 30_000 },
+    await expect(page.locator('.message-list .chat-empty')).toBeVisible()
+    const guard = await guardAssistantTurn(
+      page,
+      workspaceId,
+      libraryId,
+      assistantQuestion,
+      previous,
     )
+    const [target, turn] = await Promise.all([
+      guard.created,
+      guard.waitForTurn(),
+      page
+        .getByRole('textbox', { name: /Задайте вопрос|Ask a question/i })
+        .fill(assistantQuestion)
+        .then(() => page.getByRole('button', { name: /^(Отправить|Send)$/ }).click()),
+    ])
+    expect(turn.url()).toBe(target)
+    expect(turn.ok()).toBe(true)
 
-    const sendButton = page.getByRole('button', { name: /Отправить|Send/i })
-    if (await sendButton.count()) await sendButton.click()
-    else await editor.press('Enter')
-
-    const turnResponse = await turnResponsePromise
-    expect(turnResponse.ok()).toBe(true)
-
-    await expect(page.getByRole('button', { name: /Копировать|Copy/i })).toBeVisible({
-      timeout: timeoutMs,
-    })
-    await expect(page.getByText(expectedAnswerText!, { exact: false }).last()).toBeVisible()
-    await expect(page.getByText(/Запрос не прошёл|Request failed/i)).toHaveCount(0)
-    await expect(page.getByText(/internal server error/i)).toHaveCount(0)
-    expect(runtimeErrors).toEqual([])
+    const reply = completedAssistantReply(page)
+    await expect(reply).toBeVisible({ timeout: timeoutMs })
+    await expect(reply).toContainText(expectedAnswerText)
+    await expect(reply).not.toContainText(/Запрос не прошёл|Request failed|internal server error/i)
+    await expect(page.locator('.message-list').getByRole('alert')).toHaveCount(0)
+    await page.setViewportSize(devices['Pixel 7'].viewport)
+    await expect(reply).toBeVisible()
+    await expect(reply).toContainText(expectedAnswerText)
+    await issues.assertClean()
+    guard.assertSingleTurn()
   })
 })

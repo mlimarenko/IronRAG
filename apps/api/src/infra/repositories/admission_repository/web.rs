@@ -6,7 +6,7 @@ use super::{
     AdmissionError, AdmissionFailpoint, AdmissionOutcome, NewJob, NewMutation,
     WebRunAdmissionBundle, WebRunAdmissionRequest, begin_request_admission, check_failpoint,
     find_mutation_for_update, fingerprint, idempotency_scope, insert_job, insert_mutation,
-    load_job, load_operation_by_subject, lock_library,
+    load_job, load_operation_by_subject, lock_document_admission,
 };
 use crate::infra::repositories::{ingest_repository, ops_repository};
 
@@ -19,7 +19,13 @@ pub async fn admit_web_run_with_failpoint(
     let request_fingerprint = fingerprint(&request_identity)?;
     let scope = idempotency_scope(request.workspace_id, request.requested_by_principal_id);
     let mut transaction = begin_request_admission(postgres).await?;
-    lock_library(&mut transaction, request.workspace_id, request.library_id).await?;
+    lock_document_admission(
+        &mut transaction,
+        request.workspace_id,
+        request.library_id,
+        super::DocumentTarget::WebRun,
+    )
+    .await?;
 
     if let Some(existing) = find_mutation_for_update(
         &mut transaction,
@@ -115,6 +121,95 @@ pub async fn admit_web_run_with_failpoint(
     check_failpoint(failpoint, AdmissionFailpoint::BeforeCommit)?;
     transaction.commit().await?;
     Ok(AdmissionOutcome::Created(bundle))
+}
+
+pub(crate) enum WebPageAdmission {
+    Queued,
+    AlreadyHandled,
+    RunClosed,
+}
+
+pub(crate) async fn queue_web_discovered_page(
+    postgres: &sqlx::PgPool,
+    run: &ingest_repository::WebIngestRunRow,
+    page_id: Uuid,
+) -> Result<WebPageAdmission, AdmissionError> {
+    let mut tx = postgres.begin().await?;
+    // Cancellation takes the same library lock. Recheck the run after waiting
+    // and keep it open until the page job commits.
+    lock_document_admission(
+        &mut tx,
+        run.workspace_id,
+        run.library_id,
+        super::DocumentTarget::WebRun,
+    )
+    .await?;
+    let owner = sqlx::query_scalar::<_, Option<Uuid>>(
+        "select requested_by_principal_id from content_web_ingest_run
+         where id=$1 and workspace_id=$2 and library_id=$3 and mutation_id=$4
+           and mode='recursive_crawl' and run_state='processing' and cancel_requested_at is null
+         for share",
+    )
+    .bind(run.id)
+    .bind(run.workspace_id)
+    .bind(run.library_id)
+    .bind(run.mutation_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(requested_by_principal_id) = owner else {
+        return Ok(WebPageAdmission::RunClosed);
+    };
+    let claimed = sqlx::query(
+        "update content_web_discovered_page set candidate_state='queued', updated_at=now()
+         where id=$1 and run_id=$2 and candidate_state='eligible' and mutation_item_id is null",
+    )
+    .bind(page_id)
+    .bind(run.id)
+    .execute(&mut *tx)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Ok(WebPageAdmission::AlreadyHandled);
+    }
+    let operation = ops_repository::create_async_operation_with_transaction(
+        &mut tx,
+        &ops_repository::NewOpsAsyncOperation {
+            workspace_id: run.workspace_id,
+            library_id: Some(run.library_id),
+            operation_kind: "web_materialize_page",
+            surface_kind: "worker",
+            requested_by_principal_id,
+            status: "accepted",
+            subject_kind: "content_web_discovered_page",
+            subject_id: Some(page_id),
+            parent_async_operation_id: None,
+            completed_at: None,
+            failure_code: None,
+        },
+    )
+    .await?;
+    ingest_repository::create_ingest_job_with_executor(
+        &mut *tx,
+        &ingest_repository::NewIngestJob {
+            workspace_id: run.workspace_id,
+            library_id: run.library_id,
+            mutation_id: None,
+            mutation_item_id: None,
+            connector_id: None,
+            async_operation_id: Some(operation.id),
+            knowledge_document_id: None,
+            knowledge_revision_id: None,
+            job_kind: "web_materialize_page".to_owned(),
+            queue_state: "queued".to_owned(),
+            priority: 60,
+            dedupe_key: Some(format!("web-materialize-page:{page_id}")),
+            queued_at: None,
+            available_at: None,
+            completed_at: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(WebPageAdmission::Queued)
 }
 
 #[cfg(test)]

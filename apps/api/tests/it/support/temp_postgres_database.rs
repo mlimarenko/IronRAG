@@ -13,6 +13,8 @@ pub(crate) struct TempPostgresDatabase {
 }
 
 impl TempPostgresDatabase {
+    pub(crate) const DEFAULT_POOL_LIMIT: u32 = 4;
+
     pub(crate) async fn create(
         base_database_url: &str,
         database_name_prefix: &str,
@@ -67,7 +69,11 @@ impl TempPostgresDatabase {
     }
 
     pub(crate) async fn migrated_pool(&self) -> Result<PgPool> {
-        let pool = PgPoolOptions::new().max_connections(4).connect(&self.database_url).await?;
+        self.migrated_pool_with_limit(Self::DEFAULT_POOL_LIMIT).await
+    }
+
+    pub(crate) async fn migrated_pool_with_limit(&self, limit: u32) -> Result<PgPool> {
+        let pool = PgPoolOptions::new().max_connections(limit).connect(&self.database_url).await?;
         run_postgres_migrations(&pool)
             .await
             .with_context(|| format!("failed to migrate test database {}", self.name))?;

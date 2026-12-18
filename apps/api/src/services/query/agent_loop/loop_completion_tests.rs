@@ -58,8 +58,8 @@ fn successful_tool_result_becomes_verifier_grounding() {
         native_document_read_reference(READ_DOCUMENT_TOOL_NAME, &result).into_iter().collect();
     let mut budget =
         crate::services::query::execution::semantic_verification::EvidenceBudget::new();
-    assert!(admit_tool_grounding(&mut grounding, &mut budget, &outcome));
-    let manifest = AgentEvidenceManifest::default();
+    let mut manifest = AgentEvidenceManifest::default();
+    assert!(admit_tool_grounding(&mut grounding, &mut budget, &mut manifest, &outcome));
     assert_eq!(manifest.source_texts(&grounding).collect::<Vec<_>>(), [passage]);
 }
 

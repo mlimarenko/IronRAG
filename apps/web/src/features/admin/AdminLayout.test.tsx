@@ -63,12 +63,12 @@ describe('AdminLayout access boundary', () => {
     )
   })
 
-  it('still routes an administrator to the requested screen', () => {
+  it('still routes an administrator to the requested screen', async () => {
     mocks.role = 'admin'
 
     renderAt('/admin/libraries')
 
-    expect(screen.getByText('libraries screen')).toBeInTheDocument()
+    expect(await screen.findByText('libraries screen')).toBeInTheDocument()
     expect(screen.queryByText('admin.noAccessTitle')).not.toBeInTheDocument()
   })
 

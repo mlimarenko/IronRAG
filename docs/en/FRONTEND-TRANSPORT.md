@@ -1,4 +1,4 @@
-# Frontend transport
+# HTTPS, reverse proxy and branding
 
 The default Compose stack exposes the web UI over **HTTP**: host port `19000`
 (`IRONRAG_PORT`) maps to container port `8080`. Use this when TLS
@@ -6,14 +6,7 @@ terminates at an ingress or reverse proxy.
 
 ## TLS in the frontend image
 
-The image serves HTTPS on `8443/tcp` and HTTP/3 on `8443/udp`. Mount a
-certificate and key at `/etc/nginx/tls/tls.crt` and `/etc/nginx/tls/tls.key`
-(other paths are set with `IRONRAG_NGINX_TLS_CERTIFICATE_PATH` and
-`IRONRAG_NGINX_TLS_CERTIFICATE_KEY_PATH`), then publish `8443:8443/tcp` and
-`8443:8443/udp`. When both files exist, nginx enables HTTP/2, advertises HTTP/3
-over QUIC with `Alt-Svc`, and keeps API proxying on HTTP/1.1 so
-streaming responses and large snapshot uploads stay stable. Without both files
-the image serves HTTP only.
+Mount the certificate and key. Publish the same port for TCP and UDP:
 
 ```yaml
 services:
@@ -26,28 +19,30 @@ services:
       - ./certs/privkey.pem:/etc/nginx/tls/tls.key:ro
 ```
 
-`Alt-Svc` advertises the port in the request authority, or 443 when no port is
-specified. Publish the same external port for TCP and UDP, mapping both to
-container port 8443.
+To change the paths, set `IRONRAG_NGINX_TLS_CERTIFICATE_PATH` and
+`IRONRAG_NGINX_TLS_CERTIFICATE_KEY_PATH`. If either file is missing, nginx
+serves HTTP only. With both files, it serves HTTPS and HTTP/2 on `8443/tcp`
+and HTTP/3 on `8443/udp`. `Alt-Svc` advertises the port in the request
+authority, or 443 if omitted. The connection to the API uses HTTP/1.1.
 
 ## Reverse-proxy checklist
 
-When TLS terminates in front of the frontend container:
+Route requests to `frontend`. Inside the container, `IRONRAG_API_UPSTREAM`
+specifies the API address for `/v1/*`. On the external proxy:
 
-- Disable response buffering (`proxy_buffering off`) on assistant SSE and NDJSON
-  routes. Keep request buffering on: disabling it breaks ordinary JSON POSTs.
-  The exception is the snapshot upload route
-  `/v1/content/libraries/<id>/snapshot`, where both `proxy_buffering off` and
-  `proxy_request_buffering off` are required.
-- Point upstream at the frontend service; `IRONRAG_API_UPSTREAM` inside the
-  container still targets the backend for `/v1/*`.
+- Disable response buffering (`proxy_buffering off`) for
+  [assistant events](./PIPELINE.md#conversations-and-interrupted-answers) and
+  MCP (SSE), graph downloads (NDJSON) and library snapshots.
+- Keep request buffering on for JSON. For uploads to
+  `/v1/content/libraries/{libraryId}/snapshot`, set `proxy_request_buffering off`.
+- Do not automatically retry `POST` after a timeout. The bundled nginx waits
+  up to 1,800 seconds between reads for snapshots and
+  `POST /v1/ops/ingest-queue/jobs/{jobId}/execute`, and 300 seconds for other `/v1/` requests.
 
 ## Deployment branding
 
-The frontend reads **`/branding.json` before rendering**. The shipped file is
-`{}`: omitted settings retain the IronRAG display name and bundled mark. This is
-runtime configuration, not a `VITE_*` build variable; the same frontend image
-can serve different deployment brands without rebuilding.
+The frontend reads `/branding.json` at startup. An empty object `{}` keeps
+the IronRAG name and logo. Changing the file requires no image rebuild.
 
 ```json
 {
@@ -58,17 +53,14 @@ can serve different deployment brands without rebuilding.
 }
 ```
 
-`displayName` is plain text (1-120 characters after trimming); it also sets the
-browser title and Open Graph title. `logoUrl` is the full-size mark, `iconUrl`
-the compact mark, and `faviconUrl` the browser icon. An omitted icon uses the
-logo; an omitted favicon uses the icon. There is no HTML injection or
-operator-supplied CSS. Unknown fields are rejected: branding does **not** change
-roles, access controls, or navigation permissions.
+`displayName` sets the name, browser title and Open Graph title. Use 1 to 120
+characters after trimming. The frontend rejects unknown fields and does not
+support custom HTML or CSS.
 
-Assets must be root-relative paths or absolute HTTP(S) URLs on the **same
-origin** (including protocol and port). External and protocol-relative URLs,
-embedded credentials, `javascript:`, `data:`, `blob:`, and malformed URLs are
-rejected. Serve custom assets from the frontend; its existing CSP stays intact.
+`logoUrl` sets the logo. `iconUrl` defaults to `logoUrl`, and `faviconUrl` to
+`iconUrl`. Use root-relative paths or absolute HTTP(S) URLs with the same
+protocol, host and port. Each URL can contain up to 2,048 characters. Do not
+use protocol-relative URLs, spaces or embedded credentials.
 
 Create `branding.json` and a `brand/` directory beside your Compose file, then
 add these read-only mounts in `compose.override.yaml`:

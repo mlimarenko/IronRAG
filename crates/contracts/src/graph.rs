@@ -66,13 +66,13 @@ pub enum GraphConvergenceStatus {
 #[serde(rename_all = "camelCase")]
 /// Identity and health of the latest known graph generation.
 pub struct GraphGenerationSummary {
-    /// Persistent generation identifier when materialization has started.
+    /// Identifier derived from the library's text, vector and graph generations and their status.
     pub generation_id: Option<Uuid>,
-    /// Monotonic generation number currently serving graph reads.
+    /// Highest revision number with a ready graph in this library, or zero if none is ready.
     pub active_graph_generation: i64,
     /// Machine-readable degraded-state code, if the generation is impaired.
     pub degraded_state: Option<String>,
-    /// Time at which the generation status last changed.
+    /// Creation time of the latest library revision in this summary.
     pub updated_at: Option<DateTime<Utc>>,
 }
 
@@ -152,11 +152,11 @@ pub struct GraphSurface {
     pub convergence_status: Option<GraphConvergenceStatus>,
     /// Operator-readable explanation of partial, failed, or stale state.
     pub warning: Option<String>,
-    /// Total nodes available in the active view.
+    /// Nodes in the readable graph, including document nodes. Zero without a readable graph.
     pub node_count: i32,
-    /// Number of distinct relation classes in the active view.
+    /// Distinct relation types among the counted edges.
     pub relation_count: i32,
-    /// Total directed edges available in the active view.
+    /// Directed edges in the readable graph. Zero without a readable graph.
     pub edge_count: i32,
     /// Documents with complete graph materialization.
     pub graph_ready_document_count: i32,
@@ -164,7 +164,7 @@ pub struct GraphSurface {
     pub graph_sparse_document_count: i32,
     /// Documents contributing typed facts to the active graph.
     pub typed_fact_document_count: i32,
-    /// Time at which the graph snapshot was last refreshed.
+    /// Last update to the stored graph snapshot, or null if no snapshot exists.
     pub updated_at: Option<DateTime<Utc>>,
     /// Nodes included in the current topology response.
     pub nodes: Vec<GraphNode>,

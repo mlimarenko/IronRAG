@@ -1,9 +1,30 @@
 use super::*;
 use crate::shared::extraction::table_markdown::SemanticTableContext;
+use crate::shared::extraction::table_summary::TableColumnSummary;
+
+fn summary_chunks(label: &str, summaries: Vec<TableColumnSummary>) -> Vec<RuntimeMatchedChunk> {
+    let document_id = Uuid::now_v7();
+    let revision_id = Uuid::now_v7();
+    summaries
+        .iter()
+        .enumerate()
+        .map(|(index, summary)| RuntimeMatchedChunk {
+            chunk_id: Uuid::now_v7(),
+            revision_id,
+            chunk_index: index as i32,
+            chunk_kind: Some("metadata_block".into()),
+            document_id,
+            document_label: label.into(),
+            excerpt: String::new(),
+            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
+            score: Some(10.0 - index as f32),
+            source_text: render_table_column_summary(summary),
+        })
+        .collect()
+}
 
 #[test]
 fn build_table_summary_grounded_answer_reports_most_frequent_values() {
-    let document_id = Uuid::now_v7();
     let summaries = build_table_column_summaries(
         SemanticTableContext { sheet_name: Some("organizations-100"), ..Default::default() },
         &["Country".to_string(), "Industry".to_string()],
@@ -14,22 +35,7 @@ fn build_table_summary_grounded_answer_reports_most_frequent_values() {
             vec!["Benin".to_string(), "Printing".to_string()],
         ],
     );
-    let chunks = summaries
-        .into_iter()
-        .enumerate()
-        .map(|(index, summary)| RuntimeMatchedChunk {
-            chunk_id: Uuid::now_v7(),
-            revision_id: Uuid::now_v7(),
-            chunk_index: 0,
-            chunk_kind: None,
-            document_id,
-            document_label: "organizations-100.csv".to_string(),
-            excerpt: String::new(),
-            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-            score: Some(10.0 - index as f32),
-            source_text: render_table_column_summary(&summary),
-        })
-        .collect::<Vec<_>>();
+    let chunks = summary_chunks("organizations-100.csv", summaries);
 
     assert_eq!(
         build_table_summary_grounded_answer(
@@ -45,27 +51,12 @@ fn build_table_summary_grounded_answer_reports_most_frequent_values() {
 
 #[test]
 fn build_table_summary_grounded_answer_reports_no_single_most_frequent_value() {
-    let document_id = Uuid::now_v7();
     let summaries = build_table_column_summaries(
         SemanticTableContext { sheet_name: Some("records-b"), ..Default::default() },
         &["City".to_string()],
         &[vec!["Moscow".to_string()], vec!["London".to_string()], vec!["Berlin".to_string()]],
     );
-    let chunks = summaries
-        .into_iter()
-        .map(|summary| RuntimeMatchedChunk {
-            chunk_id: Uuid::now_v7(),
-            revision_id: Uuid::now_v7(),
-            chunk_index: 0,
-            chunk_kind: None,
-            document_id,
-            document_label: "records-b.csv".to_string(),
-            excerpt: String::new(),
-            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-            score: Some(10.0),
-            source_text: render_table_column_summary(&summary),
-        })
-        .collect::<Vec<_>>();
+    let chunks = summary_chunks("records-b.csv", summaries);
 
     assert_eq!(
         build_table_summary_grounded_answer(
@@ -81,27 +72,12 @@ fn build_table_summary_grounded_answer_reports_no_single_most_frequent_value() {
 
 #[test]
 fn build_table_summary_grounded_answer_reports_average_values() {
-    let document_id = Uuid::now_v7();
     let summaries = build_table_column_summaries(
         SemanticTableContext { sheet_name: Some("products-100"), ..Default::default() },
         &["Stock".to_string()],
-        &[vec!["100".to_string()], vec!["200".to_string()], vec!["300".to_string()]],
+        &["100", "200", "200", "300", "N/A"].map(|value| vec![value.into()]),
     );
-    let chunks = summaries
-        .into_iter()
-        .map(|summary| RuntimeMatchedChunk {
-            chunk_id: Uuid::now_v7(),
-            revision_id: Uuid::now_v7(),
-            chunk_index: 0,
-            chunk_kind: None,
-            document_id,
-            document_label: "products-100.csv".to_string(),
-            excerpt: String::new(),
-            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-            score: Some(10.0),
-            source_text: render_table_column_summary(&summary),
-        })
-        .collect::<Vec<_>>();
+    let chunks = summary_chunks("products-100.csv", summaries);
 
     assert_eq!(
         build_table_summary_grounded_answer(
@@ -109,33 +85,18 @@ fn build_table_summary_grounded_answer_reports_average_values() {
             Some(&table_average_ir()),
             &chunks,
         ),
-        Some("The average `Stock` is `200` across `3` rows.".to_string())
+        Some("The average of numeric values in `Stock` is `200`.".to_string())
     );
 }
 
 #[test]
 fn build_table_summary_grounded_answer_reports_average_number_of_employees() {
-    let document_id = Uuid::now_v7();
     let summaries = build_table_column_summaries(
         SemanticTableContext { sheet_name: Some("organizations-100"), ..Default::default() },
         &["Number of Employees".to_string()],
         &[vec!["10".to_string()], vec!["20".to_string()]],
     );
-    let chunks = summaries
-        .into_iter()
-        .map(|summary| RuntimeMatchedChunk {
-            chunk_id: Uuid::now_v7(),
-            revision_id: Uuid::now_v7(),
-            chunk_index: 0,
-            chunk_kind: None,
-            document_id,
-            document_label: "organizations-100.csv".to_string(),
-            excerpt: String::new(),
-            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-            score: Some(10.0),
-            source_text: render_table_column_summary(&summary),
-        })
-        .collect::<Vec<_>>();
+    let chunks = summary_chunks("organizations-100.csv", summaries);
 
     assert_eq!(
         build_table_summary_grounded_answer(
@@ -143,73 +104,82 @@ fn build_table_summary_grounded_answer_reports_average_number_of_employees() {
             Some(&table_average_ir()),
             &chunks,
         ),
-        Some("The average `Number of Employees` is `15` across `2` rows.".to_string())
+        Some("The average of numeric values in `Number of Employees` is `15`.".to_string())
     );
 }
 
 #[test]
-fn build_table_summary_grounded_answer_derives_average_from_table_rows() {
+fn ranked_rows_cannot_supply_a_full_table_statistic_to_the_answer_or_prompt() {
     let document_id = Uuid::now_v7();
+    let revision_id = Uuid::now_v7();
     let chunks = (1..=4)
         .map(|value| RuntimeMatchedChunk {
             chunk_id: Uuid::now_v7(),
-            revision_id: Uuid::now_v7(),
-            chunk_index: 0,
-            chunk_kind: None,
+            revision_id,
+            chunk_index: value,
+            chunk_kind: Some("table_row".into()),
             document_id,
             document_label: "sample-heavy-1.xls".to_string(),
             excerpt: String::new(),
             score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
             score: Some(0.25),
-            source_text: format!("Sheet: Sheet1 | Row {value} | col_1: {value}"),
+            source_text: format!("Sheet: Sheet1 | Row {value} | Stock: {value} | City: London"),
         })
         .collect::<Vec<_>>();
 
-    assert_eq!(
-        build_table_summary_grounded_answer(
-            "What is the average col_1 value in sample-heavy-1.xls?",
-            Some(&table_average_ir()),
-            &chunks
-        ),
-        Some("The average `col_1` is `2.50` across `4` rows.".to_string())
-    );
+    for (question, ir) in [
+        ("What is the average Stock in sample-heavy-1.xls?", table_average_ir()),
+        ("What is the most frequent City in sample-heavy-1.xls?", table_frequency_ir()),
+    ] {
+        assert!(build_table_summary_grounded_answer(question, Some(&ir), &chunks).is_none());
+        assert!(render_table_summary_chunk_section(question, Some(&ir), &chunks).is_empty());
+    }
 }
 
 #[test]
-fn render_table_summary_chunk_section_derives_from_table_rows() {
-    let document_id = Uuid::now_v7();
-    let chunks = vec![
-        RuntimeMatchedChunk {
-            chunk_id: Uuid::now_v7(),
-            revision_id: Uuid::now_v7(),
-            chunk_index: 0,
-            chunk_kind: None,
-            document_id,
-            document_label: "sample-heavy-1.xls".to_string(),
-            excerpt: String::new(),
-            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-            score: Some(0.25),
-            source_text: "Sheet: Sheet1 | Row 1 | col_1: 1".to_string(),
-        },
-        RuntimeMatchedChunk {
-            chunk_id: Uuid::now_v7(),
-            revision_id: Uuid::now_v7(),
-            chunk_index: 0,
-            chunk_kind: None,
-            document_id,
-            document_label: "sample-heavy-1.xls".to_string(),
-            excerpt: String::new(),
-            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-            score: Some(0.25),
-            source_text: "Sheet: Sheet1 | Row 2 | col_1: 3".to_string(),
-        },
-    ];
+fn table_summary_requires_a_prepared_metadata_chunk_and_preserves_escaped_names() {
+    let summary = |sheet, table| {
+        build_table_column_summaries(
+            SemanticTableContext {
+                sheet_name: Some(sheet),
+                table_name: Some(table),
+                table_ref: None,
+            },
+            &["Stock".into()],
+            &[vec!["1".into()], vec!["3".into()]],
+        )
+        .remove(0)
+    };
+    let mut chunks =
+        summary_chunks("inventory.xls", vec![summary("A|B", "C"), summary("A", "B|C")]);
+    let ir = table_average_ir();
+    let render = |chunks: &[RuntimeMatchedChunk]| {
+        render_table_summary_chunk_section("Average Stock", Some(&ir), chunks)
+    };
+    chunks[0].chunk_kind = Some("paragraph".into());
+    assert!(render(&chunks[..1]).is_empty());
+    chunks[0].chunk_kind = Some("metadata_block".into());
+    let section = render(&chunks);
+    assert_eq!(section.matches("Average: 2").count(), 2);
+    assert!(section.contains(r"Sheet: A\|B | Table: C"));
+    assert!(section.contains(r"Sheet: A | Table: B\|C"));
+}
 
+#[test]
+fn frequency_prompt_keeps_the_value_at_the_end_of_a_long_summary() {
+    let sheet = "Monthly inventory ".repeat(9);
+    let rows = ["London", "Berlin", "London"].map(|city| vec![city.into()]);
+    let summaries = build_table_column_summaries(
+        SemanticTableContext { sheet_name: Some(&sheet), ..Default::default() },
+        &["City".into()],
+        &rows,
+    );
+    let chunks = summary_chunks("Inventory", summaries);
+    assert!(chunks[0].source_text.chars().count() > 320);
     let section = render_table_summary_chunk_section(
-        "What is the average col_1 value in sample-heavy-1.xls?",
-        Some(&table_average_ir()),
+        "Most frequent City",
+        Some(&table_frequency_ir()),
         &chunks,
     );
-    assert!(section.contains("Table summaries"));
-    assert!(section.contains("Average: 2"));
+    assert!(section.ends_with("Most Frequent Values: London"));
 }

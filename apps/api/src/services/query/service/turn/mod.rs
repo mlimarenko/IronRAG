@@ -61,10 +61,9 @@ use crate::{
             assistant_grounding::{AgentEvidenceManifest, AssistantGroundingEvidence},
             error::QueryServiceError,
             execution::{
-                AnswerQueryRequest, AnswerVerificationRequest, AnswerVisibilityKind,
-                AuthoritativeAnswerEvidence, PrepareAnswerQueryRequest,
-                QueryVerificationPersistence, RuntimeAnswerQueryFailure, RuntimeAnswerQueryResult,
-                SemanticRerankExecutionContext, finalize_answer_visibility, generate_answer_query,
+                AnswerQueryRequest, AnswerVerificationRequest, AuthoritativeAnswerEvidence,
+                PrepareAnswerQueryRequest, QueryVerificationPersistence, RuntimeAnswerQueryFailure,
+                RuntimeAnswerQueryResult, SemanticRerankExecutionContext, generate_answer_query,
                 persist_query_verification, persisted_answer_is_system_statement,
                 persisted_query_answer_outcome, prepare_answer_query,
                 verify_answer_against_authoritative_evidence,
@@ -101,6 +100,8 @@ use super::{
         should_replay_prior_grounded_answer_context,
     },
 };
+#[cfg(test)]
+use crate::services::query::execution::{AnswerVisibilityKind, finalize_answer_visibility};
 
 const REFERENCE_CONTEXT_HYDRATION_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const ASSISTANT_AGENT_LOOP_DEADLINE_MS: u64 = 180_000;

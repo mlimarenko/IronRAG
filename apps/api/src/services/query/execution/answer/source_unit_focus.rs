@@ -3,13 +3,6 @@ use super::{
     label_terms,
 };
 
-#[cfg(test)]
-use super::{
-    LiteralKind, QueryAct, QueryScope, RuntimeMatchedChunk, focused_excerpt_for,
-    focused_record_unit_excerpt, is_structured_source_unit_runtime_chunk, score_value,
-    technical_chunk_selection_score, technical_literal_focus_keywords,
-};
-
 #[derive(Debug, Clone, Copy, Default)]
 struct SourceUnitDocumentFocusScore {
     specific: usize,
@@ -17,14 +10,18 @@ struct SourceUnitDocumentFocusScore {
     total: usize,
 }
 
+pub(super) fn source_unit_document_label_key(label: &str) -> String {
+    label.trim().to_lowercase()
+}
+
 pub(super) fn source_unit_inventory_focused_document_ids(
     fields: &[SourceUnitField],
     focus: &StructuredSourceUnitFocus,
-) -> Option<HashSet<Uuid>> {
-    if fields.iter().map(|field| field.document_id).collect::<HashSet<_>>().len() <= 1
+) -> Option<HashSet<(Uuid, Uuid)>> {
+    if fields.iter().map(|field| field.source).collect::<HashSet<_>>().len() <= 1
         || fields
             .iter()
-            .map(|field| field.document_label.trim().to_lowercase())
+            .map(|field| source_unit_document_label_key(&field.document_label))
             .collect::<HashSet<_>>()
             .len()
             <= 1
@@ -32,11 +29,11 @@ pub(super) fn source_unit_inventory_focused_document_ids(
         return None;
     }
 
-    let mut by_document = HashMap::<Uuid, SourceUnitDocumentFocusScore>::new();
+    let mut by_document = HashMap::<_, SourceUnitDocumentFocusScore>::new();
     for field in fields {
         let score = source_unit_document_focus_score(field, focus);
         by_document
-            .entry(field.document_id)
+            .entry(field.source)
             .and_modify(|entry| {
                 entry.specific = entry.specific.saturating_add(score.specific);
                 entry.focused = entry.focused.saturating_add(score.focused);
@@ -107,17 +104,19 @@ fn source_unit_document_focus_score(
 }
 
 pub(super) fn structured_source_unit_inventory_matches_specific_terms(
-    lines: &[String],
+    selected: &[(usize, &SourceUnitField)],
     focus: &StructuredSourceUnitFocus,
 ) -> bool {
-    let haystack = lines.join("\n").to_lowercase();
-    if !focus.required_surface_terms.is_empty() {
-        return focus.required_surface_terms.iter().any(|term| haystack.contains(term.as_str()));
-    }
-    if focus.specific_terms.is_empty() {
-        return true;
-    }
-    focus.specific_terms.iter().any(|term| haystack.contains(term.as_str()))
+    let terms = if focus.required_surface_terms.is_empty() {
+        &focus.specific_terms
+    } else {
+        &focus.required_surface_terms
+    };
+    terms.is_empty()
+        || selected.iter().any(|(_, field)| {
+            let text = format!("{}={}", field.path, field.value).to_lowercase();
+            terms.iter().any(|term| text.contains(term.as_str()))
+        })
 }
 
 pub(super) fn structured_source_unit_inventory_too_broad(
@@ -142,15 +141,8 @@ pub(super) fn expand_structured_source_unit_sibling_fields<'a>(
     if selected.is_empty() {
         return;
     }
-    let primary_fields = selected.iter().map(|(score, field)| (*score, *field)).collect::<Vec<_>>();
-    let mut selected_index_by_identity = selected
-        .iter()
-        .enumerate()
-        .map(|(index, (_, field))| (source_unit_field_identity(field), index))
-        .collect::<HashMap<_, _>>();
-
+    let primary_fields = std::mem::take(selected);
     for field in fields {
-        let identity = source_unit_field_identity(field);
         let score = primary_fields
             .iter()
             .filter_map(|(primary_score, primary)| {
@@ -158,10 +150,7 @@ pub(super) fn expand_structured_source_unit_sibling_fields<'a>(
             })
             .max()
             .unwrap_or(0);
-        if let Some(index) = selected_index_by_identity.get(&identity).copied() {
-            selected[index].0 = selected[index].0.max(score);
-        } else if score > 0 {
-            selected_index_by_identity.insert(identity, selected.len());
+        if score > 0 {
             selected.push((score, field));
         }
     }
@@ -173,10 +162,11 @@ fn structured_source_unit_sibling_field_score(
     primary_score: usize,
     focus: &StructuredSourceUnitFocus,
 ) -> Option<usize> {
-    if field.document_label != primary.document_label
-        || field.path == primary.path && field.value == primary.value
-    {
+    if field.source != primary.source {
         return None;
+    }
+    if field.path == primary.path && field.value == primary.value {
+        return Some(primary_score);
     }
 
     let shared_prefix = source_unit_path_common_prefix_len(&field.path, &primary.path);
@@ -212,17 +202,6 @@ fn structured_source_unit_sibling_field_score(
             + value_specificity.min(10)
             + source_unit_path_specificity_score(&field.path).min(4),
     )
-}
-
-fn source_unit_field_identity(field: &SourceUnitField) -> String {
-    format!(
-        "{}\n{}\n{}\n{}",
-        field.document_id,
-        field.document_label.trim(),
-        field.path.trim(),
-        field.value.trim()
-    )
-    .to_lowercase()
 }
 
 fn source_unit_path_common_prefix_len(left: &str, right: &str) -> usize {
@@ -480,76 +459,4 @@ fn extend_exact_label_terms(terms: &mut BTreeSet<String>, text: &str, min_token_
             terms.insert(term);
         }
     }
-}
-
-#[cfg(test)]
-pub(super) fn build_structured_source_unit_field_answer(
-    question: &str,
-    query_ir: &QueryIR,
-    chunks: &[RuntimeMatchedChunk],
-) -> Option<String> {
-    if !structured_source_unit_field_answer_allowed(query_ir) {
-        return None;
-    }
-    let focus_keywords = technical_literal_focus_keywords(question, Some(query_ir));
-    if focus_keywords.is_empty() {
-        return None;
-    }
-    let mut candidates = chunks
-        .iter()
-        .filter(|chunk| is_structured_source_unit_runtime_chunk(chunk))
-        .filter_map(|chunk| {
-            let score = technical_chunk_selection_score(
-                &format!("{}\n{}", chunk.excerpt, chunk.source_text),
-                &focus_keywords,
-                false,
-            );
-            (score > 0).then_some((score, chunk))
-        })
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates.sort_by(|(left_score, left), (right_score, right)| {
-        right_score
-            .cmp(left_score)
-            .then_with(|| score_value(right.score).total_cmp(&score_value(left.score)))
-            .then_with(|| left.document_label.cmp(&right.document_label))
-            .then_with(|| left.chunk_index.cmp(&right.chunk_index))
-            .then_with(|| left.chunk_id.cmp(&right.chunk_id))
-    });
-
-    let mut lines = Vec::<String>::new();
-    let mut seen = HashSet::<String>::new();
-    for (_, chunk) in candidates.into_iter().take(4) {
-        let excerpt = focused_record_unit_excerpt(&chunk.source_text, &focus_keywords, 1_200)
-            .or_else(|| focused_record_unit_excerpt(&chunk.excerpt, &focus_keywords, 1_200))
-            .unwrap_or_else(|| focused_excerpt_for(&chunk.source_text, &focus_keywords, 1_200));
-        let excerpt = excerpt.trim();
-        if excerpt.is_empty() {
-            continue;
-        }
-        let key = format!("{}\n{}", chunk.document_label, excerpt).to_lowercase();
-        if !seen.insert(key) {
-            continue;
-        }
-        lines.push(format!("`{}`: {}", chunk.document_label.trim(), excerpt));
-    }
-    (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
-#[cfg(test)]
-fn structured_source_unit_field_answer_allowed(query_ir: &QueryIR) -> bool {
-    if !matches!(query_ir.scope, QueryScope::SingleDocument)
-        || !matches!(query_ir.act, QueryAct::RetrieveValue)
-        || query_ir.target_entities.len() > 1
-    {
-        return false;
-    }
-    query_ir.is_exact_literal_technical()
-        || (query_ir.target_entities.len() <= 1
-            && query_ir.literal_constraints.iter().any(|literal| {
-                matches!(literal.kind, LiteralKind::Identifier | LiteralKind::Path)
-                    && literal.text.chars().any(|ch| matches!(ch, '_' | '-' | '.' | '/' | ':'))
-            }))
 }

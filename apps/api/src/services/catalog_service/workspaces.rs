@@ -122,47 +122,7 @@ impl CatalogService {
         workspace_id: Uuid,
     ) -> Result<CatalogWorkspace, ApiError> {
         let workspace = self.get_workspace(state, workspace_id).await?;
-        let stashed_directory =
-            state.content_storage.stash_workspace_storage(workspace.id).await.map_err(
-                |storage_error| {
-                    error!(
-                        workspace_id = %workspace.id,
-                        error = ?storage_error,
-                        "failed to stash workspace storage before delete"
-                    );
-                    ApiError::Internal
-                },
-            )?;
-
-        let delete_outcome =
-            match catalog_repository::delete_workspace(&state.persistence.postgres, workspace.id)
-                .await
-            {
-                Ok(delete_outcome) => delete_outcome,
-                Err(delete_error) => {
-                    restore_stashed_directory(state, stashed_directory.as_ref()).await;
-                    error!(
-                        workspace_id = %workspace.id,
-                        error = ?delete_error,
-                        "failed to delete workspace"
-                    );
-                    return Err(ApiError::Internal);
-                }
-            };
-
-        match delete_outcome {
-            catalog_repository::CatalogWorkspaceDeleteOutcome::Deleted => {}
-            catalog_repository::CatalogWorkspaceDeleteOutcome::NotFound => {
-                restore_stashed_directory(state, stashed_directory.as_ref()).await;
-                return Err(ApiError::resource_not_found("workspace", workspace.id));
-            }
-            catalog_repository::CatalogWorkspaceDeleteOutcome::Blocked(blockers) => {
-                restore_stashed_directory(state, stashed_directory.as_ref()).await;
-                return Err(map_catalog_delete_blockers("workspace", blockers));
-            }
-        }
-
-        purge_stashed_directory(state, stashed_directory.as_ref()).await;
+        delete_catalog_storage(state, workspace.id, None).await?;
         Ok(workspace)
     }
 

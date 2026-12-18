@@ -27,6 +27,33 @@ fn test_consolidation_only_retrieved_document_fetches_neighbours() {
 }
 
 #[test]
+fn focused_document_retains_the_same_bounded_code_as_the_verifier() {
+    use crate::services::query::execution::{
+        RuntimeChunkScoreKind,
+        chunk_support::{MAX_EVIDENCE_SOURCE_UTF8_BYTES, bounded_evidence_text},
+    };
+
+    let doc = Uuid::now_v7();
+    let rev = Uuid::now_v7();
+    let mut bundle = RetrievalBundle {
+        entities: vec![],
+        relationships: vec![],
+        chunks: vec![sample_chunk(doc, rev, 0, "Settings", 1.0)],
+    };
+    let command = "  cat /etc/app.d/conf/main.toml\n";
+    let text = format!("{command}{}", "界".repeat(MAX_EVIDENCE_SOURCE_UTF8_BYTES / 3));
+    let row = chunk_row_with_kind(doc, rev, 0, Some("code_block"), &text);
+    run_apply(&mut bundle, &ir(QueryScope::SingleDocument), 8, vec![row]);
+    let chunk = &bundle.chunks[0];
+    assert_eq!(chunk.score_kind, RuntimeChunkScoreKind::FocusedDocument);
+    assert_eq!(
+        chunk.source_text,
+        &text[..text.floor_char_boundary(MAX_EVIDENCE_SOURCE_UTF8_BYTES)]
+    );
+    assert_eq!(chunk.source_text, bounded_evidence_text(&text));
+}
+
+#[test]
 fn test_consolidation_ignores_source_profile_as_sparse_anchor() {
     let winner_doc = Uuid::now_v7();
     let winner_rev = Uuid::now_v7();

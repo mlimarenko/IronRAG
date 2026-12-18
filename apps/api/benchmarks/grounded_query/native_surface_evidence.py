@@ -174,14 +174,15 @@ def native_tool_text(result: dict, structured: dict, canonical: dict) -> None:
         or set(content[0]) != {"type", "text"} or content[0]["type"] != "text"
         or not isinstance(content[0]["text"], str)):
         raise ValueError("invalid native tool text block")
-    # ok_tool_result appends the structured JSON to the answer for text-only
-    # callers. grounded.rs attaches queryLanguage to structuredContent afterwards.
+    # Text-only clients receive the same complete payload after the answer.
     prefix = canonical["answerText"] + "\n"
     if not content[0]["text"].startswith(prefix):
         raise ValueError("native tool text disagrees with execution detail")
     text_payload = json.loads(content[0]["text"][len(prefix):], object_pairs_hook=unique_json_object)
-    if text_payload != {key: value for key, value in structured.items() if key != "queryLanguage"}:
+    if not benchmark.same_json_evidence(text_payload, structured):
         raise ValueError("native text payload disagrees with structured content")
+    if structured.get("queryLanguage") not in ("en", "ru", "auto"):
+        raise ValueError("invalid native query language")
 
 
 def native_completion_evidence(structured: dict, detail: dict, canonical: dict) -> None:
@@ -305,7 +306,9 @@ def native_turn_result(
         raise ValueError("duplicate native execution ID")
     execution_ids.add(execution_id)
     observation = object_fields(
-        turn["observation"], {"timing", "cost", "search"}, {"timing", "cost", "search"}
+        turn["observation"],
+        {"timing", "cost", "search", "verifiedChunkDocuments"},
+        {"timing", "cost", "search"},
     )
     timing = captured_timing(observation["timing"])
     search = observation["search"]
@@ -318,6 +321,9 @@ def native_turn_result(
         validate_captured_cost(cost, detail, execution_id)
     result = benchmark.evaluate_execution_detail(
         policy, detail, search_payload=None if search is None else search["responsePayload"],
+        verified_catalog=benchmark.parse_verified_catalog(
+            observation.get("verifiedChunkDocuments"), detail["chunkReferences"]
+        ),
     )
     result.update({
         "surface": SURFACE, "invocationPolicy": INVOCATION_POLICY,
@@ -338,13 +344,8 @@ def final_native_case(
     final.update(benchmark.case_metadata(case))
     final["casePolicy"] = asdict(case)
     final["suiteId"] = suite_id
-    final["turnExecutions"] = evaluated
     final["rawNativeEvidence"] = copy.deepcopy(capture)
-    preceding_failures = [f"turn:{turn['caseId']}:{failure}" for turn in evaluated[:-1] for failure in turn["failedChecks"]]
-    final["failedChecks"] = list(final["failedChecks"]) + preceding_failures
-    final["strictCasePass"] = all(turn["strictCasePass"] for turn in evaluated)
-    final["answerPass"] = evaluated[-1]["answerPass"] and not preceding_failures
-    final["conversationHistoryComplete"] = True
+    benchmark.record_conversation_verdict(final, evaluated, complete=True)
     # Reaching this point requires all native exchanges and exact observed
     # history to have passed validation. Do not apply HTTP session invariants
     # or read a saved capture's completeness flag for this transient surface.

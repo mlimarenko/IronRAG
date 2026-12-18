@@ -193,6 +193,42 @@ fn usable_configure_ir_json() -> String {
 }
 
 #[tokio::test]
+async fn compile_uses_bounded_reasoning_only_when_declared_and_not_configured() {
+    for (policy, controls, expected) in [
+        ("disable_with_none", json!({}), json!("none")),
+        ("forward", json!({}), Value::Null),
+        ("disable_with_none", json!({"reasoning_effort":"high"}), json!("high")),
+        ("disable_with_none", json!({"reasoning":{"effort":"low"}}), Value::Null),
+        ("disable_with_none", json!({"reasoningMode":{"version":1,"mode":"none"}}), Value::Null),
+        (
+            "disable_with_none",
+            json!({"_providerRequestPolicy":{"reasoning":"forward"}}),
+            Value::Null,
+        ),
+    ] {
+        let mut binding = sample_binding();
+        binding.extra_parameters_json = controls.clone();
+        binding.extra_parameters_json["_providerProfile"] =
+            json!({"requestPolicy":{"reasoning":policy}});
+        binding.extra_parameters_json["vendor_option"] = json!(true);
+        let gateway = StubGateway::new(Ok(chat_response_with(&usable_configure_ir_json())));
+        QueryCompilerService
+            .compile_with_gateway(&gateway, &binding, "how do I configure the payment module?", &[])
+            .await
+            .expect("valid structured compile");
+        let request = gateway.last_request.lock().unwrap().take().unwrap();
+        assert_eq!(request.model_name, binding.model_name);
+        assert_eq!(request.response_format.as_ref().unwrap()["json_schema"]["strict"], true);
+        let extra = &request.extra_parameters_json;
+        assert_eq!(extra["reasoning_effort"], expected);
+        assert_eq!(extra["vendor_option"], true);
+        for (key, value) in controls.as_object().unwrap() {
+            assert_eq!(&extra[key], value);
+        }
+    }
+}
+
+#[tokio::test]
 async fn compiles_descriptive_question_into_ir() {
     let ir_json = json!({
         "act": "configure_how",

@@ -221,56 +221,48 @@ impl IngestService {
                     .to_string(),
             )
         })?;
-        update_linked_async_operation(state, row.async_operation_id, "accepted", None, None)
-            .await?;
         Ok(map_job_row(row))
     }
 
-    pub(crate) async fn cancel_job(&self, state: &AppState, job_id: Uuid) -> Result<(), ApiError> {
-        let changed = ingest_repository::cancel_ingest_job(&state.persistence.postgres, job_id)
+    pub(crate) async fn cancel_job(
+        &self,
+        state: &AppState,
+        job: &IngestJob,
+    ) -> Result<(), ApiError> {
+        let changed = ingest_repository::cancel_ingest_job(&state.persistence.postgres, job)
             .await
             .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
         if changed == 0 {
             return Err(ApiError::BadRequest(
-                "Only queued, running, or paused jobs can be canceled".to_string(),
+                "The job is no longer active or has handed off its work".to_string(),
             ));
         }
         Ok(())
     }
 
     pub async fn pause_job(&self, state: &AppState, job_id: Uuid) -> Result<(), ApiError> {
-        let existing = ingest_repository::get_ingest_job_by_id(&state.persistence.postgres, job_id)
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-            .ok_or_else(|| ApiError::resource_not_found("ingest_job", job_id))?;
         let paused = ingest_repository::pause_ingest_job(&state.persistence.postgres, job_id)
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         if paused.is_none() {
+            self.get_job(state, job_id).await?;
             return Err(ApiError::BadRequest(
                 "Only queued or running jobs can be paused".to_string(),
             ));
         }
-        update_linked_async_operation(state, existing.async_operation_id, "accepted", None, None)
-            .await?;
         Ok(())
     }
 
     pub async fn resume_job(&self, state: &AppState, job_id: Uuid) -> Result<(), ApiError> {
-        let existing = ingest_repository::get_ingest_job_by_id(&state.persistence.postgres, job_id)
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-            .ok_or_else(|| ApiError::resource_not_found("ingest_job", job_id))?;
         let resumed = ingest_repository::resume_ingest_job(&state.persistence.postgres, job_id)
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
         if resumed.is_none() {
+            self.get_job(state, job_id).await?;
             return Err(ApiError::BadRequest(
                 "Only paused jobs with no active worker attempt can be resumed".to_string(),
             ));
         }
-        update_linked_async_operation(state, existing.async_operation_id, "accepted", None, None)
-            .await?;
         Ok(())
     }
 

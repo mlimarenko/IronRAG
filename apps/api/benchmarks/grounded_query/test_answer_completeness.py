@@ -16,7 +16,10 @@ import run_live_benchmark as benchmark
 from test_latency_regression import baseline_matrix, benchmark_case, candidate_matrix
 from test_rank_metrics import neutral_benchmark_case
 
-from apps.api.benchmarks.benchmark_test_support import canonical_execution_detail
+from apps.api.benchmarks.benchmark_test_support import (
+    FIXTURE_CONVERSATION_ID,
+    canonical_execution_detail,
+)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -54,7 +57,7 @@ def run_answer(case, answer, *, clarification_required=False):
         client=Client(),
         workspace_id="00000000-0000-4000-8000-000000000007",
         library_id="00000000-0000-4000-8000-000000000008",
-        session_id="session-1",
+        session_id=FIXTURE_CONVERSATION_ID,
         case=case,
         query_top_k=8,
     )
@@ -69,6 +72,99 @@ class ClarificationExpectationTests(unittest.TestCase):
                 "cases": [{"id": "clarification", "question": "Which route should I use?", **policy}],
             }), encoding="utf-8")
             return benchmark.load_suite(suite)[1][0]
+
+    def test_not_run_is_only_loadable_in_nonblocking_final_cases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            suite = Path(directory) / "suite.json"
+            payload = {
+                "documents": [],
+                "cases": [{
+                    "id": "case", "question": "Which option?",
+                    "expectedClarification": True,
+                    "allowedVerificationStates": ["not_run"],
+                }],
+            }
+            for blocking in (True, False):
+                payload["strictBlocking"] = blocking
+                suite.write_text(json.dumps(payload), encoding="utf-8")
+                if blocking:
+                    with self.assertRaisesRegex(ValueError, "successful states"):
+                        benchmark.load_suite(suite)
+                else:
+                    self.assertEqual(
+                        benchmark.load_suite(suite)[1][0].allowed_verification_states,
+                        ["not_run"],
+                    )
+            payload["cases"][0]["precedingTurns"] = [{
+                "id": "prior", "question": "Prior?", "answerRequiredAny": ["prior"],
+                "allowedVerificationStates": ["not_run"],
+            }]
+            suite.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "successful states"):
+                benchmark.load_suite(suite)
+
+    def test_nonblocking_not_run_never_counts_as_verified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            suite = Path(directory) / "suite.json"
+            suite.write_text(json.dumps({
+                "strictBlocking": False, "documents": [],
+                "cases": [{
+                    "id": "case", "question": "Which option?",
+                    "expectedClarification": True,
+                    "answerRequiredAny": ["Which"],
+                    "allowedVerificationStates": ["not_run"],
+                }],
+            }), encoding="utf-8")
+            case = benchmark.load_suite(suite)[1][0]
+        question = "Which option do you mean?"
+        detail = canonical_execution_detail(
+            question, "not_run", question=case.question, answer_disposition="clarification"
+        )
+        detail["clarification"].update(required=True, question=question)
+        result = benchmark.evaluate_execution_detail(case, detail, search_payload={"documentHits": []})
+        self.assertTrue(result["answerPass"])
+        self.assertFalse(result["verificationPass"])
+        self.assertFalse(result["strictCasePass"])
+        self.assertEqual(result["failedChecks"], ["verification_state"])
+
+        detail["clarification"].update(required=False, question=None)
+        detail["answerDisposition"] = "safe_fallback"
+        result = benchmark.evaluate_execution_detail(case, detail, search_payload={"documentHits": []})
+        self.assertFalse(result["answerPass"])
+        self.assertFalse(result["strictCasePass"])
+        self.assertIn("answer_terminal", result["failedChecks"])
+        self.assertIn("verification_state", result["failedChecks"])
+        self.assertIn("answer_clarification", result["failedChecks"])
+
+    def test_not_run_cannot_verify_an_ordinary_answer(self):
+        case = self.load_case(allowedVerificationStates=["verified", "partially_supported"])
+        detail = canonical_execution_detail("An answer.", "not_run", question=case.question)
+        result = benchmark.evaluate_execution_detail(case, detail, search_payload={"documentHits": []})
+        self.assertFalse(result["verificationPass"])
+        self.assertFalse(result["strictCasePass"])
+        self.assertEqual(result["failedChecks"], ["verification_state"])
+        optional_case = replace(case, allowed_verification_states=["not_run"])
+        result = benchmark.evaluate_execution_detail(
+            optional_case, detail, search_payload={"documentHits": []}
+        )
+        self.assertFalse(result["verificationPass"])
+        self.assertFalse(result["strictCasePass"])
+        self.assertEqual(result["failedChecks"], ["verification_state"])
+
+    def test_partial_factual_answer_and_fallback_are_distinct(self):
+        case = self.load_case(
+            expectedClarification=False, allowedVerificationStates=["partially_supported"]
+        )
+        detail = canonical_execution_detail(
+            "The available evidence is incomplete.", "partially_supported", question=case.question
+        )
+        result = benchmark.evaluate_execution_detail(case, detail, search_payload={"documentHits": []})
+        self.assertTrue(result["strictCasePass"])
+        detail["answerDisposition"] = "safe_fallback"
+        result = benchmark.evaluate_execution_detail(case, detail, search_payload={"documentHits": []})
+        self.assertFalse(result["answerPass"])
+        self.assertFalse(result["strictCasePass"])
+        self.assertEqual(result["failedChecks"], ["answer_terminal"])
 
     def test_route_literal_cannot_replace_required_clarification(self):
         case = self.load_case(
@@ -112,6 +208,24 @@ class ClarificationExpectationTests(unittest.TestCase):
                     self.assertEqual(
                         result["failedChecks"], [] if passed else ["answer_clarification"]
                     )
+
+    def test_terminal_clarification_does_not_verify_a_factual_answer(self):
+        case = self.load_case(expectedClarification=True)
+        question = "Which route do you mean?"
+        detail = canonical_execution_detail(
+            question, "not_run", question=case.question, answer_disposition="clarification"
+        )
+        for prompt in (question, "", "Which date?"):
+            with self.subTest(prompt=prompt):
+                detail["clarification"].update(required=True, question=prompt)
+                result = benchmark.evaluate_execution_detail(
+                    case, detail, search_payload={"documentHits": []}
+                )
+                self.assertEqual(result["answerPass"], prompt == question)
+                self.assertFalse(result["strictCasePass"])
+                self.assertFalse(result["verificationPass"])
+                self.assertIn("verification_state", result["failedChecks"])
+                self.assertEqual("answer_terminal" in result["failedChecks"], prompt != question)
 
     def test_loader_rejects_non_boolean_non_null_expectations(self):
         for invalid in (0, 1, "true", "false", [], {}):
@@ -239,7 +353,7 @@ class AnswerCompletenessTests(unittest.TestCase):
         for answer, passed, failures in (
             (full, True, []),
             ("The quorum is fixed at 5 nodes.", False, ["answer_caveats"]),
-            ("", False, ["answer_facts", "answer_caveats"]),
+            ("", False, ["answer_terminal", "answer_facts", "answer_caveats"]),
         ):
             with self.subTest(answer=answer):
                 result = run_answer(case, answer)

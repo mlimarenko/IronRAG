@@ -7,7 +7,10 @@ use std::collections::HashMap;
 
 use crate::{
     app::state::AppState,
-    domains::{ai::AiBindingPurpose, content::revision_text_state_is_readable},
+    domains::{
+        ai::AiBindingPurpose, billing::BillingExecutionOwnerKind,
+        content::revision_text_state_is_readable,
+    },
     infra::{
         knowledge_rows::{
             KnowledgeChunkRow, KnowledgeChunkSearchRow, KnowledgeChunkVectorSearchRow,
@@ -39,6 +42,7 @@ use crate::{
         },
         query::{
             error::QueryServiceError,
+            service::UiToolInvocation,
             vector_dimensions::{
                 EmbeddingProfileIndexState, ensure_active_embedding_profile_key,
                 ensure_embedding_profile_inventory_version_current,
@@ -65,15 +69,16 @@ mod read;
 mod resolution;
 mod search;
 
-pub(crate) use grounding::{
-    collect_revision_grounding_references, readability_state_from_kind, readable_status_reason,
+use grounding::{
+    begin_reference_read, document_readiness, readability_state_from_kind,
+    readable_document_grounding,
 };
 pub(crate) use management::{
     authorize_library_for_mcp, count_word_occurrences, delete_document,
     execution_count_scope_is_visible, hidden_count_execution_ids, list_documents,
     non_replayable_count_execution_ids, word_count_scope_matches, word_count_witness_is_current,
 };
-pub(crate) use read::read_document;
+pub(crate) use read::{read_document, resolve_document_state};
 pub(crate) use resolution::{
     load_knowledge_chunks_by_ids, resolve_search_embedding_context, resolve_search_libraries,
 };

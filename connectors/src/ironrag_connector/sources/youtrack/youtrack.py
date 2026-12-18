@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ironrag_connector.http_retry import RequestThrottle, backoff_delay, retry_delay
+from ironrag_connector.http_retry import RequestThrottle, backoff_delay
 from ironrag_connector.observability import get_logger
 
 from .config import YouTrackSettings
@@ -381,22 +381,15 @@ class YouTrackClient:
         params: dict[str, Any] | None = None,
     ) -> httpx.Response:
         for attempt in range(self._settings.youtrack_retry_max + 1):
-            async with self._throttle:
-                try:
-                    response = await self._client.request(method, url, params=params)
-                except httpx.RequestError as transport_error:
-                    request_error: httpx.RequestError | None = transport_error
-                else:
-                    request_error = None
             try:
-                if request_error is not None:
-                    raise request_error
+                async with self._throttle:
+                    response = await self._client.request(method, url, params=params)
             except httpx.RequestError as exc:
                 if attempt >= self._settings.youtrack_retry_max:
                     raise YouTrackTransportError(
                         f"YouTrack request failed after {attempt + 1} attempt(s)"
                     ) from exc
-                delay = backoff_delay(
+                backoff = backoff_delay(
                     attempt,
                     backoff_seconds=self._settings.youtrack_retry_backoff_seconds,
                     max_sleep_seconds=self._settings.youtrack_retry_max_sleep_seconds,
@@ -406,23 +399,22 @@ class YouTrackClient:
                     reason="transport_error",
                     error_type=type(exc).__name__,
                     attempt=attempt,
-                    delay_seconds=delay,
+                    delay_seconds=backoff,
                 )
-                await asyncio.sleep(delay)
+                await asyncio.sleep(backoff)
                 continue
 
             if response.status_code not in RETRYABLE_STATUS:
                 return response
-            if attempt >= self._settings.youtrack_retry_max:
-                return response
-            delay = retry_delay(
-                response.headers,
+            delay = self._throttle.retry_after_response(
+                response,
                 attempt,
+                retry_max=self._settings.youtrack_retry_max,
                 backoff_seconds=self._settings.youtrack_retry_backoff_seconds,
                 max_sleep_seconds=self._settings.youtrack_retry_max_sleep_seconds,
             )
-            if response.status_code == 429:
-                self._throttle.penalize(delay)
+            if delay is None:
+                return response
             log.warning(
                 "youtrack.retry",
                 status=response.status_code,

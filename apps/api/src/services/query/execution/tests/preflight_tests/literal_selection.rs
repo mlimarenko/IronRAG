@@ -94,7 +94,6 @@ fn select_technical_literal_chunks_focuses_single_source_parameter_question_on_b
         top_k: 8,
         literal_focus_keywords: &technical_literal_focus_keywords(question, Some(&ir)),
         preferred_document_ids: &[],
-        pagination_requested: false,
     });
 
     assert_eq!(selected.len(), 1);
@@ -152,7 +151,6 @@ fn select_technical_literal_chunks_keeps_setup_block_for_configuration_answers()
         top_k: 1,
         literal_focus_keywords: &technical_literal_focus_keywords(question, Some(&query_ir)),
         preferred_document_ids: &[],
-        pagination_requested: false,
     });
 
     assert!(selected.iter().any(|chunk| chunk.source_text.contains("sample-install")));
@@ -166,7 +164,15 @@ fn select_technical_literal_chunks_keeps_setup_block_for_configuration_answers()
 
 #[test]
 fn select_technical_literal_chunks_prefers_matching_wsdl_document_for_single_source_question() {
-    let question = "Which WSDL does the inventory soap api use?";
+    for question in [
+        "Which WSDL does the inventory soap api use?",
+        "Which WSDL does the inventory SOAP API use?",
+    ] {
+        assert_inventory_wsdl_selected(question);
+    }
+}
+
+fn assert_inventory_wsdl_selected(question: &str) {
     let checkout_document_id = Uuid::now_v7();
     let inventory_document_id = Uuid::now_v7();
     let ir = query_ir_with_literals_and_target_types(["inventory soap api"], ["endpoint", "wsdl"]);
@@ -213,7 +219,6 @@ fn select_technical_literal_chunks_prefers_matching_wsdl_document_for_single_sou
         top_k: 8,
         literal_focus_keywords: &technical_literal_focus_keywords(question, Some(&ir)),
         preferred_document_ids: &[],
-        pagination_requested: false,
     });
 
     assert!(!selected.is_empty());
@@ -272,7 +277,6 @@ fn select_technical_literal_chunks_prefers_graph_supported_single_source_documen
         top_k: 8,
         literal_focus_keywords: &technical_literal_focus_keywords(question, Some(&ir)),
         preferred_document_ids: &[target_document_id],
-        pagination_requested: false,
     });
 
     assert!(!selected.is_empty());
@@ -529,7 +533,6 @@ fn select_technical_literal_chunks_does_not_let_label_overlap_beat_stronger_chun
         top_k: 8,
         literal_focus_keywords: &technical_literal_focus_keywords(question, Some(&ir)),
         preferred_document_ids: &[],
-        pagination_requested: false,
     });
 
     assert!(!selected.is_empty());

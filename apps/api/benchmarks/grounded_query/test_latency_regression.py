@@ -76,6 +76,7 @@ def benchmark_case(
         "rawEvaluationEvidence": {
             "turnPayload": deepcopy(turn_detail),
             "executionDetail": deepcopy(turn_detail),
+            "verifiedChunkDocuments": None,
             "searchPayload": {
                 "workspaceId": "11111111-1111-1111-1111-111111111111",
                 "libraryId": "22222222-2222-2222-2222-222222222222",
@@ -522,6 +523,33 @@ class BenchmarkIdentityValidationTests(unittest.TestCase):
 
 
 class BenchmarkHostEligibilityTests(unittest.TestCase):
+    def test_strict_measurement_requires_client_identity_before_network(self) -> None:
+        identity = healthy_measurement_protocol(cache_policy="warm", round_id="1")["environmentIdentity"]
+        identity["hostIdSha256"] = None
+        identity.pop("fingerprintSha256")
+        identity["fingerprintSha256"] = benchmark.stable_json_sha256(identity)
+        for flags in (["--strict"], [], ["--strict", "--upload-only"]):
+            args = benchmark.parse_args([
+                "--base-url", "https://api.invalid/v1", "--workspace-id", "00000000-0000-4000-8000-000000000007",
+                "--tls-certificate-sha256", "1" * 64, "--suite", str(benchmark.default_suite_paths()[0]), *flags,
+            ])
+            with (
+                self.subTest(flags=flags),
+                mock.patch.object(benchmark, "parse_args", return_value=args),
+                mock.patch.object(benchmark, "resolve_session_cookie", return_value="session"),
+                mock.patch.object(benchmark, "capture_host_activity_sample",
+                                  return_value=(healthy_host_activity_start(), healthy_host_snapshot())),
+                mock.patch.object(benchmark, "build_environment_identity", return_value=identity),
+                mock.patch.object(benchmark, "BenchmarkClient", side_effect=ValueError("reached client")) as client,
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                self.assertEqual(benchmark.main(), 2)
+                if flags == ["--strict"]:
+                    client.assert_not_called()
+                    self.assertIn("hostIdSha256", stderr.getvalue())
+                else:
+                    client.assert_called_once()
+
     def test_eligibility_recomputes_raw_load_memory_swap_activity_and_psi(self) -> None:
         snapshot = healthy_host_snapshot()
         snapshot["load1mPerCpu"] = 999.0
@@ -971,15 +999,15 @@ class BenchmarkComparisonTests(unittest.TestCase):
 
     def test_missing_candidate_latency_sample_fails_closed(self) -> None:
         baseline = baseline_matrix([benchmark_case("case-1", 100.0)])
-        candidate_case = benchmark_case("case-1", 80.0)
-        candidate_case["answerLatencyMs"] = None
-        candidate = candidate_matrix([candidate_case])
-
-        report = comparison.build_comparison_report(baseline, candidate)
-
-        self.assertFalse(report["latencyGate"]["sampleCountPreserved"])
-        self.assertFalse(report["latencyGate"]["passed"])
-        self.assertFalse(report["passed"])
+        for invalid in (None, 10**309, -(10**309)):
+            with self.subTest(latency=invalid):
+                candidate_case = benchmark_case("case-1", 80.0)
+                candidate_case["answerLatencyMs"] = invalid
+                candidate = candidate_matrix([candidate_case])
+                report = comparison.build_comparison_report(baseline, candidate)
+                self.assertFalse(report["latencyGate"]["sampleCountPreserved"])
+                self.assertFalse(report["latencyGate"]["passed"])
+                self.assertFalse(report["passed"])
 
     def test_added_fast_case_cannot_replace_missing_baseline_latency_sample(self) -> None:
         baseline = baseline_matrix(

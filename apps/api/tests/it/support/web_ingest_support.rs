@@ -6,7 +6,13 @@ use axum::{
     response::{Html, IntoResponse, Redirect},
     routing::get,
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::{
     net::TcpListener,
     sync::oneshot,
@@ -45,6 +51,7 @@ impl WebTestServer {
             .context("failed to bind local web ingest test server")?;
         let address =
             listener.local_addr().context("failed to read local web ingest test server address")?;
+        let captured = Arc::new(AtomicBool::new(false));
         let app = Router::new()
             .route("/seed", get(seed_page))
             .route("/child", get(child_page))
@@ -62,6 +69,17 @@ impl WebTestServer {
             .route("/recursive/alias-direct", get(recursive_alias_direct_page))
             .route("/recursive/alias-short", get(recursive_alias_short_redirect))
             .route("/download.txt", get(download_text))
+            .route("/copy.txt", get(download_text))
+            .route(
+                "/changing.txt",
+                get(move || {
+                    std::future::ready(if captured.swap(true, Ordering::Relaxed) {
+                        UPDATED_TEXT
+                    } else {
+                        DOWNLOAD_TEXT
+                    })
+                }),
+            )
             .route("/unsupported.bin", get(unsupported_binary));
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
@@ -351,17 +369,14 @@ async fn redirect_page() -> Redirect {
     Redirect::temporary("/authoritative")
 }
 
+pub(crate) const DOWNLOAD_TEXT: &str = "Direct download text body from the web snapshot.\n";
+pub(crate) const UPDATED_TEXT: &str = "The source changed after the initial capture.\n";
+pub(crate) const UNSUPPORTED_BINARY: &[u8] = &[0, 159, 146, 150];
+
 async fn download_text() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        "Direct download text body from the web snapshot.\n",
-    )
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], DOWNLOAD_TEXT)
 }
 
 async fn unsupported_binary() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/octet-stream")],
-        vec![0_u8, 159, 146, 150],
-    )
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], UNSUPPORTED_BINARY)
 }

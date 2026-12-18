@@ -27,7 +27,7 @@ pub(crate) fn scoped_workspace_auth(
         principal_id,
         parent_principal_id: None,
         workspace_id: Some(workspace_id),
-        token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken),
+        token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
         scopes: permissions.iter().map(|value| (*value).to_owned()).collect(),
         grants: permissions
             .iter()

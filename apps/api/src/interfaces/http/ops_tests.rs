@@ -185,6 +185,77 @@ fn graph_surface(overrides: impl FnOnce(&mut GraphSurface)) -> GraphSurface {
     graph
 }
 
+#[test]
+fn dashboard_graph_preserves_generation_and_distinguishes_snapshot_from_read_time() {
+    use crate::{
+        domains::knowledge::KnowledgeLibrarySummary,
+        infra::knowledge_rows::KnowledgeLibraryGenerationRow,
+        services::knowledge::service::map_library_generation_row,
+    };
+
+    let library_id = Uuid::now_v7();
+    let generation_at = chrono::DateTime::UNIX_EPOCH;
+    let published_at = generation_at + chrono::Duration::minutes(1);
+    let mut summary = KnowledgeLibrarySummary {
+        library_id,
+        document_counts_by_status: Default::default(),
+        graph_status: GraphStatus::Empty,
+        graph_updated_at: None,
+        node_count: 0,
+        edge_count: 0,
+        relation_count: 0,
+        graph_ready_document_count: 0,
+        graph_sparse_document_count: 0,
+        typed_fact_document_count: 0,
+        updated_at: published_at + chrono::Duration::minutes(1),
+        latest_generation: None,
+    };
+    let empty = super::map_graph_surface(summary.clone(), None);
+    assert_eq!(empty.updated_at, None);
+    assert_eq!(empty.readiness_summary.expect("coverage").latest_generation, None);
+
+    for (number, state, expected) in
+        [(0, "degraded", Some("degraded")), (7, "ready", None), (8, "degraded", Some("degraded"))]
+    {
+        let id = Uuid::now_v7();
+        let generation = map_library_generation_row(KnowledgeLibraryGenerationRow {
+            generation_id: id,
+            workspace_id: Uuid::now_v7(),
+            library_id,
+            active_text_generation: 7,
+            active_vector_generation: if state == "ready" { number } else { 0 },
+            active_graph_generation: number,
+            degraded_state: state.into(),
+            updated_at: generation_at,
+        });
+        let public = json!(generation);
+        assert!(public.get("active_graph_generation").is_none());
+        assert!(public.get("degraded_state").is_none());
+        summary.latest_generation = Some(generation);
+        if number > 0 {
+            summary.graph_status = GraphStatus::Ready;
+            summary.graph_updated_at = Some(published_at);
+            summary.node_count = 4;
+            summary.edge_count = 3;
+            summary.relation_count = 2;
+        }
+        for _ in 0..2 {
+            summary.updated_at += chrono::Duration::minutes(1);
+            let graph = super::map_graph_surface(summary.clone(), None);
+            let counts = (graph.node_count, graph.edge_count, graph.relation_count);
+            assert_eq!(counts, if number > 0 { (4, 3, 2) } else { (0, 0, 0) });
+            assert_eq!(graph.updated_at, (number > 0).then_some(published_at));
+            let readiness = graph.readiness_summary.expect("coverage");
+            assert_eq!(readiness.updated_at, Some(summary.updated_at));
+            let latest = readiness.latest_generation.expect("generation");
+            assert_eq!(latest.generation_id, Some(id));
+            assert_eq!(latest.active_graph_generation, number);
+            assert_eq!(latest.degraded_state.as_deref(), expected);
+            assert_eq!(latest.updated_at, Some(generation_at));
+        }
+    }
+}
+
 fn recent_document(overrides: impl FnOnce(&mut DocumentSummary)) -> DocumentSummary {
     let mut document = DocumentSummary {
         id: Uuid::now_v7(),

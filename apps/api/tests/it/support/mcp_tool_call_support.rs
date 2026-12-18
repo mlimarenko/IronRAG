@@ -89,7 +89,8 @@ pub(crate) async fn configure_empty_graph_ingest_ai(
             panic_on: None,
         },
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 pub(crate) struct InitializedMcpSession {

@@ -1,6 +1,21 @@
 use super::test_support::*;
 use super::*;
 
+fn ordered_unit(index: i32, text: &str) -> RuntimeMatchedChunk {
+    RuntimeMatchedChunk {
+        score_kind: RuntimeChunkScoreKind::OrderedSourceSlice,
+        ..source_unit(index, text)
+    }
+}
+
+#[test]
+fn ranked_record_prefix_is_not_an_ordered_read() {
+    let ir = source_slice_ir(1);
+    let hits = [source_unit(1, "[unit_ordinal=1] fields: queue_mode=fast")];
+    assert!(build_ordered_source_slice_answer(&ir, &hits, &hits).is_none());
+    assert!(render_ordered_source_slice_unit_section(&ir, &hits).is_none());
+}
+
 #[test]
 fn ordered_source_slice_answer_yields_mixed_release_shape_to_synthesis() {
     let mut query_ir = source_slice_ir(3);
@@ -48,38 +63,34 @@ fn ordered_source_slice_answer_yields_release_shaped_upgrade_guides_to_synthesis
 }
 
 #[test]
-fn ordered_source_slice_answer_dedupes_normalized_bodies_and_keeps_fullest_label() {
-    let document_id = Uuid::now_v7();
-    let revision_id = Uuid::now_v7();
-    let mut short_label = source_unit(
+fn ordered_source_slice_keeps_equal_bodies_at_different_positions_and_times() {
+    let first = ordered_unit(
         1,
         "[unit_id=record-a occurred_at=2026-02-01T00:00:00Z] Repeated neutral payload",
     );
-    short_label.document_id = document_id;
-    short_label.revision_id = revision_id;
-    short_label.document_label = "Brief record".to_string();
-    let mut full_label = source_unit(
+    let mut second = ordered_unit(
         2,
-        "[unit_id=record-b occurred_at=2026-02-02T00:00:00Z]   repeated   NEUTRAL payload ",
+        "[unit_id=record-b occurred_at=2026-02-02T00:00:00Z] Repeated neutral payload",
     );
-    full_label.document_id = document_id;
-    full_label.revision_id = revision_id;
-    full_label.document_label = "Full descriptive record label".to_string();
-
-    let source_units = vec![short_label, full_label];
-    let answer =
-        build_ordered_source_slice_answer(&source_slice_ir(2), &source_units, &source_units)
-            .expect("deduplicated record answer");
-
-    assert_eq!(answer.unit_count, 1);
-    assert_eq!(answer.answer.to_lowercase().matches("repeated neutral payload").count(), 1);
-    assert!(answer.answer.contains("Full descriptive record label"), "{}", answer.answer);
-    assert!(!answer.answer.contains("Brief record"), "{}", answer.answer);
+    second.document_id = first.document_id;
+    second.revision_id = first.revision_id;
+    let mut units = [first, second];
+    let ir = source_slice_ir(2);
+    let answer = build_ordered_source_slice_answer(&ir, &units, &units).unwrap();
+    assert_eq!(answer.unit_count, 2);
+    assert_eq!(answer.answer.matches("Repeated neutral payload").count(), 2);
+    assert!(answer.answer.contains("2026-02-01T00:00:00Z"));
+    assert!(answer.answer.contains("2026-02-02T00:00:00Z"));
+    units[1].chunk_index = units[0].chunk_index;
+    assert!(build_ordered_source_slice_answer(&ir, &units, &units).is_none());
+    units[1].chunk_index = 2;
+    units[1].chunk_id = units[0].chunk_id;
+    assert!(build_ordered_source_slice_answer(&ir, &units, &units).is_none());
 }
 
 #[test]
 fn ordered_source_slice_answer_hides_internal_table_summary_fields() {
-    let summary = source_unit(
+    let summary = ordered_unit(
         1,
         "[unit_id=record-1 occurred_at=2026-02-01T00:00:00Z] Table Summary | Sheet: inventory | Table: status | Column: State | Value Kind: categorical | Value Shape: label | Aggregation Priority: 2 | Row Count: 4 | Non-empty Count: 4 | Distinct Count: 2 | Most Frequent Count: 3 | Most Frequent Tie Count: 1 | Most Frequent Values: active",
     );
@@ -104,13 +115,13 @@ fn ordered_source_slice_answer_hides_internal_table_summary_fields() {
 fn ordered_source_slice_answer_keeps_valid_record_inventory() {
     let document_id = Uuid::now_v7();
     let revision_id = Uuid::now_v7();
-    let mut later = source_unit(
+    let mut later = ordered_unit(
         2,
         "[unit_ordinal=2 occurred_at=2026-02-02T00:00:00Z actor_label=Recorder] later record",
     );
     later.document_id = document_id;
     later.revision_id = revision_id;
-    let mut earlier = source_unit(
+    let mut earlier = ordered_unit(
         1,
         "[unit_ordinal=1 occurred_at=2026-02-01T00:00:00Z actor_label=Recorder] earlier record",
     );
@@ -188,12 +199,12 @@ fn ordered_source_slice_answer_rejects_context_only_record_units() {
 fn ordered_source_slice_answer_keeps_top_ranked_record_container() {
     let record_document_id = Uuid::now_v7();
     let record_revision_id = Uuid::now_v7();
-    let mut first = source_unit(1, "[unit_id=row-1] first inventory row");
+    let mut first = ordered_unit(1, "[unit_id=row-1] first inventory row");
     first.document_id = record_document_id;
     first.revision_id = record_revision_id;
     first.document_label = "Ranked inventory".to_string();
     first.score = Some(100.0);
-    let mut second = source_unit(2, "[unit_id=row-2] second inventory row");
+    let mut second = ordered_unit(2, "[unit_id=row-2] second inventory row");
     second.document_id = record_document_id;
     second.revision_id = record_revision_id;
     second.document_label = "Ranked inventory".to_string();
@@ -218,18 +229,20 @@ fn ordered_source_slice_answer_keeps_top_ranked_record_container() {
 fn ordered_source_units_answer_lists_every_unit_once() {
     let document_id = Uuid::now_v7();
     let revision_id = Uuid::now_v7();
-    let mut second = source_unit(
+    let mut second = ordered_unit(
         2,
         "[unit_id=b occurred_at=2026-01-02T00:00:00+00:00 actor_label=Assistant] second",
     );
     second.document_id = document_id;
     second.revision_id = revision_id;
     let mut first =
-        source_unit(1, "[unit_id=a occurred_at=2026-01-01T00:00:00+00:00 actor_label=User] first");
+        ordered_unit(1, "[unit_id=a occurred_at=2026-01-01T00:00:00+00:00 actor_label=User] first");
     first.document_id = document_id;
     first.revision_id = revision_id;
-    let answer = build_ordered_source_units_answer(&source_slice_ir(2), &[second, first])
-        .expect("source slice answer");
+    let units = [second, first];
+    let answer = build_ordered_source_slice_answer(&source_slice_ir(2), &units, &units)
+        .expect("source slice answer")
+        .answer;
 
     assert!(answer.starts_with("`records.jsonl` - 2/2"));
     assert!(answer.find("first").unwrap() < answer.find("second").unwrap());
@@ -239,8 +252,10 @@ fn ordered_source_units_answer_lists_every_unit_once() {
 
 #[test]
 fn ordered_source_units_answer_reports_partial_count() {
-    let answer = build_ordered_source_units_answer(&source_slice_ir(3), &[source_unit(1, "body")])
-        .expect("source slice answer");
+    let units = [ordered_unit(4, "[unit_ordinal=1] body")];
+    let answer = build_ordered_source_slice_answer(&source_slice_ir(3), &units, &units)
+        .expect("source slice answer")
+        .answer;
 
     assert!(answer.starts_with("`records.jsonl` - 1/3"));
     assert!(answer.contains("`ordinal=1`"));
@@ -249,7 +264,7 @@ fn ordered_source_units_answer_reports_partial_count() {
 #[test]
 fn ordered_source_slice_unit_section_prefers_source_units_over_fallback_chunks() {
     let fallback = evidence_chunk(1, Some("paragraph"), "fallback paragraph");
-    let selected = source_unit(7, "[unit_id=u-7] selected record");
+    let selected = ordered_unit(7, "[unit_id=u-7] selected record");
 
     let section =
         render_ordered_source_slice_unit_section(&source_slice_ir(1), &[fallback, selected])

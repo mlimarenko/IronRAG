@@ -154,6 +154,7 @@ pub(crate) fn prune_non_topical_document_tail(
     bundle: &mut RetrievalBundle,
     question: &str,
     query_ir: Option<&QueryIR>,
+    documents: &HashMap<Uuid, crate::infra::knowledge_rows::KnowledgeDocumentRow>,
     skip_prune: bool,
 ) -> TopicalPruneDiagnostics {
     if skip_prune {
@@ -164,6 +165,10 @@ pub(crate) fn prune_non_topical_document_tail(
         return TopicalPruneDiagnostics::default();
     }
 
+    use super::super::source_context::EvidenceLookup;
+    let lookup = query_ir
+        .and_then(EvidenceLookup::from_ir)
+        .filter(|key| !matches!(key, EvidenceLookup::Subject { .. }));
     let before = bundle.chunks.len();
     let retained = bundle
         .chunks
@@ -172,10 +177,12 @@ pub(crate) fn prune_non_topical_document_tail(
             let title_tokens = significant_tokens(&chunk.document_label);
             near_token_overlap_count(&topical_tokens, &title_tokens) > 0
                 || is_additive_evidence_chunk(chunk)
+                || lookup.as_ref().is_some_and(|key| key.matches_passage(chunk, documents))
                 || query_ir.is_some_and(|ir| {
-                    super::retrieve::chunk_is_versioned_update_instruction_title_anchor(
-                        question, ir, chunk,
-                    )
+                    super::super::table_row_identity::matches_row_identifier(ir, chunk)
+                        || super::retrieve::chunk_is_versioned_update_instruction_title_anchor(
+                            question, ir, chunk,
+                        )
                 })
         })
         .cloned()

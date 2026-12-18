@@ -21,7 +21,6 @@ use super::{
     current_question_segment, has_question_intent, label_terms, select_document_balanced_chunks,
     structured_current_question_segment, technical_literal_candidate_limit,
 };
-use crate::services::query::execution::SelectedGraphContextLine;
 use crate::services::query::execution::source_context::SOURCE_UNIT_CHUNK_KIND;
 
 pub(super) fn broad_procedure_preflight_requires_synthesis(
@@ -219,12 +218,6 @@ fn scoped_setup_literal_inventory_requires_synthesis(question: &str, query_ir: &
             || !query_ir.conversation_refs.is_empty())
 }
 
-pub(in super::super) fn build_preflight_graph_evidence_context_lines(
-    graph_evidence_context_lines: &[SelectedGraphContextLine],
-) -> Vec<String> {
-    graph_evidence_context_lines.iter().map(|line| line.rendered().to_string()).collect()
-}
-
 #[cfg(test)]
 pub(in super::super) fn build_preflight_answer_chunks(
     question: &str,
@@ -256,7 +249,6 @@ pub(in super::super) struct TechnicalLiteralSelection<'a> {
     pub(in super::super) top_k: usize,
     pub(in super::super) literal_focus_keywords: &'a [String],
     pub(in super::super) preferred_document_ids: &'a [Uuid],
-    pub(in super::super) pagination_requested: bool,
 }
 
 pub(in super::super) fn select_technical_literal_chunks(
@@ -270,7 +262,6 @@ pub(in super::super) fn select_technical_literal_chunks(
         top_k,
         literal_focus_keywords,
         preferred_document_ids,
-        pagination_requested,
     } = input;
     let setup_literal_context = query_ir_requests_setup_literal_context(query_ir);
     let max_total_chunks = if setup_literal_context {
@@ -327,9 +318,9 @@ pub(in super::super) fn select_technical_literal_chunks(
         ir: Some(query_ir),
         chunks: candidate_chunks,
         keywords: literal_focus_keywords,
-        pagination_requested,
         max_total_chunks,
-        max_chunks_per_document,
+        max_chunks_per_group: max_chunks_per_document,
+        group_by_revision: false,
     })
     .into_iter()
     .cloned()
@@ -435,7 +426,7 @@ fn structured_inventory_preflight_overlap_score(
     chunk: &RuntimeMatchedChunk,
     focus_terms: &HashSet<String>,
 ) -> usize {
-    label_terms(&format!("{}\n{}\n{}", chunk.document_label, chunk.excerpt, chunk.source_text), 2)
+    label_terms(&format!("{}\n{}", chunk.document_label, chunk.source_text), 2)
         .into_iter()
         .filter(|term| focus_terms.contains(term))
         .count()
@@ -469,8 +460,7 @@ fn query_ir_low_confidence_structural_descriptive_setup(query_ir: &QueryIR) -> b
 }
 
 fn low_confidence_context_chunk_requests_setup_bridge(chunk: &RuntimeMatchedChunk) -> bool {
-    let text = format!("{}\n{}", chunk.excerpt, chunk.source_text);
-    let setup_score = setup_literal_chunk_score(&text);
+    let setup_score = setup_literal_chunk_score(&chunk.source_text);
     setup_score.anchor_score > 0
         || (setup_score.total_score >= 3
             && chunk.score_kind == RuntimeChunkScoreKind::SourceContext)

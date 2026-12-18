@@ -258,7 +258,7 @@ pub(crate) async fn load_graph_evidence_chunks_for_bundle(
     plan_keywords: &[String],
 ) -> anyhow::Result<RuntimeGraphEvidenceRetrieval> {
     let GraphEvidenceScope { state, library_id, question, plan, query_ir, graph_index, .. } = scope;
-    let ranked_evidence = timed_stage(
+    let mut ranked_evidence = timed_stage(
         "retrieve.graph_evidence_rank",
         load_ranked_graph_evidence_rows_for_query(
             scope,
@@ -268,6 +268,17 @@ pub(crate) async fn load_graph_evidence_chunks_for_bundle(
     )
     .await
     .context("failed to load ranked graph evidence rows for chunk hydration")?;
+    ranked_evidence.rows.retain(|row| {
+        row.document_id.zip(row.revision_id).is_some_and(|(document_id, revision_id)| {
+            document_index.get(&document_id).is_some_and(|document| {
+                document.library_id == library_id
+                    && super::super::chunk_support::document_has_exact_readable_revision(
+                        document,
+                        revision_id,
+                    )
+            })
+        })
+    });
     let query_ir_focus_queries = query_ir.map(query_ir_lexical_focus_queries).unwrap_or_default();
     let text_queries =
         build_graph_evidence_text_queries(question, plan, &query_ir_focus_queries, query_ir);
@@ -293,6 +304,13 @@ pub(crate) async fn load_graph_evidence_chunks_for_bundle(
         &ranked_evidence.target_source_document_ids,
         &ranked_evidence.rows,
     );
+    if !scope.promote_graph_evidence {
+        return Ok(graph_evidence_without_hydratable_chunks(
+            &ranked_evidence,
+            context_lines,
+            source_document_ids,
+        ));
+    }
     // Graph annotations stay in `context_lines` as labeled claim context.
     // Hydrated chunks keep their canonical source text so the generator and
     // verifier share the same source truth for the selected chunk identity.

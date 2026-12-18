@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -269,15 +268,6 @@ pub const fn derive_terminal_run_state(counts: &WebRunCounts) -> WebRunState {
         WebRunState::Canceled
     } else {
         WebRunState::Completed
-    }
-}
-
-/// Returns the current timestamp only when the run state is terminal.
-#[must_use]
-pub fn now_if_terminal(run_state: &str) -> Option<DateTime<Utc>> {
-    match run_state {
-        "completed" | "completed_partial" | "failed" | "canceled" => Some(Utc::now()),
-        _ => None,
     }
 }
 

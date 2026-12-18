@@ -1,11 +1,12 @@
+use super::super::document_target::explicit_literal_document_target_ids;
 use super::answer_construction::{
     query_ir_low_confidence_unfocused_descriptive_setup, query_ir_requests_setup_literal_context,
 };
 use super::{
-    AuthoritativeAnswerEvidence, HashMap, HashSet, QueryAct, QueryIR, QueryIntentProfile,
-    QueryTargetKind, QuestionIntent, RuntimeMatchedChunk, Uuid, classify_query_ir_intents,
-    current_question_segment, document_local_focus_keywords, has_question_intent,
-    literal_text_is_identifier_shaped, merge_chunks, query_ir_has_focused_document_answer_intent,
+    AuthoritativeAnswerEvidence, HashSet, QueryAct, QueryIR, QueryIntentProfile, QueryTargetKind,
+    QuestionIntent, RuntimeMatchedChunk, Uuid, classify_query_ir_intents, current_question_segment,
+    document_local_focus_keywords, has_question_intent, literal_text_is_identifier_shaped,
+    merge_chunks, query_ir_has_focused_document_answer_intent,
     query_ir_targets_graph_entities_or_relationships, question_requests_multi_document_scope,
     score_value, technical_chunk_selection_score, technical_keyword_weight,
     technical_literal_focus_keywords,
@@ -44,12 +45,35 @@ pub(in super::super) fn query_ir_requests_broad_procedure_variant_coverage(
         && chunks.iter().map(|chunk| chunk.document_id).collect::<HashSet<_>>().len() >= 2
 }
 
+#[cfg(test)]
 pub(in super::super) fn preflight_exact_literal_document_scope(
     question: &str,
     query_ir: &QueryIR,
     intent_profile: &QueryIntentProfile,
     technical_literal_chunks: &[RuntimeMatchedChunk],
 ) -> Option<HashSet<Uuid>> {
+    preflight_document_scope(
+        question,
+        query_ir,
+        intent_profile,
+        technical_literal_chunks,
+        technical_literal_chunks
+            .iter()
+            .map(|chunk| (chunk.document_id, chunk.document_label.as_str())),
+    )
+}
+
+pub(super) fn preflight_document_scope<'a>(
+    question: &str,
+    query_ir: &QueryIR,
+    intent_profile: &QueryIntentProfile,
+    technical_literal_chunks: &[RuntimeMatchedChunk],
+    document_values: impl IntoIterator<Item = (Uuid, &'a str)>,
+) -> Option<HashSet<Uuid>> {
+    let targets = explicit_literal_document_target_ids(query_ir, document_values);
+    if !targets.is_empty() {
+        return (targets.len() == 1).then(|| targets.into_iter().collect());
+    }
     if query_ir_requests_broad_procedure_variant_coverage(query_ir, technical_literal_chunks) {
         return None;
     }
@@ -265,15 +289,8 @@ pub(in super::super) fn select_preflight_literal_document_id(
     let question_keywords = technical_literal_focus_keywords(question, Some(query_ir));
     let focus_label_keywords = preflight_document_focus_label_keywords(query_ir);
     let target_label_keywords = preflight_target_label_keywords(query_ir);
-    let pagination_requested = false;
-    let mut ordered_document_ids = Vec::<Uuid>::new();
-    let mut per_document_chunks = HashMap::<Uuid, Vec<&RuntimeMatchedChunk>>::new();
-    for chunk in chunks {
-        if !per_document_chunks.contains_key(&chunk.document_id) {
-            ordered_document_ids.push(chunk.document_id);
-        }
-        per_document_chunks.entry(chunk.document_id).or_default().push(chunk);
-    }
+    let (ordered_document_ids, per_document_chunks) =
+        super::super::technical_literal_focus::chunks_by_document(chunks);
 
     let mut candidates = ordered_document_ids
         .iter()
@@ -304,11 +321,8 @@ pub(in super::super) fn select_preflight_literal_document_id(
                 document_chunks.iter().fold(
                     (isize::MIN, 0isize, 0.0f32),
                     |(best_chunk_signal, chunk_signal_sum, retrieval_score_sum), chunk| {
-                        let chunk_signal = technical_chunk_selection_score(
-                            &format!("{} {}", chunk.excerpt, chunk.source_text),
-                            &local_keywords,
-                            pagination_requested,
-                        );
+                        let chunk_signal =
+                            technical_chunk_selection_score(&chunk.source_text, &local_keywords);
                         (
                             best_chunk_signal.max(chunk_signal),
                             chunk_signal_sum + chunk_signal,

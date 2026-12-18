@@ -351,8 +351,10 @@ pub struct QueryChunkReference {
     /// chunk no longer exists or the detail predates this field.
     #[serde(default)]
     pub revision_id: Option<Uuid>,
-    pub rank: i32,
-    pub score: f64,
+    /// Ranking position, absent when the chunk was cited without retrieval.
+    pub rank: Option<i32>,
+    /// Retrieval score, absent when the chunk was cited without retrieval.
+    pub score: Option<f64>,
     /// Document the chunk was read from, so a reader can open the source.
     /// Absent when the chunk no longer exists — a document deleted after the
     /// answer was written still leaves its reference behind.
@@ -364,6 +366,8 @@ pub struct QueryChunkReference {
     /// Opening of the chunk's own text. Without it the reference is a rank and
     /// an opaque score, which is what the sources panel used to show.
     pub excerpt: Option<String>,
+    /// Location for opening the cited source, when resolvable.
+    pub source_access: Option<ContentSourceAccess>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

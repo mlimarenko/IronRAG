@@ -15,10 +15,9 @@ pub use contracts::{
     AdmitDocumentCommand, AdmitMutationCommand, AppendInlineMutationCommand,
     ContentMutationAdmission, ContentService, CreateDocumentAdmission, CreateDocumentCommand,
     CreateMutationItemCommand, CreateRevisionCommand, MaterializeRevisionGraphCandidatesCommand,
-    MaterializeWebCaptureCommand, MaterializedWebCapture, PreparedRevisionPersistenceSummary,
-    PromoteHeadCommand, ReconcileFailedIngestMutationCommand, ReplaceInlineMutationCommand,
-    ReprocessRevisionSource, RevisionGraphCandidateMaterialization, UpdateMutationCommand,
-    UpdateMutationItemCommand, UploadInlineDocumentCommand,
+    PreparedRevisionPersistenceSummary, PromoteHeadCommand, ReconcileFailedIngestMutationCommand,
+    ReplaceInlineMutationCommand, ReprocessRevisionSource, RevisionGraphCandidateMaterialization,
+    UpdateMutationCommand, UpdateMutationItemCommand, UploadInlineDocumentCommand,
 };
 pub use document::{
     ContentDocumentListEntry, ContentDocumentListPageResult, DocumentListCursorValue,
@@ -37,9 +36,9 @@ use chunking::PendingChunkInsert;
 use internal::{InlineMutationContext, PrefetchedDocumentSummaryData};
 use mappers::{
     map_document_pipeline_job, map_document_row, map_knowledge_document_row,
-    map_knowledge_revision_readiness, map_knowledge_revision_row, map_mutation_item_row,
-    map_mutation_row, map_revision_row, map_structured_revision_data, map_structured_revision_row,
-    map_web_page_provenance_row, segment_excerpt,
+    map_knowledge_revision_readiness, map_mutation_item_row, map_mutation_row, map_revision_row,
+    map_structured_revision_data, map_structured_revision_row, map_web_page_provenance_row,
+    segment_excerpt,
 };
 use source_bytes::{
     AppendableDocumentSource, infer_inline_mime_type, is_appendable_text_mime,

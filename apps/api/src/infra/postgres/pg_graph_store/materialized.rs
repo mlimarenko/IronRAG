@@ -442,7 +442,8 @@ impl PgGraphStore {
 
     pub(super) async fn list_evidence_by_revision_impl(
         &self,
-        revision_id: Uuid,
+        scope: RevisionEvidenceScope,
+        limit: Option<usize>,
     ) -> anyhow::Result<Vec<KnowledgeEvidenceRow>> {
         let rows = sqlx::query_scalar::<_, serde_json::Value>(
             "select to_jsonb(row) from (
@@ -452,9 +453,10 @@ impl PgGraphStore {
                     evidence_state, freshness_generation, created_at, updated_at
                 from knowledge_evidence
                 where revision_id = $1
+                  and document_id = $2 and library_id = $3 and workspace_id = $4
                 union all
                 select evidence.id as evidence_id,
-                    library.workspace_id, evidence.library_id, evidence.document_id,
+                    $4::uuid as workspace_id, evidence.library_id, evidence.document_id,
                     evidence.revision_id, evidence.chunk_id, null::uuid as block_id,
                     null::uuid as fact_id, null::integer as span_start, null::integer as span_end,
                     evidence.evidence_text as quote_text, '{}'::jsonb as literal_spans_json,
@@ -463,14 +465,19 @@ impl PgGraphStore {
                     0::bigint as freshness_generation, evidence.created_at,
                     evidence.created_at as updated_at
                 from runtime_graph_evidence evidence
-                join catalog_library library on library.id = evidence.library_id
                 where evidence.revision_id = $1
-                  and evidence.document_id is not null
-                  and evidence.revision_id is not null
+                  and evidence.document_id = $2 and evidence.library_id = $3
+                  and exists (select 1 from catalog_library where id = $3 and workspace_id = $4)
+                order by created_at, evidence_id
+                limit $5
             ) row
-            order by created_at asc, evidence_id asc",
+            order by created_at, evidence_id",
         )
-        .bind(revision_id)
+        .bind(scope.revision_id)
+        .bind(scope.document_id)
+        .bind(scope.library_id)
+        .bind(scope.workspace_id)
+        .bind(limit.map(i64::try_from).transpose()?)
         .fetch_all(&self.pool)
         .await
         .context("failed to list knowledge evidence by revision")?;

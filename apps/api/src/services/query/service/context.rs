@@ -63,6 +63,7 @@ pub(crate) struct AssembleContextBundleRequest<'a> {
     pub(crate) bundle_id: Uuid,
     pub(crate) query_text: &'a str,
     pub(crate) query_ir: &'a crate::domains::query_ir::QueryIR,
+    pub(crate) explicit_document_scope: Option<Uuid>,
     pub(crate) requested_mode: RuntimeQueryMode,
     pub(crate) top_k: usize,
     pub(crate) include_debug: bool,
@@ -464,6 +465,7 @@ pub(crate) async fn assemble_context_bundle(
         bundle_id,
         query_text,
         query_ir,
+        explicit_document_scope,
         requested_mode,
         top_k,
         include_debug,
@@ -480,7 +482,7 @@ pub(crate) async fn assemble_context_bundle(
     // answer evidence has already been selected by `prepare_answer_query`,
     // so this stage must not issue a second provider embedding request on
     // the user-visible critical path.
-    let lexical_search = state
+    let mut lexical_search = state
         .application_services
         .search
         .search_query_evidence(
@@ -492,6 +494,9 @@ pub(crate) async fn assemble_context_bundle(
         )
         .await
         .context("failed primary lexical evidence search while assembling query context bundle")?;
+    if let Some(scope) = explicit_document_scope {
+        lexical_search.technical_fact_hits.retain(|hit| hit.document_id == scope);
+    }
     let lexical_entity_hits = lexical_search.entity_hits;
     let lexical_relation_hits = lexical_search.relation_hits;
     let lexical_fact_hits = lexical_search.technical_fact_hits;
@@ -551,11 +556,17 @@ pub(crate) async fn assemble_context_bundle(
         &mut evidence_refs,
     );
 
-    let evidence_rows = state
+    let mut evidence_rows = state
         .graph_store
         .list_evidence_by_ids(&top_ranked_ids(&evidence_refs, candidate_limit * 4))
         .await
         .context("failed to load evidence rows while assembling query context bundle")?;
+    if let Some(scope) = explicit_document_scope {
+        evidence_rows.retain(|row| row.document_id == scope);
+        let scoped_evidence_ids =
+            evidence_rows.iter().map(|row| row.evidence_id).collect::<HashSet<_>>();
+        evidence_refs.retain(|evidence_id, _| scoped_evidence_ids.contains(evidence_id));
+    }
     for evidence in &evidence_rows {
         if let Some(fact_id) = evidence.fact_id {
             merge_ranked_reference(
@@ -681,6 +692,11 @@ pub(crate) async fn assemble_context_bundle(
         &mut fact_refs,
     );
     merge_technical_fact_rows(&mut fact_rows, &chunk_supported_fact_rows);
+    if let Some(scope) = explicit_document_scope {
+        fact_rows.retain(|row| row.document_id == scope);
+        let admitted = fact_rows.iter().map(|row| row.fact_id).collect::<HashSet<_>>();
+        fact_refs.retain(|id, _| admitted.contains(id));
+    }
     let selected_fact_ids = select_diversified_fact_ids(&fact_refs, &fact_rows, top_k.max(6));
     let block_rank_refs = derive_block_rank_refs(
         &KnowledgeContextBundleReferenceSetRow {

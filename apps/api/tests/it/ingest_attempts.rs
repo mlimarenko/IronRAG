@@ -1,9 +1,9 @@
-use crate::web_ingest_support;
+use crate::{temp_postgres_database::TempPostgresDatabase, web_ingest_support};
 
 #[cfg(feature = "test-support")]
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 use ironrag_backend::{
@@ -29,59 +29,9 @@ use ironrag_backend::{
 #[cfg(feature = "test-support")]
 use ironrag_backend::services::ingest::web::CreateWebIngestRunCommand;
 
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base_database_url: &str) -> Result<Self> {
-        let admin_url = replace_database_name(base_database_url, "postgres")?;
-        let database_name = format!("ingest_attempts_{}", Uuid::now_v7().simple());
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .context("failed to connect admin postgres for ingest_attempts test")?;
-
-        terminate_database_connections(&admin_pool, &database_name).await?;
-        sqlx::query(AssertSqlSafe(format!("drop database if exists \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop stale test database {database_name}"))?;
-        sqlx::query(AssertSqlSafe(format!("create database \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to create test database {database_name}"))?;
-        admin_pool.close().await;
-
-        Ok(Self {
-            name: database_name.clone(),
-            admin_url,
-            database_url: replace_database_name(base_database_url, &database_name)?,
-        })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .context("failed to reconnect admin postgres for ingest_attempts cleanup")?;
-        terminate_database_connections(&admin_pool, &self.name).await?;
-        sqlx::query(AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop test database {}", self.name))?;
-        admin_pool.close().await;
-        Ok(())
-    }
-}
-
 struct IngestAttemptsFixture {
     state: AppState,
-    temp_database: TempDatabase,
+    temp_database: TempPostgresDatabase,
     // Held for the fixture's lifetime: dropping it removes captured snapshots.
     _content_storage_root: tempfile::TempDir,
     workspace_id: Uuid,
@@ -95,7 +45,8 @@ impl IngestAttemptsFixture {
     async fn create() -> Result<Self> {
         let mut settings =
             Settings::from_env().context("failed to load settings for ingest_attempts test")?;
-        let temp_database = TempDatabase::create(&settings.database_url).await?;
+        let temp_database =
+            TempPostgresDatabase::create(&settings.database_url, "ingest_attempts").await?;
         settings.database_url = temp_database.database_url.clone();
         // The web-ingest test in this suite materializes a page, and that
         // persists a snapshot. The production default root is not writable
@@ -269,35 +220,6 @@ impl IngestAttemptsFixture {
         self.state.persistence.postgres.close().await;
         self.temp_database.drop().await
     }
-}
-
-fn replace_database_name(database_url: &str, new_database: &str) -> Result<String> {
-    let (without_query, query_suffix) = database_url
-        .split_once('?')
-        .map_or((database_url, None), |(prefix, suffix)| (prefix, Some(suffix)));
-    let slash_index = without_query
-        .rfind('/')
-        .with_context(|| format!("database url is missing database name: {database_url}"))?;
-    let mut rebuilt = format!("{}{new_database}", &without_query[..=slash_index]);
-    if let Some(query) = query_suffix {
-        rebuilt.push('?');
-        rebuilt.push_str(query);
-    }
-    Ok(rebuilt)
-}
-
-async fn terminate_database_connections(postgres: &PgPool, database_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid)
-         from pg_stat_activity
-         where datname = $1
-           and pid <> pg_backend_pid()",
-    )
-    .bind(database_name)
-    .execute(postgres)
-    .await
-    .with_context(|| format!("failed to terminate connections for {database_name}"))?;
-    Ok(())
 }
 
 #[tokio::test]
@@ -709,6 +631,25 @@ async fn authoritative_web_ingest_jobs_queue_page_materialization_only_after_dis
         assert_eq!(refreshed_run.run_state, "processing");
         assert!(refreshed_run.counts.queued > 0);
 
+        let state = &fixture.state;
+        let ingest = &state.application_services.ingest;
+        let discovery = discovery_jobs[0];
+        let operation = discovery.async_operation_id.context("missing run operation")?;
+        let run_status = || {
+            sqlx::query_scalar::<_, String>(
+                "select status::text from ops_async_operation where id=$1 and subject_id=$2",
+            )
+            .bind(operation)
+            .bind(run.run_id)
+            .fetch_one(&state.persistence.postgres)
+        };
+        ingest.pause_job(state, discovery.id).await?;
+        assert_eq!(run_status().await?, "processing");
+        ingest.resume_job(state, discovery.id).await?;
+        assert_eq!(run_status().await?, "processing");
+        ingest.retry_job(state, discovery.id, None).await?;
+        assert_eq!(run_status().await?, "processing");
+
         Ok(())
     })
     .await;
@@ -953,6 +894,63 @@ async fn poison_job_behind_terminal_operation_is_retired_and_unblocks_its_librar
             .await
             .context("failed to admit the poison ingest job")?;
 
+        let pool = &fixture.state.persistence.postgres;
+        sqlx::query("update ops_async_operation set status='processing' where id=$1")
+            .bind(poison_operation.id)
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "alter table ops_async_operation add constraint refuse_reset
+             check (status <> 'accepted') not valid",
+        )
+        .execute(pool)
+        .await?;
+        assert!(ingest.pause_job(&fixture.state, poison_job.id).await.is_err());
+        assert_eq!(ingest.get_job(&fixture.state, poison_job.id).await?.queue_state, "queued");
+        sqlx::query("alter table ops_async_operation drop constraint refuse_reset")
+            .execute(pool)
+            .await?;
+        ingest.pause_job(&fixture.state, poison_job.id).await?;
+        let accepted: bool = sqlx::query_scalar(
+            "select status='accepted' and completed_at is null and failure_code is null
+             from ops_async_operation where id=$1",
+        )
+        .bind(poison_operation.id)
+        .fetch_one(pool)
+        .await?;
+        assert!(accepted);
+        ingest.resume_job(&fixture.state, poison_job.id).await?;
+
+        // A terminal result can arrive before the last queue command finishes.
+        let failed_at = Utc::now();
+        fixture
+            .state
+            .application_services
+            .ops
+            .update_async_operation(
+                &fixture.state,
+                UpdateAsyncOperationCommand {
+                    operation_id: poison_operation.id,
+                    status: "failed".to_string(),
+                    completed_at: Some(failed_at),
+                    failure_code: Some("canonical_pipeline_failed".to_string()),
+                },
+            )
+            .await
+            .context("failed to terminalize the poison async operation")?;
+        ingest.pause_job(&fixture.state, poison_job.id).await?;
+        ingest.resume_job(&fixture.state, poison_job.id).await?;
+        ingest.retry_job(&fixture.state, poison_job.id, None).await?;
+        let intact: bool = sqlx::query_scalar(
+            "select status='failed' and completed_at=$2 and failure_code='canonical_pipeline_failed'
+             from ops_async_operation where id=$1",
+        )
+        .bind(poison_operation.id)
+        .bind(failed_at)
+        .fetch_one(pool)
+        .await?;
+        assert!(intact);
+
         // Admitted second so it sits behind the poison job in queue_rank.
         let healthy_job = ingest
             .admit_job(
@@ -974,24 +972,6 @@ async fn poison_job_behind_terminal_operation_is_retired_and_unblocks_its_librar
             )
             .await
             .context("failed to admit the healthy ingest job")?;
-
-        // The shape a reconciled-then-requeued mutation leaves behind: the
-        // operation is terminal while the job is still claimable.
-        fixture
-            .state
-            .application_services
-            .ops
-            .update_async_operation(
-                &fixture.state,
-                UpdateAsyncOperationCommand {
-                    operation_id: poison_operation.id,
-                    status: "failed".to_string(),
-                    completed_at: Some(Utc::now()),
-                    failure_code: Some("canonical_pipeline_failed".to_string()),
-                },
-            )
-            .await
-            .context("failed to terminalize the poison async operation")?;
 
         // One slot per library, exactly the condition that turned two bad rows
         // into a library-wide outage.

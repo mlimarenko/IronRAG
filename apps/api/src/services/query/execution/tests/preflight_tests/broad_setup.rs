@@ -57,6 +57,23 @@ fn broad_setup_query_ir() -> QueryIR {
 }
 
 #[test]
+fn setup_does_not_reload_the_whole_revision_for_an_event_window() {
+    let doc = Uuid::now_v7();
+    let scope = HashSet::from([doc]);
+    let mut ir = broad_setup_query_ir();
+    ir.temporal_constraints.push(crate::domains::query_ir::TemporalConstraint {
+        surface: "2026-03".into(),
+        start: Some("2026-03-01T00:00:00Z".into()),
+        end: None,
+    });
+    let select =
+        |ir: &QueryIR| setup_preflight_document_ids("Configure Sample", ir, &[], Some(&scope));
+    assert_eq!(select(&ir), [doc]);
+    ir.temporal_constraints[0].end = Some("2026-04-01T00:00:00Z".into());
+    assert!(select(&ir).is_empty());
+}
+
+#[test]
 fn broad_setup_preflight_keeps_multiple_document_variants_unscoped() {
     let primary_document_id = Uuid::now_v7();
     let secondary_document_id = Uuid::now_v7();
@@ -104,7 +121,6 @@ fn broad_setup_literal_selection_preserves_document_variants() {
         top_k: 8,
         literal_focus_keywords: &[],
         preferred_document_ids: &[],
-        pagination_requested: false,
     });
     let selected_document_ids =
         selected.iter().map(|chunk| chunk.document_id).collect::<HashSet<_>>();
@@ -233,40 +249,27 @@ fn primary_preflight_answer_prefers_missing_explicit_document_before_other_paths
 
 #[test]
 fn evidence_preflight_answer_reuses_single_endpoint_override_for_live_path() {
-    let document_id = Uuid::now_v7();
-    let chunks = vec![RuntimeMatchedChunk {
-        chunk_id: Uuid::now_v7(),
-        revision_id: Uuid::now_v7(),
-        chunk_index: 0,
-        chunk_kind: None,
-        document_id,
-        document_label: "checkout_runtime_contract.md".to_string(),
-        excerpt: "Send a GET request to /system/info to fetch the current checkout server info."
-            .to_string(),
-        score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-        score: Some(0.97),
-        source_text: repair_technical_layout_noise(
-            "http://demo.local:8080/checkout-api/rest/system/info\nGET\n/system/info",
-        ),
-    }];
+    let (evidence, mut chunk) = single_endpoint_fixture();
+    let answer_for = |chunk: &RuntimeMatchedChunk| {
+        build_evidence_preflight_answer(
+            "Which endpoint returns the current checkout server info?",
+            &query_ir_with_act_scope_literals_and_target_types(
+                QueryAct::RetrieveValue,
+                QueryScope::SingleDocument,
+                ["current info", "checkout server"],
+                ["endpoint"],
+            ),
+            &QueryIntentProfile { exact_literal_technical: true, ..QueryIntentProfile::default() },
+            None,
+            &evidence,
+            std::slice::from_ref(chunk),
+        )
+    };
 
-    let revision_id = Uuid::now_v7();
-    let answer = build_evidence_preflight_answer(
-        "Which endpoint returns the current checkout server info?",
-        &query_ir_with_act_scope_literals_and_target_types(
-            QueryAct::RetrieveValue,
-            QueryScope::SingleDocument,
-            ["current info", "checkout server"],
-            ["endpoint"],
-        ),
-        &QueryIntentProfile { exact_literal_technical: true, ..QueryIntentProfile::default() },
-        None,
-        &single_endpoint_answer_evidence(document_id, revision_id),
-        &chunks,
-    )
-    .expect("single endpoint preflight answer");
-
+    let answer = answer_for(&chunk).expect("single endpoint preflight answer");
     assert_eq!(answer.answer, "The endpoint is `GET /system/info`.");
+    chunk.revision_id = Uuid::now_v7();
+    assert!(answer_for(&chunk).is_none());
 }
 
 #[test]

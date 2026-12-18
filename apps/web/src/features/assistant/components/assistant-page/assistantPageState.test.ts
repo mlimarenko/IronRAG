@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { AssistantTurnExecutionResponse } from '@/shared/api/query'
-import type { AssistantMessage } from '@/shared/types'
-import type { AssistantEvidenceView } from '@/features/assistant/model/assistantAdapter'
+import type { AssistantMessage, EvidenceBundle } from '@/shared/types'
 
 import {
   advanceTurnElapsed,
@@ -120,7 +119,7 @@ describe('isInProgressAssistantTurn', () => {
   })
 })
 
-function evidenceMessage(evidence: Partial<AssistantEvidenceView> = {}): AssistantMessage {
+function evidenceMessage(evidence: Partial<EvidenceBundle> = {}): AssistantMessage {
   return {
     id: 'answer-1',
     role: 'assistant',
@@ -143,7 +142,7 @@ function evidenceMessage(evidence: Partial<AssistantEvidenceView> = {}): Assista
   }
 }
 
-function chunkRefs(count: number): AssistantEvidenceView['chunkRefs'] {
+function chunkRefs(count: number): EvidenceBundle['chunkRefs'] {
   return Array.from({ length: count }, (_, index) => ({
     chunkId: `chunk-${index + 1}`,
     executionId: 'execution-1',
@@ -151,6 +150,7 @@ function chunkRefs(count: number): AssistantEvidenceView['chunkRefs'] {
     score: 0.5,
     sectionPath: [],
     documentTitle: `Citation ${index + 1}`,
+    sourceAccess: null,
   }))
 }
 

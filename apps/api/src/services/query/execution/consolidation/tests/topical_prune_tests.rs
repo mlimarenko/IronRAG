@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn topical_prune_keeps_only_the_exact_identifier_outside_the_title_family() {
+    use crate::domains::query_ir::{LiteralKind, LiteralSpan};
+
+    let mut ir = QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.literal_constraints
+        .push(LiteralSpan { kind: LiteralKind::Identifier, text: "AX-02".into() });
+    let rev = Uuid::now_v7();
+    let mut row = sample_chunk(Uuid::now_v7(), rev, 1, "Limits", 0.01);
+    row.chunk_kind = Some("table_row".into());
+    row.source_text = "AX-02 | 125".into();
+    let mut other = row.clone();
+    other.chunk_id = Uuid::now_v7();
+    other.source_text = "AX-02-B | 250".into();
+    let mut bundle = RetrievalBundle {
+        entities: vec![],
+        relationships: vec![],
+        chunks: vec![
+            sample_chunk(Uuid::now_v7(), rev, 0, "Workflow Alpha", 0.9),
+            sample_chunk(Uuid::now_v7(), rev, 0, "Workflow Beta", 0.8),
+            other,
+            row.clone(),
+        ],
+    };
+    let diagnostics = prune_non_topical_document_tail(
+        &mut bundle,
+        "Workflow AX-02 limit",
+        Some(&ir),
+        &Default::default(),
+        false,
+    );
+    assert_eq!(diagnostics.removed_chunk_count, 1);
+    assert!(bundle.chunks.iter().any(|chunk| chunk.chunk_id == row.chunk_id));
+}
+
+#[test]
 fn topical_prune_keeps_title_family_and_drops_generic_tail() {
     let workflow_a = Uuid::now_v7();
     let workflow_b = Uuid::now_v7();
@@ -16,8 +51,13 @@ fn topical_prune_keeps_title_family_and_drops_generic_tail() {
         ],
     };
 
-    let diagnostics =
-        prune_non_topical_document_tail(&mut bundle, "how to configure workflow", None, false);
+    let diagnostics = prune_non_topical_document_tail(
+        &mut bundle,
+        "how to configure workflow",
+        None,
+        &Default::default(),
+        false,
+    );
 
     assert_eq!(diagnostics.removed_chunk_count, 1);
     assert_eq!(diagnostics.kept_chunk_count, 2);
@@ -42,8 +82,13 @@ fn topical_prune_preserves_additive_evidence_chunk_without_title_match() {
         ],
     };
 
-    let diagnostics =
-        prune_non_topical_document_tail(&mut bundle, "how to configure scanner", None, false);
+    let diagnostics = prune_non_topical_document_tail(
+        &mut bundle,
+        "how to configure scanner",
+        None,
+        &Default::default(),
+        false,
+    );
 
     assert_eq!(diagnostics.removed_chunk_count, 1);
     assert_eq!(diagnostics.kept_chunk_count, 3);
@@ -97,6 +142,7 @@ fn topical_prune_preserves_versioned_update_instruction_title_anchor() {
         &mut bundle,
         "how to configure workflow",
         Some(&query_ir),
+        &Default::default(),
         false,
     );
 
@@ -121,7 +167,13 @@ fn topical_prune_skips_latest_version_multi_document_queries() {
         ],
     };
 
-    let diagnostics = prune_non_topical_document_tail(&mut bundle, "latest releases", None, true);
+    let diagnostics = prune_non_topical_document_tail(
+        &mut bundle,
+        "latest releases",
+        None,
+        &Default::default(),
+        true,
+    );
 
     assert_eq!(diagnostics.removed_chunk_count, 0);
     assert_eq!(bundle.chunks.len(), 3);
@@ -141,7 +193,13 @@ fn topical_prune_ignores_library_wide_title_tokens() {
     let mut bundle =
         RetrievalBundle { entities: Vec::new(), relationships: Vec::new(), chunks: original };
 
-    let diagnostics = prune_non_topical_document_tail(&mut bundle, "platform setup", None, false);
+    let diagnostics = prune_non_topical_document_tail(
+        &mut bundle,
+        "platform setup",
+        None,
+        &Default::default(),
+        false,
+    );
 
     assert_eq!(diagnostics.removed_chunk_count, 0);
     assert_eq!(bundle.chunks.len(), 3);

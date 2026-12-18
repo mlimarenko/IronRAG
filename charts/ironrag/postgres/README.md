@@ -21,11 +21,10 @@ The image runs as UID 999, so it removes the base image's unused
 `/usr/local/bin/gosu`. PostgreSQL, libpq and vector runtime files keep their
 original hashes.
 
-`image:postgres:build` publishes the source-bound artifact to the project's
-`postgres` image repository. It is separate from the application release cohort;
-select its immutable digest through `dependencies.postgres.image` and provide
-the registry projection through the chart's existing `imagePullSecrets` value.
-The chart's public pgvector default is unchanged.
+`image:postgres:build` publishes the database image separately from the
+application images. The chart defaults to public pgvector. To use the project
+image, set `dependencies.postgres.image.repository` and
+`dependencies.postgres.image.digest`. Use `imagePullSecrets` for a private registry.
 
 For a native local build from the repository root:
 
@@ -35,10 +34,11 @@ docker build --file charts/ironrag/postgres/Dockerfile --target postgres \
   --tag ironrag-postgres:local charts/ironrag/postgres
 ```
 
-The image inherits the base entrypoint, UID/GID 999:999 and
-`PGDATA=/var/lib/postgresql/19/docker`. The entrypoint refuses a volume with
-data in the standard PostgreSQL 18 directory. It does not locate arbitrary
-custom data directories or upgrade an existing cluster. Follow the
+The Dockerfile sets `USER 999:999` and keeps the base entrypoint and
+`PGDATA=/var/lib/postgresql/19/docker`. Mount the volume at `/var/lib/postgresql`.
+Before initializing an empty data directory, the entrypoint checks for older
+clusters in standard locations, including `/var/lib/postgresql/18/docker`.
+It does not find arbitrary custom directories or upgrade a cluster. Follow the
 [major-version upgrade instructions](../../../docs/en/INSTALL.md#upgrade-bundled-postgresql-to-19).
 Verify the database, vector extension, application readiness and exact-digest
 vulnerability report before accepting the cutover.

@@ -22,13 +22,15 @@ pub(super) fn bounded_context_document_block(
     if chunk.score_kind == RuntimeChunkScoreKind::GraphEvidence {
         return graph_evidence_document_block(chunk, ordinary_keywords);
     }
-    if is_structured_source_unit_context_chunk(chunk) {
-        return structured_document_block(chunk, ordinary_keywords, "source_unit");
-    }
-    if chunk.score_kind == RuntimeChunkScoreKind::SourceContext
-        && !is_source_profile_runtime_chunk(chunk)
-    {
-        return structured_document_block(chunk, ordinary_keywords, "source_context");
+    if let Some(kind) = structured_document_kind(chunk) {
+        let text = preferred_chunk_text(chunk);
+        let excerpt = structured_literal_excerpt_for(
+            text,
+            ordinary_keywords,
+            BOUNDED_SOURCE_UNIT_CONTEXT_CHARS,
+        )
+        .unwrap_or_else(|| excerpt_for(text, BOUNDED_SOURCE_UNIT_CONTEXT_CHARS));
+        return structured_document_block(chunk, kind, &excerpt);
     }
     if let Some(block_kind) = identity_document_block_kind(chunk) {
         return identity_document_block(chunk, block_kind);
@@ -37,7 +39,7 @@ pub(super) fn bounded_context_document_block(
     format!("[document] {}: {}", chunk.document_label, text.trim())
 }
 
-pub(super) fn preferred_chunk_text(chunk: &RuntimeMatchedChunk) -> &str {
+pub(in super::super) fn preferred_chunk_text(chunk: &RuntimeMatchedChunk) -> &str {
     let source_text = chunk.source_text.trim();
     if source_text.is_empty() { chunk.excerpt.trim() } else { source_text }
 }
@@ -61,15 +63,30 @@ fn graph_evidence_document_block(
     )
 }
 
+fn structured_document_kind(chunk: &RuntimeMatchedChunk) -> Option<&'static str> {
+    if chunk.score_kind == RuntimeChunkScoreKind::GraphEvidence {
+        return None;
+    }
+    if is_structured_source_unit_context_chunk(chunk) {
+        return Some("source_unit");
+    }
+    (chunk.score_kind == RuntimeChunkScoreKind::SourceContext
+        && !is_source_profile_runtime_chunk(chunk))
+    .then_some("source_context")
+}
+
+pub(super) fn whole_structured_document_block(chunk: &RuntimeMatchedChunk) -> Option<String> {
+    let kind = structured_document_kind(chunk)?;
+    let text = preferred_chunk_text(chunk);
+    (text.chars().count() <= BOUNDED_SOURCE_UNIT_CONTEXT_CHARS)
+        .then(|| structured_document_block(chunk, kind, text))
+}
+
 fn structured_document_block(
     chunk: &RuntimeMatchedChunk,
-    ordinary_keywords: &[String],
     block_kind: &str,
+    excerpt: &str,
 ) -> String {
-    let text = preferred_chunk_text(chunk);
-    let excerpt =
-        structured_literal_excerpt_for(text, ordinary_keywords, BOUNDED_SOURCE_UNIT_CONTEXT_CHARS)
-            .unwrap_or_else(|| excerpt_for(text, BOUNDED_SOURCE_UNIT_CONTEXT_CHARS));
     format!(
         "[document {block_kind} ordinal={} document=\"{}\"]\n{}",
         chunk.chunk_index,
@@ -118,12 +135,31 @@ fn is_structured_source_unit_context_chunk(chunk: &RuntimeMatchedChunk) -> bool 
         || chunk.source_text.lines().map(str::trim_start).any(|line| line.starts_with("[unit_id="))
 }
 
+pub(in super::super) fn source_slice_content<'a>(
+    query_ir: &QueryIR,
+    chunks: &'a [RuntimeMatchedChunk],
+) -> Option<Vec<&'a RuntimeMatchedChunk>> {
+    let mut content =
+        chunks.iter().filter(|c| !is_source_profile_runtime_chunk(c)).collect::<Vec<_>>();
+    if content.iter().any(|c| is_source_unit_runtime_chunk(c)) {
+        content.retain(|c| is_source_unit_runtime_chunk(c));
+        if content.iter().any(|c| c.score_kind != RuntimeChunkScoreKind::OrderedSourceSlice) {
+            return None;
+        }
+    } else if !query_requests_latest_versions(query_ir) {
+        return None;
+    }
+    (!content.is_empty()).then_some(content)
+}
+
 pub(super) fn assemble_ordered_source_slice_context(
     query_ir: &QueryIR,
     chunks: &[RuntimeMatchedChunk],
+    leading_lines: &[String],
     budget_chars: usize,
 ) -> Option<String> {
     let slice = query_ir.source_slice.as_ref()?;
+    let mut content_chunks = source_slice_content(query_ir, chunks)?;
     let mut profile_blocks = chunks
         .iter()
         .filter(|chunk| is_source_profile_runtime_chunk(chunk))
@@ -135,14 +171,6 @@ pub(super) fn assemble_ordered_source_slice_context(
             )
         })
         .collect::<Vec<_>>();
-    let mut content_chunks =
-        chunks.iter().filter(|chunk| !is_source_profile_runtime_chunk(chunk)).collect::<Vec<_>>();
-    if content_chunks.iter().any(|chunk| is_source_unit_runtime_chunk(chunk)) {
-        content_chunks.retain(|chunk| is_source_unit_runtime_chunk(chunk));
-    }
-    if content_chunks.is_empty() {
-        return None;
-    }
     let latest_version_context = query_requests_latest_versions(query_ir);
     if latest_version_context {
         let identity_chunks = content_chunks
@@ -171,29 +199,51 @@ pub(super) fn assemble_ordered_source_slice_context(
                 source_slice_requested_count(query_ir).unwrap_or_default(),
                 context_label(&chunk.document_label),
                 chunk.chunk_index,
-                chunk_text_for_source_slice(chunk)
+                preferred_chunk_text(chunk)
             )
         })
         .collect::<Vec<_>>();
-    let header = format!(
-        "Context\nSOURCE_SLICE blocks below are the ordered source slice selected by the runtime for this question. Treat them as ordered source records, not sampled excerpts.\n- direction: {}\n- requested_count: {}\n- returned_unit_count: {}",
-        source_slice_direction_label(slice.direction),
-        source_slice_requested_count(query_ir).unwrap_or_default(),
-        content_blocks.len()
-    );
-    let prefix_len =
-        header.len() + profile_blocks.iter().map(|block| block.len() + 2).sum::<usize>() + 2;
-    let remaining_budget = budget_chars.saturating_sub(prefix_len);
-    content_blocks = if latest_version_context {
-        select_blocks_for_budget_in_order(content_blocks, remaining_budget)
-    } else {
-        select_source_slice_blocks_for_budget(content_blocks, remaining_budget, slice.direction)
+    let header = |count: usize, prefix: &str| {
+        format!(
+            "Context\n{prefix}SOURCE_SLICE blocks below are the ordered source slice selected by the runtime for this question. Treat them as ordered source records, not sampled excerpts.\n- direction: {}\n- requested_count: {}\n- returned_unit_count: {}",
+            source_slice_direction_label(slice.direction),
+            source_slice_requested_count(query_ir).unwrap_or_default(),
+            count
+        )
     };
+    let prefix_len = header(content_blocks.len(), "").len()
+        + profile_blocks.iter().map(|block| block.len() + 2).sum::<usize>();
+    let mut remaining = budget_chars.checked_sub(prefix_len)?;
+    let from_end = !latest_version_context && slice.direction == SourceSliceDirection::Tail;
+    if from_end {
+        content_blocks.reverse();
+    }
+    let fitting = content_blocks
+        .iter()
+        .take_while(|block| {
+            let Some(next) = remaining.checked_sub(block.len() + 2) else { return false };
+            remaining = next;
+            true
+        })
+        .count();
+    content_blocks.truncate(fitting);
+    if from_end {
+        content_blocks.reverse();
+    }
     if content_blocks.is_empty() {
         return None;
     }
-    let mut sections = Vec::new();
-    sections.push(header);
+    // Reserve the ordered records first; a declaration must not split a unit
+    // or leave a stale returned_unit_count.
+    let mut prefix = String::new();
+    for line in leading_lines {
+        if let Some(next) = remaining.checked_sub(line.len() + 1) {
+            prefix.push_str(line);
+            prefix.push('\n');
+            remaining = next;
+        }
+    }
+    let mut sections = vec![header(content_blocks.len(), &prefix)];
     sections.append(&mut profile_blocks);
     sections.append(&mut content_blocks);
     Some(sections.join("\n\n"))
@@ -209,53 +259,6 @@ fn latest_version_source_slice_chunk_order(
         .then_with(|| left.document_label.cmp(&right.document_label))
 }
 
-fn select_blocks_for_budget_in_order(blocks: Vec<String>, budget_chars: usize) -> Vec<String> {
-    let mut selected = Vec::<String>::new();
-    let mut used = 0usize;
-    for block in blocks {
-        let projected = used.saturating_add(block.len()).saturating_add(2);
-        if projected > budget_chars && !selected.is_empty() {
-            break;
-        }
-        used = projected;
-        selected.push(block);
-    }
-    selected
-}
-
-fn select_source_slice_blocks_for_budget(
-    blocks: Vec<String>,
-    budget_chars: usize,
-    direction: SourceSliceDirection,
-) -> Vec<String> {
-    let mut selected = Vec::<String>::new();
-    let mut used = 0usize;
-    let iter: Box<dyn Iterator<Item = String>> = match direction {
-        SourceSliceDirection::Tail => Box::new(blocks.into_iter().rev()),
-        SourceSliceDirection::Head | SourceSliceDirection::All => Box::new(blocks.into_iter()),
-    };
-    for block in iter {
-        let projected = used.saturating_add(block.len()).saturating_add(2);
-        if projected > budget_chars && !selected.is_empty() {
-            break;
-        }
-        used = projected;
-        selected.push(block);
-    }
-    if direction == SourceSliceDirection::Tail {
-        selected.reverse();
-    }
-    selected
-}
-
-fn chunk_text_for_source_slice(chunk: &RuntimeMatchedChunk) -> String {
-    let source = chunk.source_text.trim();
-    if !source.is_empty() {
-        return source.to_string();
-    }
-    chunk.excerpt.trim().to_string()
-}
-
 fn source_profile_text_for_source_slice(chunk: &RuntimeMatchedChunk) -> String {
     chunk
         .source_text
@@ -267,7 +270,9 @@ fn source_profile_text_for_source_slice(chunk: &RuntimeMatchedChunk) -> String {
         .to_string()
 }
 
-fn source_slice_direction_label(direction: SourceSliceDirection) -> &'static str {
+pub(in super::super) fn source_slice_direction_label(
+    direction: SourceSliceDirection,
+) -> &'static str {
     match direction {
         SourceSliceDirection::Head => "head",
         SourceSliceDirection::Tail => "tail",
@@ -275,6 +280,6 @@ fn source_slice_direction_label(direction: SourceSliceDirection) -> &'static str
     }
 }
 
-pub(super) fn context_label(label: &str) -> String {
+pub(in super::super) fn context_label(label: &str) -> String {
     label.replace('\\', "\\\\").replace('"', "\\\"")
 }

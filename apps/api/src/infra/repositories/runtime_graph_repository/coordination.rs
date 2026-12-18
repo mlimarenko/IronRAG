@@ -670,6 +670,15 @@ pub async fn acquire_runtime_library_graph_rebuild_guard(
 ) -> Result<RuntimeGraphRebuildGuardAcquireOutcome, sqlx::Error> {
     let mut connection = pool.acquire().await?;
     connection.close_on_drop();
+    // Detect a lost worker even while waiting for session locks before BEGIN.
+    // This dedicated connection is never returned to the pool.
+    sqlx::query(
+        "select set_config('client_connection_check_interval', '1s', false)
+         from pg_settings where name = 'client_connection_check_interval'
+           and (setting::int = 0 or setting::int > 1000)",
+    )
+    .execute(&mut *connection)
+    .await?;
     install_rebuild_deadline(&mut connection, policy, false).await?;
     let admitted = sqlx::query_scalar::<_, bool>(
         "select pg_try_advisory_lock(
@@ -806,6 +815,30 @@ impl RuntimeGraphGcQuiescenceGuard {
     }
 }
 
+/// Serializes selection with graph writers, including evidence-only sweeps
+/// that leave the published source version unchanged.
+pub(crate) struct RuntimeGraphGcSelection {
+    library_id: Uuid,
+    transaction: Transaction<'static, Postgres>,
+}
+
+impl RuntimeGraphGcSelection {
+    pub(crate) async fn begin(pool: &PgPool, library_id: Uuid) -> Result<Self, sqlx::Error> {
+        let transaction = acquire_runtime_library_graph_lock(pool, library_id).await?;
+        Ok(Self { library_id, transaction })
+    }
+
+    pub(crate) fn connection(&mut self) -> &mut sqlx::PgConnection {
+        &mut self.transaction
+    }
+
+    pub(crate) async fn acquire_guard(
+        self,
+    ) -> Result<RuntimeGraphGcQuiescenceAcquireOutcome, sqlx::Error> {
+        acquire_gc_catalog_guard(self.transaction, self.library_id).await
+    }
+}
+
 /// Acquires the complete runtime-graph GC quiescence guard.
 ///
 /// Lock order is canonical: raw graph advisory transaction, catalog library
@@ -818,7 +851,13 @@ pub async fn acquire_runtime_graph_gc_quiescence_guard(
     pool: &PgPool,
     library_id: Uuid,
 ) -> Result<RuntimeGraphGcQuiescenceAcquireOutcome, sqlx::Error> {
-    let mut transaction = acquire_runtime_library_graph_lock(pool, library_id).await?;
+    RuntimeGraphGcSelection::begin(pool, library_id).await?.acquire_guard().await
+}
+
+async fn acquire_gc_catalog_guard(
+    mut transaction: Transaction<'static, Postgres>,
+    library_id: Uuid,
+) -> Result<RuntimeGraphGcQuiescenceAcquireOutcome, sqlx::Error> {
     let library = sqlx::query_scalar::<_, Uuid>(
         "select id
          from catalog_library

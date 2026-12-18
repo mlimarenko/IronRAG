@@ -41,29 +41,6 @@ impl PgGraphStore {
         Ok(())
     }
 
-    pub(super) async fn insert_revision_chunk_edges_impl(
-        &self,
-        revision_id: Uuid,
-        chunk_ids: &[Uuid],
-        library_id: Uuid,
-    ) -> anyhow::Result<()> {
-        if chunk_ids.is_empty() {
-            return Ok(());
-        }
-        sqlx::query(
-            "update knowledge_chunk
-             set revision_id = $1
-             where library_id = $2 and chunk_id = any($3)",
-        )
-        .bind(revision_id)
-        .bind(library_id)
-        .bind(chunk_ids)
-        .execute(&self.pool)
-        .await
-        .context("failed to upsert collapsed revision-chunk edges")?;
-        Ok(())
-    }
-
     pub(super) async fn delete_revision_chunk_edges_impl(
         &self,
         revision_id: Uuid,

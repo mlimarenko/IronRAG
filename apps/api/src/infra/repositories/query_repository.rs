@@ -9,6 +9,112 @@ use crate::domains::{
 
 pub const INTERRUPTED_QUERY_EXECUTION_FAILURE_CODE: &str = "query_execution_interrupted";
 
+#[derive(Debug, FromRow)]
+pub(crate) struct ExecutionProtectedDocuments {
+    pub execution_id: Uuid,
+    pub workspace_id: Uuid,
+    pub library_id: Uuid,
+    #[sqlx(json)]
+    pub documents: Vec<(Uuid, Option<Uuid>)>,
+    pub current: bool,
+}
+
+pub(crate) async fn is_portal_tool_child(
+    pool: &PgPool,
+    execution_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select r.surface_kind = 'ui' and r.parent_execution_id is not null
+         from query_execution e join runtime_execution r on r.id = e.runtime_execution_id
+         where e.id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub(crate) async fn record_execution_protected_documents(
+    pool: &PgPool,
+    execution_id: Uuid,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    documents: &[(Uuid, Option<Uuid>)],
+) -> Result<bool, sqlx::Error> {
+    let updated = sqlx::query(
+        "update query_execution e
+         set protected_documents = (
+             select jsonb_agg(distinct pair order by pair)
+             from jsonb_array_elements(e.protected_documents || $4::jsonb) as b(pair)
+         )
+         where e.id = $1 and e.workspace_id = $2 and e.library_id = $3
+           and query_documents_current($2, $3, e.protected_documents || $4::jsonb)",
+    )
+    .bind(execution_id)
+    .bind(workspace_id)
+    .bind(library_id)
+    .bind(sqlx::types::Json(documents))
+    .execute(pool)
+    .await?;
+    Ok(updated.rows_affected() == 1)
+}
+
+/// Lock exactly the publications backing this request, not unrelated search hits.
+/// A tool result is never itself authority to send an unbound revision.
+pub(crate) async fn lock_agent_image_publications(
+    connection: &mut PgConnection,
+    execution_id: Uuid,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    sources: &[(Uuid, Uuid)],
+) -> Result<bool, sqlx::Error> {
+    if sources.is_empty() {
+        return Ok(false);
+    }
+    let locked = sqlx::query_scalar::<_, Uuid>(
+        "select r.id from query_execution e
+         join catalog_library l on l.id = e.library_id and l.workspace_id = e.workspace_id
+         cross join jsonb_array_elements($4::jsonb) as image(pair)
+         join content_document d on d.id = (image.pair->>0)::uuid
+         join content_document_head h on h.document_id = d.id
+         join content_revision r on r.document_id = d.id and r.id = (image.pair->>1)::uuid
+         join knowledge_revision k on k.revision_id = r.id
+         where e.id = $1 and e.workspace_id = $2 and e.library_id = $3
+           and l.lifecycle_state = 'active'
+           and image.pair in (select jsonb_array_elements(e.protected_documents))
+         for share of e, l, d, h, r, k nowait",
+    )
+    .bind(execution_id)
+    .bind(workspace_id)
+    .bind(library_id)
+    .bind(sqlx::types::Json(sources))
+    .fetch_all(&mut *connection)
+    .await?;
+    if locked.len() != sources.len() {
+        return Ok(false);
+    }
+    sqlx::query_scalar("select query_documents_current($1, $2, $3::jsonb)")
+        .bind(workspace_id)
+        .bind(library_id)
+        .bind(sqlx::types::Json(sources))
+        .fetch_one(connection)
+        .await
+}
+
+pub(crate) async fn list_execution_protected_documents(
+    pool: &PgPool,
+    execution_ids: &[Uuid],
+) -> Result<Vec<ExecutionProtectedDocuments>, sqlx::Error> {
+    sqlx::query_as(
+        "select e.id as execution_id, e.workspace_id, e.library_id,
+                e.protected_documents as documents,
+                query_documents_current(e.workspace_id, e.library_id, e.protected_documents) as current
+         from query_execution e where e.id = any($1)",
+    )
+    .bind(execution_ids)
+    .fetch_all(pool)
+    .await
+}
+
 const MCP_REQUEST_SURFACE: &str = RuntimeSurfaceKind::Mcp.as_str();
 const CONVERSATION_RETENTION_LOCK_SQL: &str =
     "select pg_advisory_xact_lock(hashtextextended(concat($1::text, ':', $2::text), 0))";

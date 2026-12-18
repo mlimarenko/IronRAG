@@ -164,14 +164,7 @@ pub(crate) async fn get_graph_topology(
     let selected_projection = readable.identity;
     let projection_version = selected_projection.projection_version;
     let entity_limit = limit.unwrap_or(DEFAULT_GRAPH_ENTITY_LIMIT).clamp(1, MAX_GRAPH_ENTITY_LIMIT);
-    let total_entities = repositories::count_admitted_runtime_graph_entities_by_library(
-        &state.persistence.postgres,
-        library_id,
-        projection_version,
-    )
-    .await
-    .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
-    let total_relations = repositories::count_admitted_runtime_graph_relations_by_library(
+    let (total_entities, total_relations) = repositories::count_admitted_runtime_graph_topology(
         &state.persistence.postgres,
         library_id,
         projection_version,
@@ -284,8 +277,8 @@ pub(crate) async fn get_graph_topology(
             "relationLimit": selected.relation_limit,
             "totalEntities": total_entities,
             "totalRelations": total_relations,
-            "entitiesTruncated": (total_entities as usize) > entity_limit,
-            "relationsTruncated": (total_relations as usize) > selected.relation_limit,
+            "entitiesTruncated": (total_entities as usize) > selected.entities.len(),
+            "relationsTruncated": (total_relations as usize) > selected.relations.len(),
         },
     }))
 }

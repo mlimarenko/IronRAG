@@ -1,46 +1,18 @@
 use super::rendering::{parse_value_timestamp_string, split_record_fields};
 use super::*;
 
-/// Scans rendered chunk text for `occurred_at=ISO` substrings emitted by
-/// `render_record_unit` and returns the (min, max) inclusive temporal bounds of
-/// the records the chunk aggregates. The `occurred_at=` token is derived from
-/// value-shaped timestamp detection (any key, any depth), not an input key
-/// name, so it is fully format- and schema-agnostic.
-///
-/// Returns `None` for chunks that never appeared in a `record_jsonl`
-/// extraction — they have no defined temporal interpretation. Single-record
-/// chunks return `Some((ts, ts))`. Chunks combining records across a month
-/// boundary return the wider span so retrieval-side overlap filters
-/// (`occurred_at < @t_end AND occurred_until >= @t_start`) work correctly.
-///
-/// This temporal extractor is shared by the ingest write path
-/// (so new chunks are temporally indexed) and the runtime backfill binary
-/// (so older chunks become indexed without re-ingest). No second
-/// implementation may parse this header — keep this fn as the only authority.
+/// Inclusive bounds of the rendered record headers. A field or a quoted
+/// example in the body can contain `occurred_at=` without dating the record.
 #[must_use]
 pub fn extract_chunk_temporal_bounds(text: &str) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    const HEADER_KEY: &str = "occurred_at=";
-    let mut min_ts: Option<DateTime<Utc>> = None;
-    let mut max_ts: Option<DateTime<Utc>> = None;
-
-    for line in text.lines().filter(|line| !line.trim_start().starts_with('#')) {
-        for fragment in line.split(HEADER_KEY).skip(1) {
-            let end = fragment
-                .find(|c: char| c.is_whitespace() || c == ']' || c == '|')
-                .unwrap_or(fragment.len());
-            let candidate = &fragment[..end];
-            if let Ok(parsed) = DateTime::parse_from_rfc3339(candidate) {
-                let utc = parsed.with_timezone(&Utc);
-                min_ts = Some(min_ts.map_or(utc, |existing| existing.min(utc)));
-                max_ts = Some(max_ts.map_or(utc, |existing| existing.max(utc)));
-            }
-        }
-    }
-
-    match (min_ts, max_ts) {
-        (Some(min), Some(max)) => Some((min, max)),
-        _ => None,
-    }
+    let mut times = text.lines().filter_map(|line| {
+        let (header, _) = line.trim_start().strip_prefix('[')?.split_once(']')?;
+        header
+            .split(|c: char| c.is_whitespace() || c == '|')
+            .find_map(|field| parse_value_timestamp_string(field.strip_prefix("occurred_at=")?))
+    });
+    let first = times.next()?;
+    Some(times.fold((first, first), |(min, max), ts| (min.min(ts), max.max(ts))))
 }
 
 /// Projects a rendered `source_unit` line into a values-only, scaffolding-free
@@ -59,9 +31,11 @@ pub fn extract_chunk_temporal_bounds(text: &str) -> Option<(DateTime<Utc>, DateT
 /// Fully format- and schema-agnostic: it keys off the structural shape
 /// guaranteed by `render_record_unit` — the literal `fields: ` boundary, the
 /// field separator (`; ` normally, or a standalone `;` line when annotations
-/// are present), and the first `=` per field. Values never contain a raw `;`
-/// because `render_leaf_value` rewrites it to `,`; path segments are sanitized
-/// to alnum/`_`/`-`, so a key never contains `=`, and a value's own `=`, e.g. in
+/// are present), and the first `=` per field. Values that contain the field
+/// delimiter `; `, newlines, edge whitespace, control characters or ambiguous
+/// quotes are serialized as JSON strings with Unicode-escaped delimiters;
+/// simple values pass through verbatim. Path segments are sanitized to
+/// alnum/`_`/`-`, so a key never contains `=`, and a value's own `=`, e.g. in
 /// a URL, survives. No field name is ever special-cased.
 ///
 /// Returns `None` when the projection has no non-timestamp value left (e.g. a
@@ -69,35 +43,35 @@ pub fn extract_chunk_temporal_bounds(text: &str) -> Option<(DateTime<Utc>, DateT
 /// chunk rather than feeding bare scaffolding.
 #[must_use]
 pub fn project_record_unit_values_for_graph(text: &str) -> Option<String> {
-    const FIELDS_MARKER: &str = "fields: ";
-    let mut value_lines = Vec::<String>::new();
-
     if text.contains("\n;\n") {
-        let (_, body) = text.split_once(FIELDS_MARKER)?;
-        let values = project_record_field_values(body);
-        return (!values.is_empty()).then(|| values.join("; "));
+        return project_record_field_values(text);
     }
-
-    for line in text.lines() {
-        let Some(body) = line.split_once(FIELDS_MARKER).map(|(_, body)| body) else {
-            continue;
-        };
-        let values = project_record_field_values(body);
-        if !values.is_empty() {
-            value_lines.push(values.join("; "));
-        }
-    }
-
+    let value_lines = text.lines().filter_map(project_record_field_values).collect::<Vec<_>>();
     (!value_lines.is_empty()).then(|| value_lines.join("\n"))
 }
 
-fn project_record_field_values(fields_body: &str) -> Vec<String> {
-    split_record_fields(fields_body)
+pub(crate) fn record_unit_parts(unit: &str) -> (Option<&str>, &str) {
+    let unit = unit.trim();
+    unit.strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map_or((None, unit), |(header, body)| (Some(header.trim()), body.trim_start()))
+}
+
+/// Scalar values occupy the first line; subsequent lines are config comments.
+pub(crate) fn record_field_pairs(unit: &str) -> impl Iterator<Item = (&str, &str)> {
+    let (_, body) = record_unit_parts(unit);
+    split_record_fields(body.strip_prefix("fields: ").unwrap_or_default())
         .into_iter()
         .filter_map(|field| field.lines().next())
-        .filter_map(|field| field.split_once('=').map(|(_, value)| value.trim()))
-        .filter(|value| !value.is_empty())
+        .filter_map(|field| field.split_once('='))
+        .map(|(key, value)| (key.trim(), value.trim()))
+        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+}
+
+fn project_record_field_values(unit: &str) -> Option<String> {
+    let values = record_field_pairs(unit)
+        .map(|(_, value)| value)
         .filter(|value| parse_value_timestamp_string(value).is_none())
-        .map(str::to_string)
-        .collect()
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then(|| values.join("; "))
 }

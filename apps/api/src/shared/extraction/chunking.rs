@@ -209,8 +209,6 @@ fn push_structured_chunk_window(
         blocks.iter().map(|block| block.text.trim()).collect::<Vec<_>>().join("\n\n");
     let normalized_text =
         blocks.iter().map(|block| block.normalized_text.trim()).collect::<Vec<_>>().join("\n\n");
-    let literal_digest =
-        format!("sha256:{}", hex::encode(Sha256::digest(normalized_text.as_bytes())));
     let mut support_block_ids = blocks.iter().map(|block| block.block_id).collect::<Vec<_>>();
     for block in blocks {
         if (block.block_kind == StructuredBlockKind::TableRow
@@ -235,27 +233,46 @@ fn push_structured_chunk_window(
         .find(|block| !block.section_path.is_empty())
         .map(|block| block.section_path.clone())
         .unwrap_or_default();
-    let token_count = i32::try_from(normalized_text.split_whitespace().count()).ok();
-
-    let quality_score = compute_chunk_quality_score(blocks);
-    let simhash_fingerprint = Some(compute_simhash(&normalized_text));
-
-    out.push(StructuredChunkWindow {
-        chunk_index: i32::try_from(out.len()).unwrap_or(i32::MAX),
-        chunk_kind: dominant_chunk_kind(blocks),
+    let slices = blocks.iter().map(|b| (b, b.normalized_text.as_str())).collect::<Vec<_>>();
+    out.push(make_window(
+        i32::try_from(out.len()).unwrap_or(i32::MAX),
+        &slices,
         support_block_ids,
         content_text,
         normalized_text,
         heading_trail,
         section_path,
-        token_count,
-        literal_digest: Some(literal_digest),
-        quality_score,
-        simhash_fingerprint,
+    ));
+}
+
+fn make_window(
+    chunk_index: i32,
+    slices: &[(&StructuredBlockData, &str)],
+    support_block_ids: Vec<uuid::Uuid>,
+    content_text: String,
+    normalized_text: String,
+    heading_trail: Vec<String>,
+    section_path: Vec<String>,
+) -> StructuredChunkWindow {
+    StructuredChunkWindow {
+        chunk_index,
+        chunk_kind: dominant_chunk_kind(slices),
+        support_block_ids,
+        token_count: i32::try_from(normalized_text.split_whitespace().count()).ok(),
+        literal_digest: Some(format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(normalized_text.as_bytes()))
+        )),
+        quality_score: compute_chunk_quality_score(slices),
+        simhash_fingerprint: Some(compute_simhash(&normalized_text)),
+        content_text,
+        normalized_text,
+        heading_trail,
+        section_path,
         is_near_duplicate: false,
         window_text: None,
         runtime_provenance: None,
-    });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -376,10 +393,10 @@ fn split_into_sentences(text: &str) -> Vec<String> {
     sentences
 }
 
-fn dominant_chunk_kind(blocks: &[StructuredBlockData]) -> StructuredBlockKind {
+fn dominant_chunk_kind(blocks: &[(&StructuredBlockData, &str)]) -> StructuredBlockKind {
     blocks
         .iter()
-        .find_map(|block| match block.block_kind {
+        .find_map(|(block, _)| match block.block_kind {
             StructuredBlockKind::EndpointBlock
             | StructuredBlockKind::CodeBlock
             | StructuredBlockKind::Table
@@ -388,12 +405,9 @@ fn dominant_chunk_kind(blocks: &[StructuredBlockData]) -> StructuredBlockKind {
             | StructuredBlockKind::SourceUnit => Some(block.block_kind),
             _ => None,
         })
-        .unwrap_or_else(|| blocks[0].block_kind)
+        .unwrap_or_else(|| blocks[0].0.block_kind)
 }
 
 fn chunk_block_len(block: &StructuredBlockData) -> usize {
-    char_count(match block.block_kind {
-        StructuredBlockKind::TableRow => block.normalized_text.trim(),
-        _ => block.normalized_text.trim(),
-    })
+    char_count(block.normalized_text.trim())
 }

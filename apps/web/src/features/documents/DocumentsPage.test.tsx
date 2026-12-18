@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
@@ -18,14 +19,14 @@ const mocks = vi.hoisted(() => {
     workspaces: Workspace[]
     libraries: Library[]
     locale: 'en'
-    user: { role: 'admin' | 'operator' | 'viewer' }
+    user: { id: string; role: 'admin' | 'operator' | 'viewer' }
   } = {
     activeLibrary: null,
     activeWorkspace: null,
     workspaces: [],
     libraries: [],
     locale: 'en',
-    user: { role: 'admin' },
+    user: { id: 'principal-1', role: 'admin' },
   }
   return {
     app,
@@ -152,16 +153,18 @@ function stubDocuments(overrides: Record<string, unknown> = {}) {
 
 function stubList() {
   return {
-    bulkProgress: null,
+    batches: [],
     clearSelection: vi.fn(),
     expandingSelection: false,
     handleBulkCancel: vi.fn(),
     handleBulkDelete: vi.fn(),
     handleBulkReprocess: vi.fn(),
+    isSelectionPending: () => false,
+    pendingIds: new Set<string>(),
     reprocessDocument: vi.fn(),
     selectAllMatching: vi.fn(),
     selectedIds: new Set<string>(),
-    setBulkRerun: vi.fn(),
+    dismissBatch: vi.fn(),
     setSelectedIds: vi.fn(),
     showSelectAllMatching: false,
     toggleAllVisible: vi.fn(),
@@ -190,13 +193,15 @@ function HistoryControls() {
 
 function renderPage(initialEntry = '/documents', historyControls = false) {
   return render(
-    <MemoryRouter initialEntries={[initialEntry]}>
-      {historyControls && <HistoryControls />}
-      <Routes>
-        <Route path="/documents" element={<DocumentsPage />} />
-        <Route path="/admin/ai" element={<h1>AI settings</h1>} />
-      </Routes>
-    </MemoryRouter>,
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={[initialEntry]}>
+        {historyControls && <HistoryControls />}
+        <Routes>
+          <Route path="/documents" element={<DocumentsPage />} />
+          <Route path="/admin/ai" element={<h1>AI settings</h1>} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
   )
 }
 

@@ -373,9 +373,7 @@ pub(super) fn collect_intended_technical_literals(
 }
 
 pub(super) fn answer_needs_literal_revision(verification: &AnswerVerificationStage) -> bool {
-    verification.verification.warnings.iter().any(|warning| {
-        warning.code == "unsupported_literal" || warning.code == "unsupported_\u{63}anonical_claim"
-    })
+    super::verification::verifier_warning_tripped(&verification.verification)
 }
 
 pub(super) fn answer_has_partial_coverage_warning(verification: &AnswerVerificationStage) -> bool {

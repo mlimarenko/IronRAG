@@ -1,23 +1,4 @@
-//! Owned-Postgres regression for the bounded global vector-lifecycle inventory
-//! probe.
-//!
-//! These tests exercise the real `read_vector_inventory` and
-//! `sample_global_inventory` read path against a private migrated database, so
-//! the SQL primitives that a mock cannot see are actually executed: bind
-//! parameter handling, the nullable library scope, the current-vector predicate
-//! bindings, the `regclass` relation-size read, NULL/latest last-success
-//! decoding and the real global backlog age.
-//!
-//! Run against the task-owned instance:
-//!
-//! ```text
-//! IRONRAG_DATABASE_URL=postgresql://postgres@127.0.0.1:55468/postgres \
-//!   CARGO_TARGET_DIR=/data/targets/irg68-continuation cargo test -p ironrag-backend \
-//!   --all-features --lib -- --ignored vector_inventory::tests --test-threads=1
-//! ```
-//!
-//! They are `#[ignore]`d like every other Postgres-backed library test and run
-//! in the integration lane, which carries the pgvector service.
+//! Vector inventory and maintenance leases on an isolated PostgreSQL database.
 
 use anyhow::Result;
 use uuid::Uuid;
@@ -26,7 +7,8 @@ use super::super::temp_postgres_database::TempPostgresDatabase;
 use super::*;
 use crate::infra::repositories::{content_mutation_repository, content_revision_repository};
 use crate::services::maintenance::{
-    lease::MaintenanceClass, vector_lifecycle_inventory::sample_global_inventory,
+    lease::{self, MaintenanceClass},
+    vector_lifecycle_inventory::sample_global_inventory,
     vector_lifecycle_metrics::InventorySnapshot,
 };
 
@@ -514,13 +496,11 @@ async fn zero_backlog_reports_no_age_and_never_lease_still_samples() -> Result<(
         assert_eq!(backlog.vectors, 0);
         assert_eq!(backlog.oldest_age_seconds, None);
 
-        // (b) A lease row with a NULL `last_completed_at` is ignored by the
-        // global `max(last_completed_at)` and decodes as "never succeeded",
-        // instead of erroring on the NULL.
+        // A historical completion may have been a skip.
         let (_, null_lease_library) = seed_library(&pool).await?;
         sqlx::query(
             "insert into maintenance_job_run (class, scope_kind, scope_id, last_completed_at)
-         values ($1, 'library', $2, null)",
+         values ($1, 'library', $2, now())",
         )
         .bind(MaintenanceClass::GcSupersededVectors.as_str())
         .bind(null_lease_library)
@@ -529,10 +509,6 @@ async fn zero_backlog_reports_no_age_and_never_lease_still_samples() -> Result<(
         let snapshot = sample(&pool).await?;
         assert_eq!(snapshot.gc_last_success_unix_seconds, None);
 
-        // (c) No lease row at all still yields a sample with no last success.
-        let _ = seed_library(&pool).await?;
-        let snapshot = sample(&pool).await?;
-        assert_eq!(snapshot.gc_last_success_unix_seconds, None);
         Ok(())
     }
     .await;
@@ -543,28 +519,58 @@ async fn zero_backlog_reports_no_age_and_never_lease_still_samples() -> Result<(
 
 #[tokio::test]
 #[ignore = "requires local postgres service"]
-async fn positive_last_success_decodes_as_unix_seconds() -> Result<()> {
+async fn vector_gc_success_survives_skips_failure_and_reconnect() -> Result<()> {
+    use std::time::Duration;
+
     let (database, pool) = connect().await?;
     let result: Result<()> = async {
         let (_, library_id) = seed_library(&pool).await?;
-        sqlx::query(
-            "insert into maintenance_job_run (class, scope_kind, scope_id, last_completed_at)
-         values ($1, 'library', $2, now() - interval '1 hour')",
+        let class = MaintenanceClass::GcSupersededVectors;
+        let scope = lease::Scope::Library(library_id);
+        assert_eq!(sample(&pool).await?.gc_last_success_unix_seconds, None);
+        lease::ensure_row(&pool, class, scope, None).await?;
+        let acquire = async || {
+            lease::acquire_next_due(
+                &pool,
+                class,
+                "collector",
+                lease::AcquirePreference::InFlight,
+                Duration::ZERO,
+            )
+            .await?
+            .context("expected a due vector GC lease")
+        };
+        let complete = async |outcome| {
+            lease::complete(&pool, acquire().await?.id, "collector", outcome, Duration::ZERO)
+                .await?;
+            lease::load(&pool, class, scope).await?.context("missing GC lease")
+        };
+        let skipped = complete(lease::Completion::Deferred).await?;
+        assert!(skipped.last_completed_at.is_some());
+        assert_eq!(sample(&pool).await?.gc_last_success_unix_seconds, None);
+        let success =
+            complete(lease::Completion::Succeeded { rows_removed: 0, bytes_reclaimed: 0 }).await?;
+        let at = success.last_success_at.context("missing success")?;
+        assert_eq!(success.last_completed_at, Some(at));
+        let observed =
+            sample(&pool).await?.gc_last_success_unix_seconds.context("missing sample")?;
+        assert!((observed - at.timestamp_micros() as f64 / 1e6).abs() < 1e-6);
+        let deferred = complete(lease::Completion::Deferred).await?;
+        assert!(deferred.last_completed_at > Some(at));
+        assert_eq!(deferred.last_success_at, Some(at));
+        lease::fail(
+            &pool,
+            acquire().await?.id,
+            "collector",
+            "vector_plane",
+            "failure",
+            lease::DEFAULT_MAX_ATTEMPTS,
         )
-        .bind(MaintenanceClass::GcSupersededVectors.as_str())
-        .bind(library_id)
-        .execute(&pool)
         .await?;
-
-        let snapshot = sample(&pool).await?;
-        let timestamp = snapshot
-            .gc_last_success_unix_seconds
-            .context("a completed lease row must decode a positive timestamp")?;
-        assert!(timestamp > 0.0);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
-        assert!((now - timestamp - 3_600.0).abs() < 300.0, "≈1 hour ago");
+        let reopened = PgPool::connect(&database.database_url).await?;
+        let later = sample(&reopened).await?;
+        reopened.close().await;
+        assert_eq!(later.gc_last_success_unix_seconds, Some(observed));
         Ok(())
     }
     .await;
@@ -573,15 +579,14 @@ async fn positive_last_success_decodes_as_unix_seconds() -> Result<()> {
     result
 }
 
-/// Seed one durable GC-completion row for a library scope, using a SQL time
-/// expression (`now() - interval '…'` or `null`).
-async fn seed_gc_completion(pool: &PgPool, library_id: Uuid, completed_at: &str) -> Result<()> {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "insert into maintenance_job_run (class, scope_kind, scope_id, last_completed_at)
-         values ($1, 'library', $2, {completed_at})"
-    )))
+async fn seed_gc_success(pool: &PgPool, library_id: Uuid, hours_ago: Option<i32>) -> Result<()> {
+    sqlx::query(
+        "insert into maintenance_job_run (class, scope_kind, scope_id, last_success_at)
+         values ($1, 'library', $2, now() - make_interval(hours => $3))",
+    )
     .bind(MaintenanceClass::GcSupersededVectors.as_str())
     .bind(library_id)
+    .bind(hours_ago)
     .execute(pool)
     .await?;
     Ok(())
@@ -628,10 +633,10 @@ async fn global_snapshot_sums_two_libraries_and_some_scope_stays_isolated() -> R
 
         // Latest durable GC completion of any library, never a drained claim:
         // seed A 3h ago, B 1h ago and a NULL row, then expect B's timestamp.
-        seed_gc_completion(&pool, first_library, "now() - interval '3 hours'").await?;
-        seed_gc_completion(&pool, second_library, "now() - interval '1 hour'").await?;
+        seed_gc_success(&pool, first_library, Some(3)).await?;
+        seed_gc_success(&pool, second_library, Some(1)).await?;
         let (_, null_scope_library) = seed_library(&pool).await?;
-        seed_gc_completion(&pool, null_scope_library, "null").await?;
+        seed_gc_success(&pool, null_scope_library, None).await?;
         let snapshot = sample(&pool).await?;
         let timestamp = snapshot
             .gc_last_success_unix_seconds

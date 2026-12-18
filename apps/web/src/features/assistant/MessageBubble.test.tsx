@@ -274,7 +274,7 @@ describe('MessageBubble failed turn', () => {
         'Не удалось подтвердить ответ по доступным источникам.',
       )
     } finally {
-      await i18n.changeLanguage('en')
+      await act(() => i18n.changeLanguage('en'))
     }
   })
 })

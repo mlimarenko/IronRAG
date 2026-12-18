@@ -1,13 +1,11 @@
-"""Single-instance pidfile lock.
-
-Prevents two copies of the connector from sweeping the same library
-concurrently. Acquired in the FastAPI lifespan startup hook and
-released on shutdown.
-"""
+"""Exclusive writer lock on the connector's state volume."""
 
 from __future__ import annotations
 
+import fcntl
 import os
+import stat
+from io import FileIO
 from pathlib import Path
 
 from .observability import get_logger
@@ -22,37 +20,41 @@ class PidfileBusyError(RuntimeError):
 class PidfileLock:
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._pid = os.getpid()
-        self._held = False
+        self._file: FileIO | None = None
 
     def acquire(self) -> None:
-        if self._path.exists():
-            try:
-                old_pid = int(self._path.read_text().strip())
-            except (ValueError, OSError):
-                old_pid = -1
-            if old_pid > 0:
-                try:
-                    os.kill(old_pid, 0)
-                    raise PidfileBusyError(
-                        f"another connector is already running (pid={old_pid}); "
-                        f"remove {self._path} if that process is stale"
-                    )
-                except ProcessLookupError:
-                    pass
-            self._path.unlink(missing_ok=True)
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(str(self._pid))
-        self._held = True
-        log.info("pidfile.acquired", path=str(self._path), pid=self._pid)
+        fd = os.open(self._path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        file = FileIO(fd, "r+")
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f"expected a regular pidfile: {self._path}")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise PidfileBusyError(f"connector state is in use: {self._path}") from exc
+            # A PID can be reused after a crash. Only the kernel lock proves ownership.
+            previous = file.read(32)
+            if len(previous) == 32 or (previous.strip() and not previous.strip().isdigit()):
+                raise ValueError(f"refusing to overwrite a non-pidfile: {self._path}")
+            file.seek(0)
+            file.truncate()
+            file.write(str(os.getpid()).encode("ascii"))
+        except BaseException:
+            file.close()
+            raise
+        self._file = file
+        log.info("pidfile.acquired", path=str(self._path), pid=os.getpid())
 
     def release(self) -> None:
-        if not self._held:
+        file, self._file = self._file, None
+        if file is None:
             return
         try:
-            if self._path.exists() and self._path.read_text().strip() == str(self._pid):
-                self._path.unlink(missing_ok=True)
-                log.info("pidfile.released", path=str(self._path), pid=self._pid)
+            # Keep the inode: a contender may already have it open.
+            with file:
+                file.truncate(0)
+            log.info("pidfile.released", path=str(self._path), pid=os.getpid())
         except OSError as exc:
             log.warning("pidfile.release_error", error=str(exc))
-        self._held = False

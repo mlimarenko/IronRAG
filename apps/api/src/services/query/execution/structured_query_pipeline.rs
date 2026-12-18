@@ -24,15 +24,14 @@ use super::{
         is_focused_declaration_context_chunk, is_source_unit_runtime_chunk,
         source_slice_context_budget_chars, structured_source_context_top_k_for_chunks,
     },
-    technical_literal_context::{
-        collect_technical_literal_groups, render_exact_technical_literals_section,
-    },
+    technical_literal_context::build_exact_technical_literals_section,
     technical_literal_focus::technical_literal_focus_keywords,
     technical_literals::TechnicalLiteralIntent,
     types::{
-        QueryChunkReferenceSnapshot, QueryExecutionEnrichment, RuntimeMatchedChunk,
-        RuntimeStructuredQueryResult, SemanticRerankExecutionContext, StructuredQueryAssemblyStage,
-        StructuredQueryRerankStage, StructuredQueryRetrievalStage,
+        QueryChunkReferenceSnapshot, QueryExecutionEnrichment, QueryGraphIndex, RetrievalBundle,
+        RuntimeMatchedChunk, RuntimeStructuredQueryResult, SelectedGraphContextLine,
+        SemanticRerankExecutionContext, StructuredQueryAssemblyStage, StructuredQueryRerankStage,
+        StructuredQueryRetrievalStage,
     },
     types::{RetrievalTraceLane, RetrievalTraceStage},
 };
@@ -119,14 +118,28 @@ pub(crate) async fn finalize_structured_query(
         distinct_context_document_titles(&assembly_stage.rerank.retrieval.bundle.chunks);
     let chunk_references =
         build_query_chunk_reference_snapshots(&assembly_stage.rerank.retrieval.bundle.chunks);
-    let context_chunks = assembly_stage.rerank.retrieval.bundle.chunks.clone();
-    let ordered_source_units =
-        collect_ordered_source_units(&assembly_stage.rerank.retrieval.bundle.chunks);
-    let graph_evidence_context_lines = assembly_stage.graph_evidence_context_lines.clone();
-    let graph_entity_references = assembly_stage.rerank.retrieval.bundle.entities.clone();
-    let graph_relation_references = assembly_stage.rerank.retrieval.bundle.relationships.clone();
+    let context_chunks = assembly_stage.rerank.retrieval.bundle.chunks;
+    let ordered_source_units = collect_ordered_source_units(&context_chunks);
+    let graph_evidence_context_lines = assembly_stage.graph_evidence_context_lines;
+    let graph_entity_references = assembly_stage.rerank.retrieval.bundle.entities;
+    let graph_relation_references = assembly_stage.rerank.retrieval.bundle.relationships;
 
+    let explicit_targets = super::explicit_literal_document_target_ids(
+        query_ir,
+        assembly_stage
+            .rerank
+            .retrieval
+            .planning
+            .document_index
+            .values()
+            .flat_map(super::document_focus_values),
+    );
     Ok(RuntimeStructuredQueryResult {
+        explicit_document_scope: if explicit_targets.len() == 1 {
+            explicit_targets.first().copied()
+        } else {
+            None
+        },
         planned_mode: assembly_stage.rerank.retrieval.planning.plan.planned_mode,
         intent_profile: assembly_stage.rerank.retrieval.planning.plan.intent_profile,
         context_text: assembly_stage.context_text,
@@ -246,7 +259,6 @@ async fn assemble_structured_query(
     let effective_top_k =
         structured_source_context_top_k_for_chunks(query_ir, plan.top_k, &bundle.chunks);
     promote_comparison_target_chunks(query_ir, &mut bundle.chunks);
-    let pagination_requested = false;
     let literal_focus_keywords = technical_literal_focus_keywords(question, Some(query_ir));
     let technical_literal_chunks = select_technical_literal_chunks(TechnicalLiteralSelection {
         question,
@@ -256,12 +268,9 @@ async fn assemble_structured_query(
         top_k: effective_top_k,
         literal_focus_keywords: &literal_focus_keywords,
         preferred_document_ids: &rerank.retrieval.graph_evidence_source_document_ids,
-        pagination_requested,
     });
-    let technical_literal_groups =
-        collect_technical_literal_groups(question, query_ir, &technical_literal_chunks);
     let technical_literals_text =
-        render_exact_technical_literals_section(&technical_literal_groups);
+        build_exact_technical_literals_section(question, query_ir, &technical_literal_chunks);
     // Documents whose chunks are attached context of a parent page (image
     // attachments) are demoted below peer/primary content during truncation and
     // excluded from clarify variant grouping. The query's explicitly focused
@@ -279,6 +288,12 @@ async fn assemble_structured_query(
         .filter(|id| Some(*id) != focused_document_id)
         .collect();
 
+    let graph_anchors = super::authoritative_answer_context::graph_anchor_candidates(
+        question,
+        query_ir,
+        &bundle.chunks,
+        &rerank.retrieval.graph_evidence_context_lines,
+    );
     truncate_bundle_with_semantic_chunk_ranks(
         bundle,
         effective_top_k,
@@ -286,6 +301,7 @@ async fn assemble_structured_query(
         &demoted_document_ids,
         semantic_chunk_ranks,
         &rerank.retrieval.planning.document_index,
+        &graph_anchors,
     );
 
     let retrieved_documents = load_retrieved_document_briefs(
@@ -297,11 +313,12 @@ async fn assemble_structured_query(
     )
     .await;
 
-    let include_graph_context = include_graph_context_for_query(query_ir);
-    if !include_graph_context {
-        bundle.entities.clear();
-        bundle.relationships.clear();
-    }
+    let graph_evidence_lines = select_graph_context(
+        query_ir,
+        bundle,
+        &rerank.retrieval.planning.graph_index,
+        std::mem::take(&mut rerank.retrieval.graph_evidence_context_lines),
+    );
 
     let grouped_references = group_visible_references_for_query(
         &build_grouped_reference_candidates(
@@ -315,14 +332,6 @@ async fn assemble_structured_query(
     );
     let effective_context_budget =
         source_slice_context_budget_chars(query_ir, plan.context_budget_chars);
-    let mut graph_evidence_lines = if include_graph_context {
-        target_entity_context_lines(query_ir, &rerank.retrieval.planning.graph_index)
-    } else {
-        Vec::new()
-    };
-    if include_graph_context {
-        graph_evidence_lines.extend(rerank.retrieval.graph_evidence_context_lines.clone());
-    }
     let rendered_graph_evidence_lines =
         graph_evidence_lines.iter().map(|line| line.rendered().to_string()).collect::<Vec<_>>();
     let context_text = assemble_bounded_context_for_query_with_inventory_candidates(
@@ -399,7 +408,33 @@ fn merge_technical_literal_intent(
     }
 }
 
-fn include_graph_context_for_query(query_ir: &crate::domains::query_ir::QueryIR) -> bool {
+pub(super) fn select_graph_context(
+    query_ir: &crate::domains::query_ir::QueryIR,
+    bundle: &mut RetrievalBundle,
+    graph_index: &QueryGraphIndex,
+    mut passages: Vec<SelectedGraphContextLine>,
+) -> Vec<SelectedGraphContextLine> {
+    let include = include_graph_context_for_query(query_ir);
+    if include && query_ir.resolved_event_window().is_none() {
+        let mut lines = target_entity_context_lines(query_ir, graph_index);
+        lines.extend(passages);
+        return lines;
+    }
+
+    // Graph-wide summaries have no event time. Only passages anchored in
+    // the final, time-filtered chunks can support a dated answer.
+    bundle.entities.clear();
+    bundle.relationships.clear();
+    if !include {
+        return Vec::new();
+    }
+    passages.retain(|line| bundle.chunks.iter().any(|chunk| line.originates_from(chunk)));
+    passages
+}
+
+pub(super) fn include_graph_context_for_query(
+    query_ir: &crate::domains::query_ir::QueryIR,
+) -> bool {
     query_ir_promotes_graph_evidence(query_ir) && !query_requests_latest_versions(query_ir)
 }
 

@@ -80,6 +80,47 @@ fn renders_deep_leaf_fields_for_detail_retrieval() {
 }
 
 #[test]
+fn wide_and_mixed_arrays_retain_late_fields_and_profile_evidence() {
+    let payload = br#"{"steps":[0,1,2,3,4,5,6,7,"2026-03-01T04:30:00+05:00","last step"],"mixed":["one",null,{"mode":"two"},["three","four"]]}"#;
+    let output = extract_record_jsonl(payload).expect("record with arrays");
+    let text = &output.content_text;
+    assert!(text.contains("steps.8=2026-03-01T04:30:00+05:00"));
+    assert!(text.contains("steps.9=last step"));
+    assert!(text.contains("occurred_at=2026-02-28T23:30:00+00:00"));
+    assert!(text.contains("text_unit_count=1"));
+    for field in ["mixed.0=one", "mixed.2.mode=two", "mixed.3=three, four"] {
+        assert_eq!(text.matches(field).count(), 1, "{field}");
+    }
+}
+
+#[test]
+fn yaml_command_arrays_and_object_lists_retain_original_indices() {
+    let payload = br#"service:
+  flags: [-c, aaa=1, -c, bbb=2, -c, ccc=3, -c, ddd=4, -c, eee=5]
+  rules: [{id: 0}, {id: 1}, {id: 2}, {id: 3}, {id: 4}, {id: 5}, {id: 6}, {id: 7}, {id: 8}]
+"#;
+    let output = normalize_structured_records(payload, StructuredRecordHint::Yaml).expect("YAML");
+    assert!(output.content_text.contains("service.flags.9=eee=5"));
+    for i in 0..=8 {
+        assert!(output.content_text.contains(&format!("service.rules.{i}.id={i}")));
+    }
+}
+
+#[test]
+fn nested_arrays_do_not_silently_drop_deep_fields() {
+    let record = |depth: usize| {
+        format!(r#"{{"first":1,"data":{}"end"{}}}"#, "[".repeat(depth), "]".repeat(depth))
+    };
+    let output = extract_record_jsonl(record(RECORD_JSONL_OBJECT_DEPTH_LIMIT).as_bytes()).unwrap();
+    assert!(output.content_text.contains("=end"));
+    let excessive = record(RECORD_JSONL_OBJECT_DEPTH_LIMIT + 1);
+    assert!(extract_record_jsonl(excessive.as_bytes()).is_err());
+    assert!(
+        normalize_structured_records(excessive.as_bytes(), StructuredRecordHint::Json).is_none()
+    );
+}
+
+#[test]
 fn renders_late_structural_fields_for_inventory_retrieval() {
     let mut record = serde_json::Map::new();
     for index in 0..80 {
@@ -116,6 +157,8 @@ fn renders_late_structural_fields_for_inventory_retrieval() {
 #[test]
 fn splits_wide_record_units_without_losing_late_fields() {
     let mut record = serde_json::Map::new();
+    let long_token = "ж".repeat(300);
+    record.insert("identifier".into(), serde_json::json!(long_token));
     for index in 0..32 {
         record.insert(format!("early_{index:02}"), serde_json::json!(format!("value-{index}")));
     }
@@ -138,7 +181,7 @@ fn splits_wide_record_units_without_losing_late_fields() {
         ordinal: 0,
         block_kind: StructuredBlockKind::SourceUnit,
         text: rendered.clone(),
-        normalized_text: rendered,
+        normalized_text: rendered.clone(),
         heading_trail: Vec::new(),
         section_path: Vec::new(),
         page_number: None,
@@ -152,6 +195,8 @@ fn splits_wide_record_units_without_losing_late_fields() {
     let split = split_large_record_units(&[block], 360);
 
     assert!(split.len() > 1);
+    assert!(split.iter().any(|block| block.text.contains(&format!("identifier={long_token}"))));
+    assert!(split.iter().all(|block| is_record_unit_excerpt(&rendered, &block.normalized_text)));
     assert!(split.iter().all(|block| block.block_kind == StructuredBlockKind::SourceUnit));
     assert!(split.iter().any(|block| {
         block.normalized_text.contains("service.environment.RABBITMQ_URL=amqp://rabbitmq:5672")
@@ -258,6 +303,21 @@ fn extract_chunk_temporal_bounds_skips_unparseable_timestamps() {
     let (min, max) = extract_chunk_temporal_bounds(text).expect("bounds present");
     assert_eq!(min, max);
     assert_eq!(min.to_rfc3339(), "2024-09-01T00:00:00+00:00");
+}
+
+#[test]
+fn event_bounds_ignore_timestamp_tokens_outside_record_headers() {
+    let payload = br#"{"message":"example occurred_at=2001-01-01T00:00:00Z in text"}"#;
+    let text = extract_record_jsonl(payload).unwrap().content_text;
+    assert!(text.contains("occurred_at=2001-01-01T00:00:00Z"));
+    assert_eq!(extract_chunk_temporal_bounds(&text), None);
+
+    let text = "[unit_ordinal=0 occurred_at=2026-03-01T01:00:00+01:00] fields: \
+                note=[occurred_at=2030-01-01T00:00:00Z]\n\
+                occurred_at=2001-01-01T00:00:00Z";
+    let (first, last) = extract_chunk_temporal_bounds(text).unwrap();
+    assert_eq!(first, last);
+    assert_eq!(first.to_rfc3339(), "2026-03-01T00:00:00+00:00");
 }
 
 #[test]
@@ -681,6 +741,22 @@ fn detects_epoch_timestamps_but_ignores_plain_numbers() {
 }
 
 #[test]
+fn epoch_milliseconds_and_offset_timestamps_preserve_adjacent_events() {
+    let payload = br#"{"clock":{"ticks":[1767322446001,1767322445999],"note":"before boundary"}}
+{"clock":"2026-01-02T08:24:06+05:30"}"#;
+    let output = extract_record_jsonl(payload).unwrap();
+    let (first, last) = extract_chunk_temporal_bounds(&output.content_text).unwrap();
+    assert_eq!(first.timestamp_millis(), 1_767_322_445_999);
+    assert_eq!(last.timestamp_millis(), 1_767_322_446_000);
+    let profile = &output.source_map["sourceProfile"];
+    assert_eq!(profile["timeStart"], first.to_rfc3339());
+    assert_eq!(profile["timeEnd"], last.to_rfc3339());
+    assert_eq!(profile["textUnitCount"], 1);
+    assert_eq!(profile["distinctKeyCount"], 1);
+    assert_eq!(profile["keyCoverage"]["clock"], 2);
+}
+
+#[test]
 fn renders_long_free_text_without_config_width_truncation() {
     // A long prose body (no privileged key) must survive far past the tight
     // single-token field cap.
@@ -728,4 +804,42 @@ fn never_panics_on_pathological_inputs() {
     let _ = normalize_structured_records(b"", StructuredRecordHint::Yaml);
     let _ = normalize_structured_records(b"{ broken json", StructuredRecordHint::Json);
     let _ = normalize_structured_records(b":\n:\n", StructuredRecordHint::Yaml);
+}
+
+#[test]
+fn preserves_long_text_and_ignores_example_fields_in_annotations() {
+    let body = format!("{}окончание", "текст записи ".repeat(700));
+    let payload = serde_json::json!({ "body": &body }).to_string().into_bytes();
+    let output = normalize_structured_records(&payload, StructuredRecordHint::Json)
+        .expect("record normalizes");
+    let unit = output.content_text.lines().last().unwrap();
+    assert_eq!(record_field_pairs(unit).collect::<Vec<_>>(), [("body", body.as_str())]);
+    let annotated = format!("{unit}\n# example fields: body=ignored; note=ignored");
+    assert_eq!(project_record_unit_values_for_graph(&annotated), Some(body));
+}
+
+#[test]
+fn record_values_round_trip_without_inserting_fields_or_record_headers() {
+    for value in [
+        "fast; fake=on",
+        "first\n[unit_ordinal=88] fields: fake=on",
+        " leading",
+        "trailing ",
+        "control\u{1}",
+        "say \"hi\"",
+        r"literal\u003b",
+    ] {
+        let payload =
+            serde_json::json!({"note": value, "mode": "fast;parallel", "label": "two  spaces"});
+        let output = extract_record_jsonl(payload.to_string().as_bytes()).unwrap();
+        let unit = output.content_text.lines().find(|line| line.contains("fields:")).unwrap();
+        let pairs = record_field_pairs(unit).collect::<BTreeMap<_, _>>();
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs["mode"], "fast;parallel");
+        assert_eq!(pairs["label"], "two  spaces");
+        assert_eq!(serde_json::from_str::<String>(pairs["note"]).unwrap(), value);
+        let graph = project_record_unit_values_for_graph(unit).unwrap();
+        assert!(graph.contains(pairs["note"]));
+        assert!(!graph.contains("mode="));
+    }
 }

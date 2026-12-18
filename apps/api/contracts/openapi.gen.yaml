@@ -1231,8 +1231,9 @@ paths:
       - billing
       summary: Get the cost of an execution.
       description: |-
-        `partial` includes only confirmed charges. With `unknown`, `totalCost`
-        and `currencyCode` are `null`. Mixed currencies return HTTP 409.
+        Covers one execution, excluding child executions. With `partial`, the
+        total is a lower bound. With `unknown`, `totalCost` and `currencyCode`
+        are `null`.
       operationId: getBillingExecutionCost
       parameters:
       - name: executionKind
@@ -1255,20 +1256,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BillingExecutionCost'
+        '400':
+          description: Invalid execution kind or ID
         '401':
-          description: Caller is not authenticated
+          description: Authentication or access to costs in this scope is missing
         '403':
-          description: Caller is not authorized for the execution's library
+          description: The ordinary benchmark does not permit this request
         '404':
-          description: No measured provider-call evidence for the execution
+          description: Execution or its library not found, or no provider call recorded
+        '409':
+          description: The execution has confirmed charges in multiple currencies
   /v1/billing/executions/{executionKind}/{executionId}/charges:
     get:
       tags:
       - billing
       summary: List billing charges for an execution.
       description: |-
-        Each charge links a usage record to its unit price, total and currency.
-        Set `includeTotal=true` to request a row count.
+        Lists confirmed charges by usage record, newest first. An empty page
+        does not establish a zero cost. Check `costCoverage` on the execution.
       operationId: listBillingCharges
       parameters:
       - name: executionKind
@@ -1286,11 +1291,13 @@ paths:
           format: uuid
       - name: cursor
         in: query
+        description: Pass `nextCursor` from the previous page of the same endpoint and resource.
         required: false
         schema:
           type: string
       - name: limit
         in: query
+        description: Rows per page. Defaults to 50. The server clamps the value to 1–500.
         required: false
         schema:
           type: integer
@@ -1298,30 +1305,33 @@ paths:
           minimum: 0
       - name: includeTotal
         in: query
+        description: Request the total row count, not the sum of charges. Defaults to false.
         required: false
         schema:
           type: boolean
       responses:
         '200':
-          description: Charges for individual usage records
+          description: Confirmed charges for individual usage records
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/BillingChargePage'
         '400':
-          description: Invalid cursor
+          description: Invalid execution kind, ID or pagination parameters
         '401':
-          description: Caller is not authenticated
+          description: Authentication or access to costs in this scope is missing
         '403':
-          description: Caller is not authorized for the execution's library
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: Execution or its library not found
   /v1/billing/executions/{executionKind}/{executionId}/provider-calls:
     get:
       tags:
       - billing
       summary: List provider calls for an execution.
       description: |-
-        Each call records its model, state and timing. A recorded call does
-        not by itself confirm a charge.
+        Includes all call states, newest first. An execution with no calls
+        returns an empty page. A recorded call does not confirm a charge.
       operationId: listBillingProviderCalls
       parameters:
       - name: executionKind
@@ -1339,11 +1349,13 @@ paths:
           format: uuid
       - name: cursor
         in: query
+        description: Pass `nextCursor` from the previous page of the same endpoint and resource.
         required: false
         schema:
           type: string
       - name: limit
         in: query
+        description: Rows per page. Defaults to 50. The server clamps the value to 1–500.
         required: false
         schema:
           type: integer
@@ -1351,6 +1363,7 @@ paths:
           minimum: 0
       - name: includeTotal
         in: query
+        description: Request the total row count, not the sum of charges. Defaults to false.
         required: false
         schema:
           type: boolean
@@ -1362,19 +1375,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/BillingProviderCallPage'
         '400':
-          description: Invalid cursor
+          description: Invalid execution kind, ID or pagination parameters
         '401':
-          description: Caller is not authenticated
+          description: Authentication or access to costs in this scope is missing
         '403':
-          description: Caller is not authorized for the execution's library
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: Execution or its library not found
   /v1/billing/libraries/{libraryId}/cost-summary:
     get:
       tags:
       - billing
       summary: Get the cost of a library.
-      description: |-
-        Wait for `costRollupFreshness: current` before reading the total.
-        Mixed currencies return HTTP 409.
+      description: 'Wait for `costRollupFreshness: current` before reading the total.'
       operationId: getLibraryCostSummary
       parameters:
       - name: libraryId
@@ -1391,18 +1404,22 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/LibraryCostSummary'
+        '400':
+          description: Invalid library ID
         '401':
-          description: Caller is not authenticated
+          description: Authentication or access to costs in this scope is missing
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: Library not found
+        '409':
+          description: The library has confirmed charges in multiple currencies
   /v1/billing/libraries/{libraryId}/document-costs:
     get:
       tags:
       - billing
       summary: List per-document cost summaries for a library.
-      description: |-
-        While `costRollupFreshness` is `reconciling`, the page is empty.
-        Charges in different currencies for the same document return HTTP 409.
+      description: While `costRollupFreshness` is `reconciling`, the page is empty.
       operationId: listBillingLibraryDocumentCosts
       parameters:
       - name: libraryId
@@ -1414,11 +1431,13 @@ paths:
           format: uuid
       - name: cursor
         in: query
+        description: Pass `nextCursor` from the previous page of the same endpoint and resource.
         required: false
         schema:
           type: string
       - name: limit
         in: query
+        description: Rows per page. Defaults to 50. The server clamps the value to 1–500.
         required: false
         schema:
           type: integer
@@ -1426,6 +1445,7 @@ paths:
           minimum: 0
       - name: includeTotal
         in: query
+        description: Request the total row count, not the sum of charges. Defaults to false.
         required: false
         schema:
           type: boolean
@@ -1437,19 +1457,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/DocumentCostPage'
         '400':
-          description: Invalid cursor
+          description: Invalid library ID or pagination parameters
         '401':
-          description: Caller is not authenticated
+          description: Authentication or access to costs in this scope is missing
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: Library not found
+        '409':
+          description: A document or execution has confirmed charges in multiple currencies
   /v1/billing/workspaces/{workspaceId}/cost-summary:
     get:
       tags:
       - billing
       summary: Get the cost of a workspace.
-      description: |-
-        The summary covers all libraries in the workspace. Confirmed charges
-        in different currencies cannot be added and return `409`.
+      description: The summary covers all libraries in the workspace.
       operationId: getWorkspaceCostSummary
       parameters:
       - name: workspaceId
@@ -1466,10 +1488,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/WorkspaceCostSummary'
+        '400':
+          description: Invalid workspace ID
         '401':
-          description: Caller is not authenticated
+          description: Authentication or access to costs in this scope is missing
         '403':
-          description: Caller is not authorized for the workspace
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: Workspace not found
+        '409':
+          description: The workspace has confirmed charges in multiple currencies
   /v1/catalog/libraries/{libraryId}:
     get:
       tags:
@@ -3651,17 +3679,18 @@ paths:
                 items:
                   $ref: '#/components/schemas/TokenResponse'
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not an IAM administrator
+          description: The ordinary benchmark does not permit this request
     post:
       tags:
       - iam
       summary: Mint an API token.
       description: |-
-        Supply `workspaceId`, a nonempty label and permissions valid for
-        the selected workspace or libraries. Only this response includes
-        the plaintext token.
+        Supply `workspaceId` and a nonempty label. If `libraryIds` is omitted
+        or empty, permissions apply to the entire workspace. Otherwise, supply
+        at least one library permission in `permissionKinds`. Save the token
+        now: this is the only response that includes its value.
       operationId: mintIamToken
       requestBody:
         content:
@@ -3677,11 +3706,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/MintTokenResponse'
         '400':
-          description: Invalid request payload
+          description: Invalid token request or permission for the chosen scope
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not an IAM administrator
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: A requested library was not found
   /v1/iam/tokens/{tokenId}:
     get:
       tags:
@@ -3705,9 +3736,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/TokenResponse'
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not an IAM administrator
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Token not found
     delete:
@@ -3728,9 +3759,9 @@ paths:
         '204':
           description: Token revoked and deleted
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not an IAM administrator
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Token principal not found
     patch:
@@ -3765,9 +3796,9 @@ paths:
         '400':
           description: Invalid request payload
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not an IAM administrator
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Token not found
   /v1/iam/users:
@@ -3787,9 +3818,9 @@ paths:
                 items:
                   $ref: '#/components/schemas/UserResponse'
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not a system administrator
+          description: The ordinary benchmark does not permit this request
     post:
       tags:
       - iam
@@ -3814,9 +3845,9 @@ paths:
         '400':
           description: Invalid request payload
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not a system administrator
+          description: The ordinary benchmark does not permit this request
         '409':
           description: Login or email already exists
   /v1/iam/users/{userId}:
@@ -3840,9 +3871,9 @@ paths:
         '204':
           description: User deleted (sessions and grants revoked, principal disabled)
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not a system administrator
+          description: The ordinary benchmark does not permit this request
         '404':
           description: User not found
         '409':
@@ -3877,9 +3908,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/UserResponse'
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not a system administrator
+          description: The ordinary benchmark does not permit this request
         '404':
           description: User not found
         '409':
@@ -3909,9 +3940,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/UserAccessResponse'
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not a system administrator
+          description: The ordinary benchmark does not permit this request
         '404':
           description: User not found
     put:
@@ -3946,9 +3977,9 @@ paths:
         '400':
           description: Invalid permission kind for a resource
         '401':
-          description: Caller is not authenticated
+          description: A user session with the admin role is required
         '403':
-          description: Caller is not a system administrator
+          description: The ordinary benchmark does not permit this request
         '404':
           description: User, workspace or library not found
         '409':
@@ -3970,9 +4001,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/IngestActivityResponse'
         '401':
-          description: Caller is not authenticated
+          description: Authentication or queue read access is missing
         '403':
-          description: Caller is not authorized to read operations
+          description: The ordinary benchmark does not permit this request
   /v1/ingest/attempts/{attemptId}:
     get:
       tags:
@@ -3998,9 +4029,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/IngestAttemptResponse'
         '401':
-          description: Caller is not authenticated
+          description: Authentication or read access to the job's library is missing
         '403':
-          description: Caller is not authorized for the attempt's library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Attempt not found
   /v1/ingest/attempts/{attemptId}/stages:
@@ -4028,9 +4059,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/IngestStageTimelineResponse'
         '401':
-          description: Caller is not authenticated
+          description: Authentication or read access to the job's library is missing
         '403':
-          description: Caller is not authorized for the attempt's library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Attempt not found
   /v1/ingest/jobs/{jobId}:
@@ -4058,9 +4089,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/IngestJobResponse'
         '401':
-          description: Caller is not authenticated
+          description: Authentication or read access to the job's library is missing
         '403':
-          description: Caller is not authorized for the job's library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Job not found
   /v1/ingest/jobs/{jobId}/attempts:
@@ -4102,9 +4133,9 @@ paths:
         '400':
           description: Invalid cursor
         '401':
-          description: Caller is not authenticated
+          description: Authentication or read access to the job's library is missing
         '403':
-          description: Caller is not authorized for the job's library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Job not found
   /v1/ingest/libraries/{libraryId}/jobs:
@@ -4155,9 +4186,9 @@ paths:
         '400':
           description: Invalid cursor or status filter value
         '401':
-          description: Caller is not authenticated
+          description: Authentication or read access to the job's library is missing
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Library not found
   /v1/ingest/queue:
@@ -4192,7 +4223,9 @@ paths:
         '401':
           description: Authentication or queue read access is missing
         '403':
-          description: Request policy forbids reading the queue
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: The library selected by libraryId was not found
   /v1/knowledge/context-bundles/{bundleId}:
     get:
       tags:
@@ -4218,11 +4251,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/KnowledgeContextBundleDetailResponse'
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the bundle
+          description: The ordinary benchmark does not permit this request
         '404':
-          description: Bundle not found
+          description: Bundle or its library not found
   /v1/knowledge/libraries/{libraryId}/context-bundles:
     get:
       tags:
@@ -4242,11 +4275,13 @@ paths:
           format: uuid
       - name: cursor
         in: query
+        description: Omit for the first page. Pass the previous page's `nextCursor` unchanged.
         required: false
         schema:
           type: string
       - name: limit
         in: query
+        description: Page size. Defaults to 50. The server clamps values to 1–500.
         required: false
         schema:
           type: integer
@@ -4259,10 +4294,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/KnowledgeContextBundleListResponse'
+        '400':
+          description: Invalid cursor or limit
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: Library not found
   /v1/knowledge/libraries/{libraryId}/entities/{entityId}:
     get:
       tags:
@@ -4295,11 +4334,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/KnowledgeEntityDetailResponse'
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the entity
+          description: The ordinary benchmark does not permit this request
         '404':
-          description: Entity not found
+          description: Library not found or entity unavailable in this graph
+        '409':
+          description: The graph snapshot is unavailable or changed during the request
   /v1/knowledge/libraries/{libraryId}/generations:
     get:
       tags:
@@ -4325,9 +4366,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/KnowledgeLibraryGenerationListResponse'
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Library not found
   /v1/knowledge/libraries/{libraryId}/graph/preparations:
@@ -4361,9 +4402,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/KnowledgeGraphPreparationResponse'
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Library not found
         '409':
@@ -4402,11 +4443,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/KnowledgeGraphPreparationResponse'
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
         '404':
-          description: Preparation not found in this library
+          description: Library or preparation not found in the requested scope
   /v1/knowledge/libraries/{libraryId}/graph/preparations/{preparationId}/result:
     get:
       tags:
@@ -4439,11 +4480,11 @@ paths:
               schema:
                 type: string
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
         '404':
-          description: Preparation not found in this library
+          description: Library or preparation not found in the requested scope
         '409':
           description: Preparation is not ready or is superseded
         '410':
@@ -4473,9 +4514,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/GraphReextractProgressResponse'
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Library not found
     post:
@@ -4510,9 +4551,9 @@ paths:
         '400':
           description: batchSize is outside the supported range
         '401':
-          description: Caller is not authenticated
+          description: Authentication or permission to update documents in this library is missing
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Library not found
   /v1/knowledge/libraries/{libraryId}/relations:
@@ -4534,11 +4575,13 @@ paths:
           format: uuid
       - name: cursor
         in: query
+        description: Omit for the first page. Pass the previous page's `nextCursor` unchanged.
         required: false
         schema:
           type: string
       - name: limit
         in: query
+        description: Page size. Defaults to 50. The server clamps values to 1–500.
         required: false
         schema:
           type: integer
@@ -4551,10 +4594,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/KnowledgeRelationListResponse'
+        '400':
+          description: Invalid cursor or limit
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: Library not found
+        '409':
+          description: The graph snapshot is unavailable or changed during the request
   /v1/knowledge/libraries/{libraryId}/relations/{relationId}:
     get:
       tags:
@@ -4587,11 +4636,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/KnowledgeRelationDetailResponse'
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the relation
+          description: The ordinary benchmark does not permit this request
         '404':
-          description: Relation not found
+          description: Library not found or relation unavailable in this graph
+        '409':
+          description: The graph snapshot is unavailable or changed during the request
   /v1/knowledge/libraries/{libraryId}/search:
     post:
       tags:
@@ -4625,17 +4676,21 @@ paths:
         '400':
           description: text must not be empty
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: Library not found
+        '409':
+          description: Search sources changed or the search index is not ready
   /v1/knowledge/libraries/{libraryId}/summary:
     get:
       tags:
       - knowledge
       summary: Check document and graph coverage.
       description: |-
-        Check `graphStatus` before using the stored node and edge counts.
-        The summary also reports document counts by status and the latest generation.
+        Check `graphStatus` before comparing graph sizes. A stale graph includes
+        only nodes and edges backed by current sources and may be incomplete.
       operationId: getKnowledgeLibrarySummary
       parameters:
       - name: libraryId
@@ -4653,9 +4708,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/KnowledgeLibrarySummaryResponse'
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and access to this library: document_read, library_read, query_run or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
+        '404':
+          description: Library not found
   /v1/mcp:
     post:
       tags:
@@ -5002,9 +5059,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/OpsLibraryStateResponse'
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and workspace permissions: ops_read or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Library not found
   /v1/ops/libraries/{libraryId}/dashboard:
@@ -5013,8 +5070,8 @@ paths:
       - ops
       summary: Get the library dashboard.
       description: |-
-        Returns document status counts, graph coverage, recent documents,
-        web import summaries and items that need attention.
+        For document counts and graph coverage without operations access,
+        use `GET /v1/knowledge/libraries/{libraryId}/summary`.
       operationId: getLibraryDashboard
       parameters:
       - name: libraryId
@@ -5026,15 +5083,15 @@ paths:
           format: uuid
       responses:
         '200':
-          description: Library dashboard surface (aggregated document metrics, attention items, recent documents, graph, web run summaries)
+          description: Document counts, graph coverage, recent documents, web imports and items needing attention
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/DashboardSurface'
         '401':
-          description: Caller is not authenticated
+          description: 'Check credentials and workspace permissions: ops_read or workspace_admin'
         '403':
-          description: Caller is not authorized for the library
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Library not found
   /v1/ops/operations/{operationId}:
@@ -5062,9 +5119,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/AsyncOperationDetailResponse'
         '401':
-          description: Caller is not authenticated
+          description: Authentication or permission to read this operation is missing
         '403':
-          description: Caller is not authorized for the operation
+          description: The ordinary benchmark does not permit this request
         '404':
           description: Operation not found
   /v1/provisioning/keys:
@@ -6688,7 +6745,9 @@ components:
       - clarification
     AssistantChunkReference:
       type: object
-      description: Ranked citation linking an execution to a retrieved chunk.
+      description: |-
+        Citation linking an execution to a chunk. Rank and score are `null` when
+        the chunk was cited without being returned by retrieval.
       required:
       - executionId
       - chunkId
@@ -6722,9 +6781,11 @@ components:
           format: uuid
           description: Execution that selected the chunk.
         rank:
-          type: integer
+          type:
+          - integer
+          - 'null'
           format: int32
-          description: Position assigned by evidence ranking.
+          description: Position assigned by evidence ranking, or `null` when retrieval did not rank it.
         revisionId:
           type:
           - string
@@ -6732,14 +6793,21 @@ components:
           format: uuid
           description: Source revision ID. Can be `null` for older citations or deleted documents.
         score:
-          type: number
+          type:
+          - number
+          - 'null'
           format: double
-          description: Relevance score used to rank the chunk.
+          description: Relevance score used to rank the chunk, or `null` when retrieval did not rank it.
         sectionPath:
           type: array
           items:
             type: string
           description: Headings above the chunk, outermost first.
+        sourceAccess:
+          oneOf:
+          - $ref: '#/components/schemas/AssistantContentSourceAccess'
+            description: Location for opening the cited source, when resolvable.
+          - type: 'null'
     AssistantClarification:
       type: object
       description: |-
@@ -8128,6 +8196,8 @@ components:
       type: object
       required:
       - id
+      - workspaceId
+      - libraryId
       - owningExecutionKind
       - owningExecutionId
       - providerCallCount
@@ -8142,6 +8212,9 @@ components:
           - string
           - 'null'
         id:
+          type: string
+          format: uuid
+        libraryId:
           type: string
           format: uuid
         owningExecutionId:
@@ -8163,6 +8236,9 @@ components:
         updatedAt:
           type: string
           format: date-time
+        workspaceId:
+          type: string
+          format: uuid
     BillingExecutionOwnerKind:
       type: string
       enum:
@@ -8171,6 +8247,17 @@ components:
       - ingest_attempt
       - mcp_document_read
       - knowledge_search
+    BillingExecutionRef:
+      type: object
+      required:
+      - owningExecutionKind
+      - owningExecutionId
+      properties:
+        owningExecutionId:
+          type: string
+          format: uuid
+        owningExecutionKind:
+          $ref: '#/components/schemas/BillingExecutionOwnerKind'
     BillingProviderCall:
       type: object
       required:
@@ -10985,7 +11072,7 @@ components:
         activeGraphGeneration:
           type: integer
           format: int64
-          description: Monotonic generation number currently serving graph reads.
+          description: Highest revision number with a ready graph in this library, or zero if none is ready.
         degradedState:
           type:
           - string
@@ -10996,13 +11083,13 @@ components:
           - string
           - 'null'
           format: uuid
-          description: Persistent generation identifier when materialization has started.
+          description: Identifier derived from the library's text, vector and graph generations and their status.
         updatedAt:
           type:
           - string
           - 'null'
           format: date-time
-          description: Time at which the generation status last changed.
+          description: Creation time of the latest library revision in this summary.
     GraphNode:
       type: object
       description: Compact node representation used to render graph topology.
@@ -11233,7 +11320,7 @@ components:
         edgeCount:
           type: integer
           format: int32
-          description: Total directed edges available in the active view.
+          description: Directed edges in the readable graph. Zero without a readable graph.
         edges:
           type: array
           items:
@@ -11254,7 +11341,7 @@ components:
         nodeCount:
           type: integer
           format: int32
-          description: Total nodes available in the active view.
+          description: Nodes in the readable graph, including document nodes. Zero without a readable graph.
         nodes:
           type: array
           items:
@@ -11268,7 +11355,7 @@ components:
         relationCount:
           type: integer
           format: int32
-          description: Number of distinct relation classes in the active view.
+          description: Distinct relation types among the counted edges.
         status:
           $ref: '#/components/schemas/GraphStatus'
           description: Current graph materialization lifecycle.
@@ -11281,7 +11368,7 @@ components:
           - string
           - 'null'
           format: date-time
-          description: Time at which the graph snapshot was last refreshed.
+          description: Last update to the stored graph snapshot, or null if no snapshot exists.
         warning:
           type:
           - string
@@ -12539,7 +12626,7 @@ components:
         edgeCount:
           type: integer
           format: int64
-          description: Last stored count; only usable when graphStatus is ready, partial or empty.
+          description: Directed edges in the readable graph. Zero without a readable graph.
         graphReadyDocumentCount:
           type: integer
           format: int64
@@ -12548,7 +12635,7 @@ components:
           format: int64
         graphStatus:
           $ref: '#/components/schemas/GraphStatus'
-          description: Effective publication status, including denial before derived cleanup.
+          description: Graph status after checking the current source revisions.
         latestGeneration:
           oneOf:
           - $ref: '#/components/schemas/KnowledgeLibraryGeneration'
@@ -12559,7 +12646,7 @@ components:
         nodeCount:
           type: integer
           format: int64
-          description: Last stored count; only usable when graphStatus is ready, partial or empty.
+          description: Nodes in the readable graph, including document nodes. Zero without a readable graph.
         typedFactDocumentCount:
           type: integer
           format: int64
@@ -13488,8 +13575,8 @@ components:
             type: string
             format: uuid
           description: |-
-            Use these query IDs, not `childRuntimeExecutionIds`, to fetch a child
-            execution's details or `llm-context`.
+            Query IDs paired with `childRuntimeExecutionIds` in call order. Includes
+            clarifications and rejected answers. Use query IDs to fetch details and costs.
         childRuntimeExecutionIds:
           type: array
           items:
@@ -14770,6 +14857,23 @@ components:
           description: |-
             Effective arguments executed after server-side defaults and
             scope guards were applied.
+        billingExecutions:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/BillingExecutionRef'
+          description: |-
+            Billing owners of `search_documents` or `read_document` sends, including
+            failed or unconfirmed attempts. `[]` means no new send; `null` means
+            not recorded or not applicable.
+        childStartedBeforeError:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            For a failed `grounded_answer`, whether the server admitted a child
+            before the error. Null means not recorded or not applicable.
         durationMs:
           type:
           - integer
@@ -14783,6 +14887,12 @@ components:
           type: boolean
         name:
           type: string
+        replayedQueryExecutionId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Earlier query reused by this tool without starting a new execution.
         requestedArgumentsJson:
           type:
           - string
@@ -15684,7 +15794,12 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SemanticWordCountClaim'
-          description: Computed evidence used for exact count assertions in this unit.
+          description: Computed evidence used for exact occurrence assertions in this unit.
+        wordDocumentCountClaims:
+          type: array
+          items:
+            $ref: '#/components/schemas/SemanticWordDocumentCountClaim'
+          description: Computed evidence used for exact distinct-document assertions in this unit.
       additionalProperties: false
     SemanticVerificationOutcome:
       oneOf:
@@ -15845,6 +15960,15 @@ components:
           type: string
           format: uuid
           description: Canonical library identity for the counted scope.
+        matchingDocuments:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Exact number of distinct documents with at least one occurrence.
+            Absent only in observations recorded before this field existed.
+          minimum: 0
         snapshotSha256:
           type: string
           description: SHA-256 of the entire counted text snapshot, not of the displayed rows.
@@ -15898,6 +16022,38 @@ components:
       - library
       - authorized_documents
       - document
+    SemanticWordDocumentCountClaim:
+      type: object
+      description: |-
+        An exact distinct-document count asserted by an answer unit and checked
+        against one observation.
+      required:
+      - evidenceId
+      - matchingDocuments
+      - assertion
+      - scope
+      properties:
+        assertion:
+          type: string
+          description: Exact document-metric assertion within its answer unit.
+        evidenceId:
+          type: string
+          description: Identifier of the exact count observation used to check the assertion.
+        matchingDocuments:
+          type: integer
+          format: int64
+          description: Distinct document count asserted by the answer unit.
+          minimum: 0
+        scope:
+          $ref: '#/components/schemas/SemanticWordDocumentCountClaimScope'
+          description: Scope asserted by the answer, not the scope the verifier expects.
+      additionalProperties: false
+    SemanticWordDocumentCountClaimScope:
+      type: string
+      description: Scope of one distinct-document count assertion.
+      enum:
+      - library
+      - authorized_documents
     ServiceIdentityCredentialResponse:
       type: object
       required:

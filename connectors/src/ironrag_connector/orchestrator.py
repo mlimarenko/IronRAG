@@ -7,14 +7,11 @@ know about webhooks vs sweeps. Both code paths converge on
 Dispatch flow per item
 =======================
 
-1. Look up an existing IronRAG document by ``ref.external_key`` in the
-   target library (durable location registry first, then a single exact-match
-   ``find_document`` call if the registry doesn't already know it).
-2. Compare ``ref.change_token`` against the value stored in
-   :class:`StateStore`. If equal AND a document exists, short-circuit
-   to ``noop_unchanged``.
-3. Fetch one closed source decision: materialize, delete, or defer without
-   mutation. Source-required deletes override ``on_missing=ignore``.
+1. Validate the source identity and resolve its route.
+2. Only POLICY sources may skip a fetch when the token, dependent census
+   and readable target still match.
+3. Fetch a source decision. A new REQUIRED snapshot can be read once more
+   before any write. Source-required deletes override ``on_missing=ignore``.
 4. For a materialized item, choose action per policy:
    * No existing doc and ``on_new=create`` -> ``create_document`` (201,
      synchronous).
@@ -125,6 +122,7 @@ OutcomeAction = Literal[
 #: One wording for a deferred create: the admission exists, publication is not
 #: terminal yet, and the retry must reuse that exact admission.
 CREATE_NOT_TERMINAL = "create admission accepted; publication not terminal yet"
+REPLACEMENT_SUPERSEDED = "replacement superseded; new source observation required"
 
 
 @dataclass(frozen=True)
@@ -294,17 +292,7 @@ class Orchestrator:
         a route and diff decision made for a different source state.
         """
         self._validate_ref_identity(item.ref)
-        requested_identity = (
-            requested_ref.kind,
-            requested_ref.item_id,
-            requested_ref.external_key,
-        )
-        materialized_identity = (
-            item.ref.kind,
-            item.ref.item_id,
-            item.ref.external_key,
-        )
-        if materialized_identity != requested_identity:
+        if item.ref.identity != requested_ref.identity:
             raise ValueError(
                 "materialized source identity does not match requested ref "
                 f"{requested_ref.kind}:{requested_ref.item_id}"
@@ -858,7 +846,11 @@ class Orchestrator:
             _validated_document_id(
                 head, library_id=route.library_id, external_key=item.ref.external_key
             )
-        if not self._owns_head(handle, head) or handle.result_checksum != item.payload_checksum:
+        if (
+            head is None
+            or not self._owns_head(handle, head)
+            or handle.result_checksum != item.payload_checksum
+        ):
             if confirmed:
                 return None
             return _outcome(
@@ -870,7 +862,7 @@ class Orchestrator:
                 deferred=True,
                 admission=handle,
             )
-        if not await self._required_copy_closure(item, route, handle, historical_attempts):
+        if not await self._required_copy_closure(item, route, head, historical_attempts):
             return _outcome(
                 item.ref,
                 route,
@@ -1110,6 +1102,9 @@ class Orchestrator:
                 library_id=str(library_id),
             )
             if attempt.needs_pending_intent:
+                if attempt.payload_receipt is not None:
+                    unresolved.append(REPLACEMENT_SUPERSEDED)
+                    continue
                 restored = await self._confirm_restored_denial(
                     item, route, attempt, snapshot, recovery_scope
                 )
@@ -1139,14 +1134,14 @@ class Orchestrator:
         self,
         item: SourceItem,
         route: ResolvedRoute,
-        handle: OperationHandle,
+        head: DocumentResource,
         historical_attempts: tuple[MaterializationAttempt, ...],
     ) -> bool:
         snapshot = await self._discover_exact_targets(item.ref, route)
         expected = {
             UUID(library): document
             for library, document, _ in self._required_copy_membership(
-                item, route, str(handle.document_id), historical_attempts
+                item, route, str(head.id), historical_attempts
             )
         }
         if snapshot.documents != expected:
@@ -1159,7 +1154,13 @@ class Orchestrator:
             for old in changed:
                 self._state.clear_move_priority(old)
             raise IronRagError("historical-copy retirement no longer denies public reads")
-        return self._owns_head(handle, snapshot.heads.get(route.library_id))
+        current = snapshot.heads.get(route.library_id)
+        return (
+            current is not None
+            and current.workspace_id == head.workspace_id
+            and current.readable_revision_id == head.readable_revision_id
+            and current.visibility_intent_id == head.visibility_intent_id
+        )
 
     @staticmethod
     def _required_copy_membership(
@@ -1268,6 +1269,17 @@ class Orchestrator:
                 released=len(released),
             )
 
+    def _routing_unchanged(
+        self, ref: SourceItemRef, route: ResolvedRoute, policy: PushPolicy
+    ) -> bool:
+        # A missing route on a tentative snapshot is not authority to delete.
+        try:
+            return (
+                self._policies.for_kind(ref.kind) == policy and self._router.resolve(ref) == route
+            )
+        except RoutingError:
+            return False
+
     def _fetch_deferred_outcome(
         self,
         ref: SourceItemRef,
@@ -1331,6 +1343,14 @@ class Orchestrator:
             return cached_absence
 
         fetch_result = await self._adapter.fetch(ref)
+        if (
+            isinstance(fetch_result, SourceFetchDeferred)
+            and (fresh := fetch_result.recheck_for(ref)) is not None
+            and self._routing_unchanged(fresh, route, policy)
+        ):
+            log.info("orchestrator.fetch_recheck", kind=ref.kind, item_id=ref.item_id)
+            ref = fresh
+            fetch_result = await self._adapter.fetch(ref)
         if isinstance(fetch_result, SourceFetchDeferred):
             return self._fetch_deferred_outcome(ref, route, current_location, fetch_result)
         if isinstance(fetch_result, SourceFetchDelete):
@@ -1345,6 +1365,13 @@ class Orchestrator:
             raise ValueError(
                 "materialization enforcement does not match enumerated ref for "
                 f"{ref.kind}:{ref.item_id}"
+            )
+        if (
+            fetch_result.enforcement is SourceMaterializationEnforcement.REQUIRED
+            and not self._routing_unchanged(ref, route, policy)
+        ):
+            return self._fetch_deferred_outcome(
+                ref, route, current_location, SourceFetchDeferred("routing changed during fetch")
             )
 
         (
@@ -2177,6 +2204,35 @@ class Orchestrator:
                 "cannot prove the original enrichment plan for this receipt"
             ) from exc
 
+    async def _published_successor(
+        self,
+        item: SourceItem,
+        route: ResolvedRoute,
+        handle: OperationHandle,
+        head: DocumentResource,
+        historical_attempts: tuple[MaterializationAttempt, ...],
+    ) -> bool:
+        if (
+            head.id != handle.document_id
+            or head.workspace_id != route.workspace_id
+            or head.status != "active"
+            or head.visibility_intent_id != handle.visibility_intent_id
+            or head.readable_revision_id is None
+            or handle.result_revision_id is None
+        ):
+            return False
+        # Inspection can also return an unpublished revision. Bracket it with
+        # matching public reads and never treat the successor as our receipt.
+        revision = await self._ironrag.get_inspection_revision(head.id)
+        return (
+            revision is not None
+            and revision.workspace_id == route.workspace_id
+            and revision.library_id == route.library_id
+            and revision.id == head.readable_revision_id
+            and revision.parent_revision_id == handle.result_revision_id
+            and await self._required_copy_closure(item, route, head, historical_attempts)
+        )
+
     async def _settle_revision(
         self,
         item: SourceItem,
@@ -2266,19 +2322,28 @@ class Orchestrator:
         if not attempt.intent_required:
             return attempt
         head = await self._ironrag.get_document(document_id)
+        if head is not None:
+            _validated_document_id(
+                head, library_id=route.library_id, external_key=item.ref.external_key
+            )
         if head is None or not self._owns_head(handle, head):
+            detail = "READY receipt does not own the current public head"
+            if (
+                not was_ready
+                and head is not None
+                and await self._published_successor(item, route, handle, head, historical_attempts)
+            ):
+                self._state.transition_materialization_attempt(attempt, phase="intent_superseded")
+                detail = REPLACEMENT_SUPERSEDED
             return _outcome(
                 item.ref,
                 route,
                 "skipped_changed",
                 document_id,
-                "READY receipt does not own the current public head",
+                detail,
                 deferred=True,
             )
-        _validated_document_id(
-            head, library_id=route.library_id, external_key=item.ref.external_key
-        )
-        if not await self._required_copy_closure(item, route, handle, historical_attempts):
+        if not await self._required_copy_closure(item, route, head, historical_attempts):
             return _outcome(
                 item.ref,
                 route,

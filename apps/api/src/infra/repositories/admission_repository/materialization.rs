@@ -6,7 +6,7 @@ use super::{
     AdmissionError, AdmissionFailpoint, AdmissionOutcome, ContentAdmissionBundle,
     ContentAdmissionRequest, ContentAdmissionTarget, RevisionAdmission,
     WebCaptureMaterializationAdmissionBundle, WebCaptureMaterializationAdmissionRequest,
-    check_failpoint, idempotency_scope, lock_library,
+    check_failpoint, idempotency_scope, lock_document_admission,
 };
 use crate::infra::repositories::content_mutation_repository::{
     self, ContentMutationRow, NewContentMutationItem,
@@ -25,7 +25,7 @@ async fn admit_web_duplicate_skip(
     mutation_id: Uuid,
     failpoint: Option<AdmissionFailpoint>,
 ) -> Result<Option<AdmissionOutcome<WebCaptureMaterializationAdmissionBundle>>, AdmissionError> {
-    let Some(document_id) = readable_duplicate(transaction, request).await? else {
+    let Some(document_id) = readable_duplicate(transaction, request, true).await? else {
         return Ok(None);
     };
     let message = format!("skipped: identical readable content for {}", request.final_url);
@@ -128,30 +128,63 @@ pub async fn admit_web_capture_materialization_with_failpoint(
     request: &WebCaptureMaterializationAdmissionRequest,
     failpoint: Option<AdmissionFailpoint>,
 ) -> Result<AdmissionOutcome<WebCaptureMaterializationAdmissionBundle>, AdmissionError> {
+    let mut transaction = content_mutation_repository::begin_source_write(
+        postgres,
+        request.workspace_id,
+        request.library_id,
+        &request.storage_key,
+        content_mutation_repository::SourceWrite::Worker,
+    )
+    .await?;
+    let outcome = admit_web_capture_in_transaction(&mut transaction, request, failpoint).await?;
+    check_failpoint(failpoint, AdmissionFailpoint::BeforeCommit)?;
+    transaction.commit().await?;
+    Ok(outcome)
+}
+
+pub(crate) async fn admit_web_capture_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &WebCaptureMaterializationAdmissionRequest,
+    failpoint: Option<AdmissionFailpoint>,
+) -> Result<AdmissionOutcome<WebCaptureMaterializationAdmissionBundle>, AdmissionError> {
     let mut replacement = request.replacement.clone().normalize()?;
     if replacement.source_uri.as_deref() != Some(request.final_url.as_str()) {
         return Err(AdmissionError::InvariantViolation(
             "web snapshot source URI differs from final URL",
         ));
     }
-    let mut transaction = postgres.begin().await?;
-    lock_library(&mut transaction, request.workspace_id, request.library_id).await?;
-    let (parent, parent_operation_id, run_state) =
-        lock_web_parent(&mut transaction, request).await?;
-    let key = page_idempotency_key(parent.id, &request.final_url);
+    let key = page_idempotency_key(request.mutation_id, &request.final_url);
     let scope = idempotency_scope(request.workspace_id, request.requested_by_principal_id);
-    let original = load_original_page_identity(
-        &mut transaction,
-        super::MutationKey {
-            workspace_id: request.workspace_id,
-            principal_id: request.requested_by_principal_id,
-            scope: &scope,
-            surface: &parent.request_surface,
-            key: Some(&key),
+    let surface = sqlx::query_scalar::<_, String>(
+        "select request_surface::text from content_mutation_reference where id = $1",
+    )
+    .bind(request.mutation_id)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(AdmissionError::InvariantViolation("web parent mutation missing"))?;
+    let page_key = super::MutationKey {
+        workspace_id: request.workspace_id,
+        principal_id: request.requested_by_principal_id,
+        scope: &scope,
+        surface: &surface,
+        key: Some(&key),
+    };
+    lock_document_admission(
+        transaction,
+        request.workspace_id,
+        request.library_id,
+        super::DocumentTarget::Create {
+            external_key: Some(&request.final_url),
+            key: page_key,
+            page: Some(request),
         },
-        parent_operation_id,
     )
     .await?;
+    let (parent, parent_operation_id, run_state) = lock_web_parent(transaction, request).await?;
+    if parent.request_surface != surface {
+        return Err(AdmissionError::InvariantViolation("web parent surface changed"));
+    }
+    let original = load_original_page_identity(transaction, page_key, parent_operation_id).await?;
     let target = if let Some(identity) = original.as_ref() {
         // The title is derived from the snapshot, not supplied by the caller.
         // A replay verifies the same source but keeps the title first admitted.
@@ -166,10 +199,8 @@ pub async fn admit_web_capture_materialization_with_failpoint(
     } else {
         ensure_open_web_parent(&parent.mutation_state, &run_state)?;
         if let Some(outcome) =
-            admit_web_duplicate_skip(&mut transaction, request, parent.id, failpoint).await?
+            admit_web_duplicate_skip(transaction, request, parent.id, failpoint).await?
         {
-            check_failpoint(failpoint, AdmissionFailpoint::BeforeCommit)?;
-            transaction.commit().await?;
             return Ok(outcome);
         }
         let document_id: Option<Uuid> = sqlx::query_scalar(
@@ -180,7 +211,7 @@ pub async fn admit_web_capture_materialization_with_failpoint(
         .bind(request.workspace_id)
         .bind(request.library_id)
         .bind(&request.final_url)
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut **transaction)
         .await?;
         document_id.map_or_else(
             || ContentAdmissionTarget::New {
@@ -214,7 +245,7 @@ pub async fn admit_web_capture_materialization_with_failpoint(
     // Only the owner of the outer transaction can fail immediately before commit.
     let child_failpoint = failpoint.filter(|point| *point != AdmissionFailpoint::BeforeCommit);
     let outcome = super::content::admit_content_in_transaction(
-        &mut transaction,
+        transaction,
         &content_request,
         super::AdmissionSource::Direct,
         child_failpoint,
@@ -236,7 +267,7 @@ pub async fn admit_web_capture_materialization_with_failpoint(
          from knowledge_revision where revision_id = $1 for share",
     )
     .bind(revision.id)
-    .fetch_one(&mut *transaction)
+    .fetch_one(&mut **transaction)
     .await?;
     ensure_revision_projection_matches(revision, &projection)?;
     if replayed {
@@ -250,6 +281,11 @@ pub async fn admit_web_capture_materialization_with_failpoint(
                 .item_state,
         )?;
     } else {
+        if revision.storage_key.as_deref() != Some(request.storage_key.as_str()) {
+            return Err(AdmissionError::InvariantViolation(
+                "new web revision lost its snapshot key",
+            ));
+        }
         ensure_revision_projection_is_pending(&projection)?;
         if let Some(unit) = &request.admitted_html {
             if unit.stage_name != INGEST_STAGE_EXTRACT_CONTENT
@@ -265,7 +301,7 @@ pub async fn admit_web_capture_materialization_with_failpoint(
                 ));
             }
             ingest_repository::upsert_content_revision_ingest_unit_completed_with_executor(
-                &mut *transaction,
+                &mut **transaction,
                 revision.id,
                 None,
                 unit,
@@ -273,8 +309,6 @@ pub async fn admit_web_capture_materialization_with_failpoint(
             .await?;
         }
     }
-    check_failpoint(failpoint, AdmissionFailpoint::BeforeCommit)?;
-    transaction.commit().await?;
     let bundle = WebCaptureMaterializationAdmissionBundle::Ingested(Box::new(bundle));
     Ok(if replayed {
         AdmissionOutcome::Replayed(bundle)
@@ -469,17 +503,26 @@ fn ensure_revision_projection_is_pending(
     Ok(())
 }
 
-async fn readable_duplicate(
+pub(super) async fn readable_duplicate(
     transaction: &mut Transaction<'_, Postgres>,
     request: &WebCaptureMaterializationAdmissionRequest,
-) -> Result<Option<Uuid>, AdmissionError> {
-    Ok(sqlx::query_scalar(
+    lock: bool,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let mut query = sqlx::QueryBuilder::new(
         "select d.id from content_document d join content_current_revision c on c.document_id = d.id
-         join content_revision r on r.id = c.revision_id
-         where d.workspace_id = $1 and d.library_id = $2 and r.checksum = $3
-         order by d.created_at, d.id limit 1 for no key update of d",
-    ).bind(request.workspace_id).bind(request.library_id).bind(&request.replacement.checksum)
-        .fetch_optional(&mut **transaction).await?)
+         join content_revision r on r.id = c.revision_id where d.workspace_id = ",
+    );
+    query
+        .push_bind(request.workspace_id)
+        .push(" and d.library_id = ")
+        .push_bind(request.library_id)
+        .push(" and r.checksum = ")
+        .push_bind(&request.replacement.checksum)
+        .push(" order by d.created_at, d.id limit 1");
+    if lock {
+        query.push(" for no key update of d");
+    }
+    query.build_query_scalar().fetch_optional(&mut **transaction).await
 }
 
 #[cfg(test)]

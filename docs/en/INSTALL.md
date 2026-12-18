@@ -9,8 +9,9 @@ data volume to PostgreSQL 19.**
 
 ## New installation
 
-You need Bash, Docker with `docker compose` and access to the images. For a
-small host with one worker and filesystem storage, start with 4 vCPU and
+To deploy, you need Bash, `curl` or `wget`, Docker with `docker compose` and
+access to the images. The installer uses Python 3 to validate the Compose
+configuration. For one worker and filesystem storage, start with 4 vCPU and
 6 GiB RAM. On this host the installer suggests `micro` for trials. Choose
 `small` for the standard Compose memory limits.
 
@@ -24,9 +25,10 @@ small host with one worker and filesystem storage, start with 4 vCPU and
    `--plan-only` does not pull images, write `.env` or check an existing
    database for compatibility. [Compare profiles and peaks](./CAPACITY-PLANNING.md#installer-profiles).
 
-2. Run the installer. It defaults to the latest public release in `./ironrag`.
-   To select a release and directory, pass them first:
-   `bash install.sh "$VERSION" "$INSTALL_DIR"`.
+2. The installer defaults to `./ironrag`. It compares the latest GitHub
+   release with the stable tags it finds and picks the highest version.
+   The tag can be newer than the release. To pin a release, pass its tag
+   and the directory first: `bash install.sh "$VERSION" "$INSTALL_DIR"`.
 
    ```sh
    bash install.sh --profile small
@@ -45,13 +47,13 @@ small host with one worker and filesystem storage, start with 4 vCPU and
    Images and scans need a Vision-capable `extract_text` binding. Upload a
    document and [check the processing result](./PIPELINE.md).
 
-Keep `.env` with the deployment backup in protected storage. The installer
-generates `IRONRAG_CREDENTIAL_MASTER_KEY` on first install. A new key cannot
-decrypt existing credentials. If volumes survive a lost `.env`, restore the
-original file. `--reset-volumes` deletes data. The volume name and both
-Compose labels (project and volume) must match. For older `ironrag`
-installations only, a standard name is enough if Docker confirms the volume
-has no labels.
+Keep a backup of `.env` in protected storage. If `IRONRAG_CREDENTIAL_MASTER_KEY`
+is missing or empty, the installer generates a new key even in an existing
+`.env`. It cannot decrypt old credentials. **Restore the original `.env`
+and key before rerunning the installer.**
+
+`--reset-volumes` deletes data. The installer requires a matching volume name
+and both Compose labels (project and volume). Without them it refuses the reset.
 
 ## Unattended installation
 
@@ -147,7 +149,12 @@ recalculate the [connection budget](./CAPACITY-PLANNING.md#connections-and-concu
 Check the installed version against the [release notes](../../CHANGELOG.md)
 and [schema transitions](./CLI.md#schema-rollout). Upgrade PostgreSQL major
 versions separately from application schema changes. Keep the project name,
-volumes, sources, keys and configuration. Verify a backup before changing data.
+volumes, sources, keys and configuration.
+
+Before upgrading, verify that you can restore the database and files to the
+same point in time with the saved keys. Create, transfer and verify backups
+without interrupting service or blocking writes. If you cannot do this online,
+postpone the upgrade. On failure, stop the backup, not the service.
 
 For a compatible upgrade, use the existing installation directory and an
 explicit release tag. Check the port, public origin, `docker-compose.yml` and
@@ -162,8 +169,9 @@ Custom origins stay unchanged.
 
 Canceling at the confirmation prompt or failing configuration validation leaves
 `.env` and volumes untouched. `IRONRAG_INSTALL_SKIP_DEPLOY=1` only prepares
-files. It skips Compose validation, image pulls and deployment, and leaves
-volumes alone even with `--reset-volumes`. Do not use it to recover a lost `.env`.
+files. It skips Docker Compose and image pulls and leaves volumes alone even
+with `--reset-volumes`. The installer rejects `COMPOSE_FILE` in `.env` or the
+environment even in this mode. Do not use it to recover a lost `.env`.
 
 During a confirmed reset the installer defers `HUP`, `INT` and `TERM` until
 it writes the new `.env`. If volume removal or file replacement fails, the
@@ -182,24 +190,52 @@ New installations use PostgreSQL 19 and pgvector 0.8.7. PostgreSQL 18 needs
 a logical migration to a new volume. For external PostgreSQL, follow the
 provider's major upgrade procedure and check pgvector compatibility.
 
+Before migrating, run `SHOW wal_level;` on the **PostgreSQL 18 source**.
+It must return `logical`. The default is `replica`, and
+[`wal_level` only takes effect at server startup](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-WAL-LEVEL).
+Check replication privileges, available slots and WAL senders on the
+[source](https://www.postgresql.org/docs/18/logical-replication-config.html)
+and available replication workers on the
+[target](https://www.postgresql.org/docs/19/logical-replication-config.html).
+If replication is not ready, do not start the dump. Schedule server
+configuration separately. Never restart the database for a backup.
+
 1. Test the migration on a copy in a separate PostgreSQL 19 cluster. Compare
    encoding, locale, extensions, roles, grants, the migration ledger, indexes
    and representative data. Measure the maintenance window.
-2. Stop writes from API, workers, connectors and scheduled jobs. Once writes
-   drain, take and verify a custom-format `pg_dump`. Save roles separately
-   if needed. Role dumps may include password hashes. Keep the old image,
-   old volume, content storage and keys.
-3. Initialize PostgreSQL 19 on a **new volume**. In Compose, change
-   `IRONRAG_POSTGRES_VOLUME_NAME` and start only the database with
-   `docker compose up -d --no-deps postgres`. For Helm, prepare a separate
-   cluster outside the live Service. At cutover, select its PVC in
-   `dependencies.postgres.persistence.existingClaim`.
-4. Restore with `pg_restore --exit-on-error`. Verify the server and pgvector
-   versions, migration ledger, row counts, grants and vector search.
-   Start the application and check readiness before reopening traffic.
+2. Prepare a separate PostgreSQL 19 cluster on a **new volume** without
+   switching the app. Keep the old volume, image, content storage and keys.
+   If you export roles separately, protect the dump: it may contain password hashes.
+3. Before taking the snapshot, check that the publication covers every table
+   that can change and that tables with updates or deletes have a usable
+   `REPLICA IDENTITY`. [Logical replication does not copy DDL](https://www.postgresql.org/docs/19/logical-replication-restrictions.html).
+   Defer migrations and indexing with new embedding dimensions until after
+   cutover. IronRAG creates vector tables on first use. Check queued jobs too.
+   Keep ordinary writes running. If the schema changes, keep the source as
+   primary and restart the migration from a new snapshot.
+4. Create a logical `pgoutput` slot on the source and export its snapshot.
+   Pass the snapshot name to `pg_dump --snapshot` and create a custom-format
+   dump. Keep the connection that created the slot open and idle until the
+   dump finishes. Restore the dump with
+   `pg_restore --exit-on-error --no-publications --no-subscriptions`.
+   Point the subscription at the same slot (`create_slot=false`, `copy_data=false`)
+   to apply changes since the snapshot without copying rows twice.
+5. Only at cutover, stop writes from the API, workers, connectors and scheduled
+   jobs. Drain transactions and confirm that the target applied the final write.
+   Copy each sequence's `last_value` and `is_called` from PostgreSQL 18. Compare schema,
+   data, sequences, server and pgvector versions, migration ledger, grants and
+   vector search. Do not switch if checks fail. Disable the subscription before
+   writing to the new database.
+6. Attach the verified volume. In Compose, set `IRONRAG_POSTGRES_VOLUME_NAME`
+   and start the database with `docker compose up -d --no-deps postgres`. In
+   Helm, select the PVC in `dependencies.postgres.persistence.existingClaim`.
+   Never run two PostgreSQL instances on the same volume. Start the app and
+   check readiness before reopening traffic.
 
-After the first write to the new database, switching back to the old volume
-would lose new data.
+Monitor disk space for WAL: the slot retains it on the source. When the
+migration finishes or you cancel it, drop the temporary subscription and
+confirm that its slot is gone. After the first write to the new database,
+switching back to the old volume would lose new data.
 
 ### Upgrade from v0.6.3 to v0.6.4
 
@@ -209,11 +245,11 @@ Use the release configuration and one verified backend image for migration,
 `startup`, API and worker. Retain the PostgreSQL, pgvector and Redis versions
 and the original content store.
 
-Block new requests, drain work and stop all writers, including external
-connectors and maintenance jobs. Prevent automatic restarts. Confirm writes
-have stopped and verify a coordinated database and file backup. Keep the
-v0.6.3 keys, configuration and images. The database and content store must
-remain available during the transition.
+Keep the v0.6.3 keys, configuration and images. After verifying the backup,
+start the maintenance window: block new requests, drain work and stop all
+writers, including external connectors and maintenance jobs. Prevent automatic
+restarts. Confirm writes have stopped. Keep the database and content store
+available for the migration.
 
 #### Compose
 
@@ -228,8 +264,7 @@ docker compose run --rm --no-deps --entrypoint /usr/local/bin/ironrag-maintenanc
   backend migrate text-publication-schema --json
 ```
 
-Apply only after a successful check and verified backup. Keep the image and
-environment unchanged between the check and apply.
+If the check succeeds, apply the migration with the same image and environment.
 
 ```sh
 docker compose run --rm --no-deps --entrypoint /usr/local/bin/ironrag-maintenance \

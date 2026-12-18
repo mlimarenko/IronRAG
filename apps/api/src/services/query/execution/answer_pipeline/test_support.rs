@@ -133,6 +133,7 @@ pub(super) fn prepared_for_single_shot(query_ir: QueryIR) -> super::PreparedAnsw
 
     super::PreparedAnswerQueryResult {
         structured: super::super::types::RuntimeStructuredQueryResult {
+            explicit_document_scope: None,
             planned_mode: RuntimeQueryMode::Hybrid,
             intent_profile: Default::default(),
             context_text: "context-fragment-a".to_string(),
@@ -174,7 +175,6 @@ pub(super) fn prepared_for_single_shot(query_ir: QueryIR) -> super::PreparedAnsw
                 context_text: None,
                 warning: None,
                 warning_kind: None,
-                library_summary: None,
             },
             retrieved_documents: vec![RuntimeRetrievedDocumentBrief {
                 title: "document-a".to_string(),

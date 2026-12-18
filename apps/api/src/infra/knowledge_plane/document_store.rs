@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::domains::query_ir::SourceSliceDirection;
 use crate::infra::knowledge_rows::{
     KnowledgeChunkReferenceMetadataRow, KnowledgeChunkRow, KnowledgeChunkSupportReferenceRow,
     KnowledgeDocumentRow, KnowledgeRevisionRow, KnowledgeStructuredBlockRow,
@@ -245,17 +246,11 @@ pub trait DocumentStore: Send + Sync {
         revision_id: Uuid,
         limit: usize,
     ) -> anyhow::Result<Vec<KnowledgeChunkRow>>;
-    async fn list_head_source_unit_blocks_by_revision(
+    /// Apply event bounds [start, end) before taking the slice, then return it in source order.
+    async fn list_source_unit_blocks_by_revision(
         &self,
         revision_id: Uuid,
-        limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
-        release_marker_required: bool,
-    ) -> anyhow::Result<Vec<KnowledgeStructuredBlockRow>>;
-    async fn list_tail_source_unit_blocks_by_revision(
-        &self,
-        revision_id: Uuid,
+        direction: SourceSliceDirection,
         limit: usize,
         temporal_start: Option<DateTime<Utc>>,
         temporal_end: Option<DateTime<Utc>>,

@@ -107,17 +107,24 @@ fn resolve_query_ir_target_document_ids(
     ir: &QueryIR,
     document_values: &[(Uuid, String)],
 ) -> BTreeSet<Uuid> {
-    if !ir.is_follow_up() {
-        let title_targets = explicit_multi_token_target_document_ids_from_values(
-            question,
-            document_value_refs(document_values),
-        );
-        if title_targets.len() == 1 {
-            return title_targets;
+    let explicit_only = super::matching::value_requires_explicit_document(ir);
+    if explicit_only || focused_document_phrase(ir).is_some() {
+        let targets =
+            super::answer_target_document_ids(question, ir, document_value_refs(document_values));
+        if explicit_only || !targets.is_empty() {
+            return single_target_or_empty(targets);
         }
+        return document_focus_target_ids(ir, document_values).unwrap_or_default();
+    }
+    let title_targets = explicit_multi_token_target_document_ids_from_values(
+        question,
+        document_value_refs(document_values),
+    );
+    if title_targets.len() == 1 {
+        return title_targets;
     }
     if query_ir_has_explicit_document_focus_target(ir)
-        && let Some(targets) = explicit_focus_target_document_ids(question, ir, document_values)
+        && let Some(targets) = explicit_focus_target_document_ids(question, document_values)
     {
         return targets;
     }
@@ -129,12 +136,8 @@ fn resolve_query_ir_target_document_ids(
 
 fn explicit_focus_target_document_ids(
     question: &str,
-    ir: &QueryIR,
     document_values: &[(Uuid, String)],
 ) -> Option<BTreeSet<Uuid>> {
-    if ir.is_follow_up() {
-        return None;
-    }
     if let Some(current_question) = structured_current_question_segment(question) {
         let targets = document_ids_matching_focus_values(&[current_question], document_values);
         if targets.len() == 1 {
@@ -146,6 +149,40 @@ fn explicit_focus_target_document_ids(
     (!targets.is_empty()).then_some(targets)
 }
 
+/// A lookup may name an embedded title or section rather than its containing file.
+pub(crate) fn focused_document_phrase(ir: &QueryIR) -> Option<&str> {
+    use super::super::technical_answer_identity::has_complete_token_or_structural_match;
+    let hint = ir.document_focus.as_ref()?.hint.trim();
+    if ir.act != QueryAct::RetrieveValue
+        || ir.scope != QueryScope::SingleDocument
+        || !ir.targets(QueryTargetKind::Document)
+        || ir.is_follow_up()
+        || ir.source_slice.is_some()
+    {
+        return None;
+    }
+    let normalized_hint = hint.to_lowercase();
+    if hint.split_whitespace().nth(1).is_some()
+        && ir.target_entities.iter().any(|entity| {
+            entity.role == super::EntityRole::Modifier
+                && entity.label.trim().to_lowercase() == normalized_hint
+        })
+    {
+        return Some(hint);
+    }
+    let mut subjects = ir
+        .target_entities
+        .iter()
+        .filter(|entity| entity.role == super::EntityRole::Subject)
+        .map(|entity| entity.label.trim())
+        .filter(|label| {
+            label.split_whitespace().nth(1).is_some()
+                && has_complete_token_or_structural_match(hint, label)
+        });
+    let subject = subjects.next()?;
+    subjects.next().is_none().then_some(subject)
+}
+
 fn document_focus_target_ids(
     ir: &QueryIR,
     document_values: &[(Uuid, String)],
@@ -154,7 +191,17 @@ fn document_focus_target_ids(
     if hint.is_empty() {
         return None;
     }
-    let targets = document_ids_matching_focus_hint(hint, document_values);
+    let mut targets = document_ids_matching_focus_hint(hint, document_values);
+    if let Some(phrase) = focused_document_phrase(ir) {
+        let tokens = normalized_alnum_tokens(phrase, 1);
+        targets = document_values
+            .iter()
+            .filter(|(id, value)| {
+                targets.contains(id) && tokens.is_subset(&normalized_alnum_tokens(value, 1))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+    }
     if targets.len() == 1 {
         return Some(targets);
     }

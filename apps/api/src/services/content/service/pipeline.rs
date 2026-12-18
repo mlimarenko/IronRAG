@@ -53,11 +53,10 @@ use crate::{
 use super::{
     AdmitDocumentCommand, AdmitMutationCommand, AppendInlineMutationCommand,
     ContentMutationAdmission, ContentService, CreateDocumentAdmission, GRAPH_STATE_DEGRADED,
-    MaterializeRevisionGraphCandidatesCommand, MaterializeWebCaptureCommand,
-    MaterializedWebCapture, ReplaceInlineMutationCommand, RevisionAdmission, UpdateMutationCommand,
-    UploadInlineDocumentCommand, graph_extract_success_message,
-    graph_state_after_successful_extract, infer_inline_mime_type, map_mutation_item_row,
-    merge_appended_bytes, sha256_hex_bytes, source_uri_for_inline_payload,
+    MaterializeRevisionGraphCandidatesCommand, ReplaceInlineMutationCommand, RevisionAdmission,
+    UpdateMutationCommand, UploadInlineDocumentCommand, graph_extract_success_message,
+    graph_state_after_successful_extract, infer_inline_mime_type, merge_appended_bytes,
+    sha256_hex_bytes, source_uri_for_inline_payload,
 };
 
 struct InlineAttemptHeartbeatGuard {
@@ -159,7 +158,7 @@ impl ContentService {
             &command.file_bytes,
         )?;
         let replacement = command.replacement_identity()?;
-        let (storage_key, mut staged_blob) = self
+        let (storage_key, staged_blob) = self
             .persist_inline_file_source_with_storage_lock(
                 state,
                 InlineFileSourceInput {
@@ -180,92 +179,30 @@ impl ContentService {
         {
             crate::shared::cancellation::one_shot_pause_probe::pause().await;
         }
-        let admission = self
-            .admit_document_source(
-                state,
-                AdmitDocumentCommand {
-                    workspace_id: command.workspace_id,
-                    library_id: command.library_id,
-                    external_key: command.external_key,
-                    file_name: Some(replacement.file_name.clone()),
-                    idempotency_key: command.idempotency_key,
-                    created_by_principal_id: command.requested_by_principal_id,
-                    request_surface: command.request_surface.clone(),
-                    source_identity: command.source_identity.clone(),
-                    revision: Some(RevisionAdmission {
-                        content_source_kind: "upload".to_string(),
-                        replacement,
-                        visibility_intent_id: None,
-                        base_revision_id: None,
-                        storage_key: Some(storage_key),
-                    }),
-                    parent_external_key: command.parent_external_key,
-                    enrichment_scope: command.enrichment_scope,
-                },
-                Some(&command.file_bytes),
-            )
-            .await?;
-        // Admission committed a revision that references the blob;
-        // disarm releases the library storage lock.
-        staged_blob.disarm();
-        Ok(admission)
-    }
-
-    pub async fn materialize_web_capture(
-        &self,
-        state: &AppState,
-        command: MaterializeWebCaptureCommand,
-    ) -> Result<MaterializedWebCapture, ApiError> {
-        let replacement = ironrag_contracts::documents::ReplacementIdentity {
-            checksum: command.checksum,
-            byte_size: command.byte_size,
-            mime_type: command.mime_type,
-            file_name: command.file_name,
-            title: command.title,
-            language_code: None,
-            source_uri: Some(command.final_url.clone()),
-            document_hint: None,
-        };
-        let admission = admission_repository::admit_web_capture_materialization_with_failpoint(
-            &state.persistence.postgres,
-            &admission_repository::WebCaptureMaterializationAdmissionRequest {
+        self.admit_document_source(
+            state,
+            AdmitDocumentCommand {
                 workspace_id: command.workspace_id,
                 library_id: command.library_id,
-                mutation_id: command.mutation_id,
-                final_url: command.final_url,
-                replacement,
-                storage_key: command.storage_key,
-                requested_by_principal_id: command.requested_by_principal_id,
-                priority: 100,
-                admitted_html: command.admitted_html,
+                external_key: command.external_key,
+                file_name: Some(replacement.file_name.clone()),
+                idempotency_key: command.idempotency_key,
+                created_by_principal_id: command.requested_by_principal_id,
+                request_surface: command.request_surface.clone(),
+                source_identity: command.source_identity.clone(),
+                revision: Some(RevisionAdmission {
+                    content_source_kind: "upload".to_string(),
+                    replacement,
+                    visibility_intent_id: None,
+                    base_revision_id: None,
+                    storage_key: Some(storage_key),
+                }),
+                parent_external_key: command.parent_external_key,
+                enrichment_scope: command.enrichment_scope,
             },
-            None,
+            Some((&command.file_bytes, staged_blob)),
         )
         .await
-        .map_err(|error| {
-            ApiError::internal_with_log(error, "web capture materialization admission failed")
-        })?
-        .into_bundle();
-        match admission {
-            admission_repository::WebCaptureMaterializationAdmissionBundle::Ingested(bundle) => {
-                let revision = bundle.revision.ok_or(ApiError::Internal)?;
-                let item = bundle.item.ok_or(ApiError::Internal)?;
-                let job = bundle.job.ok_or(ApiError::Internal)?;
-                Ok(MaterializedWebCapture::Ingested {
-                    document: super::map_document_row(bundle.document),
-                    revision: Box::new(super::map_revision_row(revision)),
-                    mutation_item: map_mutation_item_row(item),
-                    job_id: job.id,
-                })
-            }
-            admission_repository::WebCaptureMaterializationAdmissionBundle::DuplicateContent {
-                existing_document_id,
-                item,
-            } => Ok(MaterializedWebCapture::DuplicateContent {
-                existing_document_id,
-                mutation_item: map_mutation_item_row(item),
-            }),
-        }
     }
 
     pub async fn append_inline_mutation(
@@ -302,7 +239,7 @@ impl ContentService {
             )
         })?;
         let merged_checksum = format!("sha256:{}", sha256_hex_bytes(&merged_bytes));
-        let (storage_key, mut staged_blob) = self
+        let (storage_key, staged_blob) = self
             .persist_inline_file_source_with_storage_lock(
                 state,
                 InlineFileSourceInput {
@@ -315,7 +252,7 @@ impl ContentService {
             )
             .await?;
         let admission = self
-            .admit_mutation(
+            .admit_revision_mutation(
                 state,
                 AdmitMutationCommand {
                     workspace_id: command.workspace_id,
@@ -348,11 +285,10 @@ impl ContentService {
                     // never carries a bounded plan (the HTTP boundary refuses it).
                     enrichment_scope: None,
                 },
+                admission_repository::AdmissionSource::Direct,
+                Some(staged_blob),
             )
             .await?;
-        // `admit_mutation` committed a revision that references the blob;
-        // disarm releases the library storage lock.
-        staged_blob.disarm();
         if admission.replayed {
             return Ok(admission);
         }
@@ -382,7 +318,7 @@ impl ContentService {
             .map_or(admission_repository::AdmissionSource::Direct, |operation_id| {
                 admission_repository::AdmissionSource::PendingIntent { operation_id }
             });
-        let (storage_key, mut staged_blob) = self
+        let (storage_key, staged_blob) = self
             .persist_inline_file_source_with_storage_lock(
                 state,
                 InlineFileSourceInput {
@@ -394,35 +330,31 @@ impl ContentService {
                 },
             )
             .await?;
-        let admission = self
-            .admit_revision_mutation(
-                state,
-                AdmitMutationCommand {
-                    workspace_id: command.workspace_id,
-                    library_id: command.library_id,
-                    document_id: command.document_id,
-                    operation_kind: "replace".to_string(),
-                    idempotency_key: command.idempotency_key,
-                    requested_by_principal_id: command.requested_by_principal_id,
-                    request_surface: command.request_surface,
-                    source_identity: command.source_identity,
-                    revision: Some(RevisionAdmission {
-                        content_source_kind: "replace".to_string(),
-                        replacement,
-                        visibility_intent_id: command.visibility_intent_id,
-                        base_revision_id: command.base_revision_id,
-                        storage_key: Some(storage_key),
-                    }),
-                    parent_async_operation_id: None,
-                    enrichment_scope: command.enrichment_scope,
-                },
-                source,
-            )
-            .await?;
-        // `admit_revision_mutation` committed a revision that references the blob;
-        // disarm releases the library storage lock.
-        staged_blob.disarm();
-        Ok(admission)
+        self.admit_revision_mutation(
+            state,
+            AdmitMutationCommand {
+                workspace_id: command.workspace_id,
+                library_id: command.library_id,
+                document_id: command.document_id,
+                operation_kind: "replace".to_string(),
+                idempotency_key: command.idempotency_key,
+                requested_by_principal_id: command.requested_by_principal_id,
+                request_surface: command.request_surface,
+                source_identity: command.source_identity,
+                revision: Some(RevisionAdmission {
+                    content_source_kind: "replace".to_string(),
+                    replacement,
+                    visibility_intent_id: command.visibility_intent_id,
+                    base_revision_id: command.base_revision_id,
+                    storage_key: Some(storage_key),
+                }),
+                parent_async_operation_id: None,
+                enrichment_scope: command.enrichment_scope,
+            },
+            source,
+            Some(staged_blob),
+        )
+        .await
     }
 }
 

@@ -2,6 +2,70 @@ use super::*;
 use crate::services::query::execution::RuntimeMatchedRelationship;
 
 #[test]
+fn dated_graph_context_keeps_only_passages_anchored_in_the_final_chunks() {
+    use crate::domains::query_ir::TemporalConstraint;
+    use crate::services::query::execution::{
+        structured_query_pipeline::select_graph_context,
+        types::{RetrievalBundle, SelectedGraphContextLine},
+    };
+
+    let mut ir = inventory_entity_ir("alpha-core");
+    let index = graph_index_with_nodes(vec![runtime_graph_node(
+        "alpha-core",
+        "artifact",
+        Some("All-time summary"),
+    )]);
+    let event = ordinary_chunk("alpha-core", "March event");
+    let passage = |chunk_id| {
+        SelectedGraphContextLine::passage(
+            "event".into(),
+            "event".into(),
+            event.document_id,
+            event.revision_id,
+            chunk_id,
+        )
+    };
+    let supported = passage(Some(event.chunk_id));
+    let passages = vec![passage(None), passage(Some(Uuid::now_v7())), supported.clone()];
+    let mut bundle = RetrievalBundle {
+        chunks: vec![event],
+        entities: vec![RuntimeMatchedEntity {
+            node_id: Uuid::now_v7(),
+            label: "alpha-core".into(),
+            node_type: "artifact".into(),
+            summary: Some("Undated".into()),
+            score: None,
+        }],
+        relationships: vec![RuntimeMatchedRelationship {
+            edge_id: Uuid::now_v7(),
+            relation_type: "uses".into(),
+            from_node_id: Uuid::now_v7(),
+            from_label: "alpha-core".into(),
+            to_node_id: Uuid::now_v7(),
+            to_label: "beta".into(),
+            summary: Some("Undated".into()),
+            support_count: 1,
+            score: None,
+        }],
+    };
+    ir.temporal_constraints.push(TemporalConstraint {
+        surface: "2026-03".into(),
+        start: Some("2026-03-01T03:00:00+03:00".into()),
+        end: None,
+    });
+    let open = select_graph_context(&ir, &mut bundle, &index, passages.clone());
+    assert_eq!(open[0].evidence_text(), Some("All-time summary"));
+    assert_eq!(open[1..], passages);
+    assert_eq!((bundle.entities.len(), bundle.relationships.len()), (1, 1));
+
+    ir.temporal_constraints[0].end = Some("2026-04-01T00:00:00Z".into());
+    assert_eq!(select_graph_context(&ir, &mut bundle, &index, passages), [supported.clone()]);
+    assert!(bundle.entities.is_empty() && bundle.relationships.is_empty());
+    bundle.chunks.clear();
+    assert!(select_graph_context(&ir, &mut bundle, &index, vec![supported]).is_empty());
+}
+
+#[test]
 fn target_entity_context_lines_surface_explicit_graph_summaries() {
     let mut query_ir = entity_ir();
     query_ir.target_entities = vec![

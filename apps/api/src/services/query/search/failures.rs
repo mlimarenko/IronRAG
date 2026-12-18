@@ -87,45 +87,6 @@ fn log_preserved_partial_vectors(revision_id: Uuid, attempt_id: Uuid) {
     );
 }
 
-/// Decide cleanup from the preserved typed error, never from its display text.
-pub(super) async fn fail_embed_chunks_by_typed_policy<T>(
-    state: &AppState,
-    revision_id: Uuid,
-    expected_source_truth_version: i64,
-    ingest_attempt: IngestVectorWriteFence,
-    cleanup_owned_vector_ids: &BTreeSet<Uuid>,
-    error: anyhow::Error,
-) -> std::result::Result<T, QueryServiceError> {
-    let error = QueryServiceError::from(error);
-    if error.preserves_partial_vectors() {
-        return fail_embed_chunks_preserving_partial(revision_id, error);
-    }
-    fail_embed_chunks_after_cleanup(
-        state,
-        revision_id,
-        expected_source_truth_version,
-        ingest_attempt,
-        cleanup_owned_vector_ids,
-        anyhow::Error::new(error),
-    )
-    .await
-}
-
-/// Preserve completed batches only for an explicitly typed provider failure.
-/// Readiness remains count-gated, so a partial revision cannot become ready.
-pub(super) fn fail_embed_chunks_preserving_partial<T>(
-    revision_id: Uuid,
-    error: QueryServiceError,
-) -> std::result::Result<T, QueryServiceError> {
-    debug_assert!(error.preserves_partial_vectors());
-    tracing::warn!(
-        revision_id = %revision_id,
-        error = %error,
-        "embed_chunk stage failed transiently; preserving persisted chunk vectors for retry",
-    );
-    Err(error)
-}
-
 /// Cancellation and lease loss deliberately preserve rows already committed by
 /// this attempt. The retry/count gate owns recovery; destructive cleanup here
 /// could race a replacement attempt after the cancellation signal was raised.

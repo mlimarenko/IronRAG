@@ -213,8 +213,24 @@ impl AiCatalogService {
         library_id: Uuid,
         binding_purpose: AiBindingPurpose,
     ) -> Result<Option<ResolvedRuntimeBinding>, ApiError> {
-        let mut rows = ai_repository::list_effective_runtime_bindings(
+        self.resolve_active_runtime_binding_with_executor(
+            state,
             &state.persistence.postgres,
+            library_id,
+            binding_purpose,
+        )
+        .await
+    }
+
+    pub(crate) async fn resolve_active_runtime_binding_with_executor<'e>(
+        &self,
+        state: &AppState,
+        executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+        library_id: Uuid,
+        binding_purpose: AiBindingPurpose,
+    ) -> Result<Option<ResolvedRuntimeBinding>, ApiError> {
+        let mut rows = ai_repository::list_effective_runtime_bindings(
+            executor,
             library_id,
             &[binding_purpose.as_str().to_string()],
         )

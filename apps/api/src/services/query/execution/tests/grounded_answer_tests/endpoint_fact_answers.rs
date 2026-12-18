@@ -108,6 +108,39 @@ fn endpoint_fact_resolves_when_its_block_best_covers_the_ask() {
 }
 
 #[test]
+fn endpoint_fact_needs_the_complete_case_sensitive_route_in_the_selected_source() {
+    let question =
+        "Which readiness endpoint does the Subject Alpha gateway serve on its admin listener?";
+    let ir = query_ir_with_act_scope_and_target_types(
+        QueryAct::RetrieveValue,
+        QueryScope::SingleDocument,
+        ["endpoint", "network", "service"],
+    );
+    let (evidence, mut chunk) = endpoint_block_competition_fixture(
+        "/status/ready is the Subject Alpha gateway readiness endpoint served on the admin listener.",
+    );
+    chunk.chunk_id = Uuid::now_v7();
+    for (route, expected) in [
+        ("/status/ready-v2", false),
+        ("/status/Ready", false),
+        ("/proxy/https://gateway.example/status/ready", false),
+        ("https://gateway.example/status/ready", true),
+        ("`/status/ready`", true),
+    ] {
+        chunk.source_text =
+            format!("Subject Alpha gateway readiness endpoint on the admin listener: GET {route}");
+        chunk.excerpt = focused_excerpt_for(&chunk.source_text, &[], 75);
+        let answer = build_deterministic_grounded_answer(
+            question,
+            &ir,
+            &evidence,
+            std::slice::from_ref(&chunk),
+        );
+        assert_eq!(answer.is_some(), expected, "{route}: {answer:?}");
+    }
+}
+
+#[test]
 fn endpoint_fact_support_terms_break_same_kind_ties() {
     let document_id = Uuid::now_v7();
     let revision_id = Uuid::now_v7();
@@ -264,6 +297,38 @@ fn build_deterministic_grounded_answer_uses_exact_wsdl_literal_without_agent_loo
 
     assert!(answer.contains("inventory"));
     assert!(answer.contains("`http://demo.local:8080/inventory-api/ws/inventory.wsdl`"));
+}
+
+#[test]
+fn url_alone_cannot_answer_a_compound_document_or_handler_lookup() {
+    let url = "https://service.test/contract";
+    let evidence = AuthoritativeAnswerEvidence {
+        bundle: None,
+        chunk_rows: Vec::new(),
+        structured_blocks: Vec::new(),
+        technical_facts: vec![KnowledgeTechnicalFactRow {
+            fact_kind: "url".into(),
+            normalized_value_text: url.into(),
+            normalized_value_exact: url.into(),
+            normalized_value_json: json!(url),
+            display_value: url.into(),
+            ..sample_technical_fact_row(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7())
+        }],
+    };
+    let ask =
+        |question: &str, ir: &_| build_deterministic_grounded_answer(question, ir, &evidence, &[]);
+    let mut ir = query_ir_with_act_scope_literals_and_target_types(
+        QueryAct::RetrieveValue,
+        QueryScope::SingleDocument,
+        ["service"],
+        ["url", "base_url"],
+    );
+    assert!(ask("Which URL?", &ir).is_some_and(|answer| answer.contains(url)));
+    use crate::domains::query_ir::QueryTargetKind as Target;
+    ir.target_types.extend([Target::Document, Target::Field, Target::Version]);
+    assert!(ask("Which fields, version and URL?", &ir).is_none());
+    ir.target_types = vec![Target::Endpoint, Target::Status, Target::ErrorMessage];
+    assert!(ask("Which status and message does the endpoint return?", &ir).is_none());
 }
 
 #[test]
@@ -574,11 +639,43 @@ fn build_deterministic_grounded_answer_abstains_when_endpoint_candidate_misses_p
 
 #[test]
 fn build_deterministic_grounded_answer_uses_multi_document_endpoint_facts() {
-    let checkout_document_id = Uuid::now_v7();
-    let rewards_document_id = Uuid::now_v7();
-    let checkout_revision_id = Uuid::now_v7();
-    let rewards_revision_id = Uuid::now_v7();
-
+    let owner = |name| (Uuid::now_v7(), Uuid::now_v7(), name);
+    let checkout = owner("checkout_server_reference.pdf");
+    let rewards = owner("rewards_service_reference.pdf");
+    let profile = owner("profile_service_reference.pdf");
+    let mut evidence = AuthoritativeAnswerEvidence {
+        bundle: None,
+        chunk_rows: Vec::new(),
+        structured_blocks: Vec::new(),
+        technical_facts: Vec::new(),
+    };
+    let mut chunks = Vec::new();
+    for (owner, index, score, path, text) in [
+        (rewards, 0, 0.94, "/v1/accounts", "/v1/accounts\nGET\nGet Rewards Service account list."),
+        (
+            checkout,
+            0,
+            0.96,
+            "/cardChanged",
+            "GET /cardChanged\nGet card change history for checkout server.",
+        ),
+        (
+            checkout,
+            1,
+            0.71,
+            "/system/info",
+            "Public checkout server API.\nGET\n/system/info\nGet current Checkout Server status.",
+        ),
+        (
+            profile,
+            0,
+            0.99,
+            "/customer-profile/ws/",
+            "Customer profile service WSDL: GET /customer-profile/ws/",
+        ),
+    ] {
+        chunks.push(add_get_endpoint(&mut evidence, owner, index, score, path, text));
+    }
     let answer = build_deterministic_grounded_answer(
         "If an agent needs the current Checkout Server status and separately the Rewards Service account list, which two endpoints are needed?",
         &query_ir_with_act_scope_literals_and_target_types(
@@ -587,72 +684,24 @@ fn build_deterministic_grounded_answer_uses_multi_document_endpoint_facts() {
             ["current status checkout server", "accounts rewards service"],
             ["endpoint"],
         ),
-        &AuthoritativeAnswerEvidence {
-            bundle: None,
-            chunk_rows: Vec::new(),
-            structured_blocks: Vec::new(),
-            technical_facts: vec![
-                KnowledgeTechnicalFactRow {
-                    fact_kind: "endpoint_path".to_string(),
-                    normalized_value_text: "/system/info".to_string(),
-                    normalized_value_exact: "/system/info".to_string(),
-                    normalized_value_json: json!("/system/info"),
-                    display_value: "/system/info".to_string(),
-                    qualifiers_json: json!([{ "key": "method", "value": "GET" }]),
-                    ..sample_technical_fact_row(
-                        Uuid::now_v7(),
-                        checkout_document_id,
-                        checkout_revision_id,
-                    )
-                },
-                KnowledgeTechnicalFactRow {
-                    fact_kind: "endpoint_path".to_string(),
-                    normalized_value_text: "/v1/accounts".to_string(),
-                    normalized_value_exact: "/v1/accounts".to_string(),
-                    normalized_value_json: json!("/v1/accounts"),
-                    display_value: "/v1/accounts".to_string(),
-                    qualifiers_json: json!([{ "key": "method", "value": "GET" }]),
-                    ..sample_technical_fact_row(
-                        Uuid::now_v7(),
-                        rewards_document_id,
-                        rewards_revision_id,
-                    )
-                },
-            ],
-        },
-        &[
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: None,
-                document_id: rewards_document_id,
-                document_label: "rewards_service_reference.pdf".to_string(),
-                excerpt: "GET /v1/accounts returns the Rewards Service account list.".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(0.94),
-                source_text: repair_technical_layout_noise(
-                    "/v1/accounts\nGET\nGet Rewards Service account list.",
-                ),
-            },
-            RuntimeMatchedChunk {
-                chunk_id: Uuid::now_v7(),
-                revision_id: Uuid::now_v7(),
-                chunk_index: 0,
-                chunk_kind: None,
-                document_id: checkout_document_id,
-                document_label: "checkout_server_reference.pdf".to_string(),
-                excerpt: "To get the current Checkout Server status, send a GET request to /system/info.".to_string(),
-                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-                score: Some(0.71),
-                source_text: repair_technical_layout_noise(
-                    "Public checkout server API.\nhttp://demo.local:8080/checkout-api/rest/system/info\nGET\n/system/info\nGet current Checkout Server status.",
-                ),
-            },
-        ],
+        &evidence,
+        &chunks,
     )
     .unwrap_or_default();
 
     assert!(answer.contains("`GET /v1/accounts`"));
     assert!(answer.contains("`GET /system/info`"));
+    assert!(!answer.contains("cardChanged") && !answer.contains("/customer-profile/ws/"));
+    let single = build_deterministic_grounded_answer(
+        "Which endpoint returns the current Checkout Server status?",
+        &query_ir_with_act_scope_literals_and_target_types(
+            QueryAct::RetrieveValue,
+            QueryScope::SingleDocument,
+            ["current status checkout server"],
+            ["endpoint"],
+        ),
+        &evidence,
+        &chunks,
+    );
+    assert_eq!(single.as_deref(), Some("The endpoint is `GET /system/info`."));
 }

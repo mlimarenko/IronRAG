@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -12,7 +15,13 @@ use ironrag_backend::{
         ChatRequest, ChatResponse, EmbeddingBatchRequest, EmbeddingBatchResponse, EmbeddingRequest,
         EmbeddingResponse, LlmGateway, VisionRequest, VisionResponse,
     },
-    shared::secret_encryption::SecretPurpose,
+    shared::{
+        provider_http::{
+            DispatchRequestEvidence, ProviderDispatchAdmission, ProviderSurface,
+            test_runtime_binding_authority,
+        },
+        secret_encryption::SecretPurpose,
+    },
 };
 
 pub(super) struct IngestAiFixtureConfig<'a> {
@@ -33,16 +42,29 @@ pub(super) struct IngestAiFixtureConfig<'a> {
     pub(super) panic_on: Option<&'static str>,
 }
 
-#[derive(Clone)]
-struct IngestAiGateway {
+pub(super) struct IngestAiGateway {
+    admission: Arc<dyn ProviderDispatchAdmission>,
+    provider_id: Uuid,
     embedding_dimensions: usize,
     fixture_name: &'static str,
     graph_output: &'static str,
     io_delay: Option<Duration>,
     panic_on: Option<&'static str>,
+    block_embedding: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    calls: Mutex<Vec<&'static str>>,
 }
 
 impl IngestAiGateway {
+    pub(super) fn block_next_embedding(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (entered, receiver) = tokio::sync::oneshot::channel();
+        *self.block_embedding.lock().unwrap() = Some(entered);
+        receiver
+    }
+
+    pub(super) fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().clone()
+    }
+
     async fn apply_delay(&self) {
         if let Some(delay) = self.io_delay {
             tokio::time::sleep(delay).await;
@@ -61,6 +83,7 @@ impl IngestAiGateway {
 #[async_trait]
 impl LlmGateway for IngestAiGateway {
     async fn generate(&self, mut request: ChatRequest) -> Result<ChatResponse> {
+        self.calls.lock().unwrap().push("generate");
         self.apply_delay().await;
         if self.panic_on == Some("generate") {
             panic!("IRG-199 test: injected panic in the extract_graph provider call");
@@ -75,6 +98,7 @@ impl LlmGateway for IngestAiGateway {
     }
 
     async fn embed(&self, mut request: EmbeddingRequest) -> Result<EmbeddingResponse> {
+        self.calls.lock().unwrap().push("embed");
         self.apply_delay().await;
         Ok(EmbeddingResponse {
             provider_kind: std::mem::take(&mut request.provider_kind),
@@ -89,11 +113,36 @@ impl LlmGateway for IngestAiGateway {
         &self,
         mut request: EmbeddingBatchRequest,
     ) -> Result<EmbeddingBatchResponse> {
+        let context = test_runtime_binding_authority(
+            &request.provider_kind,
+            self.provider_id,
+            &request.model_name,
+            "https://provider.invalid",
+        )
+        .attest(ProviderSurface::Embeddings, None);
+        let mut permit = self
+            .admission
+            .admit(
+                &context,
+                &DispatchRequestEvidence {
+                    method: &reqwest::Method::POST,
+                    url: &reqwest::Url::parse("https://provider.invalid/v1/embeddings")?,
+                    body: &json!({"model": request.model_name, "input": request.inputs}),
+                },
+            )
+            .await?;
+        self.calls.lock().unwrap().push("embed_many");
+        let blocked = self.block_embedding.lock().unwrap().take();
+        if let Some(entered) = blocked {
+            let _ = entered.send(());
+            return std::future::pending().await;
+        }
         self.apply_delay().await;
         if self.panic_on == Some("embed_many") {
             panic!("IRG-199 test: injected panic in the embed_chunk provider call");
         }
         let embeddings = request.inputs.iter().map(|_| self.embedding()).collect();
+        permit.complete_send();
         Ok(EmbeddingBatchResponse {
             provider_kind: std::mem::take(&mut request.provider_kind),
             model_name: std::mem::take(&mut request.model_name),
@@ -117,7 +166,7 @@ pub(super) async fn configure_ingest_ai_fixture(
     workspace_id: Uuid,
     library_id: Uuid,
     config: IngestAiFixtureConfig<'_>,
-) -> Result<()> {
+) -> Result<Arc<IngestAiGateway>> {
     let provider = ai_repository::list_provider_catalog(&state.persistence.postgres)
         .await
         .with_context(|| format!("failed to list {} provider catalog", config.fixture_name))?
@@ -201,12 +250,17 @@ pub(super) async fn configure_ingest_ai_fixture(
         .with_context(|| format!("failed to create {} {purpose} binding", config.fixture_name))?;
     }
 
-    state.llm_gateway = Arc::new(IngestAiGateway {
+    let gateway = Arc::new(IngestAiGateway {
+        admission: Arc::clone(&state.dispatch_admission),
+        provider_id: provider.id,
         embedding_dimensions,
         fixture_name: config.fixture_name,
         graph_output: config.graph_output,
         io_delay: config.io_delay,
         panic_on: config.panic_on,
+        block_embedding: Default::default(),
+        calls: Default::default(),
     });
-    Ok(())
+    state.llm_gateway = gateway.clone();
+    Ok(gateway)
 }

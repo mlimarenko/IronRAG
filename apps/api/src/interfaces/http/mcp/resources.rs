@@ -455,7 +455,7 @@ mod tests {
             principal_id: Uuid::nil(),
             parent_principal_id: None,
             workspace_id: None,
-            token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken),
+            token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
             scopes: Vec::new(),
             grants,
             workspace_memberships: Vec::new(),

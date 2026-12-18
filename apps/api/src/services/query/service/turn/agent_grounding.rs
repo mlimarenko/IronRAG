@@ -1,4 +1,7 @@
 use super::*;
+use crate::domains::query_ir::QueryTargetKind;
+use crate::interfaces::http::auth::reload_request_authority;
+use crate::services::query::execution::semantic_verification::admitted_source_from_chunk_row;
 
 fn context_reference_set_grounding_count(
     reference_set: &KnowledgeContextBundleReferenceSetRow,
@@ -316,6 +319,266 @@ async fn append_materialized_chunk_references(
     Ok(())
 }
 
+/// Persist only whole search chunks whose admitted window is still readable and
+/// whose canonical replay text and coordinates still match that window.
+pub(super) async fn persist_admitted_search_chunks(
+    state: &AppState,
+    auth: &AuthContext,
+    execution: &query_repository::QueryExecutionRow,
+    bundle_id: Uuid,
+    grounding: &AssistantGroundingEvidence,
+) -> anyhow::Result<()> {
+    let candidates: Vec<_> = grounding
+        .document_references
+        .iter()
+        .filter_map(|reference| reference.exact_chunk_window.map(|window| (reference, window)))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    // Write with the caller's current authority, not the one captured when the
+    // turn started: a revocation before persistence must not create new links.
+    let fresh = reload_request_authority(state, auth).await?;
+    let stale = || ApiError::resource_not_found("query_execution", execution.id);
+    fresh.require_any_scope(crate::interfaces::http::authorization::POLICY_MCP_MEMORY_READ)?;
+    let ids = candidates.iter().map(|(_, window)| window.chunk_id).collect::<Vec<_>>();
+    let chunks = state.document_store.list_chunks_by_ids(&ids).await?;
+    let mut admitted = Vec::new();
+    for (reference, window) in candidates {
+        let Some(chunk) = chunks.iter().find(|chunk| chunk.chunk_id == window.chunk_id) else {
+            return Err(stale().into());
+        };
+        if !exact_chunk_persistence_eligible(
+            reference,
+            window,
+            chunk,
+            execution.workspace_id,
+            execution.library_id,
+        ) {
+            return Err(stale().into());
+        }
+        // Access and currentness are rechecked after loading the chunk.
+        let read = crate::services::mcp::access::resolve_document_state(
+            &fresh,
+            state,
+            window.document_id,
+            crate::interfaces::http::authorization::POLICY_MCP_MEMORY_READ,
+        )
+        .await?;
+        if read.snapshot.suppressed || !read.snapshot.is_active()
+            || read.library.workspace_id != execution.workspace_id
+            || read.library.id != execution.library_id
+            || !exact_chunk_current_document_matches(
+                reference, window, read.latest_revision_id,
+                read.readability_state == crate::mcp_types::McpReadabilityState::Readable,
+                read.content.as_deref(),
+            )
+            || !crate::infra::repositories::content_document_head_repository::document_read_snapshot_is_current(
+                &state.persistence.postgres, &read.snapshot,
+            ).await?
+        {
+            return Err(stale().into());
+        }
+        admitted.push(query_repository::AdmittedSearchChunk {
+            chunk: chunk.clone(),
+            snapshot: read.snapshot,
+            rank: reference.rank,
+        });
+    }
+    if admitted.is_empty() {
+        return Ok(());
+    }
+    let mut authority = fresh;
+    let mut retried = false;
+    loop {
+        let mut tx = state.persistence.postgres.begin().await?;
+        query_repository::append_admitted_search_chunks(
+            &mut tx,
+            execution.id,
+            bundle_id,
+            execution.workspace_id,
+            execution.library_id,
+            &admitted,
+            super::super::session::ADMITTED_SEARCH_CHUNK_REASON,
+        )
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::RowNotFound => anyhow::Error::from(stale()),
+            other => other.into(),
+        })?;
+        let check = crate::interfaces::http::auth::lock_document_read_authority(
+            state,
+            &mut tx,
+            authority,
+            execution.workspace_id,
+            execution.library_id,
+            admitted.iter().map(|candidate| candidate.chunk.document_id),
+        )
+        .await;
+        if let Err(error) = check {
+            tx.rollback().await?;
+            // Activity updates can briefly hold the session or token row.
+            if !retried
+                && error
+                    .downcast_ref::<sqlx::Error>()
+                    .and_then(sqlx::Error::as_database_error)
+                    .is_some_and(|db| db.code().as_deref() == Some("55P03"))
+            {
+                retried = true;
+                authority = reload_request_authority(state, auth).await?;
+                continue;
+            }
+            return Err(error);
+        }
+        tx.commit().await?;
+        return Ok(());
+    }
+}
+
+fn exact_chunk_current_document_matches(
+    reference: &crate::services::query::assistant_grounding::AssistantGroundingDocumentReference,
+    window: crate::mcp_types::McpExactChunkWindow,
+    current_revision: Option<Uuid>,
+    readable: bool,
+    content: Option<&str>,
+) -> bool {
+    let Some(length) = window.end_offset.checked_sub(window.start_offset) else {
+        return false;
+    };
+    readable
+        && current_revision == Some(window.revision_id)
+        && content.is_some_and(|text| {
+            text.chars().skip(window.start_offset).take(length).eq(reference.excerpt.chars())
+        })
+}
+
+fn exact_chunk_persistence_eligible(
+    reference: &crate::services::query::assistant_grounding::AssistantGroundingDocumentReference,
+    window: crate::mcp_types::McpExactChunkWindow,
+    chunk: &crate::infra::knowledge_rows::KnowledgeChunkRow,
+    workspace_id: Uuid,
+    library_id: Uuid,
+) -> bool {
+    reference.exact_chunk_window == Some(window)
+        && window.workspace_id == workspace_id
+        && window.library_id == library_id
+        && reference.document_id == window.document_id
+        && reference.revision_id == Some(window.revision_id)
+        && reference.slice_start_offset == window.start_offset
+        && reference.slice_end_offset == window.end_offset
+        && window.matches_source(chunk, &reference.excerpt)
+}
+
+#[cfg(test)]
+mod exact_chunk_tests {
+    use super::*;
+    use crate::infra::knowledge_rows::KnowledgeChunkRow;
+    use crate::services::query::assistant_grounding::AssistantGroundingDocumentReference;
+
+    #[test]
+    fn exact_chunk_persistence_requires_scope_revision_span_text_and_admission() {
+        let chunk = KnowledgeChunkRow {
+            chunk_id: Uuid::from_u128(1),
+            workspace_id: Uuid::from_u128(2),
+            library_id: Uuid::from_u128(3),
+            document_id: Uuid::from_u128(4),
+            revision_id: Uuid::from_u128(5),
+            chunk_index: 0,
+            chunk_kind: Some("paragraph".into()),
+            content_text: "exact source".into(),
+            normalized_text: "exact source".into(),
+            span_start: Some(0),
+            span_end: Some(12),
+            token_count: None,
+            support_block_ids: vec![],
+            section_path: vec![],
+            heading_trail: vec![],
+            literal_digest: None,
+            chunk_state: "ready".into(),
+            text_generation: None,
+            vector_generation: None,
+            quality_score: None,
+            window_text: None,
+            occurred_at: None,
+            occurred_until: None,
+        };
+        let window = crate::mcp_types::McpExactChunkWindow {
+            workspace_id: chunk.workspace_id,
+            library_id: chunk.library_id,
+            chunk_id: chunk.chunk_id,
+            document_id: chunk.document_id,
+            revision_id: chunk.revision_id,
+            start_offset: 0,
+            end_offset: 12,
+        };
+        let mut reference = AssistantGroundingDocumentReference {
+            exact_chunk_window: Some(window),
+            document_id: chunk.document_id,
+            revision_id: Some(chunk.revision_id),
+            document_title: String::new(),
+            source_uri: None,
+            source_access: None,
+            slice_start_offset: 0,
+            slice_end_offset: 12,
+            excerpt: "exact source".into(),
+            rank: 1,
+        };
+        let check = |reference: &AssistantGroundingDocumentReference, chunk: &KnowledgeChunkRow| {
+            exact_chunk_persistence_eligible(
+                reference,
+                window,
+                chunk,
+                Uuid::from_u128(2),
+                Uuid::from_u128(3),
+            )
+        };
+        assert!(check(&reference, &chunk));
+        assert!(exact_chunk_current_document_matches(
+            &reference,
+            window,
+            Some(window.revision_id),
+            true,
+            Some("exact source")
+        ));
+        assert!(!exact_chunk_current_document_matches(
+            &reference,
+            window,
+            Some(Uuid::from_u128(99)),
+            true,
+            Some("exact source")
+        ));
+        assert!(!exact_chunk_current_document_matches(
+            &reference,
+            window,
+            Some(window.revision_id),
+            false,
+            Some("exact source")
+        ));
+        assert!(!exact_chunk_current_document_matches(
+            &reference,
+            window,
+            Some(window.revision_id),
+            true,
+            Some("wrong source")
+        ));
+        reference.excerpt = "other source".into();
+        assert!(!check(&reference, &chunk));
+        reference.excerpt = "exact source".into();
+        reference.revision_id = Some(Uuid::from_u128(99));
+        assert!(!check(&reference, &chunk));
+        reference.revision_id = Some(chunk.revision_id);
+        reference.slice_end_offset = 11;
+        assert!(!check(&reference, &chunk));
+        reference.slice_end_offset = 12;
+        let mut stale = chunk.clone();
+        stale.chunk_state = "processing".into();
+        assert!(!check(&reference, &stale));
+        stale = chunk.clone();
+        stale.library_id = Uuid::from_u128(99);
+        assert!(!check(&reference, &stale));
+    }
+}
+
 /// Evidence inputs for verifying an agent answer against the tool evidence
 /// gathered during the agent loop.
 pub(super) struct AgentAnswerVerificationRequest<'a> {
@@ -328,21 +591,31 @@ pub(super) struct AgentAnswerVerificationRequest<'a> {
 
 pub(super) fn admitted_manifest_chunks(
     manifest: &AgentEvidenceManifest,
+    rows: &[crate::infra::knowledge_rows::KnowledgeChunkRow],
 ) -> Vec<crate::services::query::execution::RuntimeMatchedChunk> {
     manifest
         .sources
         .iter()
-        .map(|source| crate::services::query::execution::RuntimeMatchedChunk {
-            chunk_id: source.chunk_id,
-            document_id: source.document_id,
-            revision_id: source.document_revision_id,
-            chunk_index: 0,
-            chunk_kind: None,
-            document_label: String::new(),
-            excerpt: String::new(),
-            score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
-            score: None,
-            source_text: source.text.clone(),
+        .map(|source| {
+            // Metadata can qualify a source already shown to the agent. It
+            // must never admit a new source or replace the text it saw.
+            let row = rows.iter().find(|row| {
+                row.chunk_id == source.chunk_id
+                    && row.chunk_state == "ready"
+                    && &admitted_source_from_chunk_row(row) == source
+            });
+            crate::services::query::execution::RuntimeMatchedChunk {
+                chunk_id: source.chunk_id,
+                document_id: source.document_id,
+                revision_id: source.document_revision_id,
+                chunk_index: row.map_or(0, |row| row.chunk_index),
+                chunk_kind: row.and_then(|row| row.chunk_kind.clone()),
+                document_label: String::new(),
+                excerpt: String::new(),
+                score_kind: crate::services::query::execution::RuntimeChunkScoreKind::Relevance,
+                score: None,
+                source_text: source.text.clone(),
+            }
         })
         .collect()
 }
@@ -395,17 +668,41 @@ pub(super) async fn prepare_agent_verification_stage_with_manifest(
         serde_json::json!([]),
     )
     .await?;
-    let reference_context =
+    let mut reference_context = if include_bundle_blocks {
         load_execution_prepared_reference_context(state, execution.id).await.map_err(|error| {
             anyhow::anyhow!("failed to hydrate UI agent verifier evidence: {error}")
-        })?;
+        })?
+    } else {
+        // Live synthesis needs the compiled IR, not the bundle's unadmitted
+        // facts, graph evidence, blocks or document previews.
+        super::super::ExecutionPreparedReferenceContext {
+            bundle_refs: state
+                .context_store
+                .get_bundle_reference_set_by_query_execution(execution.id)
+                .await?,
+            ..Default::default()
+        }
+    };
     let query_ir = reference_context
         .bundle_refs
         .as_ref()
         .and_then(|refs| query_ir_from_bundle_diagnostics(&refs.bundle.assembly_diagnostics));
     let intent_profile = query_intent_profile_from_query_ir(query_ir.as_ref());
+    if !include_bundle_blocks
+        && !manifest.sources.is_empty()
+        && query_ir.as_ref().is_some_and(|ir| {
+            ir.targets(QueryTargetKind::TableAverage) || ir.targets(QueryTargetKind::TableFrequency)
+        })
+    {
+        let ids = manifest.sources.iter().map(|source| source.chunk_id).collect::<Vec<_>>();
+        reference_context.chunk_rows = state.document_store.list_chunks_by_ids(&ids).await?;
+        reference_context.chunk_rows.retain(|row| {
+            row.workspace_id == execution.workspace_id && row.library_id == execution.library_id
+        });
+    }
+    let primary_answer_chunks = admitted_manifest_chunks(manifest, &reference_context.chunk_rows);
     let mut authoritative_evidence = AuthoritativeAnswerEvidence {
-        bundle: reference_context.bundle_refs.as_ref().map(|refs| refs.bundle.clone()),
+        bundle: reference_context.bundle_refs.map(|refs| refs.bundle),
         chunk_rows: reference_context.chunk_rows,
         structured_blocks: reference_context.structured_block_rows,
         technical_facts: reference_context.technical_fact_rows,
@@ -417,7 +714,6 @@ pub(super) async fn prepare_agent_verification_stage_with_manifest(
         authoritative_evidence = composed_verification_evidence(authoritative_evidence);
     }
     let prompt_context = manifest.source_context(assistant_grounding);
-    let primary_answer_chunks = admitted_manifest_chunks(manifest);
     let verification = verify_answer_against_authoritative_evidence(AnswerVerificationRequest {
         question: &execution.query_text,
         answer: answer_text,

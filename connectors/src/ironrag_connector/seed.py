@@ -31,6 +31,7 @@ script entry the connector ships).
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
 
 from .config import BaseConnectorSettings
 from .ironrag import DocumentResource, IronRagClient, IronRagError
@@ -79,11 +80,12 @@ def _owned_document_identity(
 
 async def _seed_async(settings: BaseConnectorSettings, adapter: SourceAdapter) -> dict[str, int]:
     router = Router(load_routing_config(settings.routing_config_path))
-    state = StateStore(settings.state_db_path)
     counts: dict[str, int] = {"libraries": 0, "docs_scanned": 0, "rows_inserted": 0}
 
-    ironrag = IronRagClient(settings)
-    try:
+    async with AsyncExitStack() as resources:
+        state = StateStore.open_writer(settings, adapter.name)
+        resources.callback(state.close)
+        ironrag = await resources.enter_async_context(IronRagClient(settings))
         await router.initialize(ironrag.resolve_library_refs)
         for library_id in router.target_libraries():
             counts["libraries"] += 1
@@ -113,9 +115,6 @@ async def _seed_async(settings: BaseConnectorSettings, adapter: SourceAdapter) -
                 library_id=str(library_id),
                 rows_inserted=counts["rows_inserted"],
             )
-    finally:
-        await ironrag.aclose()
-        state.close()
     return counts
 
 

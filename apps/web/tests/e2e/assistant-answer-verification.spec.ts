@@ -8,7 +8,12 @@ import type {
   SemanticVerificationReport,
 } from '../../src/shared/api/generated'
 import type { DocumentsMockConfig } from '../../src/shared/api/mocks/e2e'
-import { openMockedApp, selectAssistantConversation, watchBrowserIssues } from './mock-app'
+import {
+  completedAssistantReply,
+  openMockedApp,
+  selectAssistantConversation,
+  watchBrowserIssues,
+} from './mock-app'
 
 // A saved answer whose evidence projection has a semantic report but no
 // reference rows: the case where the report used to be unreachable because the
@@ -36,6 +41,7 @@ const HELD_SESSION_ID = 'session-held-turn'
 const HELD_SESSION_TITLE = 'Held answer turn'
 const HELD_QUESTION = 'Which retention policy applies to this workspace?'
 const HELD_ANSWER = 'The retention window is recorded in the access handbook.'
+const HELD_WARNING = 'The source title needs review.'
 const HELD_EXECUTION_ID = '0192f0aa-0000-7000-8000-000000000454'
 const HELD_TURN_TIME = '2026-11-20T09:00:00.000Z'
 
@@ -327,7 +333,7 @@ function heldTurnDetail(): Record<string, unknown> {
     runtimeSummary: { acceptedAt: HELD_TURN_TIME, completedAt: HELD_TURN_TIME },
     technicalFactReferences: [],
     verificationState: 'verified',
-    verificationWarnings: [],
+    verificationWarnings: [{ code: 'review', message: HELD_WARNING }],
   }
 }
 
@@ -547,7 +553,8 @@ for (const { theme, width } of VIEWPORTS) {
     await expect(reply).toHaveClass(/is-working/)
     await expect(reply.getByRole('status')).toHaveText('Preparing an answer')
     await expect(reply.locator('.message-actions')).toHaveCount(0)
-    await expect(reply.getByRole('button', { name: 'Copy message' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Copy message' })).toHaveCount(1)
+    await expect(completedAssistantReply(page)).toHaveCount(0)
     await expect(
       page.locator('.message-list').getByText(HELD_QUESTION, { exact: true }),
     ).toBeVisible()
@@ -563,7 +570,9 @@ for (const { theme, width } of VIEWPORTS) {
     })
 
     await page.evaluate(() => window.__IRONRAG_RELEASE_QUERY_TURN__?.())
-    await expect(reply.getByText(HELD_ANSWER, { exact: true })).toBeVisible()
+    await expect(reply.locator('.verification-warnings')).toHaveText(HELD_WARNING)
+    await expect(completedAssistantReply(page)).toHaveText(HELD_ANSWER)
+    await expect(completedAssistantReply(page)).toBeVisible()
     await expect(reply).not.toHaveClass(/is-working/)
     await expect(reply.getByRole('status')).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'New conversation', exact: true })).toBeEnabled()

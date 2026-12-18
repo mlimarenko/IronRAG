@@ -448,7 +448,8 @@ export type AssistantAnswerCandidateProvenance = {
 export type AssistantAnswerDisposition = 'non_terminal' | 'factual_ready' | 'safe_fallback' | 'clarification';
 
 /**
- * Ranked citation linking an execution to a retrieved chunk.
+ * Citation linking an execution to a chunk. Rank and score are `null` when
+ * the chunk was cited without being returned by retrieval.
  */
 export type AssistantChunkReference = {
     /**
@@ -473,21 +474,22 @@ export type AssistantChunkReference = {
      */
     executionId: string;
     /**
-     * Position assigned by evidence ranking.
+     * Position assigned by evidence ranking, or `null` when retrieval did not rank it.
      */
-    rank: number;
+    rank: number | null;
     /**
      * Source revision ID. Can be `null` for older citations or deleted documents.
      */
     revisionId?: string | null;
     /**
-     * Relevance score used to rank the chunk.
+     * Relevance score used to rank the chunk, or `null` when retrieval did not rank it.
      */
-    score: number;
+    score: number | null;
     /**
      * Headings above the chunk, outermost first.
      */
     sectionPath?: Array<string>;
+    sourceAccess?: AssistantContentSourceAccess | null;
 };
 
 /**
@@ -1407,6 +1409,7 @@ export type BillingExecutionCost = {
     costCoverage: CostCoverageStatus;
     currencyCode?: string | null;
     id: string;
+    libraryId: string;
     owningExecutionId: string;
     owningExecutionKind: BillingExecutionOwnerKind;
     providerCallCount: number;
@@ -1416,9 +1419,15 @@ export type BillingExecutionCost = {
     totalCost?: string | null;
     unpricedProviderCallCount: number;
     updatedAt: string;
+    workspaceId: string;
 };
 
 export type BillingExecutionOwnerKind = 'query_execution' | 'graph_extraction_attempt' | 'ingest_attempt' | 'mcp_document_read' | 'knowledge_search';
+
+export type BillingExecutionRef = {
+    owningExecutionId: string;
+    owningExecutionKind: BillingExecutionOwnerKind;
+};
 
 export type BillingProviderCall = {
     bindingId?: string | null;
@@ -2679,7 +2688,7 @@ export type GraphEdge = {
  */
 export type GraphGenerationSummary = {
     /**
-     * Monotonic generation number currently serving graph reads.
+     * Highest revision number with a ready graph in this library, or zero if none is ready.
      */
     activeGraphGeneration: number;
     /**
@@ -2687,11 +2696,11 @@ export type GraphGenerationSummary = {
      */
     degradedState?: string | null;
     /**
-     * Persistent generation identifier when materialization has started.
+     * Identifier derived from the library's text, vector and graph generations and their status.
      */
     generationId?: string | null;
     /**
-     * Time at which the generation status last changed.
+     * Creation time of the latest library revision in this summary.
      */
     updatedAt?: string | null;
 };
@@ -2821,7 +2830,7 @@ export type GraphStatus = 'empty' | 'building' | 'rebuilding' | 'ready' | 'parti
 export type GraphSurface = {
     convergenceStatus?: GraphConvergenceStatus | null;
     /**
-     * Total directed edges available in the active view.
+     * Directed edges in the readable graph. Zero without a readable graph.
      */
     edgeCount: number;
     /**
@@ -2841,7 +2850,7 @@ export type GraphSurface = {
      */
     libraryId: string;
     /**
-     * Total nodes available in the active view.
+     * Nodes in the readable graph, including document nodes. Zero without a readable graph.
      */
     nodeCount: number;
     /**
@@ -2850,7 +2859,7 @@ export type GraphSurface = {
     nodes: Array<GraphNode>;
     readinessSummary?: GraphReadinessSummary | null;
     /**
-     * Number of distinct relation classes in the active view.
+     * Distinct relation types among the counted edges.
      */
     relationCount: number;
     /**
@@ -2862,7 +2871,7 @@ export type GraphSurface = {
      */
     typedFactDocumentCount: number;
     /**
-     * Time at which the graph snapshot was last refreshed.
+     * Last update to the stored graph snapshot, or null if no snapshot exists.
      */
     updatedAt?: string | null;
     /**
@@ -3276,19 +3285,19 @@ export type KnowledgeLibrarySummaryResponse = {
         [key: string]: number;
     };
     /**
-     * Last stored count; only usable when graphStatus is ready, partial or empty.
+     * Directed edges in the readable graph. Zero without a readable graph.
      */
     edgeCount: number;
     graphReadyDocumentCount: number;
     graphSparseDocumentCount: number;
     /**
-     * Effective publication status, including denial before derived cleanup.
+     * Graph status after checking the current source revisions.
      */
     graphStatus: GraphStatus;
     latestGeneration?: KnowledgeLibraryGeneration | null;
     libraryId: string;
     /**
-     * Last stored count; only usable when graphStatus is ready, partial or empty.
+     * Nodes in the readable graph, including document nodes. Zero without a readable graph.
      */
     nodeCount: number;
     typedFactDocumentCount: number;
@@ -3693,8 +3702,8 @@ export type LlmContextSnapshot = {
  */
 export type LlmIterationDebug = {
     /**
-     * Use these query IDs, not `childRuntimeExecutionIds`, to fetch a child
-     * execution's details or `llm-context`.
+     * Query IDs paired with `childRuntimeExecutionIds` in call order. Includes
+     * clarifications and rejected answers. Use query IDs to fetch details and costs.
      */
     childQueryExecutionIds: Array<string>;
     /**
@@ -4381,12 +4390,27 @@ export type ResponseToolCallDebug = {
      */
     argumentsJson: string;
     /**
+     * Billing owners of `search_documents` or `read_document` sends, including
+     * failed or unconfirmed attempts. `[]` means no new send; `null` means
+     * not recorded or not applicable.
+     */
+    billingExecutions?: Array<BillingExecutionRef> | null;
+    /**
+     * For a failed `grounded_answer`, whether the server admitted a child
+     * before the error. Null means not recorded or not applicable.
+     */
+    childStartedBeforeError?: boolean | null;
+    /**
      * Tool duration in milliseconds, or `null` if not recorded.
      */
     durationMs?: number | null;
     id: string;
     isError: boolean;
     name: string;
+    /**
+     * Earlier query reused by this tool without starting a new execution.
+     */
+    replayedQueryExecutionId?: string | null;
     /**
      * Raw arguments emitted by the model when server-side defaults or
      * guards changed the executable payload.
@@ -4826,9 +4850,13 @@ export type SemanticUnitVerdict = {
      */
     unitId: string;
     /**
-     * Computed evidence used for exact count assertions in this unit.
+     * Computed evidence used for exact occurrence assertions in this unit.
      */
     wordCountClaims?: Array<SemanticWordCountClaim>;
+    /**
+     * Computed evidence used for exact distinct-document assertions in this unit.
+     */
+    wordDocumentCountClaims?: Array<SemanticWordDocumentCountClaim>;
 };
 
 /**
@@ -4941,6 +4969,11 @@ export type SemanticWordCount = {
      */
     libraryId: string;
     /**
+     * Exact number of distinct documents with at least one occurrence.
+     * Absent only in observations recorded before this field existed.
+     */
+    matchingDocuments?: number | null;
+    /**
      * SHA-256 of the entire counted text snapshot, not of the displayed rows.
      */
     snapshotSha256: string;
@@ -4988,6 +5021,34 @@ export type SemanticWordCountClaim = {
  * Scope of one exact-count assertion.
  */
 export type SemanticWordCountClaimScope = 'library' | 'authorized_documents' | 'document';
+
+/**
+ * An exact distinct-document count asserted by an answer unit and checked
+ * against one observation.
+ */
+export type SemanticWordDocumentCountClaim = {
+    /**
+     * Exact document-metric assertion within its answer unit.
+     */
+    assertion: string;
+    /**
+     * Identifier of the exact count observation used to check the assertion.
+     */
+    evidenceId: string;
+    /**
+     * Distinct document count asserted by the answer unit.
+     */
+    matchingDocuments: number;
+    /**
+     * Scope asserted by the answer, not the scope the verifier expects.
+     */
+    scope: SemanticWordDocumentCountClaimScope;
+};
+
+/**
+ * Scope of one distinct-document count assertion.
+ */
+export type SemanticWordDocumentCountClaimScope = 'library' | 'authorized_documents';
 
 export type ServiceIdentityCredentialResponse = {
     credential: string;
@@ -7087,17 +7148,25 @@ export type GetBillingExecutionCostData = {
 
 export type GetBillingExecutionCostErrors = {
     /**
-     * Caller is not authenticated
+     * Invalid execution kind or ID
+     */
+    400: unknown;
+    /**
+     * Authentication or access to costs in this scope is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the execution's library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
-     * No measured provider-call evidence for the execution
+     * Execution or its library not found, or no provider call recorded
      */
     404: unknown;
+    /**
+     * The execution has confirmed charges in multiple currencies
+     */
+    409: unknown;
 };
 
 export type GetBillingExecutionCostResponses = {
@@ -7122,8 +7191,17 @@ export type ListBillingChargesData = {
         executionId: string;
     };
     query?: {
+        /**
+         * Pass `nextCursor` from the previous page of the same endpoint and resource.
+         */
         cursor?: string;
+        /**
+         * Rows per page. Defaults to 50. The server clamps the value to 1–500.
+         */
         limit?: number;
+        /**
+         * Request the total row count, not the sum of charges. Defaults to false.
+         */
         includeTotal?: boolean;
     };
     url: '/v1/billing/executions/{executionKind}/{executionId}/charges';
@@ -7131,22 +7209,26 @@ export type ListBillingChargesData = {
 
 export type ListBillingChargesErrors = {
     /**
-     * Invalid cursor
+     * Invalid execution kind, ID or pagination parameters
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication or access to costs in this scope is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the execution's library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * Execution or its library not found
+     */
+    404: unknown;
 };
 
 export type ListBillingChargesResponses = {
     /**
-     * Charges for individual usage records
+     * Confirmed charges for individual usage records
      */
     200: BillingChargePage;
 };
@@ -7166,8 +7248,17 @@ export type ListBillingProviderCallsData = {
         executionId: string;
     };
     query?: {
+        /**
+         * Pass `nextCursor` from the previous page of the same endpoint and resource.
+         */
         cursor?: string;
+        /**
+         * Rows per page. Defaults to 50. The server clamps the value to 1–500.
+         */
         limit?: number;
+        /**
+         * Request the total row count, not the sum of charges. Defaults to false.
+         */
         includeTotal?: boolean;
     };
     url: '/v1/billing/executions/{executionKind}/{executionId}/provider-calls';
@@ -7175,17 +7266,21 @@ export type ListBillingProviderCallsData = {
 
 export type ListBillingProviderCallsErrors = {
     /**
-     * Invalid cursor
+     * Invalid execution kind, ID or pagination parameters
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication or access to costs in this scope is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the execution's library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * Execution or its library not found
+     */
+    404: unknown;
 };
 
 export type ListBillingProviderCallsResponses = {
@@ -7211,13 +7306,25 @@ export type GetLibraryCostSummaryData = {
 
 export type GetLibraryCostSummaryErrors = {
     /**
-     * Caller is not authenticated
+     * Invalid library ID
+     */
+    400: unknown;
+    /**
+     * Authentication or access to costs in this scope is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * Library not found
+     */
+    404: unknown;
+    /**
+     * The library has confirmed charges in multiple currencies
+     */
+    409: unknown;
 };
 
 export type GetLibraryCostSummaryResponses = {
@@ -7238,8 +7345,17 @@ export type ListBillingLibraryDocumentCostsData = {
         libraryId: string;
     };
     query?: {
+        /**
+         * Pass `nextCursor` from the previous page of the same endpoint and resource.
+         */
         cursor?: string;
+        /**
+         * Rows per page. Defaults to 50. The server clamps the value to 1–500.
+         */
         limit?: number;
+        /**
+         * Request the total row count, not the sum of charges. Defaults to false.
+         */
         includeTotal?: boolean;
     };
     url: '/v1/billing/libraries/{libraryId}/document-costs';
@@ -7247,17 +7363,25 @@ export type ListBillingLibraryDocumentCostsData = {
 
 export type ListBillingLibraryDocumentCostsErrors = {
     /**
-     * Invalid cursor
+     * Invalid library ID or pagination parameters
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication or access to costs in this scope is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * Library not found
+     */
+    404: unknown;
+    /**
+     * A document or execution has confirmed charges in multiple currencies
+     */
+    409: unknown;
 };
 
 export type ListBillingLibraryDocumentCostsResponses = {
@@ -7283,13 +7407,25 @@ export type GetWorkspaceCostSummaryData = {
 
 export type GetWorkspaceCostSummaryErrors = {
     /**
-     * Caller is not authenticated
+     * Invalid workspace ID
+     */
+    400: unknown;
+    /**
+     * Authentication or access to costs in this scope is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the workspace
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * Workspace not found
+     */
+    404: unknown;
+    /**
+     * The workspace has confirmed charges in multiple currencies
+     */
+    409: unknown;
 };
 
 export type GetWorkspaceCostSummaryResponses = {
@@ -9546,11 +9682,11 @@ export type ListIamTokensData = {
 
 export type ListIamTokensErrors = {
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not an IAM administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
 };
@@ -9573,17 +9709,21 @@ export type MintIamTokenData = {
 
 export type MintIamTokenErrors = {
     /**
-     * Invalid request payload
+     * Invalid token request or permission for the chosen scope
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not an IAM administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * A requested library was not found
+     */
+    404: unknown;
 };
 
 export type MintIamTokenResponses = {
@@ -9609,11 +9749,11 @@ export type DeleteIamTokenData = {
 
 export type DeleteIamTokenErrors = {
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not an IAM administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -9645,11 +9785,11 @@ export type GetIamTokenData = {
 
 export type GetIamTokenErrors = {
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not an IAM administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -9685,11 +9825,11 @@ export type PatchIamTokenErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not an IAM administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -9716,11 +9856,11 @@ export type ListIamUsersData = {
 
 export type ListIamUsersErrors = {
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not a system administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
 };
@@ -9747,11 +9887,11 @@ export type CreateIamUserErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not a system administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -9783,11 +9923,11 @@ export type DeleteIamUserData = {
 
 export type DeleteIamUserErrors = {
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not a system administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -9823,11 +9963,11 @@ export type PatchIamUserData = {
 
 export type PatchIamUserErrors = {
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not a system administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -9863,11 +10003,11 @@ export type GetIamUserAccessData = {
 
 export type GetIamUserAccessErrors = {
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not a system administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -9903,11 +10043,11 @@ export type SetIamUserAccessErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * A user session with the admin role is required
      */
     401: unknown;
     /**
-     * Caller is not a system administrator
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -9938,11 +10078,11 @@ export type GetIngestActivityData = {
 
 export type GetIngestActivityErrors = {
     /**
-     * Caller is not authenticated
+     * Authentication or queue read access is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized to read operations
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
 };
@@ -9970,11 +10110,11 @@ export type GetIngestAttemptData = {
 
 export type GetIngestAttemptErrors = {
     /**
-     * Caller is not authenticated
+     * Authentication or read access to the job's library is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the attempt's library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -10006,11 +10146,11 @@ export type ListIngestStageEventsData = {
 
 export type ListIngestStageEventsErrors = {
     /**
-     * Caller is not authenticated
+     * Authentication or read access to the job's library is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the attempt's library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -10042,11 +10182,11 @@ export type GetIngestJobData = {
 
 export type GetIngestJobErrors = {
     /**
-     * Caller is not authenticated
+     * Authentication or read access to the job's library is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the job's library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -10085,11 +10225,11 @@ export type ListIngestJobAttemptsErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication or read access to the job's library is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the job's library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -10134,11 +10274,11 @@ export type ListIngestJobsErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication or read access to the job's library is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -10172,9 +10312,13 @@ export type ListIngestQueueErrors = {
      */
     401: unknown;
     /**
-     * Request policy forbids reading the queue
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * The library selected by libraryId was not found
+     */
+    404: unknown;
 };
 
 export type ListIngestQueueResponses = {
@@ -10200,15 +10344,15 @@ export type GetKnowledgeContextBundleData = {
 
 export type GetKnowledgeContextBundleErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the bundle
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
-     * Bundle not found
+     * Bundle or its library not found
      */
     404: unknown;
 };
@@ -10231,7 +10375,13 @@ export type ListKnowledgeContextBundlesData = {
         libraryId: string;
     };
     query?: {
+        /**
+         * Omit for the first page. Pass the previous page's `nextCursor` unchanged.
+         */
         cursor?: string;
+        /**
+         * Page size. Defaults to 50. The server clamps values to 1–500.
+         */
         limit?: number;
     };
     url: '/v1/knowledge/libraries/{libraryId}/context-bundles';
@@ -10239,13 +10389,21 @@ export type ListKnowledgeContextBundlesData = {
 
 export type ListKnowledgeContextBundlesErrors = {
     /**
-     * Caller is not authenticated
+     * Invalid cursor or limit
+     */
+    400: unknown;
+    /**
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * Library not found
+     */
+    404: unknown;
 };
 
 export type ListKnowledgeContextBundlesResponses = {
@@ -10275,17 +10433,21 @@ export type GetKnowledgeEntityData = {
 
 export type GetKnowledgeEntityErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the entity
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
-     * Entity not found
+     * Library not found or entity unavailable in this graph
      */
     404: unknown;
+    /**
+     * The graph snapshot is unavailable or changed during the request
+     */
+    409: unknown;
 };
 
 export type GetKnowledgeEntityResponses = {
@@ -10311,11 +10473,11 @@ export type ListKnowledgeLibraryGenerationsData = {
 
 export type ListKnowledgeLibraryGenerationsErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -10347,11 +10509,11 @@ export type CreateKnowledgeGraphPreparationData = {
 
 export type CreateKnowledgeGraphPreparationErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -10399,15 +10561,15 @@ export type GetKnowledgeGraphPreparationData = {
 
 export type GetKnowledgeGraphPreparationErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
-     * Preparation not found in this library
+     * Library or preparation not found in the requested scope
      */
     404: unknown;
 };
@@ -10439,15 +10601,15 @@ export type GetKnowledgeGraphPreparationResultData = {
 
 export type GetKnowledgeGraphPreparationResultErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
-     * Preparation not found in this library
+     * Library or preparation not found in the requested scope
      */
     404: unknown;
     /**
@@ -10483,11 +10645,11 @@ export type GetKnowledgeGraphReextractProgressData = {
 
 export type GetKnowledgeGraphReextractProgressErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -10523,11 +10685,11 @@ export type EnqueueKnowledgeGraphReextractBatchErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Authentication or permission to update documents in this library is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -10554,7 +10716,13 @@ export type ListKnowledgeRelationsData = {
         libraryId: string;
     };
     query?: {
+        /**
+         * Omit for the first page. Pass the previous page's `nextCursor` unchanged.
+         */
         cursor?: string;
+        /**
+         * Page size. Defaults to 50. The server clamps values to 1–500.
+         */
         limit?: number;
     };
     url: '/v1/knowledge/libraries/{libraryId}/relations';
@@ -10562,13 +10730,25 @@ export type ListKnowledgeRelationsData = {
 
 export type ListKnowledgeRelationsErrors = {
     /**
-     * Caller is not authenticated
+     * Invalid cursor or limit
+     */
+    400: unknown;
+    /**
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * Library not found
+     */
+    404: unknown;
+    /**
+     * The graph snapshot is unavailable or changed during the request
+     */
+    409: unknown;
 };
 
 export type ListKnowledgeRelationsResponses = {
@@ -10598,17 +10778,21 @@ export type GetKnowledgeRelationData = {
 
 export type GetKnowledgeRelationErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the relation
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
-     * Relation not found
+     * Library not found or relation unavailable in this graph
      */
     404: unknown;
+    /**
+     * The graph snapshot is unavailable or changed during the request
+     */
+    409: unknown;
 };
 
 export type GetKnowledgeRelationResponses = {
@@ -10638,13 +10822,21 @@ export type SearchKnowledgeLibraryErrors = {
      */
     400: unknown;
     /**
-     * Caller is not authenticated
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * Library not found
+     */
+    404: unknown;
+    /**
+     * Search sources changed or the search index is not ready
+     */
+    409: unknown;
 };
 
 export type SearchKnowledgeLibraryResponses = {
@@ -10670,13 +10862,17 @@ export type GetKnowledgeLibrarySummaryData = {
 
 export type GetKnowledgeLibrarySummaryErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and access to this library: document_read, library_read, query_run or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
+    /**
+     * Library not found
+     */
+    404: unknown;
 };
 
 export type GetKnowledgeLibrarySummaryResponses = {
@@ -11095,11 +11291,11 @@ export type GetLibraryStateData = {
 
 export type GetLibraryStateErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and workspace permissions: ops_read or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -11131,11 +11327,11 @@ export type GetLibraryDashboardData = {
 
 export type GetLibraryDashboardErrors = {
     /**
-     * Caller is not authenticated
+     * Check credentials and workspace permissions: ops_read or workspace_admin
      */
     401: unknown;
     /**
-     * Caller is not authorized for the library
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**
@@ -11146,7 +11342,7 @@ export type GetLibraryDashboardErrors = {
 
 export type GetLibraryDashboardResponses = {
     /**
-     * Library dashboard surface (aggregated document metrics, attention items, recent documents, graph, web run summaries)
+     * Document counts, graph coverage, recent documents, web imports and items needing attention
      */
     200: DashboardSurface;
 };
@@ -11167,11 +11363,11 @@ export type GetAsyncOperationData = {
 
 export type GetAsyncOperationErrors = {
     /**
-     * Caller is not authenticated
+     * Authentication or permission to read this operation is missing
      */
     401: unknown;
     /**
-     * Caller is not authorized for the operation
+     * The ordinary benchmark does not permit this request
      */
     403: unknown;
     /**

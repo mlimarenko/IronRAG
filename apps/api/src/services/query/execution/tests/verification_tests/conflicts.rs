@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn published_environment_conflict_requires_proof_of_distinct_bindings() {
+    use crate::services::query::execution::{
+        types::sample_structured_block_row, verification_support::conflicting_fact_group_count,
+    };
+
+    let mut evidence = empty_authoritative_evidence();
+    let (document, revision) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut block = sample_structured_block_row(Uuid::now_v7(), document, revision);
+    for name in ["READ_LIMIT", "WRITE_LIMIT"] {
+        block.block_id = Uuid::now_v7();
+        block.text = format!("{}: std::env::var(\"{name}\")", name.to_ascii_lowercase());
+        evidence.structured_blocks.push(block.clone());
+        evidence.technical_facts.push(KnowledgeTechnicalFactRow {
+            workspace_id: block.workspace_id,
+            library_id: block.library_id,
+            support_block_ids: vec![block.block_id],
+            fact_kind: "environment_variable".into(),
+            display_value: name.into(),
+            normalized_value_exact: name.into(),
+            normalized_value_text: name.into(),
+            conflict_group_id: Some("environment_variable:limits".into()),
+            ..sample_technical_fact_row(Uuid::now_v7(), document, revision)
+        });
+    }
+    assert_eq!(conflicting_fact_group_count(&evidence), 0);
+    evidence.structured_blocks[1].text =
+        "let mut retry = 0;\nlet write_limit = std::env::var(\"WRITE_LIMIT\");".into();
+    assert_eq!(conflicting_fact_group_count(&evidence), 0);
+    evidence.structured_blocks[1]
+        .text
+        .push_str("\nlet read_limit = std::env::var(\"WRITE_LIMIT\");");
+    assert_eq!(conflicting_fact_group_count(&evidence), 1);
+    evidence.structured_blocks[1].text = "const read_limit = process.env.WRITE_LIMIT;".into();
+    assert_eq!(conflicting_fact_group_count(&evidence), 1);
+    evidence.structured_blocks[1].text = "read_limit: std::env::var(\"WRITE_LIMIT\")".into();
+    assert_eq!(conflicting_fact_group_count(&evidence), 1);
+    evidence.structured_blocks[1] = block;
+    evidence.structured_blocks[1].revision_id = Uuid::now_v7();
+    assert_eq!(conflicting_fact_group_count(&evidence), 1);
+    evidence.structured_blocks.pop();
+    assert_eq!(conflicting_fact_group_count(&evidence), 1);
+}
+
+#[test]
 fn verify_answer_marks_conflicting_even_when_one_literal_is_grounded() {
     let document_id = Uuid::now_v7();
     let revision_id = Uuid::now_v7();

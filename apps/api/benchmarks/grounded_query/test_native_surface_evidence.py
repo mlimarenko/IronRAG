@@ -53,9 +53,8 @@ def capture_for(case, answers=None, *, search=True):
                     "responseProfile": "full", "conversationTurns": copy.deepcopy(history)},
             }},
             "response": {"jsonrpc": "2.0", "id": index + 1, "result": {
-                "isError": False, "content": [{"type": "text", "text": answer + "\n" + json.dumps({
-                    key: value for key, value in structured.items() if key != "queryLanguage"
-                }, indent=2)}], "structuredContent": structured,
+                "isError": False, "content": [{"type": "text", "text": tool_text(structured)}],
+                "structuredContent": structured,
             }},
             "observation": {"timing": None, "cost": None, "search": {
                 "workspaceId": execution["workspaceId"], "libraryId": execution["libraryId"],
@@ -77,14 +76,29 @@ def structured(capture, index=0):
     return capture["turns"][index]["response"]["result"]["structuredContent"]
 
 
+def tool_text(payload):
+    return payload["answerBody"] + "\n" + json.dumps(payload, indent=2)
+
+
 def refresh_text(capture, index=0):
-    payload = structured(capture, index)
-    capture["turns"][index]["response"]["result"]["content"][0]["text"] = payload["answerBody"] + "\n" + json.dumps({
-        key: value for key, value in payload.items() if key != "queryLanguage"
-    })
+    capture["turns"][index]["response"]["result"]["content"][0]["text"] = tool_text(structured(capture, index))
 
 
 class NativeEvidenceTests(unittest.TestCase):
+    def test_text_only_client_must_receive_identical_language_and_readiness(self):
+        case = neutral_benchmark_case("native")
+        for field, value in (("queryLanguage", "ru"), ("queryLanguage", None), ("finalizable", 1)):
+            with self.subTest(field=field, value=value):
+                capture = capture_for(case)
+                text_payload = structured(capture).copy()
+                if value is None:
+                    del text_payload[field]
+                else:
+                    text_payload[field] = value
+                capture["turns"][0]["response"]["result"]["content"][0]["text"] = tool_text(text_payload)
+                with self.assertRaisesRegex(ValueError, "text payload disagrees"):
+                    replay(capture, case)
+
     def test_omitted_optional_clarification_question_replays_without_mutating_capture(self):
         case = neutral_benchmark_case("optional-question")
         capture = capture_for(case)
@@ -172,6 +186,42 @@ class NativeEvidenceTests(unittest.TestCase):
         self.assertFalse(result["conversationCost"]["complete"])
         self.assertEqual(result["conversationCost"]["observedTotalsByCurrency"], {})
 
+    def test_verified_chunk_ownership_does_not_supply_missing_search_evidence(self):
+        case = replace(neutral_benchmark_case("native"), relevant_documents=["guide.md"],
+                       min_chunk_reference_count=1)
+        capture = capture_for(case, search=False)
+        detail = structured(capture)["executionDetail"]
+        doc = benchmark.VerifiedCorpusDocument(
+            "00000000-0000-4000-8000-000000000051", "00000000-0000-4000-8000-000000000052", "guide.md"
+        )
+        refs = canonical_execution_detail(
+            with_chunk=True, execution_id=detail["execution"]["id"]
+        )["chunkReferences"]
+        refs[0].update(
+            documentId=doc.document_id, revisionId=doc.revision_id, documentTitle=doc.file_name
+        )
+        detail["chunkReferences"] = refs
+        refresh_text(capture)
+        self.assertIn("chunk_references", replay(capture, case)["failedChecks"])
+
+        observation = capture["turns"][0]["observation"]
+        records = benchmark.compact_verified_catalog(benchmark.VerifiedCatalog([doc]), refs)
+        observation["verifiedChunkDocuments"] = records
+        result = replay(capture, case)
+        self.assertEqual(result["chunkReferenceCount"], 1)
+        self.assertNotIn("chunk_references", result["failedChecks"])
+        self.assertIn("auxiliary_search_unavailable", result["failedChecks"])
+        self.assertEqual(result["rankMetrics"], {})
+        self.assertFalse(result["strictCasePass"])
+
+        records[0]["ambiguousFileName"] = True
+        self.assertEqual(replay(capture, case)["chunkReferenceCount"], 1)
+        records[0].update(ambiguousFileName=False, revisionId="00000000-0000-4000-8000-000000000053")
+        self.assertEqual(replay(capture, case)["chunkReferenceCount"], 0)
+        records[0]["documentId"] = "00000000-0000-4000-8000-000000000054"
+        with self.assertRaisesRegex(ValueError, "canonical projection"):
+            replay(capture, case)
+
     def test_compact_incomplete_error_and_identity_refusals(self):
         case = neutral_benchmark_case("native")
         mutations = {
@@ -184,6 +234,8 @@ class NativeEvidenceTests(unittest.TestCase):
             "tool_error": lambda c: c["turns"][0]["response"]["result"].update(isError=True),
             "compact_response": lambda c: structured(c).update(responseProfile="compact"),
             "missing_detail": lambda c: structured(c).pop("executionDetail"),
+            "missing_language": lambda c: structured(c).pop("queryLanguage"),
+            "invalid_language": lambda c: structured(c).update(queryLanguage="unknown"),
             "incomplete_detail": lambda c: structured(c)["executionDetail"].pop("requestTurn"),
             "wrong_question": lambda c: structured(c)["executionDetail"]["execution"].update(queryText="other"),
             "wrong_workspace": lambda c: c.update(workspaceId="00000000-0000-4000-8000-000000000099"),
@@ -216,6 +268,12 @@ class NativeEvidenceTests(unittest.TestCase):
         result = replay(capture, case)
         self.assertTrue(result["strictCasePass"])
         self.assertNotEqual(result["turnExecutions"][0]["queryConversationId"], result["queryConversationId"])
+        without_probe = copy.deepcopy(capture)
+        without_probe["turns"][0]["observation"]["search"] = None
+        unranked = replay(without_probe, case)
+        self.assertTrue(unranked["answerPass"])
+        self.assertFalse(unranked["strictCasePass"])
+        self.assertIn("turn:context:auxiliary_search_unavailable", unranked["failedChecks"])
         bad = replay(capture_for(case, ["wrong", "answer"]), case)
         self.assertFalse(bad["answerPass"])
         self.assertIn("turn:context:answer_required", bad["failedChecks"])

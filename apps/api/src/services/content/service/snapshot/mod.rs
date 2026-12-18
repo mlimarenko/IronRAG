@@ -5,7 +5,7 @@
 //! ```text
 //! manifest.json                         # first — declares include kinds and table list
 //! postgres/<table>/part-NNNNNN.ndjson   # chunked per table, 64 MiB cap per part
-//! blobs/<escaped-storage-key>           # raw bytes, one entry per content blob
+//! blobs/<storage-key>                   # original bytes, one entry per storage key
 //! summary.json                          # last — row counts observed during export
 //! ```
 //!
@@ -19,7 +19,7 @@
 //! Import takes the raw request body as an async stream, wraps it in a
 //! zstd decoder, hands it to `async_tar::Archive`, and processes entries
 //! in their serialized order after spooling and validating the complete inventory
-//! and schema-5 revision admissions before any target mutation. Source-owned blobs
+//! and revision admissions before any target mutation. Source-owned blobs
 //! include restricted and pending revisions; backup is not a public-read surface.
 //!
 //! The `include` query parameter on export selects which families of
@@ -27,7 +27,7 @@
 //! — it trusts the manifest that the archive itself carries, which is the
 //! authoritative source of what was exported.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::infra::postgres::pg_search_store::{
     CHUNK_VECTOR_RELATION_PREFIX, list_physical_vector_relations_in_transaction,
@@ -46,9 +46,7 @@ use uuid::Uuid;
 use crate::{
     app::state::AppState,
     infra::{
-        postgres::pg_vector_config::{
-            PgVectorStorage, ensure_vector_relation_library_cascade, pg_hnsw_index_params,
-        },
+        postgres::{pg_search_store::PgSearchStore, pg_vector_config::PgVectorStorage},
         repositories::content_mutation_repository,
     },
     services::content::{error::ContentServiceError, storage::StashedContentDirectory},

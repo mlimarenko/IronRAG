@@ -1,4 +1,5 @@
 use super::*;
+use crate::infra::repositories::{content_fingerprint_repository, runtime_graph_repository};
 
 pub(super) async fn lock_publication_job(
     transaction: &mut Transaction<'_, Postgres>,
@@ -315,15 +316,8 @@ pub async fn publish_content_ingest_base(
     input: &PublishContentIngestBase,
 ) -> anyhow::Result<PublishContentIngestSuccessOutcome> {
     let request = PublicationRequest::from(input);
-    let mut transaction =
-        postgres.begin().await.context("begin content-ingest base publication")?;
-    // Base publication writes no vectors, so it takes only the readable-head
-    // library row lock the guarded publication already uses. It deliberately does
-    // not take the exclusive vector-plane advisory lock: holding that lock would
-    // queue text publication behind every in-flight embedding write in the
-    // library, which is exactly the coupling this split removes.
-    let observed_source_truth_version =
-        lock_guarded_publication_source(&mut transaction, &request).await?;
+    let (mut transaction, observed_source_truth_version, graph_membership) =
+        lock_base_publication(postgres, &request).await?;
 
     let job = match lock_content_publication_authority(&mut transaction, &request).await? {
         ContentAuthority::Lost { commit_context, .. } => {
@@ -358,10 +352,10 @@ pub async fn publish_content_ingest_base(
         publish_visible_base_revision(
             &mut transaction,
             &request,
-            &job,
-            input,
+            job.async_operation_id,
             text_readable_at,
             decision.mutation_completed,
+            graph_membership,
         )
         .await?;
     }
@@ -401,6 +395,57 @@ pub async fn publish_content_ingest_base(
     })
 }
 
+enum BaseGraphMembership {
+    Unpublished,
+    ProposedHead { current: bool },
+    Changed,
+}
+
+/// Scan evidence before taking the catalog row. If another writer commits
+/// during the scan, release the row and try the successor once. Continuous
+/// changes must not starve publication or authorize an unchecked snapshot.
+async fn lock_base_publication(
+    postgres: &PgPool,
+    request: &PublicationRequest,
+) -> anyhow::Result<(Transaction<'static, Postgres>, i64, BaseGraphMembership)> {
+    let mut retried = false;
+    loop {
+        let mut transaction =
+            postgres.begin().await.context("begin content-ingest base publication")?;
+        let library = request.library_id;
+        let fence =
+            runtime_graph_repository::published_graph_fence(&mut transaction, library).await?;
+        let membership = match fence {
+            None => BaseGraphMembership::Unpublished,
+            Some((_, projection)) => BaseGraphMembership::ProposedHead {
+                current: content_fingerprint_repository::projection_matches_proposed_head(
+                    &mut transaction,
+                    projection,
+                    request.document_id,
+                    request.revision_id,
+                )
+                .await?,
+            },
+        };
+        let source =
+            lock_library_publication_source(&mut transaction, request.workspace_id, library)
+                .await?;
+        let locked =
+            runtime_graph_repository::published_graph_fence(&mut transaction, library).await?;
+        if locked == fence {
+            return Ok((transaction, source, membership));
+        }
+        if locked.is_none() {
+            return Ok((transaction, source, BaseGraphMembership::Unpublished));
+        }
+        if retried {
+            return Ok((transaction, source, BaseGraphMembership::Changed));
+        }
+        transaction.rollback().await?;
+        retried = true;
+    }
+}
+
 /// Finalizes the optional enrichment of an already-published revision.
 pub async fn finalize_content_ingest_enrichment(
     postgres: &PgPool,
@@ -409,19 +454,33 @@ pub async fn finalize_content_ingest_enrichment(
     active_profile_source: &dyn ActiveEmbeddingProfileSource,
 ) -> anyhow::Result<PublishContentIngestSuccessOutcome> {
     input.ensure_valid_fence()?;
-    let mut transaction =
-        postgres.begin().await.context("begin content-ingest enrichment finalization")?;
-    let observed_source_truth_version =
-        lock_exclusive_vector_mutation_source(&mut transaction, input.library_id).await?;
-    finalize_content_ingest_enrichment_in_transaction(
-        transaction,
-        input,
-        effects,
-        RevisionPublicationProfileFence::External(active_profile_source),
-        observed_source_truth_version,
-        false,
-    )
-    .await
+    loop {
+        let mut transaction =
+            postgres.begin().await.context("begin content-ingest enrichment finalization")?;
+        let observed_source_truth_version =
+            lock_revision_vector_mutation_source(&mut transaction, input.library_id).await?;
+        let result = finalize_content_ingest_enrichment_in_transaction(
+            transaction,
+            input,
+            effects,
+            RevisionPublicationProfileFence::External(active_profile_source),
+            observed_source_truth_version,
+            false,
+        )
+        .await;
+        if !result.as_ref().is_err_and(|error| error.is::<super::GraphSnapshotBusy>()) {
+            return result;
+        }
+        // The failed publication has rolled back every lock and write. Wait
+        // without the vector serializer, then revalidate the whole attempt.
+        let mut wait = postgres.begin().await.context("begin graph snapshot wait")?;
+        sqlx::query("select library_id from runtime_graph_snapshot where library_id=$1 for update")
+            .bind(input.library_id)
+            .fetch_optional(&mut *wait)
+            .await
+            .context("wait for graph snapshot publication")?;
+        wait.commit().await.context("finish graph snapshot wait")?;
+    }
 }
 
 /// Finalizes enrichment while consuming the transaction that staged graph
@@ -484,6 +543,7 @@ async fn finalize_content_ingest_enrichment_in_transaction(
     };
 
     validate_publication_profile_and_source_fence(
+        &mut transaction,
         &profile_fence,
         request.library_id,
         input.expected_source_truth_version,
@@ -517,13 +577,18 @@ async fn finalize_content_ingest_enrichment_in_transaction(
     // Base publication already published this head; refreshing coverage here only
     // records the graph layer that enrichment just produced.
     if !graph_guarded {
-        super::refresh_runtime_graph_provenance_coverage_for_publication(
+        if let Err(error) = super::refresh_runtime_graph_provenance_coverage_for_publication(
             &mut transaction,
             request.library_id,
             request.document_id,
             request.revision_id,
+            true,
         )
-        .await?;
+        .await
+        {
+            transaction.rollback().await.context("roll back enrichment snapshot contention")?;
+            return Err(error);
+        }
     }
 
     complete_content_ingest_lifecycle(
@@ -578,7 +643,7 @@ async fn publish_content_ingest_success_with_profile_source(
 
     let mut transaction = postgres.begin().await.context("begin content-ingest publication")?;
     let observed_source_truth_version =
-        lock_exclusive_vector_mutation_source(&mut transaction, input.library_id).await?;
+        lock_revision_vector_mutation_source(&mut transaction, input.library_id).await?;
     publish_content_ingest_success_in_transaction(
         transaction,
         input,
@@ -710,27 +775,22 @@ fn ensure_publication_job_matches_request(
 async fn publish_visible_base_revision(
     transaction: &mut Transaction<'_, Postgres>,
     request: &PublicationRequest,
-    job: &PublicationJobAuthorityRow,
-    input: &PublishContentIngestBase,
+    async_operation_id: Option<Uuid>,
     text_readable_at: DateTime<Utc>,
     mutation_completed: bool,
+    graph_membership: BaseGraphMembership,
 ) -> anyhow::Result<()> {
     publish_content_document_head(transaction, request, None).await?;
-    crate::infra::repositories::invalidate_unpublished_runtime_graph_snapshot(
-        transaction,
-        request.library_id,
-        false,
-    )
-    .await?;
+    invalidate_base_publication_graph_projection(transaction, request, graph_membership).await?;
     publish_readable_head_projection(transaction, request).await?;
     // Completing the aggregate is the user-visible request finishing, so this
     // step closes the linked async operation exactly once. The attempt and job
     // stay open: their completion belongs to the enrichment finalization.
-    if mutation_completed && let Some(async_operation_id) = job.async_operation_id {
+    if mutation_completed && let Some(async_operation_id) = async_operation_id {
         complete_content_mutation_operation(
             transaction,
             request,
-            input.completed_at,
+            request.completed_at,
             async_operation_id,
             "ready",
         )
@@ -739,6 +799,41 @@ async fn publish_visible_base_revision(
     // The revision became answer-visible here, so its lifecycle event is
     // emitted once by this step; the enrichment finalization never re-emits it.
     enqueue_revision_ready_event(transaction, request, text_readable_at).await
+}
+
+async fn invalidate_base_publication_graph_projection(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &PublicationRequest,
+    graph_membership: BaseGraphMembership,
+) -> anyhow::Result<()> {
+    if matches!(graph_membership, BaseGraphMembership::Unpublished) {
+        return Ok(());
+    }
+    if let BaseGraphMembership::ProposedHead { current } = graph_membership
+        && content_fingerprint_repository::revision_is_current(
+            &mut **transaction,
+            request.document_id,
+            request.revision_id,
+        )
+        .await?
+    {
+        if !current {
+            runtime_graph_repository::invalidate_runtime_graph_snapshot(
+                transaction,
+                request.library_id,
+                false,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    runtime_graph_repository::invalidate_unpublished_runtime_graph_snapshot(
+        transaction,
+        request.library_id,
+        false,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Completes the lifecycle of a withheld revision: nothing else will ever run
@@ -1034,6 +1129,7 @@ async fn validate_content_publication_inputs(
     observed_source_truth_version: i64,
 ) -> anyhow::Result<()> {
     validate_publication_profile_and_source_fence(
+        transaction,
         profile_fence,
         input.library_id,
         input.expected_source_truth_version,
@@ -1344,6 +1440,7 @@ async fn publish_readable_head_projection(
         request.library_id,
         request.document_id,
         request.revision_id,
+        false,
     )
     .await?;
     let materialized =
@@ -1525,6 +1622,7 @@ async fn complete_content_mutation_operation(
 /// lower bound and, when the caller names an embedding profile, requires the
 /// active profile to still match.
 async fn validate_publication_profile_and_source_fence(
+    transaction: &mut Transaction<'_, Postgres>,
     profile_fence: &RevisionPublicationProfileFence<'_>,
     library_id: Uuid,
     expected_source_truth_version: i64,
@@ -1541,9 +1639,12 @@ async fn validate_publication_profile_and_source_fence(
     if let Some(expected_embedding_profile_key) = expected_embedding_profile_key {
         let active_embedding_profile_key = match profile_fence {
             RevisionPublicationProfileFence::External(active_profile_source) => {
-                active_profile_source.active_embedding_profile_key(library_id).await.context(
-                    "resolve active embedding profile under content-ingest publication fence",
-                )?
+                active_profile_source
+                    .active_embedding_profile_key(transaction, library_id)
+                    .await
+                    .context(
+                        "resolve active embedding profile under content-ingest publication fence",
+                    )?
             }
             RevisionPublicationProfileFence::Observed(observed) => observed
                 .clone()

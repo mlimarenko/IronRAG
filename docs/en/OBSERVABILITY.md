@@ -1,47 +1,83 @@
-# Logs and query observability
+# Trace a request through logs and metrics
 
-The API and worker write formatted text to stdout. Structured OTLP export
-requires `IRONRAG_OTEL_ENABLED=true` and `OTEL_EXPORTER_OTLP_ENDPOINT`; logs
-also require `OTEL_LOGS_EXPORTER=otlp`. The connector instead writes JSON
-records to stdout. See [SLOs](SLO.md) and
-[vector lifecycle observability](VECTOR-LIFECYCLE-OBSERVABILITY.md) for metrics
-and alert interpretation.
+The API and worker write text to stdout; the connector writes JSON.
+For OTLP export, set `IRONRAG_OTEL_ENABLED=true` and `OTEL_EXPORTER_OTLP_ENDPOINT`.
+For logs, also set `OTEL_LOGS_EXPORTER=otlp`. See [SLOs](SLO.md) and
+[vector metrics](VECTOR-LIFECYCLE-OBSERVABILITY.md).
 
 ## Correlation
 
-OTLP resources identify `service.name` (`ironrag-api` or `ironrag-worker`),
-deployment and instance. `service.version`, when available, is the baked
-`APP_VERSION`; `ironrag.build.identity` distinguishes identified from
-unidentified builds. The version is an opaque label, not proof of source SHA:
-compare it with `/v1/version` and the publication receipt.
+Filter OTLP by `service.name` (`ironrag-api` or `ironrag-worker`), deployment
+and instance. `service.version` comes from `APP_VERSION` when known. Check
+`ironrag.build.identity` for unidentified builds. To verify the source SHA,
+compare `/v1/version` with the release manifest.
 
-HTTP requests carry `request_id`, returned in `x-request-id`; when a trace ID
-is available, `x-trace-id` supports correlation with it. Records in an active span carry trace and
-span IDs. The access log records route and status, not the problem body. A
-document lookup miss by external key remains a 404 and is logged at DEBUG.
-Worker `ingest.job` spans identify the leased attempt and, when available, run.
-Connector records include sweep `run_id` and item `request_id`; sweep failures
-record a fingerprint and exception class, not the exception message or body.
+- **HTTP.** Look up the `request_id` from the `x-request-id` response header.
+  Use `x-trace-id` to find the trace when available. The access log records
+  the route and status, not the error body. If a document lookup by external
+  key finds no match, the server returns `404` and logs it at `DEBUG`.
+- **MCP.** Find `mcp.tools.call` in the audit log by the same `request_id`.
+  Check the tool name and outcome (`succeeded` or `failed`). HTTP 200 on
+  `POST /v1/mcp` does not prove [the call succeeded](MCP.md#check-the-result).
+- **Ingestion.** Worker `ingest.job` spans identify the attempt and, when
+  available, the run.
+
+## Why a YouTrack update was deferred
+
+Check the connector's [sweep report](../../connectors/README.md#check-a-sweep)
+at `GET /sync/status`. Match `last_report.started_at` to the sweep. Restarting
+the connector clears the report. Equal `items_completed` and `items_seen`
+do not prove all changes were published. With `deferred > 0`, `slo_met` is
+false even if `errors` is zero.
+
+In the logs, find the sweep by `run_id` and the issue or article by `item_id`.
+Use `request_id` to follow one attempt.
+
+| Event | What to check |
+| --- | --- |
+| `orchestrator.fetch_recheck` | The source changed during the read. The connector checks it once more before writing. For a successful replacement, look for `sync.item.replaced` with `deferred: false`. |
+| `orchestrator.fetch_deferred` | Check `reason`. The connector did not write a revision or advance the cursor. |
+| `orchestrator.dependents_deferred` | Check `action` and `detail` on the primary document. This event can occur even without attachments. |
+| `sync.item.skipped_duplicate_content` | A create request hit `on_duplicate_content: skip`. For YouTrack, the connector checks the exact external key and defers the write. With `fail`, look for `sync.item_error` instead. |
+| `sync.item_error` | This counts as an error, not a deferral. For `upstream_status: 503` with `problem_code: database_contention`, find `upstream_request_id` in the API logs. The connector does not immediately retry IronRAG 5xx responses. Check the next sweep. |
+
+Do not add the counters. A `skipped_changed` outcome can count toward both
+`skipped` and `deferred`. A `sync.item.source_absent` event with
+`exclusion: "limited_visibility"` counts toward both `skipped_empty` and
+`skipped_limited_visibility`. It does not mean the source text was empty.
+If access is lost, [visibility rules](../../connectors/ARCHITECTURE.md#fetch-outcomes)
+may require deleting the copy rather than deferring it.
 
 ## Query intervals
 
-`ironrag.query.turns` and `ironrag.query.turn_duration` measure outer service
-turns, including admission, failure, cancellation and result-cache replay.
-`ironrag.query.executions` and `ironrag.query.execution_duration` also include
-child executions. Their bounded labels distinguish surface, execution kind and
-scope, attempt, outcome and reuse; `follow_up` can be a repair or retry, not
-necessarily new provider work.
+Group requests by these labels before comparing latency. A nested call
+inherits its parent's `surface`.
 
-`ironrag.query.stages` and `ironrag.query.stage_duration` add a stage label.
-Durations are inclusive seconds: do not add a child execution or SQL interval
-to its parent to estimate wall time. A denied stage increments its counter
-without a duration. `model_generate` and `model_verify` cover the gateway future
-including retries and response consumption; `returned` can still mean an error.
-A duration requires a newly admitted send; refusal before admission records
-`not_dispatched` without duration. `model_compile` covers query compilation.
-`mcp_call` covers the validated `grounded_answer` invocation through completion,
-not time to first text. Browser observation is needed for user-visible timing.
-Identifiers and content are not metric labels.
+| What you are measuring | `surface` | `execution_kind` | `execution_scope` |
+| --- | --- | --- | --- |
+| Web assistant turn | `ui` | `agent` | `turn` |
+| `grounded_answer` inside that turn | `ui` | `grounded` | `child` |
+| Direct MCP `grounded_answer` call | `mcp` | `grounded` | `turn` |
+
+- `ironrag.query.turns` and `ironrag.query.turn_duration` cover outer turns,
+  including admission, failures, cancellations and cached results.
+  `ironrag.query.executions` and `ironrag.query.execution_duration` also
+  count child executions. Separate `outcome`, `attempt` (`primary` or
+  `follow_up`) and `reuse` (`none` or `result_cache`).
+- `ironrag.query.stages` and `ironrag.query.stage_duration` break down the
+  work. `stage=mcp_call` measures `grounded_answer` after request validation.
+  `model_compile` measures query compilation. Durations in seconds already
+  include nested work. Do not add SQL or child execution time to the parent.
+- `model_generate` and `model_verify` include retries and reading the provider
+  response. `returned` can still mean an error. Without a new dispatch, only
+  the `outcome=not_dispatched` counter increases. Use
+  [billing records](./BILLING-COSTS.md#cost-of-an-assistant-turn), not stage counts,
+  to calculate costs.
+
+In the browser, time the interval from submit to the visible final answer.
+For an agent, record when it received the evidence and when it delivered the
+final answer. Report these separately from server timings. Include sample
+size, errors and timeouts alongside percentiles.
 
 ## Errors and redaction
 
@@ -52,18 +88,14 @@ redacted message. A fingerprint is suppressed for 60 seconds after emission;
 the next record includes the suppressed count. At most 1024 fingerprints are
 tracked. Panics use `event="panic"` and are not deduplicated.
 
-The redactor applies pattern-based scrubbing to error messages and stacks, and
-to connector string values. It recognizes specified credential and email
-patterns; it is not a guarantee that every secret or other business field is
-removed. Scrubbed values are truncated after 4096 characters and error
+The redactor masks known credential and email patterns in messages, stacks
+and connector string values. Check logs for secrets and user data before
+sharing. Redacted values are truncated after 4,096 characters and error
 messages after 512, with a truncation marker.
 
 `ironrag.issue_reports` counts terminal outcomes of eligible issue reports.
 `receiver_2xx` means an HTTP response, not confirmed issue storage; a report lost
 while queued has no terminal outcome.
 
-The Grafana repository configures `ironrag_error_fingerprints` in
-`grafana/provisioning/alerting/ironrag-log-rules.yml`: it counts emitted error
-records by fingerprint over five minutes, not `error.occurrences`, and fires
-above three for ten minutes. Verify provisioning in the target deployment.
-Runbook: <https://youtrack.piping.space/articles/OPS-A-28>.
+For a [Grafana alert](./SLO.md#grafana-alerts), find `error.fingerprint` in
+the API and worker logs. Check `request_id`, version and time of the first error.

@@ -1,17 +1,19 @@
 use chrono::Utc;
-use sha2::Digest as _;
 use uuid::Uuid;
 
 use super::{
-    ApiError, AppState, FetchedWebResource, MaterializeWebCaptureCommand, MaterializedWebPage,
-    UpdateAsyncOperationCommand, UpdateMutationCommand, UpdateWebIngestRun, WebCandidateState,
-    WebClassificationReason, WebDiscoveredPageRow, WebIngestRunRow, WebIngestService,
-    WebRunFailure, WebRunFailureCode, WebRunState, derive_terminal_run_state, extraction_title,
-    fallback_title_from_url, ingest_repository, is_direct_image_web_resource,
-    map_web_run_counts_row, now_if_terminal, parse_run_url_filter, resolved_web_mime_type,
-    source_file_name_from_url, telemetry,
+    ApiError, AppState, FetchedWebResource, SourceWrite, WebCandidateState,
+    WebClassificationReason, WebDiscoveredPageRow, WebIngestMode, WebIngestRunRow,
+    WebIngestService, WebRunFailure, WebRunFailureCode, WebRunState, extraction_title,
+    fallback_title_from_url, ingest_repository, is_direct_image_web_resource, parse_run_url_filter,
+    resolved_web_mime_type, source_file_name_from_url, telemetry,
 };
-use crate::services::content::service::MaterializedWebCapture;
+use crate::infra::repositories::{
+    admission_repository::{
+        self, WebCaptureMaterializationAdmissionBundle, WebCaptureMaterializationAdmissionRequest,
+    },
+    content_mutation_repository,
+};
 use crate::shared::web::ingest::classify_web_materialization_filter_exclusion;
 
 pub(super) async fn execute_single_page_run(
@@ -20,22 +22,18 @@ pub(super) async fn execute_single_page_run(
     row: WebIngestRunRow,
     seed_candidate: WebDiscoveredPageRow,
 ) -> Result<WebIngestRunRow, ApiError> {
-    if seed_candidate.candidate_state == WebCandidateState::Materialized.as_str() {
+    if seed_candidate.mutation_item_id.is_some() {
         return settle_materialized_single_page(service, state, row, &seed_candidate).await;
     }
-    let processing_row = ingest_repository::update_web_ingest_run(
-        &state.persistence.postgres,
-        row.id,
-        &UpdateWebIngestRun {
-            run_state: WebRunState::Processing.as_str(),
-            completed_at: None,
-            failure_code: None,
-            cancel_requested_at: None,
-        },
-    )
-    .await
-    .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-    .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", row.id))?;
+    let processing_row =
+        service.transition_run_state(state, row.id, WebRunState::Processing).await?;
+    if super::web_run_is_terminal(&processing_row.run_state) {
+        return Ok(processing_row);
+    }
+    if processing_row.cancel_requested_at.is_some() {
+        service.cancel_page_candidate(state, &seed_candidate).await?;
+        return service.finish_run(state, row.id, None).await;
+    }
     telemetry::web_run_event(
         "single_page_started",
         processing_row.id,
@@ -45,26 +43,11 @@ pub(super) async fn execute_single_page_run(
         &processing_row.seed_url,
     );
 
-    if let Some(async_operation_id) = processing_row.async_operation_id {
-        let _ = state
-            .application_services
-            .ops
-            .update_async_operation(
-                state,
-                UpdateAsyncOperationCommand {
-                    operation_id: async_operation_id,
-                    status: "processing".to_string(),
-                    completed_at: None,
-                    failure_code: None,
-                },
-            )
-            .await?;
-    }
-
-    let _ = ingest_repository::update_web_discovered_page(
+    let seed_candidate = match ingest_repository::transition_web_discovered_page(
         &state.persistence.postgres,
         seed_candidate.id,
-        &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+        seed_candidate.candidate_state.as_str(),
+        &ingest_repository::TransitionWebDiscoveredPage {
             final_url: None,
             preferred_url: Some(processing_row.normalized_seed_url.as_str()),
             host_classification: None,
@@ -73,15 +56,18 @@ pub(super) async fn execute_single_page_run(
             classification_detail: None,
             content_type: None,
             http_status: None,
-            snapshot_storage_key: None,
             updated_at: Some(Utc::now()),
-            document_id: None,
-            result_revision_id: None,
-            mutation_item_id: None,
         },
     )
     .await
-    .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+    .map_err(|e| ApiError::internal_with_log(e, "internal"))?
+    {
+        Some(row) => row,
+        None => {
+            let current = super::load_web_discovered_page(state, seed_candidate.id).await?;
+            return settle_materialized_single_page(service, state, processing_row, &current).await;
+        }
+    };
     telemetry::web_candidate_event(telemetry::WebCandidateEvent {
         event: "candidate_processing",
         run_id: processing_row.id,
@@ -114,6 +100,7 @@ pub(super) async fn execute_single_page_run(
         classify_web_materialization_filter_exclusion(&resource.final_url, &materialization_filter)
     {
         return exclude_single_page_by_url_filter(
+            service,
             state,
             processing_row,
             seed_candidate.id,
@@ -122,9 +109,11 @@ pub(super) async fn execute_single_page_run(
         )
         .await;
     }
-    let snapshot_storage_key =
-        match persist_resource_snapshot(service, state, &processing_row, &resource).await {
-            Ok(storage_key) => storage_key,
+    let item_id =
+        match materialize_snapshot_resource(state, &processing_row, &seed_candidate, &resource)
+            .await
+        {
+            Ok(item_id) => item_id,
             Err(failure) => {
                 return fail_single_page_run(
                     service,
@@ -136,109 +125,8 @@ pub(super) async fn execute_single_page_run(
                 .await;
             }
         };
-    materialize_and_settle_single_page(
-        service,
-        state,
-        processing_row,
-        &seed_candidate,
-        &resource,
-        &snapshot_storage_key,
-    )
-    .await
-}
-
-async fn complete_single_page_run(
-    state: &AppState,
-    processing_row: WebIngestRunRow,
-) -> Result<WebIngestRunRow, ApiError> {
-    let counts = map_web_run_counts_row(
-        ingest_repository::get_web_run_counts(&state.persistence.postgres, processing_row.id)
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))?,
-    )
-    .counts;
-    if counts.queued > 0 || counts.processing > 0 {
-        return Ok(processing_row);
-    }
-    let terminal_state = derive_terminal_run_state(&crate::shared::web::ingest::WebRunCounts {
-        discovered: counts.discovered,
-        eligible: counts.eligible,
-        processed: counts.processed,
-        queued: counts.queued,
-        processing: counts.processing,
-        duplicates: counts.duplicates,
-        excluded: counts.excluded,
-        blocked: counts.blocked,
-        failed: counts.failed,
-        canceled: counts.canceled,
-    });
-    let completed_at = now_if_terminal(terminal_state.as_str());
-    let completed_row = ingest_repository::update_web_ingest_run(
-        &state.persistence.postgres,
-        processing_row.id,
-        &UpdateWebIngestRun {
-            run_state: terminal_state.as_str(),
-            completed_at,
-            failure_code: None,
-            cancel_requested_at: None,
-        },
-    )
-    .await
-    .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-    .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", processing_row.id))?;
-
-    if let Some(async_operation_id) = completed_row.async_operation_id {
-        let status = match terminal_state {
-            WebRunState::Completed | WebRunState::CompletedPartial => "ready",
-            WebRunState::Canceled => "canceled",
-            WebRunState::Failed => "failed",
-            _ => "processing",
-        };
-        let _ = state
-            .application_services
-            .ops
-            .update_async_operation(
-                state,
-                UpdateAsyncOperationCommand {
-                    operation_id: async_operation_id,
-                    status: status.to_string(),
-                    completed_at,
-                    failure_code: None,
-                },
-            )
-            .await?;
-    }
-
-    let mutation_state = match terminal_state {
-        WebRunState::Completed | WebRunState::CompletedPartial => "applied",
-        WebRunState::Canceled => "canceled",
-        WebRunState::Failed => "failed",
-        _ => "processing",
-    };
-    if matches!(
-        terminal_state,
-        WebRunState::Completed
-            | WebRunState::CompletedPartial
-            | WebRunState::Canceled
-            | WebRunState::Failed
-    ) {
-        let _ = state
-            .application_services
-            .content
-            .update_mutation(
-                state,
-                UpdateMutationCommand {
-                    mutation_id: completed_row.mutation_id,
-                    mutation_state: mutation_state.to_string(),
-                    completed_at,
-                    failure_code: None,
-                    conflict_code: None,
-                },
-            )
-            .await?;
-    }
-
-    Ok(completed_row)
+    service.settle_materialized_page_for_mutation_item(state, item_id).await?;
+    service.get_run_row(state, processing_row.id).await
 }
 
 async fn settle_materialized_single_page(
@@ -247,32 +135,31 @@ async fn settle_materialized_single_page(
     row: WebIngestRunRow,
     seed_candidate: &WebDiscoveredPageRow,
 ) -> Result<WebIngestRunRow, ApiError> {
-    let mutation_item_id = seed_candidate.mutation_item_id.ok_or_else(|| {
-        ApiError::internal_with_log(
-            anyhow::anyhow!("materialized web page is missing mutation_item_id"),
-            "settle materialized single-page retry",
-        )
-    })?;
-    let _ = service.settle_materialized_page_for_mutation_item(state, mutation_item_id).await?;
-    ingest_repository::get_web_ingest_run_by_id(&state.persistence.postgres, row.id)
-        .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-        .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", row.id))
+    if let Some(item_id) = seed_candidate.mutation_item_id {
+        service.settle_materialized_page_for_mutation_item(state, item_id).await?;
+    } else if seed_candidate.candidate_state == WebCandidateState::Materialized.as_str() {
+        return Err(ApiError::Internal);
+    } else {
+        return service.finish_run(state, row.id, None).await;
+    }
+    service.get_run_row(state, row.id).await
 }
 
 /// Persist a materialization-filter exclusion for the single page and settle
 /// the run. A single page has no descendants, so this completes immediately.
 async fn exclude_single_page_by_url_filter(
+    service: &WebIngestService,
     state: &AppState,
     processing_row: WebIngestRunRow,
     seed_candidate_id: Uuid,
     resource: &FetchedWebResource,
     exclusion_detail: &str,
 ) -> Result<WebIngestRunRow, ApiError> {
-    let _ = ingest_repository::update_web_discovered_page(
+    let excluded = ingest_repository::transition_web_discovered_page(
         &state.persistence.postgres,
         seed_candidate_id,
-        &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+        WebCandidateState::Processing.as_str(),
+        &ingest_repository::TransitionWebDiscoveredPage {
             final_url: Some(resource.final_url.as_str()),
             preferred_url: Some(resource.final_url.as_str()),
             host_classification: None,
@@ -281,15 +168,15 @@ async fn exclude_single_page_by_url_filter(
             classification_detail: Some(exclusion_detail),
             content_type: resource.content_type.as_deref(),
             http_status: Some(resource.http_status),
-            snapshot_storage_key: None,
             updated_at: Some(Utc::now()),
-            document_id: None,
-            result_revision_id: None,
-            mutation_item_id: None,
         },
     )
     .await
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+    if excluded.is_none() {
+        let current = super::load_web_discovered_page(state, seed_candidate_id).await?;
+        return settle_materialized_single_page(service, state, processing_row, &current).await;
+    }
     telemetry::web_candidate_event(telemetry::WebCandidateEvent {
         event: "candidate_excluded_url_filter",
         run_id: processing_row.id,
@@ -300,83 +187,7 @@ async fn exclude_single_page_by_url_filter(
         classification_reason: Some(WebClassificationReason::UrlFilter.as_str()),
         host_classification: Some(exclusion_detail),
     });
-    complete_single_page_run(state, processing_row).await
-}
-
-async fn materialize_and_settle_single_page(
-    service: &WebIngestService,
-    state: &AppState,
-    processing_row: WebIngestRunRow,
-    seed_candidate: &WebDiscoveredPageRow,
-    resource: &FetchedWebResource,
-    snapshot_storage_key: &str,
-) -> Result<WebIngestRunRow, ApiError> {
-    let materialized = match materialize_snapshot_resource(
-        service,
-        state,
-        &processing_row,
-        resource,
-        snapshot_storage_key,
-    )
-    .await
-    {
-        Ok(page) => page,
-        Err(failure) => {
-            return fail_single_page_run(
-                service,
-                state,
-                processing_row,
-                seed_candidate.id,
-                failure,
-            )
-            .await;
-        }
-    };
-
-    let (classification_reason, telemetry_event) = if materialized.is_duplicate() {
-        (WebClassificationReason::DuplicateContent, "candidate_materialized_duplicate")
-    } else {
-        (WebClassificationReason::SeedAccepted, "candidate_materialized")
-    };
-    let _ = ingest_repository::update_web_discovered_page(
-        &state.persistence.postgres,
-        seed_candidate.id,
-        &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
-            final_url: Some(materialized.final_url()),
-            preferred_url: Some(materialized.final_url()),
-            host_classification: None,
-            candidate_state: WebCandidateState::Materialized.as_str(),
-            classification_reason: Some(classification_reason.as_str()),
-            classification_detail: seed_candidate.classification_detail.as_deref(),
-            content_type: Some(materialized.content_type()),
-            http_status: Some(resource.http_status),
-            snapshot_storage_key: Some(snapshot_storage_key),
-            updated_at: Some(Utc::now()),
-            document_id: Some(materialized.document_id()),
-            result_revision_id: materialized.revision_id(),
-            mutation_item_id: Some(materialized.mutation_item_id()),
-        },
-    )
-    .await
-    .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-    telemetry::web_candidate_event(telemetry::WebCandidateEvent {
-        event: telemetry_event,
-        run_id: processing_row.id,
-        candidate_id: seed_candidate.id,
-        candidate_state: WebCandidateState::Materialized.as_str(),
-        normalized_url: materialized.final_url(),
-        depth: 0,
-        classification_reason: Some(classification_reason.as_str()),
-        host_classification: None,
-    });
-
-    let _ = service
-        .settle_materialized_page_for_mutation_item(state, materialized.mutation_item_id())
-        .await?;
-    ingest_repository::get_web_ingest_run_by_id(&state.persistence.postgres, processing_row.id)
-        .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-        .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", processing_row.id))
+    service.finish_run(state, processing_row.id, None).await
 }
 
 pub(super) async fn fetch_web_resource(
@@ -419,39 +230,6 @@ pub(super) async fn fetch_web_resource(
     })?;
 
     Ok(FetchedWebResource { final_url, content_type, http_status, payload_bytes })
-}
-
-pub(super) async fn persist_resource_snapshot(
-    _service: &WebIngestService,
-    state: &AppState,
-    run: &WebIngestRunRow,
-    resource: &FetchedWebResource,
-) -> Result<String, WebRunFailure> {
-    let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&resource.payload_bytes)));
-    state
-        .content_storage
-        .persist_web_snapshot(
-            run.workspace_id,
-            run.library_id,
-            &resource.final_url,
-            &checksum,
-            &resource.payload_bytes,
-        )
-        .await
-        .map_err(|error| {
-            tracing::error!(
-                run_id = %run.id,
-                library_id = %run.library_id,
-                error = ?error,
-                "web resource snapshot persistence failed",
-            );
-            WebRunFailure::internal(
-                WebRunFailureCode::WebSnapshotPersistFailed.as_str(),
-                Some(resource.final_url.clone()),
-                resource.content_type.clone(),
-                Some(resource.http_status),
-            )
-        })
 }
 
 pub(super) async fn load_candidate_snapshot_resource(
@@ -501,12 +279,11 @@ pub(super) async fn load_candidate_snapshot_resource(
 }
 
 pub(super) async fn materialize_snapshot_resource(
-    _service: &WebIngestService,
     state: &AppState,
     run: &WebIngestRunRow,
+    page: &WebDiscoveredPageRow,
     resource: &FetchedWebResource,
-    storage_key: &str,
-) -> Result<MaterializedWebPage, WebRunFailure> {
+) -> Result<Uuid, WebRunFailure> {
     if is_direct_image_web_resource(&resource.final_url, resource.content_type.as_deref()) {
         return Err(WebRunFailure::unsupported_content(
             Some(resource.final_url.clone()),
@@ -532,78 +309,180 @@ pub(super) async fn materialize_snapshot_resource(
         )
     })?;
 
-    let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&resource.payload_bytes)));
+    let checksum = resource.checksum();
     let content_type = resolved_web_mime_type(resource.content_type.as_deref(), &extraction_plan);
-    let materialized = state
-        .application_services
-        .content
-        .materialize_web_capture(
-            state,
-            MaterializeWebCaptureCommand {
-                workspace_id: run.workspace_id,
-                library_id: run.library_id,
-                mutation_id: run.mutation_id,
-                requested_by_principal_id: run.requested_by_principal_id,
-                final_url: resource.final_url.clone(),
-                file_name,
-                checksum,
-                mime_type: content_type.clone(),
-                byte_size: i64::try_from(resource.payload_bytes.len()).unwrap_or(i64::MAX),
-                title: extraction_title(&extraction_plan.source_map)
-                    .or_else(|| fallback_title_from_url(&resource.final_url)),
-                storage_key: storage_key.to_string(),
-                admitted_html: super::support::admitted_html_unit(extraction_plan),
-            },
+    let failure = |code: WebRunFailureCode| {
+        WebRunFailure::internal(
+            code.as_str(),
+            Some(resource.final_url.clone()),
+            resource.content_type.clone(),
+            Some(resource.http_status),
         )
+    };
+    // Discovery already owns recursive snapshots. A single page has no owner
+    // until the page link commits, and a duplicate never gets a new revision.
+    let (storage_key, mut staged) = if run.mode == WebIngestMode::SinglePage.as_str() {
+        let (key, guard) = resource
+            .stage_snapshot(state, run.workspace_id, run.library_id, &checksum, SourceWrite::Worker)
+            .await
+            .map_err(|_| failure(WebRunFailureCode::WebSnapshotPersistFailed))?;
+        (key, Some(guard))
+    } else {
+        let key = page
+            .snapshot_storage_key
+            .clone()
+            .ok_or_else(|| failure(WebRunFailureCode::WebSnapshotMissing))?;
+        (key, None)
+    };
+    let request = WebCaptureMaterializationAdmissionRequest {
+        workspace_id: run.workspace_id,
+        library_id: run.library_id,
+        mutation_id: run.mutation_id,
+        requested_by_principal_id: run.requested_by_principal_id,
+        final_url: resource.final_url.clone(),
+        replacement: ironrag_contracts::documents::ReplacementIdentity {
+            file_name,
+            checksum,
+            mime_type: content_type,
+            byte_size: i64::try_from(resource.payload_bytes.len()).unwrap_or(i64::MAX),
+            title: extraction_title(&extraction_plan.source_map)
+                .or_else(|| fallback_title_from_url(&resource.final_url)),
+            language_code: None,
+            source_uri: Some(resource.final_url.clone()),
+            document_hint: None,
+        },
+        storage_key,
+        priority: 100,
+        admitted_html: super::support::admitted_html_unit(extraction_plan),
+    };
+    let committed = commit_page_capture(state, page, &request, resource.http_status, staged.as_mut())
         .await
         .map_err(|error| {
-            tracing::error!(
-                run_id = %run.id,
-                library_id = %run.library_id,
-                error = ?error,
-                "web capture materialization failed",
-            );
-            WebRunFailure::internal(
-                WebRunFailureCode::WebCaptureMaterializationFailed.as_str(),
-                Some(resource.final_url.clone()),
-                resource.content_type.clone(),
-                Some(resource.http_status),
-            )
+            tracing::error!(run_id = %run.id, candidate_id = %page.id, ?error, "web capture materialization failed");
+            failure(WebRunFailureCode::WebCaptureMaterializationFailed)
         })?;
-
-    Ok(match materialized {
-        MaterializedWebCapture::Ingested { document, revision, mutation_item, job_id } => {
-            MaterializedWebPage::Ingested {
-                final_url: resource.final_url.clone(),
-                content_type,
-                document_id: document.id,
-                revision_id: revision.id,
-                mutation_item_id: mutation_item.id,
-                _job_id: job_id,
-            }
-        }
-        MaterializedWebCapture::DuplicateContent { existing_document_id, mutation_item } => {
-            MaterializedWebPage::DuplicateContent {
-                final_url: resource.final_url.clone(),
-                content_type,
-                existing_document_id,
-                mutation_item_id: mutation_item.id,
-            }
-        }
-    })
+    let Some(item_id) = committed else {
+        // An armed guard checks committed references before reclaiming this key.
+        let current = super::load_web_discovered_page(state, page.id)
+            .await
+            .map_err(|_| failure(WebRunFailureCode::WebCaptureMaterializationFailed))?;
+        return current
+            .mutation_item_id
+            .ok_or_else(|| failure(WebRunFailureCode::WebCaptureMaterializationFailed));
+    };
+    if let Some(mut guard) = staged {
+        guard.disarm();
+    }
+    Ok(item_id)
 }
 
-pub(super) async fn fail_single_page_run(
-    _service: &WebIngestService,
+async fn commit_page_capture(
+    state: &AppState,
+    page: &WebDiscoveredPageRow,
+    request: &WebCaptureMaterializationAdmissionRequest,
+    http_status: i32,
+    staged: Option<&mut super::PersistedRevisionSourceGuard>,
+) -> anyhow::Result<Option<Uuid>> {
+    let mut tx = match staged {
+        Some(guard) => guard.take_transaction(
+            request.workspace_id,
+            request.library_id,
+            &request.storage_key,
+        )?,
+        None => {
+            content_mutation_repository::begin_source_write(
+                &state.persistence.postgres,
+                request.workspace_id,
+                request.library_id,
+                &request.storage_key,
+                SourceWrite::Worker,
+            )
+            .await?
+        }
+    };
+    let admission =
+        admission_repository::admit_web_capture_in_transaction(&mut tx, request, None).await?;
+    let (document_id, revision_id, item_id, reason, event) = match admission.into_bundle() {
+        WebCaptureMaterializationAdmissionBundle::Ingested(bundle) => (
+            bundle.document.id,
+            Some(bundle.revision.ok_or(ApiError::Internal)?.id),
+            bundle.item.ok_or(ApiError::Internal)?.id,
+            page.classification_reason.as_deref(),
+            "candidate_materialized",
+        ),
+        WebCaptureMaterializationAdmissionBundle::DuplicateContent {
+            existing_document_id,
+            item,
+        } => (
+            existing_document_id,
+            None,
+            item.id,
+            Some(WebClassificationReason::DuplicateContent.as_str()),
+            "candidate_materialized_duplicate",
+        ),
+    };
+    let assigned = ingest_repository::assign_web_discovered_page(
+        &mut *tx,
+        page.id,
+        page.candidate_state.as_str(),
+        page.snapshot_storage_key.as_deref(),
+        &ingest_repository::AssignWebDiscoveredPage {
+            final_url: Some(&request.final_url),
+            preferred_url: Some(&request.final_url),
+            host_classification: None,
+            candidate_state: WebCandidateState::Materialized.as_str(),
+            classification_reason: reason,
+            classification_detail: page.classification_detail.as_deref(),
+            content_type: Some(&request.replacement.mime_type),
+            http_status: Some(http_status),
+            snapshot_storage_key: &request.storage_key,
+            document_id: Some(document_id),
+            result_revision_id: revision_id,
+            mutation_item_id: Some(item_id),
+            updated_at: Some(Utc::now()),
+        },
+    )
+    .await?;
+    let Some(updated) = assigned else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        updated.run_id == page.run_id
+            && updated.snapshot_storage_key.as_deref() == Some(request.storage_key.as_str())
+            && updated.mutation_item_id == Some(item_id),
+        "snapshot owner changed"
+    );
+    tx.commit().await?;
+    #[cfg(feature = "test-support")]
+    if super::LOST_WEB_CAPTURE_ACK.try_with(|ack| ack.set(item_id).is_ok()).unwrap_or(false) {
+        anyhow::bail!("web capture commit acknowledgement lost");
+    }
+    telemetry::web_candidate_event(telemetry::WebCandidateEvent {
+        event,
+        run_id: updated.run_id,
+        candidate_id: updated.id,
+        candidate_state: &updated.candidate_state,
+        normalized_url: &request.final_url,
+        depth: updated.depth,
+        classification_reason: reason,
+        host_classification: Some(&updated.host_classification),
+    });
+    Ok(Some(item_id))
+}
+
+async fn fail_single_page_run(
+    service: &WebIngestService,
     state: &AppState,
     row: WebIngestRunRow,
     candidate_id: Uuid,
     failure: WebRunFailure,
 ) -> Result<WebIngestRunRow, ApiError> {
-    let _ = ingest_repository::update_web_discovered_page(
+    let transitioned = ingest_repository::transition_web_discovered_page(
         &state.persistence.postgres,
         candidate_id,
-        &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+        WebCandidateState::Processing.as_str(),
+        &ingest_repository::TransitionWebDiscoveredPage {
             final_url: failure.final_url.as_deref(),
             preferred_url: failure.final_url.as_deref(),
             host_classification: None,
@@ -612,30 +491,18 @@ pub(super) async fn fail_single_page_run(
             classification_detail: None,
             content_type: failure.content_type.as_deref(),
             http_status: failure.http_status,
-            snapshot_storage_key: None,
             updated_at: Some(Utc::now()),
-            document_id: None,
-            result_revision_id: None,
-            mutation_item_id: None,
         },
     )
     .await
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+    if transitioned.is_none() {
+        // COMMIT may have succeeded even though the client never received its reply.
+        let current = super::load_web_discovered_page(state, candidate_id).await?;
+        return settle_materialized_single_page(service, state, row, &current).await;
+    }
 
-    let completed_at = Some(Utc::now());
-    let failed_row = ingest_repository::update_web_ingest_run(
-        &state.persistence.postgres,
-        row.id,
-        &UpdateWebIngestRun {
-            run_state: WebRunState::Failed.as_str(),
-            completed_at,
-            failure_code: Some(failure.failure_code.as_str()),
-            cancel_requested_at: row.cancel_requested_at,
-        },
-    )
-    .await
-    .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-    .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", row.id))?;
+    let failed_row = service.finish_run(state, row.id, Some(&failure.failure_code)).await?;
     telemetry::web_failure_event(telemetry::WebFailureEvent {
         event: "single_page_failed",
         run_id: row.id,
@@ -646,37 +513,6 @@ pub(super) async fn fail_single_page_run(
         content_type: failure.content_type.as_deref(),
         http_status: failure.http_status,
     });
-
-    let _ = state
-        .application_services
-        .content
-        .update_mutation(
-            state,
-            UpdateMutationCommand {
-                mutation_id: row.mutation_id,
-                mutation_state: "failed".to_string(),
-                completed_at,
-                failure_code: Some(failure.failure_code.clone()),
-                conflict_code: None,
-            },
-        )
-        .await?;
-
-    if let Some(async_operation_id) = failed_row.async_operation_id {
-        let _ = state
-            .application_services
-            .ops
-            .update_async_operation(
-                state,
-                UpdateAsyncOperationCommand {
-                    operation_id: async_operation_id,
-                    status: "failed".to_string(),
-                    completed_at,
-                    failure_code: Some(failure.failure_code),
-                },
-            )
-            .await?;
-    }
 
     Ok(failed_row)
 }

@@ -119,6 +119,8 @@ pub(super) async fn retrieve_document_chunks_with_targets(
         chunks.retain(|chunk| targeted_document_ids.contains(&chunk.document_id));
     }
     let primary_evidence_available = !chunks.is_empty();
+    let primary_document_ids =
+        chunks.iter().map(|chunk| chunk.document_id).collect::<BTreeSet<_>>();
     let initial_companions = Box::pin(timed_stage(
         "retrieve.initial_companions",
         load_initial_companion_chunks(InitialCompanionRequest {
@@ -126,6 +128,7 @@ pub(super) async fn retrieve_document_chunks_with_targets(
             library_id,
             question,
             targeted_document_ids: &targeted_document_ids,
+            primary_document_ids: &primary_document_ids,
             plan_keywords,
             document_index,
             query_ir,
@@ -187,17 +190,14 @@ pub(super) async fn retrieve_document_chunks_with_targets(
         MAX_CHUNKS_PER_DOCUMENT.max(DOCUMENT_IDENTITY_CHUNKS_PER_DOCUMENT)
     };
     let diversify_retain_started = std::time::Instant::now();
-    chunks = diversify_chunks_by_document(
+    chunks = diversify_and_scope_chunks(
         chunks,
         max_chunks_per_document,
-        &protected_document_ids,
-        query_ir,
-    );
-    retain_scoped_documents(
-        &mut chunks,
+        protected_document_ids,
         &targeted_document_ids,
         &latest_version_document_ids,
-        &protected_document_ids,
+        query_ir,
+        document_index,
     );
     record_stage_elapsed("retrieve.diversify_retain", diversify_retain_started);
     chunks = timed_stage(
@@ -290,6 +290,38 @@ fn log_focus_broaden_fallback(
         coverage_floor = FOCUS_BROADEN_MIN_CHUNKS,
         "inferred focus pin returned too few chunks; dropping pin and re-broadening retrieval"
     );
+}
+
+pub(super) fn diversify_and_scope_chunks(
+    mut chunks: Vec<RuntimeMatchedChunk>,
+    max_per_document: usize,
+    mut protected: BTreeSet<Uuid>,
+    targeted: &BTreeSet<Uuid>,
+    latest: &BTreeSet<Uuid>,
+    query_ir: Option<&super::QueryIR>,
+    documents: &super::HashMap<Uuid, super::KnowledgeDocumentRow>,
+) -> Vec<RuntimeMatchedChunk> {
+    // Companion hits limit the final document set. Keep a direct lookup hit
+    // through both caps, without giving its whole document the larger quota.
+    let comparison =
+        query_ir.is_some_and(|ir| ir.act == crate::domains::query_ir::QueryAct::Compare);
+    let lookup_ranks = query_ir
+        .filter(|_| latest.is_empty() && (targeted.is_empty() || comparison))
+        .and_then(super::super::source_context::EvidenceLookup::from_ir)
+        .map(|key| key.ranks(&chunks, documents))
+        .unwrap_or_default();
+    let lookup_documents = lookup_ranks.iter().map(|&i| chunks[i].document_id).collect::<Vec<_>>();
+    for (slot, &rank) in lookup_ranks.iter().enumerate() {
+        let shifted = lookup_ranks[..slot].iter().filter(|&&previous| previous > rank).count();
+        chunks[slot..=rank + shifted].rotate_right(1);
+    }
+    let mut chunks = diversify_chunks_by_document(chunks, max_per_document, &protected, query_ir);
+    // A comparison can prioritize a passage, never add a document to the scope.
+    if !comparison && !protected.is_empty() {
+        protected.extend(lookup_documents);
+    }
+    retain_scoped_documents(&mut chunks, targeted, latest, &protected);
+    chunks
 }
 
 pub(crate) fn retain_scoped_documents(

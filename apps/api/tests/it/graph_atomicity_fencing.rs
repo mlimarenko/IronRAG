@@ -58,6 +58,43 @@ struct GraphAtomicityFixture {
     chunk_id: Uuid,
 }
 
+pub(super) async fn deny_graph_source(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    document_id: Uuid,
+    revision_id: Uuid,
+) -> Result<()> {
+    let replacement =
+        content_revision_repository::get_revision_replacement_identity(pool, revision_id)
+            .await?
+            .context("visibility source replacement identity")?;
+    admission_repository::admit_visibility_intent_with_failpoint(
+        pool,
+        &admission_repository::VisibilityAdmissionRequest {
+            workspace_id,
+            library_id,
+            document_id,
+            requested_by_principal_id: None,
+            request_surface: "rest".to_owned(),
+            intent: ironrag_contracts::documents::CreateVisibilityIntentRequest {
+                idempotency_key: format!("graph-denial-{document_id}"),
+                source_identity: format!("graph-source-{document_id}"),
+                materialization_token: None,
+                replacement,
+            },
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(
+        content_fingerprint_repository::get_current_revision_id(pool, document_id).await?,
+        None,
+        "a completed extraction must not undo an independent later denial"
+    );
+    Ok(())
+}
+
 impl GraphAtomicityFixture {
     async fn create(label: &str) -> Result<Self> {
         let mut settings = Settings::from_env().context("load graph atomicity settings")?;
@@ -281,37 +318,8 @@ impl GraphAtomicityFixture {
     }
 
     async fn deny_source(&self, document_id: Uuid, revision_id: Uuid) -> Result<()> {
-        let replacement = content_revision_repository::get_revision_replacement_identity(
-            self.pool(),
-            revision_id,
-        )
-        .await?
-        .context("visibility source replacement identity")?;
-        admission_repository::admit_visibility_intent_with_failpoint(
-            self.pool(),
-            &admission_repository::VisibilityAdmissionRequest {
-                workspace_id: self.workspace_id,
-                library_id: self.library_id,
-                document_id,
-                requested_by_principal_id: None,
-                request_surface: "rest".to_owned(),
-                intent: ironrag_contracts::documents::CreateVisibilityIntentRequest {
-                    idempotency_key: format!("graph-denial-{document_id}"),
-                    source_identity: format!("graph-source-{document_id}"),
-                    materialization_token: None,
-                    replacement,
-                },
-            },
-            None,
-        )
-        .await?;
-        assert_eq!(
-            content_fingerprint_repository::get_current_revision_id(self.pool(), document_id)
-                .await?,
-            None,
-            "a completed extraction must not undo an independent later denial"
-        );
-        Ok(())
+        deny_graph_source(self.pool(), self.workspace_id, self.library_id, document_id, revision_id)
+            .await
     }
 
     async fn snapshot(&self) -> Result<runtime_graph_repository::RuntimeGraphSnapshotRow> {
@@ -928,11 +936,13 @@ enum ConcurrentJobTransition {
 }
 
 impl ConcurrentJobTransition {
-    async fn apply(self, pool: PgPool, job_id: Uuid) -> Result<()> {
+    async fn apply(self, state: &AppState, job_id: Uuid) -> Result<()> {
+        let pool = &state.persistence.postgres;
         match self {
             Self::Cancel => {
+                let job = state.application_services.ingest.get_job(state, job_id).await?;
                 let canceled = tokio::time::timeout(StdDuration::from_secs(2), async move {
-                    ingest_repository::cancel_ingest_job(&pool, job_id).await
+                    ingest_repository::cancel_ingest_job(pool, &job).await
                 })
                 .await
                 .context("database cancellation blocked behind the graph publication guard")??;
@@ -940,7 +950,7 @@ impl ConcurrentJobTransition {
             }
             Self::Pause => {
                 let paused = tokio::time::timeout(StdDuration::from_secs(2), async move {
-                    ingest_repository::pause_ingest_job(&pool, job_id).await
+                    ingest_repository::pause_ingest_job(pool, job_id).await
                 })
                 .await
                 .context("database pause blocked behind the graph publication guard")??;
@@ -973,7 +983,7 @@ async fn assert_database_transition_beats_guarded_publication(
     let reconcile = authorized.outcome?;
     assert!(reconcile.projection.has_materialized_graph());
 
-    transition.apply(fixture.pool().clone(), attempt.job_id).await?;
+    transition.apply(&fixture.state, attempt.job_id).await?;
 
     let completed_at = Utc::now();
     let publication = ingest_repository::publish_graph_refresh_success_with_graph_guard(
@@ -1351,19 +1361,58 @@ async fn gc_after_visibility_denial_invalidates_topology_and_preserves_extractio
         let before = fixture.snapshot().await?;
         assert!(before.node_count > 0);
         let history = fixture.extraction_history_digest(fixture.document_id).await?;
+        let mut worker = fixture.state.clone();
+        worker.persistence.postgres = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&fixture.database.database_url)
+            .await?;
         let healthy = ironrag_backend::services::maintenance::gc::run_runtime_graph_scheduler_batch_with_budget_for_test(
-            &fixture.state, fixture.library_id, None, 4,
+            &worker, fixture.library_id, None, 4,
         ).await?;
         assert_eq!(healthy.physical_rows_removed, 0);
         assert_eq!(fixture.snapshot().await?.projection_identity(), before.projection_identity());
 
         fixture.deny_source(fixture.document_id, fixture.revision_id).await?;
-        let mut cursor = None;
+        let job_id: Uuid = sqlx::query_scalar(
+            "insert into ingest_job (workspace_id, library_id, knowledge_document_id, job_kind, queue_state, priority)
+             values ($1, $2, $3, 'graph_refresh', 'queued', 100) returning id",
+        )
+        .bind(fixture.workspace_id)
+        .bind(fixture.library_id)
+        .bind(fixture.document_id)
+        .fetch_one(fixture.pool())
+        .await?;
+        let first_phase = || ironrag_backend::services::maintenance::gc::run_runtime_graph_scheduler_batch_with_budget_for_test(
+            &worker, fixture.library_id, None, 4,
+        );
+        assert_eq!(first_phase().await.expect_err("queued import must block deletion").code(), "active_ingest");
+        let mut barrier = fixture.pool().begin().await?;
+        sqlx::query("lock table runtime_graph_evidence in access exclusive mode")
+            .execute(&mut *barrier).await?;
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *barrier).await?;
+        let pool = fixture.pool();
+        let cancel = async move {
+            crate::postgres_activity::wait_for_blocked_query(pool, pid, "runtime_graph_evidence").await?;
+            sqlx::query("select id from catalog_library where id = (select library_id from ingest_job where id = $1) for no key update nowait")
+                .bind(job_id).fetch_one(&mut *barrier).await?;
+            let canceled = sqlx::query(
+                "update ingest_job set queue_state = 'canceled', completed_at = now()
+                 where id = $1 and queue_state = 'queued'",
+            ).bind(job_id).execute(&mut *barrier).await?;
+            assert_eq!(canceled.rows_affected(), 1);
+            barrier.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (first, canceled) = tokio::join!(first_phase(), cancel);
+        canceled?;
+        let first = first?;
+        assert!(first.evidence_removed > 0 && first.physical_rows_removed <= 4);
+        let mut cursor = first.next_cursor_for_test().cloned();
         let mut completed = false;
-        let mut removed = 0;
-        for _ in 0..32 {
+        let mut removed = first.physical_rows_removed;
+        for _ in 1..32 {
             let batch = ironrag_backend::services::maintenance::gc::run_runtime_graph_scheduler_batch_with_budget_for_test(
-                &fixture.state, fixture.library_id, cursor.as_ref(), 4,
+                &worker, fixture.library_id, cursor.as_ref(), 4,
             ).await?;
             assert!(batch.physical_rows_removed <= 4, "GC must retain its physical-delete budget");
             removed += batch.physical_rows_removed;
@@ -1373,6 +1422,7 @@ async fn gc_after_visibility_denial_invalidates_topology_and_preserves_extractio
                 break;
             }
         }
+        worker.persistence.postgres.close().await;
         assert!(completed && removed > 0, "the finite denied-source GC sequence must complete");
         let stored: (i64, i64) = sqlx::query_as(
             "select (select count(*) from runtime_graph_node where library_id=$1 and projection_version=$2),

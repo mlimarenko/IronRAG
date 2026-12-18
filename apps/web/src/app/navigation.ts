@@ -48,6 +48,25 @@ export const adminNav: readonly NavGroup[] = [
   ],
 ]
 
+const sectionLabels = new Map(
+  [...mainNav, ...adminNav.flatMap(([, entries]) => entries)].map(
+    ([route, labelKey]) => [route, labelKey] as const,
+  ),
+)
+
+export function sectionLabelKeyForPath(
+  pathname: string,
+  { isAdmin, setup }: { isAdmin: boolean; setup: boolean },
+): string | null {
+  const path = pathname.toLowerCase().replace(/\/+$/, '')
+  if (!path) return 'nav.dashboard'
+  if (path === '/login') return setup ? 'login.initialSetup' : 'login.signIn'
+  if (!isAdmin && (path === '/admin' || path.startsWith('/admin/'))) return 'nav.admin'
+  // The queue opens from Libraries, not from a sidebar entry.
+  if (path === '/admin/queue') return 'admin.queueTitle'
+  return sectionLabels.get(path) ?? null
+}
+
 /// The label key of the sidebar group a routed administration screen sits in,
 /// or `null` for a path that is not in the sidebar. Screens use it for the
 /// trail above their title, so that trail is the trail through the sidebar

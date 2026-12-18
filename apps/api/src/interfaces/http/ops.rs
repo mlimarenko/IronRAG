@@ -33,6 +33,7 @@ use crate::{
             IngestJobResponse, IngestQueueQuery, IngestQueueResponse, list_ingest_queue,
             map_job_handle,
         },
+        middleware::benchmark_guard::BENCHMARK_REFUSED,
         router_support::ApiError,
     },
     shared::cancellation::{DetachedFinalizerGuard, spawn_detached_awaited},
@@ -283,8 +284,8 @@ async fn load_revision_admission(
     params(("operationId" = uuid::Uuid, Path, description = "Async operation identifier")),
     responses(
         (status = 200, description = "Async operation detail with aggregated child progress", body = AsyncOperationDetailResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the operation"),
+        (status = 401, description = "Authentication or permission to read this operation is missing"),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Operation not found"),
     ),
 )]
@@ -309,6 +310,9 @@ pub async fn get_async_operation(
     Ok(Json(AsyncOperationDetailResponse { operation, progress, revision_admission }))
 }
 
+const LIBRARY_OPS_REQUIRED: &str =
+    "Check credentials and workspace permissions: ops_read or workspace_admin";
+
 /// Inspect library readiness.
 ///
 /// Returns the library state, knowledge generations and warnings that
@@ -321,8 +325,8 @@ pub async fn get_async_operation(
     params(("libraryId" = uuid::Uuid, Path, description = "Library identifier")),
     responses(
         (status = 200, description = "Library state snapshot with knowledge generations and warnings", body = OpsLibraryStateResponse),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 401, description = LIBRARY_OPS_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Library not found"),
     ),
 )]
@@ -359,16 +363,17 @@ async fn authorize_job_write(
     auth: &AuthContext,
     state: &AppState,
     job_id: Uuid,
-) -> Result<(), ApiError> {
+) -> Result<ingest::IngestJob, ApiError> {
     let job = state.application_services.ingest.get_job(state, job_id).await?;
-    authorize_library_permission(auth, job.workspace_id, job.library_id, POLICY_LIBRARY_WRITE)
+    authorize_library_permission(auth, job.workspace_id, job.library_id, POLICY_LIBRARY_WRITE)?;
+    Ok(job)
 }
 
 async fn authorize_queue_action(
     auth: &AuthContext,
     state: &AppState,
     job_id: Uuid,
-) -> Result<(), ApiError> {
+) -> Result<ingest::IngestJob, ApiError> {
     // The response includes the queue. Check access before the job changes.
     auth.require_any_scope(POLICY_USAGE_READ)?;
     authorize_job_write(auth, state, job_id).await
@@ -750,7 +755,7 @@ async fn apply_bulk_queue_action(
             state.application_services.ingest.resume_job(state, job_id).await
         }
         IngestQueueBulkAction::Cancel => {
-            state.application_services.ingest.cancel_job(state, job_id).await
+            state.application_services.ingest.cancel_job(state, &job).await
         }
     };
 
@@ -880,15 +885,15 @@ pub async fn cancel_ingest_queue_job(
     State(state): State<AppState>,
     Path(job_id): Path<Uuid>,
 ) -> Result<Json<IngestQueueResponse>, ApiError> {
-    authorize_queue_action(&auth, &state, job_id).await?;
-    state.application_services.ingest.cancel_job(&state, job_id).await?;
+    let job = authorize_queue_action(&auth, &state, job_id).await?;
+    state.application_services.ingest.cancel_job(&state, &job).await?;
     refreshed_queue(auth, state).await
 }
 
 /// Get the library dashboard.
 ///
-/// Returns document status counts, graph coverage, recent documents,
-/// web import summaries and items that need attention.
+/// For document counts and graph coverage without operations access,
+/// use `GET /v1/knowledge/libraries/{libraryId}/summary`.
 #[utoipa::path(
     get,
     path = "/v1/ops/libraries/{libraryId}/dashboard",
@@ -896,9 +901,9 @@ pub async fn cancel_ingest_queue_job(
     operation_id = "getLibraryDashboard",
     params(("libraryId" = uuid::Uuid, Path, description = "Library identifier")),
     responses(
-        (status = 200, description = "Library dashboard surface (aggregated document metrics, attention items, recent documents, graph, web run summaries)", body = DashboardSurface),
-        (status = 401, description = "Caller is not authenticated"),
-        (status = 403, description = "Caller is not authorized for the library"),
+        (status = 200, description = "Document counts, graph coverage, recent documents, web imports and items needing attention", body = DashboardSurface),
+        (status = 401, description = LIBRARY_OPS_REQUIRED),
+        (status = 403, description = BENCHMARK_REFUSED),
         (status = 404, description = "Library not found"),
     ),
 )]
@@ -940,45 +945,34 @@ pub async fn get_library_dashboard(
         id_filter: None,
         include_status_counts: false,
     };
-    let (recent_page, recent_web_runs, dashboard_snapshot, mut knowledge_generations) = tokio::try_join!(
+    let (recent_page, recent_web_runs, snapshot, knowledge_generations) = tokio::try_join!(
         state.application_services.content.list_documents_page(&state, recent_page_command),
         state.application_services.web_ingest.list_runs(&state, library_id, 6),
-        async {
-            crate::infra::repositories::content_document_list_repository::load_library_dashboard_snapshot(
-                &state.persistence.postgres,
-                library_id,
-            )
-            .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))
-        },
+        crate::services::knowledge::service::load_library_summary_snapshot(&state, library_id),
         state.application_services.knowledge.list_library_generations(&state, library_id),
     )?;
-    knowledge_generations.sort_by(|left, right| {
-        right.created_at.cmp(&left.created_at).then_with(|| right.id.cmp(&left.id))
-    });
-    let knowledge_summary =
-        crate::services::knowledge::service::build_library_summary_from_dashboard_snapshot(
-            library_id,
-            &dashboard_snapshot,
-            knowledge_generations.first().cloned(),
-        );
     let ops_snapshot_with_warnings = state
         .application_services
         .ops
         .get_library_state_snapshot_with_warnings_from_dashboard_snapshot(
             &state,
             library_id,
-            &dashboard_snapshot,
+            &snapshot.dashboard,
             knowledge_generations,
         )
         .await?;
     let ops_warnings = ops_snapshot_with_warnings.warnings;
     let ops_snapshot = ops_snapshot_with_warnings.snapshot;
+    let knowledge_summary = crate::services::knowledge::service::build_library_summary(
+        library_id,
+        &snapshot,
+        ops_snapshot.knowledge_generations.into_iter().next(),
+    );
 
     let recent_documents: Vec<DocumentSummary> =
         recent_page.items.into_iter().map(map_list_entry_to_dashboard_summary).collect();
     let warnings = map_operator_warnings(&ops_warnings, &ops_snapshot.state);
-    let graph = map_graph_surface(&knowledge_summary, &ops_snapshot.state, warnings.first());
+    let graph = map_graph_surface(knowledge_summary, warnings.first());
     let attention = build_attention_items_bounded(
         &ops_snapshot.state,
         &ops_warnings,
@@ -988,7 +982,7 @@ pub async fn get_library_dashboard(
     span.record("elapsed_ms", started_at.elapsed().as_millis() as u64);
 
     Ok(Json(DashboardSurface {
-        document_metrics: dashboard_snapshot.metrics,
+        document_metrics: snapshot.dashboard.metrics,
         recent_documents,
         recent_web_runs: recent_web_runs.into_iter().map(map_web_run_summary).collect(),
         graph,
@@ -1221,8 +1215,7 @@ fn map_operator_warnings(
 }
 
 fn map_graph_surface(
-    summary: &KnowledgeLibrarySummary,
-    ops_state: &OpsLibraryState,
+    summary: KnowledgeLibrarySummary,
     first_warning: Option<&OperatorWarning>,
 ) -> GraphSurface {
     let status = summary.graph_status;
@@ -1242,31 +1235,25 @@ fn map_graph_surface(
         convergence_status,
         warning: first_warning.map(|warning| warning.detail.clone()),
         node_count: saturating_i32_from_i64(summary.node_count),
-        relation_count: saturating_i32_from_i64(summary.edge_count),
+        relation_count: saturating_i32_from_i64(summary.relation_count),
         edge_count: saturating_i32_from_i64(summary.edge_count),
         graph_ready_document_count: saturating_i32_from_i64(summary.graph_ready_document_count),
         graph_sparse_document_count: saturating_i32_from_i64(summary.graph_sparse_document_count),
         typed_fact_document_count: saturating_i32_from_i64(summary.typed_fact_document_count),
-        updated_at: Some(summary.updated_at),
+        updated_at: summary.graph_updated_at,
         nodes: Vec::new(),
         edges: Vec::new(),
         readiness_summary: Some(GraphReadinessSummary {
             library_id: summary.library_id,
-            document_counts_by_status: summary
-                .document_counts_by_status
-                .iter()
-                .map(|(key, value)| (key.clone(), *value))
-                .collect(),
+            document_counts_by_status: summary.document_counts_by_status.into_iter().collect(),
             graph_ready_document_count: summary.graph_ready_document_count,
             graph_sparse_document_count: summary.graph_sparse_document_count,
             typed_fact_document_count: summary.typed_fact_document_count,
-            latest_generation: summary.latest_generation.as_ref().map(|generation| {
-                GraphGenerationSummary {
-                    generation_id: Some(generation.id),
-                    active_graph_generation: 1,
-                    degraded_state: Some(ops_state.degraded_state.clone()),
-                    updated_at: generation.completed_at.or(Some(generation.created_at)),
-                }
+            latest_generation: summary.latest_generation.map(|generation| GraphGenerationSummary {
+                generation_id: Some(generation.id),
+                active_graph_generation: generation.active_graph_generation,
+                degraded_state: generation.degraded_state,
+                updated_at: generation.completed_at.or(Some(generation.created_at)),
             }),
             updated_at: Some(summary.updated_at),
         }),

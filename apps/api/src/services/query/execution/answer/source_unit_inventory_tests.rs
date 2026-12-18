@@ -5,6 +5,221 @@ use super::test_support::*;
 use super::*;
 
 #[test]
+fn retrieve_value_does_not_turn_the_file_or_subject_into_a_field_lookup() {
+    let mut ir = named_document_overview_ir(QueryAct::RetrieveValue, "deployment_bundle.yaml");
+    ir.target_types = vec![QueryTargetKind::EnvVar, QueryTargetKind::Value];
+    ir.target_entities[0].label = "report-worker".into();
+    let fields = (0..12)
+        .map(|index| format!("jobs.report-worker.options.setting{index}=enabled"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut chunk =
+        source_unit(0, &format!("[unit_ordinal=0] fields: deployment.driver=bridge; {fields}"));
+    chunk.document_label = "deployment_bundle.yaml".into();
+    assert!(
+        build_structured_source_unit_inventory_answer(
+            "В deployment_bundle.yaml как report-worker получает время ожидания?",
+            &ir,
+            &[chunk],
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn deterministic_field_answer_requires_the_entire_owning_block_and_excludes_other_lines() {
+    use super::super::types::{sample_chunk_row, sample_structured_block_row};
+    let mut ir = named_document_overview_ir(QueryAct::RetrieveValue, "config.yaml");
+    ir.target_types = vec![QueryTargetKind::ConfigKey];
+    ir.literal_constraints
+        .push(LiteralSpan { kind: LiteralKind::Identifier, text: "queue_mode".into() });
+    let mut record = source_unit(0, "[unit_ordinal=0] fields: queue_mode=fast");
+    record.document_label = "config.yaml".into();
+    let mut row = sample_chunk_row(record.chunk_id, record.document_id, record.revision_id);
+    row.chunk_kind = record.chunk_kind.clone();
+    row.content_text = record.source_text.clone();
+    row.normalized_text = record.source_text.clone();
+    let mut block =
+        sample_structured_block_row(Uuid::now_v7(), record.document_id, record.revision_id);
+    row.support_block_ids = vec![block.block_id];
+    block.workspace_id = row.workspace_id;
+    block.library_id = row.library_id;
+    block.block_kind = SOURCE_UNIT_CHUNK_KIND.into();
+    block.text = record.source_text.clone();
+    block.normalized_text = block.text.clone();
+    let mut evidence = AuthoritativeAnswerEvidence {
+        bundle: None,
+        chunk_rows: vec![row],
+        structured_blocks: vec![block],
+        technical_facts: vec![],
+    };
+    let mut notes = evidence_chunk(
+        1,
+        Some("paragraph"),
+        "2026-02-03: queue_mode changed from state K to state L.\nqueue_mode reached stable status",
+    );
+    notes.document_label = record.document_label.clone();
+    notes.document_id = record.document_id;
+    notes.revision_id = record.revision_id;
+    let mut chunks = [record, notes];
+    assert!(has_complete_record_chunks(&evidence, &chunks));
+    let blocks = std::mem::take(&mut evidence.structured_blocks);
+    assert_eq!(
+        build_deterministic_grounded_answer(
+            "Which queue_mode is set in config.yaml?",
+            &ir,
+            &evidence,
+            &chunks,
+        )
+        .as_deref(),
+        Some("`queue_mode=fast`")
+    );
+    assert!(!has_complete_record_chunks(&evidence, &chunks));
+    evidence.structured_blocks = blocks;
+    evidence.structured_blocks[0].text.push_str("-parallel");
+    assert!(!has_complete_record_chunks(&evidence, &chunks));
+    evidence.structured_blocks[0].text = chunks[0].source_text.clone();
+    evidence.chunk_rows[0].content_text.push_str("-parallel");
+    assert!(!has_complete_record_chunks(&evidence, &chunks));
+    evidence.chunk_rows[0].content_text = chunks[0].source_text.clone();
+    evidence.structured_blocks[0].revision_id = Uuid::now_v7();
+    assert!(!has_complete_record_chunks(&evidence, &chunks));
+    evidence.structured_blocks[0].revision_id = chunks[0].revision_id;
+    let value = "я".repeat(240);
+    for (suffix, complete) in [("...", false), ("..., second", false), ("x", true)] {
+        let text = format!("[unit_ordinal=0] fields: queue_mode={value}{suffix}");
+        chunks[0].source_text = text.clone();
+        evidence.chunk_rows[0].content_text = text.clone();
+        evidence.structured_blocks[0].text = text;
+        assert_eq!(has_complete_record_chunks(&evidence, &chunks), complete);
+    }
+    evidence.chunk_rows[0].support_block_ids.clear();
+    assert!(!has_complete_record_chunks(&evidence, &chunks));
+}
+
+#[test]
+fn prepared_record_keeps_the_original_field_literal() {
+    let mut block = super::super::types::sample_structured_block_row(
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    block.block_kind = SOURCE_UNIT_CHUNK_KIND.into();
+    let text = "[unit_ordinal=0] fields: image=registry.example/team/Worker:2.1";
+    for (content, normalized) in [(text, text.to_lowercase()), ("", text.to_string())] {
+        block.text = content.into();
+        block.normalized_text = normalized;
+        let section = render_prepared_segment_section(
+            "Which image?",
+            None,
+            std::slice::from_ref(&block),
+            false,
+        );
+        assert!(section.contains(text), "{section}");
+    }
+}
+
+#[test]
+fn record_comments_do_not_supply_values_or_extra_keys() {
+    let mut ir = named_document_overview_ir(QueryAct::RetrieveValue, "settings.yaml");
+    ir.target_types = vec![QueryTargetKind::Attribute];
+    ir.literal_constraints
+        .push(LiteralSpan { kind: LiteralKind::Identifier, text: "queue_mode".into() });
+    let lookup = |body: &str| {
+        let mut chunk = source_unit(0, &format!("[unit_ordinal=0] fields: {body}"));
+        chunk.document_label = "settings.yaml".into();
+        build_structured_source_unit_inventory_answer(
+            "Which queue_mode is set in settings.yaml?",
+            &ir,
+            &[chunk],
+        )
+    };
+    assert!(lookup("other=fast\n# example; queue_mode=slow").is_none());
+    assert!(lookup("other=fast\n# example; queue_mode=slow\n;\nold_queue_mode=auto").is_none());
+    assert!(lookup("queue_mode=fast,parallel").is_none());
+    let intact = format!("queue_mode={}", "x".repeat(300));
+    assert_eq!(lookup(&intact), Some(format!("`{intact}`")));
+    assert!(lookup(r#"queue_mode="fast\u003b parallel""#).is_none());
+    assert_eq!(lookup("queue_mode=fast;parallel").as_deref(), Some("`queue_mode=fast;parallel`"));
+    let answer =
+        lookup("queue_mode=fast#1\n# example; queue_mode=slow\n;\nold_queue_mode=auto").unwrap();
+    assert_eq!(answer, "`queue_mode=fast#1`");
+}
+
+#[test]
+fn exact_keys_require_the_right_owner_and_every_requested_value() {
+    let mut ir = named_document_overview_ir(QueryAct::RetrieveValue, "workers.yaml");
+    ir.target_entities[0].label = "report-worker".into();
+    ir.target_types = vec![QueryTargetKind::EnvVar];
+    for key in ["HOLD_SECONDS", "QUEUE_MODE"] {
+        ir.literal_constraints
+            .push(LiteralSpan { kind: LiteralKind::Identifier, text: key.into() });
+    }
+    let lookup = |extra: &str| {
+        let body = format!(
+            "[unit_ordinal=0] fields: jobs.report-worker.HOLD_SECONDS=${{HOLD_TTL:-300}}; \
+             jobs.report-worker-v2.QUEUE_MODE=parallel; jobs.report-worker.queue_mode=auto{extra}"
+        );
+        let mut chunk = source_unit(0, &body);
+        chunk.document_label = "workers.yaml".into();
+        build_structured_source_unit_inventory_answer(
+            "In workers.yaml, what HOLD_SECONDS and QUEUE_MODE does report-worker use?",
+            &ir,
+            &[chunk],
+        )
+    };
+    assert!(lookup("").is_none());
+    assert!(
+        lookup("; jobs.report-worker.QUEUE_MODE=fast; jobs.report-worker.QUEUE_MODE=slow")
+            .is_none()
+    );
+    assert_eq!(
+        lookup("; jobs.report-worker.QUEUE_MODE=serial").unwrap(),
+        "`jobs.report-worker.HOLD_SECONDS=${HOLD_TTL:-300}`\n`jobs.report-worker.QUEUE_MODE=serial`"
+    );
+    ir.target_entities[0].role = EntityRole::Object;
+    let mut sibling = source_unit(
+        0,
+        "[unit_ordinal=0] fields: jobs.other.HOLD_SECONDS=10; jobs.other.QUEUE_MODE=serial",
+    );
+    sibling.document_label = "workers.yaml".into();
+    assert!(
+        build_structured_source_unit_inventory_answer(
+            "In workers.yaml, give HOLD_SECONDS and QUEUE_MODE for report-worker",
+            &ir,
+            &[sibling],
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn field_lookup_cannot_assemble_a_single_answer_from_different_revisions() {
+    let mut ir = named_document_overview_ir(QueryAct::RetrieveValue, "limits.yaml");
+    ir.target_types = vec![QueryTargetKind::ConfigKey];
+    for key in ["max_bytes", "max_items"] {
+        ir.literal_constraints
+            .push(LiteralSpan { kind: LiteralKind::Identifier, text: key.into() });
+    }
+    let mut first = source_unit(0, "[unit_ordinal=0] fields: limits.max_bytes=5000");
+    let mut second = source_unit(1, "[unit_ordinal=1] fields: limits.max_items=4");
+    first.document_label = "limits.yaml".into();
+    second.document_label = first.document_label.clone();
+    second.document_id = first.document_id;
+    let lookup = |chunks: &[RuntimeMatchedChunk]| {
+        build_structured_source_unit_inventory_answer(
+            "Give max_bytes and max_items from limits.yaml",
+            &ir,
+            chunks,
+        )
+    };
+    assert!(lookup(&[first.clone(), second.clone()]).is_none());
+    second.document_label = "other.yaml".into();
+    second.document_id = Uuid::now_v7();
+    assert!(lookup(&[first, second]).is_none());
+}
+
+#[test]
 fn structured_source_unit_field_answer_preserves_late_matching_fields() {
     let mut query_ir = low_confidence_concept_ir();
     query_ir.act = QueryAct::RetrieveValue;
@@ -18,7 +233,7 @@ fn structured_source_unit_field_answer_preserves_late_matching_fields() {
             .collect::<Vec<_>>()
             .join("; ")
     );
-    let answer = build_structured_source_unit_field_answer(
+    let answer = build_structured_source_unit_inventory_answer(
         "Which service deep port is configured?",
         &query_ir,
         &[source_unit(0, &wide_unit)],
@@ -37,7 +252,7 @@ fn structured_source_unit_field_answer_skips_broad_enumerations() {
     query_ir.literal_constraints =
         vec![LiteralSpan { kind: LiteralKind::Identifier, text: "services.api.ports".to_string() }];
 
-    let answer = build_structured_source_unit_field_answer(
+    let answer = build_structured_source_unit_inventory_answer(
         "What services are defined and what ports does each service use?",
         &query_ir,
         &[source_unit(
@@ -47,6 +262,87 @@ fn structured_source_unit_field_answer_skips_broad_enumerations() {
     );
 
     assert!(answer.is_none());
+}
+
+#[test]
+fn service_inventory_requires_unambiguous_source_labels_and_preserves_case() {
+    let mut ir = low_confidence_concept_ir();
+    ir.act = QueryAct::Enumerate;
+    ir.target_types = vec![QueryTargetKind::Service, QueryTargetKind::Port];
+    let inventory = |chunks: &[RuntimeMatchedChunk]| {
+        build_structured_source_unit_inventory_answer(
+            "What services are defined and what ports does each service use?",
+            &ir,
+            chunks,
+        )
+    };
+    let a = source_unit(
+        0,
+        "[unit_ordinal=0] fields: services.alpha.port=8001; services.Alpha.port=8001",
+    );
+    let mut b = source_unit(1, "[unit_ordinal=1] fields: services.alpha.port=8001");
+    assert!(inventory(&[a.clone(), b.clone()]).is_none());
+    b.document_label = format!(" {} ", a.document_label.to_uppercase());
+    assert!(inventory(&[a.clone(), b.clone()]).is_none());
+    b.document_id = a.document_id;
+    assert!(inventory(&[a.clone(), b.clone()]).is_none());
+    b.revision_id = a.revision_id;
+    let answer = inventory(&[a, b]).expect("one readable revision");
+    assert_eq!(answer.matches("services.alpha.port=8001").count(), 1);
+    assert!(answer.contains("services.Alpha.port=8001"), "{answer}");
+}
+
+#[test]
+fn service_inventory_never_returns_a_truncated_list_as_complete() {
+    let mut ir = low_confidence_concept_ir();
+    ir.act = QueryAct::Enumerate;
+    ir.target_types = vec![QueryTargetKind::Service, QueryTargetKind::Port];
+    let inventory = |size| {
+        let names = (0..size).map(|i| format!("node{i}")).collect::<Vec<_>>();
+        let ports = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("services.{name}.port={}", 8000 + i))
+            .collect::<Vec<_>>()
+            .join("; ");
+        build_structured_source_unit_inventory_answer(
+            &format!("List the ports for services {}", names.join(", ")),
+            &ir,
+            &[source_unit(0, &format!("[unit_ordinal=0] fields: {ports}"))],
+        )
+    };
+    assert_eq!(inventory(16).expect("all ports").lines().count(), 16);
+    assert!(inventory(17).is_none());
+}
+
+#[test]
+fn sibling_expansion_uses_the_primary_document_revision_not_its_label() {
+    let primary = SourceUnitField {
+        source: (Uuid::now_v7(), Uuid::now_v7()),
+        document_label: "report.json".into(),
+        path: "schema.group.fields.status.name".into(),
+        value: "status".into(),
+    };
+    let sibling = SourceUnitField {
+        path: "schema.group.fields.status.type".into(),
+        value: "int".into(),
+        ..primary.clone()
+    };
+    let fields = [
+        primary.clone(),
+        sibling.clone(),
+        SourceUnitField { source: (primary.source.0, Uuid::now_v7()), ..sibling.clone() },
+        SourceUnitField { source: (Uuid::now_v7(), Uuid::now_v7()), ..sibling },
+    ];
+    let focus = StructuredSourceUnitFocus::new(
+        "What is the status?",
+        &low_confidence_concept_ir(),
+        &fields,
+    );
+    let mut selected = vec![(3, &fields[0])];
+    expand_structured_source_unit_sibling_fields(&fields, &mut selected, &focus);
+    assert_eq!(selected.len(), 2);
+    assert!(selected.iter().all(|(_, field)| field.source == primary.source));
 }
 
 #[test]
@@ -198,19 +494,20 @@ fn structured_source_unit_inventory_answer_keeps_specific_sibling_fields_with_br
     let mut query_ir = low_confidence_concept_ir();
     query_ir.act = QueryAct::Describe;
     query_ir.target_types = vec![QueryTargetKind::Event, QueryTargetKind::Credential];
+    let overview = source_unit(
+        0,
+        "[unit_ordinal=0] fields: info.description=REST API for managing inventory, records, orders, and supplier relationships with real-time synchronization; paths._records.get.description=Returns records with filtering by category, status, location, and range; paths._records.post.description=Creates a new record and updates inventory counters; components.schemas.Record.properties.status.enum=active, discontinued, draft",
+    );
+    let mut callbacks = source_unit(
+        1,
+        "[unit_ordinal=0] fields: paths._callbacks.post.requestBody.required=true; paths._callbacks.post.responses.201.content.application_json.schema.properties.created_at.format=date-time; paths._callbacks.post.responses.201.content.application_json.schema.properties.created_at.type=string; paths._callbacks.post.responses.201.content.application_json.schema.properties.events.type=array; paths._callbacks.post.responses.201.content.application_json.schema.properties.id.format=uuid; paths._callbacks.post.responses.201.content.application_json.schema.properties.id.type=string; paths._callbacks.post.responses.201.content.application_json.schema.properties.secret.description=HMAC-SHA256 signing secret shown once; paths._callbacks.post.responses.201.content.application_json.schema.properties.secret.type=string; paths._callbacks.post.responses.201.description=Callback registered; paths._callbacks.post.summary=Register a callback endpoint; paths._callbacks.post.tags=Callbacks",
+    );
+    callbacks.document_id = overview.document_id;
+    callbacks.revision_id = overview.revision_id;
     let answer = build_structured_source_unit_inventory_answer(
             "What callback events does the inventory API support, and how are callback payloads authenticated?",
             &query_ir,
-            &[
-                source_unit(
-                    0,
-                    "[unit_ordinal=0] fields: info.description=REST API for managing inventory, records, orders, and supplier relationships with real-time synchronization; paths._records.get.description=Returns records with filtering by category, status, location, and range; paths._records.post.description=Creates a new record and updates inventory counters; components.schemas.Record.properties.status.enum=active, discontinued, draft",
-                ),
-                source_unit(
-                    1,
-                    "[unit_ordinal=0] fields: paths._callbacks.post.requestBody.required=true; paths._callbacks.post.responses.201.content.application_json.schema.properties.created_at.format=date-time; paths._callbacks.post.responses.201.content.application_json.schema.properties.created_at.type=string; paths._callbacks.post.responses.201.content.application_json.schema.properties.events.type=array; paths._callbacks.post.responses.201.content.application_json.schema.properties.id.format=uuid; paths._callbacks.post.responses.201.content.application_json.schema.properties.id.type=string; paths._callbacks.post.responses.201.content.application_json.schema.properties.secret.description=HMAC-SHA256 signing secret shown once; paths._callbacks.post.responses.201.content.application_json.schema.properties.secret.type=string; paths._callbacks.post.responses.201.description=Callback registered; paths._callbacks.post.summary=Register a callback endpoint; paths._callbacks.post.tags=Callbacks",
-                ),
-            ],
+            &[overview, callbacks],
         )
         .expect("specific sibling fields should survive broad distractors");
 

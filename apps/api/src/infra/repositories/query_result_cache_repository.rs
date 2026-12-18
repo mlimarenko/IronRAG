@@ -57,6 +57,14 @@ where
          ), sources as (
             select document_id, revision_id, workspace_id, library_id from retained_chunks
             union all
+            -- The verifier can cite an admitted continuation outside the ranked bundle.
+            select (source.value->>'documentId')::uuid,
+                   (source.value->>'documentRevisionId')::uuid, $2::uuid, $3::uuid
+            from bundle
+            cross join lateral jsonb_array_elements(coalesce(
+                bundle.candidate_summary #> '{semanticVerification,sources}', '[]'::jsonb
+            )) source(value)
+            union all
             select evidence.document_id, evidence.revision_id, document.workspace_id, evidence.library_id
             from knowledge_bundle_evidence reference
             left join runtime_graph_evidence evidence on evidence.id = reference.evidence_id

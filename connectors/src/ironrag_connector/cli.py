@@ -126,11 +126,9 @@ async def _run_one(
 
     components = build_components(settings, adapter_factory)
     async with AsyncExitStack() as resources:
-        resources.callback(components.pidfile.release)
         resources.callback(components.state.close)
         resources.push_async_callback(components.adapter.close)
         resources.push_async_callback(components.ironrag.aclose)
-        components.pidfile.acquire()
         if not isinstance(components.adapter, YouTrackAdapter):
             raise ValueError("one-item observation is only supported by YouTrack")
         await components.router.initialize(components.ironrag.resolve_library_refs)

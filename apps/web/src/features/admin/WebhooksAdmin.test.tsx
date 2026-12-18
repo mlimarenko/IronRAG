@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -183,6 +183,21 @@ function renderWebhooks(
     </QueryClientProvider>,
   )
   return { queryClient, unmount }
+}
+
+const completeCatalogKey = [
+  ...queries.listCatalogLibrariesQueryKey({ path: { workspaceId: workspace.id } }),
+  'complete',
+]
+
+async function waitForCatalogFailure(queryClient: QueryClient, calls: number) {
+  await waitFor(() => {
+    expect(mocks.listLibraries).toHaveBeenCalledTimes(calls)
+    expect(queryClient.getQueryState(completeCatalogKey)).toMatchObject({
+      status: 'error',
+      fetchStatus: 'idle',
+    })
+  })
 }
 
 async function openCreateForm(user: ReturnType<typeof userEvent.setup>) {
@@ -634,15 +649,14 @@ describe('WebhooksAdmin', () => {
     mocks.subscriptions = [
       { ...pausedHook, id: 'hook-late', displayName: 'Late hook', libraryId: 'library-late' },
     ]
-    renderWebhooks()
+    const { queryClient } = renderWebhooks()
+    await waitForCatalogFailure(queryClient, 2)
     const dialog = await openCreateForm(user)
     await chooseOption(user, within(dialog).getByRole('combobox', { name: 'Scope' }), 'Library')
 
     expect(await within(dialog).findByText('Failed to load libraries')).toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
-    await waitFor(() => expect(mocks.listLibraries).toHaveBeenCalledTimes(3))
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    expect(mocks.listLibraries).toHaveBeenCalledTimes(3)
+    await waitForCatalogFailure(queryClient, 3)
     expect(mocks.createWebhook).not.toHaveBeenCalled()
   })
 
@@ -708,17 +722,14 @@ describe('WebhooksAdmin', () => {
         libraryId: libraries[100]!.id,
       },
     ]
-    renderWebhooks()
+    const { queryClient } = renderWebhooks()
+    await waitForCatalogFailure(queryClient, 4)
     const dialog = await openCreateForm(user)
     await chooseOption(user, within(dialog).getByRole('combobox', { name: 'Scope' }), 'Library')
 
     expect(await within(dialog).findByText('Failed to load libraries')).toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
-    await waitFor(() => expect(mocks.listLibraries.mock.calls.length).toBeGreaterThanOrEqual(4))
-    const bounded = mocks.listLibraries.mock.calls.length
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    expect(mocks.listLibraries).toHaveBeenCalledTimes(bounded)
-    expect(bounded).toBeLessThanOrEqual(8)
+    await waitForCatalogFailure(queryClient, 8)
     expect(mocks.createWebhook).not.toHaveBeenCalled()
   })
 
@@ -742,20 +753,14 @@ describe('WebhooksAdmin', () => {
     mocks.subscriptions = [
       { ...pausedHook, id: 'hook-offset', displayName: 'Offset hook', libraryId: 'library-late' },
     ]
-    renderWebhooks()
-    await waitFor(() => expect(mocks.listLibraries).toHaveBeenCalledTimes(2))
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    expect(mocks.listLibraries).toHaveBeenCalledTimes(2)
+    const { queryClient } = renderWebhooks()
+    await waitForCatalogFailure(queryClient, 2)
     const dialog = await openCreateForm(user)
     await chooseOption(user, within(dialog).getByRole('combobox', { name: 'Scope' }), 'Library')
 
     expect(await within(dialog).findByText('Failed to load libraries')).toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
-    const bounded = mocks.listLibraries.mock.calls.length
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    expect(mocks.listLibraries.mock.calls.length).toBe(bounded)
-    expect(bounded).toBeGreaterThanOrEqual(2)
-    expect(bounded).toBeLessThanOrEqual(4)
+    await waitForCatalogFailure(queryClient, 4)
     expect(mocks.createWebhook).not.toHaveBeenCalled()
   })
 
@@ -772,16 +777,16 @@ describe('WebhooksAdmin', () => {
     mocks.subscriptions = [
       { ...pausedHook, id: 'hook-excess', displayName: 'Excess hook', libraryId: first.id },
     ]
-    renderWebhooks()
-    await waitFor(() => expect(mocks.listLibraries).toHaveBeenCalledTimes(1))
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    const { queryClient } = renderWebhooks()
+    await waitForCatalogFailure(queryClient, 1)
+    expect(await screen.findByText('Excess hook')).toBeInTheDocument()
     expect(mocks.listLibraries).toHaveBeenCalledTimes(1)
     const dialog = await openCreateForm(user)
     await chooseOption(user, within(dialog).getByRole('combobox', { name: 'Scope' }), 'Library')
 
     expect(await within(dialog).findByText('Failed to load libraries')).toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
-    expect(mocks.listLibraries.mock.calls.length).toBeLessThanOrEqual(2)
+    await waitForCatalogFailure(queryClient, 2)
     expect(mocks.createWebhook).not.toHaveBeenCalled()
   })
 
@@ -823,13 +828,7 @@ describe('WebhooksAdmin', () => {
     let resolveRefresh: ((value: unknown) => void) | undefined
     const { queryClient } = renderWebhooks()
     act(() => {
-      queryClient.setQueryData(
-        [
-          ...queries.listCatalogLibrariesQueryKey({ path: { workspaceId: workspace.id } }),
-          'complete',
-        ],
-        [first],
-      )
+      queryClient.setQueryData(completeCatalogKey, [first])
     })
     mocks.listLibraries.mockReset().mockImplementation(async (offset = 0) => {
       if (offset === 0) {
@@ -887,13 +886,7 @@ describe('WebhooksAdmin', () => {
     const save = within(dialog).getByRole('button', { name: 'Save' })
     expect(save).toBeEnabled()
     act(() => {
-      queryClient.setQueryData(
-        [
-          ...queries.listCatalogLibrariesQueryKey({ path: { workspaceId: workspace.id } }),
-          'complete',
-        ],
-        [],
-      )
+      queryClient.setQueryData(completeCatalogKey, [])
     })
     expect(await within(dialog).findByText(/no longer available/)).toBeVisible()
     expect(save).toBeDisabled()
@@ -1179,14 +1172,23 @@ describe('WebhooksAdmin', () => {
   })
 
   it('keeps interrupted deletions distinct across filters, workspaces and navigation', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const { queryClient, unmount } = renderWebhooks()
     for (const hook of [activeHook, pausedHook]) {
       mocks.deleteWebhook
         .mockResolvedValueOnce({ response: { status: 202 } })
         .mockRejectedValueOnce(new Error('interrupted'))
       const dialog = await askToDelete(user, hook)
-      await user.click(within(dialog).getByRole('button', { name: 'Delete' }))
+      vi.useFakeTimers()
+      try {
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+        await act(async () => {
+          // The DELETE retry waits 1s; one more millisecond flushes React Query's notification.
+          await vi.advanceTimersByTimeAsync(1_001)
+        })
+      } finally {
+        vi.useRealTimers()
+      }
       await screen.findByRole(
         'button',
         { name: `Retry deletion · ${hook.displayName}` },

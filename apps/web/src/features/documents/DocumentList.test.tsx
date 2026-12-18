@@ -1,8 +1,9 @@
-import { render, screen, within } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { DEFAULT_TABLE_COLUMN_PREFERENCES, type TableColumnPreferences } from '@/components/ui'
 import i18n from '@/shared/i18n'
 import { formatUnpricedCalls, type CostSummary } from '@/shared/format'
 import type { DocumentItem } from '@/shared/types'
@@ -93,16 +94,18 @@ function stubDocuments({
 
 function stubList(overrides: Record<string, unknown> = {}) {
   return {
-    bulkProgress: null,
+    batches: [],
     clearSelection: vi.fn(),
     expandingSelection: false,
     handleBulkCancel: vi.fn(),
     handleBulkDelete: vi.fn(),
     handleBulkReprocess: vi.fn(),
+    isSelectionPending: () => false,
+    pendingIds: new Set<string>(),
     reprocessDocument: vi.fn(),
     selectAllMatching: vi.fn(),
     selectedIds: new Set<string>(),
-    setBulkRerun: vi.fn(),
+    dismissBatch: vi.fn(),
     setSelectedIds: vi.fn(),
     showSelectAllMatching: false,
     toggleAllVisible: vi.fn(),
@@ -138,25 +141,65 @@ function stubUrl(overrides: Partial<UrlState> = {}): UrlState {
   }
 }
 
-function renderList({
+function listElement({
   canWrite = false,
+  columnPreferences = DEFAULT_TABLE_COLUMN_PREFERENCES,
   documents,
   list,
+  onColumnPreferencesChange = vi.fn(),
   url,
 }: {
   canWrite?: boolean
+  columnPreferences?: TableColumnPreferences
   documents: DocumentsQueries
   list: DocumentsList
+  onColumnPreferencesChange?: (next: TableColumnPreferences) => void
   url: UrlState
 }) {
-  return render(
+  return (
     <MemoryRouter>
-      <DocumentList canWrite={canWrite} documents={documents} list={list} locale="en" url={url} />
-    </MemoryRouter>,
+      <DocumentList
+        canWrite={canWrite}
+        columnPreferences={columnPreferences}
+        documents={documents}
+        fallbackFocus={() => null}
+        list={list}
+        locale="en"
+        onColumnPreferencesChange={onColumnPreferencesChange}
+        url={url}
+      />
+    </MemoryRouter>
   )
 }
 
+function renderList(props: Parameters<typeof listElement>[0]) {
+  return render(listElement(props))
+}
+
 describe('DocumentList selection actions', () => {
+  it('requires a new confirmation when a different selection has the same size', async () => {
+    await i18n.changeLanguage('en')
+    const user = userEvent.setup()
+    const documents = stubDocuments({
+      items: [buildDocument(), buildDocument({ id: 'doc-2', fileName: 'second.txt' })],
+      filteredTotal: 2,
+    })
+    const first = stubList({ selectedIds: new Set(['doc-1']) })
+    const second = stubList({ selectedIds: new Set(['doc-2']) })
+    const props = { canWrite: true, documents, url: stubUrl() }
+    const view = renderList({ ...props, list: first })
+    const open = () => user.click(screen.getByRole('button', { name: 'Delete selected' }))
+    await open()
+    expect(screen.getByRole('dialog')).toHaveAccessibleDescription(/Documents to delete: 1/)
+    view.rerender(listElement({ ...props, list: second }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(first.handleBulkDelete).not.toHaveBeenCalled()
+    expect(second.handleBulkDelete).not.toHaveBeenCalled()
+    await open()
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }))
+    expect(second.handleBulkDelete).toHaveBeenCalledOnce()
+  })
+
   it('opens the document from a data cell but does not open it from the checkbox', async () => {
     await i18n.changeLanguage('en')
     const user = userEvent.setup()
@@ -201,7 +244,7 @@ describe('DocumentList selection actions', () => {
         const actions = within(clear.parentElement!).getAllByRole('button')
         expect(actions).toHaveLength(canWrite ? 4 : 1)
         for (const action of actions) expect(action).toHaveAccessibleName()
-        clear.focus()
+        act(() => clear.focus())
         await userEvent.setup().keyboard('{Enter}')
         expect(list.clearSelection).toHaveBeenCalledTimes(1)
         expect(list.handleBulkCancel).not.toHaveBeenCalled()
@@ -446,6 +489,38 @@ describe('DocumentList column headers', () => {
     expect(applyGridState.mock.calls[0]![0](url.gridState)).toEqual(
       expect.objectContaining({ sort: { columnId: 'cost', direction: 'asc' } }),
     )
+  })
+})
+
+describe('DocumentList column settings', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('en')
+  })
+
+  it('opens localized column settings and forwards the chosen layout', async () => {
+    const onColumnPreferencesChange = vi.fn()
+    renderList({
+      documents: stubDocuments({
+        items: [buildDocument()],
+        filteredTotal: 1,
+      }),
+      list: stubList(),
+      onColumnPreferencesChange,
+      url: stubUrl(),
+    })
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Columns' }))
+    const dialog = screen.getByRole('dialog', { name: 'Columns' })
+    const status = within(dialog).getByRole('checkbox', { name: 'Show Status column' })
+    expect(status).toBeChecked()
+    await user.click(status)
+    expect(onColumnPreferencesChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ hidden: ['status'] }),
+    )
+    expect(within(dialog).getByRole('spinbutton', { name: 'Width of Name column' })).toHaveValue(
+      204,
+    )
+    expect(within(dialog).getByRole('button', { name: 'Pin Name column' })).toBeInTheDocument()
   })
 })
 

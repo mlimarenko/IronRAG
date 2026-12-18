@@ -14,6 +14,7 @@ export function UploadDialog({ controller }: Readonly<{ controller: UploadQueueC
     cancelUploadDialog,
     confirmUploadDialog,
     duplicateConflict,
+    duplicatePending,
     fileInputRef,
     folderInputRef,
     handleFileSelect,
@@ -83,7 +84,11 @@ export function UploadDialog({ controller }: Readonly<{ controller: UploadQueueC
         })}
         footer={
           <>
-            <Button variant="default" onClick={() => void resolveDuplicate('replace')}>
+            <Button
+              variant="default"
+              disabled={duplicatePending}
+              onClick={() => void resolveDuplicate('replace')}
+            >
               <RotateCw size={14} />
               {t('documents.duplicateReplace')}
             </Button>

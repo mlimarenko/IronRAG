@@ -136,6 +136,14 @@ pub const POLICY_CONNECTOR_READ: &[&str] = &[
 pub const POLICY_CONNECTOR_WRITE: &[&str] =
     &[PERMISSION_CONNECTOR_ADMIN, PERMISSION_LIBRARY_WRITE, PERMISSION_WORKSPACE_ADMIN];
 
+/// Canceling discovery or a page can settle the web import itself.
+pub(crate) fn ingest_cancel_policy(job_kind: &str) -> &'static [&'static str] {
+    match job_kind {
+        "web_discovery" | "web_materialize_page" => POLICY_LIBRARY_WRITE,
+        _ => POLICY_CONNECTOR_WRITE,
+    }
+}
+
 /// Permission kinds that represent a write/mutation capability.
 ///
 /// Any authorization request whose accepted-permission set is a subset of write
@@ -560,7 +568,58 @@ pub(crate) async fn ensure_live_query_count_scope_visible(
     ensure_query_count_scope_visible(&fresh, state, execution_id).await
 }
 
-pub async fn filter_query_conversation_detail_for_count_scope(
+/// Refuses one execution read when the caller can no longer read a document
+/// admitted by an MCP search. The whole execution is hidden, matching the
+/// count-scope refusal; a still-valid `query_run` does not bypass this.
+pub(crate) async fn ensure_query_execution_admitted_search_visible(
+    auth: &AuthContext,
+    state: &AppState,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    execution_id: Uuid,
+) -> Result<(), ApiError> {
+    let hidden = crate::services::query::service::hidden_admitted_search_execution_ids(
+        auth,
+        state,
+        workspace_id,
+        library_id,
+        &[execution_id],
+        POLICY_QUERY_READ,
+    )
+    .await?;
+    if hidden.contains(&execution_id) {
+        return Err(ApiError::resource_not_found("query_execution", execution_id));
+    }
+    Ok(())
+}
+
+/// A completed live turn is refused as a whole when its execution is
+/// protected, but a legitimate fresh `query_run` still permits unrelated turns.
+pub(crate) async fn ensure_live_query_admitted_search_visible(
+    auth: &AuthContext,
+    state: &AppState,
+    execution_id: Uuid,
+    workspace_id: Uuid,
+    library_id: Uuid,
+) -> Result<(), ApiError> {
+    let hidden = crate::services::query::service::hidden_admitted_search_execution_ids(
+        auth,
+        state,
+        workspace_id,
+        library_id,
+        &[execution_id],
+        POLICY_QUERY_RUN,
+    )
+    .await?;
+    if hidden.contains(&execution_id) {
+        return Err(ApiError::resource_not_found("query_execution", execution_id));
+    }
+    Ok(())
+}
+
+/// Excludes protected executions and their turns before session mapping, so no
+/// answer body, evidence or derived detail survives the hidden execution.
+pub async fn filter_query_conversation_detail_for_visible_executions(
     auth: &AuthContext,
     state: &AppState,
     mut detail: QueryConversationDetail,
@@ -571,11 +630,49 @@ pub async fn filter_query_conversation_detail_for_count_scope(
         .map(|execution| execution.id)
         .chain(detail.turns.iter().filter_map(|turn| turn.execution_id))
         .collect::<Vec<_>>();
-    let hidden =
-        crate::services::mcp::access::hidden_count_execution_ids(auth, state, &ids).await?;
+    let hidden = hidden_query_executions(
+        auth,
+        state,
+        detail.conversation.workspace_id,
+        detail.conversation.library_id,
+        &ids,
+        POLICY_QUERY_READ,
+    )
+    .await?;
     detail.turns.retain(|turn| turn.execution_id.is_none_or(|id| !hidden.contains(&id)));
     detail.executions.retain(|execution| !hidden.contains(&execution.id));
     Ok(detail)
+}
+
+pub(crate) async fn hidden_query_executions(
+    auth: &AuthContext,
+    state: &AppState,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    ids: &[Uuid],
+    permission: &[&str],
+) -> Result<BTreeSet<Uuid>, ApiError> {
+    let restricted =
+        crate::services::mcp::access::non_replayable_count_execution_ids(state, ids).await?;
+    let mut hidden = if restricted.is_empty() {
+        restricted
+    } else {
+        let fresh = crate::interfaces::http::auth::reload_request_authority(state, auth).await?;
+        authorize_library_permission(&fresh, workspace_id, library_id, permission)?;
+        crate::services::mcp::access::hidden_count_execution_ids(&fresh, state, ids).await?
+    };
+    hidden.extend(
+        crate::services::query::service::hidden_admitted_search_execution_ids(
+            auth,
+            state,
+            workspace_id,
+            library_id,
+            ids,
+            permission,
+        )
+        .await?,
+    );
+    Ok(hidden)
 }
 
 pub async fn load_runtime_execution_and_authorize(
@@ -612,18 +709,31 @@ pub async fn load_runtime_execution_and_authorize(
     Ok(execution)
 }
 
-pub(crate) async fn ensure_runtime_count_scope_visible(
+pub(crate) async fn ensure_runtime_query_scope_visible(
     auth: &AuthContext,
     state: &AppState,
     execution: &runtime_repository::RuntimeExecutionRow,
 ) -> Result<(), ApiError> {
-    if execution.owner_kind == RuntimeExecutionOwnerKind::QueryExecution
-        && !crate::services::mcp::access::execution_count_scope_is_visible(
-            auth,
-            state,
-            execution.owner_id,
-        )
-        .await?
+    if execution.owner_kind != RuntimeExecutionOwnerKind::QueryExecution {
+        return Ok(());
+    }
+    let scope = query_repository::get_execution_scope_by_id(
+        &state.persistence.postgres,
+        execution.owner_id,
+    )
+    .await
+    .map_err(|error| ApiError::internal_with_log(error, "runtime owner lookup failed"))?
+    .ok_or_else(|| ApiError::resource_not_found("runtime_execution", execution.id))?;
+    if hidden_query_executions(
+        auth,
+        state,
+        scope.workspace_id,
+        scope.library_id,
+        &[scope.id],
+        POLICY_RUNTIME_READ,
+    )
+    .await?
+    .contains(&scope.id)
     {
         return Err(ApiError::resource_not_found("runtime_execution", execution.id));
     }
@@ -766,6 +876,24 @@ mod tests {
             visible_workspace_ids,
             is_system_admin: role == SystemRole::Admin,
             system_role: Some(role),
+        }
+    }
+
+    #[test]
+    fn connector_admin_cannot_cancel_a_web_import_through_the_queue() {
+        let workspace = Uuid::now_v7();
+        let library = Uuid::now_v7();
+        let connector =
+            user_auth(SystemRole::Operator, workspace, true, PERMISSION_CONNECTOR_ADMIN);
+        let writer = user_auth(SystemRole::Operator, workspace, true, PERMISSION_LIBRARY_WRITE);
+        let allowed = |auth, kind| {
+            authorize_library_permission(auth, workspace, library, ingest_cancel_policy(kind))
+                .is_ok()
+        };
+        assert!(allowed(&connector, "content_mutation"));
+        for kind in ["web_discovery", "web_materialize_page"] {
+            assert!(!allowed(&connector, kind));
+            assert!(allowed(&writer, kind));
         }
     }
 
@@ -936,7 +1064,7 @@ mod tests {
             principal_id: Uuid::now_v7(),
             parent_principal_id: None,
             workspace_id: Some(workspace_id),
-            token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken),
+            token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
             scopes: if with_grant { vec![permission_kind.to_string()] } else { Vec::new() },
             grants,
             workspace_memberships: Vec::new(),
@@ -1001,7 +1129,7 @@ mod tests {
             principal_id: Uuid::now_v7(),
             parent_principal_id: None,
             workspace_id: Some(workspace_id),
-            token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken),
+            token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
             scopes: vec![PERMISSION_LIBRARY_WRITE.into()],
             grants: vec![AuthGrant {
                 id: Uuid::now_v7(),

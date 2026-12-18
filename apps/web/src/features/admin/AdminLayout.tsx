@@ -1,17 +1,20 @@
 import { ArrowLeft, Lock } from 'lucide-react'
+import { lazy } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, Route, Routes } from 'react-router-dom'
 import NotFoundPage from '@/app/NotFoundPage'
 import { usePreferences } from '@/app/preferences-context'
 import { Button, NoticeState, PageHeader } from '@/shared/ui'
-import AccessAdmin from './AccessAdmin'
-import AiAdmin from './AiAdmin'
-import AuditAdmin from './AuditAdmin'
-import LibrariesAdmin from './LibrariesAdmin'
-import QueueAdmin from './QueueAdmin'
-import SystemAdmin from './SystemAdmin'
-import UsersAdmin from './UsersAdmin'
-import WebhooksAdmin from './WebhooksAdmin'
+
+// Check the role before loading any admin screen.
+const AccessAdmin = lazy(() => import('./AccessAdmin'))
+const AiAdmin = lazy(() => import('./AiAdmin'))
+const AuditAdmin = lazy(() => import('./AuditAdmin'))
+const LibrariesAdmin = lazy(() => import('./LibrariesAdmin'))
+const QueueAdmin = lazy(() => import('./QueueAdmin'))
+const SystemAdmin = lazy(() => import('./SystemAdmin'))
+const UsersAdmin = lazy(() => import('./UsersAdmin'))
+const WebhooksAdmin = lazy(() => import('./WebhooksAdmin'))
 
 function AdminNoAccess() {
   const { t } = useTranslation()
@@ -48,12 +51,7 @@ export default function AdminLayout() {
       <Route path="users" element={<UsersAdmin />} />
       <Route path="webhooks" element={<WebhooksAdmin />} />
       <Route path="system" element={<SystemAdmin />} />
-      {/* Not a redirect. `Navigate to="libraries"` is relative, and this route
-          sits under a splat, so an unknown path grew a segment per pass:
-          /admin/tokens became /admin/tokens/libraries, matched here again, and
-          climbed to a sixteen-kilobyte URL that never rendered anything. A
-          stale link also deserves to be told it is stale rather than quietly
-          landed somewhere else. */}
+      {/* A relative redirect under this splat would append a segment on every pass. */}
       <Route path="*" element={<NotFoundPage />} />
     </Routes>
   )

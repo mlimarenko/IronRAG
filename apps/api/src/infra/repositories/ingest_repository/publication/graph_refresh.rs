@@ -1,32 +1,5 @@
 use super::*;
 
-async fn lock_library_publication_source(
-    transaction: &mut Transaction<'_, Postgres>,
-    workspace_id: Uuid,
-    library_id: Uuid,
-) -> anyhow::Result<i64> {
-    anyhow::ensure!(
-        catalog_repository::lock_library_for_lifecycle_event_with_executor(
-            &mut **transaction,
-            workspace_id,
-            library_id,
-        )
-        .await
-        .context("lock graph-refresh publication library")?,
-        "graph-refresh publication library disappeared"
-    );
-    sqlx::query_scalar::<_, i64>(
-        "select source_truth_version
-         from catalog_library
-         where id = $1 and workspace_id = $2",
-    )
-    .bind(library_id)
-    .bind(workspace_id)
-    .fetch_one(&mut **transaction)
-    .await
-    .context("read graph-refresh publication source generation")
-}
-
 /// Publishes graph-only maintenance for the still-current readable revision.
 ///
 /// No mutation is fabricated and no revision-ready event is emitted: the
@@ -191,6 +164,7 @@ async fn publish_graph_refresh_success_in_transaction(
         input.library_id,
         input.document_id,
         input.revision_id,
+        false,
     )
     .await?;
 

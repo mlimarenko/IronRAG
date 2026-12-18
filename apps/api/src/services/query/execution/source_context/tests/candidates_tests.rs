@@ -7,6 +7,711 @@ use crate::services::query::execution::{
 };
 
 #[test]
+fn comparison_keeps_both_identifiers_in_the_named_source_under_pressure() {
+    use crate::domains::query_ir::{ComparisonSpec, DocumentHint};
+
+    let mut ir = source_context_ir(QueryAct::Compare, QueryScope::SingleDocument);
+    ir.target_types = vec![QueryTargetKind::Procedure, QueryTargetKind::Attribute];
+    ir.comparison = Some(ComparisonSpec {
+        a: Some("begin_batch".into()),
+        b: Some("finish_batch".into()),
+        dimension: "return types".into(),
+    });
+    let name = "batch.rs";
+    ir.document_focus = Some(DocumentHint { hint: name.into() });
+    ir.literal_constraints.push(LiteralSpan { text: name.into(), kind: LiteralKind::Path });
+    let (doc, rev) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut record = document_row(doc, rev);
+    record.file_name = Some(name.into());
+    let title = "Batch operations";
+    record.title = Some(title.into());
+    let other = Uuid::now_v7();
+    let mut decoy = document_row(other, rev);
+    decoy.file_name = Some("other.rs".into());
+    decoy.title = Some(name.into());
+    let documents = HashMap::from([(doc, record), (other, decoy)]);
+    let mut chunks = (0..15)
+        .map(|index| RuntimeMatchedChunk {
+            document_label: title.into(),
+            source_text: format!(
+                "fn begin_batch_old() {{}}\nfn finish_batch() {{}}\n{}",
+                "x".repeat(1800)
+            ),
+            ..runtime_chunk(doc, rev, index)
+        })
+        .collect::<Vec<_>>();
+    let pair = RuntimeMatchedChunk {
+        document_label: title.into(),
+        chunk_kind: Some("endpoint_block".into()),
+        source_text: "fn begin_batch() -> bool;\nfn finish_batch() -> usize;".into(),
+        score: Some(0.0),
+        ..runtime_chunk(doc, rev, 30)
+    };
+    for rejected in [
+        RuntimeMatchedChunk { revision_id: Uuid::now_v7(), ..pair.clone() },
+        RuntimeMatchedChunk { document_id: other, document_label: name.into(), ..pair.clone() },
+        RuntimeMatchedChunk { chunk_kind: Some("source_profile".into()), ..pair.clone() },
+        RuntimeMatchedChunk {
+            source_text: "Compare begin_batch and finish_batch?".into(),
+            ..pair.clone()
+        },
+    ] {
+        assert!(evidence_anchor_ranks(&ir, &[rejected], &documents, &[]).is_empty());
+    }
+    chunks.push(pair.clone());
+    assert_eq!(evidence_anchor_ranks(&ir, &chunks, &documents, &[]), [15]);
+    let mut broad = ir.clone();
+    broad.scope = QueryScope::MultiDocument;
+    assert!(evidence_anchor_ranks(&broad, &chunks, &documents, &[]).is_empty());
+    let mut bundle = RetrievalBundle { chunks, entities: vec![], relationships: vec![] };
+    truncate_bundle_with_semantic_chunk_ranks(
+        &mut bundle,
+        14,
+        Some(&ir),
+        &Default::default(),
+        &Default::default(),
+        &documents,
+        &[],
+    );
+    assert_eq!(bundle.chunks.len(), 14);
+    let retention =
+        retain_bounded_chunks(&mut bundle.chunks, &mut EvidenceBudget::new(), &ir, &documents, &[]);
+    assert!(retention.is_truncated());
+    assert!(bundle.chunks.iter().any(|chunk| chunk.chunk_id == pair.chunk_id));
+    let prompt = render_primary_chunk_section(
+        "In batch.rs compare the return types of begin_batch and finish_batch.",
+        &ir,
+        &bundle.chunks,
+        false,
+    );
+    assert!(prompt.contains("begin_batch() -> bool") && prompt.contains("finish_batch() -> usize"));
+}
+
+#[test]
+fn concept_lists_reserve_subject_sections_under_code_pressure() {
+    use crate::domains::query_ir::{EntityMention, EntityRole};
+
+    let question = "Какие ограничения есть у Atlas?";
+    let mut ir = source_context_ir(QueryAct::Enumerate, QueryScope::SingleDocument);
+    ir.target_types = vec![QueryTargetKind::Concept];
+    ir.target_entities = vec![EntityMention { role: EntityRole::Subject, label: "Atlas".into() }];
+    let script = document_row(Uuid::now_v7(), Uuid::now_v7());
+    let guide = document_row(Uuid::now_v7(), Uuid::now_v7());
+    let mut chunks = (0..11)
+        .map(|index| {
+            let mut chunk = companion_chunk(
+                script.document_id,
+                script.readable_revision_id.unwrap(),
+                index,
+                "code_block",
+                40.0,
+            );
+            chunk.source_text =
+                format!("# Atlas options\n- archive\n- output\n{}", "x".repeat(2150));
+            chunk
+        })
+        .collect::<Vec<_>>();
+    for (index, text) in [
+        "# AtlasPlus\n- Old\n- Unrelated",
+        "# Atlas\n- Only one example",
+        "# Atlas features\n- Search\n- Export",
+        "## Atlas boundaries\n- No remote storage\n- No automatic retries",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut chunk = companion_chunk(
+            guide.document_id,
+            guide.readable_revision_id.unwrap(),
+            index as i32,
+            "heading",
+            0.1,
+        );
+        chunk.source_text = text.into();
+        chunks.push(chunk);
+    }
+    let mut stale = chunks.last().unwrap().clone();
+    stale.revision_id = Uuid::now_v7();
+    stale.chunk_id = Uuid::now_v7();
+    chunks.insert(0, stale);
+    let documents = HashMap::from([(script.document_id, script), (guide.document_id, guide)]);
+    assert_eq!(evidence_anchor_ranks(&ir, &chunks, &documents, &[]), [1, 14, 15]);
+    let mut technical = ir.clone();
+    technical.target_types.push(QueryTargetKind::Parameter);
+    assert!(evidence_anchor_ranks(&technical, &chunks, &documents, &[]).is_empty());
+    chunks.remove(0);
+    let mut budget = EvidenceBudget::new();
+    let retention = retain_bounded_chunks(&mut chunks, &mut budget, &ir, &documents, &[]);
+    assert!(retention.is_truncated());
+    let prompt = render_primary_chunk_section(question, &ir, &chunks, false);
+    assert!(prompt.contains("No remote storage"));
+    assert!(prompt.contains("No automatic retries"));
+}
+
+#[test]
+fn subject_lists_cannot_replace_the_best_answer_to_a_concept_question() {
+    use crate::domains::query_ir::{EntityMention, EntityRole};
+
+    let mut ir = source_context_ir(QueryAct::Enumerate, QueryScope::SingleDocument);
+    ir.target_types = vec![QueryTargetKind::Concept];
+    ir.target_entities = vec![EntityMention { role: EntityRole::Subject, label: "Atlas".into() }];
+    ir.retrieval_query = Some("What limitations apply to Atlas?".into());
+    let doc = document_row(Uuid::now_v7(), Uuid::now_v7());
+    let chunks = [
+        ("paragraph", "Atlas limitations: no remote storage.", 8.0),
+        ("paragraph", "Atlas cannot retry automatically.", 9.0),
+        ("heading", "# Atlas features\n- Search\n- Export", 0.2),
+        ("heading", "# Atlas examples\n- East\n- West", 0.1),
+    ]
+    .map(|(kind, text, score)| {
+        let mut chunk =
+            companion_chunk(doc.document_id, doc.readable_revision_id.unwrap(), 1, kind, score);
+        chunk.source_text = text.into();
+        chunk
+    });
+    let documents = HashMap::from([(doc.document_id, doc)]);
+    for best in &chunks[..2] {
+        let mut bundle =
+            RetrievalBundle { chunks: chunks.to_vec(), entities: vec![], relationships: vec![] };
+        truncate_bundle_with_semantic_chunk_ranks(
+            &mut bundle,
+            2,
+            Some(&ir),
+            &Default::default(),
+            &HashMap::from([(best.chunk_id, 0)]),
+            &documents,
+            &[],
+        );
+        assert_eq!(bundle.chunks.len(), 2);
+        assert_eq!(bundle.chunks[0].chunk_id, best.chunk_id);
+    }
+}
+
+#[test]
+fn value_lookup_preserves_the_graph_passage_linking_both_entities() {
+    use crate::domains::query_ir::{EntityMention, EntityRole};
+    use crate::services::query::execution::RuntimeChunkScoreKind;
+    let doc = document_row(Uuid::now_v7(), Uuid::now_v7());
+    let rev = doc.readable_revision_id.unwrap();
+    let mut ir = source_context_ir(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.target_entities = vec![
+        EntityMention { label: "North station".into(), role: EntityRole::Subject },
+        EntityMention { label: "Green line".into(), role: EntityRole::Object },
+    ];
+    let mut chunks = (0..12)
+        .map(|i| {
+            let mut chunk = runtime_chunk(doc.document_id, rev, i);
+            chunk.source_text = format!("North station | {}", "x".repeat(2184));
+            chunk.excerpt = chunk.source_text.clone();
+            chunk.score_kind = if i == 0 {
+                RuntimeChunkScoreKind::GraphEvidence
+            } else {
+                RuntimeChunkScoreKind::SourceContext
+            };
+            chunk.score = Some(25.0);
+            chunk
+        })
+        .collect::<Vec<_>>();
+    let mut link = runtime_chunk(doc.document_id, rev, 13);
+    link.source_text = "The Green line does not stop at North station.".into();
+    link.excerpt = link.source_text.clone();
+    link.score_kind = RuntimeChunkScoreKind::GraphEvidence;
+    chunks.push(link.clone());
+    let documents = HashMap::from([(doc.document_id, doc)]);
+    let retention =
+        retain_bounded_chunks(&mut chunks, &mut EvidenceBudget::new(), &ir, &documents, &[]);
+    assert!(retention.is_truncated());
+    assert!(chunks.iter().any(|chunk| chunk.chunk_id == link.chunk_id));
+    let mut bundle = RetrievalBundle { chunks, entities: vec![], relationships: vec![] };
+    truncate_bundle_with_semantic_chunk_ranks(
+        &mut bundle,
+        3,
+        Some(&ir),
+        &Default::default(),
+        &Default::default(),
+        &documents,
+        &[],
+    );
+    assert_eq!(bundle.chunks.len(), 3);
+    let selected =
+        measure_selected_evidence(&bundle.chunks, &empty_evidence(), &Default::default()).unwrap();
+    assert!(selected.chunk_ids.contains(&link.chunk_id));
+    let prompt = render_primary_chunk_section(
+        "Does the Green line stop at North station?",
+        &ir,
+        &bundle.chunks,
+        false,
+    );
+    assert!(prompt.contains(&link.source_text));
+}
+
+#[test]
+fn value_lookup_reserves_only_the_current_chunk_behind_a_graph_claim() {
+    use crate::services::query::execution::SelectedGraphContextLine;
+    let doc = document_row(Uuid::now_v7(), Uuid::now_v7());
+    let rev = doc.readable_revision_id.unwrap();
+    let ir = source_context_ir(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    let mut chunks = (0..15)
+        .map(|i| {
+            let mut chunk = runtime_chunk(doc.document_id, rev, i);
+            chunk.source_text = format!("{i} {}", "x".repeat(2100));
+            chunk.excerpt = chunk.source_text.clone();
+            chunk.score = Some(25.0);
+            chunk
+        })
+        .collect::<Vec<_>>();
+    let mut source = runtime_chunk(doc.document_id, rev, 16);
+    source.source_text = "The maximum is 82.".into();
+    source.excerpt = source.source_text.clone();
+    source.score = Some(0.01);
+    let line = |document_id, revision_id, id| {
+        SelectedGraphContextLine::passage(
+            "[graph-evidence source=\"event-stream.jsonl\"]\nsummary".into(),
+            "summary".into(),
+            document_id,
+            revision_id,
+            id,
+        )
+    };
+    let mut lines = vec![
+        line(doc.document_id, Uuid::now_v7(), Some(source.chunk_id)),
+        line(Uuid::now_v7(), rev, Some(source.chunk_id)),
+        line(doc.document_id, rev, None),
+        line(doc.document_id, rev, Some(Uuid::now_v7())),
+    ];
+    chunks.push(source.clone());
+    let documents = HashMap::from([(doc.document_id, doc)]);
+    use crate::services::query::execution::authoritative_answer_context::graph_anchor_candidates;
+    let anchors = graph_anchor_candidates("What is the maximum?", &ir, &chunks, &lines);
+    assert!(evidence_anchor_ranks(&ir, &chunks, &documents, &anchors).is_empty());
+    lines.push(line(source.document_id, rev, Some(source.chunk_id)));
+    let lines = graph_anchor_candidates("What is the maximum?", &ir, &chunks, &lines);
+    assert_eq!(evidence_anchor_ranks(&ir, &chunks, &documents, &lines), vec![15]);
+    let retention =
+        retain_bounded_chunks(&mut chunks, &mut EvidenceBudget::new(), &ir, &documents, &lines);
+    assert!(retention.is_truncated());
+    let mut bundle = RetrievalBundle { chunks, entities: vec![], relationships: vec![] };
+    truncate_bundle_with_semantic_chunk_ranks(
+        &mut bundle,
+        3,
+        Some(&ir),
+        &Default::default(),
+        &Default::default(),
+        &documents,
+        &lines,
+    );
+    assert_eq!(bundle.chunks.len(), 3);
+    assert!(
+        bundle
+            .chunks
+            .iter()
+            .any(|c| c.chunk_id == source.chunk_id && c.source_text == source.source_text)
+    );
+}
+
+#[test]
+fn graph_anchor_skips_foreign_and_non_rendered_claims_in_a_focused_lookup() {
+    use crate::domains::query_ir::DocumentHint;
+    use crate::services::query::execution::{
+        SelectedGraphContextLine, authoritative_answer_context::graph_anchor_candidates,
+    };
+    let mut ir = source_context_ir(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.document_focus = Some(DocumentHint { hint: "Summit".into() });
+    let a = document_row(Uuid::now_v7(), Uuid::now_v7());
+    let b = document_row(Uuid::now_v7(), Uuid::now_v7());
+    let mut foreign = runtime_chunk(b.document_id, b.readable_revision_id.unwrap(), 0);
+    foreign.document_label = "Valley.md".into();
+    let mut hidden = runtime_chunk(a.document_id, a.readable_revision_id.unwrap(), 1);
+    hidden.document_label = "Summit.md".into();
+    let mut visible = hidden.clone();
+    visible.chunk_id = Uuid::now_v7();
+    let claim = |text: &str, chunk: &RuntimeMatchedChunk| {
+        SelectedGraphContextLine::passage(
+            text.into(),
+            text.into(),
+            chunk.document_id,
+            chunk.revision_id,
+            Some(chunk.chunk_id),
+        )
+    };
+    let lines = [
+        claim("Valley", &foreign),
+        claim("Summit mentioned in Valley", &foreign),
+        claim("Other context", &hidden),
+        claim("Summit limit", &visible),
+    ];
+    let chunks = [foreign, hidden, visible];
+    let docs = HashMap::from([(a.document_id, a), (b.document_id, b)]);
+    let anchors = graph_anchor_candidates("What is the Summit limit?", &ir, &chunks, &lines);
+    assert_eq!(anchors, vec![&lines[3]]);
+    assert_eq!(evidence_anchor_ranks(&ir, &chunks, &docs, &anchors), vec![2]);
+    let prompt = crate::services::query::execution::authoritative_answer_context::build_authoritative_answer_context(
+        "What is the Summit limit?", &ir, None, &empty_evidence(), &chunks, &lines,
+    );
+    assert!(prompt.contains("Summit limit"));
+    assert!(!prompt.contains("Summit mentioned in Valley"));
+    assert!(!prompt.contains("Other context"));
+}
+
+fn empty_evidence() -> AuthoritativeAnswerEvidence {
+    AuthoritativeAnswerEvidence {
+        bundle: None,
+        chunk_rows: vec![],
+        structured_blocks: vec![],
+        technical_facts: vec![],
+    }
+}
+
+#[test]
+fn section_modifier_cannot_pin_a_partial_filename_during_value_lookup() {
+    use crate::domains::query_ir::{DocumentHint, EntityMention, EntityRole};
+    use crate::services::query::execution::{
+        authoritative_answer_context::build_authoritative_answer_context,
+        consolidation::{decide_focus, prune_non_topical_document_tail},
+        document_target::resolve_scoped_target_document_ids,
+    };
+
+    let question = "Which methods appear in the guide under Node.js Transit Models?";
+    let mut ir = source_context_ir(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.target_types =
+        vec![QueryTargetKind::Item, QueryTargetKind::Concept, QueryTargetKind::Document];
+    ir.document_focus = Some(DocumentHint { hint: "node.js transit models".into() });
+    ir.target_entities = vec![
+        EntityMention { label: "guide".into(), role: EntityRole::Subject },
+        EntityMention { label: "Node.js Transit Models".into(), role: EntityRole::Modifier },
+        EntityMention { label: "methods".into(), role: EntityRole::Object },
+    ];
+    let mut documents = HashMap::new();
+    let mut make_chunk = |name: &str, text: &str, score| {
+        let id = Uuid::now_v7();
+        let rev = Uuid::now_v7();
+        let mut doc = document_row(id, rev);
+        doc.file_name = Some(name.into());
+        doc.title = None;
+        doc.external_key = name.into();
+        documents.insert(id, doc);
+        let mut chunk = companion_chunk(id, rev, 0, "metadata_block", score);
+        chunk.document_label = name.into();
+        chunk.source_text = text.into();
+        chunk
+    };
+    let chunks = vec![
+        make_chunk("nested_models.md", "Nested models for structured data.", 10.0),
+        make_chunk("transit_models.md", "Transit models for exports.", 8.0),
+        make_chunk("handbook.md", "Node.js Transit Models: rail and bus.", 0.1),
+        make_chunk("methods.md", "Request methods for the transport API.", 9.0),
+        make_chunk("node.js.md", "Runtime prerequisites.", 8.0),
+        make_chunk("routes.yaml", "Route definitions.", 7.0),
+    ];
+    let other_id = chunks[0].document_id;
+    let targets = |q| resolve_scoped_target_document_ids(q, Some(&ir), &documents);
+    assert_eq!(targets("In nested_models.md, which methods are used?"), [other_id].into());
+    assert_eq!(targets("Which methods are in Nested Models?"), [other_id].into());
+    assert_eq!(targets("Which methods are in «Transit Models»?"), [chunks[1].document_id].into());
+    assert_eq!(targets("What does «Methods» say?"), [chunks[3].document_id].into());
+    assert_eq!(targets("What does methods.md say?"), [chunks[3].document_id].into());
+    assert_eq!(targets("What does node.js.md say?"), [chunks[4].document_id].into());
+    assert_eq!(targets("What does routes.yaml say?"), [chunks[5].document_id].into());
+    assert!(targets(question).is_empty());
+    let mut bundle = RetrievalBundle { chunks, entities: vec![], relationships: vec![] };
+    assert!(decide_focus(&bundle, &ir, question, 8).is_none());
+    prune_non_topical_document_tail(&mut bundle, question, Some(&ir), &documents, false);
+    assert_eq!(evidence_anchor_ranks(&ir, &bundle.chunks, &documents, &[]), [2]);
+    let prompt = build_authoritative_answer_context(
+        question,
+        &ir,
+        None,
+        &empty_evidence(),
+        &bundle.chunks,
+        &[],
+    );
+    assert!(prompt.contains("rail and bus"));
+}
+
+#[test]
+fn value_lookup_keeps_the_subject_and_requested_details_in_one_primary_passage() {
+    use crate::domains::query_ir::{DocumentHint, EntityMention, EntityRole};
+
+    let doc = document_row(Uuid::now_v7(), Uuid::now_v7());
+    let rev = doc.readable_revision_id.unwrap();
+    let mut ir = source_context_ir(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.target_types = vec![QueryTargetKind::Version, QueryTargetKind::State];
+    ir.target_entities = vec![
+        EntityMention { label: "Atlas Streams API".into(), role: EntityRole::Subject },
+        EntityMention { label: "local state".into(), role: EntityRole::Object },
+    ];
+    let question = "Which version introduced the Atlas Streams API and how is local state stored?";
+    ir.retrieval_query = Some(question.into());
+    let mut chunks = (0..12)
+        .map(|index| {
+            let mut chunk = companion_chunk(doc.document_id, rev, index, "heading", 20.0);
+            chunk.document_label = "Atlas Streams API".into();
+            chunk.excerpt = question.into();
+            chunk.source_text =
+                format!("Streams API local state version {index}. {}", "x".repeat(2100));
+            chunk
+        })
+        .collect::<Vec<_>>();
+    chunks[0].source_text = "Atlas Streams API: version history.".into();
+    chunks[1].source_text = "Atlas Streams APIs: local state and version.".into();
+    let mut primary = companion_chunk(doc.document_id, rev, 12, "heading", 0.1);
+    primary.source_text =
+        "Atlas interfaces\n**Streams API**: introduced in version 4. Local state uses files."
+            .into();
+    let documents = HashMap::from([(doc.document_id, doc)]);
+    assert!(evidence_anchor_ranks(&ir, &chunks, &documents, &[]).is_empty());
+    chunks.push(primary.clone());
+    assert_eq!(evidence_anchor_ranks(&ir, &chunks, &documents, &[]), [12]);
+    let mut stale = primary.clone();
+    stale.revision_id = Uuid::now_v7();
+    assert!(evidence_anchor_ranks(&ir, &[stale], &documents, &[]).is_empty());
+    let mut graph = primary.clone();
+    graph.chunk_id = Uuid::now_v7();
+    graph.score_kind = crate::services::query::execution::RuntimeChunkScoreKind::GraphEvidence;
+    graph.source_text = "Atlas Streams API uses local state.".into();
+    assert_eq!(evidence_anchor_ranks(&ir, &[primary.clone(), graph], &documents, &[]), [1]);
+    let mut focused = ir.clone();
+    focused.document_focus = Some(DocumentHint { hint: "Other document".into() });
+    assert!(evidence_anchor_ranks(&focused, &chunks, &documents, &[]).is_empty());
+    let mut constrained = ir.clone();
+    constrained.literal_constraints =
+        vec![LiteralSpan { kind: LiteralKind::Identifier, text: "OtherAPI".into() }];
+    assert!(evidence_anchor_ranks(&constrained, &chunks, &documents, &[]).is_empty());
+    let mut ambiguous = ir.clone();
+    ambiguous.target_entities[1].role = EntityRole::Subject;
+    assert!(evidence_anchor_ranks(&ambiguous, &chunks, &documents, &[]).is_empty());
+    retain_bounded_chunks(&mut chunks, &mut EvidenceBudget::new(), &ir, &documents, &[]);
+    let mut bundle = RetrievalBundle { chunks, entities: vec![], relationships: vec![] };
+    truncate_bundle_with_semantic_chunk_ranks(
+        &mut bundle,
+        3,
+        Some(&ir),
+        &Default::default(),
+        &Default::default(),
+        &documents,
+        &[],
+    );
+    assert_eq!(bundle.chunks.len(), 3);
+    assert!(bundle.chunks.iter().any(|chunk| chunk.chunk_id == primary.chunk_id));
+    let prompt = render_primary_chunk_section(question, &ir, &bundle.chunks, false);
+    assert!(prompt.contains("Local state uses files."));
+}
+
+#[test]
+fn compound_value_lookup_preserves_complementary_passages_under_both_limits() {
+    use crate::domains::query_ir::{EntityMention, EntityRole};
+    use crate::services::query::execution::RuntimeChunkScoreKind;
+
+    let question = "Which error code does Atlas Stream return for a timeout, and what runtime version is required?";
+    let mut ir = source_context_ir(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.target_entities =
+        vec![EntityMention { label: "Atlas Stream".into(), role: EntityRole::Subject }];
+    ir.target_types = vec![QueryTargetKind::ErrorCode, QueryTargetKind::Version];
+    ir.retrieval_query = Some(question.into());
+    let mut documents = HashMap::new();
+    let mut passage = |text: &str, score| {
+        let doc = Uuid::now_v7();
+        let rev = Uuid::now_v7();
+        documents.insert(doc, document_row(doc, rev));
+        let mut chunk = companion_chunk(doc, rev, 1, "paragraph", score);
+        chunk.source_text = text.to_owned();
+        chunk.excerpt = text.to_owned();
+        chunk
+    };
+    let mut chunks = (0..12).map(|_| passage(&"x".repeat(2150), 10.0)).collect::<Vec<_>>();
+    chunks[0].score_kind = RuntimeChunkScoreKind::GraphEvidence;
+    chunks[1].score_kind = RuntimeChunkScoreKind::ContentAnchor;
+    let code = passage("Atlas Stream: timeout error code 83.", 0.3);
+    let duplicate = passage("Timeout error code for Atlas Stream: 83.", 0.2);
+    let version = passage("Atlas Stream uses runtime version 5.", 0.1);
+    chunks.extend([code.clone(), duplicate, version.clone()]);
+    assert_eq!(evidence_anchor_ranks(&ir, &chunks, &documents, &[]), [12, 14]);
+    let mut single = ir.clone();
+    single.target_types.pop();
+    assert_eq!(evidence_anchor_ranks(&single, &chunks, &documents, &[]), [12]);
+    let mut redundant = chunks.clone();
+    redundant.pop();
+    assert_eq!(evidence_anchor_ranks(&ir, &redundant, &documents, &[]), [12]);
+
+    let retention =
+        retain_bounded_chunks(&mut chunks, &mut EvidenceBudget::new(), &ir, &documents, &[]);
+    assert!(retention.is_truncated());
+    let mut scoped =
+        RetrievalBundle { chunks: chunks.clone(), entities: vec![], relationships: vec![] };
+    for chunk in &mut scoped.chunks {
+        chunk.score_kind = RuntimeChunkScoreKind::SourceContext;
+    }
+    let mut technical = ir.clone();
+    technical.target_types[1] = QueryTargetKind::Parameter;
+    scoped.chunks[0].source_text = "Atlas timeout: RETRY_LIMIT=5 /etc/atlas/runtime.conf".into();
+    for (query, ordinary) in [(&ir, 0), (&technical, 0), (&technical, 6)] {
+        let mut input = scoped.clone();
+        for chunk in input.chunks.iter_mut().skip(1).take(ordinary) {
+            chunk.score_kind = RuntimeChunkScoreKind::Relevance;
+        }
+        truncate_bundle_with_semantic_chunk_ranks(
+            &mut input,
+            8,
+            Some(query),
+            &Default::default(),
+            &Default::default(),
+            &documents,
+            &[],
+        );
+        assert_eq!(input.chunks.len(), ordinary + 2);
+        assert_eq!(
+            input
+                .chunks
+                .iter()
+                .filter(|c| c.score_kind == RuntimeChunkScoreKind::SourceContext)
+                .count(),
+            2
+        );
+        assert!(input.chunks.iter().any(|c| c.chunk_id == code.chunk_id));
+        assert!(input.chunks.iter().any(|c| c.chunk_id == version.chunk_id));
+    }
+    let protected = [chunks[0].chunk_id, chunks[1].chunk_id, code.chunk_id, version.chunk_id];
+    let mut bundle = RetrievalBundle { chunks, entities: vec![], relationships: vec![] };
+    truncate_bundle_with_semantic_chunk_ranks(
+        &mut bundle,
+        4,
+        Some(&ir),
+        &Default::default(),
+        &Default::default(),
+        &documents,
+        &[],
+    );
+    assert_eq!(bundle.chunks.len(), 4);
+    for id in protected {
+        assert!(bundle.chunks.iter().any(|chunk| chunk.chunk_id == id));
+    }
+    let prompt = render_primary_chunk_section(question, &ir, &bundle.chunks, false);
+    assert!(prompt.contains("error code 83"));
+    assert!(prompt.contains("runtime version 5"));
+}
+
+#[test]
+fn value_lookup_keeps_joint_literal_evidence_ahead_of_dense_partial_matches() {
+    let doc = document_row(Uuid::now_v7(), Uuid::now_v7());
+    let revision = doc.readable_revision_id.unwrap();
+    let mut ir = source_context_ir(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.literal_constraints = vec![
+        LiteralSpan { kind: LiteralKind::Identifier, text: "QuotaExceeded".into() },
+        LiteralSpan { kind: LiteralKind::Path, text: "/api/export".into() },
+    ];
+    ir.retrieval_query = Some("QuotaExceeded /api/export code".into());
+    let mut chunks = (0..15)
+        .map(|index| {
+            let mut chunk = companion_chunk(doc.document_id, revision, index, "code_block", 25.0);
+            chunk.source_text = format!(
+                "QuotaExceededV2 /api/export/csv CODE=23 LOG_PATH=/var/log/trace\n{}",
+                "x".repeat(2200)
+            );
+            chunk.excerpt = "QuotaExceeded /api/export".into();
+            chunk
+        })
+        .collect::<Vec<_>>();
+    let mut exact = runtime_chunk(doc.document_id, revision, 16);
+    exact.chunk_kind = Some("endpoint_block".into());
+    exact.source_text = "POST `/api/export` raises QuotaExceeded (429)".into();
+    exact.excerpt = exact.source_text.clone();
+    let mut attached = document_row(Uuid::now_v7(), revision);
+    attached.document_role = crate::domains::content::DOCUMENT_ROLE_ATTACHED_CONTEXT.into();
+    let attached_id = attached.document_id;
+    let documents = HashMap::from([(doc.document_id, doc), (attached_id, attached)]);
+    for rejected in [
+        RuntimeMatchedChunk { revision_id: Uuid::now_v7(), ..exact.clone() },
+        RuntimeMatchedChunk { document_id: Uuid::now_v7(), ..exact.clone() },
+        RuntimeMatchedChunk { document_id: attached_id, ..exact.clone() },
+        RuntimeMatchedChunk { chunk_kind: Some("source_profile".into()), ..exact.clone() },
+        RuntimeMatchedChunk {
+            source_text: "QuotaExceeded /api/export/csv".into(),
+            ..exact.clone()
+        },
+        RuntimeMatchedChunk { source_text: "QuotaExceeded_v2 /api/export".into(), ..exact.clone() },
+        RuntimeMatchedChunk {
+            document_label: exact.source_text.clone(),
+            source_text: "QuotaExceeded".into(),
+            ..exact.clone()
+        },
+    ] {
+        assert!(evidence_anchor_ranks(&ir, &[rejected], &documents, &[]).is_empty());
+    }
+    assert!(evidence_anchor_ranks(&ir, &chunks, &documents, &[]).is_empty());
+    chunks.push(exact.clone());
+    let retention =
+        retain_bounded_chunks(&mut chunks, &mut EvidenceBudget::new(), &ir, &documents, &[]);
+    assert!(retention.is_truncated());
+    assert!(chunks.iter().any(|chunk| chunk.chunk_id == exact.chunk_id));
+    for chunk in chunks.iter_mut().filter(|c| c.chunk_id != exact.chunk_id) {
+        chunk.score_kind = crate::services::query::execution::RuntimeChunkScoreKind::ContentAnchor;
+    }
+    let mut bundle = RetrievalBundle { chunks, entities: vec![], relationships: vec![] };
+    truncate_bundle_with_semantic_chunk_ranks(
+        &mut bundle,
+        3,
+        Some(&ir),
+        &Default::default(),
+        &Default::default(),
+        &documents,
+        &[],
+    );
+    assert_eq!(bundle.chunks.len(), 3);
+    assert!(bundle.chunks.iter().any(|chunk| chunk.chunk_id == exact.chunk_id));
+    let prompt = render_primary_chunk_section("Which status?", &ir, &bundle.chunks, false);
+    assert!(prompt.contains(&exact.source_text));
+}
+
+#[test]
+fn value_lookup_keeps_the_exact_row_through_byte_and_chunk_limits() {
+    let doc = document_row(Uuid::from_u128(10), Uuid::from_u128(11));
+    let mut ir = source_context_ir(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+    ir.literal_constraints
+        .push(LiteralSpan { kind: LiteralKind::Identifier, text: "AX-027".into() });
+    let mut chunks = (0..20)
+        .map(|i| {
+            let mut chunk = companion_chunk(
+                doc.document_id,
+                doc.readable_revision_id.unwrap(),
+                i,
+                "table_row",
+                25.0,
+            );
+            chunk.source_text = format!("AX-0270 | {}", "x".repeat(2190));
+            chunk.excerpt = chunk.source_text.clone();
+            chunk.score_kind =
+                crate::services::query::execution::RuntimeChunkScoreKind::SourceContext;
+            chunk
+        })
+        .collect::<Vec<_>>();
+    let mut row = runtime_chunk(doc.document_id, doc.readable_revision_id.unwrap(), 21);
+    row.chunk_kind = Some("table_row".into());
+    row.source_text = "AX-027 | limit: 125".into();
+    row.excerpt = row.source_text.clone();
+    chunks.push(row.clone());
+    let documents = HashMap::from([(doc.document_id, doc)]);
+    let retention =
+        retain_bounded_chunks(&mut chunks, &mut EvidenceBudget::new(), &ir, &documents, &[]);
+    assert!(retention.is_truncated());
+    assert!(chunks.iter().any(|c| c.chunk_id == row.chunk_id));
+    let mut bundle = RetrievalBundle { chunks, entities: vec![], relationships: vec![] };
+    truncate_bundle_with_semantic_chunk_ranks(
+        &mut bundle,
+        3,
+        Some(&ir),
+        &Default::default(),
+        &Default::default(),
+        &documents,
+        &[],
+    );
+    assert_eq!(bundle.chunks.len(), 3);
+    assert!(bundle.chunks.iter().any(|c| c.chunk_id == row.chunk_id));
+    let prompt =
+        render_primary_chunk_section("What is the limit for AX-027?", &ir, &bundle.chunks, false);
+    assert!(prompt.contains("AX-027 | limit: 125"));
+}
+
+#[test]
 fn overview_budget_keeps_the_definition_peer_and_ranked_update() {
     let record = document_row(Uuid::from_u128(10), Uuid::from_u128(11));
     let peer = document_row(Uuid::from_u128(81), Uuid::from_u128(82));
@@ -30,26 +735,22 @@ fn overview_budget_keeps_the_definition_peer_and_ranked_update() {
     let mut lookup_ir = ir.clone();
     lookup_ir.act = QueryAct::RetrieveValue;
     let mut lookup = chunks.clone();
-    retain_bounded_chunks(&mut lookup, &mut EvidenceBudget::new(), &lookup_ir, &documents);
+    retain_bounded_chunks(&mut lookup, &mut EvidenceBudget::new(), &lookup_ir, &documents, &[]);
     assert!(
         lookup
             .iter()
             .all(|chunk| chunk.document_id == ranked_update.document_id && chunk.chunk_index >= 20)
     );
 
-    let retention = retain_bounded_chunks(&mut chunks, &mut EvidenceBudget::new(), &ir, &documents);
+    let retention =
+        retain_bounded_chunks(&mut chunks, &mut EvidenceBudget::new(), &ir, &documents, &[]);
     assert!(retention.is_truncated());
     for required in [&ranked_update, &definition, &handoff] {
         assert!(chunks.iter().any(|source| source.chunk_id == required.chunk_id
             && source.source_text == required.source_text));
     }
     assert_eq!(chunks[0].chunk_id, ranked_update.chunk_id);
-    let evidence = AuthoritativeAnswerEvidence {
-        bundle: None,
-        chunk_rows: vec![],
-        structured_blocks: vec![],
-        technical_facts: vec![],
-    };
+    let evidence = empty_evidence();
     let checked = measure_selected_evidence(&chunks, &evidence, &Default::default())
         .expect("admitted evidence fits");
     assert_eq!(checked.measurement, retention.measurement);
@@ -61,6 +762,7 @@ fn overview_budget_keeps_the_definition_peer_and_ranked_update() {
         &Default::default(),
         &Default::default(),
         &documents,
+        &[],
     );
     assert_eq!(bundle.chunks.len(), 3);
     let prompt = render_primary_chunk_section(
@@ -109,7 +811,7 @@ fn tight_overview_budget_keeps_the_multi_section_opening_and_marks_the_sample_li
     let ir = source_context_ir(QueryAct::Describe, QueryScope::SingleDocument);
     let mut retained = chunks.clone();
     let retention =
-        retain_bounded_chunks(&mut retained, &mut EvidenceBudget::new(), &ir, &documents);
+        retain_bounded_chunks(&mut retained, &mut EvidenceBudget::new(), &ir, &documents, &[]);
     assert!(retention.is_truncated(), "the stored revision exceeds one bounded evidence budget");
     for opening in [0, 1] {
         assert!(
@@ -126,6 +828,7 @@ fn tight_overview_budget_keeps_the_multi_section_opening_and_marks_the_sample_li
         &Default::default(),
         &Default::default(),
         &documents,
+        &[],
     );
     assert_eq!(bundle.chunks.len(), 4);
     for opening in [0, 1] {
@@ -135,7 +838,7 @@ fn tight_overview_budget_keeps_the_multi_section_opening_and_marks_the_sample_li
         );
     }
 
-    retain_bounded_chunks(&mut bundle.chunks, &mut EvidenceBudget::new(), &ir, &documents);
+    retain_bounded_chunks(&mut bundle.chunks, &mut EvidenceBudget::new(), &ir, &documents, &[]);
     for opening in [0, 1] {
         assert!(
             bundle.chunks.iter().any(|chunk| chunk.chunk_index == opening),
@@ -346,7 +1049,8 @@ fn short_updates_do_not_evict_the_opening_at_either_count_limit() {
     opening.source_text = "A load rating is a design limit, not a measured load.".into();
     opening.excerpt.clone_from(&opening.source_text);
     chunks.push(opening.clone());
-    let selection = retain_bounded_chunks(&mut chunks, &mut EvidenceBudget::new(), &ir, &documents);
+    let selection =
+        retain_bounded_chunks(&mut chunks, &mut EvidenceBudget::new(), &ir, &documents, &[]);
     assert!(!selection.is_truncated(), "the byte and entry budgets fit before top-K");
     let mut bundle = RetrievalBundle { entities: vec![], relationships: vec![], chunks };
     truncate_bundle_with_semantic_chunk_ranks(
@@ -356,6 +1060,7 @@ fn short_updates_do_not_evict_the_opening_at_either_count_limit() {
         &Default::default(),
         &Default::default(),
         &documents,
+        &[],
     );
     assert_eq!(bundle.chunks.len(), 30);
     assert!(bundle.chunks.iter().any(|chunk| chunk.chunk_id == opening.chunk_id));

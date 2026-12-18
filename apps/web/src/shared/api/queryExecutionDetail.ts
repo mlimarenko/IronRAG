@@ -112,16 +112,20 @@ const executionDetail = z.object({
     })
     .optional(),
   chunkReferences: z.array(
-    z.object({
-      chunkId: text,
-      executionId: text,
-      rank: number,
-      score: number,
-      sectionPath: path.nullish(),
-      documentId: optionalText,
-      documentTitle: optionalText,
-      excerpt: optionalText,
-    }),
+    z
+      .object({
+        chunkId: text,
+        executionId: text,
+        rank: number.nullable(),
+        score: number.nullable(),
+        sectionPath: path.nullish(),
+        documentId: optionalText,
+        revisionId: optionalText,
+        documentTitle: optionalText,
+        excerpt: optionalText,
+        sourceAccess,
+      })
+      .refine(({ rank, score }) => (rank === null) === (score === null)),
   ),
   preparedSegmentReferences: z.array(
     z.object({

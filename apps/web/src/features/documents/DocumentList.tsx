@@ -1,10 +1,9 @@
 import { RefreshCw, X } from 'lucide-react'
-import { useMemo } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 
-import { ASYNC_OPERATION_TERMINAL_STATES } from '@/shared/api'
-import { DataGrid, type GridServiceColumn } from '@/shared/data-grid'
+import { DataGrid, type GridServiceColumn, type TableColumnPreferences } from '@/shared/data-grid'
 import {
   formatCostParts,
   formatUnpricedCalls,
@@ -13,7 +12,7 @@ import {
 } from '@/shared/format'
 import { screenPhase } from '@/shared/lib/screenPhase'
 import type { DocumentItem, Locale } from '@/shared/types'
-import { Button, DetailPopover, IconButton, Progress } from '@/shared/ui'
+import { Button, ConfirmDialog, DetailPopover, IconButton } from '@/shared/ui'
 
 import type { useDocumentsListController } from './components/documents-page/useDocumentsListController'
 import type { useDocumentsQueries } from './components/documents-page/useDocumentsQueries'
@@ -24,13 +23,20 @@ import {
   type useDocumentsPageUrlState,
 } from './components/documents-page/documentsPageState'
 import { canReprocessDocument } from './model/documentAdapter'
-import { documentGridColumns, documentSelectedFacets } from './model/documentsGrid'
+import {
+  DOCUMENT_ACTIONS_COLUMN_ID,
+  documentGridColumns,
+  documentSelectedFacets,
+} from './model/documentsGrid'
 
 type Props = {
   canWrite: boolean
+  columnPreferences: TableColumnPreferences
   documents: ReturnType<typeof useDocumentsQueries>
+  fallbackFocus: () => HTMLElement | null
   list: ReturnType<typeof useDocumentsListController>
   locale: Locale
+  onColumnPreferencesChange: (next: TableColumnPreferences) => void
   url: ReturnType<typeof useDocumentsPageUrlState>
 }
 
@@ -43,26 +49,52 @@ function selectAllMatchingLabel(t: TFunction, expanding: boolean, total: number 
 function documentReprocessColumn({
   t,
   onReprocess,
+  pendingIds,
 }: Readonly<{
   t: TFunction
   onReprocess: (documentId: string) => void
+  pendingIds: ReadonlySet<string>
 }>): GridServiceColumn<DocumentItem> {
   return {
-    id: 'actions',
+    id: DOCUMENT_ACTIONS_COLUMN_ID,
     label: t('documents.reprocess'),
     align: 'end',
+    width: 176,
     cell: (document) =>
       canReprocessDocument(document) ? (
-        <IconButton label={t('documents.reprocess')} onClick={() => onReprocess(document.id)}>
+        <IconButton
+          label={t('documents.reprocess')}
+          aria-label={`${t('documents.reprocess')} · ${document.fileName ?? t('common.notAvailable')}`}
+          aria-disabled={pendingIds.has(document.id)}
+          onClick={pendingIds.has(document.id) ? undefined : () => onReprocess(document.id)}
+        >
           <RefreshCw size={16} />
         </IconButton>
       ) : null,
   }
 }
 
-export function DocumentList({ canWrite, documents, list, locale, url }: Readonly<Props>) {
+export function DocumentList({
+  canWrite,
+  columnPreferences,
+  documents,
+  fallbackFocus,
+  list,
+  locale,
+  onColumnPreferencesChange,
+  url,
+}: Readonly<Props>) {
   const { t } = useTranslation()
   const selectDoc = documents.selectDoc
+  const [deleteSelection, setDeleteSelection] = useState<ReadonlySet<string> | null>(null)
+  const selectionBar = useCallback(
+    (bar: HTMLDivElement | null) => () => {
+      if (bar?.contains(document.activeElement)) fallbackFocus()?.focus()
+    },
+    [fallbackFocus],
+  )
+  const selectionPending =
+    list.expandingSelection || [...list.pendingIds].some((id) => list.selectedIds.has(id))
   const reprocessableItems = documents.items.filter((document) => canReprocessDocument(document))
 
   const processingClockMs = documents.snapshotAt ? Date.parse(documents.snapshotAt) : Number.NaN
@@ -87,6 +119,7 @@ export function DocumentList({ canWrite, documents, list, locale, url }: Readonl
         ? [
             documentReprocessColumn({
               t,
+              pendingIds: list.pendingIds,
               onReprocess: (documentId) => void list.reprocessDocument(documentId),
             }),
           ]
@@ -142,9 +175,6 @@ export function DocumentList({ canWrite, documents, list, locale, url }: Readonl
           emptyText={emptyIndex ? emptyMessage : null}
         />
       )}
-      {list.bulkProgress && (
-        <BulkProgress progress={list.bulkProgress} onDismiss={() => list.setBulkRerun(null)} />
-      )}
       {!documents.isScopePending && list.showSelectAllMatching && (
         <div className="select-all-banner">
           <span>{t('documents.selectAllBannerSelected', { count: list.selectedIds.size })}</span>
@@ -158,17 +188,22 @@ export function DocumentList({ canWrite, documents, list, locale, url }: Readonl
         </div>
       )}
       {list.selectedIds.size > 0 && (
-        <div className="bulk-bar">
+        <div className="bulk-bar" ref={selectionBar}>
           <strong>{t('common.selectedCount', { count: list.selectedIds.size })}</strong>
           {canWrite && (
             <>
-              <Button size="sm" onClick={() => void list.handleBulkCancel()}>
+              <Button
+                size="sm"
+                aria-disabled={selectionPending}
+                onClick={selectionPending ? undefined : list.handleBulkCancel}
+              >
                 {t('documents.bulkCancel')}
               </Button>
               <Button
                 size="sm"
                 aria-label={t('documents.bulkRetry')}
-                onClick={() => void list.handleBulkReprocess()}
+                aria-disabled={selectionPending}
+                onClick={selectionPending ? undefined : list.handleBulkReprocess}
               >
                 {t('documents.retry')}
               </Button>
@@ -176,10 +211,24 @@ export function DocumentList({ canWrite, documents, list, locale, url }: Readonl
                 size="sm"
                 variant="destructive"
                 aria-label={t('documents.bulkDelete')}
-                onClick={() => void list.handleBulkDelete()}
+                disabled={selectionPending}
+                onClick={() => setDeleteSelection(list.selectedIds)}
               >
                 {t('common.delete')}
               </Button>
+              {deleteSelection === list.selectedIds && (
+                <ConfirmDialog
+                  label={t('documents.bulkDelete')}
+                  action={t('common.delete')}
+                  description={t('documents.confirmBulkDelete', { count: deleteSelection.size })}
+                  pending={selectionPending}
+                  fallbackFocus={fallbackFocus}
+                  onClose={() => {
+                    if (!list.isSelectionPending()) setDeleteSelection(null)
+                  }}
+                  onConfirm={() => void list.handleBulkDelete()}
+                />
+              )}
             </>
           )}
           <IconButton label={t('documents.clearSelection')} onClick={list.clearSelection}>
@@ -202,6 +251,8 @@ export function DocumentList({ canWrite, documents, list, locale, url }: Readonl
           rowId={(document) => document.id}
           columns={columns}
           serviceColumns={serviceColumns}
+          columnPreferences={columnPreferences}
+          onColumnPreferencesChange={onColumnPreferencesChange}
           onOpenRow={selectDoc}
           selection={{
             mode: 'multiple',
@@ -287,53 +338,5 @@ function CostCell({ label, summary }: Readonly<{ label: string; summary: CostSum
     >
       {exact}
     </DetailPopover>
-  )
-}
-
-function BulkProgress({
-  progress,
-  onDismiss,
-}: Readonly<{
-  progress: NonNullable<ReturnType<typeof useDocumentsListController>['bulkProgress']>
-  onDismiss: () => void
-}>) {
-  const { t } = useTranslation()
-  const settled = progress.completed + progress.failed
-  const done = ASYNC_OPERATION_TERMINAL_STATES.has(progress.status)
-  const bulkLabel = done
-    ? {
-        delete: t('documents.bulkDeleteDone', { total: progress.total }),
-        reprocess:
-          progress.status !== 'ready'
-            ? t('documents.bulkReprocessFailed')
-            : t('documents.bulkRerunDone', { total: progress.total }),
-      }
-    : {
-        delete: t('documents.bulkDeleteInFlight', { settled, total: progress.total }),
-        reprocess: t('documents.bulkRerunInFlight', { settled, total: progress.total }),
-      }
-  const detail =
-    progress.failureReason ??
-    (progress.failed > 0
-      ? t('documents.bulkRerunFailedCount', { count: progress.failed })
-      : undefined)
-  return (
-    <div className="bulk-progress">
-      <div>
-        <strong>{bulkLabel[progress.kind]}</strong>
-        {detail && <small>{detail}</small>}
-      </div>
-      {!done && (
-        <Progress
-          value={progress.total ? (settled / progress.total) * 100 : 0}
-          label={t('documents.pipeline')}
-        />
-      )}
-      {done && (
-        <Button size="sm" variant="ghost" onClick={onDismiss}>
-          {t('documents.bulkRerunDismiss')}
-        </Button>
-      )}
-    </div>
   )
 }

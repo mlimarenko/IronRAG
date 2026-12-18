@@ -66,7 +66,7 @@ pub(super) fn auth_with_answer_tool_access() -> AuthContext {
         principal_id: Uuid::nil(),
         parent_principal_id: None,
         workspace_id: None,
-        token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken),
+        token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
         scopes: Vec::new(),
         grants: vec![
             AuthGrant {
@@ -112,21 +112,36 @@ pub(super) fn auth_with_answer_tool_access() -> AuthContext {
         system_role: None,
     }
 }
+pub(super) fn test_execution(id: Uuid) -> QueryProviderExecutionContext {
+    QueryProviderExecutionContext {
+        workspace_id: Uuid::from_u128(101),
+        library_id: Uuid::from_u128(11),
+        query_execution_id: id,
+        runtime_execution_id: Uuid::now_v7(),
+    }
+}
+
+pub(super) fn test_invocation() -> UiToolInvocation {
+    UiToolInvocation::new(test_execution(Uuid::now_v7()))
+}
+
 pub(super) fn synthetic_success_outcome() -> ToolExecutionOutcome {
     ToolExecutionOutcome {
         arguments_json: Some("{}".to_string()),
         requested_arguments_json: None,
         message_content: "{}".to_string(),
+        image: None,
         result_text: Some("ok".to_string()),
         result_json: None,
         source_texts: Vec::new(),
         document_references: Vec::new(),
+        has_protected_documents: false,
         word_count: None,
         is_error: false,
         is_replay: false,
         duration_ms: 0,
-        child_query_execution_ids: Vec::new(),
-        child_runtime_execution_ids: Vec::new(),
+        child: None,
+        billing_execution: None,
     }
 }
 pub(super) fn tool_result_json(error_kind: &str, retryable: bool) -> Value {

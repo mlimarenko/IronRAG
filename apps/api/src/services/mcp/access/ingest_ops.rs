@@ -12,6 +12,7 @@ use crate::{
         auth::AuthContext,
         authorization::{
             POLICY_CONNECTOR_READ, POLICY_CONNECTOR_WRITE, authorize_library_permission,
+            ingest_cancel_policy,
         },
         ingest_pagination::{
             IngestJobListCursor, decode_page_cursor, encode_page_cursor,
@@ -132,8 +133,13 @@ pub(crate) async fn cancel_ingest_job(
     request: McpCancelIngestJobRequest,
 ) -> Result<McpIngestJobSummary, ApiError> {
     let job = state.application_services.ingest.get_job(state, request.job_id).await?;
-    authorize_library_permission(auth, job.workspace_id, job.library_id, POLICY_CONNECTOR_WRITE)?;
-    state.application_services.ingest.cancel_job(state, job.id).await?;
+    authorize_library_permission(
+        auth,
+        job.workspace_id,
+        job.library_id,
+        ingest_cancel_policy(&job.job_kind),
+    )?;
+    state.application_services.ingest.cancel_job(state, &job).await?;
     read_job_summary(state, job.id).await
 }
 

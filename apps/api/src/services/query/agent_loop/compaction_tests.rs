@@ -262,6 +262,7 @@ fn compact_grounded_source_attribution_survives_model_budget() {
             missing_caveats: Vec::new(),
             units: vec![SemanticUnitVerdict {
                 word_count_claims: Vec::new(),
+                word_document_count_claims: Vec::new(),
                 unit_id: unit_id.clone(),
                 support: SemanticClaimSupport::Supported,
                 asserts_document_absence: false,
@@ -277,7 +278,12 @@ fn compact_grounded_source_attribution_survives_model_budget() {
     let mut manifest = AgentEvidenceManifest::default();
     assert!(super::iteration::child_source_evidence_gate(Some(&report), Some(true)).is_some());
     assert_eq!(
-        super::iteration::admit_child_report_sources(&mut budget, &mut manifest, &report),
+        super::iteration::admit_child_report_sources(
+            &mut budget,
+            &mut manifest,
+            &AssistantGroundingEvidence::default(),
+            &report
+        ),
         ChildReportAdmission::Admitted
     );
     assert_eq!(manifest.sources.len(), 1);

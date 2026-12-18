@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import i18n from '@/shared/i18n'
 import { formatBytes } from '@/shared/format'
-import { documentFacetLabel } from './documentsGrid'
+import { documentFacetOptions } from './documentsGrid'
 
 import { deriveDocumentSearch, normalizeDocumentSearchTerm } from './documentsSearch'
 
@@ -97,7 +97,12 @@ describe('deriveDocumentSearch', () => {
     'reverses the actual %s date display into its local minute',
     (locale) => {
       const value = new Date(2026, 9, 1, 13, 5, 47)
-      const label = documentFacetLabel('uploaded_at', value.toISOString(), i18n.t, locale)
+      const label = documentFacetOptions(
+        'uploaded_at',
+        [{ value: value.toISOString(), count: 1 }],
+        i18n.t,
+        locale,
+      )[0]!.label
       expect(deriveDocumentSearch(label, locale, i18n.t).searchRanges?.date).toEqual({
         min: new Date(2026, 9, 1, 13, 5).toISOString(),
         max: new Date(2026, 9, 1, 13, 6).toISOString(),
@@ -122,7 +127,12 @@ describe('deriveDocumentSearch', () => {
 
   it('parses a locale date-time with a day period into the same local minute', () => {
     const value = new Date(2026, 9, 1, 13, 5, 30)
-    const label = documentFacetLabel('uploaded_at', value.toISOString(), i18n.t, 'en')
+    const label = documentFacetOptions(
+      'uploaded_at',
+      [{ value: value.toISOString(), count: 1 }],
+      i18n.t,
+      'en',
+    )[0]!.label
     expect(label).toMatch(/\d{1,2}:\d{2}\s*(AM|PM)/i)
     expect(deriveDocumentSearch(label, 'en', i18n.t).searchRanges?.date).toEqual({
       min: new Date(2026, 9, 1, 13, 5).toISOString(),

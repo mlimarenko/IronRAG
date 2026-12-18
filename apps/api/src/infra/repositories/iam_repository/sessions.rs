@@ -1,5 +1,20 @@
 use super::*;
 
+pub(crate) async fn lock_request_session(
+    connection: &mut PgConnection,
+    session_id: Uuid,
+    principal_id: Uuid,
+) -> Result<IamSessionRow, sqlx::Error> {
+    sqlx::query_as(
+        "select id, principal_id, session_secret_hash, issued_at, expires_at, revoked_at, last_seen_at
+         from iam_session where id = $1 and principal_id = $2 for share nowait",
+    )
+    .bind(session_id)
+    .bind(principal_id)
+    .fetch_one(connection)
+    .await
+}
+
 pub async fn create_session(
     postgres: &PgPool,
     principal_id: Uuid,

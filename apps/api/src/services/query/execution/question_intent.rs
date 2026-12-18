@@ -163,7 +163,7 @@ pub(crate) fn query_ir_disallows_graph_id_like_endpoint_candidate(
         return true;
     }
 
-    endpoint_candidate_url_path(candidate)
+    crate::shared::extraction::technical_facts::url_request_target(candidate)
         .is_some_and(|path| query_ir_disallows_graph_id_like_endpoint_path(query_ir, path))
 }
 
@@ -265,14 +265,6 @@ const fn target_kind_is_endpoint_lookup(kind: QueryTargetKind) -> bool {
     )
 }
 
-fn endpoint_candidate_url_path(candidate: &str) -> Option<&str> {
-    let candidate = candidate.trim();
-    let scheme_index = candidate.find("://")?;
-    let remainder = &candidate[(scheme_index + 3)..];
-    let path_index = remainder.find('/')?;
-    Some(&remainder[path_index..])
-}
-
 fn is_absolute_path_candidate(path: &str) -> bool {
     path.trim().starts_with('/')
 }
@@ -301,9 +293,16 @@ pub(crate) fn classify_exact_url_lookup(
 }
 
 pub(crate) fn query_ir_blocks_endpoint_lookup(query_ir: &QueryIR) -> bool {
-    classify_query_ir_intents(query_ir)
-        .iter()
-        .any(|intent| matches!(intent, QuestionIntent::Port | QuestionIntent::Protocol))
+    // An endpoint literal cannot answer a request for its fields, version or response.
+    query_ir.targets_any(&[
+        QueryTargetKind::Port,
+        QueryTargetKind::Protocol,
+        QueryTargetKind::Field,
+        QueryTargetKind::Version,
+        QueryTargetKind::Status,
+        QueryTargetKind::ErrorMessage,
+        QueryTargetKind::ErrorCode,
+    ])
 }
 
 pub(crate) fn query_ir_has_focused_document_answer_intent(query_ir: &QueryIR) -> bool {

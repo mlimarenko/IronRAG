@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use sqlx::{Executor, FromRow, PgPool, Postgres, Transaction};
+use sqlx::{Executor, FromRow, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, FromRow)]
@@ -294,21 +294,104 @@ pub async fn acquire_content_document_lock(
 pub async fn acquire_content_library_storage_lock(
     postgres: &PgPool,
     library_id: Uuid,
-) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
-    let mut transaction = postgres.begin().await?;
-    acquire_content_library_storage_lock_in_tx(&mut transaction, library_id).await?;
-    Ok(transaction)
+) -> Result<PoolConnection<Postgres>, sqlx::Error> {
+    let workspace_id = sqlx::query_scalar("select workspace_id from catalog_library where id = $1")
+        .bind(library_id)
+        .fetch_one(postgres)
+        .await?;
+    lock_storage_session(postgres, workspace_id, Some(library_id)).await
 }
 
-pub async fn acquire_content_library_storage_lock_in_tx(
-    transaction: &mut Transaction<'_, Postgres>,
-    library_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text, 0))")
-        .bind(format!("content.library.storage:{library_id}"))
-        .execute(&mut **transaction)
+fn workspace_storage_key(workspace_id: Uuid) -> String {
+    format!("content.workspace.storage:{workspace_id}")
+}
+
+fn library_storage_key(library_id: Uuid) -> String {
+    format!("content.library.storage:{library_id}")
+}
+
+/// Directory moves must stay fenced after SQL rolls back, until the stash is
+/// back in place. Close the session rather than return its locks to the pool.
+pub(crate) async fn lock_storage_session(
+    postgres: &PgPool,
+    workspace_id: Uuid,
+    library_id: Option<Uuid>,
+) -> Result<PoolConnection<Postgres>, sqlx::Error> {
+    let mut connection = postgres.acquire().await?;
+    connection.close_on_drop();
+    let key = if let Some(library_id) = library_id {
+        sqlx::query("select pg_advisory_lock_shared(hashtextextended($1::text, 0))")
+            .bind(workspace_storage_key(workspace_id))
+            .execute(&mut *connection)
+            .await?;
+        library_storage_key(library_id)
+    } else {
+        workspace_storage_key(workspace_id)
+    };
+    sqlx::query("select pg_advisory_lock(hashtextextended($1::text, 0))")
+        .bind(key)
+        .execute(&mut *connection)
         .await?;
+    Ok(connection)
+}
+
+pub(crate) async fn storage_transaction_id(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("select pg_current_xact_id()::text").fetch_one(&mut **transaction).await
+}
+
+/// A lost COMMIT response is not proof of rollback. Check on the same
+/// session: a lost connection also means we no longer own the directory.
+pub(crate) async fn confirm_storage_rollback(
+    session: &mut PgConnection,
+    transaction_id: &str,
+) -> Result<(), sqlx::Error> {
+    let aborted: bool =
+        sqlx::query_scalar("select pg_xact_status($1::text::xid8) is not distinct from 'aborted'")
+            .bind(transaction_id)
+            .fetch_one(session)
+            .await?;
+    if !aborted {
+        return Err(sqlx::Error::Protocol("storage transaction rollback not confirmed".into()));
+    }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SourceWrite {
+    Admission,
+    Worker,
+}
+
+/// Writers and reclaimers exclude snapshots first, then serialize only on the
+/// final object key, including its normalized filename.
+pub(crate) async fn begin_source_write(
+    postgres: &PgPool,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    storage_key: &str,
+    writer: SourceWrite,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut transaction = match writer {
+        SourceWrite::Admission => {
+            super::admission_repository::begin_request_admission(postgres).await?
+        }
+        SourceWrite::Worker => postgres.begin_with("begin isolation level read committed").await?,
+    };
+    sqlx::query("select pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
+        .bind(workspace_storage_key(workspace_id))
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("select pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
+        .bind(library_storage_key(library_id))
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+        .bind(format!("content.revision.source:{storage_key}"))
+        .execute(&mut *transaction)
+        .await?;
+    Ok(transaction)
 }
 
 pub async fn release_content_mutation_lock(

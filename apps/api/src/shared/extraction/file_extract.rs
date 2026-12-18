@@ -810,6 +810,18 @@ pub(crate) fn xberg_source_format(
     }
 }
 
+/// Filename used to route a persisted projection through extraction.
+pub(crate) fn projection_file_name<'a>(
+    source_uri: Option<&'a str>,
+    title: Option<&'a str>,
+) -> Option<&'a str> {
+    source_uri
+        .and_then(|uri| uri.rsplit('/').next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "inline")
+        .or_else(|| title.map(str::trim).filter(|title| !title.is_empty()))
+}
+
 fn declared_payload_is_record_jsonl(file_name: Option<&str>, mime_type: Option<&str>) -> bool {
     matches!(lower_file_extension(file_name).as_deref(), Some("jsonl" | "ndjson"))
         || matches!(

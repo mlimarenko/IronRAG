@@ -205,41 +205,34 @@ pub mod graph_convergence_fault {
     }
 }
 
-/// One-shot test seam for the inline revision-chunk vector-delete step of a
-/// document delete.
-///
-/// A document delete commits first and then, best-effort, deletes each
-/// revision's chunks and vectors. A refusal there must stay a loud structured
-/// `tracing::error!` while the accepted delete still returns success, and the
-/// periodic `gc.superseded-vectors` sweep must remain the durable backstop that
-/// reclaims the vectors. A DB test arms this fault by revision id to drive that
-/// branch deterministically without a production `DELETE` or an unrelated
-/// mutation; it is keyed by revision so parallel suites cannot consume it.
-/// One-shot: the next `take` for the same revision id disarms it. Compiled out
-/// of production builds.
+/// Fail one vector operation for a single revision or attempt.
 #[cfg(feature = "test-support")]
-pub mod revision_chunk_vector_delete_fault {
-    use std::sync::Mutex;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IngestVectorFault {
+    Delete,
+    Count,
+    Reserve,
+}
 
-    use uuid::Uuid;
-
-    static ARMED: Mutex<Vec<Uuid>> = Mutex::new(Vec::new());
-
-    /// Arms the fault for the next vector delete of `revision_id`.
-    pub fn install(revision_id: Uuid) {
-        ARMED.lock().expect("revision chunk vector delete fault mutex poisoned").push(revision_id);
+#[cfg(feature = "test-support")]
+impl IngestVectorFault {
+    fn armed() -> std::sync::MutexGuard<'static, Vec<(Self, uuid::Uuid)>> {
+        static ARMED: std::sync::Mutex<Vec<(IngestVectorFault, uuid::Uuid)>> =
+            std::sync::Mutex::new(Vec::new());
+        ARMED.lock().expect("revision vector fault mutex poisoned")
     }
 
-    /// Consumes an armed fault for `revision_id`, returning `true` when this
-    /// call must be refused.
-    pub fn take(revision_id: Uuid) -> bool {
-        let mut armed = ARMED.lock().expect("revision chunk vector delete fault mutex poisoned");
-        if let Some(index) = armed.iter().position(|candidate| *candidate == revision_id) {
-            armed.remove(index);
-            true
-        } else {
-            false
-        }
+    pub fn install(self, id: uuid::Uuid) {
+        Self::armed().push((self, id));
+    }
+
+    pub(crate) fn take(self, id: uuid::Uuid) -> bool {
+        let mut armed = Self::armed();
+        let Some(index) = armed.iter().position(|candidate| *candidate == (self, id)) else {
+            return false;
+        };
+        armed.swap_remove(index);
+        true
     }
 }
 

@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ironrag_contracts::assistant::semantic_verification::{
-    SemanticClaimSupport, SemanticSourceEntry, SemanticVerificationOutcome,
-    SemanticVerificationReport,
+    SemanticSourceEntry, SemanticVerificationOutcome, SemanticVerificationReport,
 };
 use uuid::Uuid;
 
@@ -10,10 +9,9 @@ use crate::services::query::execution::semantic_verification::MAX_REQUIRED_VERBA
 use crate::services::query::reference_selection::{
     ClaimReferenceIdentity, ReferenceSelectionCandidate, chunk_group_key, document_group_key,
     entity_group_key, relation_group_key, revision_group_key, segment_group_key,
-    select_reference_indices,
+    select_reference_indices, semantic_evidence_needs,
 };
 
-use super::super::super::resync_tool_result_text;
 use super::*;
 
 // --- grounded_answer contract payload / response construction --------
@@ -34,7 +32,6 @@ pub(super) const GROUNDED_ANSWER_GRAPH_PRESERVE_MAX_RANK: i32 = 32;
 /// Builds the JSON-serializable MCP `grounded_answer` tool result from
 /// the same assistant execution detail returned by the UI query API.
 ///
-/// The live MCP handler calls `grounded_answer_tool_result` directly.
 /// This public JSON form gives integration tests a DB-free contract path
 /// for snapshotting the MCP wrapper without duplicating the production
 /// serializer. It is a test contract surface, not a stable application API.
@@ -94,19 +91,14 @@ pub fn grounded_answer_contract_payload_for_query_ir(
         ),
     };
     let completion = AnswerCompletionContract::from_query_ir(query_ir).evaluate(answer_text);
-    let mut result = grounded_answer_tool_result_with_profile_and_completion(
+    json!(grounded_answer_tool_result_with_profile_and_completion(
         answer_text,
         execution_detail,
         response_profile,
         compact_reference_limit,
         &completion,
-    );
-    let previous_content = result.structured_content.clone();
-    if let Some(structured_content) = result.structured_content.as_object_mut() {
-        structured_content.insert("queryLanguage".to_string(), json!(query_ir.language));
-    }
-    resync_tool_result_text(&mut result, &previous_content);
-    json!(result)
+        query_ir.language,
+    ))
 }
 
 pub(crate) fn grounded_answer_tool_result(
@@ -133,6 +125,7 @@ pub(crate) fn grounded_answer_tool_result_with_profile(
         response_profile,
         compact_reference_limit,
         &AnswerCompletionAssessment::complete(),
+        QueryLanguage::Auto,
     )
 }
 
@@ -142,17 +135,17 @@ pub(crate) fn grounded_answer_tool_result_with_profile_and_completion(
     response_profile: McpGroundedAnswerResponseProfile,
     compact_reference_limit: Option<usize>,
     completion: &AnswerCompletionAssessment,
+    query_language: QueryLanguage,
 ) -> McpToolResult {
-    ok_tool_result(
-        &grounded_answer_human_text(answer_text),
-        grounded_answer_structured_content(
-            answer_text,
-            execution_detail,
-            response_profile,
-            compact_reference_limit,
-            completion,
-        ),
-    )
+    let mut content = grounded_answer_structured_content(
+        answer_text,
+        execution_detail,
+        response_profile,
+        compact_reference_limit,
+        completion,
+    );
+    content["queryLanguage"] = json!(query_language);
+    ok_tool_result(&grounded_answer_human_text(answer_text), content)
 }
 
 fn grounded_answer_human_text(answer_text: &str) -> String {
@@ -200,7 +193,7 @@ fn grounded_answer_full_structured_content(
     envelope: &GroundedAnswerCompletionEnvelope,
 ) -> Value {
     let mut sanitized_execution_detail = json!(execution_detail);
-    for field in ["preparedSegmentReferences", "documentWindowReferences"] {
+    for field in ["chunkReferences", "preparedSegmentReferences", "documentWindowReferences"] {
         if let Some(references) =
             sanitized_execution_detail.get_mut(field).and_then(Value::as_array_mut)
         {
@@ -361,17 +354,14 @@ fn grounded_answer_compact_references(
     }
     let mut projected_sources: HashMap<String, usize> = HashMap::new();
     let mut linked_units: Vec<Vec<usize>> = Vec::new();
+    let mut claim_unit_count = 0;
 
-    if let Some(report) = report
-        && let SemanticVerificationOutcome::Completed { assessment } = &report.outcome
-    {
-        for unit in &assessment.units {
-            if unit.support == SemanticClaimSupport::NoFactualClaims {
-                continue;
-            }
+    if let Some(report) = report {
+        for (unit_id, evidence_links) in semantic_evidence_needs(report) {
+            claim_unit_count += usize::from(unit_id.is_some());
             let mut unit_candidates = Vec::new();
             let mut unit_seen = HashSet::new();
-            for evidence in &unit.evidence {
+            for evidence in evidence_links {
                 let Some(source) = source_lookup.get(evidence.source_id.as_str()).copied() else {
                     continue;
                 };
@@ -391,9 +381,10 @@ fn grounded_answer_compact_references(
                         }
                     },
                 };
-                if !candidates[index].claim_unit_ids.iter().any(|unit_id| unit_id == &unit.unit_id)
+                if let Some(unit_id) = unit_id
+                    && !candidates[index].claim_unit_ids.iter().any(|id| id == unit_id)
                 {
-                    candidates[index].claim_unit_ids.push(unit.unit_id.clone());
+                    candidates[index].claim_unit_ids.push(unit_id.to_owned());
                 }
                 if !candidates[index]
                     .source_ids
@@ -416,7 +407,6 @@ fn grounded_answer_compact_references(
         }
     }
 
-    let claim_unit_count = linked_units.len();
     let selection_candidates = candidates
         .iter()
         .map(|candidate| ReferenceSelectionCandidate {
@@ -427,8 +417,8 @@ fn grounded_answer_compact_references(
         })
         .collect::<Vec<_>>();
     let selection = select_reference_indices(&selection_candidates, &linked_units, limit);
+    let attributed_unit_count = selection.attributed_unit_count(&linked_units[..claim_unit_count]);
     let selected = selection.indices;
-    let attributed_unit_count = selection.attributed_unit_count;
 
     let references = selected
         .iter()
@@ -525,7 +515,7 @@ fn grounded_answer_compact_reference_candidates(
 
     candidates.extend(execution_detail.chunk_references.iter().map(|reference| {
         CompactReferenceCandidate {
-            rank: reference.rank,
+            rank: reference.rank.unwrap_or(i32::MAX),
             kind_order: 0,
             group: reference
                 .document_id

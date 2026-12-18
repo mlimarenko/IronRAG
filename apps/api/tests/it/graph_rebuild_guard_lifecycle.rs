@@ -15,7 +15,6 @@ use ironrag_backend::{
 use postgres_activity::wait_for_backend_lock;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use temp_postgres_database::TempPostgresDatabase;
-use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const DATABASE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -429,6 +428,7 @@ async fn verify_writer_precedes_snapshot_and_commit_releases_locks(
     let writer_pool = fixture.pool().await?;
     let guard_pool = fixture.pool().await?;
     let probe_pool = fixture.pool().await?;
+    sqlx::query("set client_connection_check_interval = '250ms'").execute(&guard_pool).await?;
     let guard_pid = backend_pid(&guard_pool).await?;
     let writer_probe_id = Uuid::now_v7();
     let late_probe_id = Uuid::now_v7();
@@ -444,6 +444,10 @@ async fn verify_writer_precedes_snapshot_and_commit_releases_locks(
         writer_probe_id,
     )
     .await?;
+    let interval: String = sqlx::query_scalar("show client_connection_check_interval")
+        .fetch_one(guard.connection())
+        .await?;
+    assert_eq!(interval, "250ms");
     assert_rebuild_snapshot_is_stable(fixture, &mut guard, writer_probe_id, late_probe_id).await?;
     insert_probe(guard.connection(), rebuild_probe_id, fixture.library_id, "rebuild-committed")
         .await?;
@@ -624,6 +628,8 @@ async fn abort_commit_and_check_pending_locks(
         Ok(outcome) => bail!("blocked commit caller unexpectedly completed: {outcome:?}"),
     };
     ensure!(cancellation.is_cancelled(), "blocked commit caller must end by cancellation");
+    // The backend may notice the disconnect between the two observations.
+    let observed_locks = probe_rebuild_locks(probe_pool, fixture.library_id).await?;
     let backend_still_finishing = sqlx::query_scalar::<_, bool>(
         "select exists (
             select 1
@@ -636,7 +642,6 @@ async fn abort_commit_and_check_pending_locks(
     .bind(guard_pid)
     .fetch_one(&fixture.observer_pool)
     .await?;
-    let observed_locks = probe_rebuild_locks(probe_pool, fixture.library_id).await?;
     ensure!(
         !backend_still_finishing || observed_locks == RebuildLockAvailability::NONE_AVAILABLE,
         "rebuild locks became available while the same backend still had an unresolved COMMIT"
@@ -695,28 +700,35 @@ async fn verify_cancelled_guard_drop_releases_locks(fixture: &RebuildGuardFixtur
     let guard_pool = fixture.pool().await?;
     let probe_pool = fixture.pool().await?;
     let cancellation_probe_id = Uuid::now_v7();
-    let (ready_tx, ready_rx) = oneshot::channel();
-    let guard_task = tokio::spawn({
-        let guard_pool = guard_pool.clone();
-        let library_id = fixture.library_id;
-        async move {
-            let mut guard = acquire_rebuild_guard(&guard_pool, library_id).await?;
-            insert_probe(
-                guard.connection(),
-                cancellation_probe_id,
-                library_id,
-                "cancelled-rebuild",
-            )
-            .await?;
-            ensure!(ready_tx.send(()).is_ok(), "cancellation test receiver disappeared");
-            std::future::pending::<()>().await;
-            guard.rollback().await?;
-            Ok::<_, anyhow::Error>(())
-        }
+    sqlx::query("set client_connection_check_interval = 0").execute(&guard_pool).await?;
+    let mut guard = acquire_rebuild_guard(&guard_pool, fixture.library_id).await?;
+    let pid: i32 =
+        sqlx::query_scalar("select pg_backend_pid()").fetch_one(guard.connection()).await?;
+    insert_probe(
+        guard.connection(),
+        cancellation_probe_id,
+        fixture.library_id,
+        "cancelled-rebuild",
+    )
+    .await?;
+    let guard_task = tokio::spawn(async move {
+        sqlx::query("select pg_sleep(30)").execute(guard.connection()).await?;
+        guard.rollback().await
     });
-    tokio::time::timeout(DATABASE_WAIT_TIMEOUT, ready_rx)
-        .await
-        .context("cancelled guard task did not acquire its locks")??;
+    tokio::time::timeout(DATABASE_WAIT_TIMEOUT, async {
+        while !sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from pg_stat_activity where pid=$1 and wait_event='PgSleep')",
+        )
+        .bind(pid)
+        .fetch_one(&probe_pool)
+        .await?
+        {
+            tokio::time::sleep(DATABASE_RETRY_DELAY).await;
+        }
+        Ok::<_, sqlx::Error>(())
+    })
+    .await
+    .context("rebuild backend did not enter the long statement")??;
     assert_eq!(
         probe_rebuild_locks(&probe_pool, fixture.library_id).await?,
         RebuildLockAvailability::NONE_AVAILABLE,
@@ -737,7 +749,13 @@ async fn verify_cancelled_guard_drop_releases_locks(fixture: &RebuildGuardFixtur
         "dropping a cancelled guard must roll back uncommitted rebuild data"
     );
 
-    sqlx::query("select 1").execute(&guard_pool).await?;
+    let mut writer = guard_pool.begin().await?;
+    tokio::time::timeout(
+        DATABASE_WAIT_TIMEOUT,
+        acquire_writer_lock_sequence(&mut writer, fixture.library_id),
+    )
+    .await??;
+    writer.commit().await?;
     guard_pool.close().await;
     probe_pool.close().await;
     Ok(())

@@ -1,31 +1,22 @@
 //! PostgreSQL coverage for the clean-v1 baseline knowledge revision states.
 
+use crate::temp_postgres_database::TempPostgresDatabase;
+
 use anyhow::{Context, Result};
 use ironrag_backend::app::config::Settings;
 use sqlx::postgres::PgPoolOptions;
-use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires local postgres service"]
 async fn baseline_enforces_authoritative_knowledge_revision_projection_states() -> Result<()> {
     let settings = Settings::from_env().context("load baseline migration settings")?;
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&settings.database_url)
-        .await
-        .context("connect baseline migration postgres")?;
-    let database_name = format!("authoritative_revision_states_{}", Uuid::now_v7().simple());
-    let database_url = replace_database_name(&settings.database_url, &database_name)?;
-
-    sqlx::query(sqlx::AssertSqlSafe(format!("create database \"{database_name}\"")))
-        .execute(&pool)
-        .await
-        .context("create baseline migration database")?;
-    pool.close().await;
+    let temp_database =
+        TempPostgresDatabase::create_empty(&settings.database_url, "knowledge_revision_states")
+            .await?;
 
     let baseline_pool = PgPoolOptions::new()
         .max_connections(1)
-        .connect(&database_url)
+        .connect(&temp_database.database_url)
         .await
         .context("connect baseline migration database")?;
     let result = async {
@@ -62,36 +53,6 @@ async fn baseline_enforces_authoritative_knowledge_revision_projection_states() 
     .await;
 
     baseline_pool.close().await;
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&settings.database_url)
-        .await
-        .context("reconnect baseline migration admin postgres")?;
-    sqlx::query(
-        "select pg_terminate_backend(pid) from pg_stat_activity
-         where datname = $1 and pid <> pg_backend_pid()",
-    )
-    .bind(&database_name)
-    .execute(&admin_pool)
-    .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("drop database \"{database_name}\"")))
-        .execute(&admin_pool)
-        .await?;
-    admin_pool.close().await;
+    temp_database.drop().await?;
     result
-}
-
-fn replace_database_name(database_url: &str, new_database: &str) -> Result<String> {
-    let (without_query, query_suffix) = database_url
-        .split_once('?')
-        .map_or((database_url, None), |(prefix, suffix)| (prefix, Some(suffix)));
-    let slash_index = without_query
-        .rfind('/')
-        .with_context(|| format!("database URL is missing database name: {database_url}"))?;
-    let mut rebuilt = format!("{}{new_database}", &without_query[..=slash_index]);
-    if let Some(query) = query_suffix {
-        rebuilt.push('?');
-        rebuilt.push_str(query);
-    }
-    Ok(rebuilt)
 }

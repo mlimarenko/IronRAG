@@ -84,42 +84,13 @@ class BaseConnectorSettings(BaseSettings):
     ironrag_retry_max_sleep_seconds: float = Field(default=30.0, ge=0.0)
     ironrag_min_request_interval_seconds: float = Field(default=0.0, ge=0.0)
     revision_create_timeout_seconds: float = Field(default=300.0, ge=1.0)
-    """Budget for a synchronous revision-create POST (:meth:`create_revision`).
-
-    Revision creation is documented as asynchronous (202 + Location), but the
-    server replies only once the inline append has materialized. This budget
-    must therefore exceed that materialization; 300s leaves headroom over a
-    large document while still bounding a genuinely hung request. Every other
-    call keeps ``request_timeout_seconds``.
-
-    Distinct from the removed ``ironrag_mutation_timeout_seconds``, which the
-    0.2.0 line superseded with the operation poll budget
-    (``operation_poll_budget_seconds``); this setting bounds the create call
-    itself, not the polled operation.
-    """
+    """Timeout for the revision POST, separate from polling the accepted operation."""
     execute_ingest_job_timeout_seconds: float = Field(default=1800.0, ge=1.0)
-    """Budget for the exact-job execute POST (:meth:`execute_ingest_queue_job`).
-
-    ``POST /v1/ops/ingest-queue/jobs/{jobId}/execute`` runs that job's whole
-    ingest pipeline before it answers with the job record, so a real Full
-    ingest can hold the response for many minutes. The ordinary
-    ``request_timeout_seconds`` would abort the client side of a healthy run
-    and leave an interrupted attempt behind; this budget covers one real
-    ingest while still bounding a genuinely hung request. Every other call
-    keeps ``request_timeout_seconds``.
-    """
+    """The execute POST waits for the named job to finish and is never retried."""
     operation_poll_interval_seconds: float = Field(default=1.0, ge=0.05)
-    """Delay between polls in :meth:`IronRagClient.wait_for_operation`.
-
-    Every asynchronous mutation (revision, delete) is a 202 + Location to
-    ``/v1/ops/operations/{id}``; this is the interval the SDK's one
-    poll-to-terminal primitive sleeps between polls.
-    """
+    """Delay between operation status reads."""
     operation_poll_budget_seconds: float = Field(default=120.0, ge=1.0)
-    """Maximum wall-clock time :meth:`IronRagClient.wait_for_operation` polls
-    before raising ``IronRagMutationTimeoutError``. Distinct from
-    ``sync_item_timeout_seconds``: an item's overall budget also covers
-    routing, fetch, and dependents, not just the one operation poll."""
+    """Time allowed for all reads and waits for one operation, including retries."""
     rewalk_concurrency: int = Field(default=4, ge=1, le=64)
     """Fan-out bound for a post-upgrade full re-walk driven by
     :meth:`IronRagClient.walk_all_documents`. Confirm against each source
@@ -145,21 +116,15 @@ class BaseConnectorSettings(BaseSettings):
     sync_item_timeout_seconds: float = Field(default=300.0, ge=1.0)
     """Maximum wall-clock time for one source ref, including dependents."""
     sync_item_retry_timeout_seconds: float = Field(default=30.0, ge=1.0)
-    sync_target_duration_seconds: float = Field(default=7200.0, ge=1.0)
-    """Target wall-clock SLO for one full sweep (default 2 hours, IRG-512)."""
-    sync_progress_interval_seconds: float = Field(default=60.0, ge=1.0)
-    """Cadence of periodic ``sync.progress`` structured logs during a sweep."""
-    """Per-item budget for a ref that is timing out on consecutive sweeps.
+    """Shorter budget after a timeout, capped by ``sync_item_timeout_seconds``.
 
-    A ref that timed out at the full budget is usually stuck behind a vendor
-    rate limit that spaces request starts; replaying it under the same budget
-    every sweep burns the whole sweep, so the shorter budget is used while the
-    timeouts stay consecutive. The full budget returns on the first attempt and
-    every ``FULL_BUDGET_ESCALATION_ATTEMPTS``-th attempt, so a legitimately slow
-    ref still ingests instead of being starved. Any non-timeout completion
-    clears the count. The effective budget never exceeds
-    ``sync_item_timeout_seconds``.
+    After each group of ``FULL_BUDGET_ESCALATION_ATTEMPTS`` consecutive
+    timeouts the next attempt gets the full budget. Other outcomes reset the count.
     """
+    sync_target_duration_seconds: float = Field(default=7200.0, ge=1.0)
+    """Target duration for the sweep report, not a cancellation deadline."""
+    sync_progress_interval_seconds: float = Field(default=60.0, ge=1.0)
+    """Interval between ``sync.progress`` log entries."""
 
     # --- Persistent state ---
     state_db_path: Path = Field(default=Path("./connector-state.sqlite"))

@@ -1,4 +1,5 @@
 use super::*;
+use crate::infra::repositories::content_mutation_repository::SourceWrite;
 use crate::shared::extraction::html_main_content::inspect_html_crawl_targets;
 
 pub(in super::super) async fn discover_recursive_scope(
@@ -26,10 +27,11 @@ pub(in super::super) async fn discover_recursive_scope(
     if let Some(filter_exclusion) =
         classify_web_crawl_filter_exclusion(&seed_candidate.normalized_url, &crawl_filter)
     {
-        let excluded_seed = ingest_repository::update_web_discovered_page(
+        let Some(excluded_seed) = ingest_repository::transition_web_discovered_page(
             &state.persistence.postgres,
             seed_candidate.id,
-            &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+            seed_candidate.candidate_state.as_str(),
+            &ingest_repository::TransitionWebDiscoveredPage {
                 final_url: Some(seed_candidate.normalized_url.as_str()),
                 preferred_url: Some(seed_candidate.normalized_url.as_str()),
                 host_classification: None,
@@ -38,16 +40,14 @@ pub(in super::super) async fn discover_recursive_scope(
                 classification_detail: Some(filter_exclusion.detail.as_str()),
                 content_type: None,
                 http_status: None,
-                snapshot_storage_key: None,
                 updated_at: Some(Utc::now()),
-                document_id: None,
-                result_revision_id: None,
-                mutation_item_id: None,
             },
         )
         .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-        .ok_or_else(|| ApiError::resource_not_found("web_discovered_page", seed_candidate.id))?;
+        .map_err(|e| ApiError::internal_with_log(e, "exclude web seed"))?
+        else {
+            return Ok(Vec::new());
+        };
         telemetry::web_candidate_event(telemetry::WebCandidateEvent {
             event: "candidate_excluded_url_filter",
             run_id: run.id,
@@ -69,7 +69,7 @@ pub(in super::super) async fn discover_recursive_scope(
     let fetch_concurrency = state.settings.web_ingest_crawl_concurrency.max(1);
 
     'outer: while !frontier.is_empty() {
-        if service.run_cancel_requested(state, run.id).await? {
+        if service.discovery_stopped(state, run.id).await? {
             break;
         }
 
@@ -183,7 +183,7 @@ async fn process_fetched_candidate(
 ) -> Result<FetchedCandidateOutcome, ApiError> {
     let CrawlPolicy { run, boundary_policy, crawl_filter, materialization_filter } = *policy;
     let CrawlAccumulator { preferred_urls, seen_urls, budgeted_urls, frontier } = accumulator;
-    if service.run_cancel_requested(state, run.id).await? {
+    if service.discovery_stopped(state, run.id).await? {
         return Ok(FetchedCandidateOutcome::Stop);
     }
     let resource = match fetch_result {
@@ -199,10 +199,11 @@ async fn process_fetched_candidate(
                 content_type: failure.content_type.as_deref(),
                 http_status: failure.http_status,
             });
-            let _ = ingest_repository::update_web_discovered_page(
+            let _ = ingest_repository::transition_web_discovered_page(
                 &state.persistence.postgres,
                 candidate.id,
-                &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+                candidate.candidate_state.as_str(),
+                &ingest_repository::TransitionWebDiscoveredPage {
                     final_url: failure.final_url.as_deref(),
                     preferred_url: failure.final_url.as_deref(),
                     host_classification: None,
@@ -211,11 +212,7 @@ async fn process_fetched_candidate(
                     classification_detail: candidate.classification_detail.as_deref(),
                     content_type: failure.content_type.as_deref(),
                     http_status: failure.http_status,
-                    snapshot_storage_key: candidate.snapshot_storage_key.as_deref(),
                     updated_at: Some(Utc::now()),
-                    document_id: None,
-                    result_revision_id: None,
-                    mutation_item_id: None,
                 },
             )
             .await
@@ -233,7 +230,7 @@ async fn process_fetched_candidate(
             return Ok(FetchedCandidateOutcome::Continue);
         }
     };
-    if service.run_cancel_requested(state, run.id).await? {
+    if service.discovery_stopped(state, run.id).await? {
         return Ok(FetchedCandidateOutcome::Stop);
     }
 
@@ -258,10 +255,11 @@ async fn process_fetched_candidate(
     let host_classification_label = host_classification.as_str();
 
     if !boundary_policy.allows_host_classification(&host_classification) {
-        let _ = ingest_repository::update_web_discovered_page(
+        let _ = ingest_repository::transition_web_discovered_page(
             &state.persistence.postgres,
             candidate.id,
-            &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+            candidate.candidate_state.as_str(),
+            &ingest_repository::TransitionWebDiscoveredPage {
                 final_url: Some(resource.final_url.as_str()),
                 preferred_url: Some(resource_preferred_url),
                 host_classification: Some(host_classification_label),
@@ -272,11 +270,7 @@ async fn process_fetched_candidate(
                 classification_detail: None,
                 content_type: resource.content_type.as_deref(),
                 http_status: Some(resource.http_status),
-                snapshot_storage_key: None,
                 updated_at: Some(Utc::now()),
-                document_id: None,
-                result_revision_id: None,
-                mutation_item_id: None,
             },
         )
         .await
@@ -307,10 +301,11 @@ async fn process_fetched_candidate(
     if let Some(filter_exclusion) =
         classify_web_crawl_filter_exclusion(&resource.final_url, crawl_filter)
     {
-        let _ = ingest_repository::update_web_discovered_page(
+        let _ = ingest_repository::transition_web_discovered_page(
             &state.persistence.postgres,
             candidate.id,
-            &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+            candidate.candidate_state.as_str(),
+            &ingest_repository::TransitionWebDiscoveredPage {
                 final_url: Some(resource.final_url.as_str()),
                 preferred_url: Some(resource_preferred_url),
                 host_classification: Some(host_classification_label),
@@ -319,11 +314,7 @@ async fn process_fetched_candidate(
                 classification_detail: Some(filter_exclusion.detail.as_str()),
                 content_type: resource.content_type.as_deref(),
                 http_status: Some(resource.http_status),
-                snapshot_storage_key: None,
                 updated_at: Some(Utc::now()),
-                document_id: None,
-                result_revision_id: None,
-                mutation_item_id: None,
             },
         )
         .await
@@ -353,10 +344,11 @@ async fn process_fetched_candidate(
     }
 
     if preferred_urls.contains(resource_preferred_url) {
-        let _ = ingest_repository::update_web_discovered_page(
+        let _ = ingest_repository::transition_web_discovered_page(
             &state.persistence.postgres,
             candidate.id,
-            &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+            candidate.candidate_state.as_str(),
+            &ingest_repository::TransitionWebDiscoveredPage {
                 final_url: Some(resource.final_url.as_str()),
                 preferred_url: Some(resource_preferred_url),
                 host_classification: Some(host_classification_label),
@@ -367,11 +359,7 @@ async fn process_fetched_candidate(
                 classification_detail: None,
                 content_type: resource.content_type.as_deref(),
                 http_status: Some(resource.http_status),
-                snapshot_storage_key: None,
                 updated_at: Some(Utc::now()),
-                document_id: None,
-                result_revision_id: None,
-                mutation_item_id: None,
             },
         )
         .await
@@ -404,10 +392,11 @@ async fn process_fetched_candidate(
     if let Some(filter_exclusion) =
         classify_web_materialization_filter_exclusion(&resource.final_url, materialization_filter)
     {
-        let candidate_row = ingest_repository::update_web_discovered_page(
+        let Some(candidate_row) = ingest_repository::transition_web_discovered_page(
             &state.persistence.postgres,
             candidate.id,
-            &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+            candidate.candidate_state.as_str(),
+            &ingest_repository::TransitionWebDiscoveredPage {
                 final_url: Some(resource.final_url.as_str()),
                 preferred_url: Some(resource_preferred_url),
                 host_classification: Some(host_classification_label),
@@ -416,11 +405,7 @@ async fn process_fetched_candidate(
                 classification_detail: Some(filter_exclusion.detail.as_str()),
                 content_type: resource.content_type.as_deref(),
                 http_status: Some(resource.http_status),
-                snapshot_storage_key: None,
                 updated_at: Some(Utc::now()),
-                document_id: None,
-                result_revision_id: None,
-                mutation_item_id: None,
             },
         )
         .await
@@ -436,7 +421,9 @@ async fn process_fetched_candidate(
             );
             ApiError::Internal
         })?
-        .ok_or_else(|| ApiError::resource_not_found("web_discovered_page", candidate.id))?;
+        else {
+            return Ok(FetchedCandidateOutcome::Continue);
+        };
         telemetry::web_candidate_event(telemetry::WebCandidateEvent {
             event: "candidate_excluded_url_filter",
             run_id: run.id,
@@ -466,10 +453,11 @@ async fn process_fetched_candidate(
     }
 
     if is_direct_image_web_resource(&resource.final_url, resource.content_type.as_deref()) {
-        let candidate_row = ingest_repository::update_web_discovered_page(
+        let Some(candidate_row) = ingest_repository::transition_web_discovered_page(
             &state.persistence.postgres,
             candidate.id,
-            &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+            candidate.candidate_state.as_str(),
+            &ingest_repository::TransitionWebDiscoveredPage {
                 final_url: Some(resource.final_url.as_str()),
                 preferred_url: Some(resource_preferred_url),
                 host_classification: Some(host_classification_label),
@@ -478,11 +466,7 @@ async fn process_fetched_candidate(
                 classification_detail: Some("embedded_web_resource:image"),
                 content_type: resource.content_type.as_deref(),
                 http_status: Some(resource.http_status),
-                snapshot_storage_key: None,
                 updated_at: Some(Utc::now()),
-                document_id: None,
-                result_revision_id: None,
-                mutation_item_id: None,
             },
         )
         .await
@@ -498,7 +482,9 @@ async fn process_fetched_candidate(
             );
             ApiError::Internal
         })?
-        .ok_or_else(|| ApiError::resource_not_found("web_discovered_page", candidate.id))?;
+        else {
+            return Ok(FetchedCandidateOutcome::Continue);
+        };
         telemetry::web_candidate_event(telemetry::WebCandidateEvent {
             event: "candidate_excluded_embedded_resource",
             run_id: run.id,
@@ -512,16 +498,22 @@ async fn process_fetched_candidate(
         return Ok(FetchedCandidateOutcome::Continue);
     }
 
-    let snapshot_storage_key =
-        service.persist_resource_snapshot(state, run, &resource).await.map_err(|failure| {
-            ApiError::BadRequest(
-                failure.candidate_reason.clone().unwrap_or_else(|| failure.failure_code.clone()),
-            )
-        })?;
-    let candidate_row = ingest_repository::update_web_discovered_page(
-        &state.persistence.postgres,
+    let (snapshot_storage_key, mut guard) = resource
+        .stage_snapshot(
+            state,
+            run.workspace_id,
+            run.library_id,
+            &resource.checksum(),
+            SourceWrite::Worker,
+        )
+        .await?;
+    let mut tx = guard.take_transaction(run.workspace_id, run.library_id, &snapshot_storage_key)?;
+    let assigned = ingest_repository::assign_web_discovered_page(
+        &mut *tx,
         candidate.id,
-        &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+        candidate.candidate_state.as_str(),
+        candidate.snapshot_storage_key.as_deref(),
+        &ingest_repository::AssignWebDiscoveredPage {
             final_url: Some(resource.final_url.as_str()),
             preferred_url: Some(resource_preferred_url),
             host_classification: Some(host_classification_label),
@@ -530,11 +522,11 @@ async fn process_fetched_candidate(
             classification_detail: candidate.classification_detail.as_deref(),
             content_type: resource.content_type.as_deref(),
             http_status: Some(resource.http_status),
-            snapshot_storage_key: Some(snapshot_storage_key.as_str()),
-            updated_at: Some(Utc::now()),
+            snapshot_storage_key: snapshot_storage_key.as_str(),
             document_id: None,
             result_revision_id: None,
             mutation_item_id: None,
+            updated_at: Some(Utc::now()),
         },
     )
     .await
@@ -550,8 +542,25 @@ async fn process_fetched_candidate(
             "web ingest failed to persist discovered candidate snapshot state"
         );
         ApiError::Internal
-    })?
-    .ok_or_else(|| ApiError::resource_not_found("web_discovered_page", candidate.id))?;
+    })?;
+    let Some(candidate_row) = assigned else {
+        // Another handler already owns or settled this page. Roll back and let
+        // the armed guard reclaim the snapshot it staged here.
+        drop(tx);
+        if service.discovery_stopped(state, run.id).await? {
+            return Ok(FetchedCandidateOutcome::Stop);
+        }
+        return Ok(FetchedCandidateOutcome::Continue);
+    };
+    if candidate_row.run_id != run.id
+        || candidate_row.snapshot_storage_key.as_ref() != Some(&snapshot_storage_key)
+    {
+        return Err(ApiError::Internal);
+    }
+    tx.commit()
+        .await
+        .map_err(|error| ApiError::internal_with_log(error, "commit discovered page snapshot"))?;
+    guard.disarm();
     telemetry::web_candidate_event(telemetry::WebCandidateEvent {
         event: "candidate_eligible",
         run_id: run.id,
@@ -667,7 +676,7 @@ async fn discover_outbound_candidates(
     } = *context;
     let OutboundAccumulator { seen_urls, budgeted_urls, frontier } = accumulator;
     for discovered_url in outbound {
-        if service.run_cancel_requested(state, run.id).await? {
+        if service.discovery_stopped(state, run.id).await? {
             return Ok(());
         }
         let Ok(resolved_url) = crate::shared::web::url_identity::resolve_discovered_url(
@@ -697,11 +706,7 @@ async fn discover_outbound_candidates(
         );
         let (candidate_state, classification_reason, classification_detail) =
             classification.persisted_fields();
-        if service.run_cancel_requested(state, run.id).await? {
-            return Ok(());
-        }
-
-        let discovered_row = ingest_repository::create_web_discovered_page(
+        let Some(discovered_row) = ingest_repository::create_web_discovered_page(
             &state.persistence.postgres,
             &NewWebDiscoveredPage {
                 id: Uuid::now_v7(),
@@ -739,7 +744,10 @@ async fn discover_outbound_candidates(
                 "web ingest failed to persist discovered outbound candidate"
             );
             ApiError::Internal
-        })?;
+        })?
+        else {
+            return Ok(());
+        };
         telemetry::web_candidate_event(telemetry::WebCandidateEvent {
             event: "candidate_discovered",
             run_id: run.id,

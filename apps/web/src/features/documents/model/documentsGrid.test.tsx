@@ -1,18 +1,19 @@
-import { render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import i18n from '@/shared/i18n'
 import { gridFacetKey, parseGridFilters } from '@/shared/data-grid'
+import { formatDate } from '@/shared/format'
 import type { DocumentItem } from '@/shared/types'
 
 import {
   documentsColumnFilters,
   documentFacetDecoders,
-  documentFacetLabel,
   documentFacetOptions,
   documentGridColumns,
   documentSelectedFacets,
+  type DocumentGridColumnId,
 } from './documentsGrid'
 import { mapListItem } from './documentAdapter'
 import documentGridItems from '@/shared/api/mocks/fixtures/document-grid'
@@ -89,25 +90,32 @@ describe('documentFacetOptions', () => {
 })
 
 describe('document facet labels', () => {
-  const cases: Array<[Parameters<typeof documentFacetLabel>[0], string | number, string]> = [
+  const cases: Array<[DocumentGridColumnId, string | number, string]> = [
     ['status', 'processing', 'Processing'],
     ['file_size', 1537, '1.5 KB'],
     ['cost', '2.50', '$2.50'],
     ['pipeline_time', 115_000, '1m 55s'],
     ['pipeline_time', 45_000, '45s'],
-    ['pipeline_time', Number.POSITIVE_INFINITY, '—'],
+    ['pipeline_time', 'Infinity', '—'],
     ['file_name', 'report.pdf', 'report.pdf'],
   ]
 
   it.each(cases)('formats the %s facet label of %s', (columnId, value, expected) => {
-    expect(documentFacetLabel(columnId, value, i18n.t, 'en')).toBe(expected)
+    expect(documentFacetOptions(columnId, [{ value, count: 1 }], i18n.t, 'en')[0]?.label).toBe(
+      expected,
+    )
   })
 
   it('formats both date facets through the shared date formatter', () => {
     for (const columnId of ['uploaded_at', 'finished_at'] as const) {
-      expect(documentFacetLabel(columnId, '2026-08-20T09:00:00.000Z', i18n.t, 'en')).toContain(
-        '2026',
-      )
+      expect(
+        documentFacetOptions(
+          columnId,
+          [{ value: '2026-08-20T09:00:00.000Z', count: 1 }],
+          i18n.t,
+          'en',
+        )[0]?.label,
+      ).toContain('2026')
     }
   })
 })
@@ -239,14 +247,47 @@ describe('document grid columns', () => {
     expect(status.displayText?.(document)).toBe('Ready')
   })
 
-  it('shows the full date on focus without a native tooltip', async () => {
-    const { container } = render(<div>{column('uploaded_at').cell?.(document)}</div>)
-    const cell = container.querySelector('time')!
-    expect(cell).not.toHaveAttribute('title')
-    expect(cell).toHaveTextContent('2026')
-    await userEvent.tab()
-    expect(await screen.findByRole('tooltip')).toHaveTextContent('2026')
-  })
+  it.each(['ru', 'en'] as const)(
+    'keeps %s row dates, tooltip and filter labels aligned',
+    async (locale) => {
+      const gridColumns = documentGridColumns({
+        locale,
+        t: i18n.t,
+        onOpen: () => {},
+        processingClockMs: 0,
+      })
+      const uploaded = gridColumns.find((candidate) => candidate.id === 'uploaded_at')!
+      const finished = gridColumns.find((candidate) => candidate.id === 'finished_at')!
+      const dateOptions: Intl.DateTimeFormatOptions = {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      }
+      for (const [id, value, gridColumn] of [
+        ['uploaded_at', document.uploadedAt, uploaded],
+        ['finished_at', document.processingFinishedAt!, finished],
+      ] as const) {
+        const label = formatDate(value, locale, dateOptions)
+        expect(gridColumn.displayText?.(document)).toBe(label)
+        expect(documentFacetOptions(id, [{ value, count: 1 }], i18n.t, locale)[0]?.label).toBe(
+          label,
+        )
+        expect(
+          documentSelectedFacets({ [id]: [gridFacetKey(value)] }, i18n.t, locale)[id]?.[0]?.label,
+        ).toBe(label)
+      }
+      render(<div>{uploaded.cell?.(document)}</div>)
+      const time = screen.getByText(formatDate(document.uploadedAt, locale, dateOptions))
+      expect(time).toBeInTheDocument()
+      expect(time).not.toHaveAttribute('title')
+      await userEvent.tab()
+      expect(await screen.findByRole('tooltip')).toHaveTextContent(
+        formatDate(document.uploadedAt, locale),
+      )
+    },
+  )
 
   it('renders the status through the shared translated label and badge tone', () => {
     render(<div>{column('status').cell?.({ ...document, status: 'processing' })}</div>)
@@ -267,9 +308,9 @@ describe('document grid columns', () => {
     render(<div onClick={onRowClick}>{column('status', { onOpen }).cell?.(failed)}</div>)
 
     expect(screen.queryByText(reason)).not.toBeInTheDocument()
-    const status = screen.getByRole('button', { name: 'Failed: Details' })
+    const status = screen.getByRole('button', { name: 'Failed: Details · Report.pdf' })
     expect(status).toHaveTextContent('Failed')
-    status.focus()
+    act(() => status.focus())
     await user.keyboard('{Enter}')
     expect(onOpen).toHaveBeenCalledWith(failed)
     expect(onRowClick).not.toHaveBeenCalled()

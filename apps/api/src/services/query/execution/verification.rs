@@ -12,6 +12,7 @@ use crate::{
         QueryAnswerDisposition, QueryClarification, QueryVerificationState,
         QueryVerificationWarning,
     },
+    infra::repositories::query_repository,
     services::query::{
         assistant_grounding::AssistantGroundingEvidence,
         completion_policy::AnswerCompletionContract, planner::QueryIntentProfile,
@@ -32,10 +33,11 @@ use super::{
         source_address_literal,
     },
     verification_support::{
-        answer_is_verbatim_supported_by_corpus, build_boundary_verification_corpus,
-        build_exact_relationship_verification_corpus, build_verification_corpus,
-        collect_conflicting_fact_groups, exact_numeric_literal_is_supported_by_corpus,
-        formal_exact_claim_is_supported_by_corpus, has_authoritative_grounding_evidence,
+        ExactRelationships, answer_is_verbatim_supported_by_corpus,
+        build_boundary_verification_corpus, build_exact_relationship_verification_corpus,
+        build_verification_corpus, conflicting_fact_group_count,
+        exact_numeric_literal_is_supported_by_corpus, formal_exact_claim_is_supported_by_corpus,
+        formatted_address, has_authoritative_grounding_evidence,
         literal_is_supported_by_evidence_corpus, literal_is_user_supplied_wildcard_scope,
     },
 };
@@ -181,7 +183,7 @@ pub(super) fn verify_answer_with_checked_evidence(
 struct VerificationCorpora<'a> {
     grounding: Vec<String>,
     boundary: Vec<String>,
-    relationships: Vec<String>,
+    relationships: ExactRelationships<'a>,
     source_addresses: HashSet<(Uuid, Uuid)>,
     answer: &'a str,
     count_report: Option<&'a SemanticVerificationReport>,
@@ -189,9 +191,9 @@ struct VerificationCorpora<'a> {
 
 impl<'a> VerificationCorpora<'a> {
     fn new(
-        evidence: &AuthoritativeAnswerEvidence,
-        chunks: &[RuntimeMatchedChunk],
-        assistant_grounding: &AssistantGroundingEvidence,
+        evidence: &'a AuthoritativeAnswerEvidence,
+        chunks: &'a [RuntimeMatchedChunk],
+        assistant_grounding: &'a AssistantGroundingEvidence,
         answer: &'a str,
         report: Option<&'a SemanticVerificationReport>,
         fenced_line_literals: &[String],
@@ -204,9 +206,12 @@ impl<'a> VerificationCorpora<'a> {
                 chunks,
                 assistant_grounding,
             ),
-            source_addresses: report
-                .map(|report| checked_source_addresses(report, answer, fenced_line_literals))
-                .unwrap_or_default(),
+            source_addresses: selected_source_addresses(
+                assistant_grounding,
+                report,
+                answer,
+                fenced_line_literals,
+            ),
             answer,
             count_report: report,
         }
@@ -217,6 +222,30 @@ impl<'a> VerificationCorpora<'a> {
             super::semantic_verification::word_count::supports_literal(report, self.answer, literal)
         })
     }
+}
+
+fn selected_source_addresses(
+    grounding: &AssistantGroundingEvidence,
+    report: Option<&SemanticVerificationReport>,
+    answer: &str,
+    fenced_line_literals: &[String],
+) -> HashSet<(Uuid, Uuid)> {
+    let mut addresses: HashSet<_> = grounding
+        .document_references
+        .iter()
+        .filter(|reference| !reference.excerpt.trim().is_empty())
+        .filter_map(|reference| {
+            reference.revision_id.map(|revision| (reference.document_id, revision))
+        })
+        .collect();
+    if let Some(report) = report {
+        addresses.extend(checked_source_addresses(report, answer, fenced_line_literals));
+    }
+    for address in fenced_line_literals.iter().filter_map(|literal| source_address_literal(literal))
+    {
+        addresses.remove(&address);
+    }
+    addresses
 }
 
 /// Citation IDs come from typed, revalidated provenance, not from source
@@ -348,14 +377,20 @@ fn verify_formatted_literals<'a>(
     result: &mut VerificationResult,
 ) {
     for literal in literals {
-        let normalized_literal = normalize_boundary_verification_text(literal);
+        let address = formatted_address(literal);
+        let normalized_literal = match &address {
+            Some(value) => value.to_string(),
+            None => normalize_boundary_verification_text(literal),
+        };
         if normalized_literal.is_empty()
-            || !result.seen_literals.insert(normalized_literal.clone())
+            || !result.seen_literals.insert(normalized_literal)
             || literal_is_user_supplied_wildcard_scope(literal, question_wildcard_prefixes)
         {
             continue;
         }
-        let supported = if is_exact_numeric_literal(literal) {
+        let supported = if let Some(address) = address {
+            corpora.relationships.supports_address(&address)
+        } else if is_exact_numeric_literal(literal) {
             exact_numeric_literal_is_supported_by_corpus(literal, &corpora.boundary)
         } else {
             literal_is_supported_by_evidence_corpus(
@@ -365,11 +400,13 @@ fn verify_formatted_literals<'a>(
                 &corpora.relationships,
             )
         };
-        if supported
-            || source_address_literal(literal)
-                .is_some_and(|address| corpora.source_addresses.contains(&address))
-            || corpora.computed_literal_is_supported(literal)
+        if source_address_literal(literal)
+            .is_some_and(|address| corpora.source_addresses.contains(&address))
         {
+            // An address identifies selected evidence; it does not support a claim.
+            continue;
+        }
+        if supported || corpora.computed_literal_is_supported(literal) {
             result.verified_literal_count += 1;
         } else {
             result.unsupported_literals.push(literal.clone());
@@ -386,11 +423,8 @@ fn append_conflict_warning(
     evidence: &AuthoritativeAnswerEvidence,
     warnings: &mut Vec<QueryVerificationWarning>,
 ) -> bool {
-    let conflict_count = if checks_exact_literals {
-        collect_conflicting_fact_groups(&evidence.technical_facts).len()
-    } else {
-        0
-    };
+    let conflict_count =
+        if checks_exact_literals { conflicting_fact_group_count(evidence) } else { 0 };
     if conflict_count > 0 {
         warnings.push(verification_warning(
             "conflicting_evidence",
@@ -493,15 +527,28 @@ fn append_evidence_need_warning(
     !evidence_need_met || requires_semantic_confirmation
 }
 
-/// One document whose admitted chunks carry several explicit calendar dates
-/// leaves the temporal ordering of the evidence ambiguous.
 fn append_evidence_temporal_ambiguity_warning(
     chunks: &[RuntimeMatchedChunk],
     warnings: &mut Vec<QueryVerificationWarning>,
 ) {
     let mut dates_by_document = HashMap::<Uuid, HashSet<chrono::NaiveDate>>::new();
     for chunk in chunks {
-        for date in explicit_calendar_dates(&chunk.source_text) {
+        let mut text = chunk.source_text.as_str();
+        if super::source_context::is_source_unit_runtime_chunk(chunk) {
+            use crate::shared::extraction::record_jsonl::{
+                extract_chunk_temporal_bounds, record_field_pairs, record_unit_parts,
+            };
+            // A generated UTC header can fall on a different day than its source timestamp.
+            if let Some((instant, end)) = extract_chunk_temporal_bounds(text)
+                && instant == end
+                && record_field_pairs(text).any(|(_, value)| {
+                    chrono::DateTime::parse_from_rfc3339(value).is_ok_and(|time| time == instant)
+                })
+            {
+                text = record_unit_parts(text).1;
+            }
+        }
+        for date in explicit_calendar_dates(text) {
             dates_by_document.entry(chunk.document_id).or_default().insert(date);
         }
     }
@@ -614,7 +661,7 @@ fn answer_mentions_multiple_document_variants(
     for chunk in chunks {
         record_source_variant_anchors(
             chunk.document_id,
-            &format!("{}\n{}", chunk.source_text, chunk.excerpt),
+            &chunk.source_text,
             &anchors,
             &mut anchor_documents,
         );
@@ -738,6 +785,28 @@ pub(crate) async fn persist_query_verification(
         candidate_summary,
         verification.semantic_verification.as_ref(),
     )?;
+    // A child report is readable by its own ID before the parent admits its evidence.
+    if let Some(report) = &verification.semantic_verification
+        && !report.sources.is_empty()
+        && query_repository::is_portal_tool_child(&state.persistence.postgres, execution_id).await?
+    {
+        let documents = report
+            .sources
+            .iter()
+            .map(|source| (source.document_id, Some(source.document_revision_id)))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            query_repository::record_execution_protected_documents(
+                &state.persistence.postgres,
+                execution_id,
+                bundle.workspace_id,
+                bundle.library_id,
+                &documents,
+            )
+            .await?,
+            "child report sources are no longer current"
+        );
+    }
     let assembly_diagnostics = enrich_query_assembly_diagnostics(
         bundle.assembly_diagnostics.clone(),
         verification,

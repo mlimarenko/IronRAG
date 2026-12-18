@@ -476,7 +476,8 @@ async fn cancel_ingest_job_terminalizes_activated_runtime_rows_in_same_transacti
         )
         .await?;
 
-        let affected = ingest_repository::cancel_ingest_job(&pool, job.id).await?;
+        let job = fixture.state.application_services.ingest.get_job(&fixture.state, job.id).await?;
+        let affected = ingest_repository::cancel_ingest_job(&pool, &job).await?;
         assert_eq!(affected, 1);
 
         let (attempt_state, _, failure_code, _) = load_attempt(&pool, attempt.id).await?;

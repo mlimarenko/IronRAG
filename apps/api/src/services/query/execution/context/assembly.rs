@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::domains::query_ir::{QueryAct, QueryIR};
 
 use super::super::{
-    retrieve::excerpt_for,
+    chunk_support::bounded_utf8_prefix,
     source_excerpt::top_level_declaration_signatures,
     technical_literals::technical_literal_focus_keywords,
     types::{RuntimeMatchedChunk, RuntimeMatchedEntity, RuntimeMatchedRelationship},
@@ -14,7 +14,7 @@ use super::{
     chunk_ranking::order_bounded_context_chunks,
     document_rendering::{
         assemble_ordered_source_slice_context, bounded_context_document_block, context_label,
-        preferred_chunk_text,
+        preferred_chunk_text, whole_structured_document_block,
     },
     entity_context::{
         entity_match_context_lines, graph_node_context_line,
@@ -85,9 +85,10 @@ impl BoundedContextSections {
         if !self.sections.is_empty() || self.initial_excerpt.is_some() {
             return;
         }
-        let available = self.budget_chars.saturating_sub("Context\n".len() + 4);
-        if available > 0 {
-            self.initial_excerpt = Some(excerpt_for(line, available));
+        let available = self.budget_chars.saturating_sub("Context\n".len() + "...".len());
+        let prefix = bounded_utf8_prefix(line.trim(), available);
+        if !prefix.is_empty() {
+            self.initial_excerpt = Some(format!("{prefix}..."));
         }
     }
 
@@ -117,12 +118,6 @@ struct BoundedContextChunks<'a> {
 }
 
 fn assemble_bounded_context_from_chunks(input: BoundedContextChunks<'_>) -> String {
-    assemble_bounded_context_from_chunks_with_leading_lines(input)
-}
-
-fn assemble_bounded_context_from_chunks_with_leading_lines(
-    input: BoundedContextChunks<'_>,
-) -> String {
     let BoundedContextChunks {
         entities,
         relationships,
@@ -142,10 +137,27 @@ fn assemble_bounded_context_from_chunks_with_leading_lines(
         graph_evidence_lines,
         prefer_entity_nodes_before_evidence,
     );
-    let document_lines = chunks
+    let mut document_lines = chunks
         .iter()
         .map(|chunk| bounded_context_document_block(chunk, ordinary_keywords))
         .collect::<Vec<_>>();
+    // Reserve all compact sources, headers and line breaks before spending
+    // spare bytes on complete passages, in retrieval order.
+    let reserved = leading_lines
+        .iter()
+        .chain(&graph_lines)
+        .chain(&document_lines)
+        .fold("Context".len(), |size, line| size + 1 + line.len());
+    if let Some(mut spare) = budget_chars.checked_sub(reserved) {
+        for (chunk, line) in chunks.iter().zip(&mut document_lines) {
+            if let Some(whole) = whole_structured_document_block(chunk)
+                && whole.len() <= line.len() + spare
+            {
+                spare = line.len() + spare - whole.len();
+                *line = whole;
+            }
+        }
+    }
     interleave_bounded_context_lines(
         &graph_lines,
         &document_lines,
@@ -244,7 +256,7 @@ fn push_bounded_context_pair(
     consumed
 }
 
-/// Inputs of the query-level bounded-context assembly.
+#[cfg(test)]
 pub(crate) struct BoundedContextQuery<'a> {
     pub(crate) query_ir: &'a QueryIR,
     pub(crate) question: &'a str,
@@ -255,40 +267,19 @@ pub(crate) struct BoundedContextQuery<'a> {
     pub(crate) budget_chars: usize,
 }
 
+#[cfg(test)]
 pub(crate) fn assemble_bounded_context_for_query(input: BoundedContextQuery<'_>) -> String {
-    let BoundedContextQuery {
-        query_ir,
-        question,
-        entities,
-        relationships,
-        chunks,
-        graph_evidence_lines,
-        budget_chars,
-    } = input;
-    if let Some(context) = assemble_ordered_source_slice_context(query_ir, chunks, budget_chars) {
-        return context;
-    }
-    let keywords = technical_literal_focus_keywords(question, Some(query_ir));
-    let ordered_chunks = order_bounded_context_chunks(question, query_ir, chunks, &keywords);
-    let entity_match_lines = entity_match_context_lines(query_ir, entities);
-    let prefer_graph_first = should_prioritize_graph_context_for_query(
-        query_ir,
-        !entities.is_empty() || !relationships.is_empty(),
-        !graph_evidence_lines.is_empty(),
-    );
-    let prefer_entity_nodes_before_evidence =
-        should_prioritize_entity_nodes_before_evidence(query_ir, !entities.is_empty());
-    assemble_bounded_context_from_chunks(BoundedContextChunks {
-        entities,
-        relationships,
-        chunks: &ordered_chunks,
-        budget_chars,
-        ordinary_keywords: &keywords,
-        entity_match_lines: &entity_match_lines,
-        graph_evidence_lines,
-        prefer_graph_first,
-        prefer_entity_nodes_before_evidence,
-        leading_lines: &[],
+    assemble_bounded_context_for_query_with_inventory_candidates(BoundedContextInventoryQuery {
+        query_ir: input.query_ir,
+        question: input.question,
+        entities: input.entities,
+        relationships: input.relationships,
+        chunks: input.chunks,
+        graph_evidence_lines: input.graph_evidence_lines,
+        budget_chars: input.budget_chars,
+        inventory_candidates: &[],
+        focused_document_id: None,
+        fallback_declaration_chunks: &[],
     })
 }
 
@@ -321,42 +312,27 @@ pub(crate) fn assemble_bounded_context_for_query_with_inventory_candidates(
         fallback_declaration_chunks,
         budget_chars,
     } = input;
-    let Some(document_id) =
-        declaration_inventory_document_id(query_ir, inventory_candidates, focused_document_id)
-    else {
-        return super::prepend_focused_declaration_context(
-            query_ir,
-            question,
-            super::assemble_bounded_context_for_query(BoundedContextQuery {
-                query_ir,
-                question,
-                entities,
-                relationships,
-                chunks,
-                graph_evidence_lines,
-                budget_chars,
-            }),
-            fallback_declaration_chunks,
-        );
-    };
-    let mut leading_lines =
-        declaration_inventory_context_block(inventory_candidates, document_id, budget_chars)
-            .into_iter()
-            .collect::<Vec<_>>();
+    let keywords = technical_literal_focus_keywords(question, Some(query_ir));
+    let document_id =
+        declaration_inventory_document_id(query_ir, inventory_candidates, focused_document_id);
+    let mut leading_lines = document_id
+        .and_then(|id| declaration_inventory_context_block(inventory_candidates, id, budget_chars))
+        .into_iter()
+        .collect::<Vec<_>>();
     if leading_lines.is_empty() {
-        let keywords = technical_literal_focus_keywords(question, Some(query_ir));
         leading_lines.extend(
             fallback_declaration_chunks
                 .iter()
-                .filter(|chunk| chunk.document_id == document_id)
+                .filter(|chunk| document_id.is_none_or(|id| chunk.document_id == id))
                 .map(|chunk| bounded_context_document_block(chunk, &keywords)),
         );
     }
-    if let Some(context) = assemble_ordered_source_slice_context(query_ir, chunks, budget_chars) {
-        return prepend_bounded_source_slice_sections(&context, &leading_lines, budget_chars);
+    if let Some(context) =
+        assemble_ordered_source_slice_context(query_ir, chunks, &leading_lines, budget_chars)
+    {
+        return context;
     }
 
-    let keywords = technical_literal_focus_keywords(question, Some(query_ir));
     let ordered_chunks = order_bounded_context_chunks(question, query_ir, chunks, &keywords);
     let entity_match_lines = entity_match_context_lines(query_ir, entities);
     let prefer_graph_first = should_prioritize_graph_context_for_query(
@@ -366,7 +342,7 @@ pub(crate) fn assemble_bounded_context_for_query_with_inventory_candidates(
     );
     let prefer_entity_nodes_before_evidence =
         should_prioritize_entity_nodes_before_evidence(query_ir, !entities.is_empty());
-    assemble_bounded_context_from_chunks_with_leading_lines(BoundedContextChunks {
+    assemble_bounded_context_from_chunks(BoundedContextChunks {
         entities,
         relationships,
         chunks: &ordered_chunks,
@@ -437,24 +413,6 @@ pub(super) fn declaration_inventory_context_block(
     (lines.len() > 1).then(|| lines.join("\n"))
 }
 
-fn prepend_bounded_source_slice_sections(
-    baseline_context: &str,
-    leading_lines: &[String],
-    budget_chars: usize,
-) -> String {
-    if leading_lines.is_empty() {
-        return baseline_context.to_string();
-    }
-    let mut output = BoundedContextSections::new(budget_chars);
-    let mut leading_index = 0usize;
-    push_bounded_line_slice(&mut output, leading_lines, &mut leading_index);
-    let baseline_body = baseline_context.strip_prefix("Context\n").unwrap_or(baseline_context);
-    for section in baseline_body.split("\n\n").filter(|section| !section.trim().is_empty()) {
-        output.push(section.to_string());
-    }
-    output.finish()
-}
-
 pub(crate) fn declaration_inventory_document_id(
     query_ir: &QueryIR,
     candidates: &[RuntimeMatchedChunk],
@@ -472,29 +430,4 @@ pub(crate) fn declaration_inventory_document_id(
     // is a focused answer-stage choice, so the first-ranked candidate wins;
     // repeated chunks from a runner-up must not overturn that ranking.
     candidates.first().map(|chunk| chunk.document_id)
-}
-
-pub(crate) fn prepend_focused_declaration_context(
-    query_ir: &QueryIR,
-    question: &str,
-    baseline_context: String,
-    declaration_chunks: &[RuntimeMatchedChunk],
-) -> String {
-    if declaration_chunks.is_empty() {
-        baseline_context
-    } else {
-        let keywords = technical_literal_focus_keywords(question, Some(query_ir));
-        let declaration_context = declaration_chunks
-            .iter()
-            .map(|chunk| bounded_context_document_block(chunk, &keywords))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if let Some(baseline_body) = baseline_context.strip_prefix("Context\n") {
-            format!("Context\n{declaration_context}\n{baseline_body}")
-        } else if baseline_context.is_empty() {
-            format!("Context\n{declaration_context}")
-        } else {
-            format!("{declaration_context}\n{baseline_context}")
-        }
-    }
 }

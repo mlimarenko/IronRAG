@@ -10,6 +10,7 @@ use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Row, Transaction, postgres::
 use uuid::Uuid;
 
 use super::{CURRENT_LIBRARY_PREPARED_REVISIONS_SQL, CURRENT_LIBRARY_READY_CHUNKS_SQL};
+use crate::domains::query_ir::SourceSliceDirection;
 use crate::infra::repositories::{catalog_repository, ingest_repository};
 use crate::infra::{
     knowledge_plane::{
@@ -42,8 +43,15 @@ const CODE_PATTERN_ASSIGNMENT_REGEX: &str =
 const CODE_PATTERN_NUMERIC_MAPPING_REGEX: &str =
     r"(^|[\r\n])\s*-?[0-9]{2,}([.][0-9]{2,})?\s*=\s*[^\r\n]{2,}";
 const CODE_PATTERN_SECTION_REGEX: &str = r"(^|[\r\n])\s*\[[^\]\r\n]{2,80}\]";
-const SOURCE_UNIT_RELEASE_MARKER_REGEX: &str = r"(^|[^0-9.])[0-9]+\.[0-9]+(\.[0-9]+)?([^0-9.]|$)";
-const SOURCE_UNIT_OCCURRED_AT_REGEX: &str = r"occurred_at=([0-9T:+\-]+)";
+// Fractional seconds in the header or a timestamp field are not release numbers.
+const SOURCE_UNIT_RELEASE_MARKER_REGEX: &str =
+    r"(^|[^0-9.])(?<![0-9]{2}:[0-9]{2}:)[0-9]+\.[0-9]+(\.[0-9]+)?([^0-9.]|$)";
+// Match a complete field inside the first record header, never a timestamp in its body.
+const SOURCE_UNIT_OCCURRED_AT_REGEX: &str = concat!(
+    r"^[ \t]*\[(?:[^]\r\n]*?[[:space:]|])?occurred_at=",
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(Z|[+-][0-9]{2}:[0-9]{2})",
+    r"(?:[[:space:]|][^]\r\n]*)?\]",
+);
 
 // (KnowledgeDocumentRow etc.) — safe to simplify to direct column lists
 const DOCUMENT_COLUMNS: &str = "document_id, workspace_id, library_id, external_key, file_name, title, NULL::text AS source_uri, NULL::text AS document_hint, document_state, active_revision_id, readable_revision_id, latest_revision_no, parent_document_id, document_role, created_at, updated_at, deleted_at";
@@ -595,10 +603,16 @@ impl<'r> FromRow<'r, PgRow> for KnowledgeChunkReferenceMetadataRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
             chunk_id: row.try_get("chunk_id")?,
+            workspace_id: row.try_get("workspace_id")?,
+            library_id: row.try_get("library_id")?,
             document_id: row.try_get("document_id")?,
             revision_id: row.try_get("revision_id")?,
             section_path: row.try_get("section_path")?,
             heading_trail: row.try_get("heading_trail")?,
+            document_title: row.try_get("document_title")?,
+            content_source_kind: row.try_get("content_source_kind")?,
+            source_uri: row.try_get("source_uri")?,
+            storage_key: row.try_get("storage_key")?,
         })
     }
 }

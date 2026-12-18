@@ -5,7 +5,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::infra::{
-    knowledge_plane::{EdgeRanking, EvidenceEdgeTargets, GraphStore, LibraryProjectionTargets},
+    knowledge_plane::{
+        EdgeRanking, EvidenceEdgeTargets, GraphStore, LibraryProjectionTargets,
+        RevisionEvidenceScope,
+    },
     knowledge_rows::{
         GraphViewData, GraphViewEdgeWrite, GraphViewNodeWrite, GraphViewWriteError,
         KnowledgeEntityCandidateRow, KnowledgeEntityRow, KnowledgeEvidenceRow,
@@ -176,15 +179,6 @@ impl GraphStore for PgGraphStore {
         library_id: Uuid,
     ) -> anyhow::Result<()> {
         self.upsert_revision_chunk_edge_impl(revision_id, chunk_id, library_id).await
-    }
-
-    async fn insert_revision_chunk_edges(
-        &self,
-        revision_id: Uuid,
-        chunk_ids: &[Uuid],
-        library_id: Uuid,
-    ) -> anyhow::Result<()> {
-        self.insert_revision_chunk_edges_impl(revision_id, chunk_ids, library_id).await
     }
 
     async fn delete_revision_chunk_edges(&self, revision_id: Uuid) -> anyhow::Result<u64> {
@@ -414,9 +408,10 @@ impl GraphStore for PgGraphStore {
 
     async fn list_evidence_by_revision(
         &self,
-        revision_id: Uuid,
+        scope: RevisionEvidenceScope,
+        limit: Option<usize>,
     ) -> anyhow::Result<Vec<KnowledgeEvidenceRow>> {
-        self.list_evidence_by_revision_impl(revision_id).await
+        self.list_evidence_by_revision_impl(scope, limit).await
     }
 
     async fn list_evidence_by_chunk(

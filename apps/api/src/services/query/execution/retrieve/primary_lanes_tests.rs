@@ -353,6 +353,7 @@ pub(super) fn runtime_graph_evidence_row(
         target_kind: "node".to_string(),
         target_id,
         document_id: Some(Uuid::now_v7()),
+        revision_id: Some(Uuid::now_v7()),
         chunk_id: Some(Uuid::now_v7()),
         source_file_name: Some("synthetic-source".to_string()),
         page_ref: None,
@@ -363,11 +364,7 @@ pub(super) fn runtime_graph_evidence_row(
 }
 
 pub(super) fn graph_index_with_nodes(nodes: Vec<RuntimeGraphQueryNodeRow>) -> QueryGraphIndex {
-    let node_positions =
-        nodes.iter().enumerate().map(|(position, node)| (node.id, position)).collect();
-    QueryGraphIndex::new(
-        std::sync::Arc::new(ActiveRuntimeGraphProjection { nodes, edges: Vec::new() }),
-        node_positions,
-        Default::default(),
-    )
+    QueryGraphIndex::from_projection(std::sync::Arc::new(
+        ActiveRuntimeGraphProjection::from_unfiltered_parts(nodes, Vec::new()),
+    ))
 }

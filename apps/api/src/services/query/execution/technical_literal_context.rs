@@ -1,10 +1,9 @@
 use std::collections::HashSet;
+use uuid::Uuid;
 
 use crate::domains::query_ir::{QueryIR, QueryScope};
 
-#[cfg(test)]
-use super::concise_document_subject_label;
-use super::retrieve::focused_excerpt_for;
+use super::chunk_support::focused_window;
 use super::technical_literals::{
     DocumentBalancedChunkSelection, TechnicalLiteralIntent,
     detect_technical_literal_intent_from_query_ir, extract_config_section_literals,
@@ -14,30 +13,28 @@ use super::technical_literals::{
 };
 use super::types::RuntimeMatchedChunk;
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct TechnicalLiteralDocumentGroup {
-    pub(super) document_label: String,
-    pub(super) matched_excerpt: Option<String>,
-    pub(super) urls: Vec<String>,
-    pub(super) url_seen: HashSet<String>,
-    pub(super) prefixes: Vec<String>,
-    pub(super) prefix_seen: HashSet<String>,
-    pub(super) paths: Vec<String>,
-    pub(super) path_seen: HashSet<String>,
-    pub(super) methods: Vec<String>,
-    pub(super) method_seen: HashSet<String>,
-    pub(super) sections: Vec<String>,
-    pub(super) section_seen: HashSet<String>,
-    pub(super) parameters: Vec<String>,
-    pub(super) parameter_seen: HashSet<String>,
+#[derive(Default)]
+struct TechnicalLiteralDocumentGroup {
+    document_id: Uuid,
+    revision_id: Uuid,
+    document_label: String,
+    matched_excerpt: Option<String>,
+    urls: Vec<String>,
+    url_seen: HashSet<String>,
+    prefixes: Vec<String>,
+    prefix_seen: HashSet<String>,
+    paths: Vec<String>,
+    path_seen: HashSet<String>,
+    methods: Vec<String>,
+    method_seen: HashSet<String>,
+    sections: Vec<String>,
+    section_seen: HashSet<String>,
+    parameters: Vec<String>,
+    parameter_seen: HashSet<String>,
 }
 
 impl TechnicalLiteralDocumentGroup {
-    fn new(document_label: String) -> Self {
-        Self { document_label, ..Self::default() }
-    }
-
-    pub(super) fn has_any(&self) -> bool {
+    fn has_any(&self) -> bool {
         self.matched_excerpt.is_some()
             || !self.urls.is_empty()
             || !self.prefixes.is_empty()
@@ -48,7 +45,7 @@ impl TechnicalLiteralDocumentGroup {
     }
 }
 
-pub(super) fn collect_technical_literal_groups(
+fn collect_technical_literal_groups(
     question: &str,
     query_ir: &QueryIR,
     chunks: &[RuntimeMatchedChunk],
@@ -61,9 +58,6 @@ pub(super) fn collect_technical_literal_groups(
 
     let mut groups: Vec<TechnicalLiteralDocumentGroup> = Vec::new();
     let literal_focus_keywords = technical_literal_focus_keywords(question, Some(query_ir));
-    let pagination_requested = false;
-
-    let max_chunks_per_document = technical_literal_group_chunks_per_document(query_ir, intent);
 
     let max_total_chunks = technical_literal_group_total_chunks(query_ir, intent);
     for chunk in select_document_balanced_chunks(DocumentBalancedChunkSelection {
@@ -71,9 +65,9 @@ pub(super) fn collect_technical_literal_groups(
         ir: Some(query_ir),
         chunks,
         keywords: &literal_focus_keywords,
-        pagination_requested,
         max_total_chunks,
-        max_chunks_per_document,
+        max_chunks_per_group: technical_literal_group_chunks_per_revision(query_ir, intent),
+        group_by_revision: true,
     }) {
         collect_technical_literals_from_chunk(&mut groups, chunk, &literal_focus_keywords, intent);
     }
@@ -89,19 +83,22 @@ fn collect_technical_literals_from_chunk(
 ) {
     let group_index = groups
         .iter()
-        .position(|group| group.document_label == chunk.document_label)
+        .position(|group| {
+            group.document_id == chunk.document_id && group.revision_id == chunk.revision_id
+        })
         .unwrap_or_else(|| {
-            groups.push(TechnicalLiteralDocumentGroup::new(chunk.document_label.clone()));
+            groups.push(TechnicalLiteralDocumentGroup {
+                document_id: chunk.document_id,
+                revision_id: chunk.revision_id,
+                document_label: chunk.document_label.clone(),
+                ..Default::default()
+            });
             groups.len() - 1
         });
     let group = &mut groups[group_index];
-    let focused_source_text = focused_excerpt_for(&chunk.source_text, literal_focus_keywords, 900);
-    let literal_source_text = if focused_source_text.trim().is_empty() {
-        chunk.source_text.as_str()
-    } else {
-        focused_source_text.as_str()
-    };
-    populate_matched_literal_excerpt(group, chunk, &focused_source_text);
+    let focused = focused_window(&chunk.source_text, literal_focus_keywords, 900);
+    let literal_source_text = focused.literal_source();
+    populate_matched_literal_excerpt(group, chunk, &focused.display());
     if intent.wants_urls {
         collect_literal_values(
             extract_url_literals,
@@ -180,7 +177,7 @@ fn collect_literal_values(
     for value in extractor(primary_text, limit) {
         push_unique_limited(values, seen, value, limit);
     }
-    if values.len() >= limit {
+    if values.len() >= limit || primary_text == fallback_text {
         return;
     }
     for value in extractor(fallback_text, limit) {
@@ -211,7 +208,7 @@ fn collect_parameter_literals(
     );
 }
 
-fn technical_literal_group_chunks_per_document(
+fn technical_literal_group_chunks_per_revision(
     query_ir: &QueryIR,
     intent: TechnicalLiteralIntent,
 ) -> usize {
@@ -243,15 +240,18 @@ fn technical_literal_group_total_chunks(
     }
 }
 
-pub(super) fn render_exact_technical_literals_section(
-    groups: &[TechnicalLiteralDocumentGroup],
+pub(super) fn build_exact_technical_literals_section(
+    question: &str,
+    query_ir: &QueryIR,
+    chunks: &[RuntimeMatchedChunk],
 ) -> Option<String> {
+    let groups = collect_technical_literal_groups(question, query_ir, chunks);
     if groups.is_empty() {
         return None;
     }
 
     let mut lines = Vec::new();
-    for group in groups.iter().filter(|group| group.has_any()) {
+    for group in &groups {
         lines.push(format!("- Document: `{}`", group.document_label));
         if let Some(excerpt) = &group.matched_excerpt {
             lines.push(format!("  Matched excerpt: {excerpt}"));
@@ -262,10 +262,6 @@ pub(super) fn render_exact_technical_literals_section(
         push_literal_inventory_lines(&mut lines, "HTTP methods", &group.methods);
         push_literal_inventory_lines(&mut lines, "Sections", &group.sections);
         push_literal_inventory_lines(&mut lines, "Parameters", &group.parameters);
-    }
-
-    if lines.is_empty() {
-        return None;
     }
 
     Some(format!("Exact technical literals\n{}", lines.join("\n")))
@@ -280,24 +276,7 @@ fn push_literal_inventory_lines(lines: &mut Vec<String>, label: &str, values: &[
 }
 
 #[cfg(test)]
-pub(super) fn build_exact_technical_literals_section(
-    question: &str,
-    query_ir: &QueryIR,
-    chunks: &[RuntimeMatchedChunk],
-) -> Option<String> {
-    let groups = collect_technical_literal_groups(question, query_ir, chunks);
-    render_exact_technical_literals_section(&groups)
-}
-
-#[cfg(test)]
-pub(super) fn infer_endpoint_subject_label(group: &TechnicalLiteralDocumentGroup) -> String {
-    concise_document_subject_label(&group.document_label)
-}
-
-#[cfg(test)]
 mod tests {
-    use uuid::Uuid;
-
     use super::*;
     use crate::domains::query_ir::{QueryAct, QueryIR, QueryLanguage, QueryScope};
     use crate::services::query::execution::{RuntimeChunkScoreKind, RuntimeMatchedChunk};
@@ -338,6 +317,97 @@ mod tests {
     }
 
     #[test]
+    fn focused_inventory_keeps_the_complete_path_without_a_display_fragment() {
+        let mut ir = test_query_ir();
+        ir.act = QueryAct::RetrieveValue;
+        ir.target_types = vec![crate::domains::query_ir::QueryTargetKind::Endpoint];
+        let status = "Current information about the checkout server";
+        let path = "/checkout/current/information";
+        let source = format!("{status:<880} GET {path}");
+        let mut route = chunk(Uuid::now_v7(), "Routes", 0, &source);
+        route.excerpt = status.into();
+        let groups = collect_technical_literal_groups(
+            "Which endpoint returns current information for the checkout server?",
+            &ir,
+            &[route],
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].paths, [path]);
+        assert_eq!(groups[0].methods, ["GET"]);
+    }
+
+    #[test]
+    fn literal_groups_keep_each_document_revision_and_its_own_excerpt() {
+        let first = chunk(Uuid::now_v7(), "Routes", 0, "GET /one");
+        let mut second = chunk(first.document_id, "Routes", 1, "PUT /two");
+        second.revision_id = first.revision_id;
+        let other_revision = chunk(first.document_id, "Routes", 0, "GET /three");
+        let other = chunk(Uuid::now_v7(), "Routes", 0, "POST /four");
+        let mut ir = test_query_ir();
+        ir.target_types = vec![
+            crate::domains::query_ir::QueryTargetKind::ConfigKey,
+            crate::domains::query_ir::QueryTargetKind::ConfigurationFile,
+        ];
+        let groups = collect_technical_literal_groups(
+            "Which paths are configured?",
+            &ir,
+            &[first, second, other_revision, other],
+        );
+        assert_eq!(groups.len(), 3);
+        for (excerpt, paths) in [
+            ("GET /one", vec!["/one", "/two"]),
+            ("GET /three", vec!["/three"]),
+            ("POST /four", vec!["/four"]),
+        ] {
+            let group = groups
+                .iter()
+                .find(|group| group.matched_excerpt.as_deref() == Some(excerpt))
+                .expect("each source must retain its excerpt");
+            assert_eq!(group.paths, paths);
+        }
+    }
+
+    #[test]
+    fn retrieve_value_multi_document_endpoint_keeps_both_revisions_of_one_document() {
+        let document_id = Uuid::now_v7();
+        let first = chunk(document_id, "Routes", 0, "GET /one");
+        let second = chunk(document_id, "Routes", 0, "PUT /two");
+        let mut ir = test_query_ir();
+        ir.act = QueryAct::RetrieveValue;
+        ir.scope = QueryScope::MultiDocument;
+        ir.target_types = vec![crate::domains::query_ir::QueryTargetKind::Endpoint];
+
+        let section = build_exact_technical_literals_section(
+            "Which endpoints are defined?",
+            &ir,
+            &[first, second],
+        )
+        .expect("technical literal section");
+
+        assert_eq!(section.matches("- Document: `Routes`").count(), 2);
+        assert!(section.contains("`/one`") && section.contains("`/two`"), "{section}");
+    }
+
+    #[test]
+    fn literal_paths_preserve_route_parameters_but_not_comment_markers() {
+        let text = "/// GET /items/{id}\n//! See `/users/:id`\n// Gateway\nGET //";
+        assert_eq!(extract_explicit_path_literals(text, 8), ["/items/{id}", "/users/:id", "//"]);
+        assert!(extract_explicit_path_literals("// config\n/// docs", 2).is_empty());
+        assert_eq!(
+            extract_explicit_path_literals("/// `https://example.org/items/{id}`.", 1),
+            ["/items/{id}"]
+        );
+        assert_eq!(
+            extract_explicit_path_literals("See `/file.` and /ready.", 2),
+            ["/file.", "/ready"]
+        );
+        assert_eq!(
+            extract_http_methods("HEAD /orders\nOPTIONS /users\nCONNECT host:443", 3),
+            ["HEAD", "OPTIONS", "CONNECT"]
+        );
+    }
+
+    #[test]
     fn exact_technical_literals_keep_second_round_parameter_inventory_on_large_result_sets() {
         let target_document_id = Uuid::now_v7();
         let mut chunks = vec![chunk(
@@ -346,6 +416,7 @@ mod tests {
             0,
             "General setup overview without assignment literals.",
         )];
+        let target_revision_id = chunks[0].revision_id;
         for index in 0..9 {
             chunks.push(chunk(
                 Uuid::now_v7(),
@@ -354,12 +425,14 @@ mod tests {
                 "General reference text without configuration assignments.",
             ));
         }
-        chunks.push(chunk(
+        let mut config_chunk = chunk(
             target_document_id,
             "Alpha Connector setup guide",
             1,
             "[Main]\nalphaMerchantId = 10\nsecretKey = value\npollInterval = 30",
-        ));
+        );
+        config_chunk.revision_id = target_revision_id;
+        chunks.push(config_chunk);
         let mut query_ir = test_query_ir();
         query_ir.target_types = vec![
             crate::domains::query_ir::QueryTargetKind::ConfigKey,

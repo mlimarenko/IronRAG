@@ -31,7 +31,7 @@ pub(crate) fn apply_winner_chunks(
         .into_iter()
         .enumerate()
         .map(|(selection_rank, row)| {
-            let source_text = chunk_source_text(&row);
+            let source_text = super::super::chunk_support::chunk_answer_source_text(&row);
             let excerpt = super::retrieve::focused_excerpt_for(
                 &source_text,
                 &[],
@@ -176,15 +176,4 @@ fn log_consolidation(
             "consolidation reshaped retrieval bundle"
         );
     }
-}
-
-fn chunk_source_text(chunk: &crate::infra::knowledge_rows::KnowledgeChunkRow) -> String {
-    use crate::shared::extraction::text_render::repair_technical_layout_noise;
-    if chunk.chunk_kind.as_deref() == Some("table_row") {
-        return repair_technical_layout_noise(&chunk.normalized_text);
-    }
-    if chunk.content_text.trim().is_empty() && !chunk.normalized_text.trim().is_empty() {
-        return repair_technical_layout_noise(&chunk.normalized_text);
-    }
-    repair_technical_layout_noise(&chunk.content_text)
 }

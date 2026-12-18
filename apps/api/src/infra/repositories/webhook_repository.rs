@@ -363,27 +363,84 @@ pub async fn delete_webhook_subscription_in_workspace(
     delete_webhook_subscription_in_scope(postgres, id, Some(workspace_id)).await
 }
 
+/// Retry handoff already locks library -> subscription -> job. A workspace
+/// subscription can gain a delivery in another library before we lock it.
+async fn lock_subscription_queue(
+    postgres: &PgPool,
+    id: Uuid,
+    workspace_id: Option<Uuid>,
+    draining_only: bool,
+) -> Result<Option<(sqlx::Transaction<'static, Postgres>, Vec<Uuid>)>, sqlx::Error> {
+    loop {
+        let mut tx = postgres.begin().await?;
+        let libraries = sqlx::query_scalar::<_, Uuid>(
+            "select l.id from catalog_library l
+             where l.id in (
+                 select j.library_id from webhook_subscription s
+                 join webhook_delivery_attempt d on d.subscription_id=s.id
+                 join ingest_job j on j.id=d.job_id
+                 where s.id=$1 and ($2::uuid is null or s.workspace_id=$2)
+                   and j.job_kind='webhook_delivery'
+             )
+             order by l.id for no key update of l",
+        )
+        .bind(id)
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let locked = sqlx::query_scalar::<_, Uuid>(
+            "select id from webhook_subscription
+             where id=$1 and ($2::uuid is null or workspace_id=$2)
+               and (not $3 or (not active and delete_requested_at is not null))
+             for update",
+        )
+        .bind(id)
+        .bind(workspace_id)
+        .bind(draining_only)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_none() {
+            return Ok(None);
+        }
+        let missing_parent = sqlx::query_scalar::<_, bool>(
+            "select exists (
+                select 1 from webhook_delivery_attempt d join ingest_job j on j.id=d.job_id
+                where d.subscription_id=$1 and j.job_kind='webhook_delivery'
+                  and not (j.library_id=any($2))
+             )",
+        )
+        .bind(id)
+        .bind(&libraries)
+        .fetch_one(&mut *tx)
+        .await?;
+        if missing_parent {
+            tx.rollback().await?;
+            continue;
+        }
+        let jobs = sqlx::query_scalar::<_, Uuid>(
+            "select j.id from ingest_job j
+             join webhook_delivery_attempt d on d.job_id=j.id
+             where d.subscription_id=$1 and j.job_kind='webhook_delivery' and j.library_id=any($2)
+             order by j.library_id, j.id for update of j",
+        )
+        .bind(id)
+        .bind(&libraries)
+        .fetch_all(&mut *tx)
+        .await?;
+        return Ok(Some((tx, jobs)));
+    }
+}
+
 async fn delete_webhook_subscription_in_scope(
     postgres: &PgPool,
     id: Uuid,
     workspace_id: Option<Uuid>,
 ) -> Result<DeleteWebhookSubscriptionOutcome, sqlx::Error> {
-    let mut transaction = postgres.begin().await?;
-    let locked = sqlx::query_scalar::<_, Uuid>(
-        "select id
-         from webhook_subscription
-         where id = $1
-           and ($2::uuid is null or workspace_id = $2)
-         for update",
-    )
-    .bind(id)
-    .bind(workspace_id)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    if locked.is_none() {
-        transaction.commit().await?;
+    let Some((mut transaction, linked_job_ids)) =
+        lock_subscription_queue(postgres, id, workspace_id, false).await?
+    else {
         return Ok(DeleteWebhookSubscriptionOutcome::NotFound);
-    }
+    };
 
     // `active=false` is the durable delete fence. A claim serialized after
     // this transaction may still terminalize queue state, but cannot send.
@@ -398,22 +455,6 @@ async fn delete_webhook_subscription_in_scope(
     .bind(id)
     .bind(workspace_id)
     .execute(&mut *transaction)
-    .await?;
-
-    // Global lock order for deletion and delivery deferral is subscription ->
-    // queue job -> ingest attempt. Preserve it before touching attempts so a
-    // concurrent duplicate-worker deferral cannot form a job/attempt cycle.
-    let linked_job_ids = sqlx::query_scalar::<_, Uuid>(
-        "select job.id
-         from ingest_job job
-         join webhook_delivery_attempt delivery on delivery.job_id = job.id
-         where delivery.subscription_id = $1
-           and job.job_kind = 'webhook_delivery'::ingest_job_kind
-         order by job.id
-         for update of job",
-    )
-    .bind(id)
-    .fetch_all(&mut *transaction)
     .await?;
 
     // Lock current delivery rows after the subscription and queue jobs. A

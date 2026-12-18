@@ -55,7 +55,10 @@ use crate::{
     },
     infra::repositories::query_ir_cache_repository::{get_query_ir_cache, upsert_query_ir_cache},
     integrations::{
-        llm::{ChatResponse, LlmGateway, build_structured_chat_request},
+        llm::{
+            ChatResponse, LlmGateway, build_structured_chat_request,
+            disable_bounded_answer_reasoning,
+        },
         retry::{ProviderCallError, RetryDecision, wait_for_bounded_retry_after},
     },
     interfaces::http::router_support::ApiError,
@@ -327,6 +330,19 @@ impl QueryCompilerService {
 
         let mut seed = binding.chat_request_seed();
         seed.system_prompt = Some(system_prompt);
+        // Use the provider's classification default only for an unconfigured binding.
+        if seed.extra_parameters_json.get("reasoning_effort").is_none()
+            && seed.extra_parameters_json.get("reasoning").is_none()
+            && seed
+                .extra_parameters_json
+                .get(crate::domains::provider_profiles::REASONING_MODE_FIELD)
+                .is_none()
+        {
+            disable_bounded_answer_reasoning(
+                &binding.provider_kind,
+                &mut seed.extra_parameters_json,
+            );
+        }
         let request = build_structured_chat_request(seed, prompt, response_format);
 
         let response = match gateway.generate(request).await {

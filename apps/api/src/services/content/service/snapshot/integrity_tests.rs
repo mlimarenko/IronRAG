@@ -236,7 +236,7 @@ async fn spool_content_revision_blob_archive(
         part.extend_from_slice(&serde_json::to_vec(&row).unwrap());
         part.push(b'\n');
     }
-    let blob_path = format!("blobs/{}", encode_blob_path(blob_storage_key));
+    let blob_path = format!("blobs/{blob_storage_key}");
     let mut counts = empty_content_counts(&manifest);
     counts.insert("content_revision".to_owned(), revision_rows.len() as u64);
     counts.insert("content_document".to_owned(), 1);
@@ -409,83 +409,51 @@ async fn prevalidation_leaves_a_blob_with_no_content_revision_row_unverifiable()
 }
 
 #[test]
-fn blob_expectation_fold_proves_only_an_unambiguous_byte_contract() {
+fn only_unambiguous_revision_checksums_prove_a_blob_digest() {
     let digest = sha256_hex(b"payload");
     let other = sha256_hex(b"other payload");
     let storage_key = storage_key_for(&digest);
     let checksum = format!("sha256:{digest}");
-    let encoded = encode_blob_path(&storage_key);
+    let mut expectations = BlobExpectations::default();
+    expectations.record(&storage_key, "sha256:source");
+    assert_eq!(expectations.proven_digest(&storage_key), None);
+    expectations.record(&storage_key, &checksum);
+    assert_eq!(expectations.proven_digest(&storage_key), Some(digest.as_str()));
+    expectations.record(&storage_key, &format!("sha256:{other}"));
+    expectations.record(&storage_key, &checksum);
+    assert_eq!(expectations.proven_digest(&storage_key), None);
 
-    let mut proven = BTreeMap::new();
-    fold_content_revision_blob_expectations(
-        &mut proven,
-        [(storage_key.as_str(), checksum.as_str())],
-    );
-    assert_eq!(
-        proven.get(&encoded).expect("an entry for the encoded path").proven_digest(),
-        Some(digest.as_str())
-    );
-
-    // A second comparable checksum for the same encoded path withdraws the proof.
-    let mut conflicting = BTreeMap::new();
-    fold_content_revision_blob_expectations(
-        &mut conflicting,
-        [
-            (storage_key.as_str(), checksum.as_str()),
-            (storage_key.as_str(), format!("sha256:{other}").as_str()),
-        ],
-    );
-    assert_eq!(conflicting.get(&encoded).expect("an entry").proven_digest(), None);
-
-    // A non-hex key segment is never a proven contract, and neither is a
-    // checksum that is not a real digest.
-    let mut derived = BTreeMap::new();
-    fold_content_revision_blob_expectations(
-        &mut derived,
-        [("content/workspace/library/not-a-digest-alpha.bin", "sha256:source")],
-    );
-    assert_eq!(
-        derived
-            .get("content/workspace/library/not-a-digest-alpha.bin")
-            .expect("an entry")
-            .proven_digest(),
-        None
-    );
+    let derived = "content/workspace/library/not-a-digest-alpha.bin";
+    expectations.record(derived, &checksum);
+    assert_eq!(expectations.proven_digest(derived), None);
 }
 
 #[test]
-fn blob_expectation_fold_never_proves_a_digest_across_an_encoded_path_collision() {
-    // `encode_blob_path` rewrites every `..` to `__`, so two distinct storage
-    // keys can collapse onto one archive path. Their differing key segments do
-    // not name any digest, so the collision yields no proof at all: the blob
-    // must be counted unverifiable, never proven or refused by the wrong key.
-    let blob_bytes = b"the export service listens on port 8081";
-    let digest = sha256_hex(blob_bytes);
-    let dotted = format!("content/workspace/library/prefix..{digest}-alpha.bin");
-    let underscored = format!("content/workspace/library/prefix__{digest}-alpha.bin");
-    assert_eq!(encode_blob_path(&dotted), encode_blob_path(&underscored));
-    let checksum = format!("sha256:{digest}");
-
-    let mut expectations = BTreeMap::new();
-    fold_content_revision_blob_expectations(
-        &mut expectations,
-        [(dotted.as_str(), checksum.as_str()), (underscored.as_str(), checksum.as_str())],
-    );
-    let encoded = encode_blob_path(&dotted);
-    assert_eq!(
-        expectations.get(&encoded).expect("an entry for the collided path").proven_digest(),
-        None,
-        "a collision must not let either key prove a digest"
-    );
-
+fn dots_in_a_filename_do_not_merge_blob_checksums() {
+    let bytes = b"payload";
+    let digest = sha256_hex(bytes);
+    let dotted = format!("content/workspace/library/{digest}-alpha..txt");
+    let underscored = dotted.replace("..", "__");
+    let mut expectations = BlobExpectations::default();
+    expectations.record(&dotted, &format!("sha256:{digest}"));
+    expectations.record(&underscored, "sha256:source");
     let observed = SnapshotInventory {
-        blobs: vec![snapshot_entry_digest(format!("blobs/{encoded}"), blob_bytes)],
+        blobs: vec![
+            snapshot_entry_digest(format!("blobs/{dotted}"), bytes),
+            snapshot_entry_digest(format!("blobs/{underscored}"), bytes),
+        ],
         ..SnapshotInventory::default()
     };
     let verification = verify_snapshot_blobs(&observed, &expectations).unwrap();
-    assert_eq!(
-        verification,
-        SnapshotBlobVerification { verified: 0, unverifiable: 1 },
-        "the collided blob is counted unverifiable, never mis-verified or aborted"
-    );
+    assert_eq!(verification, SnapshotBlobVerification { verified: 1, unverifiable: 1 });
+    assert_eq!(expectations.proven_digest(&dotted), Some(digest.as_str()));
+    assert_eq!(expectations.proven_digest(&underscored), None);
+}
+
+#[test]
+fn archive_paths_distinguish_parent_components_from_filenames() {
+    assert!(validate_archive_path("content/library/alpha..txt").is_ok());
+    for path in ["", "/content/library/alpha.txt", "content/../alpha.txt", "content/.."] {
+        assert!(validate_archive_path(path).is_err(), "{path:?}");
+    }
 }

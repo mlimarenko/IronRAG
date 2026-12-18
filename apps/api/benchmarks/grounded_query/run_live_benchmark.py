@@ -15,6 +15,8 @@ import stat
 import sys
 import time
 import urllib.parse
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
@@ -33,8 +35,21 @@ from apps.api.benchmarks.lifecycle_state import (  # noqa: E402
     SCHEMA_VERSION as DATA_STATE_SCHEMA_VERSION,
     build_data_state_identity as build_collector_data_state_identity,
     canonical_turn_payload,
+    evidence_sha256,
+    finite_number,
     load_collector_document,
+    require_datetime,
+    require_integer,
+    require_number,
+    require_object,
+    same_json_evidence,
+    stable_json_sha256,
     validate_data_state_identity as validate_collector_data_state_identity,
+    verify_canonical_turn_names,
+    verify_execution_identity,
+    verify_request_turn,
+    verify_runtime_stages,
+    verify_runtime_summary,
 )
 from apps.api.benchmarks.dependency_identity import (  # noqa: E402
     PINNED_ATTESTATION_MODE,
@@ -63,6 +78,7 @@ RANK_METRIC_CUTOFFS = (1, 3, 5, 10)
 RANK_METRIC_SEARCH_LIMIT = max(RANK_METRIC_CUTOFFS)
 RANK_RELEVANCE_FILE_NAME = "rank_relevance.json"
 RANK_TREND_FILE_NAME = "rank_metrics_trend.jsonl"
+BILLING_EXECUTIONS = "/billing/executions/"
 ANSWER_LATENCY_PERCENTILES = (50, 95, 99)
 BENCHMARK_INTEGRITY_SCHEMA_VERSION = 1
 HOST_SNAPSHOT_SCHEMA_VERSION = 2
@@ -205,7 +221,7 @@ def append_failure_if(condition: bool, failures: list[str], failure_code: str) -
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run live grounded QA benchmarks against a IronRAG deployment."
+        description="Run live grounded QA benchmarks against an IronRAG deployment."
     )
     parser.add_argument(
         "--base-url",
@@ -220,7 +236,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--suite",
         action="append",
-        help="Path to one benchmark suite JSON. Can be provided multiple times.",
+        help="Repeat for distinct suite files. Omitting --suite runs the entire Golden registry.",
     )
     parser.add_argument(
         "--workspace-id",
@@ -264,7 +280,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Exit non-zero if any strict-blocking suite fails.",
+        help="Check client identity before measurement and fail on ineligible evidence or a failed blocking suite.",
     )
     parser.add_argument(
         "--skip-upload",
@@ -424,6 +440,28 @@ class BenchmarkCase:
     preceding_turns: list[dict[str, Any]] = field(default_factory=list)
     expected_clarification: bool | None = None
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.search_query, str) or not self.search_query.strip():
+            raise ValueError("empty benchmark search query")
+        validate_turn_expectations(self.turn_expectations(), allow_not_run=True)
+        for key in (
+            "expected_documents_contains", "search_required_all",
+            "expected_entity_reference_labels_contains", "expected_relation_reference_text_contains",
+            "relevant_documents", "relevant_chunks",
+        ):
+            validate_matchers(key, getattr(self, key))
+        for key in (
+            "min_chunk_reference_count", "min_prepared_segment_reference_count",
+            "min_technical_fact_reference_count", "min_entity_reference_count",
+            "min_relation_reference_count",
+        ):
+            count = getattr(self, key)
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise ValueError(f"{key} must be a nonnegative integer")
+
+    def turn_expectations(self) -> dict[str, list[str]]:
+        return {key: getattr(self, field) for key, field in TURN_EXPECTATIONS.items()}
+
 
 def validate_expected_clarification(value: Any) -> bool | None:
     if value is not None and not isinstance(value, bool):
@@ -434,14 +472,6 @@ def validate_expected_clarification(value: Any) -> bool | None:
 def clarification_required_matches(expected: Any, required: bool | None) -> bool:
     expected = validate_expected_clarification(expected)
     return expected is None or required is expected
-
-
-def clarification_expectation_matches(
-    expected: Any, execution_detail: Mapping[str, Any]
-) -> bool:
-    return clarification_required_matches(
-        expected, (execution_detail.get("clarification") or {}).get("required")
-    )
 
 
 TURN_EXPECTATIONS = {
@@ -462,39 +492,33 @@ def preceding_turn_schema_valid(turn: Any) -> bool:
     )
 
 
-def turn_regex_expectations(key: str, values: list[str]) -> None:
-    """Regex expectations must compile and must not match empty text."""
-    if "Regex" not in key:
+def validate_matchers(key: str, values: Any) -> None:
+    if not isinstance(values, list) or any(
+        not isinstance(value, str) or not normalize_match_text(value)
+        for value in values
+    ):
+        raise ValueError(f"{key} must be an array of nonempty strings")
+    if not key.endswith("RegexAny"):
         return
     for pattern in values:
         try:
             compiled = re.compile(pattern, re.IGNORECASE)
-        except re.error as error:
-            raise ValueError("invalid turn regex") from error
+        except (re.error, OverflowError, RecursionError) as error:
+            raise ValueError(f"invalid regex in {key}") from error
         if compiled.search(""):
-            raise ValueError("turn regex matches empty text")
+            raise ValueError(f"regex in {key} matches empty text")
 
 
-def validate_turn_expectations(turn: dict[str, Any]) -> None:
+def validate_turn_expectations(turn: dict[str, Any], *, allow_not_run: bool = False) -> None:
     for key in TURN_EXPECTATIONS:
-        values = turn.get(key, [])
-        if not isinstance(values, list) or any(
-            not isinstance(value, str) or not value.strip() for value in values
-        ):
-            raise ValueError("turn expectations must be arrays of nonempty strings")
-        turn_regex_expectations(key, values)
+        validate_matchers(key, turn.get(key, []))
     if "allowedVerificationStates" in turn and (
         not turn["allowedVerificationStates"]
         or set(turn["allowedVerificationStates"])
-        - {"verified", "partially_supported"}
+        - ({"verified", "partially_supported", "not_run"} if allow_not_run
+           else {"verified", "partially_supported"})
     ):
         raise ValueError("turn verification expectations must be successful states")
-    if not any(
-        turn.get(key)
-        for key in TURN_EXPECTATIONS
-        if key != "allowedVerificationStates"
-    ) and not (turn.get("expectedFacts") or turn.get("mandatoryCaveats")):
-        raise ValueError("preceding turn requires answer expectations")
 
 
 def validate_preceding_turns(
@@ -517,12 +541,23 @@ def validate_preceding_turns(
         if not isinstance(turn.get("question"), str) or not turn["question"].strip():
             raise ValueError("empty turn question")
         validate_turn_expectations(turn)
+        if not any(
+            turn.get(key) for key in TURN_EXPECTATIONS if key != "allowedVerificationStates"
+        ) and not (turn.get("expectedFacts") or turn.get("mandatoryCaveats")):
+            raise ValueError("preceding turn requires answer expectations")
         validate_answer_items(
             turn.get("expectedFacts", []),
             turn.get("mandatoryCaveats", []),
             root=root,
             documents=documents,
         )
+
+
+def turn_expectation_fields(turn: dict[str, Any]) -> dict[str, Any]:
+    return {
+        field: turn.get(key, ["verified"] if key == "allowedVerificationStates" else [])
+        for key, field in TURN_EXPECTATIONS.items()
+    }
 
 
 def preceding_turn_case(case: BenchmarkCase, turn: dict[str, Any]) -> BenchmarkCase:
@@ -547,12 +582,7 @@ def preceding_turn_case(case: BenchmarkCase, turn: dict[str, Any]) -> BenchmarkC
         expected_relation_reference_text_contains=[],
         expected_facts=turn.get("expectedFacts", []),
         mandatory_caveats=turn.get("mandatoryCaveats", []),
-        **{
-            attribute: turn.get(
-                key, ["verified"] if key == "allowedVerificationStates" else []
-            )
-            for key, attribute in TURN_EXPECTATIONS.items()
-        },
+        **turn_expectation_fields(turn),
     ))
 
 
@@ -598,21 +628,9 @@ def answer_item_source_text(
 
 def validate_answer_item_matchers(item: dict[str, Any]) -> None:
     for key in ("requiredAll", "requiredAny", "requiredRegexAny"):
-        matchers = item[key]
-        if not isinstance(matchers, list) or any(
-            not isinstance(value, str) or not normalize_match_text(value)
-            for value in matchers
-        ):
-            raise ValueError("answer item matchers must be nonempty strings")
+        validate_matchers(key, item[key])
     if not any(item[key] for key in ("requiredAll", "requiredAny", "requiredRegexAny")):
         raise ValueError("answer item has no matchers")
-    for pattern in item["requiredRegexAny"]:
-        try:
-            compiled = re.compile(pattern, re.IGNORECASE)
-        except re.error as error:
-            raise ValueError("invalid answer item regex") from error
-        if compiled.search(""):
-            raise ValueError("answer item regex matches empty text")
 
 
 def validate_answer_items(
@@ -704,17 +722,6 @@ def build_completeness_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def stable_json_sha256(payload: Any) -> str:
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def build_data_state_identity(payload: Mapping[str, Any]) -> dict[str, Any]:
     return build_collector_data_state_identity(payload)
 
@@ -725,15 +732,6 @@ def validate_data_state_identity(identity: Mapping[str, Any]) -> list[str]:
 
 def load_data_state_identity(path: Path) -> dict[str, Any]:
     return load_collector_document(path)[1]
-
-
-def _finite_number(value: Any, *, minimum: float = 0.0) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    if not math.isfinite(number) or number < minimum:
-        return None
-    return number
 
 
 def _read_linux_pressure(resource: str) -> dict[str, dict[str, float | int]]:
@@ -854,7 +852,7 @@ def validate_host_eligibility_policy(policy: Mapping[str, Any]) -> list[str]:
         "minAvailableMemoryPercent",
         "maxSwapIoPagesPerSecond",
     ):
-        value = _finite_number(policy.get(key))
+        value = finite_number(policy.get(key), minimum=0.0)
         if (
             value is None
             or (key == "maxLoad1mPerCpu" and value <= 0.0)
@@ -870,7 +868,7 @@ def validate_host_eligibility_policy(policy: Mapping[str, Any]) -> list[str]:
             invalid.append(category)
             continue
         for resource in resources:
-            value = _finite_number(thresholds.get(resource))
+            value = finite_number(thresholds.get(resource), minimum=0.0)
             if value is None or value > 100.0:
                 invalid.append(f"{category}.{resource}")
     return invalid
@@ -906,9 +904,9 @@ def _evaluate_load(
     policy: Mapping[str, Any],
     computed: dict[str, float],
 ) -> list[str]:
-    cpu_count = _finite_number(snapshot.get("cpuCount"), minimum=1.0)
-    load_1m = _finite_number(snapshot.get("load1m"))
-    max_load = _finite_number(policy.get("maxLoad1mPerCpu"))
+    cpu_count = finite_number(snapshot.get("cpuCount"), minimum=1.0)
+    load_1m = finite_number(snapshot.get("load1m"), minimum=0.0)
+    max_load = finite_number(policy.get("maxLoad1mPerCpu"), minimum=0.0)
     if cpu_count is None or load_1m is None or max_load is None:
         return ["load.invalid"]
     computed["load1mPerCpu"] = round(load_1m / cpu_count, 6)
@@ -920,9 +918,9 @@ def _evaluate_memory(
     policy: Mapping[str, Any],
     computed: dict[str, float],
 ) -> list[str]:
-    memory_total = _finite_number(snapshot.get("MemTotalKiB"), minimum=1.0)
-    memory_available = _finite_number(snapshot.get("MemAvailableKiB"))
-    min_memory = _finite_number(policy.get("minAvailableMemoryPercent"))
+    memory_total = finite_number(snapshot.get("MemTotalKiB"), minimum=1.0)
+    memory_available = finite_number(snapshot.get("MemAvailableKiB"), minimum=0.0)
+    min_memory = finite_number(policy.get("minAvailableMemoryPercent"), minimum=0.0)
     if (
         memory_total is None
         or memory_available is None
@@ -964,7 +962,7 @@ def _evaluate_swap_activity(
     end_pswpin = _nonnegative_int(snapshot.get("pswpin"))
     start_pswpout = _nonnegative_int(start_snapshot.get("pswpout"))
     end_pswpout = _nonnegative_int(snapshot.get("pswpout"))
-    max_swap_io = _finite_number(policy.get("maxSwapIoPagesPerSecond"))
+    max_swap_io = finite_number(policy.get("maxSwapIoPagesPerSecond"), minimum=0.0)
     if (
         start_monotonic_ns is None
         or end_monotonic_ns is None
@@ -1008,12 +1006,12 @@ def _evaluate_pressure_metric(
         else None
     )
     avg10 = (
-        _finite_number(pressure_values.get("avg10"))
+        finite_number(pressure_values.get("avg10"), minimum=0.0)
         if isinstance(pressure_values, Mapping)
         else None
     )
     threshold = (
-        _finite_number(thresholds.get(resource))
+        finite_number(thresholds.get(resource), minimum=0.0)
         if isinstance(thresholds, Mapping)
         else None
     )
@@ -1282,7 +1280,7 @@ def validate_environment_identity(identity: Mapping[str, Any]) -> list[str]:
     invalid.extend(
         key
         for key in ("cpuCount", "cpuAffinityCount", "memTotalKiB")
-        if _finite_number(identity.get(key), minimum=1.0) is None
+        if finite_number(identity.get(key), minimum=1.0) is None
     )
     invalid.extend(_validate_identity_fingerprint(identity))
     return sorted(set(invalid))
@@ -1296,17 +1294,22 @@ def valid_sha256(value: Any) -> bool:
     )
 
 
+def session_cookie_path(environment: Mapping[str, str]) -> Path | None:
+    name = environment.get("IRONRAG_SESSION_COOKIE_FILE", "").strip()
+    return Path(name) if name else None
+
+
 def resolve_session_cookie(environment: Mapping[str, str] | None = None) -> str:
     env = os.environ if environment is None else environment
     direct = env.get("IRONRAG_SESSION_COOKIE", "").strip()
-    file_name = env.get("IRONRAG_SESSION_COOKIE_FILE", "").strip()
-    if direct and file_name:
+    path = session_cookie_path(env)
+    if direct and path:
         raise ValueError(
             "set only one of IRONRAG_SESSION_COOKIE or IRONRAG_SESSION_COOKIE_FILE"
         )
-    if file_name:
+    if path:
         try:
-            direct = Path(file_name).read_text(encoding="utf-8").strip()
+            direct = path.read_text(encoding="utf-8").strip()
         except OSError as error:
             raise ValueError(f"cannot read IRONRAG_SESSION_COOKIE_FILE: {error}") from error
     if not direct:
@@ -1360,12 +1363,7 @@ def case_definition_payload(case: BenchmarkCase) -> dict[str, Any]:
         "searchQuery": case.search_query,
         "expectedDocumentsContains": case.expected_documents_contains,
         "searchRequiredAll": case.search_required_all,
-        "answerRequiredAll": case.answer_required_all,
-        "answerRequiredAny": case.answer_required_any,
-        "answerRequiredRegexAny": case.answer_required_regex_any,
-        "answerOpeningRequiredAny": case.answer_opening_required_any,
-        "answerForbiddenAny": case.answer_forbidden_any,
-        "answerForbiddenRegexAny": case.answer_forbidden_regex_any,
+        **case.turn_expectations(),
         "minChunkReferenceCount": case.min_chunk_reference_count,
         "minPreparedSegmentReferenceCount": case.min_prepared_segment_reference_count,
         "minTechnicalFactReferenceCount": case.min_technical_fact_reference_count,
@@ -1377,7 +1375,6 @@ def case_definition_payload(case: BenchmarkCase) -> dict[str, Any]:
         "expectedRelationReferenceTextContains": (
             case.expected_relation_reference_text_contains
         ),
-        "allowedVerificationStates": case.allowed_verification_states,
         # These values include rank_relevance.json overrides resolved by
         # load_suite, so changing an external relevance label changes the
         # definition hash just like changing the suite JSON itself.
@@ -1432,7 +1429,7 @@ def build_suite_integrity(
         "sessionPolicy": "isolated_per_case",
         "caseOrderPolicy": CASE_ORDER_POLICY,
         "suiteId": suite_payload.get("suiteId"),
-        "strictBlocking": bool(suite_payload.get("strictBlocking", True)),
+        "strictBlocking": suite_payload.get("strictBlocking", True),
         "documents": document_references,
         "cases": [case_definition_payload(case) for case in cases],
     }
@@ -1516,7 +1513,7 @@ def _ordinary_sha256(value: Any, label: str) -> str:
     return value
 
 
-def _ordinary_uuid(value: Any, label: str) -> str:
+def canonical_uuid(value: Any, label: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{label} must be a UUID")
     try:
@@ -1662,7 +1659,7 @@ def load_ordinary_target(
         environment=_ordinary_text(payload.get("environment"), "environment"),
         role=_ordinary_text(payload.get("role"), "role"),
         executable_sha256=_ordinary_sha256(payload.get("executableSha256"), "executableSha256"),
-        postgres_deployment_id=_ordinary_uuid(
+        postgres_deployment_id=canonical_uuid(
             postgres.get("deploymentId"), "postgres.deploymentId"
         ),
         postgres_instance_fingerprint_sha256=_ordinary_sha256(
@@ -1683,12 +1680,12 @@ def validate_ordinary_witness(witness: Any, target: OrdinaryTarget) -> dict[str,
     if not isinstance(redis, dict) or set(redis) != ORDINARY_REDIS_KEYS:
         raise OrdinaryAttestationError("benchmark witness redis schema is unsupported")
     try:
-        _ordinary_uuid(witness.get("startupId"), "startupId")
+        canonical_uuid(witness.get("startupId"), "startupId")
         _ordinary_sha256(witness.get("identitySha256"), "identitySha256")
         _ordinary_sha256(witness.get("binarySha256"), "binarySha256")
         _ordinary_sha256(witness.get("resolvedConfigSha256"), "resolvedConfigSha256")
         _ordinary_sha256(witness.get("runtimeResourcesSha256"), "runtimeResourcesSha256")
-        _ordinary_uuid(postgres.get("deploymentId"), "postgres.deploymentId")
+        canonical_uuid(postgres.get("deploymentId"), "postgres.deploymentId")
         _ordinary_sha256(
             postgres.get("instanceFingerprintSha256"),
             "postgres.instanceFingerprintSha256",
@@ -1905,28 +1902,24 @@ class BenchmarkClient:
         http.cookies.set("ironrag_ui_session", self.session_cookie, path="/")
         return http
 
-    def _refresh_session(self) -> None:
-        self.http = self._new_session()
-
     def get_json(self, path: str, **kwargs: Any) -> Any:
         if self.ordinary_mode:
             if kwargs:
                 raise OrdinaryAttestationError("ordinary GET does not accept transport overrides")
             return self._ordinary_json("GET", path)
         kwargs.setdefault("allow_redirects", False)
-        last_error: requests.ConnectionError | None = None
-        for attempt in range(3):
+        attempts = 1 if path.startswith(BILLING_EXECUTIONS) else 3
+        for attempt in range(1, attempts + 1):
             try:
                 response = self.http.get(f"{self.base_url}{path}", timeout=120, **kwargs)
-                self._require_2xx(response)
-                return response.json()
-            except requests.ConnectionError as error:
-                last_error = error
-                self._refresh_session()
-                if attempt < 2:
-                    time.sleep(0.5 * (attempt + 1))
-        assert last_error is not None
-        raise last_error
+                break
+            except requests.ConnectionError:
+                if attempt == attempts:
+                    raise
+                self.http = self._new_session()
+                time.sleep(0.5 * attempt)
+        self._require_2xx(response)
+        return response.json()
 
     def get_bytes(self, path: str) -> bytes:
         if self.ordinary_mode:
@@ -1998,6 +1991,8 @@ def suite_case_rank_relevance(
 
 def load_suite(path: Path) -> tuple[list[Path], list[BenchmarkCase], dict[str, Any]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("strictBlocking", True), bool):
+        raise ValueError("benchmark suite must be an object with a boolean strictBlocking flag")
     suite_id = payload.get("suiteId")
     rank_relevance = load_rank_relevance(path)
     documents = []
@@ -2020,6 +2015,9 @@ def load_suite(path: Path) -> tuple[list[Path], list[BenchmarkCase], dict[str, A
         expected_clarification = validate_expected_clarification(
             item.get("expectedClarification")
         )
+        validate_turn_expectations(
+            item, allow_not_run=not payload.get("strictBlocking", True)
+        )
         validate_preceding_turns(
             item.get("precedingTurns", []), root=path.parent, documents=documents,
             final_id=item["id"],
@@ -2039,10 +2037,6 @@ def load_suite(path: Path) -> tuple[list[Path], list[BenchmarkCase], dict[str, A
                 search_query=item.get("searchQuery", item["question"]),
                 expected_documents_contains=item.get("expectedDocumentsContains", []),
                 search_required_all=item.get("searchRequiredAll", []),
-                answer_required_all=item.get("answerRequiredAll", []),
-                answer_required_any=item.get("answerRequiredAny", []),
-                answer_opening_required_any=item.get("answerOpeningRequiredAny", []),
-                answer_forbidden_any=item.get("answerForbiddenAny", []),
                 min_chunk_reference_count=item.get("minChunkReferenceCount", 0),
                 min_prepared_segment_reference_count=item.get(
                     "minPreparedSegmentReferenceCount", 0
@@ -2056,7 +2050,6 @@ def load_suite(path: Path) -> tuple[list[Path], list[BenchmarkCase], dict[str, A
                 expected_relation_reference_text_contains=item.get(
                     "expectedRelationReferenceTextContains", []
                 ),
-                allowed_verification_states=item.get("allowedVerificationStates", ["verified"]),
                 relevant_documents=item.get(
                     "relevantDocuments",
                     relevance.get(
@@ -2068,11 +2061,10 @@ def load_suite(path: Path) -> tuple[list[Path], list[BenchmarkCase], dict[str, A
                     "relevantChunks",
                     relevance.get("relevantChunks", []),
                 ),
-                answer_forbidden_regex_any=item.get("answerForbiddenRegexAny", []),
-                answer_required_regex_any=item.get("answerRequiredRegexAny", []),
                 expected_facts=item.get("expectedFacts", []),
                 mandatory_caveats=item.get("mandatoryCaveats", []),
                 expected_clarification=expected_clarification,
+                **turn_expectation_fields(item),
             )
         )
     return documents, cases, payload
@@ -2086,14 +2078,42 @@ def default_suite_paths() -> list[Path]:
     return suites
 
 
-def create_library(client: BenchmarkClient, workspace_id: str, library_name: str) -> dict[str, Any]:
-    return client.post_json(
-        f"/catalog/workspaces/{workspace_id}/libraries",
-        {
-            "displayName": library_name,
-            "description": "Neutral benchmark corpus for grounded QA evaluation",
-        },
-    )
+def load_selected_suites(
+    paths: Sequence[Path], *, upload_only: bool
+) -> list[tuple[Path, list[Path], list[BenchmarkCase], dict[str, Any]]]:
+    suites = []
+    seen: set[str] = set()
+    for path in paths:
+        documents, cases, payload = load_suite(path)
+        suite_id = payload.get("suiteId")
+        if not isinstance(suite_id, str) or not suite_id.strip():
+            raise ValueError(f"missing benchmark suite id: {path}")
+        if suite_id in seen:
+            raise ValueError(f"duplicate benchmark suite id: {suite_id}")
+        if not cases and not upload_only:
+            raise ValueError(f"no cases selected in suite: {suite_id}")
+        seen.add(suite_id)
+        suites.append((path, documents, cases, payload))
+    return suites
+
+
+def resolve_upload_library(client: BenchmarkClient, args: argparse.Namespace) -> dict[str, Any]:
+    if args.library_id:
+        library = client.get_json(f"/catalog/libraries/{args.library_id}")
+    else:
+        library = client.post_json(
+            f"/catalog/workspaces/{args.workspace_id}/libraries",
+            {
+                "displayName": args.library_name or f"Grounded Benchmark {datetime.now():%H%M%S}",
+                "description": "Neutral benchmark corpus for grounded QA evaluation",
+            },
+        )
+    if not isinstance(library, dict) or library.get("workspaceId") != args.workspace_id:
+        raise ValueError("benchmark upload library does not match the workspace")
+    library_id = canonical_uuid(library.get("id"), "library.id")
+    if args.library_id and args.library_id != library_id:
+        raise ValueError("benchmark upload library does not match --library-id")
+    return library
 
 
 def upload_documents(
@@ -2118,13 +2138,16 @@ def snapshot_library_state(
     library_id: str,
     started_monotonic: float,
 ) -> dict[str, Any]:
-    snapshot = client.get_json(f"/ops/libraries/{library_id}")
-    state = snapshot["state"]
+    snapshot = require_object(client.get_json(f"/ops/libraries/{library_id}"), "library state")
+    state = require_object(snapshot.get("state"), "state")
+    if state.get("libraryId") != library_id:
+        raise ValueError("benchmark state belongs to another library")
     return {
         "elapsedSeconds": round(time.monotonic() - started_monotonic, 3),
-        "queueDepth": state["queueDepth"],
-        "runningAttempts": state["runningAttempts"],
-        "readableDocumentCount": state["readableDocumentCount"],
+        **{
+            key: require_integer(state.get(key), key, minimum=0)
+            for key in ("queueDepth", "runningAttempts", "readableDocumentCount")
+        },
         "degradedState": state["degradedState"],
         "knowledgeGenerationState": state["knowledgeGenerationState"],
         "latestKnowledgeGenerationId": state["latestKnowledgeGenerationId"],
@@ -2132,7 +2155,10 @@ def snapshot_library_state(
 
 
 def fetch_library_summary(client: BenchmarkClient, library_id: str) -> dict[str, Any]:
-    return client.get_json(f"/knowledge/libraries/{library_id}/summary")
+    summary = client.get_json(f"/knowledge/libraries/{library_id}/summary")
+    if not isinstance(summary, dict) or summary.get("libraryId") != library_id:
+        raise ValueError("benchmark summary belongs to another library")
+    return summary
 
 
 GRAPH_FRAME_SECTIONS = {
@@ -2323,13 +2349,14 @@ def wait_for_library_state(
         time.sleep(poll_interval_seconds)
 
 
-def create_query_session(client: BenchmarkClient, library_id: str) -> dict[str, Any]:
-    return client.post_json(
+def create_query_session(client: BenchmarkClient, library_id: str) -> str:
+    session = client.post_json(
         f"/query/libraries/{library_id}/sessions",
         {
             "title": f"Benchmark {utc_now_iso()}",
         },
     )
+    return canonical_uuid(require_object(session, "session").get("id"), "session.id")
 
 
 def stable_key(value: str | None) -> str:
@@ -2358,95 +2385,305 @@ def primary_document_stable_key(document: dict[str, Any]) -> str | None:
     return keys[0] if keys else None
 
 
+@dataclass(frozen=True)
+class VerifiedCorpusDocument:
+    document_id: str
+    revision_id: str
+    file_name: str
+
+
+class VerifiedCatalog:
+    def __init__(
+        self,
+        documents: Sequence[VerifiedCorpusDocument],
+        *,
+        ambiguous_name_keys: Sequence[str] = (),
+    ) -> None:
+        self.by_id = {document.document_id: document for document in documents}
+        self.by_revision = {document.revision_id: document for document in documents}
+        name_counts = Counter(stable_key(document.file_name) for document in documents)
+        self.ambiguous_name_keys = frozenset(ambiguous_name_keys).union(
+            key for key, count in name_counts.items() if count > 1
+        )
+
+
+@dataclass(frozen=True)
+class VerifiedCorpus:
+    document_bytes: dict[Path, bytes]
+    catalog: VerifiedCatalog
+
+
+def validate_full_document_names(names: Iterable[str]) -> None:
+    seen: set[str] = set()
+    for name in names:
+        key = normalize_match_text(Path(name).name)
+        if key in seen:
+            raise ValueError(f"benchmark normalized filename is ambiguous: {name}")
+        seen.add(key)
+
+
 def _expected_documents_by_name(document_paths: list[Path]) -> dict[str, Path]:
     expected_by_name: dict[str, Path] = {}
     for path in document_paths:
         if path.name in expected_by_name:
-            raise RuntimeError(f"benchmark fixture filename is ambiguous: {path.name}")
+            raise ValueError(f"benchmark fixture filename is ambiguous: {path.name}")
         expected_by_name[path.name] = path
+    validate_full_document_names(expected_by_name)
     return expected_by_name
 
 
-def _primary_documents_by_name(
-    knowledge_documents: list[dict[str, Any]],
-) -> dict[str, dict[str, Any]]:
-    actual_by_name: dict[str, dict[str, Any]] = {}
-    for document in knowledge_documents:
-        if document.get("documentState") != "active" or document.get("status") != "ready":
-            continue
-        file_name = document.get("fileName")
-        if not isinstance(file_name, str) or not file_name:
-            raise RuntimeError("readable benchmark document is missing file_name")
-        if file_name in actual_by_name:
-            raise RuntimeError(f"benchmark library has duplicate primary source: {file_name}")
-        actual_by_name[file_name] = document
-    return actual_by_name
+def _corpus_rows(
+    client: BenchmarkClient, library_id: str, expected_count: int
+) -> Iterator[Mapping[str, Any]]:
+    limit = 100
+    base = f"/content/libraries/{library_id}/documents?limit={limit}"
+    path = base
+    snapshot = None
+    cursors: set[str] = set()
+    remaining = expected_count
+    while True:
+        page = require_object(client.get_json(path), "document list")
+        if page.get("scopePending") is not False:
+            raise ValueError("benchmark document list is not ready")
+        if require_integer(page.get("totalCount"), "totalCount") != expected_count:
+            raise ValueError(f"benchmark document count differs from {expected_count}")
+        if snapshot is None:
+            snapshot = page.get("snapshotAt")
+            require_datetime(snapshot, "document list snapshotAt")
+        elif page.get("snapshotAt") != snapshot:
+            raise ValueError("benchmark document list snapshotAt changed")
 
-
-def _ensure_matching_document_inventory(
-    expected_by_name: Mapping[str, Path],
-    actual_by_name: Mapping[str, dict[str, Any]],
-) -> None:
-    expected_names = set(expected_by_name)
-    actual_names = set(actual_by_name)
-    if actual_names == expected_names:
-        return
-    missing = sorted(expected_names - actual_names)
-    unexpected = sorted(actual_names - expected_names)
-    raise RuntimeError(
-        "benchmark library corpus inventory mismatch: "
-        f"missing={missing}, unexpected={unexpected}"
-    )
-
-
-def _verify_document_bytes(
-    client: BenchmarkClient,
-    file_name: str,
-    path: Path,
-    document: Mapping[str, Any],
-) -> bytes:
-    document_id = document.get("id")
-    if not isinstance(document_id, str) or not document_id:
-        raise RuntimeError(f"benchmark document {file_name} is missing document_id")
-    server_bytes = client.get_bytes(f"/content/documents/{document_id}/source")
-    if server_bytes != path.read_bytes():
-        raise RuntimeError(f"benchmark source bytes differ from fixture: {file_name}")
-    return server_bytes
+        items = page.get("items")
+        if not isinstance(items, list) or len(items) > min(remaining, limit):
+            raise ValueError("invalid benchmark document page")
+        remaining -= len(items)
+        if "nextCursor" not in page:
+            if remaining:
+                raise ValueError("incomplete benchmark document list")
+        else:
+            cursor = page["nextCursor"]
+            if (
+                not items or not remaining or not isinstance(cursor, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]+", cursor) or cursor in cursors
+            ):
+                raise ValueError("invalid or repeated benchmark document cursor")
+            cursors.add(cursor)
+            path = f"{base}&cursor={cursor}"
+        for item in items:
+            yield require_object(item, "document list item")
+        if not remaining:
+            return
 
 
 def verify_server_corpus_bytes(
     client: BenchmarkClient,
+    expected_by_name: Mapping[str, Path],
+    *,
+    workspace_id: str,
     library_id: str,
-    document_paths: list[Path],
-) -> dict[Path, bytes]:
+) -> VerifiedCorpus:
     """Prove that a benchmark library contains exactly the expected primary sources."""
-    expected_by_name = _expected_documents_by_name(document_paths)
-    knowledge_documents: list[dict[str, Any]] = []
-    cursor: str | None = None
-    while True:
-        path = f"/content/libraries/{library_id}/documents?limit=100"
-        if cursor:
-            path = f"{path}&cursor={cursor}"
-        content_listing = client.get_json(path)
-        knowledge_documents.extend(content_listing.get("items", []))
-        cursor = content_listing.get("nextCursor")
-        if not cursor:
-            break
-    actual_by_name = _primary_documents_by_name(knowledge_documents)
-    _ensure_matching_document_inventory(expected_by_name, actual_by_name)
-    return {
-        path: _verify_document_bytes(client, file_name, path, actual_by_name[file_name])
-        for file_name, path in expected_by_name.items()
-    }
+    validate_full_document_names(expected_by_name)
+    ids_by_name: dict[str, tuple[str, str]] = {}
+    seen_ids: set[str] = set()
+    revisions: set[str] = set()
+    for row in _corpus_rows(client, library_id, len(expected_by_name)):
+        if row.get("workspaceId") != workspace_id or row.get("libraryId") != library_id:
+            raise ValueError("benchmark document belongs to a different workspace or library")
+        if row.get("documentState") != "active" or row.get("status") != "ready":
+            raise ValueError("benchmark library contains an inactive or unready document")
+        name = row.get("fileName")
+        if not isinstance(name, str) or name not in expected_by_name or name in ids_by_name:
+            raise ValueError("unexpected or duplicate benchmark filename")
+        document_id = canonical_uuid(row.get("id"), "document.id")
+        revision = canonical_uuid(row.get("readableRevisionId"), "readableRevisionId")
+        if document_id in seen_ids or revision in revisions:
+            raise ValueError("duplicate benchmark document or revision")
+        ids_by_name[name] = document_id, revision
+        seen_ids.add(document_id)
+        revisions.add(revision)
+
+    verified = {}
+    catalog = []
+    for name, path in expected_by_name.items():
+        document_id, revision = ids_by_name[name]
+        data = client.get_bytes(f"/content/documents/{document_id}/source?revisionId={revision}")
+        if data != path.read_bytes():
+            raise RuntimeError(f"benchmark source bytes differ from fixture: {name}")
+        verified[path] = data
+        catalog.append(VerifiedCorpusDocument(document_id, revision, name))
+    return VerifiedCorpus(document_bytes=verified, catalog=VerifiedCatalog(catalog))
 
 
-def normalize_relevant_keys(values: list[str]) -> set[str]:
-    keys = set()
+def compact_verified_catalog(
+    catalog: VerifiedCatalog | None,
+    references: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]] | None:
+    if catalog is None:
+        return None
+    validate_full_document_names(document.file_name for document in catalog.by_id.values())
+    referenced = dict.fromkeys(reference.get("documentId") for reference in references)
+    return [
+        {
+            "documentId": document.document_id,
+            "revisionId": document.revision_id,
+            "fileName": document.file_name,
+            "ambiguousFileName": stable_key(document.file_name) in catalog.ambiguous_name_keys,
+        }
+        for identity in referenced
+        if (document := catalog.by_id.get(identity)) is not None
+    ]
+
+
+def parse_verified_catalog(
+    record: Any,
+    references: Sequence[Mapping[str, Any]],
+) -> VerifiedCatalog | None:
+    if record is None:
+        return None
+    catalog = parse_catalog_documents(record)
+    if compact_verified_catalog(catalog, references) != record:
+        raise ValueError("rawEvaluationEvidence verified chunk identity differs from the canonical projection")
+    return catalog
+
+
+def parse_catalog_documents(record: Any) -> VerifiedCatalog:
+    if not isinstance(record, list):
+        raise ValueError("verified chunk identities are malformed")
+    documents = []
+    ambiguous_keys = []
+    seen_documents, seen_revisions, seen_names = set(), set(), set()
+    label = "verified chunk identity"
+    for item in record:
+        if not isinstance(item, dict) or set(item) != {
+            "documentId", "revisionId", "fileName", "ambiguousFileName",
+        }:
+            raise ValueError(f"{label} is malformed")
+        document_id = canonical_uuid(item["documentId"], label)
+        revision_id = canonical_uuid(item["revisionId"], label)
+        file_name = _ordinary_text(item["fileName"], label)
+        if not isinstance(item["ambiguousFileName"], bool):
+            raise ValueError(f"{label} is malformed")
+        if document_id in seen_documents or revision_id in seen_revisions or file_name in seen_names:
+            raise ValueError(f"{label} is ambiguous")
+        seen_documents.add(document_id)
+        seen_revisions.add(revision_id)
+        seen_names.add(file_name)
+        if item["ambiguousFileName"]:
+            ambiguous_keys.append(stable_key(file_name))
+        documents.append(VerifiedCorpusDocument(document_id, revision_id, file_name))
+    catalog = VerifiedCatalog(documents, ambiguous_name_keys=ambiguous_keys)
+    validate_full_document_names(document.file_name for document in documents)
+    if any(
+        not item["ambiguousFileName"] and stable_key(item["fileName"]) in catalog.ambiguous_name_keys
+        for item in record
+    ):
+        raise ValueError(f"{label} has inconsistent name ambiguity")
+    return catalog
+
+
+def relevant_document_matchers(values: Sequence[str]) -> tuple[set[str], set[str]]:
+    identities: set[str] = set()
+    keys: set[str] = set()
     for value in values:
-        key = stable_key(value)
-        if key:
-            keys.add(key)
-    return keys
+        normalized = normalize_match_text(value)
+        if not normalized:
+            continue
+        try:
+            identities.add(str(UUID(normalized)))
+        except ValueError:
+            key = normalize_match_text(Path(value).name)
+            if key:
+                keys.add(key)
+    return identities, keys
+
+
+def document_matches(
+    identity: str | None,
+    file_name: str | None,
+    matchers: tuple[set[str], set[str]],
+    ambiguous_keys: set[str] | frozenset[str],
+    ambiguous_names: set[str] | frozenset[str],
+) -> bool:
+    identities, names = matchers
+    if identity in identities:
+        return True
+    if not file_name:
+        return False
+    name = normalize_match_text(Path(file_name).name)
+    stem = stable_key(file_name)
+    return (name in names and name not in ambiguous_names and bool(Path(name).suffix)) or (
+        stem in names and not Path(stem).suffix and stem not in ambiguous_keys
+    )
+
+
+def search_document_identities(
+    summaries: Sequence[Mapping[str, Any]], catalog: VerifiedCatalog | None,
+) -> tuple[list[tuple[str | None, str | None]], set[str], set[str]]:
+    ambiguous = set(catalog.ambiguous_name_keys) if catalog else set()
+    documents = []
+    for hit in summaries:
+        identity = hit["documentId"]
+        verified = catalog.by_id.get(identity) if catalog else None
+        name = verified.file_name if verified else hit.get("fileName") or hit.get("title")
+        documents.append((identity, name))
+    owners_by_stem: dict[str, set[str]] = {}
+    owners_by_name: dict[str, set[str]] = {}
+    catalog_documents = (
+        [(document.document_id, document.file_name) for document in catalog.by_id.values()]
+        if catalog else []
+    )
+    for identity, name in [*catalog_documents, *documents]:
+        if name:
+            owners_by_stem.setdefault(stable_key(name), set()).add(identity)
+            owners_by_name.setdefault(normalize_match_text(Path(name).name), set()).add(identity)
+    ambiguous.update(key for key, owners in owners_by_stem.items() if len(owners) > 1)
+    ambiguous_names = {key for key, owners in owners_by_name.items() if len(owners) > 1}
+    return documents, ambiguous, ambiguous_names
+
+
+def register_chunk_owner(
+    owners: dict[str, tuple[str | None, str | None]],
+    chunk_id: str,
+    document_id: str | None,
+    revision_id: str | None,
+) -> None:
+    owner = (document_id, revision_id)
+    if owners.setdefault(chunk_id, owner) != owner:
+        raise ValueError("conflicting document revisions for the same chunk")
+
+
+def count_relevant_chunk_references(
+    references: Sequence[Mapping[str, Any]],
+    relevant_documents: Sequence[str],
+    *,
+    search_summaries: Sequence[Mapping[str, Any]] = (),
+    verified_catalog: VerifiedCatalog | None = None,
+) -> int:
+    """Attribute chunks to named documents, without claiming semantic support."""
+    search_documents, ambiguous, ambiguous_names = search_document_identities(search_summaries, verified_catalog)
+    names_by_id = dict(search_documents)
+    matchers = relevant_document_matchers(relevant_documents)
+    # Check ownership before filtering: a stale duplicate must not disappear
+    # behind a valid reference to the same chunk.
+    owners: dict[str, tuple[str | None, str | None]] = {}
+    for reference in references:
+        register_chunk_owner(
+            owners, canonical_uuid(reference.get("chunkId"), "chunk reference"),
+            reference.get("documentId"), reference.get("revisionId"),
+        )
+    count = 0
+    for identity, revision in owners.values():
+        if verified_catalog is not None:
+            document = verified_catalog.by_id.get(identity)
+            if document is None or revision != document.revision_id:
+                continue
+            name = document.file_name
+        else:
+            name = names_by_id.get(identity)
+        if not relevant_documents or document_matches(identity, name, matchers, ambiguous, ambiguous_names):
+            count += 1
+    return count
 
 
 def compute_rank_metrics(
@@ -2458,18 +2695,27 @@ def compute_rank_metrics(
     if not relevant:
         return None
     ranked = [item for item in ranked_ids if item]
+    return compute_match_rank_metrics([item in relevant for item in ranked], len(relevant), cutoffs)
+
+
+def compute_match_rank_metrics(
+    matches: Sequence[bool], relevant_count: int,
+    cutoffs: tuple[int, ...] = RANK_METRIC_CUTOFFS,
+) -> dict[str, Any] | None:
+    if not relevant_count:
+        return None
     first_rank = next(
-        (index + 1 for index, item in enumerate(ranked) if item in relevant),
+        (index + 1 for index, matched in enumerate(matches) if matched),
         None,
     )
     metrics: dict[str, Any] = {
-        "rankedCount": len(ranked),
-        "relevantCount": len(relevant),
+        "rankedCount": len(matches),
+        "relevantCount": relevant_count,
         "firstRelevantRank": first_rank,
         "mrr": round(1.0 / first_rank, 6) if first_rank else 0.0,
     }
     for cutoff in cutoffs:
-        metrics[f"hit@{cutoff}"] = any(item in relevant for item in ranked[:cutoff])
+        metrics[f"hit@{cutoff}"] = any(matches[:cutoff])
     return metrics
 
 
@@ -2479,25 +2725,12 @@ def compute_marker_rank_metrics(
     cutoffs: tuple[int, ...] = RANK_METRIC_CUTOFFS,
 ) -> dict[str, Any] | None:
     markers = [normalize_match_text(marker) for marker in relevant_markers if marker.strip()]
-    if not markers:
-        return None
-    first_rank = None
     normalized_ranked = [normalize_match_text(item) for item in ranked_texts]
-    for index, text in enumerate(normalized_ranked):
-        if any(marker in text for marker in markers):
-            first_rank = index + 1
-            break
-    metrics: dict[str, Any] = {
-        "rankedCount": len(normalized_ranked),
-        "relevantCount": len(markers),
-        "firstRelevantRank": first_rank,
-        "mrr": round(1.0 / first_rank, 6) if first_rank else 0.0,
-    }
-    for cutoff in cutoffs:
-        metrics[f"hit@{cutoff}"] = any(
-            any(marker in text for marker in markers) for text in normalized_ranked[:cutoff]
-        )
-    return metrics
+    return compute_match_rank_metrics(
+        [any(marker in text for marker in markers) for text in normalized_ranked],
+        len(markers),
+        cutoffs,
+    )
 
 
 def canonical_hit_document(hit: dict[str, Any]) -> tuple[str, str | None, str]:
@@ -2572,7 +2805,7 @@ def summarized_chunk_hits(
             {
                 "chunkId": chunk_id,
                 "documentId": document_id,
-                "score": chunk.get("score") or chunk.get("lexicalScore"),
+                "score": require_number(chunk.get("score"), "chunkHits.score"),
                 "contentPreview": content[:600],
             }
         )
@@ -2587,7 +2820,7 @@ def summarized_vector_chunk_hits(
         {
             "chunkId": canonical_vector_chunk_id(chunk),
             "documentId": document_id,
-            "score": chunk.get("score"),
+            "score": require_number(chunk.get("score"), "vectorChunkHits.score"),
         }
         for chunk in hit_list(
             hit, "vectorChunkHits", "search hit requires canonical vectorChunkHits"
@@ -2597,10 +2830,9 @@ def summarized_vector_chunk_hits(
 
 def summarize_search_hits(
     search_payload: dict[str, Any],
-) -> tuple[list[dict[str, Any]], str, list[str], list[str]]:
+) -> tuple[list[dict[str, Any]], str, list[str]]:
     summaries: list[dict[str, Any]] = []
     chunk_texts: list[str] = []
-    ranked_document_keys: list[str] = []
 
     document_hits = search_payload.get("documentHits")
     if not isinstance(document_hits, list):
@@ -2608,8 +2840,6 @@ def summarize_search_hits(
     for hit in document_hits:
         document_id, file_name, external_key = canonical_hit_document(hit)
         document_key = primary_document_stable_key(hit["document"])
-        if document_key:
-            ranked_document_keys.append(document_key)
         chunk_summaries, texts = summarized_chunk_hits(hit, document_id)
         chunk_texts.extend(texts)
         summaries.append(
@@ -2618,13 +2848,13 @@ def summarize_search_hits(
                 "fileName": file_name,
                 "title": file_name or external_key,
                 "stableKey": document_key,
-                "score": hit.get("score"),
+                "score": require_number(hit.get("score"), "documentHits.score"),
                 "chunkHits": chunk_summaries,
                 "vectorChunkHits": summarized_vector_chunk_hits(hit, document_id),
             }
         )
 
-    return summaries, "\n".join(chunk_texts), ranked_document_keys, list(chunk_texts)
+    return summaries, "\n".join(chunk_texts), list(chunk_texts)
 
 
 def case_metadata(case: BenchmarkCase) -> dict[str, Any]:
@@ -2661,20 +2891,49 @@ def cost_decimal(value: Any) -> Decimal:
     return amount
 
 
-def validate_cost_ownership(payload: dict[str, Any], execution_id: str) -> None:
+TOOL_BILLING_KINDS = {
+    "search_documents": "knowledge_search",
+    "read_document": "mcp_document_read",
+}
+
+
+def validate_cost_ownership(
+    payload: dict[str, Any], execution_id: str, execution_kind: str = "query_execution"
+) -> None:
     if (
-        payload.get("owningExecutionKind") != "query_execution"
+        payload.get("owningExecutionKind") != execution_kind
         or payload.get("owningExecutionId") != execution_id
     ):
         raise ValueError("cost evidence belongs to another execution")
 
 
-def validate_execution_cost(payload: Any, execution_id: str) -> dict[str, Any]:
+def validate_cost_scope(
+    payload: dict[str, Any],
+    execution: dict[str, Any] | None,
+    execution_kind: str = "query_execution",
+) -> None:
+    """Historical query receipts predate both scope fields. Tool receipts never do."""
+    scope = ("workspaceId", "libraryId")
+    if execution_kind != "query_execution" or any(key in payload for key in scope):
+        for key in scope:
+            identity = cost_execution_id(payload.get(key))
+            if execution is not None and identity != execution[key]:
+                raise ValueError("cost evidence belongs to another scope")
+
+
+def validate_execution_cost(
+    payload: Any,
+    execution_id: str,
+    *,
+    execution_kind: str = "query_execution",
+    execution: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if not isinstance(execution_id, str) or not execution_id:
         raise ValueError("cost evidence requires an execution identity")
     if not isinstance(payload, dict):
         raise TypeError("cost evidence must be an object")
-    validate_cost_ownership(payload, execution_id)
+    validate_cost_ownership(payload, execution_id, execution_kind)
+    validate_cost_scope(payload, execution, execution_kind)
     calls = payload.get("providerCallCount")
     unpriced = payload.get("unpricedProviderCallCount")
     if any(type(value) is not int or value < 0 for value in (calls, unpriced)):
@@ -2703,6 +2962,12 @@ def validate_execution_cost(payload: Any, execution_id: str) -> dict[str, Any]:
 MAX_COST_EXECUTIONS = 64
 MAX_COST_DEPTH = 8
 MAX_COST_REFERENCES = 256
+FAILED_COST_STATES = ("failed", "canceled")
+LOCAL_COST_RESPONSE_ERRORS = (requests.RequestException, ValueError, TypeError, KeyError)
+
+
+class ExcessiveCostLineage(ValueError):
+    """A cost tree exceeded one of its hard traversal bounds."""
 
 
 def cost_execution_id(value: Any) -> str:
@@ -2735,17 +3000,99 @@ def validate_cost_snapshot(
         raise ValueError("snapshot attribution is unavailable")
 
 
-def cost_snapshot_children(snapshot: dict[str, Any]) -> list[str]:
-    """Typed child execution references of one captured llm-context snapshot."""
+@dataclass(frozen=True)
+class CostChild:
+    query_id: str
+    runtime_id: str
+    tool_error: bool
+
+
+@dataclass(frozen=True)
+class CostEdge:
+    child: CostChild
+    parent: dict[str, Any]
+
+
+def tool_billing_references(call: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return the typed billing references of one search or document-read call."""
+    if call.get("replayedQueryExecutionId") is not None:
+        raise ValueError("unexpected child execution")
+    if call.get("childStartedBeforeError") is not None:
+        raise ValueError("unexpected failure marker")
+    expected_kind = TOOL_BILLING_KINDS[call["name"]]
+    billing = call.get("billingExecutions")
+    if not isinstance(billing, list) or len(billing) > 1:
+        raise ValueError("missing or excessive tool billing references")
+    references = []
+    for reference in billing:
+        if (
+            not isinstance(reference, dict)
+            or reference.get("owningExecutionKind") != expected_kind
+            or "owningExecutionId" not in reference
+        ):
+            raise ValueError("invalid tool billing reference")
+        references.append(
+            (expected_kind, cost_execution_id(reference["owningExecutionId"]))
+        )
+    return references
+
+
+def child_call_admissions(
+    calls: Any, previous: set[str]
+) -> tuple[list[bool], list[tuple[str, str]]]:
+    """Return child error flags and tool billing references in dispatch order."""
+    if not isinstance(calls, list):
+        raise ValueError("missing tool calls")
+    errors = []
+    tool_references: list[tuple[str, str]] = []
+    for call in calls:
+        if (
+            not isinstance(call, dict)
+            or not isinstance(call.get("name"), str)
+            or type(call.get("isError")) is not bool
+        ):
+            raise ValueError("invalid tool call")
+        billing = call.get("billingExecutions")
+        if call["name"] in TOOL_BILLING_KINDS:
+            tool_references.extend(tool_billing_references(call))
+            continue
+        if billing is not None:
+            raise ValueError("unexpected tool billing references")
+        replay = call.get("replayedQueryExecutionId")
+        started = call.get("childStartedBeforeError")
+        if call["name"] != "grounded_answer":
+            if replay is not None or started is not None:
+                raise ValueError("unexpected child execution")
+        elif call["isError"]:
+            if type(started) is not bool or replay is not None:
+                raise ValueError("unknown admission of failed grounded answer")
+            if started:
+                errors.append(True)
+        elif started is not None:
+            raise ValueError("unexpected failure marker")
+        elif replay is not None:
+            if cost_execution_id(replay) not in previous:
+                raise ValueError("unattributed child replay")
+        else:
+            errors.append(False)
+    return errors, tool_references
+
+
+def cost_snapshot_children(
+    snapshot: dict[str, Any],
+) -> tuple[list[CostChild], list[tuple[str, str]]]:
+    """Pair query and runtime IDs in dispatch order, independently of answer evidence."""
     iterations = snapshot.get("iterations")
     if (
         not isinstance(iterations, list)
-        or len(iterations) > MAX_COST_REFERENCES
         or type(snapshot.get("totalIterations")) is not int
         or snapshot["totalIterations"] != len(iterations)
     ):
         raise ValueError("incomplete snapshot iterations")
-    children: list[str] = []
+    if len(iterations) > MAX_COST_REFERENCES:
+        raise ExcessiveCostLineage("excessive snapshot iterations")
+    children: list[CostChild] = []
+    tool_references: list[tuple[str, str]] = []
     for number, iteration in enumerate(iterations, 1):
         if (
             not isinstance(iteration, dict)
@@ -2754,65 +3101,175 @@ def cost_snapshot_children(snapshot: dict[str, Any]) -> list[str]:
         ):
             raise ValueError("invalid snapshot iteration")
         references = iteration.get("childQueryExecutionIds")
-        if not isinstance(references, list) or len(references) > MAX_COST_REFERENCES:
-            raise ValueError("missing or excessive typed child references")
-        children.extend(cost_execution_id(child) for child in references)
-        if len(children) > MAX_COST_REFERENCES:
-            raise ValueError("excessive typed child references")
-    return children
+        runtimes = iteration.get("childRuntimeExecutionIds")
+        if (
+            not isinstance(references, list)
+            or not isinstance(runtimes, list)
+            or len(references) != len(runtimes)
+        ):
+            raise ValueError("invalid typed child references")
+        if len(children) + len(references) > MAX_COST_REFERENCES:
+            raise ExcessiveCostLineage("unavailable or excessive cost lineage")
+        errors, iteration_tools = child_call_admissions(
+            iteration.get("responseToolCalls"),
+            {child.query_id for child in children if not child.tool_error},
+        )
+        if (
+            len(children)
+            + len(references)
+            + len(tool_references)
+            + len(iteration_tools)
+            > MAX_COST_REFERENCES
+        ):
+            raise ExcessiveCostLineage("unavailable or excessive cost lineage")
+        children.extend(
+            CostChild(cost_execution_id(child), cost_execution_id(runtime), error)
+            for child, runtime, error in zip(references, runtimes, errors, strict=True)
+        )
+        tool_references.extend(iteration_tools)
+    return children, tool_references
 
 
-def cost_component_lineage(component: Any, execution_id: str) -> list[str]:
-    """Accept only typed snapshot edges, never IDs in messages or tool results."""
-    if not isinstance(component, dict):
-        raise ValueError("invalid cost component")
-    detail = component["executionDetail"]
-    canonical = canonical_turn_payload(detail)
+def validate_failed_execution(detail: dict[str, Any]) -> None:
+    """A terminal failure may have an authenticated request but no answer."""
     execution = detail["execution"]
+    verify_canonical_turn_names({}, execution)
+    identity, _, question = verify_execution_identity(
+        detail,
+        execution,
+        expected_question=None,
+        expected_library_id=None,
+        expected_workspace_id=None,
+    )
+    verify_request_turn(detail, execution, identity, question, expected_question=None)
+    verify_runtime_summary(detail, execution)
+    verify_runtime_stages(detail)
+    if execution["responseTurnId"] is not None:
+        raise ValueError("missing persisted response turn")
+
+
+def validate_cost_detail(detail: Any, execution_id: str) -> dict[str, Any]:
+    execution = detail.get("execution") if isinstance(detail, dict) else None
+    if not isinstance(execution, dict):
+        raise ValueError("missing cost execution detail")
+    state = execution.get("lifecycleState")
+    failed = state in FAILED_COST_STATES
     if (
-        canonical["executionId"] != execution_id
-        or canonical["lifecycleState"] != "completed"
+        execution.get("id") != execution_id
+        or not (failed or state in ("completed", "recovered"))
+        or state != detail["runtimeSummary"]["lifecycleState"]
     ):
-        raise ValueError("cost component is not the completed execution")
+        raise ValueError("cost component is not the terminal execution")
+    if failed and detail["responseTurn"] is None:
+        validate_failed_execution(detail)
+    else:
+        canonical_turn_payload(detail)
+        if detail["responseTurn"]["id"] != execution["responseTurnId"]:
+            raise ValueError("replayed response turn has ambiguous incurred cost")
     # Cache replay responses point at the historical source execution. They do
     # not establish a newly incurred call and must not re-bill that source.
-    if (
-        detail["requestTurn"]["id"] != execution["requestTurnId"]
-        or detail["responseTurn"]["id"] != execution["responseTurnId"]
-    ):
+    if detail["requestTurn"]["id"] != execution["requestTurnId"]:
         raise ValueError("replayed execution has ambiguous incurred cost")
-    snapshot = component["llmContext"]
-    validate_cost_snapshot(snapshot, execution_id, execution, detail)
-    children = cost_snapshot_children(snapshot)
-    validate_execution_cost(component["billing"], execution_id)
-    return children
+    return execution
+
+
+def cost_component_lineage(
+    detail: dict[str, Any], snapshot: Any
+) -> tuple[list[CostChild], list[tuple[str, str]]]:
+    """Accept only typed snapshot edges, never IDs in messages or tool results."""
+    execution = detail["execution"]
+    if execution["lifecycleState"] in FAILED_COST_STATES and snapshot is None:
+        return [], []
+    validate_cost_snapshot(snapshot, execution["id"], execution, detail)
+    return cost_snapshot_children(snapshot)
+
+
+def validate_tool_billings(
+    component: dict[str, Any],
+    execution: dict[str, Any],
+    references: list[tuple[str, str]],
+) -> dict[str, dict[str, Any]]:
+    """Each tool receipt must answer exactly the references in this snapshot."""
+    entries = component.get("toolBillings")
+    if entries is None:
+        entries = []
+    if not isinstance(entries, list):
+        raise ValueError("invalid tool billing components")
+    expected = set(references)
+    validated: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid tool billing component")
+        billing = entry.get("billing")
+        if not isinstance(billing, dict):
+            raise ValueError("invalid tool billing component")
+        kind = billing.get("owningExecutionKind")
+        tool_id = cost_execution_id(billing.get("owningExecutionId"))
+        key = f"{kind}:{tool_id}"
+        if (kind, tool_id) not in expected:
+            raise ValueError("unreferenced tool billing component")
+        validate_execution_cost(billing, tool_id, execution_kind=kind, execution=execution)
+        if key in validated:
+            raise ValueError("duplicate tool billing component")
+        validated[key] = {"billing": billing}
+    if len(validated) != len(expected):
+        raise ValueError("missing tool billing component")
+    return validated
+
+
+def collect_tool_components(
+    indexed: dict[str, Any], tool_references: dict[str, list[tuple[str, str]]]
+) -> dict[str, dict[str, Any]]:
+    """Index tool receipts once and reject conflicting shared copies."""
+    tools: dict[str, dict[str, Any]] = {}
+    for execution_id, component in indexed.items():
+        execution = component["executionDetail"]["execution"]
+        for key, tool in validate_tool_billings(
+            component, execution, tool_references[execution_id]
+        ).items():
+            if key in tools and not same_json_evidence(tools[key], tool):
+                raise ValueError("conflicting tool billing component")
+            tools[key] = tool
+    return tools
 
 
 def index_cost_components(
     components: list[Any],
-) -> tuple[dict[str, Any], dict[str, list[str]]]:
+) -> tuple[
+    dict[str, Any], dict[str, list[CostChild]], dict[str, list[tuple[str, str]]]
+]:
     """Index native components by identity and their typed child edges."""
     indexed: dict[str, Any] = {}
-    edges: dict[str, list[str]] = {}
+    edges: dict[str, list[CostChild]] = {}
+    tool_references: dict[str, list[tuple[str, str]]] = {}
     for component in components:
         child_id = cost_execution_id(component["billing"]["owningExecutionId"])
         if child_id in indexed:
             raise ValueError("duplicate native component")
         indexed[child_id] = component
-        edges[child_id] = cost_component_lineage(component, child_id)
-    return indexed, edges
+        detail = component["executionDetail"]
+        execution = validate_cost_detail(detail, child_id)
+        validate_execution_cost(component["billing"], child_id, execution=execution)
+        children, references = cost_component_lineage(detail, component["llmContext"])
+        edges[child_id] = children
+        tool_references[child_id] = references
+    return indexed, edges, tool_references
 
 
 def validate_cost_child(
-    child: str, execution: dict[str, Any], parent: dict[str, Any], indexed: dict[str, Any]
+    child: CostChild, parent: dict[str, Any], child_detail: dict[str, Any]
 ) -> None:
     """A typed child edge must resolve and fall inside this turn's attested window."""
-    if child not in indexed:
-        raise ValueError("unavailable or excessive cost lineage")
-    child_detail = indexed[child]["executionDetail"]
+    execution = child_detail["execution"]
+    if any(execution[key] != parent["execution"][key] for key in ("workspaceId", "libraryId")):
+        raise ValueError("cross-scope cost component")
+    if execution["runtimeExecutionId"] != child.runtime_id:
+        raise ValueError("child runtime does not match the query execution")
+    if not child.tool_error and execution["lifecycleState"] in FAILED_COST_STATES:
+        raise ValueError("successful tool references a failed execution")
     if not (
-        cost_timestamp(execution["startedAt"])
-        <= cost_timestamp(child_detail["execution"]["startedAt"])
+        cost_timestamp(parent["execution"]["startedAt"])
+        <= cost_timestamp(execution["startedAt"])
         <= cost_timestamp(child_detail["runtimeSummary"]["completedAt"])
         <= cost_timestamp(parent["runtimeSummary"]["completedAt"])
     ):
@@ -2820,10 +3277,15 @@ def validate_cost_child(
 
 
 def walk_cost_lineage(
-    execution_id: str, indexed: dict[str, Any], edges: dict[str, list[str]]
+    execution_id: str,
+    indexed: dict[str, Any],
+    edges: dict[str, list[CostChild]],
+    tool_references: dict[str, list[tuple[str, str]]],
 ) -> set[str]:
     """Walk every typed edge and return the components the tree actually reaches."""
     root = indexed[execution_id]["executionDetail"]["execution"]
+    if root["lifecycleState"] != "completed":
+        raise ValueError("cost root is not the completed turn")
     visited: set[str] = set()
     references = 0
 
@@ -2831,21 +3293,20 @@ def walk_cost_lineage(
         nonlocal references
         if current in ancestors or len(ancestors) > MAX_COST_DEPTH:
             raise ValueError("cyclic or excessive cost lineage depth")
-        if current not in indexed:
-            raise ValueError("missing descendant cost component")
         parent = indexed[current]["executionDetail"]
-        execution = parent["execution"]
-        if any(execution[key] != root[key] for key in ("workspaceId", "libraryId")):
-            raise ValueError("cross-scope cost component")
         # Check every path, including repeated edges, so a diamond cannot hide
         # an excessive depth or a back edge behind a previously visited node.
         visited.add(current)
+        references += len(tool_references[current]) + len(edges[current])
+        if references > MAX_COST_REFERENCES:
+            raise ValueError("unavailable or excessive cost lineage")
+        if tool_references[current] and len(ancestors) == MAX_COST_DEPTH:
+            raise ValueError("cyclic or excessive cost lineage depth")
         for child in edges[current]:
-            references += 1
-            if references > MAX_COST_REFERENCES:
-                raise ValueError("unavailable or excessive cost lineage")
-            validate_cost_child(child, execution, parent, indexed)
-            visit(child, ancestors | {current})
+            if child.query_id not in indexed:
+                raise ValueError("missing descendant cost component")
+            validate_cost_child(child, parent, indexed[child.query_id]["executionDetail"])
+            visit(child.query_id, ancestors | {current})
 
     visit(execution_id, set())
     return visited
@@ -2867,62 +3328,136 @@ def validate_cost_observation(
         or not 0 < len(components) <= MAX_COST_EXECUTIONS
     ):
         raise ValueError("missing or excessive cost components")
-    indexed, edges = index_cost_components(components)
+    indexed, edges, tool_references = index_cost_components(components)
     if execution_id not in indexed:
         raise ValueError("missing root component")
-    visited = walk_cost_lineage(execution_id, indexed, edges)
+    tools = collect_tool_components(indexed, tool_references)
+    if len(indexed) + len(tools) > MAX_COST_EXECUTIONS:
+        raise ValueError("missing or excessive cost components")
+    visited = walk_cost_lineage(execution_id, indexed, edges, tool_references)
     if visited != indexed.keys():
         raise ValueError("unreferenced native cost component")
-    return indexed
+    return {**indexed, **tools}
+
+
+def fetch_cost_snapshot(
+    client: BenchmarkClient, current: str, *, failed_child: bool
+) -> dict[str, Any] | None:
+    try:
+        snapshot = client.get_json(f"/query/executions/{current}/llm-context")
+    except requests.HTTPError as error:
+        # Retrieval can fail after billing but before the first transcript.
+        if failed_child and error.response is not None and error.response.status_code == 404:
+            return None
+        raise
+    if not isinstance(snapshot, dict):
+        raise ValueError("invalid cost snapshot")
+    return snapshot
+
+
+def fetch_query_component(
+    client: BenchmarkClient, current: str, components: list[dict[str, Any]],
+    *, detail: Any, parent: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Keep receipts on transport failure, but never follow a contradictory detail."""
+    billing = validate_execution_cost(
+        client.get_json(f"{BILLING_EXECUTIONS}query_execution/{current}"), current,
+        execution=parent["execution"] if parent else None,
+    )
+    if detail is None:
+        try:
+            detail = client.get_json(f"/query/executions/{current}")
+        except LOCAL_COST_RESPONSE_ERRORS:
+            components.append({"billing": billing})
+            raise
+    execution = validate_cost_detail(detail, current)
+    validate_cost_scope(billing, execution)
+    return {"billing": billing, "executionDetail": detail}
 
 
 def fetch_execution_cost(
     client: BenchmarkClient, execution_id: str, *, execution_detail: Any = None
 ) -> dict[str, Any]:
-    evidence = {"rootExecutionId": execution_id, "components": []}
+    components: list[dict[str, Any]] = []
+    evidence = {"rootExecutionId": execution_id, "components": components}
+    failure = None
     try:
         cost_execution_id(execution_id)
-        pending = [(execution_id, 0)]
-        seen = set()
+        pending: list[tuple[int, CostEdge | None]] = [(0, None)]
+        query_cache: dict[str, dict[str, Any] | None] = {}
+        expanded: set[str] = set()
+        tool_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
         references = 0
         while pending:
-            current, depth = pending.pop()
+            depth, edge = pending.pop()
+            current = edge.child.query_id if edge else execution_id
             if depth > MAX_COST_DEPTH:
                 raise ValueError("excessive cost lineage depth")
-            if current in seen:
+            try:
+                if current not in query_cache:
+                    if len(query_cache) + len(tool_cache) >= MAX_COST_EXECUTIONS:
+                        raise ExcessiveCostLineage("excessive cost components")
+                    query_cache[current] = None
+                    query_cache[current] = fetch_query_component(
+                        client, current, components,
+                        detail=execution_detail if edge is None else None,
+                        parent=edge.parent if edge else None,
+                    )
+                component = query_cache[current]
+                if component is None:
+                    continue
+                detail = component["executionDetail"]
+                # Cache the GETs, not the verdict: another edge can bind the same child.
+                if edge is not None:
+                    validate_cost_child(edge.child, edge.parent, detail)
+                if current in expanded:
+                    continue
+                expanded.add(current)
+                components.append(component)
+                failed = detail["execution"]["lifecycleState"] in FAILED_COST_STATES
+                snapshot = fetch_cost_snapshot(client, current, failed_child=edge is not None and failed)
+                children, tool_references = cost_component_lineage(detail, snapshot)
+                component["llmContext"] = snapshot
+            except ExcessiveCostLineage:
+                raise
+            except LOCAL_COST_RESPONSE_ERRORS as error:
+                failure = failure or type(error).__name__
                 continue
-            if len(seen) >= MAX_COST_EXECUTIONS:
-                raise ValueError("excessive cost components")
-            seen.add(current)
-            component = {}
-            component["billing"] = validate_execution_cost(
-                client.get_json(f"/billing/executions/query_execution/{current}"),
-                current,
-            )
-            evidence["components"].append(component)
-            component["executionDetail"] = (
-                execution_detail
-                if current == execution_id and execution_detail is not None
-                else client.get_json(f"/query/executions/{current}")
-            )
-            component["llmContext"] = client.get_json(
-                f"/query/executions/{current}/llm-context"
-            )
-            children = cost_component_lineage(component, current)
-            references += len(children)
+            references += len(children) + len(tool_references)
             if references > MAX_COST_REFERENCES:
                 raise ValueError("excessive cost lineage references")
-            pending.extend((child, depth + 1) for child in children)
-        validate_cost_observation(evidence, execution_id)
+            if tool_references and depth + 1 > MAX_COST_DEPTH:
+                raise ValueError("excessive cost lineage depth")
+            for key in dict.fromkeys(tool_references):
+                kind, tool_id = key
+                if key not in tool_cache:
+                    if len(query_cache) + len(tool_cache) >= MAX_COST_EXECUTIONS:
+                        raise ValueError("excessive cost components")
+                    try:
+                        tool_cache[key] = validate_execution_cost(
+                            client.get_json(f"{BILLING_EXECUTIONS}{kind}/{tool_id}"),
+                            tool_id, execution_kind=kind,
+                            execution=component["executionDetail"]["execution"],
+                        )
+                    except LOCAL_COST_RESPONSE_ERRORS as error:
+                        # Do not retry a failed lookup or hide the remaining receipts.
+                        tool_cache[key] = None
+                        failure = failure or type(error).__name__
+                if tool_cache[key] is not None:
+                    component.setdefault("toolBillings", []).append({"billing": tool_cache[key]})
+            pending.extend((depth + 1, CostEdge(child, detail)) for child in children)
+        if failure is None:
+            validate_cost_observation(evidence, execution_id)
     except OrdinaryAttestationError:
         raise
     except Exception as error:  # noqa: BLE001 - cost observability must not discard the answer
-        # Cost observability must not discard an otherwise evaluated answer.
+        failure = type(error).__name__
+    if failure is not None:
         # Exception messages can contain authenticated URLs; record only the type.
         return {
             "status": "unavailable",
-            "evidence": evidence if evidence["components"] else None,
-            "error": type(error).__name__,
+            "evidence": evidence if components else None,
+            "error": failure,
         }
     return {"status": "measured", "evidence": evidence, "error": None}
 
@@ -2930,9 +3465,51 @@ def fetch_execution_cost(
 COST_STATUSES = ("complete", "partial", "unknown", "unavailable", "not_measured")
 
 
+def is_http_turn(turn: dict[str, Any]) -> bool:
+    return (
+        "querySessionId" in turn
+        or turn.get("surface") == "http_query_session"
+        or turn.get("invocationPolicy") == "durable_same_conversation"
+    )
+
+
+def same_query_turn(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    return all(
+        same_json_evidence(left.get(key), right.get(key))
+        for key in ("execution", "requestTurn", "responseTurn")
+    )
+
+
+def http_turn_in_session(
+    turn: dict[str, Any], session_id: str | None, *, cost_detail: dict[str, Any] | None = None,
+) -> bool:
+    """The POST identifies the turn even when the subsequent detail read failed."""
+    raw = turn["rawEvaluationEvidence"]
+    posted = raw["turnPayload"]
+    detail = raw["executionDetail"]
+    return (
+        isinstance(session_id, str)
+        and turn.get("querySessionId") == session_id
+        and posted["execution"]["conversationId"] == session_id
+        and posted["execution"]["id"] == turn.get("executionId")
+        and (detail is None or same_query_turn(posted, detail))
+        and (cost_detail is None or same_query_turn(posted, cost_detail))
+    )
+
+
 def classify_cost_case(case: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     """Return the case cost status and its validated components, when measured."""
     observation = case.get("executionCost")
+    turns = case.get("turnExecutions")
+    if "turnExecutions" in case:
+        if (
+            not isinstance(turns, list)
+            or not turns
+            or not isinstance(turns[-1], dict)
+            or turns[-1].get("executionId") != case.get("executionId")
+            or not same_json_evidence(turns[-1].get("executionCost"), observation)
+        ):
+            raise ValueError("final turn cost disagrees with conversation history")
     if observation is None:
         return "not_measured", None
     if not isinstance(observation, dict):
@@ -2946,24 +3523,28 @@ def classify_cost_case(case: dict[str, Any]) -> tuple[str, dict[str, Any] | None
         observation.get("evidence"), case.get("executionId")
     )
     root = case["executionId"]
-    evaluated_detail = case.get("rawEvaluationEvidence", {}).get(
-        "executionDetail"
-    )
-    if evaluated_detail is not None and (
-        components[root]["executionDetail"]["execution"]
-        != evaluated_detail["execution"]
-    ):
-        raise ValueError("cost root differs from evaluated execution")
+    root_detail = components[root]["executionDetail"]
+    if is_http_turn(case):
+        session_id = case.get("querySessionId")
+        for turn in ([case, turns[-1]] if turns else [case]):
+            if not http_turn_in_session(turn, session_id, cost_detail=root_detail):
+                raise ValueError("cost root differs from submitted turn")
+    else:
+        evaluated_detail = case.get("rawEvaluationEvidence", {}).get("executionDetail")
+        if evaluated_detail is not None and not same_json_evidence(
+            root_detail["execution"], evaluated_detail["execution"]
+        ):
+            raise ValueError("cost root differs from evaluated execution")
     return status, components
 
 
 def merge_shared_cost_components(
-    components: dict[str, Any], shared: dict[str, Any], conflicting: set[str]
+    components: dict[str, Any], shared: dict[str, str], conflicting: set[str]
 ) -> None:
     for identity, component in components.items():
-        if identity in shared and shared[identity] != component:
+        digest = evidence_sha256(component)
+        if digest is None or shared.setdefault(identity, digest) != digest:
             conflicting.add(identity)
-        shared[identity] = component
 
 
 def accumulate_cost_totals(
@@ -2995,7 +3576,11 @@ def valid_cost_case_coverage(
     if roots[case["executionId"]] > 1 or conflicting.intersection(components):
         return None
     billings = [item["billing"] for item in components.values()]
-    if all(item["costCoverage"] == "complete" for item in billings):
+    if all(
+        part["billing"]["costCoverage"] == "complete"
+        and part.get("llmContext", True) is not None
+        for part in components.values()
+    ):
         return "complete"
     if any(
         item["totalCost"] is not None and cost_decimal(item["totalCost"]) > 0
@@ -3005,15 +3590,39 @@ def valid_cost_case_coverage(
     return "unknown"
 
 
+def history_ends_with_final_turn(case: dict[str, Any], last: Any) -> bool:
+    # Preceding turn IDs cannot equal the case ID, even in an interrupted run.
+    return case.get("executionId") is not None or (
+        isinstance(last, dict)
+        and isinstance(case.get("caseId"), str)
+        and last.get("caseId") == case["caseId"]
+    )
+
+
+def declared_cost_roots(case: dict[str, Any]) -> set[str]:
+    """A conflicting final turn makes both declared IDs ambiguous, not just the case ID."""
+    root = case.get("executionId")
+    roots = {root} if isinstance(root, str) else set()
+    turns = case.get("turnExecutions")
+    if isinstance(turns, list) and turns and isinstance(turns[-1], dict):
+        final = turns[-1].get("executionId")
+        if isinstance(final, str) and history_ends_with_final_turn(case, turns[-1]):
+            roots.add(final)
+    return roots
+
+
 def build_cost_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
     counts = dict.fromkeys(COST_STATUSES, 0)
     totals: dict[str, Decimal] = {}
     invalid: list[str] = []
     valid: list[tuple[dict[str, Any], dict[str, Any]]] = []
     roots: dict[str, int] = {}
-    shared: dict[str, dict[str, Any]] = {}
+    shared: dict[str, str] = {}
     conflicting: set[str] = set()
     for case in cases:
+        # A refused or malformed receipt cannot disambiguate a repeated root.
+        for root in declared_cost_roots(case):
+            roots[root] = roots.get(root, 0) + 1
         try:
             status, components = classify_cost_case(case)
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -3023,7 +3632,6 @@ def build_cost_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
         if components is None:
             counts[status] += 1
             continue
-        roots[case["executionId"]] = roots.get(case["executionId"], 0) + 1
         merge_shared_cost_components(components, shared, conflicting)
         valid.append((case, components))
     included: set[str] = set()
@@ -3052,9 +3660,23 @@ def conversation_cost_records(cases: list[dict[str, Any]]) -> list[dict[str, Any
     for case in cases:
         turns = case.get("turnExecutions")
         if not isinstance(turns, list) or not turns:
-            records.append({"caseId": case.get("caseId")})
+            records.append({"caseId": case.get("caseId"), "executionId": case.get("executionId")})
             continue
-        records.extend(turns)
+        has_final = history_ends_with_final_turn(case, turns[-1])
+        for turn in (turns[:-1] if has_final else turns):
+            if not isinstance(turn, dict):
+                records.append({"executionCost": {"status": "unavailable"}})
+            elif turn.get("executionId") and turn.get("querySessionId") != case.get("querySessionId"):
+                records.append({
+                    "caseId": turn.get("caseId"),
+                    "executionId": turn["executionId"],
+                    "executionCost": {"status": "unavailable"},
+                })
+            else:
+                records.append(turn)
+        if has_final:
+            # Use the same final observation and consistency check for both scopes.
+            records.append(case)
     return records
 
 
@@ -3095,7 +3717,7 @@ def history_turn_matches(
         if index < len(definitions)
         else case.get("question")
     )
-    if turn.get("caseExecutionError") or turn.get("caseId") != expected_id:
+    if not isinstance(turn, dict) or turn.get("caseExecutionError") or turn.get("caseId") != expected_id:
         return False
     try:
         raw = turn["rawEvaluationEvidence"]
@@ -3112,9 +3734,7 @@ def history_turn_matches(
             or detail["executionId"] != execution_id
         ):
             return False
-        if definitions and raw["turnPayload"]["execution"][
-            "conversationId"
-        ] != case.get("querySessionId"):
+        if not http_turn_in_session(turn, case.get("querySessionId")):
             return False
         seen.add(execution_id)
     except (KeyError, ValueError, TypeError):
@@ -3139,17 +3759,16 @@ def conversation_history_complete(case: dict[str, Any]) -> bool:
     return history[-1].get("executionId") == case.get("executionId")
 
 
-def validate_actual_turn(
-    result: dict[str, Any], case: BenchmarkCase, session_id: str, history: list[dict[str, Any]]
-) -> None:
-    """A preceding turn must belong to this session and never repeat an execution."""
-    if not case.preceding_turns:
-        return
-    execution = result["rawEvaluationEvidence"]["turnPayload"]["execution"]
-    if execution["conversationId"] != session_id:
-        raise ValueError("turn belongs to another query session")
-    if any(turn.get("executionId") == result["executionId"] for turn in history):
-        raise ValueError("duplicate actual turn execution")
+class TurnIdentityError(ValueError):
+    """A response cannot be attributed to the submitted turn."""
+
+
+class InvalidTurnResponse(ValueError):
+    """Keep the request duration without retaining an unverified response."""
+
+    def __init__(self, error: Exception, latency_ms: float):
+        super().__init__(str(error))
+        self.latency_ms = latency_ms
 
 
 def failed_case_turns(
@@ -3172,6 +3791,23 @@ def failed_case_turns(
     return turn, final
 
 
+def record_conversation_verdict(
+    final: dict[str, Any], history: list[dict[str, Any]], *, complete: bool
+) -> None:
+    final["turnExecutions"] = history
+    final["conversationHistoryComplete"] = complete
+    failures = [
+        f"turn:{turn['caseId']}:{failure}"
+        for turn in history[:-1]
+        for failure in turn["failedChecks"]
+    ]
+    if not complete:
+        failures.append("conversation_incomplete")
+    final["failedChecks"] = [*final["failedChecks"], *failures]
+    final["answerPass"] = complete and all(turn["answerPass"] for turn in history)
+    final["strictCasePass"] = complete and all(turn["strictCasePass"] for turn in history)
+
+
 def run_case(
     client: BenchmarkClient,
     workspace_id: str,
@@ -3179,6 +3815,8 @@ def run_case(
     session_id: str,
     case: BenchmarkCase,
     query_top_k: int,
+    *,
+    verified_catalog: VerifiedCatalog | None = None,
 ) -> dict[str, Any]:
     validate_preceding_turns(
         case.preceding_turns,
@@ -3200,15 +3838,12 @@ def run_case(
                 policy,
                 query_top_k,
                 progress=progress,
+                history=history,
                 probe_search=index == len(policies) - 1,
+                verified_catalog=verified_catalog,
             )
-            validate_actual_turn(result, case, session_id, history)
-        except Exception as error:  # noqa: BLE001 - retain partial conversation evidence
-            if isinstance(error, OrdinaryAttestationError):
-                raise
-            if not case.preceding_turns and not isinstance(
-                error, requests.RequestException
-            ):
+        except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+            if isinstance(error, InvalidTurnResponse) and not case.preceding_turns:
                 raise
             result, final = failed_case_turns(
                 case, policy, error, progress, final_policy=index == len(policies) - 1
@@ -3221,21 +3856,11 @@ def run_case(
     final["casePolicy"] = asdict(case)
     final.update(case_metadata(case))
     final["querySessionId"] = session_id
-    final["turnExecutions"] = history
-    final["conversationHistoryComplete"] = len(history) == len(policies) and not any(
+    complete = len(history) == len(policies) and not any(
         turn.get("caseExecutionError") for turn in history
     )
     final["conversationLatencyMs"] = round((time.monotonic() - started) * 1000.0, 1)
-    failures = [
-        f"turn:{turn['caseId']}:{failure}"
-        for turn in history[:-1]
-        for failure in turn["failedChecks"]
-    ]
-    if not final["conversationHistoryComplete"]:
-        failures.append("conversation_incomplete")
-    final["failedChecks"] = list(final["failedChecks"]) + failures
-    final["strictCasePass"] = final["strictCasePass"] and not failures
-    final["answerPass"] = final["answerPass"] and not failures
+    record_conversation_verdict(final, history, complete=complete)
     final["conversationCost"] = build_conversation_cost_summary([final])
     return final
 
@@ -3249,7 +3874,9 @@ def run_turn(
     query_top_k: int,
     *,
     progress: dict[str, Any],
+    history: list[dict[str, Any]],
     probe_search: bool = True,
+    verified_catalog: VerifiedCatalog | None = None,
 ) -> dict[str, Any]:
     # The timed answer must run before the auxiliary rank probe. Otherwise the
     # search endpoint can warm Postgres/index/provider caches and make the
@@ -3260,56 +3887,70 @@ def run_turn(
         {"contentText": case.question, "topK": query_top_k, "includeDebug": True},
     )
     answer_latency_ms = round((time.monotonic() - answer_started) * 1000.0, 1)
-    progress.update(
-        {
-            "answerLatencyMs": answer_latency_ms,
-            "rawEvaluationEvidence": {
-                "turnPayload": turn_payload,
-                "executionDetail": None,
-                "searchPayload": None,
-            },
+    progress["answerLatencyMs"] = answer_latency_ms
+    try:
+        execution = require_object(require_object(turn_payload, "turn").get("execution"), "execution")
+        if (
+            execution.get("conversationId") != session_id
+            or execution.get("workspaceId") != workspace_id
+            or execution.get("libraryId") != library_id
+        ):
+            raise TurnIdentityError("turn belongs to another query session or library")
+        progress["rawEvaluationEvidence"] = {
+            "turnPayload": turn_payload,
+            "executionDetail": None,
+            "searchPayload": None,
+            "verifiedChunkDocuments": None,
         }
-    )
-    canonical_turn = canonical_turn_payload(
-        turn_payload,
-        expected_question=case.question,
-        expected_library_id=library_id,
-        expected_workspace_id=workspace_id,
-    )
-    answer_text = canonical_turn["answerText"]
+        canonical_turn = canonical_turn_payload(
+            turn_payload,
+            expected_question=case.question,
+        )
+    except TurnIdentityError:
+        raise
+    except (ValueError, KeyError, TypeError) as error:
+        raise InvalidTurnResponse(error, answer_latency_ms) from error
     execution_id = canonical_turn["executionId"]
     progress.update(
-        {
-            "executionId": execution_id,
-            "answer": answer_text,
-            "querySessionId": session_id,
-        }
+        executionId=execution_id, answer=canonical_turn["answerText"], querySessionId=session_id,
     )
+    if any(turn.get("executionId") == execution_id for turn in history):
+        progress["executionCost"] = {
+            "status": "unavailable", "evidence": None, "error": "duplicate_execution",
+        }
+        raise TurnIdentityError("duplicate actual turn execution")
     try:
         execution_detail = client.get_json(f"/query/executions/{execution_id}")
-    finally:
-        # Preserve observed cost even if the detail read fails after a completed turn.
-        execution_cost = fetch_execution_cost(
+    except OrdinaryAttestationError:
+        raise
+    except Exception:
+        # A lost detail response does not invalidate the completed POST.
+        progress["executionCost"] = fetch_execution_cost(
             client, execution_id, execution_detail=turn_payload
         )
-        progress["executionCost"] = execution_cost
-    progress["rawEvaluationEvidence"]["executionDetail"] = execution_detail
-    canonical_detail = canonical_turn_payload(
-        execution_detail,
+        raise
+    if isinstance(execution_detail, dict) and isinstance(execution_detail.get("execution"), dict):
+        if execution_detail["execution"].get("conversationId") != session_id:
+            raise TurnIdentityError("detail belongs to another query session")
+    canonical_turn_payload(
+        require_object(execution_detail, "executionDetail"),
         expected_question=case.question,
         expected_library_id=library_id,
         expected_workspace_id=workspace_id,
     )
-    if (
-        canonical_detail["executionId"] != execution_id
-        or execution_detail["execution"] != turn_payload["execution"]
-        or execution_detail["responseTurn"] != turn_payload["responseTurn"]
-    ):
-        raise ValueError("execution detail belongs to another turn")
+    if not same_query_turn(execution_detail, turn_payload):
+        raise TurnIdentityError("execution detail belongs to another turn")
+    progress["rawEvaluationEvidence"]["executionDetail"] = execution_detail
+    progress["rawEvaluationEvidence"]["verifiedChunkDocuments"] = compact_verified_catalog(
+        verified_catalog, execution_detail["chunkReferences"]
+    )
+    progress["executionCost"] = fetch_execution_cost(client, execution_id, execution_detail=turn_payload)
 
-    search_started = time.monotonic()
-    search_payload = (
-        client.post_json(
+    search_payload = None
+    progress["searchLatencyMs"] = None
+    if probe_search:
+        search_started = time.monotonic()
+        search_payload = client.post_json(
             f"/knowledge/libraries/{library_id}/search",
             {
                 "text": case.search_query,
@@ -3318,28 +3959,26 @@ def run_turn(
                 "evidenceSampleLimit": 0,
             },
         )
-        if probe_search
-        else {"documentHits": []}
-    )
-    search_latency_ms = round((time.monotonic() - search_started) * 1000.0, 1)
+        progress["searchLatencyMs"] = round((time.monotonic() - search_started) * 1000.0, 1)
+        require_object(search_payload, "search")
+        progress["rawEvaluationEvidence"]["searchPayload"] = {
+            "workspaceId": workspace_id,
+            "libraryId": library_id,
+            "queryText": case.search_query,
+            "responsePayload": search_payload,
+        }
     return {
-        **evaluate_execution_detail(case, execution_detail, search_payload=search_payload),
+        **progress,
+        **evaluate_execution_detail(
+            case,
+            execution_detail,
+            search_payload=search_payload,
+            search_required=probe_search,
+            turn_payload=turn_payload,
+            verified_catalog=verified_catalog,
+        ),
         "surface": "http_query_session",
         "invocationPolicy": "durable_same_conversation",
-        "rawEvaluationEvidence": {
-            "turnPayload": turn_payload,
-            "executionDetail": execution_detail,
-            "searchPayload": {
-                "workspaceId": workspace_id,
-                "libraryId": library_id,
-                "queryText": case.search_query,
-                "responsePayload": search_payload,
-            },
-        },
-        "searchLatencyMs": search_latency_ms,
-        "answerLatencyMs": answer_latency_ms,
-        "executionCost": execution_cost,
-        "querySessionId": session_id,
     }
 
 
@@ -3376,6 +4015,7 @@ def evaluate_answer_evidence(
     answer_text: str,
     chunk_reference_count: int,
     prepared_segment_reference_count: int,
+    document_window_reference_count: int,
     technical_fact_reference_count: int,
     entity_references: list[dict[str, Any]],
     relation_references: list[dict[str, Any]],
@@ -3411,7 +4051,11 @@ def evaluate_answer_evidence(
         prepared_segment_reference_count >= case.min_prepared_segment_reference_count
         and technical_fact_reference_count >= case.min_technical_fact_reference_count
     )
-    verification_pass = verification_state in case.allowed_verification_states
+    # Optional suites may describe not_run for collection, never as verification.
+    verification_pass = (
+        verification_state in {"verified", "partially_supported"}
+        and verification_state in case.allowed_verification_states
+    )
     failed_checks: list[str] = []
     append_failure_if(not answers["hasRequired"], failed_checks, "answer_required")
     append_failure_if(
@@ -3481,6 +4125,7 @@ def evaluate_answer_evidence(
         "failedChecks": failed_checks,
         "chunkReferenceCount": chunk_reference_count,
         "preparedSegmentReferenceCount": prepared_segment_reference_count,
+        "documentWindowReferenceCount": document_window_reference_count,
         "technicalFactReferenceCount": technical_fact_reference_count,
         "entityReferenceCount": entity_reference_count,
         "relationReferenceCount": relation_reference_count,
@@ -3489,34 +4134,69 @@ def evaluate_answer_evidence(
     }
 
 
+def terminal_answer(detail: Mapping[str, Any]) -> bool:
+    """A well-formed response can still be a failed turn or a service message."""
+    runtime = detail["runtimeSummary"]
+    if any(
+        row["lifecycleState"] != "completed" or row.get("failureCode") is not None
+        for row in (detail["execution"], runtime)
+    ) or runtime.get("completedAt") is None:
+        return False
+    answer = detail["responseTurn"]["contentText"].strip()
+    clarification = detail.get("clarification") or {}
+    if clarification.get("required"):
+        question = (clarification.get("question") or "").strip()
+        return (
+            detail.get("answerDisposition") == "clarification"
+            and bool(question)
+            and (answer == question or answer.startswith(question + "\n\n"))
+        )
+    return bool(answer) and detail.get("answerDisposition") == "factual_ready"
+
+
 def evaluate_execution_detail(
     case: BenchmarkCase,
     execution_detail: Mapping[str, Any],
     *,
     search_payload: Mapping[str, Any] | None,
+    search_required: bool = True,
+    turn_payload: Mapping[str, Any] | None = None,
+    verified_catalog: VerifiedCatalog | None = None,
 ) -> dict[str, Any]:
     """Score genuine complete execution evidence independently of transport."""
     canonical = canonical_turn_payload(execution_detail, expected_question=case.question)
     answer_text = canonical["answerText"]
-    search_summaries, aggregated_chunk_text, ranked_document_keys, ranked_chunk_texts = (
+    search_summaries, aggregated_chunk_text, ranked_chunk_texts = (
         summarize_search_hits(
             search_payload if search_payload is not None else {"documentHits": []}
         )
     )
+    search_documents, ambiguous, ambiguous_names = search_document_identities(search_summaries, verified_catalog)
     top_document_title = search_summaries[0]["title"] if search_summaries else None
+    expected_ids, _ = relevant_document_matchers(case.expected_documents_contains)
+    exact_expected = [
+        value for value in case.expected_documents_contains
+        if Path(value).suffix or normalize_match_text(value) in expected_ids
+    ]
+    partial_expected = [
+        value for value in case.expected_documents_contains if value not in exact_expected
+    ]
+    expected_matchers = relevant_document_matchers(exact_expected)
     top_document_ok = search_payload is not None and (
         not case.expected_documents_contains
-        or any(
-            lower_text(needle) in lower_text(top_document_title)
-            for needle in case.expected_documents_contains
-        )
+        or bool(search_documents and (
+            document_matches(*search_documents[0], expected_matchers, ambiguous, ambiguous_names)
+            or any(lower_text(value) in lower_text(search_documents[0][1]) for value in partial_expected)
+        ))
     )
     retrieval_contains_required = search_payload is not None and contains_all(
         aggregated_chunk_text, case.search_required_all
     )
-    document_rank_metrics = compute_rank_metrics(
-        ranked_document_keys,
-        normalize_relevant_keys(case.relevant_documents),
+    matchers = relevant_document_matchers(case.relevant_documents)
+    document_rank_metrics = compute_match_rank_metrics(
+        [document_matches(identity, name, matchers, ambiguous, ambiguous_names)
+         for identity, name in search_documents],
+        len(matchers[0]) + len(matchers[1]),
     )
     chunk_rank_metrics = compute_marker_rank_metrics(ranked_chunk_texts, case.relevant_chunks)
     rank_metrics = {
@@ -3530,52 +4210,54 @@ def evaluate_execution_detail(
     if search_payload is None:
         rank_metrics = {}
 
-    chunk_references = execution_detail.get("chunkReferences", [])
-    prepared_segment_references = execution_detail.get("preparedSegmentReferences", [])
-    technical_fact_references = execution_detail.get("technicalFactReferences", [])
-    entity_references = execution_detail.get("entityReferences", [])
-    relation_references = execution_detail.get("relationReferences", [])
     evidence = evaluate_answer_evidence(
         case,
         answer_text=answer_text,
-        chunk_reference_count=len(chunk_references),
-        prepared_segment_reference_count=len(prepared_segment_references),
-        technical_fact_reference_count=len(technical_fact_references),
-        entity_references=entity_references,
-        relation_references=relation_references,
+        chunk_reference_count=count_relevant_chunk_references(
+            execution_detail["chunkReferences"],
+            case.relevant_documents,
+            search_summaries=search_summaries,
+            verified_catalog=verified_catalog,
+        ),
+        prepared_segment_reference_count=len(execution_detail["preparedSegmentReferences"]),
+        document_window_reference_count=len(execution_detail["documentWindowReferences"]),
+        technical_fact_reference_count=len(execution_detail["technicalFactReferences"]),
+        entity_references=execution_detail["entityReferences"],
+        relation_references=execution_detail["relationReferences"],
         verification_state=execution_detail.get("verificationState") or "not_run",
         verification_warnings=execution_detail.get("verificationWarnings", []),
         clarification_required=(execution_detail.get("clarification") or {}).get("required"),
     )
     failed_checks: list[str] = []
-    append_failure_if(search_payload is None, failed_checks, "auxiliary_search_unavailable")
-    append_failure_if(not top_document_ok, failed_checks, "top_document")
-    append_failure_if(not retrieval_contains_required, failed_checks, "retrieval_contains_required")
+    if search_required:
+        append_failure_if(search_payload is None, failed_checks, "auxiliary_search_unavailable")
+        append_failure_if(not top_document_ok, failed_checks, "top_document")
+        append_failure_if(not retrieval_contains_required, failed_checks, "retrieval_contains_required")
+    if not terminal_answer(execution_detail) or (
+        turn_payload is not None and (
+            not terminal_answer(turn_payload)
+            or any(
+                not same_json_evidence(turn_payload.get(key), execution_detail.get(key))
+                for key in ("answerDisposition", "verificationState", "clarification")
+            )
+        )
+    ):
+        evidence["answerPass"] = False
+        failed_checks.append("answer_terminal")
     failed_checks.extend(evidence["failedChecks"])
-    strict_case_pass = (
-        search_payload is not None
-        and top_document_ok
-        and retrieval_contains_required
-        and evidence["answerPass"]
-        and evidence["graphUsagePass"]
-        and evidence["entityReferenceLabelsPass"]
-        and evidence["relationReferenceTextPass"]
-        and evidence["structuredEvidencePass"]
-        and evidence["verificationPass"]
-    )
 
     return {
         **case_metadata(case),
         "casePolicy": asdict(case),
         "topSearchDocumentTitle": top_document_title,
-        "topSearchDocumentOk": top_document_ok,
-        "retrievalContainsRequired": retrieval_contains_required,
+        "topSearchDocumentOk": top_document_ok if search_required else None,
+        "retrievalContainsRequired": retrieval_contains_required if search_required else None,
         **evidence,
-        "strictCasePass": strict_case_pass,
+        "strictCasePass": not failed_checks,
         "failedChecks": failed_checks,
-        "searchResultCount": len(search_summaries),
-        "searchResults": search_summaries,
-        "rankMetrics": rank_metrics,
+        "searchResultCount": len(search_summaries) if search_required else None,
+        "searchResults": search_summaries if search_required else None,
+        "rankMetrics": rank_metrics if search_required else None,
         "answer": answer_text,
         "executionId": canonical["executionId"],
         "executionState": canonical["lifecycleState"],
@@ -3590,11 +4272,9 @@ def failed_case_result(case: BenchmarkCase, error: Exception) -> dict[str, Any]:
     ``case_execution_error`` check so strict mode still fails loudly.
     """
     return {
-        "caseId": case.case_id,
+        **case_metadata(case),
         "casePolicy": asdict(case),
         "rawEvaluationEvidence": None,
-        "question": case.question,
-        "searchQuery": case.search_query,
         "caseExecutionError": f"{type(error).__name__}: {error}",
         "executionCost": {
             "status": "not_measured", "evidence": None, "error": "case_execution_error",
@@ -3628,6 +4308,7 @@ def failed_case_result(case: BenchmarkCase, error: Exception) -> dict[str, Any]:
         "executionState": None,
         "chunkReferenceCount": 0,
         "preparedSegmentReferenceCount": 0,
+        "documentWindowReferenceCount": 0,
         "technicalFactReferenceCount": 0,
         "entityReferenceCount": 0,
         "relationReferenceCount": 0,
@@ -3708,11 +4389,8 @@ def build_answer_latency_summary(case_results: list[dict[str, Any]]) -> dict[str
     """Aggregate valid per-case answerLatencyMs samples for JSON benchmark output."""
     latencies: list[float] = []
     for item in case_results:
-        value = item.get("answerLatencyMs")
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            continue
-        latency = float(value)
-        if math.isfinite(latency) and latency >= 0.0:
+        latency = finite_number(item.get("answerLatencyMs"), minimum=0.0)
+        if latency is not None:
             latencies.append(latency)
 
     return {
@@ -3803,13 +4481,81 @@ def build_matrix_answer_latency_summary(suite_results: list[dict[str, Any]]) -> 
     return build_answer_latency_summary(cases)
 
 
+@dataclass(frozen=True)
+class ResultPaths:
+    reports: list[Path]
+    suites: list[Path]
+    rank_trend: Path | None
+
+
+def existing_file_id(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"benchmark path is not a regular file: {path}")
+    return info.st_dev, info.st_ino
+
+
+def plan_results(
+    args: argparse.Namespace, suite_paths: Sequence[Path], documents: Sequence[Path]
+) -> ResultPaths:
+    reports = [Path(args.output).resolve()] if args.output else []
+    suites = []
+    rank_trend = None
+    if args.output_dir:
+        directory = Path(args.output_dir)
+        report_name = "upload.result.json" if args.upload_only else "matrix.result.json"
+        report = (directory / report_name).resolve()
+        if report not in reports:
+            reports.append(report)
+        if not args.upload_only:
+            suites = [(directory / f"{path.stem}.result.json").resolve() for path in suite_paths]
+            rank_trend = (directory / RANK_TREND_FILE_NAME).resolve()
+
+    outputs = reports + suites + ([rank_trend] if rank_trend else [])
+    if not outputs:
+        return ResultPaths(reports, suites, rank_trend)
+    names = set(outputs)
+    if len(names) != len(outputs):
+        raise ValueError("benchmark outputs must have distinct paths")
+    files = set()
+    for path in outputs:
+        for parent in path.parents:
+            if parent in names:
+                raise ValueError(f"benchmark output also used as a directory: {parent}")
+        identity = existing_file_id(path)
+        if identity is None:
+            continue
+        if identity in files:
+            raise ValueError("benchmark outputs refer to the same file")
+        files.add(identity)
+
+    inputs = {
+        *suite_paths,
+        *documents,
+        *(path.parent / RANK_RELEVANCE_FILE_NAME for path in suite_paths),
+        args.ordinary_target,
+        args.ordinary_release_bundle,
+        args.data_state_file,
+        session_cookie_path(os.environ),
+    }
+    for source in inputs:
+        if source is None:
+            continue
+        if source.resolve() in names or (files and existing_file_id(source) in files):
+            raise ValueError("benchmark output would overwrite an input")
+    return ResultPaths(reports, suites, rank_trend)
+
+
 def write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def append_rank_trend(output_dir: Path, matrix_result: dict[str, Any]) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
+def append_rank_trend(path: Path, matrix_result: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "generatedAt": matrix_result.get("generatedAt"),
         "suiteMatrix": matrix_result.get("suiteMatrix", []),
@@ -3825,7 +4571,7 @@ def append_rank_trend(output_dir: Path, matrix_result: dict[str, Any]) -> None:
             for suite in matrix_result.get("suites", [])
         ],
     }
-    with (output_dir / RANK_TREND_FILE_NAME).open("a", encoding="utf-8") as handle:
+    with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
 
 
@@ -3994,8 +4740,20 @@ def main() -> int:
         print("--upload-only cannot be combined with --skip-upload.", file=sys.stderr)
         return 2
     try:
-        suite_paths = [Path(item).resolve() for item in (args.suite or default_suite_paths())]
-    except ValueError as error:
+        if args.suite is not None and (not args.suite or not all(item.strip() for item in args.suite)):
+            raise ValueError("empty benchmark suite selection")
+        selection = default_suite_paths() if args.suite is None else args.suite
+        suite_paths = [Path(item).resolve() for item in selection]
+        suite_payloads = load_selected_suites(suite_paths, upload_only=args.upload_only)
+        all_documents = list(dict.fromkeys(
+            path for _, documents, _, _ in suite_payloads for path in documents
+        ))
+        expected_documents = _expected_documents_by_name(all_documents)
+        results = plan_results(args, suite_paths, all_documents)
+        canonical_uuid(args.workspace_id, "--workspace-id")
+        if args.library_id is not None:
+            canonical_uuid(args.library_id, "--library-id")
+    except (OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 2
     host_policy = build_host_eligibility_policy(
@@ -4052,17 +4810,7 @@ def main() -> int:
         )
         return 2
 
-    suite_payloads = []
-    all_documents: list[Path] = []
-    missing_paths: list[str] = []
-    for suite_path in suite_paths:
-        documents, cases, payload = load_suite(suite_path)
-        suite_payloads.append((suite_path, documents, cases, payload))
-        for document_path in documents:
-            if document_path not in all_documents:
-                all_documents.append(document_path)
-            if not document_path.exists():
-                missing_paths.append(str(document_path))
+    missing_paths = [str(path) for path in all_documents if not path.is_file()]
     # Even a reused library needs the fixture bytes locally: without them the
     # result cannot carry a corpus fingerprint and must not be compared as a
     # no-regression measurement.
@@ -4078,6 +4826,14 @@ def main() -> int:
         return 2
 
     environment_identity = build_environment_identity(host_preflight)
+    if args.strict and not args.upload_only:
+        invalid_fields = validate_environment_identity(environment_identity)
+        if invalid_fields:
+            print(
+                "Invalid benchmark client identity: " + ", ".join(invalid_fields),
+                file=sys.stderr,
+            )
+            return 2
     try:
         client = BenchmarkClient(
             args.base_url,
@@ -4160,55 +4916,45 @@ def main() -> int:
         }
     created_library = None
     library_id = args.library_id
-    if not library_id:
-        library_name = args.library_name or (
-            f"Grounded Benchmark {datetime.now().strftime('%H%M%S')}"
-        )
-        created_library = create_library(client, args.workspace_id, library_name)
-        library_id = created_library["id"]
-
-    uploads = [] if args.skip_upload else upload_documents(client, library_id, all_documents)
+    uploads = []
     minimum_readable_count = len(all_documents)
-    timeline, answer_ready_seconds, quiet_seconds = wait_for_library_state(
-        client,
-        library_id,
-        minimum_readable_count,
-        args.poll_interval_seconds,
-        args.wait_timeout_seconds,
-    )
-    if answer_ready_seconds is None or quiet_seconds is None:
-        print(
-            json.dumps(
-                {
-                    "error": "benchmark_library_not_ready",
-                    "expectedReadableDocumentCount": minimum_readable_count,
-                    "lastState": timeline[-1] if timeline else None,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            file=sys.stderr,
-        )
-        return 2
-
+    failure_code = "benchmark_library_preparation_failed"
     try:
-        server_document_bytes = verify_server_corpus_bytes(
+        if not args.skip_upload:
+            target_library = resolve_upload_library(client, args)
+            if not library_id:
+                created_library = target_library
+                library_id = target_library["id"]
+            uploads = upload_documents(client, library_id, all_documents)
+        timeline, answer_ready_seconds, quiet_seconds = wait_for_library_state(
             client,
             library_id,
-            all_documents,
+            minimum_readable_count,
+            args.poll_interval_seconds,
+            args.wait_timeout_seconds,
         )
-    except (RuntimeError, requests.RequestException) as error:
-        print(
-            json.dumps(
-                {"error": "benchmark_corpus_verification_failed", "detail": str(error)},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            file=sys.stderr,
+        if answer_ready_seconds is None or quiet_seconds is None:
+            print(json.dumps({
+                "error": "benchmark_library_not_ready",
+                "expectedReadableDocumentCount": minimum_readable_count,
+                "lastState": timeline[-1] if timeline else None,
+            }, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 2
+        failure_code = "benchmark_corpus_verification_failed"
+        verified_corpus = verify_server_corpus_bytes(
+            client,
+            expected_documents,
+            workspace_id=args.workspace_id,
+            library_id=library_id,
         )
+        server_document_bytes = verified_corpus.document_bytes
+        verified_catalog = verified_corpus.catalog
+        library_summary = fetch_library_summary(client, library_id)
+    except (RuntimeError, ValueError, requests.RequestException, KeyError) as error:
+        detail = type(error).__name__ if isinstance(error, requests.RequestException) else str(error)
+        print(json.dumps({"error": failure_code, "detail": detail}), file=sys.stderr)
         return 2
 
-    library_summary = fetch_library_summary(client, library_id)
     graph_topology = None
     if ordinary_target is None:
         topology_counts = fetch_topology_counts(client, library_id)
@@ -4254,14 +5000,13 @@ def main() -> int:
         }
         if data_state_identity is not None:
             payload["dataStateIdentity"] = data_state_identity
-        if args.output:
-            write_json(Path(args.output).resolve(), payload)
-        if args.output_dir:
-            write_json(Path(args.output_dir).resolve() / "upload.result.json", payload)
+        for path in results.reports:
+            write_json(path, payload)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     suite_results = []
+    seen_sessions: set[str] = set()
     host_midflight = None
     completed_case_count = 0
     total_case_count = sum(len(cases) for _, _, cases, _ in suite_payloads)
@@ -4272,26 +5017,34 @@ def main() -> int:
         ordered_cases = permute_cases_for_round(
             cases,
             args.round_id,
-            str(payload.get("suiteId") or suite_path.stem),
+            payload["suiteId"],
         )
         for case in ordered_cases:
-            session = create_query_session(client, library_id)
-            query_session_ids.append(session["id"])
             try:
+                session_id = create_query_session(client, library_id)
+                if session_id in seen_sessions:
+                    raise TurnIdentityError("query session was already used by another case")
+                seen_sessions.add(session_id)
+                query_session_ids.append(session_id)
                 case_results.append(
                     run_case(
                         client,
                         args.workspace_id,
                         library_id,
-                        session["id"],
+                        session_id,
                         case,
                         args.query_top_k,
+                        verified_catalog=verified_catalog,
                     )
                 )
             except OrdinaryAttestationError as error:
                 print(f"ordinary benchmark aborted: {error}", file=sys.stderr)
                 return 2
-            except requests.RequestException as error:
+            except InvalidTurnResponse as error:
+                failed = failed_case_result(case, error)
+                failed.update(querySessionId=session_id, answerLatencyMs=error.latency_ms)
+                case_results.append(failed)
+            except (requests.RequestException, ValueError) as error:
                 print(
                     f"case {case.case_id} failed to execute: "
                     f"{type(error).__name__}: {error}",
@@ -4304,11 +5057,11 @@ def main() -> int:
         suite_result = {
             "generatedAt": utc_now_iso(),
             "suite": {
-                "suiteId": payload.get("suiteId"),
+                "suiteId": payload["suiteId"],
                 "description": payload.get("description"),
                 "path": str(suite_path),
             },
-            "strictBlocking": bool(payload.get("strictBlocking", True)),
+            "strictBlocking": payload.get("strictBlocking", True),
             "integrity": build_suite_integrity(
                 payload,
                 cases,
@@ -4401,15 +5154,12 @@ def main() -> int:
     if graph_topology is not None:
         matrix_result["graphTopology"] = graph_topology
 
-    if args.output:
-        write_json(Path(args.output), matrix_result)
-    if args.output_dir:
-        output_dir = Path(args.output_dir)
-        write_json(output_dir / "matrix.result.json", matrix_result)
-        for suite_result in suite_results:
-            suite_path = Path(suite_result["suite"]["path"])
-            write_json(output_dir / f"{suite_path.stem}.result.json", suite_result)
-        append_rank_trend(output_dir, matrix_result)
+    for path in results.reports:
+        write_json(path, matrix_result)
+    if results.rank_trend:
+        for path, suite_result in zip(results.suites, suite_results, strict=True):
+            write_json(path, suite_result)
+        append_rank_trend(results.rank_trend, matrix_result)
 
     print(json.dumps(matrix_result, ensure_ascii=False, indent=2))
 

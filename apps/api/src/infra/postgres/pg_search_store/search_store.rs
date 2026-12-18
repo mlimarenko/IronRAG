@@ -99,6 +99,22 @@ impl SearchStore for PgSearchStore {
         self.upsert_ingest_chunk_vectors_bulk_fenced_impl(rows, fence, active_profile_source).await
     }
 
+    async fn upsert_ingest_chunk_vectors_bulk_fenced_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        rows: &[KnowledgeChunkVectorRow],
+        fence: &VectorWriteFence,
+        active_profile_source: &dyn ActiveEmbeddingProfileSource,
+    ) -> anyhow::Result<i64> {
+        self.upsert_ingest_chunk_vectors_bulk_fenced_in_transaction_impl(
+            transaction,
+            rows,
+            fence,
+            active_profile_source,
+        )
+        .await
+    }
+
     async fn prepare_chunk_vector_rebuild_lane(
         &self,
         library_id: Uuid,

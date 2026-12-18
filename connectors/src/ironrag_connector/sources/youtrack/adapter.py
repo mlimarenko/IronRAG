@@ -468,7 +468,7 @@ class YouTrackAdapter(SourceAdapter):
                 ),
             )
         if not current_matches_ref:
-            return SourceFetchDeferred("article changed during materialization")
+            return SourceFetchDeferred("article changed during materialization", current_ref)
         title = _article_title(article)
         readable_id = _optional_string(article.get("idReadable")) or article_id
         payload = _render_article_markdown(title, projected)
@@ -542,7 +542,7 @@ class YouTrackAdapter(SourceAdapter):
                 ),
             )
         if not current_matches_ref:
-            return SourceFetchDeferred("issue changed during materialization")
+            return SourceFetchDeferred("issue changed during materialization", current_ref)
         title = _issue_title(issue)
         readable_id = _optional_string(issue.get("idReadable")) or issue_id
         payload = _render_issue_markdown(title, readable_id, projected)

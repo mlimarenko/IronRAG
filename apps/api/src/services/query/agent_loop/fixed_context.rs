@@ -8,7 +8,7 @@ use crate::domains::query_ir::QueryLanguage;
 /// UI parent agent loop. The retrieval stage already assembled enough
 /// evidence to answer the question: `prepare_answer_query` builds
 /// `answer_context` out of the top retrieved chunks, graph-aware
-/// neighbours, recent documents, and the library summary. Handing that
+/// neighbours, and the library summary. Handing that
 /// context to the model in one or two fixed-evidence round-trips keeps
 /// direct MCP calls and UI-agent `grounded_answer` tool calls on the
 /// same citation set.
@@ -64,6 +64,7 @@ pub(crate) enum LiteralRevisionRequest<'a> {
         conversation_history: &'a [ChatMessage],
         original_answer: &'a str,
         unsupported_literals: &'a [String],
+        required_literals: &'a [String],
         grounded_context: &'a str,
     },
     InventoryCoverage {
@@ -121,6 +122,7 @@ pub(crate) async fn run_literal_revision_turn(
             conversation_history,
             original_answer,
             unsupported_literals,
+            required_literals,
             grounded_context,
         } => (
             library_id,
@@ -132,7 +134,7 @@ pub(crate) async fn run_literal_revision_turn(
                 "Provided in the `ironrag_literal_revision_context` runtime tool result.",
                 original_answer,
                 unsupported_literals,
-                None,
+                required_literals,
             ),
             "literal-fidelity revision LLM call failed",
         ),
@@ -310,6 +312,7 @@ pub(super) async fn run_fixed_context_turn(
         evidence_manifest: AgentEvidenceManifest::default(),
         evidence_selection_bounded: None,
         child_query_execution_ids: Vec::new(),
+        child_clarifications: Vec::new(),
         debug_iterations: vec![debug_iteration],
         agent_loop: None,
     })

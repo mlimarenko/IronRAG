@@ -250,7 +250,7 @@ impl GraphService {
 
         let stale_evidence = state
             .graph_store
-            .list_evidence_by_revision(revision_id)
+            .list_evidence_by_revision((&revision).into(), None)
             .await
             .context("failed to load knowledge evidence rows for invalidation")?;
         let mut marked_stale = 0usize;

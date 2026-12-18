@@ -6,6 +6,7 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 }
 const baseURL = `http://127.0.0.1:${port}`
 const isCi = Boolean(process.env.CI)
+const testBundle = `node_modules/.cache/playwright-${port}`
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -40,9 +41,11 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: `npm run dev -- --host 127.0.0.1 --port ${port} --strictPort`,
+    // Bundle once for fresh browser contexts. Keep DEV-only mocks out of dist.
+    command: `npm run build:dev -- --outDir ${testBundle} && npm run preview -- --outDir ${testBundle} --host 127.0.0.1 --port ${port} --strictPort`,
     url: baseURL,
     env: {
+      NODE_ENV: 'development',
       VITE_ENABLE_MOCKS: 'true',
     },
     reuseExistingServer: !isCi,

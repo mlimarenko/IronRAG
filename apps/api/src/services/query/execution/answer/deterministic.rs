@@ -186,7 +186,13 @@ pub(crate) fn build_deterministic_grounded_answer(
     if query_ir_requires_remediation_synthesis(query_ir) {
         return None;
     }
-    let answer = build_table_summary_grounded_answer(question, Some(query_ir), chunks)
+    if query_ir.act == super::QueryAct::RetrieveValue
+        && chunks.iter().any(super::is_source_unit_runtime_chunk)
+    {
+        // A generic technical match cannot resolve an ambiguous record key.
+        return build_structured_source_unit_inventory_answer(question, query_ir, chunks);
+    }
+    build_table_summary_grounded_answer(question, Some(query_ir), chunks)
         .or_else(|| build_table_row_grounded_answer(question, Some(query_ir), chunks))
         .or_else(|| {
             build_setup_configuration_anchor_candidate(question, query_ir, chunks)
@@ -197,16 +203,5 @@ pub(crate) fn build_deterministic_grounded_answer(
         .or_else(|| build_update_procedure_sequence_answer(query_ir, chunks))
         .or_else(|| build_focused_document_answer(question, query_ir, chunks))
         .or_else(|| build_structured_source_unit_inventory_answer(question, query_ir, chunks))
-        .or_else(|| build_deterministic_technical_answer(question, query_ir, evidence, chunks))?;
-    Some(augment_deterministic_grounded_answer_with_evidence(answer, question, query_ir, chunks))
-}
-
-pub(in crate::services::query::execution) fn augment_deterministic_grounded_answer_with_evidence(
-    answer: String,
-    question: &str,
-    query_ir: &QueryIR,
-    chunks: &[RuntimeMatchedChunk],
-) -> String {
-    let _ = (question, query_ir, chunks);
-    answer
+        .or_else(|| build_deterministic_technical_answer(question, query_ir, evidence, chunks))
 }

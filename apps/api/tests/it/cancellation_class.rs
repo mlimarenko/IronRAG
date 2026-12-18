@@ -35,6 +35,7 @@ use ironrag_backend::{
 };
 
 use crate::content_lifecycle_support::ContentLifecycleFixture;
+use crate::postgres_activity::single_connection_pool;
 
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
@@ -178,7 +179,7 @@ fn admin_auth(workspace_id: Uuid) -> AuthContext {
         principal_id: Uuid::now_v7(),
         parent_principal_id: None,
         workspace_id: Some(workspace_id),
-        token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken),
+        token_kind: AuthTokenKind::Principal(PrincipalKind::ApiToken, 1),
         scopes: vec!["workspace_admin".to_string()],
         grants: Vec::new(),
         workspace_memberships: Vec::new(),
@@ -823,10 +824,7 @@ async fn reprocess_does_not_cancel_a_newer_job_on_the_same_base() -> anyhow::Res
             reprocess_single_document(state, None, principal, Some(key.to_owned()), id)
         };
         let mut other = fixture.state.clone();
-        other.persistence.postgres = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with((*pool.connect_options()).clone())
-            .await?;
+        other.persistence.postgres = single_connection_pool(pool).await?;
         let pid = sqlx::query_scalar("select pg_backend_pid()")
             .fetch_one(&other.persistence.postgres)
             .await?;
@@ -837,7 +835,7 @@ async fn reprocess_does_not_cancel_a_newer_job_on_the_same_base() -> anyhow::Res
             check_pending_retry(pool, id, &original).await?;
             // Both callers observed the same mutation before the first commit.
             let unblock = async {
-                crate::postgres_activity::wait_for_backend_lock(pool, pid, "catalog_library")
+                crate::postgres_activity::wait_for_backend_lock(pool, pid, "content.admission:")
                     .await?;
                 let _ = probe.release.send(());
                 Ok::<_, anyhow::Error>(())
@@ -1195,7 +1193,11 @@ async fn plant_batch_delete_parent(
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
 async fn aborted_batch_delete_worker_settles_parent() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let fixture = ContentLifecycleFixture::create().await?;
+    use ironrag_backend::infra::repositories::content_mutation_repository;
+
+    // Reserve a connection for the test lock plus room for each delete's
+    // document lock, admission and cleanup without exhausting the pool.
+    let fixture = ContentLifecycleFixture::create_with_pool_limit(10).await?;
 
     let result = async {
         let pool = fixture.state.persistence.postgres.clone();
@@ -1204,6 +1206,10 @@ async fn aborted_batch_delete_worker_settles_parent() -> Result<(), Box<dyn Erro
         let parent_id =
             plant_batch_delete_parent(&fixture, principal_id, document_ids.len()).await?;
 
+        // Keep one deletion pending even if the other two finish before the abort.
+        let pending =
+            content_mutation_repository::acquire_content_document_lock(&pool, document_ids[2])
+                .await?;
         let probe = one_shot_pause_probe::install();
         let worker = spawn_batch_delete_worker_for_test(
             fixture.state.clone(),
@@ -1225,6 +1231,7 @@ async fn aborted_batch_delete_worker_settles_parent() -> Result<(), Box<dyn Erro
         let aborted = worker.await;
         assert!(aborted.is_err(), "the worker must be aborted, not completed");
         let _ = probe.release.send(());
+        pending.rollback().await?;
 
         wait_for_no_non_terminal_parent_ops(
             &pool,
@@ -1235,6 +1242,11 @@ async fn aborted_batch_delete_worker_settles_parent() -> Result<(), Box<dyn Erro
         .await
         .context("the aborted batch-delete worker left a non-terminal parent operation")?;
 
+        let state = &fixture.state;
+        let progress =
+            state.application_services.ops.get_async_operation_progress(state, parent_id).await?;
+        assert!((1..=2).contains(&progress.completed));
+        assert_eq!(progress.failed, 0);
         let (status, failure_code) = sqlx::query_as::<_, (String, Option<String>)>(
             "select status::text, failure_code from ops_async_operation where id = $1",
         )
@@ -1376,12 +1388,270 @@ async fn wait_for_revision_source_absent(
     }
 }
 
-/// IRG-203 SITE-6: the inline upload writes the content-addressed source blob
-/// *before* the admission transaction commits a revision that references it. A
-/// caller aborted in that window — a client disconnect, a proxy abandoning the
-/// request — must not leave the blob orphaned: the armed
-/// `PersistedRevisionSourceGuard` reclaims it on drop, and no committed
-/// revision references the key.
+fn staged_upload(fixture: &ContentLifecycleFixture) -> UploadInlineDocumentCommand {
+    UploadInlineDocumentCommand {
+        enrichment_scope: None,
+        workspace_id: fixture.workspace_id,
+        library_id: fixture.library_id,
+        external_key: Some(format!("staged-{}", Uuid::now_v7())),
+        idempotency_key: None,
+        requested_by_principal_id: None,
+        request_surface: "rest".to_string(),
+        source_identity: None,
+        file_name: "staged.txt".to_string(),
+        title: None,
+        document_hint: None,
+        mime_type: Some("text/plain".to_string()),
+        file_bytes: b"staged source bytes\n".to_vec(),
+        parent_external_key: None,
+    }
+}
+
+fn staged_key(command: &UploadInlineDocumentCommand) -> String {
+    ContentStorageService::build_revision_storage_key(
+        command.workspace_id,
+        command.library_id,
+        &command.file_name,
+        &format!("sha256:{}", hex::encode(Sha256::digest(&command.file_bytes))),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn catalog_delete_waits_before_stashing_and_restores_bytes_on_commit_failure()
+-> anyhow::Result<()> {
+    use ironrag_backend::infra::repositories::content_mutation_repository;
+
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = Box::pin(async {
+        let state = &fixture.state;
+        let pool = &state.persistence.postgres;
+        let command = staged_upload(&fixture);
+        let key = staged_key(&command);
+        state.application_services.content.upload_inline_document(state, command.clone()).await?;
+        sqlx::raw_sql(
+            "create function refuse_library_delete() returns trigger language plpgsql as $$
+             begin perform pg_advisory_xact_lock(812, 2); raise exception 'reject catalog delete'; end $$;
+             create constraint trigger refuse_library_delete after delete on catalog_library
+             deferrable initially deferred for each row execute function refuse_library_delete()",
+        )
+        .execute(pool)
+        .await?;
+        let mut deleting = state.clone();
+        deleting.persistence.postgres = single_connection_pool(pool).await?;
+        for workspace in [false, true] {
+            let mut reader = content_mutation_repository::acquire_content_library_storage_lock(
+                pool, fixture.library_id,
+            ).await?;
+            let reader_pid = sqlx::query_scalar("select pg_backend_pid(), pg_advisory_lock(812, 2)")
+                .fetch_one(&mut *reader).await?;
+            let delete = async {
+                let catalog = &deleting.application_services.catalog;
+                if workspace {
+                    catalog.delete_workspace(&deleting, fixture.workspace_id).await.map(|_| ())
+                } else {
+                    catalog.delete_library(&deleting, fixture.library_id).await.map(|_| ())
+                }
+            };
+            let inspect = async {
+                // The old path reached the deferred trigger after moving the directory.
+                // The new path must instead queue behind the snapshot before that move.
+                let waiting = crate::postgres_activity::wait_for_blocked_query(pool, reader_pid, "").await;
+                let bytes = state.content_storage.read_revision_source(&key).await;
+                reader.close().await?;
+                waiting?;
+                Ok::<_, anyhow::Error>(bytes)
+            };
+            let (outcome, during) = tokio::join!(delete, inspect);
+            anyhow::ensure!(matches!(outcome, Err(ApiError::Internal)), "unexpected delete outcome: {outcome:?}");
+            assert_eq!(state.content_storage.read_revision_source(&key).await?, command.file_bytes);
+            assert_eq!(during?.context("catalog deletion moved bytes under a snapshot reader")?, command.file_bytes);
+            let owners: i64 = sqlx::query_scalar("select count(*) from content_revision where storage_key=$1")
+                .bind(&key).fetch_one(pool).await?;
+            assert_eq!(owners, 1);
+        }
+        deleting.persistence.postgres.close().await;
+        Ok(())
+    }).await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn catalog_delete_waits_for_staged_uploads_without_blocking_a_sibling_library()
+-> anyhow::Result<()> {
+    use ironrag_backend::infra::repositories::catalog_repository;
+
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = Box::pin(async {
+        let state = &fixture.state;
+        let pool = &state.persistence.postgres;
+        let sibling = catalog_repository::create_library(
+            pool,
+            fixture.workspace_id,
+            "sibling",
+            "Sibling",
+            None,
+            None,
+        )
+        .await?;
+        sqlx::raw_sql(
+            "create function refuse_catalog_delete() returns trigger language plpgsql as $$
+             begin raise exception 'reject catalog delete'; end $$;
+             create constraint trigger refuse_catalog_delete after delete on catalog_library
+             deferrable initially deferred for each row execute function refuse_catalog_delete()",
+        )
+        .execute(pool)
+        .await?;
+        let mut writer = state.clone();
+        writer.persistence.postgres = single_connection_pool(pool).await?;
+        for workspace in [false, true] {
+            let mut command = staged_upload(&fixture);
+            command.file_bytes =
+                format!("source before workspace delete: {workspace}").into_bytes();
+            let key = staged_key(&command);
+            let pid = sqlx::query_scalar("select pg_backend_pid()")
+                .fetch_one(&writer.persistence.postgres)
+                .await?;
+            let probe = one_shot_pause_probe::install();
+            let upload = writer
+                .application_services
+                .content
+                .upload_inline_document(&writer, command.clone());
+            let check = async {
+                tokio::time::timeout(Duration::from_secs(5), probe.reached).await??;
+                let delete = async {
+                    let catalog = &state.application_services.catalog;
+                    if workspace {
+                        catalog.delete_workspace(state, fixture.workspace_id).await.map(|_| ())
+                    } else {
+                        catalog.delete_library(state, fixture.library_id).await.map(|_| ())
+                    }
+                };
+                let inspect = async {
+                    crate::postgres_activity::wait_for_blocked_query(
+                        pool,
+                        pid,
+                        "pg_advisory_lock(",
+                    )
+                    .await?;
+                    assert_eq!(
+                        state.content_storage.read_revision_source(&key).await?,
+                        command.file_bytes
+                    );
+                    if !workspace {
+                        let neighbor = UploadInlineDocumentCommand {
+                            library_id: sibling.id,
+                            ..staged_upload(&fixture)
+                        };
+                        state
+                            .application_services
+                            .content
+                            .upload_inline_document(state, neighbor)
+                            .await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                let (outcome, observed) = tokio::join!(delete, async move {
+                    let observed = inspect.await;
+                    drop(probe.release);
+                    observed
+                });
+                observed?;
+                anyhow::ensure!(
+                    matches!(outcome, Err(ApiError::Internal)),
+                    "unexpected deletion: {outcome:?}"
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            let (admission, observed) = tokio::join!(upload, check);
+            observed?;
+            let revision =
+                admission?.mutation.items[0].result_revision_id.context("missing revision")?;
+            let owner: String =
+                sqlx::query_scalar("select storage_key from content_revision where id=$1")
+                    .bind(revision)
+                    .fetch_one(pool)
+                    .await?;
+            assert_eq!(owner, key);
+            assert_eq!(state.content_storage.read_revision_source(&key).await?, command.file_bytes);
+        }
+        writer.persistence.postgres.close().await;
+        Ok(())
+    })
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn cancelled_web_snapshot_keeps_its_lock_until_the_page_owns_the_file() -> anyhow::Result<()>
+{
+    use crate::{
+        web_ingest_fixture::WebIngestFixture,
+        web_ingest_support::{DOWNLOAD_TEXT, WebTestServer},
+    };
+    let fixture = WebIngestFixture::create("web_snapshot_cancellation").await?;
+    let server = WebTestServer::start().await?;
+    let result = Box::pin(async {
+        let pool = &fixture.state.persistence.postgres;
+        sqlx::raw_sql(
+            "create function hold_page_link() returns trigger language plpgsql as $$
+             begin perform pg_advisory_xact_lock(812, 1); return new; end $$;
+             create trigger hold_page_link before update on content_web_discovered_page
+             for each row when (new.snapshot_storage_key is not null and old.snapshot_storage_key is null)
+             execute function hold_page_link()",
+        )
+        .execute(pool)
+        .await?;
+        let url = server.url("/download.txt");
+        let key = fixture.snapshot_key(&url, DOWNLOAD_TEXT.as_bytes());
+        let mut state = fixture.state.clone();
+        state.persistence.postgres = single_connection_pool(pool).await?;
+        let single = fixture.submit_single_page_run(url.clone()).await?;
+        let recursive = fixture.submit_recursive_run(url.clone(), "same_host", Some(1), Some(2)).await?;
+        for run in [single, recursive] {
+            let mut gate = pool.begin().await?;
+            let pid = sqlx::query_scalar("select pg_backend_pid(), pg_advisory_xact_lock(812, 1)")
+                .fetch_one(&mut *gate).await?;
+            let worker = tokio::spawn({
+                let state = state.clone();
+                async move {
+                    Box::pin(state.application_services.web_ingest.execute_recursive_discovery_job(&state, run.run_id)).await
+                }
+            });
+            let blocked = crate::postgres_activity::wait_for_blocked_query(pool, pid, "update content_web_discovered_page").await;
+            let available: (bool, bool) = sqlx::query_as(
+                "select pg_try_advisory_xact_lock(hashtextextended($1, 0)),
+                        pg_try_advisory_xact_lock(hashtextextended($2, 0))",
+            )
+            .bind(format!("content.revision.source:{key}"))
+            .bind(format!("content.library.storage:{}", fixture.library_id))
+            .fetch_one(&mut *gate)
+            .await?;
+            let bytes = state.content_storage.read_revision_source(&key).await;
+            worker.abort();
+            let cancelled = worker.await;
+            gate.commit().await?;
+            blocked?;
+            anyhow::ensure!(cancelled.is_err_and(|error| error.is_cancelled()));
+            assert_eq!(available, (false, false));
+            assert_eq!(bytes?, DOWNLOAD_TEXT.as_bytes());
+            wait_for_revision_source_absent(&state.content_storage, &key, Duration::from_secs(5)).await?;
+            let references: i64 = sqlx::query_scalar("select count(*) from content_revision where storage_key=$1")
+                .bind(&key).fetch_one(pool).await?;
+            assert_eq!(references, 0);
+        }
+        state.persistence.postgres.close().await;
+        Ok(())
+    }).await;
+    server.shutdown().await?;
+    fixture.cleanup().await?;
+    result
+}
+
 #[tokio::test]
 #[ignore = "requires local postgres with required extensions"]
 async fn aborted_inline_upload_reclaims_staged_source_blob()
@@ -1389,53 +1659,19 @@ async fn aborted_inline_upload_reclaims_staged_source_blob()
     let fixture = ContentLifecycleFixture::create().await?;
 
     let result = async {
-        let workspace_id = fixture.workspace_id;
-        let library_id = fixture.library_id;
-        let file_name = "irg203-site6-staged.txt";
-        let payload = b"IRG-203 SITE-6 staged source bytes\n";
-        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(payload)));
-        let storage_key = ContentStorageService::build_revision_storage_key(
-            workspace_id,
-            library_id,
-            file_name,
-            &checksum,
-        );
-
-        // Park the upload between its blob write and admission, then abort the
-        // caller exactly in that window.
+        let command = staged_upload(&fixture);
+        let storage_key = staged_key(&command);
         let probe = one_shot_pause_probe::install();
         let caller = tokio::spawn({
             let state = fixture.state.clone();
+            let staged = command.clone();
             async move {
-                state
-                    .application_services
-                    .content
-                    .upload_inline_document(
-                        &state,
-                        UploadInlineDocumentCommand {
-                            enrichment_scope: None,
-                            workspace_id,
-                            library_id,
-                            external_key: Some(format!("irg203-site6-{}", Uuid::now_v7())),
-                            idempotency_key: None,
-                            requested_by_principal_id: None,
-                            request_surface: "rest".to_string(),
-                            source_identity: None,
-                            file_name: file_name.to_string(),
-                            title: Some(file_name.to_string()),
-                            document_hint: None,
-                            mime_type: Some("text/plain".to_string()),
-                            file_bytes: payload.to_vec(),
-                            parent_external_key: None,
-                        },
-                    )
-                    .await
+                state.application_services.content.upload_inline_document(&state, staged).await
             }
         });
 
-        probe
-            .reached
-            .await
+        tokio::time::timeout(Duration::from_secs(10), probe.reached)
+            .await?
             .context("the inline upload never paused between its blob write and admission")?;
         // The probe fires after the persist, so the staged blob must exist now.
         assert!(
@@ -1448,6 +1684,19 @@ async fn aborted_inline_upload_reclaims_staged_source_blob()
             "the staged blob must be present between the write and admission",
         );
 
+        // A staged file must not need a second pool slot to commit its revision.
+        let mut state = fixture.state.clone();
+        state.persistence.postgres = single_connection_pool(&state.persistence.postgres).await?;
+        let content = &state.application_services.content;
+        let neighbor = UploadInlineDocumentCommand {
+            external_key: Some("neighbor".to_string()),
+            file_bytes: b"different contents under the same name".to_vec(),
+            ..command.clone()
+        };
+        let neighbor_key = staged_key(&neighbor);
+        let accepted = content.upload_inline_document(&state, neighbor.clone()).await;
+        let competing = content.upload_inline_document(&state, command).await;
+        state.persistence.postgres.close().await;
         caller.abort();
         let cancelled = caller.await;
         assert!(cancelled.is_err(), "the caller task must be cancelled, not completed");
@@ -1472,10 +1721,136 @@ async fn aborted_inline_upload_reclaims_staged_source_blob()
             referencing, 0,
             "the aborted upload must not have committed a revision referencing the staged key",
         );
+        accepted.context("a different object must be admitted before the parked upload ends")?;
+        assert!(matches!(
+            competing,
+            Err(ApiError::ServiceUnavailable { kind: "database_contention", .. })
+        ));
+        assert_eq!(
+            state.content_storage.read_revision_source(&neighbor_key).await?,
+            neighbor.file_bytes
+        );
         Ok(())
     }
     .await;
 
+    fixture.cleanup().await?;
+    result
+}
+
+async fn cancel_upload_during_handoff<T>(
+    fixture: &ContentLifecycleFixture,
+    upload: UploadInlineDocumentCommand,
+    next_owner: impl Future<Output = Result<T, ApiError>>,
+) -> anyhow::Result<T> {
+    use crate::postgres_activity::wait_for_blocked_query;
+    let pool = &fixture.state.persistence.postgres;
+    let mut blocker = pool.begin().await?;
+    sqlx::query("select id from catalog_library where id=$1 for update")
+        .bind(fixture.library_id)
+        .execute(&mut *blocker)
+        .await?;
+    let mut first = fixture.state.clone();
+    let cleanup_pool = single_connection_pool(pool).await?;
+    first.persistence.postgres = cleanup_pool.clone();
+    let pid = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&cleanup_pool).await?;
+    let parked = one_shot_pause_probe::install();
+    let abandoned = tokio::spawn(async move {
+        first.application_services.content.upload_inline_document(&first, upload).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.reached).await??;
+    let handoff = async {
+        let writer = wait_for_blocked_query(pool, pid, "pg_advisory_xact_lock(").await?;
+        abandoned.abort();
+        assert!(abandoned.await.is_err_and(|error| error.is_cancelled()));
+        // The second owner has the file lock but cannot commit until the library is free.
+        let cleanup = wait_for_blocked_query(pool, writer, "pg_advisory_xact_lock(").await?;
+        assert_eq!(cleanup, pid);
+        blocker.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (accepted, observed) = tokio::join!(next_owner, handoff);
+    observed?;
+    cleanup_pool.close().await;
+    Ok(accepted?)
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn aborted_upload_waits_for_the_next_owner_of_the_same_source() -> anyhow::Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let state = &fixture.state;
+        let pool = &state.persistence.postgres;
+        let command = staged_upload(&fixture);
+        let key = staged_key(&command);
+        cancel_upload_during_handoff(
+            &fixture,
+            command.clone(),
+            state.application_services.content.upload_inline_document(state, command.clone()),
+        )
+        .await?;
+        let count: i64 =
+            sqlx::query_scalar("select count(*) from content_revision where storage_key=$1")
+                .bind(&key)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(count, 1);
+        assert_eq!(state.content_storage.read_revision_source(&key).await?, command.file_bytes);
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn late_source_binding_protects_the_file_from_a_cancelled_upload() -> anyhow::Result<()> {
+    let fixture = ContentLifecycleFixture::create().await?;
+    let result = async {
+        let state = &fixture.state;
+        let pool = &state.persistence.postgres;
+        let document = create_reprocessable_document(&fixture).await?;
+        let (revision, key): (Uuid, String) =
+            sqlx::query_as("select id, storage_key from content_revision where document_id = $1")
+                .bind(document)
+                .fetch_one(pool)
+                .await?;
+        sqlx::query("update content_revision set storage_key = null where id = $1")
+            .bind(revision)
+            .execute(pool)
+            .await?;
+        sqlx::query("update knowledge_revision set storage_ref = null where revision_id = $1")
+            .bind(revision)
+            .execute(pool)
+            .await?;
+        let bytes = state.content_storage.read_revision_source(&key).await?;
+        let upload = UploadInlineDocumentCommand {
+            file_name: "reprocess-base.txt".to_owned(),
+            file_bytes: bytes.clone(),
+            ..staged_upload(&fixture)
+        };
+        assert_eq!(staged_key(&upload), key);
+        let resolved = cancel_upload_during_handoff(
+            &fixture,
+            upload,
+            state.application_services.content.resolve_revision_storage_key(state, revision),
+        )
+        .await?;
+        assert_eq!(resolved.as_ref(), Some(&key));
+        let stored: (String, String) = sqlx::query_as(
+            "select c.storage_key, k.storage_ref from content_revision c
+             join knowledge_revision k on k.revision_id=c.id where c.id=$1",
+        )
+        .bind(revision)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(stored, (key.clone(), key.clone()));
+        assert_eq!(state.content_storage.read_revision_source(&key).await?, bytes);
+        Ok(())
+    }
+    .await;
     fixture.cleanup().await?;
     result
 }

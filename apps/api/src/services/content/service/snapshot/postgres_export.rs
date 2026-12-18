@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) async fn export_pg_catalog_library<W>(
     builder: &mut Builder<W>,
-    pool: &PgPool,
+    connection: &mut sqlx::PgConnection,
     library_id: Uuid,
     inventory_parts: &mut Vec<SnapshotEntryDigest>,
 ) -> anyhow::Result<u64>
@@ -12,7 +12,7 @@ where
     let row: serde_json::Value =
         sqlx::query_scalar("SELECT row_to_json(l)::jsonb FROM catalog_library l WHERE l.id = $1")
             .bind(library_id)
-            .fetch_optional(pool)
+            .fetch_optional(connection)
             .await
             .context("load catalog_library row")?
             .ok_or_else(|| anyhow!("library {library_id} disappeared during export"))?;
@@ -35,7 +35,7 @@ where
 /// secret and must be re-issued on the target stack.
 pub(super) async fn export_pg_workspace_scope<W>(
     builder: &mut Builder<W>,
-    pool: &PgPool,
+    connection: &mut sqlx::PgConnection,
     library_id: Uuid,
     inventory_parts: &mut Vec<SnapshotEntryDigest>,
 ) -> anyhow::Result<Vec<(String, u64)>>
@@ -45,7 +45,7 @@ where
     let workspace_id: Uuid =
         sqlx::query_scalar("SELECT workspace_id FROM catalog_library WHERE id = $1")
             .bind(library_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *connection)
             .await
             .context("load workspace id for library")?
             .ok_or_else(|| anyhow!("library {library_id} disappeared during export"))?;
@@ -56,7 +56,7 @@ where
     let ws_row: serde_json::Value =
         sqlx::query_scalar("SELECT row_to_json(w)::jsonb FROM catalog_workspace w WHERE w.id = $1")
             .bind(workspace_id)
-            .fetch_optional(pool)
+            .fetch_optional(connection)
             .await
             .context("load catalog_workspace row")?
             .ok_or_else(|| anyhow!("workspace {workspace_id} disappeared during export"))?;
@@ -81,22 +81,17 @@ where
 /// a dangling FK.
 pub(super) async fn export_pg_ai_config_scope<W>(
     builder: &mut Builder<W>,
-    pool: &PgPool,
+    connection: &mut sqlx::PgConnection,
     library_id: Uuid,
     inventory_parts: &mut Vec<SnapshotEntryDigest>,
 ) -> anyhow::Result<Vec<(String, u64)>>
 where
     W: AsyncWrite + Unpin + Send + Sync,
 {
-    let mut tx = pool.begin().await.context("begin ai-config snapshot export")?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await
-        .context("set ai-config snapshot export isolation")?;
     let workspace_id: Uuid =
         sqlx::query_scalar("SELECT workspace_id FROM catalog_library WHERE id = $1")
             .bind(library_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *connection)
             .await
             .context("load workspace id for ai-config export")?
             .ok_or_else(|| anyhow!("library {library_id} disappeared during ai-config export"))?;
@@ -156,12 +151,11 @@ where
         let rows: Vec<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str()))
             .bind(workspace_id)
             .bind(library_id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *connection)
             .await
             .with_context(|| format!("export ai-config table `{table}`"))?;
         exported_rows.push((*table, rows));
     }
-    tx.commit().await.context("commit ai-config snapshot export")?;
 
     let mut counts = Vec::<(String, u64)>::with_capacity(exported_rows.len());
     for (table, rows) in exported_rows {
@@ -199,7 +193,7 @@ where
         // default, so a headless document's vectors stay in the archive.
         query = query.bind(false);
     }
-    let mut stream = query.fetch(ctx.pool);
+    let mut stream = query.fetch(&mut *ctx.connection);
     let mut buffer: Vec<u8> = Vec::with_capacity(CHUNK_BYTES_SOFT_CAP + 1024);
     let mut part_no: u32 = 0;
     let mut row_count: u64 = 0;
@@ -230,7 +224,7 @@ where
 }
 
 pub(super) async fn list_pg_vector_relations_for_library(
-    pool: &PgPool,
+    connection: &mut sqlx::PgConnection,
     library_id: Uuid,
 ) -> anyhow::Result<Vec<String>> {
     let relations = sqlx::query_scalar::<_, String>(
@@ -240,7 +234,7 @@ pub(super) async fn list_pg_vector_relations_for_library(
          ORDER BY relation_name",
     )
     .bind(library_id)
-    .fetch_all(pool)
+    .fetch_all(connection)
     .await
     .context("list snapshot vector relations")?;
     relations

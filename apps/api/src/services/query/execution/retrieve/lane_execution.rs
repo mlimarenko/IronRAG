@@ -46,7 +46,7 @@ fn retrieval_span(name: &'static str) -> tracing::Span {
 /// Wrap any future so it emits a `stage`-kind turn span (elapsed_ms) into the
 /// active inspector sink. Complements `timed_lane` for retrieve phases that do
 /// not return `Vec<RuntimeMatchedChunk>` (merges, graph evidence, index loads).
-pub(super) async fn timed_stage<Fut>(name: &'static str, fut: Fut) -> Fut::Output
+pub(crate) async fn timed_stage<Fut>(name: &'static str, fut: Fut) -> Fut::Output
 where
     Fut: std::future::Future,
 {
@@ -97,6 +97,7 @@ pub(super) struct InitialCompanionRequest<'a> {
     pub(super) library_id: Uuid,
     pub(super) question: &'a str,
     pub(super) targeted_document_ids: &'a BTreeSet<Uuid>,
+    pub(super) primary_document_ids: &'a BTreeSet<Uuid>,
     pub(super) plan_keywords: &'a [String],
     pub(super) document_index: &'a HashMap<Uuid, KnowledgeDocumentRow>,
     pub(super) query_ir: Option<&'a QueryIR>,

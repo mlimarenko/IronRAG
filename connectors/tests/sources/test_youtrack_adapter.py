@@ -394,13 +394,6 @@ async def test_one_item_operation_pushes_only_fresh_authorized_observation(
         def resolve(self, ref: object) -> object:
             return object()
 
-    class Pidfile:
-        def acquire(self) -> None:
-            pass
-
-        def release(self) -> None:
-            pass
-
     class Orchestrator:
         async def push_ref(self, ref: object, *, enrichment_scope: str | None = None) -> object:
             assert enrichment_scope is None
@@ -423,7 +416,6 @@ async def test_one_item_operation_pushes_only_fresh_authorized_observation(
         adapter=adapter,
         ironrag=IronRag(),
         router=Router(),
-        pidfile=Pidfile(),
         state=SimpleNamespace(close=lambda: None),
         orchestrator=Orchestrator(),
     )
@@ -488,7 +480,6 @@ async def test_one_item_unrouted_preserves_document_and_journal(
         adapter=adapter,
         ironrag=ironrag,
         router=router,
-        pidfile=SimpleNamespace(acquire=lambda: None, release=lambda: None),
         state=SimpleNamespace(close=lambda: None),
         orchestrator=orchestrator,
     )

@@ -202,37 +202,6 @@ async fn persist_finalized_attempt(
     })
 }
 
-pub(super) fn attempt_finalization_owns_linked_operation(job_kind: &str) -> bool {
-    job_kind != "web_discovery"
-}
-
-async fn update_finalize_async_operation(
-    state: &AppState,
-    operation_id: Option<Uuid>,
-    job_kind: &str,
-    next_queue_state: &str,
-    failure_code: Option<String>,
-) -> Result<(), ApiError> {
-    // A web-discovery job closes only the crawl/discovery phase. The run-level
-    // operation remains processing until every exact materialized child item
-    // settles; web-run settlement owns that terminal transition atomically
-    // with the run and aggregate mutation. Marking it ready here races that
-    // settlement and exposes a completed operation while content is pending.
-    if !attempt_finalization_owns_linked_operation(job_kind) {
-        return Ok(());
-    }
-    let status = match next_queue_state {
-        "completed" => ASYNC_OP_STATUS_READY,
-        "failed" => ASYNC_OP_STATUS_FAILED,
-        "queued" => "accepted",
-        _ => ASYNC_OP_STATUS_PROCESSING,
-    };
-    let completed_at =
-        matches!(status, ASYNC_OP_STATUS_READY | ASYNC_OP_STATUS_FAILED).then(Utc::now);
-    let failure_code = (status == ASYNC_OP_STATUS_FAILED).then_some(failure_code).flatten();
-    update_linked_async_operation(state, operation_id, status, completed_at, failure_code).await
-}
-
 impl IngestService {
     pub async fn finalize_attempt(
         &self,
@@ -240,7 +209,6 @@ impl IngestService {
         command: FinalizeAttemptCommand,
     ) -> Result<IngestAttempt, ApiError> {
         let current_stage = normalize_optional_stage(command.current_stage.clone())?;
-        let failure_code = command.failure_code.clone();
         let (attempt, job) = load_leased_finalize_rows(state, &command).await?;
         let decision = finalize_decision(&command, &attempt);
         let lifecycle_event =
@@ -252,14 +220,6 @@ impl IngestService {
             current_stage,
             FinalizeRows { attempt: &attempt, job: &job, decision: &decision },
             lifecycle_event.as_ref(),
-        )
-        .await?;
-        update_finalize_async_operation(
-            state,
-            job.async_operation_id,
-            &job.job_kind,
-            &decision.next_queue_state,
-            failure_code,
         )
         .await?;
         let finished_at = row.finished_at.unwrap_or_else(Utc::now);

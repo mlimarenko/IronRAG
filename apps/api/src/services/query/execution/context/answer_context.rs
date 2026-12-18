@@ -33,9 +33,7 @@ pub(crate) fn assemble_answer_context(
     // metadata (pipeline state, recent uploads, mutating preview excerpts)
     // is intentionally NOT included here — it would make the prompt
     // change between calls during active ingestion and break MCP–UI
-    // parity (constitution §16). The same diagnostic signals are still
-    // surfaced to the UI via `RuntimeStructuredQueryLibrarySummary` for
-    // operator visibility, but they never reach the LLM answer step.
+    // parity (constitution §16).
     let mut sections = vec![
         [
             "Library summary".to_string(),

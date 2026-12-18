@@ -124,6 +124,29 @@ impl EvidenceBudget {
         EvidenceAdmission::Retained
     }
 
+    /// Continuations enlarge an existing entry; a replay never reaches admission.
+    pub(crate) fn try_admit_count_breakdown(
+        &mut self,
+        documents: &[ironrag_contracts::assistant::semantic_verification::WordCountDocument],
+        prior_len: Option<usize>,
+    ) -> bool {
+        let bytes = super::word_count::breakdown_bytes(documents);
+        if let Some(len) = prior_len {
+            let previous = super::word_count::breakdown_bytes(&documents[..len]);
+            let next = self.evidence_utf8_bytes.saturating_add(bytes.saturating_sub(previous));
+            if next > MAX_EVIDENCE_UTF8_BYTES {
+                return false;
+            }
+            self.evidence_utf8_bytes = next;
+        } else {
+            if !self.fits(bytes) {
+                return false;
+            }
+            self.charge(bytes);
+        }
+        true
+    }
+
     pub(crate) fn try_admit_document_reference(
         &mut self,
         reference: &AssistantGroundingDocumentReference,
@@ -150,6 +173,25 @@ impl EvidenceBudget {
             text_bytes,
         );
         EvidenceAdmission::Retained
+    }
+
+    pub(crate) fn promote_exact_reference(
+        &mut self,
+        reference: &AssistantGroundingDocumentReference,
+    ) {
+        let Some(window) = reference.exact_chunk_window else {
+            return;
+        };
+        let key = (
+            reference.document_id,
+            window.revision_id,
+            reference.slice_start_offset,
+            reference.slice_end_offset,
+        );
+        if self.document_reference_ids.remove(&key) && !self.chunk_ids.insert(window.chunk_id) {
+            self.source_entries -= 1;
+            self.evidence_utf8_bytes -= document_reference_evidence_bytes(reference);
+        }
     }
 
     fn admit_chunk_unchecked(&mut self, chunk_id: Uuid, text_bytes: usize) {
@@ -203,60 +245,91 @@ impl BoundedEvidenceRetention {
     }
 }
 
-/// Overview anchors compete for the same bytes and entries as ranked chunks.
+/// Anchors compete for the same bytes and entries as ranked chunks.
 /// Admission priority changes membership under pressure, never the returned rank order.
 pub(crate) fn retain_bounded_chunks(
     chunks: &mut Vec<RuntimeMatchedChunk>,
     budget: &mut EvidenceBudget,
     query_ir: &QueryIR,
     document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
+    graph_lines: &[&super::super::SelectedGraphContextLine],
 ) -> BoundedEvidenceRetention {
-    let mut reserved = HashSet::new();
-    for rank in super::super::source_context::overview_evidence_anchor_ranks(
+    let anchors = super::super::source_context::evidence_anchor_ranks(
         query_ir,
         chunks,
         document_index,
-    ) {
-        let chunk = &chunks[rank];
-        if budget.try_admit_chunk(chunk.chunk_id, chunk_evidence_bytes(chunk))
-            == EvidenceAdmission::Retained
-        {
+        graph_lines,
+    );
+    retain_with_anchors(chunks, budget, anchors, |budget, chunk| {
+        budget.try_admit_chunk(chunk.chunk_id, chunk_evidence_bytes(chunk))
+    })
+}
+
+/// Storage order is not relevance order. Reserve the prompt's matching segments
+/// before earlier rows can exhaust the verifier budget for a focused lookup.
+pub(crate) fn retain_bounded_blocks(
+    blocks: &mut Vec<KnowledgeStructuredBlockRow>,
+    budget: &mut EvidenceBudget,
+    query_ir: &QueryIR,
+    focus: Option<(Uuid, &[RuntimeMatchedChunk])>,
+) -> BoundedEvidenceRetention {
+    let anchors = if budget.fits(0)
+        && (blocks.len() + budget.source_entries > MAX_SOURCE_ENTRIES
+            || !budget.fits(blocks.iter().map(block_evidence_bytes).sum()))
+    {
+        if let Some((document_id, chunks)) = focus {
+            let mut revisions = chunks
+                .iter()
+                .filter(|chunk| chunk.document_id == document_id)
+                .map(|chunk| chunk.revision_id);
+            if let Some(revision) = revisions.next()
+                && revisions.all(|id| id == revision)
+            {
+                super::super::answer::prepared_segment_anchor_ranks(
+                    query_ir,
+                    blocks,
+                    Some((document_id, revision)),
+                )
+            } else {
+                Vec::new()
+            }
+        } else {
+            super::super::answer::prepared_segment_anchor_ranks(query_ir, blocks, None)
+        }
+    } else {
+        Vec::new()
+    };
+    retain_with_anchors(blocks, budget, anchors, |budget, block| {
+        budget.try_admit_block(block.block_id, block_evidence_bytes(block))
+    })
+}
+
+fn retain_with_anchors<T>(
+    entries: &mut Vec<T>,
+    budget: &mut EvidenceBudget,
+    anchors: Vec<usize>,
+    admit: impl Fn(&mut EvidenceBudget, &T) -> EvidenceAdmission,
+) -> BoundedEvidenceRetention {
+    let mut reserved = HashSet::new();
+    for rank in anchors {
+        if admit(budget, &entries[rank]) == EvidenceAdmission::Retained {
             reserved.insert(rank);
         }
     }
     let mut retention = BoundedEvidenceRetention::default();
-    let mut kept = Vec::with_capacity(chunks.len().min(MAX_SOURCE_ENTRIES));
-    for (rank, chunk) in chunks.drain(..).enumerate() {
+    let mut kept = Vec::with_capacity(entries.len().min(MAX_SOURCE_ENTRIES));
+    for (rank, entry) in entries.drain(..).enumerate() {
         if reserved.contains(&rank) {
-            kept.push(chunk);
+            kept.push(entry);
             continue;
         }
-        match budget.try_admit_chunk(chunk.chunk_id, chunk_evidence_bytes(&chunk)) {
-            EvidenceAdmission::Retained => kept.push(chunk),
+        match admit(budget, &entry) {
+            EvidenceAdmission::Retained => kept.push(entry),
             EvidenceAdmission::Duplicate => retention.duplicates += 1,
             EvidenceAdmission::OverBudget => retention.over_budget += 1,
         }
     }
-    *chunks = kept;
-    retention.measurement = budget.measurement();
-    retention
-}
-
-/// Keeps the highest-ranked distinct structured blocks that fit `budget`.
-pub(crate) fn retain_bounded_blocks(
-    blocks: &mut Vec<KnowledgeStructuredBlockRow>,
-    budget: &mut EvidenceBudget,
-) -> BoundedEvidenceRetention {
-    let mut retention = BoundedEvidenceRetention::default();
-    let mut kept = Vec::with_capacity(blocks.len().min(MAX_SOURCE_ENTRIES));
-    for block in blocks.drain(..) {
-        match budget.try_admit_block(block.block_id, block_evidence_bytes(&block)) {
-            EvidenceAdmission::Retained => kept.push(block),
-            EvidenceAdmission::Duplicate => retention.duplicates += 1,
-            EvidenceAdmission::OverBudget => retention.over_budget += 1,
-        }
-    }
-    *blocks = kept;
+    *entries = kept;
     retention.measurement = budget.measurement();
     retention
 }
@@ -349,6 +422,9 @@ pub(crate) fn measure_selected_evidence(
         budget.admit_block_unchecked(block.block_id, block_evidence_bytes(block));
     }
     for reference in &grounding.document_references {
+        if reference.exact_chunk_window.is_some_and(|window| chunk_ids.contains(&window.chunk_id)) {
+            continue;
+        }
         let revision_id = reference.revision_id.unwrap_or_else(Uuid::nil);
         let text_bytes =
             if reference.excerpt.trim().is_empty() { 0 } else { reference.excerpt.len() };
@@ -361,6 +437,9 @@ pub(crate) fn measure_selected_evidence(
         );
     }
 
+    for count in &grounding.word_counts {
+        budget.charge(super::word_count::breakdown_bytes(&count.evidence));
+    }
     let measurement = budget.measurement();
     if measurement.source_entries > MAX_SOURCE_ENTRIES {
         return Err(SemanticPreparationError::TooManySources(preparation_limit(
@@ -381,7 +460,7 @@ pub(crate) fn measure_selected_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::query_ir::{QueryAct, QueryScope};
+    use crate::domains::query_ir::{EntityMention, EntityRole, QueryAct, QueryScope};
     use crate::services::query::execution::chunk_support::MAX_EVIDENCE_SOURCE_UTF8_BYTES;
     use crate::services::query::execution::types::RuntimeChunkScoreKind;
 
@@ -496,6 +575,39 @@ mod tests {
     }
 
     #[test]
+    fn exact_document_window_and_selected_chunk_are_measured_once() {
+        let window = crate::mcp_types::McpExactChunkWindow {
+            workspace_id: Uuid::from_u128(20),
+            library_id: Uuid::from_u128(21),
+            document_id: Uuid::from_u128(10),
+            revision_id: Uuid::from_u128(11),
+            chunk_id: Uuid::from_u128(1),
+            start_offset: 0,
+            end_offset: 5,
+        };
+        let grounding = AssistantGroundingEvidence {
+            document_references: vec![AssistantGroundingDocumentReference {
+                exact_chunk_window: Some(window),
+                document_id: window.document_id,
+                revision_id: Some(window.revision_id),
+                document_title: "doc".into(),
+                source_uri: None,
+                source_access: None,
+                slice_start_offset: 0,
+                slice_end_offset: 5,
+                excerpt: "alpha".into(),
+                rank: 1,
+            }],
+            ..Default::default()
+        };
+        let selected =
+            measure_selected_evidence(&[chunk(1, "alpha")], &empty_evidence(), &grounding).unwrap();
+        assert_eq!(selected.measurement.source_entries, 1);
+        assert_eq!(selected.measurement.evidence_utf8_bytes, 5);
+        assert_eq!(selected.chunk_ids, BTreeSet::from([window.chunk_id]));
+    }
+
+    #[test]
     fn duplicate_block_identity_is_charged_once() {
         let mut evidence = empty_evidence();
         evidence.structured_blocks =
@@ -566,7 +678,7 @@ mod tests {
         ];
         let mut budget = EvidenceBudget::new();
         let ir = QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
-        let retention = retain_bounded_chunks(&mut chunks, &mut budget, &ir, &HashMap::new());
+        let retention = retain_bounded_chunks(&mut chunks, &mut budget, &ir, &HashMap::new(), &[]);
         assert_eq!(
             chunks.iter().map(|chunk| chunk.chunk_id).collect::<Vec<_>>(),
             vec![Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3),]
@@ -587,7 +699,7 @@ mod tests {
         ];
         let mut budget = EvidenceBudget::new();
         let ir = QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
-        let retention = retain_bounded_chunks(&mut chunks, &mut budget, &ir, &HashMap::new());
+        let retention = retain_bounded_chunks(&mut chunks, &mut budget, &ir, &HashMap::new(), &[]);
         // First source fits the per-source cap; second would exceed the
         // aggregate and is skipped; the later small source still fits.
         assert_eq!(
@@ -603,7 +715,8 @@ mod tests {
     fn retain_bounded_blocks_measures_distinct_segments() {
         let mut blocks = vec![block(1, "segment-a"), block(1, "segment-a"), block(2, "segment-b")];
         let mut budget = EvidenceBudget::new();
-        let retention = retain_bounded_blocks(&mut blocks, &mut budget);
+        let ir = QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+        let retention = retain_bounded_blocks(&mut blocks, &mut budget, &ir, None);
         assert_eq!(blocks.len(), 2);
         assert_eq!(retention.duplicates, 1);
         assert_eq!(retention.measurement.source_entries, 2);
@@ -611,6 +724,169 @@ mod tests {
             retention.measurement.evidence_utf8_bytes,
             "segment-a".len() + "segment-b".len()
         );
+    }
+
+    #[test]
+    fn focused_segment_survives_the_entry_limit_in_source_order() {
+        let mut ir =
+            QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+        ir.target_entities
+            .push(EntityMention { label: "check_capacity".into(), role: EntityRole::Subject });
+        let question = "Which status does check_capacity report?";
+        let mut blocks = (1..=MAX_SOURCE_ENTRIES as u128)
+            .map(|id| {
+                let mut segment = block(id, "check_capacity_old");
+                segment.heading_trail.push("check_capacity".into());
+                segment
+            })
+            .collect::<Vec<_>>();
+        let target = MAX_SOURCE_ENTRIES as u128 + 1;
+        blocks.push(block(target, "check_capacity: ready"));
+        let mut budget = EvidenceBudget::new();
+        let retention = retain_bounded_blocks(&mut blocks, &mut budget, &ir, None);
+        assert_eq!(retention.over_budget, 1);
+        assert_eq!(retention.measurement.source_entries, MAX_SOURCE_ENTRIES);
+        assert_eq!(blocks.last().unwrap().ordinal, target as i32);
+        let prompt = super::super::super::answer::render_prepared_segment_section(
+            question,
+            Some(&ir),
+            &blocks,
+            false,
+        );
+        assert!(prompt.contains("check_capacity: ready"));
+    }
+
+    #[test]
+    fn renderer_focus_reserves_only_matching_revision_segments_in_mixed_evidence() {
+        use super::super::super::authoritative_answer_context::{
+            build_authoritative_answer_context_for_focus, focus_document_id,
+        };
+        use crate::domains::query_ir::{DocumentHint, LiteralKind, LiteralSpan};
+
+        let question = "In guide.md, find token in the Settings table.";
+        let mut ir =
+            QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+        ir.document_focus = Some(DocumentHint { hint: "guide.md".into() });
+        ir.literal_constraints
+            .push(LiteralSpan { text: "token".into(), kind: LiteralKind::Identifier });
+        let chunks = (1..=26)
+            .map(|id| {
+                let mut item = chunk(id, "ordinary chunk");
+                item.document_label = "guide.md".into();
+                item
+            })
+            .collect::<Vec<_>>();
+        let focus = focus_document_id(question, &ir, &chunks);
+        assert_eq!(focus, Some(Uuid::from_u128(10)));
+        let target = 80;
+        let blocks = (1..=88)
+            .map(|id| {
+                let mut item =
+                    block(id, if id == target { "token = enabled" } else { "ordinary row" });
+                if id % 5 != 0 {
+                    item.document_id = Uuid::from_u128(10);
+                    item.revision_id = Uuid::from_u128(11);
+                } else {
+                    item.text = "token = foreign".into();
+                    item.normalized_text = item.text.clone();
+                }
+                item
+            })
+            .collect::<Vec<_>>();
+        // The target must belong to the renderer's document.
+        let mut blocks = blocks;
+        blocks[(target - 1) as usize].document_id = Uuid::from_u128(10);
+        blocks[(target - 1) as usize].revision_id = Uuid::from_u128(11);
+        blocks[(target - 1) as usize].text = "token = enabled".into();
+        blocks[(target - 1) as usize].normalized_text = "token = enabled".into();
+        let select = |ir: &QueryIR,
+                      chunks: &[RuntimeMatchedChunk],
+                      focus: Option<Uuid>,
+                      rows: &[KnowledgeStructuredBlockRow]| {
+            let mut rows = rows.to_vec();
+            let mut budget = EvidenceBudget::from_chunks(chunks);
+            retain_bounded_blocks(&mut rows, &mut budget, ir, focus.map(|id| (id, chunks)));
+            rows
+        };
+        let selected = select(&ir, &chunks, focus, &blocks);
+        assert!(selected.iter().any(|b| b.block_id == Uuid::from_u128(target)));
+        assert!(selected.iter().any(|b| b.block_id == Uuid::from_u128(5)));
+        assert!(selected.windows(2).all(|pair| pair[0].ordinal < pair[1].ordinal));
+        let mut evidence = empty_evidence();
+        evidence.structured_blocks = selected;
+        let rendered = build_authoritative_answer_context_for_focus(
+            question,
+            &ir,
+            None,
+            &evidence,
+            &chunks,
+            &[],
+            focus,
+        );
+        assert!(rendered.contains("token = enabled"));
+        assert!(!rendered.contains("token = foreign"));
+
+        let contains_target = |rows: Vec<KnowledgeStructuredBlockRow>| {
+            rows.iter().any(|b| b.block_id == Uuid::from_u128(target))
+        };
+        assert!(!contains_target(select(&ir, &chunks, None, &blocks)));
+        let mut other_revision = chunks.clone();
+        other_revision[0].revision_id = Uuid::from_u128(99);
+        assert!(!contains_target(select(&ir, &other_revision, focus, &blocks)));
+        let mut stale = blocks.clone();
+        stale[0].revision_id = Uuid::from_u128(99);
+        assert!(!contains_target(select(&ir, &chunks, focus, &stale)));
+        let mut other_act = ir.clone();
+        other_act.act = QueryAct::Describe;
+        assert!(!contains_target(select(&other_act, &chunks, focus, &blocks)));
+    }
+
+    #[test]
+    fn focused_segment_respects_the_byte_limit_and_does_not_reorder_a_slice() {
+        use crate::domains::query_ir::{SourceSliceDirection, SourceSliceFilter, SourceSliceSpec};
+
+        let mut ir =
+            QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+        let target = "лимит: 10";
+        ir.target_entities
+            .push(EntityMention { label: "лимит".into(), role: EntityRole::Subject });
+        let mut initial = EvidenceBudget::new();
+        initial.try_admit_chunk(Uuid::from_u128(1), MAX_EVIDENCE_SOURCE_UTF8_BYTES);
+        initial.try_admit_chunk(
+            Uuid::from_u128(2),
+            MAX_EVIDENCE_UTF8_BYTES - MAX_EVIDENCE_SOURCE_UTF8_BYTES - target.len(),
+        );
+        let select = |ir: &QueryIR| {
+            let mut blocks =
+                vec![block(1, "other"), block(2, "лимит: too large"), block(3, target)];
+            let result = retain_bounded_blocks(&mut blocks, &mut initial.clone(), ir, None);
+            assert_eq!(result.over_budget, 2);
+            assert_eq!(blocks.len(), 1);
+            (blocks[0].ordinal, result.measurement.evidence_utf8_bytes)
+        };
+        assert_eq!(select(&ir), (3, MAX_EVIDENCE_UTF8_BYTES));
+        ir.source_slice = Some(SourceSliceSpec {
+            direction: SourceSliceDirection::Head,
+            count: Some(1),
+            filter: SourceSliceFilter::None,
+        });
+        assert_eq!(select(&ir).0, 1);
+    }
+
+    #[test]
+    fn identifier_priority_does_not_cross_revision_or_visible_text_boundaries() {
+        use super::super::super::answer::prepared_segment_anchor_ranks;
+        use crate::domains::query_ir::{LiteralKind, LiteralSpan};
+
+        let mut ir =
+            QueryIR::test_with_act_scope(QueryAct::RetrieveValue, QueryScope::SingleDocument);
+        ir.literal_constraints
+            .push(LiteralSpan { text: "pool_size".into(), kind: LiteralKind::Identifier });
+        let prefix = " ".repeat(MAX_EVIDENCE_SOURCE_UTF8_BYTES);
+        let mut blocks = [block(1, &format!("{prefix}pool_size")), block(2, "pool_size = 8")];
+        assert_eq!(prepared_segment_anchor_ranks(&ir, &blocks, None), [1]);
+        blocks[1].revision_id = Uuid::now_v7();
+        assert!(prepared_segment_anchor_ranks(&ir, &blocks, None).is_empty());
     }
 
     #[test]

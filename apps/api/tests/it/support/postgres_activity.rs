@@ -5,6 +5,14 @@ use sqlx::{Connection, PgConnection, PgPool};
 
 const BACKEND_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) async fn single_connection_pool(pool: &PgPool) -> Result<PgPool, sqlx::Error> {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(BACKEND_LOCK_WAIT_TIMEOUT)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+}
+
 pub(crate) async fn wait_for_blocked_query(
     pool: &PgPool,
     blocker: i32,

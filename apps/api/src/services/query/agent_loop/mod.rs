@@ -43,6 +43,7 @@ use crate::{
         },
         router_support::ApiError,
     },
+    mcp_types::AGENT_READ_WINDOW_CHARS,
     services::ai_catalog_service::ResolvedRuntimeBinding,
     services::query::{
         assistant_grounding::{
@@ -54,7 +55,7 @@ use crate::{
             AgentLoopMetadata, AgentStopReason, LlmIterationDebug, ResponseToolCallDebug,
         },
         provider_billing::QueryProviderExecutionContext,
-        service::ExternalConversationTurn,
+        service::{ExternalConversationTurn, UiToolInvocation},
     },
 };
 
@@ -98,7 +99,8 @@ pub(crate) use fixed_context::{
 pub(crate) use state_machine::answer_surface_tool_defs;
 pub(crate) use state_machine::run_mcp_tool_agent_turn;
 pub(crate) use types::{
-    AgentLoopActivityEvent, AgentTurnFailure, AgentTurnResult, McpToolAgentTurnInput,
+    AgentChildClarification, AgentLoopActivityEvent, AgentTurnFailure, AgentTurnResult,
+    McpToolAgentTurnInput, semantic_clarifications_for_verification,
 };
 
 #[cfg(test)]

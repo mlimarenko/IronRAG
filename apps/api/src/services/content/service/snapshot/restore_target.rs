@@ -407,28 +407,20 @@ pub(super) fn postgres_restore_footprint_clause(table: &str) -> anyhow::Result<O
     Ok(Some(clause))
 }
 
-/// Lazy-ensure every per-dim vector shard derived from the snapshot's declared
-/// Postgres sections,
-/// so the import path can stream rows back in without first running a
-/// fresh ingest to materialize the collections. ANN + persistent index
-/// parameters come from the authoritative search-store config the target
-/// deployment is already running with — they are deployment-side knobs
-/// rather than snapshot payload, mirroring how new shards are created
-/// on first ingest of an unseen dim.
+/// Use the writer's DDL and the restore connection, even for an empty shard.
 pub(super) async fn ensure_manifest_vector_shards(
-    state: &AppState,
+    connection: &mut sqlx::PgConnection,
     manifest_sections: &SnapshotManifestSections,
 ) -> anyhow::Result<()> {
-    let search_store = &state.search_store;
     for (relation_name, dim) in &manifest_sections.vector_shards {
         if is_per_dim_chunk_vector_collection_name(relation_name) {
-            search_store.ensure_chunk_vector_shard(*dim).await.with_context(|| {
-                format!("ensure per-dim chunk vector shard {relation_name} for restore")
-            })?;
+            PgSearchStore::ensure_chunk_vector_relation_on(connection, *dim).await.with_context(
+                || format!("ensure per-dim chunk vector shard {relation_name} for restore"),
+            )?;
         } else {
-            search_store.ensure_entity_vector_shard(*dim).await.with_context(|| {
-                format!("ensure per-dim entity vector shard {relation_name} for restore")
-            })?;
+            PgSearchStore::ensure_entity_vector_relation_on(connection, *dim).await.with_context(
+                || format!("ensure per-dim entity vector shard {relation_name} for restore"),
+            )?;
         }
     }
     Ok(())

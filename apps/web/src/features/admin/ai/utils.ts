@@ -2,8 +2,25 @@ import type { UseQueryResult } from '@tanstack/react-query'
 import type { TFunction } from 'i18next'
 
 import { getApiProblem } from '@/shared/api'
+import { lifecycleStateLabel } from '@/shared/lib/enumLabels'
 import type { AIProvider, AIScopeKind } from '@/shared/types'
 import type { AiScopeContext } from '../model/aiConfig'
+
+/** Backend rejects only `disabled` and historical rows stay editable; new accounts allow `active` and `preview`. */
+export function isProviderSelectableForAccount(
+  lifecycleState: AIProvider['lifecycleState'],
+): boolean {
+  return lifecycleState === 'active' || lifecycleState === 'preview'
+}
+
+export function providerSelectLabel(
+  provider: Pick<AIProvider, 'displayName' | 'lifecycleState'>,
+  t: TFunction,
+): string {
+  return provider.lifecycleState === 'preview'
+    ? `${provider.displayName} (${lifecycleStateLabel(provider.lifecycleState, t)})`
+    : provider.displayName
+}
 
 export function editorRecord<T extends { id: string }>(
   id: string | null,

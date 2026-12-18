@@ -113,6 +113,11 @@ pub(in crate::services::query::execution) fn setup_preflight_document_ids(
     preflight_answer_chunks: &[RuntimeMatchedChunk],
     scoped_document_ids: Option<&HashSet<Uuid>>,
 ) -> Vec<Uuid> {
+    // Whole-revision blocks have no event time. The preflight already has
+    // blocks supported by the selected chunks.
+    if query_ir.resolved_event_window().is_some() {
+        return Vec::new();
+    }
     if let Some(document_ids) = scoped_document_ids
         && document_ids.len() == 1
     {

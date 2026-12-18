@@ -1,4 +1,3 @@
-use chrono::Utc;
 use tracing::error;
 use uuid::Uuid;
 
@@ -22,6 +21,7 @@ pub(super) async fn fail_ingest_job(
     state: &AppState,
     job_id: Uuid,
     worker_id: &str,
+    queue_lease_token: &str,
     error: &anyhow::Error,
 ) {
     let message = format!("{error:#}");
@@ -33,8 +33,26 @@ pub(super) async fn fail_ingest_job(
         return;
     }
 
-    mark_ingest_job_failed(state, &existing, job_id, worker_id, &message).await;
     let failure_code = ingest_job_failure_code(state, &existing, job_id).await;
+    if existing.queue_state != "failed" {
+        match ingest_repository::fail_claimed_ingest_job(
+            &state.persistence.postgres,
+            job_id,
+            worker_id,
+            queue_lease_token,
+            &failure_code,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(db_error) => {
+                error!(%worker_id, %job_id, ?db_error, original_error = %message,
+                    "failed to mark ingest job as failed");
+                return;
+            }
+        }
+    }
     reconcile_ingest_job_failure(state, &existing, job_id, worker_id, &failure_code, &message)
         .await;
 }
@@ -58,7 +76,7 @@ async fn load_ingest_job_for_failure(
 }
 
 fn ingest_job_failure_must_be_deferred(existing: &IngestJobRow, worker_id: &str) -> bool {
-    matches!(existing.queue_state.as_str(), "completed" | "canceled" | "queued")
+    !matches!(existing.queue_state.as_str(), "failed" | "leased")
         || exact_content_failure_requires_recovery(existing)
         || leased_by_another_worker(existing, worker_id)
 }
@@ -88,42 +106,6 @@ fn log_deferred_exact_content_failure(
         original_error = %message,
         "exact content ingest failure was left to atomic lifecycle recovery",
     );
-}
-
-async fn mark_ingest_job_failed(
-    state: &AppState,
-    existing: &IngestJobRow,
-    job_id: Uuid,
-    worker_id: &str,
-    message: &str,
-) {
-    if existing.queue_state == "failed" {
-        return;
-    }
-    let update = ingest_repository::UpdateIngestJob {
-        mutation_id: existing.mutation_id,
-        connector_id: existing.connector_id,
-        async_operation_id: existing.async_operation_id,
-        knowledge_document_id: existing.knowledge_document_id,
-        knowledge_revision_id: existing.knowledge_revision_id,
-        job_kind: existing.job_kind.clone(),
-        queue_state: "failed".to_string(),
-        priority: existing.priority,
-        dedupe_key: existing.dedupe_key.clone(),
-        available_at: existing.available_at,
-        completed_at: Some(Utc::now()),
-    };
-    if let Err(db_error) =
-        ingest_repository::update_ingest_job(&state.persistence.postgres, job_id, &update).await
-    {
-        error!(
-            %worker_id,
-            %job_id,
-            ?db_error,
-            original_error = %message,
-            "failed to mark ingest job as failed",
-        );
-    }
 }
 
 async fn ingest_job_failure_code(

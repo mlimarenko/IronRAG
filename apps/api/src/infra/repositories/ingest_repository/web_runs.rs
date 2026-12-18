@@ -4,6 +4,8 @@ use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+use crate::{domains::ingest::IngestJob, shared::web::ingest::WebRunState};
+
 #[derive(Debug, Clone, FromRow)]
 pub struct WebIngestRunRow {
     pub id: Uuid,
@@ -49,14 +51,6 @@ pub struct NewWebIngestRun<'a> {
     pub run_state: &'a str,
     pub requested_by_principal_id: Option<Uuid>,
     pub requested_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
-    pub failure_code: Option<&'a str>,
-    pub cancel_requested_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct UpdateWebIngestRun<'a> {
-    pub run_state: &'a str,
     pub completed_at: Option<DateTime<Utc>>,
     pub failure_code: Option<&'a str>,
     pub cancel_requested_at: Option<DateTime<Utc>>,
@@ -376,97 +370,197 @@ pub async fn list_web_run_counts_by_run_ids(
     .await
 }
 
-pub async fn update_web_ingest_run(
+pub async fn advance_web_ingest_run(
     postgres: &PgPool,
     run_id: Uuid,
-    input: &UpdateWebIngestRun<'_>,
-) -> Result<Option<WebIngestRunRow>, sqlx::Error> {
-    sqlx::query_as::<_, WebIngestRunRow>(
-        "update content_web_ingest_run
-         set run_state = $2::web_run_state,
-             completed_at = $3,
-             failure_code = $4,
-             cancel_requested_at = $5
-         where id = $1
-         returning
-            id,
-            mutation_id,
-            async_operation_id,
-            workspace_id,
-            library_id,
-            mode::text as mode,
-            seed_url,
-            normalized_seed_url,
-            boundary_policy::text as boundary_policy,
-            max_depth,
-            max_pages,
-            crawl_allow_patterns,
-            crawl_block_patterns,
-            materialization_allow_patterns,
-            materialization_block_patterns,
-            run_state::text as run_state,
-            requested_by_principal_id,
-            requested_at,
-            completed_at,
-            failure_code,
-            cancel_requested_at",
+    next: WebRunState,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "with advanced as (
+             update content_web_ingest_run
+             set run_state = $2::web_run_state
+             where id = $1 and cancel_requested_at is null
+               and ((run_state = 'accepted' and $2::web_run_state in ('discovering', 'processing'))
+                 or (run_state = 'discovering' and $2::web_run_state = 'processing'))
+             returning id, async_operation_id, workspace_id, library_id
+         )
+         update ops_async_operation o set status = 'processing'
+         from advanced r
+         where o.id = r.async_operation_id and o.subject_id = r.id
+           and o.workspace_id = r.workspace_id and o.library_id = r.library_id
+           and o.subject_kind = 'content_web_ingest_run' and o.status = 'accepted'",
     )
     .bind(run_id)
-    .bind(input.run_state)
-    .bind(input.completed_at)
-    .bind(input.failure_code)
-    .bind(input.cancel_requested_at)
-    .fetch_optional(postgres)
-    .await
+    .bind(next.as_str())
+    .execute(postgres)
+    .await?;
+    Ok(())
 }
 
-pub async fn finalize_web_ingest_run(
+pub async fn request_web_run_cancellation(
     postgres: &PgPool,
     run_id: Uuid,
-    input: &UpdateWebIngestRun<'_>,
-) -> Result<Option<WebIngestRunRow>, sqlx::Error> {
-    sqlx::query_as::<_, WebIngestRunRow>(
-        "update content_web_ingest_run
-         set run_state = $2::web_run_state,
-             completed_at = $3,
-             failure_code = $4,
-             cancel_requested_at = $5
-         where id = $1
-           and run_state not in ('completed', 'completed_partial', 'failed', 'canceled')
-         returning
-            id,
-            mutation_id,
-            async_operation_id,
-            workspace_id,
-            library_id,
-            mode::text as mode,
-            seed_url,
-            normalized_seed_url,
-            boundary_policy::text as boundary_policy,
-            max_depth,
-            max_pages,
-            crawl_allow_patterns,
-            crawl_block_patterns,
-            materialization_allow_patterns,
-            materialization_block_patterns,
-            run_state::text as run_state,
-            requested_by_principal_id,
-            requested_at,
-            completed_at,
-            failure_code,
-            cancel_requested_at",
+    requested_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let mut tx = postgres.begin().await?;
+    let mutation_id = sqlx::query_scalar(
+        "select r.mutation_id from catalog_library l
+         join content_web_ingest_run r on r.library_id = l.id and r.workspace_id = l.workspace_id
+         where r.id = $1 for no key update of l",
     )
     .bind(run_id)
-    .bind(input.run_state)
-    .bind(input.completed_at)
-    .bind(input.failure_code)
-    .bind(input.cancel_requested_at)
-    .fetch_optional(postgres)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    let mutation = lock_web_mutation(&mut tx, mutation_id).await?;
+    let run = lock_web_settlement_run(&mut tx, run_id, mutation_id, &mutation).await?;
+    if terminal_mutation_state(&run.run_state)?.is_some() {
+        return Ok(());
+    }
+    cancel_web_work(&mut tx, run, WebCancellation::Run, requested_at).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
-pub async fn get_web_run_counts(
-    postgres: &PgPool,
+enum WebCancellation {
+    Run,
+    Discovery,
+    Page { id: Uuid, job_id: Uuid },
+}
+
+/// A discovery job owns unqueued candidates, not the work already handed to page jobs.
+pub(super) async fn cancel_web_job(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &IngestJob,
+) -> anyhow::Result<bool> {
+    let subject = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>)>(
+        "select r.id, r.mutation_id, p.id from ops_async_operation o
+         left join content_web_discovered_page p
+           on o.subject_kind = 'content_web_discovered_page' and p.id = o.subject_id
+         join content_web_ingest_run r on r.workspace_id = o.workspace_id and r.library_id = o.library_id
+          and (($4 = 'web_discovery' and o.subject_kind = 'content_web_ingest_run'
+                and o.subject_id = r.id and o.id = r.async_operation_id and r.mutation_id = $5)
+            or ($4 = 'web_materialize_page' and r.mode = 'recursive_crawl' and p.run_id = r.id))
+         where o.id = $1 and o.workspace_id = $2 and o.library_id = $3",
+    )
+    .bind(job.async_operation_id)
+    .bind(job.workspace_id)
+    .bind(job.library_id)
+    .bind(&job.job_kind)
+    .bind(job.mutation_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((run_id, mutation_id, page_id)) = subject else {
+        return Ok(false);
+    };
+    let mutation = lock_web_mutation(tx, mutation_id).await?;
+    let run = lock_web_settlement_run(tx, run_id, mutation_id, &mutation).await?;
+    // A partial discovery failure can leave a live page job. Its cancellation
+    // must not change the recorded outcome of the run.
+    if page_id.is_none() && terminal_mutation_state(&run.run_state)?.is_some() {
+        return Ok(false);
+    }
+    let scope = match page_id {
+        Some(id) => WebCancellation::Page { id, job_id: job.id },
+        // A filtered seed can still yield links. Only processing runs can
+        // have handed pages to other jobs.
+        None if run.mode == "recursive_crawl" && run.run_state == "discovering" => {
+            WebCancellation::Run
+        }
+        None => WebCancellation::Discovery,
+    };
+    cancel_web_work(tx, run, scope, Utc::now()).await
+}
+
+async fn cancel_web_work(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    mut run: WebSettlementRunRow,
+    scope: WebCancellation,
+    at: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    if matches!(scope, WebCancellation::Run) && run.cancel_requested_at.is_none() {
+        sqlx::query("update content_web_ingest_run set cancel_requested_at = $2 where id = $1")
+            .bind(run.id)
+            .bind(at)
+            .execute(&mut **tx)
+            .await?;
+        run.cancel_requested_at = Some(at);
+    }
+    let page_id = match scope {
+        WebCancellation::Page { id, .. } => Some(id),
+        _ => None,
+    };
+    let pages = sqlx::query_scalar::<_, Uuid>(
+        "update content_web_discovered_page
+         set candidate_state = 'canceled', classification_reason = 'cancel_requested', updated_at = $2
+         where run_id = $1 and mutation_item_id is null
+           and candidate_state in ('discovered', 'eligible', 'queued', 'processing')
+           and ($3::uuid is null or (id = $3 and candidate_state in ('queued', 'processing')))
+           and (not $4 or candidate_state in ('discovered', 'eligible')
+                or ($5 and candidate_state = 'processing'))
+         returning id",
+    )
+    .bind(run.id)
+    .bind(at)
+    .bind(page_id)
+    .bind(matches!(scope, WebCancellation::Discovery))
+    .bind(run.mode == "single_page")
+    .fetch_all(&mut **tx)
+    .await?;
+    if pages.is_empty() && !matches!(scope, WebCancellation::Run) {
+        return Ok(false);
+    }
+    let jobs = match scope {
+        WebCancellation::Run => {
+            let ids = sqlx::query_scalar::<_, Uuid>(
+                "select j.id from ingest_job j join ops_async_operation o on o.id = j.async_operation_id
+                 where j.workspace_id = $1 and j.library_id = $2
+                   and o.workspace_id = j.workspace_id and o.library_id = j.library_id
+                   and j.queue_state in ('queued', 'leased', 'paused') and j.completed_at is null
+                   and ((j.job_kind = 'web_discovery' and j.mutation_id = $3 and o.id = $4
+                         and o.subject_kind = 'content_web_ingest_run' and o.subject_id = $5)
+                     or (j.job_kind = 'web_materialize_page'
+                         and o.subject_kind = 'content_web_discovered_page' and o.subject_id = any($6)))
+                 order by j.id for update of j",
+            )
+            .bind(run.workspace_id)
+            .bind(run.library_id)
+            .bind(run.mutation_id)
+            .bind(run.async_operation_id)
+            .bind(run.id)
+            .bind(&pages)
+            .fetch_all(&mut **tx)
+            .await?;
+            super::jobs::cancel_queue_jobs(tx, &ids).await?;
+            ids
+        }
+        WebCancellation::Discovery => Vec::new(),
+        WebCancellation::Page { job_id, .. } => vec![job_id],
+    };
+    if !jobs.is_empty() {
+        sqlx::query(
+            "update ops_async_operation o set status = 'canceled', completed_at = $1
+             from ingest_job j where j.id = any($2) and j.async_operation_id = o.id
+               and j.job_kind = 'web_materialize_page' and j.queue_state = 'canceled'
+               and o.workspace_id = j.workspace_id and o.library_id = j.library_id
+               and o.subject_kind = 'content_web_discovered_page' and o.subject_id = any($3)
+               and o.status in ('accepted', 'processing')",
+        )
+        .bind(at)
+        .bind(&jobs)
+        .bind(&pages)
+        .execute(&mut **tx)
+        .await?;
+    }
+    if terminal_mutation_state(&run.run_state)?.is_none()
+        && !web_run_has_unsettled_pages(tx, &run).await?
+    {
+        complete_terminal_web_run(tx, &run, at, None).await?;
+    }
+    Ok(true)
+}
+
+pub async fn get_web_run_counts<'e>(
+    postgres: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     run_id: Uuid,
 ) -> Result<WebRunCountsRow, sqlx::Error> {
     sqlx::query_as::<_, WebRunCountsRow>(
@@ -499,16 +593,16 @@ fn terminal_mutation_state(run_state: &str) -> anyhow::Result<Option<&'static st
         "completed" | "completed_partial" => Ok(Some("applied")),
         "failed" => Ok(Some("failed")),
         "canceled" => Ok(Some("canceled")),
-        "processing" | "accepted" => Ok(None),
+        "processing" | "discovering" | "accepted" => Ok(None),
         other => anyhow::bail!("unsupported web run state {other}"),
     }
 }
 
 fn terminal_run_metadata(
-    terminal_state: crate::shared::web::ingest::WebRunState,
+    terminal_state: WebRunState,
     mode: &str,
 ) -> anyhow::Result<(&'static str, &'static str, Option<&'static str>)> {
-    use crate::shared::web::ingest::{WebRunFailureCode, WebRunState};
+    use crate::shared::web::ingest::WebRunFailureCode;
     match terminal_state {
         WebRunState::Completed | WebRunState::CompletedPartial => Ok(("applied", "ready", None)),
         WebRunState::Canceled => Ok(("canceled", "canceled", None)),
@@ -590,7 +684,7 @@ pub async fn settle_web_ingest_mutation_item(
         });
     }
 
-    if web_run_has_unsettled_pages(&mut transaction, &run).await? {
+    if run.run_state != "processing" || web_run_has_unsettled_pages(&mut transaction, &run).await? {
         let current_run_state = run.run_state;
         transaction.commit().await.context("finish partial web-page settlement")?;
         return Ok(SettleWebIngestMutationItemOutcome::Settled {
@@ -603,7 +697,7 @@ pub async fn settle_web_ingest_mutation_item(
     }
 
     let terminal_run_state =
-        complete_terminal_web_run(&mut transaction, &run, mutation_id, settled_at).await?;
+        complete_terminal_web_run(&mut transaction, &run, settled_at, None).await?;
 
     transaction.commit().await.context("commit web-page settlement")?;
     Ok(SettleWebIngestMutationItemOutcome::Settled {
@@ -664,24 +758,20 @@ fn derive_web_candidate_state(item_state: &str) -> anyhow::Result<&'static str> 
     }
 }
 
-/// Reports whether the run still has unsettled pages or is no longer
-/// `processing`, in which case this page settles partially rather than
-/// completing the run.
 async fn web_run_has_unsettled_pages(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run: &WebSettlementRunRow,
 ) -> anyhow::Result<bool> {
-    let active_pages = sqlx::query_scalar::<_, i64>(
-        "select count(*)::bigint
+    sqlx::query_scalar(
+        "select exists(select 1
          from content_web_discovered_page
          where run_id = $1
-           and candidate_state in ('discovered', 'eligible', 'queued', 'processing', 'materialized')",
+           and candidate_state in ('discovered', 'eligible', 'queued', 'processing', 'materialized'))",
     )
     .bind(run.id)
     .fetch_one(&mut **transaction)
     .await
-    .context("count unsettled web pages")?;
-    Ok(active_pages > 0 || run.run_state != "processing")
+    .context("check for unsettled web pages")
 }
 
 /// The aggregate mutation and the exact mutation item locked for settlement.
@@ -697,17 +787,7 @@ async fn lock_web_settlement_aggregate(
     mutation_item_id: Uuid,
     mutation_id: Uuid,
 ) -> anyhow::Result<WebSettlementAggregate> {
-    let mutation = sqlx::query_as::<_, (Uuid, Uuid, String)>(
-        "select workspace_id, library_id, mutation_state::text
-         from content_mutation
-         where id = $1
-         for update",
-    )
-    .bind(mutation_id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .context("lock web-run aggregate mutation")?
-    .context("web-run aggregate mutation disappeared")?;
+    let mutation = lock_web_mutation(transaction, mutation_id).await?;
     let item = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>, String)>(
         "select mutation_id, document_id, result_revision_id, item_state::text
          from content_mutation_item
@@ -879,61 +959,115 @@ async fn settle_web_page_candidate_state(
     Ok(())
 }
 
-/// Completes the final in-flight page's web run, its aggregate mutation, and its
-/// run-level async operation inside the settlement transaction. The run must
-/// still be `processing`; every update is CAS-fenced on the exact identities so
-/// a concurrent settlement cannot double-complete the run. Returns the derived
-/// terminal run state word for the settlement response.
+async fn lock_web_mutation(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    mutation_id: Uuid,
+) -> anyhow::Result<(Uuid, Uuid, String)> {
+    sqlx::query_as(
+        "select workspace_id, library_id, mutation_state::text
+         from content_mutation where id = $1 and operation_kind = 'web_capture' for update",
+    )
+    .bind(mutation_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .context("lock web-run aggregate mutation")
+}
+
+async fn discovery_handed_off(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run: &WebSettlementRunRow,
+) -> Result<bool, sqlx::Error> {
+    if run.mode == "single_page" {
+        return sqlx::query_scalar(
+            "select exists(select 1 from content_web_discovered_page
+                           where run_id = $1 and mutation_item_id is not null)",
+        )
+        .bind(run.id)
+        .fetch_one(&mut **tx)
+        .await;
+    }
+    if run.run_state != "processing" {
+        return Ok(false);
+    }
+    // A real failure halfway through queueing leaves at least one eligible page.
+    sqlx::query_scalar(
+        "select not exists (
+             select 1 from content_web_discovered_page
+             where run_id=$1 and candidate_state in ('discovered', 'eligible')
+         ) and exists (
+             select 1 from content_web_discovered_page p
+             join ops_async_operation o on o.subject_kind='content_web_discovered_page'
+                 and o.subject_id=p.id and o.workspace_id=$2 and o.library_id=$3
+             join ingest_job j on j.async_operation_id=o.id and j.job_kind='web_materialize_page'
+                 and j.workspace_id=o.workspace_id and j.library_id=o.library_id
+             where p.run_id=$1
+         )",
+    )
+    .bind(run.id)
+    .bind(run.workspace_id)
+    .bind(run.library_id)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+/// Discovery and child settlement lock the same mutation before the run.
+pub async fn finalize_web_ingest_run(
+    postgres: &PgPool,
+    observed: &WebIngestRunRow,
+    settled_at: DateTime<Utc>,
+    failure_code: Option<&str>,
+) -> anyhow::Result<bool> {
+    let mut tx = postgres.begin().await?;
+    let mutation = lock_web_mutation(&mut tx, observed.mutation_id).await?;
+    let run =
+        lock_web_settlement_run(&mut tx, observed.id, observed.mutation_id, &mutation).await?;
+    if terminal_mutation_state(&run.run_state)?.is_some() {
+        return Ok(false);
+    }
+    let failure_code = if failure_code.is_some() && discovery_handed_off(&mut tx, &run).await? {
+        None
+    } else {
+        failure_code
+    };
+    if failure_code.is_none() && web_run_has_unsettled_pages(&mut tx, &run).await? {
+        return Ok(false);
+    }
+    complete_terminal_web_run(&mut tx, &run, settled_at, failure_code).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 async fn complete_terminal_web_run(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run: &WebSettlementRunRow,
-    mutation_id: Uuid,
     settled_at: DateTime<Utc>,
+    failure: Option<&str>,
 ) -> anyhow::Result<String> {
-    let counts = sqlx::query_as::<_, WebRunCountsRow>(
-        "select
-            count(*)::bigint as discovered,
-            count(*) filter (
-                where candidate_state in (
-                    'eligible', 'queued', 'processing', 'materialized', 'processed', 'failed', 'canceled'
-                )
-            )::bigint as eligible,
-            count(*) filter (where candidate_state = 'processed')::bigint as processed,
-            count(*) filter (where candidate_state = 'queued')::bigint as queued,
-            count(*) filter (where candidate_state in ('processing', 'materialized'))::bigint as processing,
-            count(*) filter (where candidate_state = 'duplicate')::bigint as duplicates,
-            count(*) filter (where candidate_state = 'excluded')::bigint as excluded,
-            count(*) filter (where candidate_state = 'blocked')::bigint as blocked,
-            count(*) filter (where candidate_state = 'failed')::bigint as failed,
-            count(*) filter (where candidate_state = 'canceled')::bigint as canceled,
-            max(updated_at) as last_activity_at
-         from content_web_discovered_page
-         where run_id = $1",
-    )
-    .bind(run.id)
-    .fetch_one(&mut **transaction)
-    .await
-    .context("derive terminal web-run counts")?;
-    let mut terminal_state = crate::shared::web::ingest::derive_terminal_run_state(
-        &crate::shared::web::ingest::WebRunCounts {
-            discovered: counts.discovered,
-            eligible: counts.eligible,
-            processed: counts.processed,
-            queued: counts.queued,
-            processing: counts.processing,
-            duplicates: counts.duplicates,
-            excluded: counts.excluded,
-            blocked: counts.blocked,
-            failed: counts.failed,
-            canceled: counts.canceled,
-        },
-    );
-    if run.cancel_requested_at.is_some() {
-        terminal_state = crate::shared::web::ingest::WebRunState::Canceled;
-    }
+    let terminal_state = if run.cancel_requested_at.is_some() {
+        WebRunState::Canceled
+    } else if failure.is_some() {
+        WebRunState::Failed
+    } else {
+        let counts = get_web_run_counts(&mut **transaction, run.id).await?;
+        crate::shared::web::ingest::derive_terminal_run_state(
+            &crate::shared::web::ingest::WebRunCounts {
+                discovered: counts.discovered,
+                eligible: counts.eligible,
+                processed: counts.processed,
+                queued: counts.queued,
+                processing: counts.processing,
+                duplicates: counts.duplicates,
+                excluded: counts.excluded,
+                blocked: counts.blocked,
+                failed: counts.failed,
+                canceled: counts.canceled,
+            },
+        )
+    };
     let terminal_run_state = terminal_state.as_str();
-    let (mutation_state, async_status, failure_code) =
+    let (mutation_state, async_status, default_failure) =
         terminal_run_metadata(terminal_state, &run.mode)?;
+    let failure_code = default_failure.map(|default| failure.unwrap_or(default));
 
     let run_update = sqlx::query(
         "update content_web_ingest_run
@@ -944,15 +1078,16 @@ async fn complete_terminal_web_run(
            and mutation_id = $5
            and workspace_id = $6
            and library_id = $7
-           and run_state = 'processing'",
+           and run_state = $8::web_run_state",
     )
     .bind(run.id)
     .bind(terminal_run_state)
     .bind(settled_at)
     .bind(failure_code)
-    .bind(mutation_id)
+    .bind(run.mutation_id)
     .bind(run.workspace_id)
     .bind(run.library_id)
+    .bind(&run.run_state)
     .execute(&mut **transaction)
     .await
     .context("complete exact web ingest run")?;
@@ -969,7 +1104,7 @@ async fn complete_terminal_web_run(
            and library_id = $6
            and mutation_state in ('accepted', 'running')",
     )
-    .bind(mutation_id)
+    .bind(run.mutation_id)
     .bind(mutation_state)
     .bind(settled_at)
     .bind(failure_code)

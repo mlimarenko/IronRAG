@@ -12,6 +12,39 @@ use crate::services::query::execution::{
 use crate::services::query::planner::QueryIntentProfile;
 
 #[test]
+fn text_history_excludes_protected_missing_and_foreign_executions() {
+    let workspace_id = Uuid::from_u128(1);
+    let library_id = Uuid::from_u128(2);
+    let plain = Uuid::from_u128(3);
+    let protected = Uuid::from_u128(4);
+    let missing = Uuid::from_u128(5);
+    let foreign = Uuid::from_u128(6);
+    let row = |execution_id, workspace_id, document_ids| {
+        crate::infra::repositories::query_repository::ExecutionProtectedDocuments {
+            execution_id,
+            workspace_id,
+            library_id,
+            documents: document_ids,
+            current: true,
+        }
+    };
+    let excluded = super::preparation::protected_history_execution_ids(
+        &[plain, protected, missing, foreign],
+        vec![
+            row(plain, workspace_id, Vec::new()),
+            row(protected, workspace_id, vec![(Uuid::from_u128(7), None)]),
+            row(foreign, Uuid::from_u128(8), Vec::new()),
+        ],
+        workspace_id,
+        library_id,
+    );
+    assert!(!excluded.contains(&plain));
+    assert!(excluded.contains(&protected));
+    assert!(excluded.contains(&missing));
+    assert!(excluded.contains(&foreign));
+}
+
+#[test]
 fn admitted_manifest_chunks_preserve_every_source_identity() {
     let manifest = AgentEvidenceManifest {
         sources: vec![
@@ -31,7 +64,7 @@ fn admitted_manifest_chunks_preserve_every_source_identity() {
         selection_bounded: false,
     };
 
-    let chunks = admitted_manifest_chunks(&manifest);
+    let chunks = admitted_manifest_chunks(&manifest, &[]);
 
     assert_eq!(chunks.len(), manifest.sources.len());
     assert_eq!(
@@ -201,6 +234,32 @@ fn composed_evidence_with_unadmitted_bundle_reference() -> AuthoritativeAnswerEv
 }
 
 #[test]
+fn admitted_table_metadata_requires_the_same_ready_source_and_revision() {
+    let mut rows = composed_evidence_with_unadmitted_bundle_reference().chunk_rows;
+    rows[0].chunk_kind = Some("metadata_block".into());
+    rows[0].chunk_index = 7;
+    let manifest = AgentEvidenceManifest {
+        sources: vec![crate::services::query::execution::semantic_verification::admitted_source_from_chunk_row(&rows[0])],
+        ..Default::default()
+    };
+    let project = |rows: &[_]| admitted_manifest_chunks(&manifest, rows).remove(0);
+    let current = project(&rows);
+    assert_eq!(current.chunk_kind.as_deref(), Some("metadata_block"));
+    assert_eq!(current.chunk_index, 7);
+    rows[0].chunk_state = "processing".into();
+    assert_eq!(project(&rows).chunk_kind, None);
+    rows[0].chunk_state = "ready".into();
+    let revision_id = rows[0].revision_id;
+    rows[0].revision_id = Uuid::now_v7();
+    assert_eq!(project(&rows).chunk_kind, None);
+    rows[0].revision_id = revision_id;
+    rows[0].content_text = "Different content".into();
+    let changed = project(&rows);
+    assert_eq!(changed.chunk_kind, None);
+    assert_eq!(changed.source_text, current.source_text);
+}
+
+#[test]
 fn composed_verifier_ignores_unadmitted_bundle_chunk_and_fact() {
     let admitted_chunk = RuntimeMatchedChunk {
         chunk_id: Uuid::from_u128(10),
@@ -285,7 +344,7 @@ fn chunk_reference_count_counts_admitted_composed_chunks() {
         composed_evidence.chunk_rows.is_empty(),
         "composed evidence must not carry bundle chunk rows"
     );
-    let primary_answer_chunks = admitted_manifest_chunks(&manifest);
+    let primary_answer_chunks = admitted_manifest_chunks(&manifest, &[]);
     let unique_admitted = primary_answer_chunks
         .iter()
         .map(|chunk| chunk.chunk_id)

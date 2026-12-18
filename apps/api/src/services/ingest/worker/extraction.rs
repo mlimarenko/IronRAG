@@ -40,27 +40,6 @@ pub(super) struct ExtractedContent {
     pub(super) usage_json: serde_json::Value,
 }
 
-fn persisted_revision_file_name(revision: &KnowledgeRevisionRow) -> String {
-    let source_name = revision
-        .source_uri
-        .as_deref()
-        .and_then(|value| value.split_once("://").map(|(_, rest)| rest).or(Some(value)))
-        .and_then(|value| value.rsplit('/').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && *value != "inline")
-        .map(str::to_string);
-    source_name
-        .or_else(|| {
-            revision
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| format!("revision-{}", revision.revision_id))
-}
-
 async fn load_admitted_html_plan(
     state: &AppState,
     authority: IngestRevisionWriteAuthority,
@@ -182,7 +161,12 @@ pub(super) async fn resolve_ingest_content(
             .await?
             .map_err(|error| ContentExtractionError::stored_source_read(&storage_ref, error))?,
         };
-        let file_name = persisted_revision_file_name(revision);
+        let file_name = crate::shared::extraction::file_extract::projection_file_name(
+            revision.source_uri.as_deref(),
+            revision.title.as_deref(),
+        )
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("revision-{}", revision.revision_id));
         if is_pdf_revision(revision, &file_name) {
             return resolve_resumable_pdf_extract_content(
                 state,

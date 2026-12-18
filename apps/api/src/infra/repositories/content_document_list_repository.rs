@@ -2,9 +2,19 @@ use std::future::Future;
 
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
+use ironrag_contracts::documents::RevisionAdmissionIdentity;
 use sha2::{Digest, Sha256};
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
+
+use crate::shared::extraction::{
+    file_extract::{
+        UploadFileKind, detect_declared_upload_file_kind, detect_upload_file_kind,
+        is_html_text_payload, projection_file_name,
+    },
+    html_main_content::HTML_EXTRACTION_KIND,
+    record_jsonl::{RECORD_JSONL_SOURCE_FORMAT, structured_record_hint},
+};
 
 /// A positive count tied to the canonical revision seen in the query snapshot.
 #[derive(Debug)]
@@ -21,10 +31,13 @@ pub struct ExactWordEvidence {
 pub struct ExactWordCount {
     /// Absent if any active document in scope lacks admissible complete text.
     pub total: Option<u64>,
+    /// Distinct documents with at least one occurrence, before evidence truncation.
+    /// Absent if any active document in scope lacks admissible complete text.
+    pub matching_documents: Option<u64>,
     pub incomplete_documents: u64,
     pub countable_documents: u64,
     pub evidence: Vec<ExactWordEvidence>,
-    /// More positive documents exist than fit in `evidence`.
+    /// Positive documents were omitted before or after this page.
     pub evidence_truncated: bool,
     /// SHA-256 over every ordered document, current revision and full text.
     /// Present only when the scan is complete.
@@ -33,12 +46,147 @@ pub struct ExactWordCount {
 }
 
 #[derive(FromRow)]
+#[cfg_attr(test, derive(Default))]
 struct ExactWordRow {
     source_truth_version: i64,
     document_id: Option<Uuid>,
     revision_id: Option<Uuid>,
     document_title: Option<String>,
     normalized_text: Option<String>,
+    projection_source_uri: Option<String>,
+    projection_mime_type: Option<String>,
+    source_format: Option<String>,
+    source_file_name: Option<String>,
+    storage_key: Option<String>,
+    source_uri: Option<String>,
+    source_checksum: Option<String>,
+    source_byte_size: Option<i64>,
+    source_mime_type: Option<String>,
+    source_kind: Option<String>,
+    source_title: Option<String>,
+    source_language: Option<String>,
+    source_hint: Option<String>,
+    admission_identity: Option<serde_json::Value>,
+}
+
+pub struct WordCountSource {
+    pub storage_key: String,
+    pub checksum: String,
+    pub byte_size: i64,
+}
+
+impl ExactWordRow {
+    fn matches_admission(&self, admission: &RevisionAdmissionIdentity) -> bool {
+        let replacement = admission.replacement();
+        self.source_file_name.as_ref() == Some(&replacement.file_name)
+            && self.source_checksum.as_ref() == Some(&replacement.checksum)
+            && self.source_byte_size == Some(replacement.byte_size)
+            && self.source_mime_type.as_ref() == Some(&replacement.mime_type)
+            && self.source_uri == replacement.source_uri
+            && self.source_title == replacement.title
+            && self.source_language == replacement.language_code
+            && self.source_hint == replacement.document_hint
+            && !self
+                .source_uri
+                .as_deref()
+                .is_some_and(|uri| uri.to_ascii_lowercase().starts_with("derived-"))
+            && admission.clone().normalize().as_ref() == Ok(admission)
+    }
+
+    fn has_record_projection(&self, text: &str) -> bool {
+        let projection = projection_file_name(
+            self.projection_source_uri.as_deref(),
+            self.document_title.as_deref(),
+        );
+        structured_record_hint(self.source_file_name.as_deref(), self.source_mime_type.as_deref())
+            .is_some()
+            || structured_record_hint(projection, self.projection_mime_type.as_deref()).is_some()
+            || text
+                .trim_start()
+                .strip_prefix("[source_profile ")
+                .and_then(|header| header.split_once(']'))
+                .is_some_and(|(header, _)| {
+                    header.split_whitespace().any(|entry| {
+                        entry.strip_prefix("source_format=") == Some(RECORD_JSONL_SOURCE_FORMAT)
+                            || entry == "sequence_kind=record_stream"
+                    })
+                })
+    }
+
+    async fn countable_text<F, Fut>(&mut self, read_source: &mut F) -> Option<String>
+    where
+        F: FnMut(WordCountSource) -> Fut,
+        Fut: Future<Output = Option<String>>,
+    {
+        let text = self.normalized_text.take().filter(|text| !text.trim().is_empty())?;
+        let format = self.source_format.as_deref().filter(|s| !s.trim().is_empty())?;
+        let name = Some(self.source_file_name.as_deref()?);
+        let mime = Some(self.source_mime_type.as_deref()?);
+        let record = format == RECORD_JSONL_SOURCE_FORMAT;
+        let html = format == HTML_EXTRACTION_KIND;
+        if !record && self.has_record_projection(&text) {
+            return None;
+        }
+        if !record && !html && format != UploadFileKind::TextLike.as_str() {
+            let declared = detect_declared_upload_file_kind(name, mime)?;
+            return (declared != UploadFileKind::TextLike).then_some(text);
+        }
+
+        let admission: RevisionAdmissionIdentity =
+            serde_json::from_value(self.admission_identity.take()?).ok()?;
+        if !self.matches_admission(&admission) {
+            return None;
+        }
+        // HTML extraction counts visible text, not markup. An undeclared
+        // HTML projection needs the same byte evidence as ingestion.
+        if html && is_html_text_payload(UploadFileKind::TextLike, name, mime, &[]) {
+            return Some(text);
+        }
+        match self.source_kind.as_deref()? {
+            "upload" | "replace" | "append" | "connector_sync" | "import" => {}
+            "edit" | "web_page" if !record => {}
+            _ => return None,
+        }
+        let replacement = admission.replacement();
+        let original = if let Some(key) = self.storage_key.take() {
+            if key.trim().is_empty() {
+                return None;
+            }
+            let projection = html.then_some(text);
+            let source = read_source(WordCountSource {
+                storage_key: key,
+                checksum: self.source_checksum.take()?,
+                byte_size: replacement.byte_size,
+            })
+            .await?;
+            if let Some(projection) = projection {
+                let kind = detect_upload_file_kind(name, mime, source.as_bytes());
+                return is_html_text_payload(kind, name, mime, source.as_bytes())
+                    .then_some(projection);
+            }
+            source
+        } else {
+            // Inline text has no separate blob. Only an exact byte-for-byte
+            // match can prove that layout repair did not join or split words.
+            if record
+                || html
+                || i64::try_from(text.len()).ok()? != replacement.byte_size
+                || format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())))
+                    != replacement.checksum
+            {
+                return None;
+            }
+            text
+        };
+        let kind = detect_upload_file_kind(name, mime, original.as_bytes());
+        if original.trim().is_empty()
+            || kind != UploadFileKind::TextLike
+            || (!record && is_html_text_payload(kind, name, mime, original.as_bytes()))
+        {
+            return None;
+        }
+        Some(original)
+    }
 }
 
 /// One literal Unicode word, compiled once for the repository scan.
@@ -75,20 +223,33 @@ impl ExactWord {
 /// Unicode `\w` boundaries. The caller must authorize the library and resolve
 /// document grants before calling: `None` grants the library, `Some` only the
 /// listed IDs, including the empty set. All rows come from one SQL snapshot.
-pub async fn count_exact_word(
+/// `evidence_range` selects only the matching rows to display, in UUID order.
+pub async fn count_exact_word<F, Fut>(
     postgres: &PgPool,
     workspace_id: Uuid,
     library_id: Uuid,
     authorized_document_ids: Option<&[Uuid]>,
     word: &ExactWord,
-) -> Result<ExactWordCount, sqlx::Error> {
+    evidence_range: std::ops::Range<u64>,
+    mut read_source: F,
+) -> Result<ExactWordCount, sqlx::Error>
+where
+    F: FnMut(WordCountSource) -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
     if authorized_document_ids.is_some_and(|ids| ids.len() > 10_000) {
         return Err(sqlx::Error::Protocol("authorized document scope exceeds 10000".into()));
     }
     let mut rows = sqlx::query_as::<_, ExactWordRow>(
         "select coalesce(l.source_truth_version, 1) as source_truth_version,
                 d.id as document_id, current_revision.revision_id, kr.title as document_title,
-                kr.normalized_text
+                kr.normalized_text, kr.source_uri as projection_source_uri,
+                kr.mime_type as projection_mime_type, sr.source_format, cr.storage_key, cr.source_uri,
+                cr.checksum as source_checksum, cr.byte_size as source_byte_size,
+                cr.mime_type as source_mime_type, cr.content_source_kind::text as source_kind,
+                cr.title as source_title, cr.language_code as source_language, cr.document_hint as source_hint,
+                current_revision.source_file_name,
+                case when sr.source_format in ($5, $6, $7) then cr.admission_identity end as admission_identity
          from catalog_library l
          join catalog_workspace w on w.id = l.workspace_id
          left join content_document d on d.workspace_id = l.workspace_id and d.library_id = l.id
@@ -102,6 +263,14 @@ pub async fn count_exact_word(
            on kr.revision_id = current_revision.revision_id
           and kr.document_id = d.id and kr.workspace_id = d.workspace_id
           and kr.library_id = d.library_id
+         left join knowledge_structured_revision sr
+           on sr.revision_id = current_revision.revision_id
+          and sr.document_id = d.id and sr.workspace_id = d.workspace_id
+          and sr.library_id = d.library_id
+         left join content_revision cr
+           on cr.id = current_revision.revision_id
+          and cr.document_id = d.id and cr.workspace_id = d.workspace_id
+          and cr.library_id = d.library_id
          where l.workspace_id = $1 and l.id = $2
            and l.lifecycle_state = 'active' and w.lifecycle_state = 'active'
            and not exists (
@@ -117,34 +286,37 @@ pub async fn count_exact_word(
     .bind(library_id)
     .bind(authorized_document_ids.is_some())
     .bind(authorized_document_ids.unwrap_or(&[]))
+    .bind(RECORD_JSONL_SOURCE_FORMAT)
+    .bind(UploadFileKind::TextLike.as_str())
+    .bind(HTML_EXTRACTION_KIND)
     .fetch(postgres);
 
     let mut total = 0_u64;
+    let mut matching_documents = 0_u64;
     let mut incomplete_documents = 0_u64;
     let mut countable_documents = 0_u64;
     let mut evidence = Vec::new();
-    let mut evidence_truncated = false;
     let mut source_truth_version = None;
     let mut snapshot = Sha256::new();
     // Title identity comes from the complete authorized snapshot, including
     // zero-count documents. Accumulating while the existing single scan streams
     // avoids a second pass or a window that materializes all text just for titles.
     let mut title_occurrences = std::collections::HashMap::<String, u64>::new();
-    while let Some(row) = rows.try_next().await? {
+    while let Some(mut row) = rows.try_next().await? {
         source_truth_version = Some(row.source_truth_version);
         tokio::task::yield_now().await;
         let Some(document_id) = row.document_id else { continue };
         if let Some(title) = row.document_title.as_deref() {
             *title_occurrences.entry(title.to_owned()).or_insert(0) += 1;
         }
-        let (Some(revision_id), Some(text)) = (row.revision_id, row.normalized_text) else {
+        let Some(revision_id) = row.revision_id else {
             incomplete_documents += 1;
             continue;
         };
-        if text.trim().is_empty() {
+        let Some(text) = row.countable_text(&mut read_source).await else {
             incomplete_documents += 1;
             continue;
-        }
+        };
         snapshot.update(document_id.as_bytes());
         snapshot.update(revision_id.as_bytes());
         snapshot.update((text.len() as u64).to_be_bytes());
@@ -156,7 +328,7 @@ pub async fn count_exact_word(
             .checked_add(count)
             .ok_or_else(|| sqlx::Error::Protocol("word count overflow".into()))?;
         if count > 0 {
-            if evidence.len() < 100 {
+            if evidence_range.contains(&matching_documents) {
                 evidence.push(ExactWordEvidence {
                     document_id,
                     revision_id,
@@ -164,9 +336,10 @@ pub async fn count_exact_word(
                     title_unique_in_scope: false,
                     count,
                 });
-            } else {
-                evidence_truncated = true;
             }
+            matching_documents = matching_documents
+                .checked_add(1)
+                .ok_or_else(|| sqlx::Error::Protocol("matching document count overflow".into()))?;
         }
     }
     for item in &mut evidence {
@@ -176,8 +349,10 @@ pub async fn count_exact_word(
                 .as_deref()
                 .is_some_and(|title| title_occurrences.get(title) == Some(&1));
     }
+    let evidence_truncated = evidence.len() as u64 != matching_documents;
     Ok(ExactWordCount {
         total: (incomplete_documents == 0).then_some(total),
+        matching_documents: (incomplete_documents == 0).then_some(matching_documents),
         incomplete_documents,
         countable_documents,
         evidence,
@@ -229,7 +404,7 @@ pub async fn count_exact_word(
 ///     (post-completion head update did not land; surface the anomaly).
 /// 11. An unresolved publication commitment → `pending_materialization`:
 ///     the head carries a visibility intent and no current readable
-///     revision exists. This is exactly `unresolved_head_suppression!()`,
+///     revision exists. This is exactly `unresolved_head_suppression!(current_revision)`,
 ///     the fact `ContentDocumentReadSnapshot.suppressed` publishes — the
 ///     connector owns the intent's phase in its own journal, so the
 ///     catalog names the pending materialization instead of inventing an
@@ -277,7 +452,7 @@ pub(crate) const DERIVED_STATUS_CASE_SQL: &str = concat!(
     when ij.queue_state = 'paused' then 'paused'
     when ij.queue_state = 'completed' then 'failed'
     when ",
-    crate::infra::repositories::content_document_head_repository::unresolved_head_suppression!(),
+    super::content_document_head_repository::unresolved_head_suppression!(current_revision),
     " then 'pending_materialization'
     else 'empty'
 end"
@@ -2174,32 +2349,28 @@ where
     query.fetch_one(executor).await
 }
 
-/// Ready documents that reach current graph capability without full coverage —
-/// the only population `graph_sparse` may count, and disjoint from
-/// `graph_ready` by construction. That covers a `graph_degraded` revision (with
-/// or without a projection node) and a fully ready revision the active
-/// projection does not cover. A document without graph capability (vectors
-/// pending or failed, graph not extracted) is still enriching and is not a gap.
-async fn count_library_ready_documents_with_graph_gap_with_executor<'e, E>(
+/// Counts both full graph projection coverage and partial-coverage graph gaps
+/// in a single scan over `ready_documents`.
+async fn count_library_ready_documents_graph_coverage_with_executor<'e, E>(
     executor: E,
     library_id: Uuid,
     projection_version: i64,
     document_ids: Option<&[Uuid]>,
-) -> Result<i64, sqlx::Error>
+) -> Result<(i64, i64), sqlx::Error>
 where
     E: Executor<'e, Database = Postgres>,
 {
     let document_scope_sql = if document_ids.is_some() { READY_DOCUMENT_SCOPE_SQL } else { "" };
     let sql = format!(
         "with ready_documents as ({cte})
-        select count(*)::bigint
-        from ready_documents ready
-        where ready.graph_capable
-          and not (ready.graph_fully_ready and {projection_exists})",
+        select
+            count(*) filter (where $2 > 0 and ready.graph_fully_ready and {projection_exists})::bigint,
+            count(*) filter (where ready.graph_capable and not ($2 > 0 and ready.graph_fully_ready and {projection_exists}))::bigint
+        from ready_documents ready",
         cte = library_ready_documents_cte_sql(document_scope_sql),
         projection_exists = READY_DOCUMENT_GRAPH_PROJECTION_EXISTS_SQL,
     );
-    let query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql))
+    let query = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(&*sql))
         .bind(library_id)
         .bind(projection_version);
     let query =
@@ -2388,6 +2559,25 @@ where
 /// Cross-surface library facts observed from one MVCC snapshot.
 #[derive(Debug, Clone)]
 pub struct LibraryDashboardSnapshot {
+    /// Document status and graph coverage from the same snapshot as the
+    /// dashboard.
+    ///
+    /// Contract:
+    ///   * `total == ready + processing + queued + paused + failed + canceled
+    ///     + pending_materialization + empty`
+    ///   * `graph_ready + graph_sparse <= ready`: `graph_ready` requires a complete
+    ///     current graph (`graph_state = 'ready'`) plus exact projection evidence;
+    ///     `graph_sparse` counts graph-capable documents without that full coverage
+    ///     (a `graph_degraded` graph, with or without a node, or a complete graph the
+    ///     projection does not cover) and never overlaps `graph_ready`. A ready
+    ///     document whose vectors are still pending or failed is in neither number.
+    ///   * `readable` counts documents with a current readable revision in the
+    ///     same scope, independently of their bucket (`ready <= readable <= total`)
+    ///
+    /// Scoped to `document_state = 'active'` (deleted documents are not
+    /// reflected in any of the metrics). Search filtering and
+    /// include-deleted live only on the list surface — metrics are a
+    /// library-wide summary.
     pub metrics: ironrag_contracts::documents::LibraryDocumentMetrics,
     /// Library-level runtime graph projection row. This is deliberately NOT
     /// document-scoped: a caller that reads the snapshot for an authorized
@@ -2403,10 +2593,35 @@ pub struct LibraryDashboardSnapshot {
     pub oldest_available_queued_job_at: Option<DateTime<Utc>>,
 }
 
-/// Loads every database-backed dashboard/summary aggregate in one
-/// repeatable-read, read-only transaction. Same-owner convenience wrapper for
-/// the whole-library read; `load_library_dashboard_snapshot_for_documents` is
-/// the one implementation.
+/// Only whole-library summaries need topology counts. Document inventories
+/// must neither pay for nor expose the library-wide aggregate.
+pub struct LibrarySummarySnapshot {
+    pub dashboard: LibraryDashboardSnapshot,
+    pub graph_counts: super::RuntimeGraphProjectionCountsRow,
+}
+
+pub async fn load_library_summary_snapshot(
+    postgres: &PgPool,
+    library_id: Uuid,
+    counts: &super::GraphProjectionCountsCache,
+) -> Result<LibrarySummarySnapshot, sqlx::Error> {
+    load_library_summary_snapshot_inner(postgres, library_id, counts, std::future::ready(())).await
+}
+
+async fn load_library_summary_snapshot_inner(
+    postgres: &PgPool,
+    library_id: Uuid,
+    counts: &super::GraphProjectionCountsCache,
+    after_status_read: impl Future<Output = ()>,
+) -> Result<LibrarySummarySnapshot, sqlx::Error> {
+    let mut transaction = begin_dashboard_read(postgres).await?;
+    let dashboard =
+        read_dashboard_snapshot(&mut transaction, library_id, None, after_status_read).await?;
+    let graph_counts = counts.read(&mut transaction, dashboard.graph_snapshot.as_ref()).await?;
+    transaction.commit().await?;
+    Ok(LibrarySummarySnapshot { dashboard, graph_counts })
+}
+
 pub async fn load_library_dashboard_snapshot(
     postgres: &PgPool,
     library_id: Uuid,
@@ -2427,103 +2642,85 @@ pub async fn load_library_dashboard_snapshot_for_documents(
     library_id: Uuid,
     document_ids: Option<&[Uuid]>,
 ) -> Result<LibraryDashboardSnapshot, sqlx::Error> {
-    load_library_dashboard_snapshot_inner(
-        postgres,
-        library_id,
-        document_ids,
-        std::future::ready(()),
-    )
-    .await
+    let mut transaction = begin_dashboard_read(postgres).await?;
+    let snapshot =
+        read_dashboard_snapshot(&mut transaction, library_id, document_ids, std::future::ready(()))
+            .await?;
+    transaction.commit().await?;
+    Ok(snapshot)
 }
 
-/// Authoritative per-library document metrics row. This is the ONE
-/// function every surface (`/ops/libraries/{id}/dashboard`,
-/// `/content/libraries/{id}/documents?includeTotal=true`,
-/// `/knowledge/libraries/{id}/summary`) should route through for
-/// document-count numbers. It runs the status-bucket aggregate and the
-/// graph-ready identity intersection, so the graph numbers describe the same
-/// MVCC view as the buckets even during a graph rebuild.
-///
-/// Contract:
-///   * `total == ready + processing + queued + paused + failed + canceled
-///     + pending_materialization + empty`
-///   * `graph_ready + graph_sparse <= ready`: `graph_ready` requires a complete
-///     current graph (`graph_state = 'ready'`) plus exact projection evidence;
-///     `graph_sparse` counts graph-capable documents without that full coverage
-///     (a `graph_degraded` graph, with or without a node, or a complete graph the
-///     projection does not cover) and never overlaps `graph_ready`. A ready
-///     document whose vectors are still pending or failed is in neither number.
-///   * `readable` counts documents with a current readable revision in the
-///     same scope, independently of their bucket (`ready <= readable <= total`)
-///
-/// Scoped to `document_state = 'active'` (deleted documents are not
-/// reflected in any of the metrics). Search filtering and
-/// include-deleted live only on the list surface — metrics are a
-/// library-wide summary.
-pub async fn aggregate_library_document_metrics(
+/// Reads query-library context metrics from one `REPEATABLE READ` snapshot,
+/// without the dashboard-only typed-fact and oldest-job aggregates.
+pub async fn load_query_library_context_metrics(
     postgres: &PgPool,
     library_id: Uuid,
 ) -> Result<ironrag_contracts::documents::LibraryDocumentMetrics, sqlx::Error> {
-    Ok(load_library_dashboard_snapshot(postgres, library_id).await?.metrics)
+    load_query_library_context_metrics_inner(postgres, library_id, std::future::ready(())).await
 }
 
-/// Test-support seam that pauses the dashboard read after its status aggregate
-/// has established the repeatable-read snapshot. Integration tests use it to
-/// commit a concurrent status/projection publication before the remaining
-/// reads and prove that the response cannot mix database snapshots.
-#[cfg(feature = "test-support")]
-pub async fn aggregate_library_document_metrics_after_status_read_for_test<F>(
+async fn load_query_library_context_metrics_inner(
     postgres: &PgPool,
     library_id: Uuid,
-    after_status_read: F,
-) -> Result<ironrag_contracts::documents::LibraryDocumentMetrics, sqlx::Error>
-where
-    F: Future<Output = ()>,
-{
-    Ok(load_library_dashboard_snapshot_after_status_read_for_test(
-        postgres,
+    after_status_read: impl Future<Output = ()>,
+) -> Result<ironrag_contracts::documents::LibraryDocumentMetrics, sqlx::Error> {
+    let mut transaction = begin_dashboard_read(postgres).await?;
+    let snapshot = read_dashboard_metrics_snapshot(
+        &mut *transaction,
         library_id,
+        None,
+        Utc::now(),
         after_status_read,
     )
-    .await?
-    .metrics)
+    .await?;
+    transaction.commit().await?;
+    Ok(snapshot.metrics)
 }
 
-/// Test-support seam exposing the complete cross-surface snapshot after the
-/// first aggregate establishes its repeatable-read view.
+/// Pause after the status aggregate establishes the query-context snapshot.
 #[cfg(feature = "test-support")]
-pub async fn load_library_dashboard_snapshot_after_status_read_for_test<F>(
+pub async fn load_query_library_context_metrics_after_status_read_for_test(
     postgres: &PgPool,
     library_id: Uuid,
-    after_status_read: F,
-) -> Result<LibraryDashboardSnapshot, sqlx::Error>
-where
-    F: Future<Output = ()>,
-{
-    load_library_dashboard_snapshot_inner(postgres, library_id, None, after_status_read).await
+    after_status_read: impl Future<Output = ()>,
+) -> Result<ironrag_contracts::documents::LibraryDocumentMetrics, sqlx::Error> {
+    load_query_library_context_metrics_inner(postgres, library_id, after_status_read).await
 }
 
-async fn load_library_dashboard_snapshot_inner<F>(
+/// Pause after the first aggregate establishes the reader's MVCC snapshot.
+#[cfg(feature = "test-support")]
+pub async fn load_library_summary_snapshot_after_status_read_for_test(
     postgres: &PgPool,
     library_id: Uuid,
-    document_ids: Option<&[Uuid]>,
-    after_status_read: F,
-) -> Result<LibraryDashboardSnapshot, sqlx::Error>
-where
-    F: Future<Output = ()>,
-{
-    // A dashboard response spans the status aggregate, active graph snapshot,
-    // exact ready/document-node identity intersection, and typed-fact count.
-    // Keep all reads on one connection and one MVCC snapshot: separate READ
-    // COMMITTED statements can otherwise combine facts from different graph
-    // or document revisions.
-    // Passing the transaction executor through every helper also prevents a
-    // max_connections=1 pool from self-deadlocking while the transaction owns
-    // its only connection.
+    counts: &super::GraphProjectionCountsCache,
+    after_status_read: impl Future<Output = ()>,
+) -> Result<LibrarySummarySnapshot, sqlx::Error> {
+    load_library_summary_snapshot_inner(postgres, library_id, counts, after_status_read).await
+}
+
+async fn begin_dashboard_read(
+    postgres: &PgPool,
+) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
     let mut transaction = postgres.begin().await?;
     sqlx::query("set transaction isolation level repeatable read, read only")
         .execute(&mut *transaction)
         .await?;
+    Ok(transaction)
+}
+
+// Keep every aggregate on this connection, including when the pool has a single slot.
+struct DashboardMetricsSnapshot {
+    metrics: ironrag_contracts::documents::LibraryDocumentMetrics,
+    graph_snapshot: Option<crate::infra::repositories::RuntimeGraphSnapshotRow>,
+}
+
+async fn read_dashboard_metrics_snapshot(
+    transaction: &mut sqlx::PgConnection,
+    library_id: Uuid,
+    document_ids: Option<&[Uuid]>,
+    snapshot_at: DateTime<Utc>,
+    after_status_read: impl Future<Output = ()>,
+) -> Result<DashboardMetricsSnapshot, sqlx::Error> {
     let empty_filters = DocumentListFilters::default();
     let empty_ranges = DocumentListSearchRanges::default();
     let status_row = aggregate_document_list_status_counts_with_executor(
@@ -2538,7 +2735,7 @@ where
             search_ranges: &empty_ranges,
             status_filter: &[],
             id_filter: document_ids,
-            snapshot_at: Utc::now(),
+            snapshot_at,
         },
     )
     .await?;
@@ -2566,34 +2763,12 @@ where
         .as_ref()
         .filter(|snapshot| snapshot.graph_status != "empty" && snapshot.node_count > 0)
         .map_or(0, |snapshot| snapshot.projection_version.max(1));
-    let graph_ready_raw = if graph_projection_version == 0 {
-        0
-    } else {
-        count_library_ready_documents_in_graph_projection_with_executor(
+    let (graph_ready_raw, graph_gap_raw) =
+        count_library_ready_documents_graph_coverage_with_executor(
             &mut *transaction,
             library_id,
             graph_projection_version,
             document_ids,
-        )
-        .await?
-    };
-    let graph_gap_raw = count_library_ready_documents_with_graph_gap_with_executor(
-        &mut *transaction,
-        library_id,
-        graph_projection_version,
-        document_ids,
-    )
-    .await?;
-    let typed_fact_document_count = count_library_documents_with_typed_facts_with_executor(
-        &mut *transaction,
-        library_id,
-        document_ids,
-    )
-    .await?;
-    let oldest_available_queued_job_at =
-        crate::infra::repositories::ops_repository::oldest_available_queued_job_at_with_executor(
-            &mut *transaction,
-            library_id,
         )
         .await?;
     let total = status_row.total.unwrap_or(0);
@@ -2613,7 +2788,7 @@ where
     // graph capability is not a gap.
     let graph_ready = graph_ready_raw.clamp(0, ready);
     let graph_sparse = graph_gap_raw.clamp(0, ready.saturating_sub(graph_ready));
-    let snapshot = LibraryDashboardSnapshot {
+    Ok(DashboardMetricsSnapshot {
         metrics: ironrag_contracts::documents::LibraryDocumentMetrics {
             total,
             ready,
@@ -2630,15 +2805,153 @@ where
             recomputed_at: chrono::Utc::now(),
         },
         graph_snapshot: snapshot_row,
+    })
+}
+
+async fn read_dashboard_snapshot(
+    transaction: &mut sqlx::PgConnection,
+    library_id: Uuid,
+    document_ids: Option<&[Uuid]>,
+    after_status_read: impl Future<Output = ()>,
+) -> Result<LibraryDashboardSnapshot, sqlx::Error> {
+    let snapshot = read_dashboard_metrics_snapshot(
+        &mut *transaction,
+        library_id,
+        document_ids,
+        Utc::now(),
+        after_status_read,
+    )
+    .await?;
+    let typed_fact_document_count = count_library_documents_with_typed_facts_with_executor(
+        &mut *transaction,
+        library_id,
+        document_ids,
+    )
+    .await?;
+    let oldest_available_queued_job_at =
+        crate::infra::repositories::ops_repository::oldest_available_queued_job_at_with_executor(
+            &mut *transaction,
+            library_id,
+        )
+        .await?;
+    Ok(LibraryDashboardSnapshot {
+        metrics: snapshot.metrics,
+        graph_snapshot: snapshot.graph_snapshot,
         typed_fact_document_count,
         oldest_available_queued_job_at,
-    };
-    transaction.commit().await?;
-    Ok(snapshot)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn unknown_binary_label_does_not_authorize_a_lossy_projection() {
+        let mut row = super::ExactWordRow {
+            normalized_text: Some("twojoined words".into()),
+            source_format: Some("pdf".into()),
+            source_file_name: Some("notes.bin".into()),
+            source_mime_type: Some("application/octet-stream".into()),
+            ..Default::default()
+        };
+        assert!(row.countable_text(&mut |_| async { None }).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn inline_word_count_requires_exact_admitted_bytes() {
+        use ironrag_contracts::documents::{ReplacementIdentity, RevisionAdmissionIdentity};
+        use sha2::{Digest, Sha256};
+
+        let original = "A pair of\nwords";
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(original.as_bytes())));
+        for (kind, format, text, expected) in [
+            ("edit", "text_like", original, Some(original)),
+            ("edit", "text_like", "A pair ofwords", None),
+            ("edit", "text_like", "A pair of_words", None),
+            ("edit", "pdf", "A pair ofwords", None),
+            ("edit", "html_main_content", "A pair ofwords", None),
+            ("web_page", "text_like", original, Some(original)),
+            ("web_page", "text_like", "A pair ofwords", None),
+            ("web_page", "record_jsonl", original, None),
+        ] {
+            let (name, mime, uri) = if kind == "web_page" {
+                ("capture.bin", "application/octet-stream", Some("https://example.org/capture"))
+            } else {
+                ("note.txt", "text/plain", None)
+            };
+            let identity = RevisionAdmissionIdentity::Mutation {
+                source_identity: uri.map(str::to_owned),
+                materialization_token: None,
+                visibility_intent_id: None,
+                replacement: ReplacementIdentity {
+                    checksum: checksum.clone(),
+                    byte_size: original.len() as i64,
+                    mime_type: mime.into(),
+                    file_name: name.into(),
+                    source_uri: uri.map(str::to_owned),
+                    title: None,
+                    language_code: None,
+                    document_hint: None,
+                },
+            };
+            let mut row = super::ExactWordRow {
+                normalized_text: Some(text.into()),
+                source_kind: Some(kind.into()),
+                source_format: Some(format.into()),
+                source_file_name: Some(name.into()),
+                source_mime_type: Some(mime.into()),
+                source_uri: uri.map(str::to_owned),
+                source_byte_size: Some(original.len() as i64),
+                source_checksum: Some(checksum.clone()),
+                admission_identity: Some(serde_json::to_value(&identity).unwrap()),
+                ..Default::default()
+            };
+            let result = row.countable_text(&mut |_| async { panic!("no inline blob") }).await;
+            assert_eq!(result.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn record_count_requires_matching_original_uri_even_when_one_side_is_null() {
+        use ironrag_contracts::documents::{ReplacementIdentity, RevisionAdmissionIdentity};
+
+        let checksum = format!("sha256:{}", "a".repeat(64));
+        let uri = "upload://input.jsonl";
+        for (admitted, stored, valid) in [
+            (None, None, true),
+            (Some(uri), Some(uri), true),
+            (Some(uri), None, false),
+            (None, Some(uri), false),
+            (Some("derived-record-stream://source"), None, false),
+        ] {
+            let identity = RevisionAdmissionIdentity::Mutation {
+                source_identity: None,
+                materialization_token: None,
+                visibility_intent_id: None,
+                replacement: ReplacementIdentity {
+                    checksum: checksum.clone(),
+                    byte_size: 42,
+                    mime_type: "application/x-ndjson".into(),
+                    file_name: "input.jsonl".into(),
+                    source_uri: admitted.map(str::to_owned),
+                    title: None,
+                    language_code: None,
+                    document_hint: None,
+                },
+            };
+            let row = super::ExactWordRow {
+                source_kind: Some("upload".into()),
+                source_file_name: Some("input.jsonl".into()),
+                source_uri: stored.map(str::to_owned),
+                source_checksum: Some(checksum.clone()),
+                source_mime_type: Some("application/x-ndjson".into()),
+                source_byte_size: Some(42),
+                storage_key: Some("input.jsonl".into()),
+                ..Default::default()
+            };
+            assert_eq!(row.matches_admission(&identity), valid);
+        }
+    }
+
     /// IRG-236: the one cost-dependence predicate both the list and the facet
     /// paths use must flag every read that genuinely consumes cost — a cost
     /// sort, a cost filter, a raw or Intl-normalized search (the search fields

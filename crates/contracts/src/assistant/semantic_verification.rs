@@ -141,6 +141,10 @@ pub struct SemanticWordCount {
     pub word: String,
     /// Exact number of occurrences across the authorized population.
     pub total: u64,
+    /// Exact number of distinct documents with at least one occurrence.
+    /// Absent only in observations recorded before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matching_documents: Option<u64>,
     /// Number of complete current texts examined, including zero-match documents.
     pub countable_documents: u64,
     /// True if only documents covered by individual read grants were examined.
@@ -171,6 +175,21 @@ pub struct SemanticWordCountClaim {
     pub scope: SemanticWordCountClaimScope,
 }
 
+/// An exact distinct-document count asserted by an answer unit and checked
+/// against one observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SemanticWordDocumentCountClaim {
+    /// Identifier of the exact count observation used to check the assertion.
+    pub evidence_id: String,
+    /// Distinct document count asserted by the answer unit.
+    pub matching_documents: u64,
+    /// Exact document-metric assertion within its answer unit.
+    pub assertion: String,
+    /// Scope asserted by the answer, not the scope the verifier expects.
+    pub scope: SemanticWordDocumentCountClaimScope,
+}
+
 /// Scope of one exact-count assertion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -181,6 +200,16 @@ pub enum SemanticWordCountClaimScope {
     AuthorizedDocuments,
     /// One specifically identified current document.
     Document,
+}
+
+/// Scope of one distinct-document count assertion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticWordDocumentCountClaimScope {
+    /// The whole current library.
+    Library,
+    /// Only the current texts covered by the caller's document grants.
+    AuthorizedDocuments,
 }
 
 /// Server-resolved passage coordinates, independent of the current answer units.
@@ -205,9 +234,12 @@ pub struct SemanticUnitVerdict {
     pub asserts_document_absence: bool,
     /// Supporting or contradicting exact source quotes.
     pub evidence: Vec<SemanticEvidenceLink>,
-    /// Computed evidence used for exact count assertions in this unit.
+    /// Computed evidence used for exact occurrence assertions in this unit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub word_count_claims: Vec<SemanticWordCountClaim>,
+    /// Computed evidence used for exact distinct-document assertions in this unit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub word_document_count_claims: Vec<SemanticWordDocumentCountClaim>,
 }
 
 /// Completeness for the question, independent of claim support.
@@ -443,6 +475,7 @@ mod tests {
             claim_support: SemanticClaimSupport::NoFactualClaims,
             units: vec![SemanticUnitVerdict {
                 word_count_claims: Vec::new(),
+                word_document_count_claims: Vec::new(),
                 unit_id: "opaque".into(),
                 support: SemanticClaimSupport::NoFactualClaims,
                 asserts_document_absence: false,

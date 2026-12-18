@@ -149,7 +149,6 @@ pub(super) fn scored_focused_source_rows(
     super::super::source_focus_selection::select_query_focused_source_rows_with_declaration_reach(
         rows,
         focus_keywords,
-        false,
         &anchor_indexes,
         SourceFocusLimits {
             limit: SOURCE_CONTEXT_FOCUSED_MATCH_LIMIT_PER_DOCUMENT,
@@ -222,6 +221,32 @@ pub(super) fn scored_path_source_rows(
     .collect()
 }
 
+pub(super) async fn load_source_profile_rows_by_revision<F, Fut>(
+    revision_ids: impl Iterator<Item = Uuid>,
+    load_rows: F,
+) -> anyhow::Result<HashMap<Uuid, KnowledgeChunkRow>>
+where
+    F: FnOnce(Vec<(Uuid, i32, i32)>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Vec<KnowledgeChunkRow>>>,
+{
+    let mut seen = HashSet::new();
+    let windows = revision_ids
+        .filter(|revision_id| seen.insert(*revision_id))
+        .map(|revision_id| (revision_id, 0, 0))
+        .collect::<Vec<_>>();
+    if windows.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = load_rows(windows).await?;
+    let mut profiles = HashMap::new();
+    for row in rows {
+        if is_source_profile_chunk_row(&row) {
+            profiles.entry(row.revision_id).or_insert(row);
+        }
+    }
+    Ok(profiles)
+}
+
 pub(super) async fn append_prepared_source_context_companions(
     input: PreparedSourceContextCompanions<'_>,
     companions: &mut Vec<StructuredSourceCompanion>,
@@ -240,17 +265,30 @@ pub(super) async fn append_prepared_source_context_companions(
         procedural_rows_by_revision,
         neighbor_rows_by_revision,
     } = input;
+    let profile_rows_by_revision = load_source_profile_rows_by_revision(
+        prepared_candidates.iter().map(|prepared| prepared.candidate.revision_id),
+        |windows| async move {
+            // Separate from the neighbor batch: sharing a per-revision request would
+            // let profile rows take slots under the window fetch limit.
+            state
+                .document_store
+                .list_chunks_by_revisions_windows(&windows)
+                .await
+                .context("failed to load source profile chunks for candidate revisions")
+        },
+    )
+    .await?;
     let scope =
         SourceContextScope { state, library_id, document_index, focus_keywords, plan_keywords };
-    for prepared in prepared_candidates {
+    for mut prepared in prepared_candidates {
         append_scored_source_rows(
-            prepared.focused_rows.clone(),
+            std::mem::take(&mut prepared.focused_rows),
             document_index,
             focus_keywords,
             companions,
         );
         append_scored_source_rows(
-            prepared.path_rows.clone(),
+            std::mem::take(&mut prepared.path_rows),
             document_index,
             focus_keywords,
             companions,
@@ -264,12 +302,14 @@ pub(super) async fn append_prepared_source_context_companions(
             companions,
         );
         let continue_with_neighbors = append_profile_source_row(
-            &scope,
             &prepared.candidate,
+            profile_rows_by_revision.get(&prepared.candidate.revision_id),
             promote_source_profiles,
+            document_index,
+            focus_keywords,
+            plan_keywords,
             companions,
-        )
-        .await?;
+        );
         if continue_with_neighbors {
             append_neighbor_source_rows(
                 &prepared,
@@ -345,41 +385,33 @@ pub(super) fn append_procedural_source_rows(
     }));
 }
 
-pub(super) async fn append_profile_source_row(
-    scope: &SourceContextScope<'_>,
+pub(super) fn append_profile_source_row(
     candidate: &SourceContextCandidate,
+    profile_row: Option<&KnowledgeChunkRow>,
     promote: bool,
+    document_index: &HashMap<Uuid, KnowledgeDocumentRow>,
+    focus_keywords: &[String],
+    plan_keywords: &[String],
     companions: &mut Vec<StructuredSourceCompanion>,
-) -> anyhow::Result<bool> {
-    let state = scope.state;
-    let focus_keywords = scope.focus_keywords;
-    let document_index = scope.document_index;
-    let plan_keywords = scope.plan_keywords;
-    let rows = state
-        .document_store
-        .list_chunks_by_revision_range(candidate.revision_id, 0, 0)
-        .await
-        .with_context(|| {
-            format!("failed to load source profile chunk for revision {}", candidate.revision_id)
-        })?;
-    let Some(row) = rows.into_iter().find(is_source_profile_chunk_row) else {
-        return Ok(true);
+) -> bool {
+    let Some(row) = profile_row else {
+        return true;
     };
-    if promote && !source_profile_matches_focus(&row, focus_keywords) {
-        return Ok(false);
+    if promote && !source_profile_matches_focus(row, focus_keywords) {
+        return false;
     }
     let score = if promote {
         structured_inventory_source_profile_score(candidate.best_score, 0)
     } else {
         candidate.best_score + SOURCE_CONTEXT_SELECTED_PROFILE_BONUS
     };
-    if let Some(chunk) = map_companion_chunk(row, score, document_index, plan_keywords) {
+    if let Some(chunk) = map_companion_chunk(row.clone(), score, document_index, plan_keywords) {
         companions.push(StructuredSourceCompanion {
             chunk,
             kind: StructuredSourceCompanionKind::SourceProfile,
         });
     }
-    Ok(true)
+    true
 }
 
 pub(super) fn append_neighbor_source_rows(

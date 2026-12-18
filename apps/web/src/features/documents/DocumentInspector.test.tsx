@@ -46,6 +46,7 @@ function inspectorElement(document: InspectedDocument, canEdit = false, onClose 
         canEdit={canEdit}
         document={document}
         errorMessage={(_error, fallback) => fallback}
+        fallbackFocus={() => null}
         fetchSelectedDetail={vi.fn().mockResolvedValue(undefined)}
         lifecycle={null}
         loadFirstPage={vi.fn().mockResolvedValue(undefined)}
@@ -95,6 +96,7 @@ describe('DocumentInspector', () => {
     await i18n.changeLanguage('en')
     hooks.useDocumentInspectorController.mockReturnValue({
       download: vi.fn(),
+      isCommandPending: () => false,
       retry: vi.fn(),
     })
   })
@@ -232,7 +234,7 @@ describe('DocumentInspector', () => {
     await user.type(screen.getByRole('textbox', { name: /Assistant hint/ }), 'New hint')
     await user.click(screen.getByRole('button', { name: 'Save' }))
     const other = screen.getByRole('tab', { name: 'Pipeline' })
-    if (moved) other.focus()
+    if (moved) act(() => other.focus())
     await act(async () => finish(null))
     expect(moved ? other : editHint()).toHaveFocus()
   })

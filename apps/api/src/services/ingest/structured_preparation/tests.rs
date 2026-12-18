@@ -331,6 +331,26 @@ fn prepare_extracted_content(
 }
 
 #[test]
+fn markdown_chunk_keeps_the_published_slice_separate_from_search_text() {
+    let source = "## Режим 🦀\nЗапрос:\n\n```toml\nmode = \"fast\"\n```\n\nОтвет: OK.";
+    let prepared = prepare_extracted_content(
+        "markdown".into(),
+        "default".into(),
+        source.into(),
+        source.into(),
+        ExtractionStructureHints::default(),
+        StructuredPreparationService::new(),
+    );
+    let [chunk] = prepared.chunk_windows.as_slice() else { panic!("expected one window") };
+    let span = chunk.runtime_provenance.as_ref().unwrap().span();
+    assert_eq!(span.start_offset, 0);
+    assert_eq!(span.end_offset as usize, source.chars().count());
+    assert_eq!(chunk.content_text, source);
+    assert!(!chunk.normalized_text.contains("```"));
+    assert!(chunk.normalized_text.contains("mode = \"fast\""));
+}
+
+#[test]
 fn fenced_code_blank_lines_keep_source_offsets() {
     let source = "```\naaaaaaaX\n\nBCDE\n```";
     let prepared = prepare_extracted_content(
@@ -550,6 +570,66 @@ fn prepare_revision_preserves_record_source_profile_as_structural_chunk() {
     assert!(prepared.chunk_windows[0].content_text.contains("unit_count=2"));
     assert!(prepared.chunk_windows[1].content_text.contains("First unit"));
     assert!(prepared.chunk_windows[2].content_text.contains("Second unit"));
+    let mut chunks = prepared.chunks_with_event_bounds();
+    assert_eq!(chunks.next().unwrap().1, None);
+    for ((_, bounds), expected) in
+        chunks.zip(["2026-04-28T09:00:00+00:00", "2026-04-28T10:00:00+00:00"])
+    {
+        let (start, end) = bounds.expect("record timestamp");
+        assert_eq!(start.to_rfc3339(), expected);
+        assert_eq!(start, end);
+    }
+}
+
+#[test]
+fn long_record_fragments_keep_the_event_time_and_the_entire_unicode_value() {
+    let bounds = crate::domains::provider_profiles::EmbeddingInputBounds::for_resolved_model(
+        "openai",
+        "text-embedding-3-large",
+    )
+    .unwrap();
+    let body = format!("{}окончание", "текст записи ".repeat(700));
+    let payload = serde_json::json!({"at": "2026-04-28T09:00:00Z", "body": body}).to_string();
+    let extracted = extract_record_jsonl(payload.as_bytes()).unwrap();
+    let prepared = prepare_record_extraction(
+        extracted,
+        StructuredPreparationService::with_chunking(2800, 0)
+            .with_embedding_input_bounds(Some(bounds)),
+    );
+    let block = prepared.ordered_blocks.iter().find(|block| block.text.contains("body=")).unwrap();
+    let mut combined = String::new();
+    for (chunk, time) in prepared
+        .chunks_with_event_bounds()
+        .filter(|(chunk, _)| chunk.support_block_ids.contains(&block.block_id))
+    {
+        assert_eq!(chunk.chunk_kind, StructuredBlockKind::SourceUnit);
+        assert!(bounds.accepts([chunk.normalized_text.as_str()]));
+        assert!(chunk.runtime_provenance.is_some());
+        combined.push_str(&chunk.content_text);
+        let (start, end) = time.expect("each fragment belongs to the dated record");
+        assert_eq!(start.to_rfc3339(), "2026-04-28T09:00:00+00:00");
+        assert_eq!(start, end);
+    }
+    assert!(combined.len() > bounds.max_input_bytes);
+    assert_eq!(combined, block.text);
+    assert!(combined.contains(&format!("body={body}")));
+}
+
+#[test]
+fn quoted_record_headers_do_not_date_a_markdown_document() {
+    let text = "[unit_ordinal=0 occurred_at=2026-04-28T09:00:00Z] fields: body=example";
+    let prepared = prepare_extracted_content(
+        "markdown".into(),
+        "default".into(),
+        text.into(),
+        text.into(),
+        ExtractionStructureHints::default(),
+        StructuredPreparationService::new(),
+    );
+    assert!(
+        prepared.chunk_windows.iter().any(|chunk| chunk.normalized_text.contains("occurred_at="))
+    );
+    assert!(prepared.chunks_with_event_bounds().all(|(_, bounds)| bounds.is_none()));
 }
 
 #[test]
@@ -1032,4 +1112,38 @@ fn prepare_revision_keeps_listed_endpoint_lines_addressable() {
             "{path} must stay its own block"
         );
     }
+}
+
+#[test]
+fn prepare_revision_does_not_treat_code_punctuation_as_heading() {
+    let text = "# REST API\n\nSECTION OVERVIEW\n\n#![allow(dead_code)]\n#[test]\n  );\n}";
+    let prepared = prepare_extracted_content(
+        "text_like".to_string(),
+        "default".to_string(),
+        text.to_string(),
+        text.to_string(),
+        build_text_layout_from_content(text).structure_hints,
+        StructuredPreparationService::new(),
+    );
+
+    let headings = prepared
+        .prepared_revision
+        .outline
+        .iter()
+        .map(|entry| entry.heading.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(headings, ["REST API", "SECTION OVERVIEW"]);
+
+    for token in [");", "}", "#![allow(dead_code)]", "#[test]"] {
+        let block = prepared
+            .ordered_blocks
+            .iter()
+            .find(|block| block.text.contains(token))
+            .expect("punctuation is retained");
+        assert_ne!(block.block_kind, StructuredBlockKind::Heading);
+        assert!(block.normalized_text.contains(token));
+    }
+    assert!(prepared.chunk_windows.iter().any(|chunk| {
+        chunk.content_text.contains(");") && chunk.chunk_kind == StructuredBlockKind::CodeBlock
+    }));
 }

@@ -202,7 +202,7 @@ async fn resolved_binding_refuses_pinned_identity_drift(pool: PgPool) -> Result<
     let model = ai_repository::list_model_catalog(pool, Some(provider.id))
         .await?
         .into_iter()
-        .find(|row| row.model_name == "gpt-6-astra")
+        .find(|row| row.model_name == "gpt-6.3-astra")
         .context("missing seeded model")?;
     // OpenAI's catalog profile has a fixed URL and rejects account overrides.
     // Replace its default only inside this disposable test database.

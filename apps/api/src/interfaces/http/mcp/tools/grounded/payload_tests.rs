@@ -92,12 +92,13 @@ fn chunk(chunk_id: Uuid, rank: i32, document: Option<(Uuid, &str)>) -> Assistant
         execution_id: execution_id(),
         chunk_id,
         revision_id: None,
-        rank,
-        score: 0.9,
+        rank: Some(rank),
+        score: Some(0.9),
         document_id: document.map(|(document_id, _)| document_id),
         document_title: document.map(|(_, title)| title.to_string()),
         section_path: vec!["Ops".to_string(), "Registry".to_string()],
         excerpt: Some("The registry owner must confirm what removed the blob.".to_string()),
+        source_access: None,
     }
 }
 
@@ -162,6 +163,7 @@ fn source_entry(
 fn unit(unit_id: &str, evidence: Vec<(&str, &str)>) -> SemanticUnitVerdict {
     SemanticUnitVerdict {
         word_count_claims: Vec::new(),
+        word_document_count_claims: Vec::new(),
         unit_id: unit_id.to_string(),
         support: if evidence.is_empty() {
             SemanticClaimSupport::InsufficientEvidence
@@ -257,6 +259,8 @@ fn compact_chunk_reference_exposes_document_section_and_excerpt() {
     assert_eq!(reference["documentId"], json!(document_id));
     assert_eq!(reference["documentTitle"], "Registry incident");
     assert_eq!(reference["sectionPath"], json!(["Ops", "Registry"]));
+    assert_eq!(reference["rank"], json!(1));
+    assert_eq!(reference["score"], json!(0.9));
     assert!(reference["excerpt"].as_str().expect("excerpt").contains("registry owner"));
     let attribution = &payload["referenceSummary"]["attribution"];
     assert_eq!(attribution["basis"], "ranked_retrieval");
@@ -338,6 +342,49 @@ fn compact_fact_metadata_resolves_document_identity_from_its_revision() {
     assert_eq!(fact["revisionId"], json!(revision_id));
     assert_eq!(fact["documentId"], json!(document_id));
     assert_eq!(fact["documentTitle"], "Registry runbook");
+}
+
+#[test]
+fn compact_missing_caveat_selects_unranked_source_without_fabricated_claim_id() {
+    use ironrag_contracts::assistant::semantic_verification::SemanticMissingCaveat;
+    let id = Uuid::from_u128(9000);
+    let document = Uuid::from_u128(9001);
+    let mut detail = base_detail();
+    detail.chunk_references =
+        (0..15).map(|i| chunk(Uuid::from_u128(9100 + i), i as i32, None)).collect();
+    let mut cited = chunk(id, 99, Some((document, "Caveat")));
+    cited.rank = None;
+    cited.score = None;
+    detail.chunk_references.push(cited);
+    let mut report = completed_report(
+        vec![source_entry(
+            "caveat",
+            document,
+            Uuid::from_u128(9002),
+            SemanticSourceLocator::Chunk { chunk_id: id },
+            "Caveat evidence",
+        )],
+        vec![unit("unused", vec![("caveat", "Caveat evidence")])],
+    );
+    let SemanticVerificationOutcome::Completed { assessment } = &mut report.outcome else {
+        unreachable!()
+    };
+    let evidence = assessment.units.remove(0).evidence;
+    assessment
+        .missing_caveats
+        .push(SemanticMissingCaveat { description: "qualification".into(), evidence });
+    detail.semantic_verification = Some(report);
+    let selection = grounded_answer_compact_references(&detail, 12);
+    let reference = selection
+        .references
+        .iter()
+        .find(|value| value["chunkId"] == json!(id))
+        .expect("caveat source");
+    assert_eq!(reference["rank"], Value::Null);
+    assert_eq!(reference["score"], Value::Null);
+    assert!(reference.get("claimUnitIds").is_none());
+    assert_eq!(selection.attribution["claimUnitCount"], 0);
+    assert_eq!(selection.references.len(), 12);
 }
 
 #[test]
@@ -626,4 +673,49 @@ fn compact_reference_without_source_access_keeps_the_opaque_chunk_identity() {
     assert_eq!(reference["documentTitle"], Value::Null);
     assert_eq!(reference["revisionId"], Value::Null);
     assert!(reference["excerpt"].as_str().is_some());
+}
+
+#[test]
+fn unranked_citation_keeps_identity_and_null_scores_without_ui_links() {
+    let chunk_id = Uuid::from_u128(141);
+    let document_id = Uuid::from_u128(142);
+    let revision_id = Uuid::from_u128(143);
+    let mut unranked = chunk(chunk_id, 1, Some((document_id, "Claim source")));
+    unranked.revision_id = Some(revision_id);
+    unranked.source_access = Some(ironrag_contracts::assistant::AssistantContentSourceAccess {
+        kind: "stored_document".into(),
+        href: format!("/v1/content/documents/{document_id}/source?revisionId={revision_id}"),
+    });
+    unranked.rank = None;
+    unranked.score = None;
+    let mut detail = base_detail();
+    detail.chunk_references = vec![unranked];
+
+    let payload = compact(&detail, 4);
+    let reference = &payload["referenceSummary"]["references"][0];
+    assert_eq!(reference["kind"], "chunk");
+    let full = grounded_answer_tool_result("Grounded answer.", &detail).structured_content;
+    for item in [reference, &full["executionDetail"]["chunkReferences"][0]] {
+        assert_eq!(item["chunkId"], json!(chunk_id));
+        assert_eq!(item["documentId"], json!(document_id));
+        assert_eq!(item["revisionId"], json!(revision_id));
+        assert_eq!(item.get("rank"), Some(&Value::Null));
+        assert_eq!(item.get("score"), Some(&Value::Null));
+        assert!(item.get("sourceAccess").is_none());
+    }
+}
+
+#[test]
+fn compact_reference_selection_sorts_unranked_chunk_last() {
+    let ranked = chunk(Uuid::from_u128(142), 1, None);
+    let mut unranked = chunk(Uuid::from_u128(143), 1, None);
+    unranked.rank = None;
+    unranked.score = None;
+    let mut detail = base_detail();
+    detail.chunk_references = vec![unranked, ranked];
+
+    let payload = compact(&detail, 1);
+    let reference = &payload["referenceSummary"]["references"][0];
+    assert_eq!(reference["chunkId"], json!(Uuid::from_u128(142)));
+    assert_eq!(reference["rank"], json!(1));
 }

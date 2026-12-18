@@ -308,13 +308,16 @@ impl QueryService {
         );
         super::chunk_reference_detail::enrich_chunk_references(
             state,
+            &execution,
             &mut chunk_references,
             &super::chunk_reference_detail::ReferenceSelectionInputs {
                 prepared_segment_references: &prepared_segment_references,
                 technical_fact_references: &technical_fact_references,
                 entity_references: &graph_node_references,
                 relation_references: &graph_edge_references,
-                semantic_verification: semantic_verification.as_ref(),
+                semantic_verification: semantic_verification
+                    .as_ref()
+                    .filter(|_| !is_system_statement),
             },
         )
         .await;

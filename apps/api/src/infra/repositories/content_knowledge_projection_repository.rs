@@ -3,6 +3,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::domains::content::{derive_document_role, revision_is_raster_image};
+use crate::infra::knowledge_plane::RevisionEvidenceScope;
 
 use super::{
     content_document_head_repository::{
@@ -29,6 +30,70 @@ pub struct MaterializeKnowledgeDocumentResult {
     pub outcome: MaterializeKnowledgeDocumentOutcome,
     pub changed: bool,
 }
+
+// Check preparation once per revision, not once per chunk or fact.
+macro_rules! prepared_revision_scope {
+    () => {
+        " where workspace_id = $1 and library_id = $2 and document_id = $3 and revision_id = $4
+            and exists (select 1 from knowledge_structured_revision
+                        where workspace_id = $1 and library_id = $2 and document_id = $3
+                          and revision_id = $4 and preparation_state = 'prepared') "
+    };
+}
+
+pub(crate) async fn prepared_chunk_positions(
+    connection: &mut sqlx::PgConnection,
+    scope: RevisionEvidenceScope,
+) -> Result<Vec<(Uuid, i32)>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "select chunk_id, chunk_index from knowledge_chunk",
+        prepared_revision_scope!(),
+        "order by chunk_index, chunk_id",
+    ))
+    .bind(scope.workspace_id)
+    .bind(scope.library_id)
+    .bind(scope.document_id)
+    .bind(scope.revision_id)
+    .fetch_all(connection)
+    .await
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct PreparedFactReference {
+    pub fact_id: Uuid,
+    pub fact_kind: String,
+    pub normalized_value: String,
+    pub display_value: String,
+    pub confidence: Option<f64>,
+    pub chunk_supported: bool,
+}
+
+pub(crate) async fn prepared_fact_references(
+    connection: &mut sqlx::PgConnection,
+    scope: RevisionEvidenceScope,
+    chunks: &[Uuid],
+    limit: i64,
+) -> Result<Vec<PreparedFactReference>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "select f.fact_id, f.fact_kind, f.canonical_value_text as normalized_value,
+                f.display_value, f.confidence, f.support_chunk_ids && $5::uuid[] as chunk_supported
+         from knowledge_technical_fact f",
+        prepared_revision_scope!(),
+        "order by chunk_supported desc, cardinality(f.support_chunk_ids) desc,
+                  cardinality(f.support_block_ids) desc, coalesce(f.confidence, 0) desc,
+                  f.created_at, f.fact_id
+         limit $6",
+    ))
+    .bind(scope.workspace_id)
+    .bind(scope.library_id)
+    .bind(scope.document_id)
+    .bind(scope.revision_id)
+    .bind(chunks)
+    .bind(limit)
+    .fetch_all(connection)
+    .await
+}
+
 #[derive(Debug, Clone)]
 pub enum PromoteDocumentHeadOutcome {
     Promoted(ContentDocumentHeadRow),

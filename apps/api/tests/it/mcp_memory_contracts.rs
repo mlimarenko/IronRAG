@@ -168,6 +168,7 @@ fn search_responses_preserve_hit_order_and_nullability_for_unavailable_hits() ->
                 evidence_references: Vec::new(),
             },
         ],
+        exact_chunk_windows: Vec::new(),
     })?;
 
     let hits = value

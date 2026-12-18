@@ -44,10 +44,20 @@ fn single_shot_blocked_by_structure(prepared: &PreparedAnswerQueryResult) -> boo
     // Only hard requirement: the prepared context must carry *something*
     // the model can ground an answer in. Even when structured retrieval
     // returned zero chunks, `answer_context` still packs the library
-    // summary, recent documents, and selected graph context. That alone
+    // summary and selected graph context. That alone
     // is enough for the model to produce a grounded insufficiency answer
     // without spending another pass rediscovering the same empty result.
     if prepared.answer_context.trim().is_empty() {
+        return true;
+    }
+    // Dropped over-budget evidence requires source-coverage augmentation in
+    // preflight before generation; the lightweight fast path would only pay an
+    // initial draft and then escalate with literal or partial-coverage warnings.
+    if prepared.evidence_selection.is_some() {
+        log_single_shot_coverage(
+            &prepared.query_ir.act,
+            "bounded generation evidence waits for evidence preflight",
+        );
         return true;
     }
     if focused_configuration_inventory_waits_for_preflight(

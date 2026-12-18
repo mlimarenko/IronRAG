@@ -1,6 +1,6 @@
 use super::document_scope::preflight_target_label_keywords;
 use super::{
-    HashMap, HashSet, QueryIR, RuntimeMatchedChunk, Uuid, document_local_focus_keywords,
+    HashSet, QueryIR, RuntimeMatchedChunk, Uuid, document_local_focus_keywords,
     extract_explicit_path_literals, extract_package_command_literals, extract_parameter_literals,
     score_value, technical_chunk_selection_score, technical_keyword_weight,
     technical_literal_focus_keywords,
@@ -51,15 +51,8 @@ fn setup_literal_document_candidates(
 
     let label_keywords = preflight_target_label_keywords(query_ir);
     let question_keywords = technical_literal_focus_keywords(question, Some(query_ir));
-    let pagination_requested = false;
-    let mut ordered_document_ids = Vec::<Uuid>::new();
-    let mut per_document_chunks = HashMap::<Uuid, Vec<&RuntimeMatchedChunk>>::new();
-    for chunk in chunks {
-        if !per_document_chunks.contains_key(&chunk.document_id) {
-            ordered_document_ids.push(chunk.document_id);
-        }
-        per_document_chunks.entry(chunk.document_id).or_default().push(chunk);
-    }
+    let (ordered_document_ids, per_document_chunks) =
+        super::super::technical_literal_focus::chunks_by_document(chunks);
 
     let mut candidates = ordered_document_ids
         .iter()
@@ -82,16 +75,12 @@ fn setup_literal_document_candidates(
             let mut best_chunk_signal = isize::MIN;
             let mut retrieval_score_sum = 0.0f32;
             for chunk in document_chunks {
-                let text = format!("{} {}", chunk.excerpt, chunk.source_text);
-                let chunk_setup_score = setup_literal_chunk_score(&text);
+                let chunk_setup_score = setup_literal_chunk_score(&chunk.source_text);
                 setup_anchor_score =
                     setup_anchor_score.saturating_add(chunk_setup_score.anchor_score);
                 setup_score = setup_score.saturating_add(chunk_setup_score.total_score);
-                best_chunk_signal = best_chunk_signal.max(technical_chunk_selection_score(
-                    &text,
-                    &local_keywords,
-                    pagination_requested,
-                ));
+                best_chunk_signal = best_chunk_signal
+                    .max(technical_chunk_selection_score(&chunk.source_text, &local_keywords));
                 retrieval_score_sum += score_value(chunk.score);
             }
             (label_score > 0 || setup_score > 0).then_some(SetupLiteralDocumentCandidate {

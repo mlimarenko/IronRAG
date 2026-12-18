@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { Query } from './generated'
 import { AssistantTurnFailedError, AssistantTurnOutcomeUnknownError, queryApi } from './query'
+import { ResponseContractError } from './runtime'
 import {
   syncSessionIdentity,
   markSessionSignedOut,
@@ -24,6 +25,19 @@ const documentWindow = {
   sliceEndOffset: 20,
   excerpt: 'я🙂\n',
   rank: 2,
+}
+const unrankedCitation = {
+  executionId: EXECUTION_ID,
+  chunkId: '0192f0aa-0000-7000-8000-000000000010',
+  documentId: documentWindow.documentId,
+  revisionId: documentWindow.revisionId,
+  rank: null,
+  score: null,
+  excerpt: 'Opening text',
+  sourceAccess: {
+    kind: 'stored_document',
+    href: `/v1/content/documents/${documentWindow.documentId}/source?revisionId=${documentWindow.revisionId}`,
+  },
 }
 
 const QUERY_EXECUTION_HEADER = 'x-ironrag-query-execution-id'
@@ -570,6 +584,8 @@ describe('queryApi.createTurnStream', () => {
 
   it.each([
     ['missing collections', { chunkReferences: null }],
+    ['a score without a rank', { chunkReferences: [{ ...unrankedCitation, score: 0 }] }],
+    ['a malformed original link', { chunkReferences: [{ ...unrankedCitation, sourceAccess: {} }] }],
     ['a prepared citation without its paths', { preparedSegmentReferences: [{}] }],
     [
       'a document window whose range counts UTF-8 bytes instead of characters',
@@ -626,6 +642,7 @@ describe('queryApi.createTurnStream', () => {
     async (_title, window) => {
       const data = {
         ...completedExecution().data,
+        chunkReferences: [unrankedCitation],
         documentWindowReferences: [window],
         preparedSegmentReferences: [
           {
@@ -657,29 +674,48 @@ describe('queryApi.createTurnStream', () => {
 })
 
 describe('queryApi session mutations', () => {
+  const session = {
+    conversationState: 'active',
+    createdAt: '2026-05-13T00:00:00.000Z',
+    id: SESSION_ID,
+    libraryId: 'library-1',
+    title: '',
+    turnCount: 0,
+    updatedAt: '2026-05-13T00:00:00.000Z',
+    workspaceId: 'workspace-1',
+  }
+
   afterEach(() => {
     vi.restoreAllMocks()
   })
 
+  it.each([
+    [200, session],
+    [201, { ...session, id: ' ' }],
+    [201, { ...session, libraryId: 'another' }],
+    [201, { ...session, workspaceId: 'another' }],
+    [201, { ...session, turnCount: 1 }],
+    [201, { ...session, conversationState: 'archived' }],
+  ] as const)('rejects an invalid new conversation: %i %j', async (status, data) => {
+    vi.spyOn(Query, 'createQuerySession').mockResolvedValue({
+      data,
+      response: new Response(null, { status }),
+    } as never)
+    await expect(
+      queryApi.createSession(session.workspaceId, session.libraryId),
+    ).rejects.toBeInstanceOf(ResponseContractError)
+  })
+
   it('renames a session through the generated PATCH operation', async () => {
-    const renamed = {
-      conversation_state: 'active',
-      created_at: '2026-05-13T00:00:00.000Z',
-      created_by_principal_id: 'principal-1',
-      id: 'session-1',
-      library_id: 'library-1',
-      title: 'Durable title',
-      updated_at: '2026-05-13T00:00:01.000Z',
-      workspace_id: 'workspace-1',
-    }
+    const renamed = { ...session, title: 'Durable title' }
     const rename = vi
       .spyOn(Query, 'renameQuerySession')
       .mockResolvedValue({ data: renamed } as never)
 
-    await expect(queryApi.renameSession('session-1', 'Durable title')).resolves.toEqual(renamed)
+    await expect(queryApi.renameSession(SESSION_ID, 'Durable title')).resolves.toEqual(renamed)
     expect(rename).toHaveBeenCalledWith({
       body: { title: 'Durable title' },
-      path: { sessionId: 'session-1' },
+      path: { sessionId: SESSION_ID },
     })
   })
 

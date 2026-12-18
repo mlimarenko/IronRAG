@@ -236,7 +236,15 @@ async fn acquire_runtime_graph_gc_guard(
     pool: &PgPool,
     library_id: Uuid,
 ) -> Result<Option<repositories::RuntimeGraphGcQuiescenceGuard>, GcError> {
-    match repositories::acquire_runtime_graph_gc_quiescence_guard(pool, library_id).await? {
+    let selection = repositories::RuntimeGraphGcSelection::begin(pool, library_id).await?;
+    finish_graph_selection(selection, library_id).await
+}
+
+async fn finish_graph_selection(
+    selection: repositories::RuntimeGraphGcSelection,
+    library_id: Uuid,
+) -> Result<Option<repositories::RuntimeGraphGcQuiescenceGuard>, GcError> {
+    match selection.acquire_guard().await? {
         repositories::RuntimeGraphGcQuiescenceAcquireOutcome::Acquired(guard) => Ok(Some(guard)),
         repositories::RuntimeGraphGcQuiescenceAcquireOutcome::LibraryNotFound => Ok(None),
         repositories::RuntimeGraphGcQuiescenceAcquireOutcome::LibraryBusy => {
@@ -343,13 +351,75 @@ fn runtime_graph_cursor_after_batch(
     Ok((false, serde_json::json!({})))
 }
 
-async fn delete_evidence_closure_batch(
-    library_id: Uuid,
+/// The catalog guard checks active jobs before deletion. Filtering them here
+/// would miss stale evidence if the last job were canceled during selection.
+fn evidence_candidate_sql(
     phase: RuntimeGraphGcPhase,
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    budget: i64,
-) -> Result<graph_gc::PhysicalDeletionBatchReport, GcError> {
-    let candidate_sql = match phase {
+    restricted_to_ids: bool,
+    lock_candidates: bool,
+) -> String {
+    let lock = if lock_candidates { " for update of evidence" } else { "" };
+    if matches!(
+        phase,
+        RuntimeGraphGcPhase::OrphanEvidenceBefore | RuntimeGraphGcPhase::OrphanEvidenceAfter
+    ) {
+        if restricted_to_ids {
+            return format!(
+                "select evidence.id
+                 from runtime_graph_evidence evidence
+                 where evidence.library_id = $1
+                   and evidence.id = any($3)
+                   and (
+                       (
+                           evidence.target_kind = 'node'
+                           and not exists (
+                               select 1 from runtime_graph_node node
+                               where node.library_id = evidence.library_id
+                                 and node.id = evidence.target_id
+                           )
+                       )
+                       or (
+                           evidence.target_kind = 'edge'
+                           and not exists (
+                               select 1 from runtime_graph_edge edge
+                               where edge.library_id = evidence.library_id
+                                 and edge.id = evidence.target_id
+                           )
+                       )
+                   )
+                 order by evidence.id limit $2{lock}"
+            );
+        }
+        // Keep the anti-join branches free of inner `ORDER BY ... LIMIT` so
+        // PostgreSQL chooses hash anti joins over the covering `(library_id, id)`
+        // indexes instead of walking `runtime_graph_evidence_pkey`.
+        return format!(
+            "with orphan_targets as materialized (
+                 select e.id
+                 from runtime_graph_evidence e
+                 where e.library_id = $1 and e.target_kind = 'node'
+                   and not exists (
+                       select 1 from runtime_graph_node node
+                       where node.library_id = e.library_id and node.id = e.target_id
+                   )
+                 union all
+                 select e.id
+                 from runtime_graph_evidence e
+                 where e.library_id = $1 and e.target_kind = 'edge'
+                   and not exists (
+                       select 1 from runtime_graph_edge edge
+                       where edge.library_id = e.library_id and edge.id = e.target_id
+                   )
+             )
+             select evidence.id
+             from runtime_graph_evidence evidence
+             where evidence.library_id = $1
+               and exists (select 1 from orphan_targets)
+               and evidence.id in (select id from orphan_targets order by id limit $2)
+             order by evidence.id limit $2{lock}"
+        );
+    }
+    let base = match phase {
         RuntimeGraphGcPhase::StaleRevisionEvidence => {
             "select evidence.id
              from runtime_graph_evidence evidence
@@ -359,56 +429,92 @@ async fn delete_evidence_closure_batch(
                and evidence.revision_id not in (
                    coalesce(head.readable_revision_id, '00000000-0000-0000-0000-000000000000'::uuid),
                    coalesce(head.active_revision_id, '00000000-0000-0000-0000-000000000000'::uuid)
-               )
-               and not exists (
-                   select 1 from ingest_job job
-                   where job.library_id = evidence.library_id
-                     and job.knowledge_document_id = evidence.document_id
-                     and job.queue_state in ('queued', 'leased', 'paused')
-                     and job.completed_at is null
-               )
-             order by evidence.id
-             limit $2
-             for update of evidence"
+               )"
         }
         RuntimeGraphGcPhase::PhantomChunkEvidence => {
             "select evidence.id
              from runtime_graph_evidence evidence
              where evidence.library_id = $1
                and evidence.chunk_id is not null
-               and not exists (select 1 from content_chunk chunk where chunk.id = evidence.chunk_id)
-             order by evidence.id
-             limit $2
-             for update of evidence"
+               and not exists (select 1 from content_chunk chunk where chunk.id = evidence.chunk_id)"
         }
         RuntimeGraphGcPhase::OrphanEvidenceBefore
-        | RuntimeGraphGcPhase::OrphanEvidenceAfter => {
-            "select evidence.id
-             from runtime_graph_evidence evidence
-             where evidence.library_id = $1
-               and (
-                   (evidence.target_kind = 'node' and not exists (
-                       select 1 from runtime_graph_node node
-                       where node.library_id = evidence.library_id and node.id = evidence.target_id
-                   ))
-                   or (evidence.target_kind = 'edge' and not exists (
-                       select 1 from runtime_graph_edge edge
-                       where edge.library_id = evidence.library_id and edge.id = evidence.target_id
-                   ))
-               )
-             order by evidence.id
-             limit $2
-             for update of evidence"
-        }
-        RuntimeGraphGcPhase::ZombieEdges | RuntimeGraphGcPhase::ZombieNodes => {
-            unreachable!("graph roots use graph-owned closure sweepers")
+        | RuntimeGraphGcPhase::OrphanEvidenceAfter
+        | RuntimeGraphGcPhase::ZombieEdges
+        | RuntimeGraphGcPhase::ZombieNodes => {
+            unreachable!("handled before generic phase query")
         }
     };
-    let candidate_ids = sqlx::query_scalar::<_, Uuid>(candidate_sql)
-        .bind(library_id)
-        .bind(budget)
-        .fetch_all(&mut **tx)
-        .await?;
+    if restricted_to_ids {
+        return format!("{base} and evidence.id = any($3) order by evidence.id limit $2{lock}");
+    }
+    format!(
+        "with candidates as materialized (
+             {base}
+         )
+         select evidence.id
+         from runtime_graph_evidence evidence
+         where evidence.library_id = $1
+           and exists (select 1 from candidates)
+           and evidence.id in (select id from candidates order by id limit $2)
+         order by evidence.id limit $2{lock}"
+    )
+}
+
+async fn select_evidence_candidates<'e, E>(
+    executor: E,
+    library_id: Uuid,
+    phase: RuntimeGraphGcPhase,
+    budget: i64,
+    restricted_to_ids: Option<&[Uuid]>,
+    lock_candidates: bool,
+) -> Result<Vec<Uuid>, GcError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let sql = evidence_candidate_sql(phase, restricted_to_ids.is_some(), lock_candidates);
+    let mut query =
+        sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(&*sql)).bind(library_id).bind(budget);
+    if let Some(candidate_ids) = restricted_to_ids {
+        query = query.bind(candidate_ids.to_vec());
+    }
+    Ok(query.fetch_all(executor).await?)
+}
+
+/// Locks the exact ids selected outside the guard and confirms they still
+/// satisfy the same phase predicate. A shorter result means the candidate set
+/// is stale; the caller must roll back without touching the graph, the snapshot
+/// or the cursor.
+async fn evidence_candidates_are_current(
+    library_id: Uuid,
+    phase: RuntimeGraphGcPhase,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    candidate_ids: &[Uuid],
+    budget: i64,
+) -> Result<bool, GcError> {
+    let current =
+        select_evidence_candidates(&mut **tx, library_id, phase, budget, Some(candidate_ids), true)
+            .await?;
+    Ok(current.len() == candidate_ids.len())
+}
+
+async fn delete_evidence_closure_batch(
+    library_id: Uuid,
+    phase: RuntimeGraphGcPhase,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    budget: i64,
+) -> Result<graph_gc::PhysicalDeletionBatchReport, GcError> {
+    let candidate_ids =
+        select_evidence_candidates(&mut **tx, library_id, phase, budget, None, true).await?;
+    delete_evidence_closure_for_candidates(library_id, tx, candidate_ids, budget).await
+}
+
+async fn delete_evidence_closure_for_candidates(
+    library_id: Uuid,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    candidate_ids: Vec<Uuid>,
+    budget: i64,
+) -> Result<graph_gc::PhysicalDeletionBatchReport, GcError> {
     if candidate_ids.is_empty() {
         return Ok(graph_gc::PhysicalDeletionBatchReport::default());
     }
@@ -468,6 +574,14 @@ async fn delete_evidence_closure_batch(
 }
 
 /// Executes one cursor phase for the scheduler-owned `gc.runtime-graph` class.
+///
+/// The slow phase selection runs first on the shared pool without the guard, so
+/// it holds neither the catalog row nor the candidate rows. The full guard is
+/// then taken for the mutation: the source generation read under the guard must
+/// still match the pre-selection read, and the exact selected ids must still
+/// satisfy the phase predicate. A mismatch returns the standard `LibraryBusy`
+/// retry and persists neither graph rows, the snapshot nor the cursor.
+///
 /// The budget counts committed DELETE mutations, including bundle-reference
 /// dependents, but intentionally does not claim to cap reads, planning or waits.
 /// Database mutation and lease-cursor persistence are at-least-once rather than
@@ -503,6 +617,70 @@ pub async fn run_runtime_graph_scheduler_batch_with_budget_for_test(
     .await
 }
 
+async fn select_runtime_graph_candidates(
+    connection: &mut sqlx::PgConnection,
+    library_id: Uuid,
+    phase: RuntimeGraphGcPhase,
+    budget: i64,
+) -> Result<Vec<Uuid>, GcError> {
+    match phase {
+        RuntimeGraphGcPhase::StaleRevisionEvidence
+        | RuntimeGraphGcPhase::PhantomChunkEvidence
+        | RuntimeGraphGcPhase::OrphanEvidenceBefore
+        | RuntimeGraphGcPhase::OrphanEvidenceAfter => {
+            select_evidence_candidates(connection, library_id, phase, budget, None, false).await
+        }
+        RuntimeGraphGcPhase::ZombieEdges => {
+            graph_gc::select_zombie_edge_candidates(connection, library_id, budget)
+                .await
+                .map_err(GcError::Graph)
+        }
+        RuntimeGraphGcPhase::ZombieNodes => {
+            graph_gc::select_zombie_node_candidates(connection, library_id, budget)
+                .await
+                .map_err(GcError::Graph)
+        }
+    }
+}
+
+/// Re-checks the slow selection under the guard's locks and deletes exactly that
+/// set. `None` means a candidate stopped matching its phase predicate, so the
+/// caller must roll back without touching the graph, the snapshot or the cursor.
+async fn delete_runtime_graph_phase_batch(
+    library_id: Uuid,
+    phase: RuntimeGraphGcPhase,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    candidate_ids: Vec<Uuid>,
+    budget: i64,
+) -> Result<Option<graph_gc::PhysicalDeletionBatchReport>, GcError> {
+    match phase {
+        RuntimeGraphGcPhase::StaleRevisionEvidence
+        | RuntimeGraphGcPhase::PhantomChunkEvidence
+        | RuntimeGraphGcPhase::OrphanEvidenceBefore
+        | RuntimeGraphGcPhase::OrphanEvidenceAfter => {
+            if !evidence_candidates_are_current(library_id, phase, tx, &candidate_ids, budget)
+                .await?
+            {
+                return Ok(None);
+            }
+            Ok(Some(
+                delete_evidence_closure_for_candidates(library_id, tx, candidate_ids, budget)
+                    .await?,
+            ))
+        }
+        RuntimeGraphGcPhase::ZombieEdges => {
+            graph_gc::delete_zombie_edge_closure_batch(library_id, tx, budget, candidate_ids)
+                .await
+                .map_err(GcError::Graph)
+        }
+        RuntimeGraphGcPhase::ZombieNodes => {
+            graph_gc::delete_zombie_node_closure_batch(library_id, tx, budget, candidate_ids)
+                .await
+                .map_err(GcError::Graph)
+        }
+    }
+}
+
 async fn run_runtime_graph_scheduler_batch_with_budget(
     state: &AppState,
     library_id: Uuid,
@@ -514,37 +692,46 @@ async fn run_runtime_graph_scheduler_batch_with_budget(
     }
     let cursor = decode_runtime_graph_cursor(cursor_json)?;
     let pool = &state.persistence.postgres;
-    let Some(mut guard) = acquire_runtime_graph_gc_guard(pool, library_id).await? else {
+    // Graph-only writes can create candidates without advancing the catalog
+    // version. Serialize those writes before scanning, but not ingest admission.
+    let mut selection = repositories::RuntimeGraphGcSelection::begin(pool, library_id).await?;
+    let Some(version_before) =
+        catalog_repository::find_library_source_truth_version(selection.connection(), library_id)
+            .await?
+    else {
+        return Ok(RuntimeGraphGcSchedulerReport::default());
+    };
+    let candidate_ids = select_runtime_graph_candidates(
+        selection.connection(),
+        library_id,
+        cursor.phase,
+        physical_delete_mutation_budget,
+    )
+    .await?;
+    let Some(mut guard) = finish_graph_selection(selection, library_id).await? else {
         return Ok(RuntimeGraphGcSchedulerReport::default());
     };
     let outcome = async {
-        let batch = match cursor.phase {
-            RuntimeGraphGcPhase::StaleRevisionEvidence
-            | RuntimeGraphGcPhase::PhantomChunkEvidence
-            | RuntimeGraphGcPhase::OrphanEvidenceBefore
-            | RuntimeGraphGcPhase::OrphanEvidenceAfter => {
-                delete_evidence_closure_batch(
-                    library_id,
-                    cursor.phase,
-                    guard.transaction_mut(),
-                    physical_delete_mutation_budget,
-                )
-                .await?
-            }
-            RuntimeGraphGcPhase::ZombieEdges => graph_gc::delete_zombie_edge_closure_batch(
-                library_id,
-                guard.transaction_mut(),
-                physical_delete_mutation_budget,
-            )
-            .await
-            .map_err(GcError::Graph)?,
-            RuntimeGraphGcPhase::ZombieNodes => graph_gc::delete_zombie_node_closure_batch(
-                library_id,
-                guard.transaction_mut(),
-                physical_delete_mutation_budget,
-            )
-            .await
-            .map_err(GcError::Graph)?,
+        // Equality with the pre-selection read proves no committed content or
+        // graph write advanced the source generation while the selection ran.
+        let version_locked = catalog_repository::find_library_source_truth_version(
+            &mut **guard.transaction_mut(),
+            library_id,
+        )
+        .await?;
+        if version_locked != Some(version_before) {
+            return Err(GcError::LibraryBusy { library_id });
+        }
+        let Some(batch) = delete_runtime_graph_phase_batch(
+            library_id,
+            cursor.phase,
+            guard.transaction_mut(),
+            candidate_ids,
+            physical_delete_mutation_budget,
+        )
+        .await?
+        else {
+            return Err(GcError::LibraryBusy { library_id });
         };
         let (work_remaining, next_cursor_json) =
             runtime_graph_cursor_after_batch(&cursor, batch.work_remaining)?;

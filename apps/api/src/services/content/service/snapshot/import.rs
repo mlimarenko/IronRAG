@@ -74,34 +74,75 @@ where
         unverifiable_blobs: blob_verification.unverifiable,
         ..Default::default()
     };
-    let mut storage = SnapshotRestoreStorage::default();
-    let ctx = LibraryRestoreContext {
-        state,
-        library_id,
-        manifest: &manifest,
-        sections: &manifest_sections,
-    };
-    let restore_result = restore_library_archive_transaction(
-        ctx,
-        &mut entries,
-        overwrite,
-        stats_mode,
-        &mut report,
-        &mut storage,
+    let pool = &state.persistence.postgres;
+    let mut session =
+        content_mutation_repository::acquire_content_library_storage_lock(pool, library_id).await?;
+    let state = state.clone();
+    // Once files can move, cancellation must not separate rollback from
+    // compensation. The session owns the directory until both have finished.
+    let (mut report, row_counts) = crate::shared::cancellation::spawn_detached_awaited(
+        async move {
+            let _spool = snapshot_file;
+            let ctx = LibraryRestoreContext {
+                state: &state,
+                library_id,
+                manifest: &manifest,
+                sections: &manifest_sections,
+            };
+            let mut storage = SnapshotRestoreStorage::default();
+            let mut tx = session.begin().await.context("begin snapshot tx")?;
+            let transaction_id =
+                content_mutation_repository::storage_transaction_id(&mut tx).await?;
+            let result = restore_library_archive_transaction(
+                ctx,
+                tx,
+                &mut entries,
+                overwrite,
+                &mut report,
+                &mut storage,
+            )
+            .await;
+            if result.is_err() && (storage.stashed.is_some() || !storage.written_blobs.is_empty()) {
+                content_mutation_repository::confirm_storage_rollback(
+                    &mut session,
+                    &transaction_id,
+                )
+                .await
+                .context("snapshot commit uncertain; storage retained")?;
+                if let Some(stashed) = storage.stashed.as_ref() {
+                    #[cfg(feature = "test-support")]
+                    crate::shared::cancellation::one_shot_pause_probe::pause().await;
+                    state
+                        .content_storage
+                        .restore_stashed_directory_replacing_current(stashed)
+                        .await
+                        .context("restore original blobs after snapshot rollback")?;
+                } else {
+                    remove_uncommitted_snapshot_blobs(
+                        &state,
+                        &mut session,
+                        library_id,
+                        &storage.written_blobs,
+                    )
+                    .await?;
+                }
+            }
+            let counts = result?;
+            if let Some(stashed) = storage.stashed.as_ref() {
+                purge_stashed_storage_after_success(&state, library_id, stashed).await;
+            }
+            Ok::<_, anyhow::Error>((report, counts))
+        },
+        tracing::Span::current(),
     )
-    .await;
-    if restore_result.is_err() && storage.stashed.is_none() {
-        remove_uncommitted_snapshot_blobs(state, library_id, &storage.written_blobs).await?;
+    .await
+    .context("snapshot restore task failed")??;
+    if stats_mode == RestoreStatsMode::PerLibrary
+        && let Err(error) = analyze_imported_postgres_tables(pool, &row_counts).await
+    {
+        tracing::warn!(%library_id, %error, "snapshot import postgres stats refresh failed");
     }
-
-    restore_stashed_storage_after_restore(
-        state,
-        library_id,
-        storage.stashed.as_ref(),
-        &restore_result,
-    )
-    .await;
-    restore_result?;
+    report.postgres_rows_by_table = row_counts.into_iter().collect();
     Ok(report)
 }
 
@@ -159,23 +200,15 @@ pub(super) struct LibraryRestoreContext<'a> {
 
 pub(super) async fn restore_library_archive_transaction<R>(
     ctx: LibraryRestoreContext<'_>,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     entries: &mut SnapshotArchiveEntries<R>,
     overwrite: OverwriteMode,
-    stats_mode: RestoreStatsMode,
     report: &mut SnapshotImportReport,
     storage: &mut SnapshotRestoreStorage,
-) -> anyhow::Result<()>
+) -> anyhow::Result<BTreeMap<String, u64>>
 where
     R: AsyncRead + Unpin + Send,
 {
-    let pool = &ctx.state.persistence.postgres;
-    let mut tx = pool.begin().await.context("begin snapshot tx")?;
-    content_mutation_repository::acquire_content_library_storage_lock_in_tx(
-        &mut tx,
-        ctx.library_id,
-    )
-    .await
-    .context("acquire library storage lock before snapshot restore")?;
     let target = prepare_library_restore_target(
         ctx.state,
         &mut tx,
@@ -194,17 +227,8 @@ where
         &mut storage.written_blobs,
     )
     .await?;
-    finalize_library_restore_transaction(
-        pool,
-        tx,
-        ctx.library_id,
-        &target,
-        stats_mode,
-        &row_counts,
-    )
-    .await?;
-    report.postgres_rows_by_table = row_counts.into_iter().collect();
-    Ok(())
+    finalize_library_restore_transaction(tx, ctx.library_id, &target, &row_counts).await?;
+    Ok(row_counts)
 }
 
 #[derive(Default)]
@@ -234,7 +258,7 @@ where
     R: AsyncRead + Unpin + Send,
 {
     run_restore_preflight_before_side_effects(ctx.library_id, target.action, || async {
-        ensure_manifest_vector_shards(ctx.state, ctx.sections)
+        ensure_manifest_vector_shards(tx, ctx.sections)
             .await
             .context("ensure per-dim vector shards declared by snapshot manifest")
     })
@@ -521,11 +545,9 @@ pub(super) async fn finalize_library_snapshot_entries(
 }
 
 pub(super) async fn finalize_library_restore_transaction(
-    pool: &PgPool,
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     library_id: Uuid,
     target: &LibraryRestoreTarget,
-    stats_mode: RestoreStatsMode,
     counts_pg: &BTreeMap<String, u64>,
 ) -> anyhow::Result<()> {
     use crate::infra::repositories::content_document_repository;
@@ -541,17 +563,7 @@ pub(super) async fn finalize_library_restore_transaction(
         .await
         .context("serialize snapshot publication with pending replacements")?;
     }
-    tx.commit().await.context("commit snapshot tx")?;
-    if stats_mode == RestoreStatsMode::PerLibrary
-        && let Err(error) = analyze_imported_postgres_tables(pool, counts_pg).await
-    {
-        tracing::warn!(
-            %library_id,
-            error = %error,
-            "snapshot import postgres stats refresh failed",
-        );
-    }
-    Ok(())
+    tx.commit().await.context("commit snapshot tx")
 }
 
 pub(super) async fn analyze_imported_postgres_tables(

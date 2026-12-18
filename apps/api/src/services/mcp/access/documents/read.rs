@@ -4,6 +4,7 @@ pub(crate) async fn read_document(
     auth: &AuthContext,
     state: &AppState,
     request: McpReadDocumentRequest,
+    ui: Option<&UiToolInvocation>,
 ) -> Result<McpReadDocumentResponse, ApiError> {
     auth.require_any_scope(POLICY_MCP_MEMORY_READ)?;
     let include_references = request.include_references.unwrap_or(false);
@@ -16,8 +17,15 @@ pub(crate) async fn read_document(
             max_chars: settings.max_read_window_chars,
         },
     )?;
-    let mut state_view =
+    let state_view =
         resolve_document_state(auth, state, normalized.document_id, POLICY_MCP_MEMORY_READ).await?;
+    if let Some(call) = ui {
+        call.check_document_scope(
+            state_view.document_id,
+            state_view.library.workspace_id,
+            state_view.library.id,
+        )?;
+    }
     if state_view.snapshot.suppressed || !state_view.snapshot.is_active() {
         return Err(ApiError::resource_not_found("document", normalized.document_id));
     }
@@ -32,20 +40,25 @@ pub(crate) async fn read_document(
         });
     }
     let source_access = state_view.source_access.as_ref().map(map_source_access);
-    let visual_description = load_source_visual_description(state, &state_view).await?;
-    if !crate::infra::repositories::content_document_head_repository::document_read_snapshot_is_current(
-            &state.persistence.postgres,
+    let visual_description = load_source_visual_description(state, &state_view, ui).await?;
+    #[cfg(feature = "test-support")]
+    if include_references {
+        state.runtime_graph_projection_cache.pause_selected_graph_read(state_view.library.id).await;
+    }
+    let mut tx = begin_reference_read(state).await?;
+    let current =
+        crate::infra::repositories::content_document_head_repository::revalidated_document_channels(
+            &mut *tx,
             &state_view.snapshot,
         )
         .await
         .map_err(|error| ApiError::internal_with_log(error, "document visibility lookup failed"))?
-    {
-        return Err(ApiError::resource_not_found("document", state_view.document_id));
-    }
+        .ok_or_else(|| ApiError::resource_not_found("document", state_view.document_id))?;
     let mime_type = state_view.mime_type.clone();
     let source_uri = state_view.source_uri.clone();
 
     if state_view.readability_state != McpReadabilityState::Readable {
+        tx.commit().await.map_err(|error| ApiError::internal_with_log(error, "internal"))?;
         return Ok(McpReadDocumentResponse {
             document_id: state_view.document_id,
             document_title: state_view.document_title,
@@ -77,6 +90,21 @@ pub(crate) async fn read_document(
 
     let published_revision_id = latest_revision_id
         .ok_or_else(|| ApiError::resource_not_found("document", state_view.document_id))?;
+    let grounding = readable_document_grounding(
+        &mut tx,
+        crate::infra::knowledge_plane::RevisionEvidenceScope {
+            workspace_id: state_view.library.workspace_id,
+            library_id: state_view.library.id,
+            document_id: state_view.document_id,
+            revision_id: published_revision_id,
+        },
+        &current,
+        None,
+        16,
+        include_references,
+    )
+    .await?;
+    tx.commit().await.map_err(|error| ApiError::internal_with_log(error, "internal"))?;
     // Offsets identify the immutable canonical text. Visual descriptions have
     // their own response field and must not shift or extend that coordinate space.
     let CanonicalReadWindow {
@@ -105,13 +133,6 @@ pub(crate) async fn read_document(
         )
     });
 
-    if !include_references {
-        state_view.chunk_references.clear();
-        state_view.technical_fact_references.clear();
-        state_view.entity_references.clear();
-        state_view.relation_references.clear();
-        state_view.evidence_references.clear();
-    }
     Ok(McpReadDocumentResponse {
         document_id: state_view.document_id,
         document_title: state_view.document_title,
@@ -120,9 +141,9 @@ pub(crate) async fn read_document(
         latest_revision_id,
         read_mode: normalized.read_mode,
         readability_state: state_view.readability_state,
-        readiness_kind: state_view.readiness_kind,
-        graph_coverage_kind: state_view.graph_coverage_kind,
-        status_reason: state_view.status_reason,
+        readiness_kind: grounding.readiness.readiness_kind.as_str().to_string(),
+        graph_coverage_kind: grounding.readiness.graph_coverage_kind,
+        status_reason: grounding.status_reason,
         mime_type,
         source_uri,
         source_access,
@@ -133,11 +154,11 @@ pub(crate) async fn read_document(
         total_content_length: Some(total_content_length),
         continuation_token,
         has_more,
-        chunk_references: state_view.chunk_references,
-        technical_fact_references: state_view.technical_fact_references,
-        entity_references: state_view.entity_references,
-        relation_references: state_view.relation_references,
-        evidence_references: state_view.evidence_references,
+        chunk_references: grounding.references.chunk_references,
+        technical_fact_references: grounding.references.technical_fact_references,
+        entity_references: grounding.references.entity_references,
+        relation_references: grounding.references.relation_references,
+        evidence_references: grounding.references.evidence_references,
     })
 }
 
@@ -205,27 +226,19 @@ pub(crate) async fn resolve_document_state(
         ApiError::Unauthorized => document_not_found(),
         error => error,
     })?;
-    let snapshot =
-        crate::infra::repositories::content_document_head_repository::list_document_read_snapshots(
-            &state.persistence.postgres,
-            &[document_id],
-        )
-        .await
-        .map_err(|error| ApiError::internal_with_log(error, "document visibility lookup failed"))?
-        .pop()
-        .filter(|snapshot| {
-            snapshot.workspace_id == library.workspace_id
-                && snapshot.workspace_id == knowledge_document.workspace_id
-                && snapshot.library_id == library.id
-        })
-        .ok_or_else(|| ApiError::resource_not_found("document", document_id))?;
+    let (content_summary, snapshot) = state
+        .application_services
+        .content
+        .get_document_with_read_snapshot(state, document_id)
+        .await?;
+    if snapshot.workspace_id != library.workspace_id
+        || snapshot.workspace_id != knowledge_document.workspace_id
+        || snapshot.library_id != library.id
+    {
+        return Err(ApiError::resource_not_found("document", document_id));
+    }
     let latest_revision_id = snapshot.head.readable_revision_id;
-    let content_summary =
-        state.application_services.content.get_document(state, document_id).await?;
-    // `get_document` derives source access from canonical `content_revision`
-    // rows, so the readable revision's advertised original matches what
-    // `/source` can actually serve.
-    let source_access = content_summary.source_access.clone();
+    let source_access = content_summary.source_access;
     // No readiness summary means the knowledge-plane row is deleted. For a
     // single-document read that is a missing document, not an internal fault.
     let readiness_summary = content_summary
@@ -241,18 +254,18 @@ pub(crate) async fn resolve_document_state(
         readable_revision.as_ref().map(|revision| revision.mime_type.clone());
     let readable_revision_source_uri =
         readable_revision.as_ref().and_then(|revision| revision.source_uri.clone());
-    let readable_revision_storage_ref =
-        readable_revision.as_ref().and_then(|revision| revision.storage_ref.clone());
-    let (
-        readability_state,
-        status_reason,
-        content,
-        chunk_references,
-        technical_fact_references,
-        entity_references,
-        relation_references,
-        evidence_references,
-    ) = match readable_revision.as_ref() {
+    let image_source = content_summary.active_revision.filter(|source| {
+        Some(source.id) == latest_revision_id
+            && source.document_id == document_id
+            && source.workspace_id == library.workspace_id
+            && source.library_id == library.id
+            && readable_revision_mime_type
+                .as_deref()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(source.mime_type.trim()))
+            && source.mime_type.trim().to_ascii_lowercase().starts_with("image/")
+            && source.storage_key.is_some()
+    });
+    let (readability_state, status_reason, content) = match readable_revision.as_ref() {
         Some(revision)
             if revision_text_state_is_readable(&revision.text_state)
                 && (revision
@@ -261,58 +274,21 @@ pub(crate) async fn resolve_document_state(
                     .is_some_and(|text| !text.trim().is_empty())
                     || revision.mime_type.trim().to_ascii_lowercase().starts_with("image/")) =>
         {
-            let chunks = state
-                .document_store
-                .list_chunks_by_revision(revision.revision_id)
-                .await
-                .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
-            let chunk_references = chunks
-                .iter()
-                .map(|chunk| McpChunkReference {
-                    chunk_id: chunk.chunk_id,
-                    rank: chunk.chunk_index.saturating_add(1),
-                    score: 1.0,
-                    inclusion_reason: Some("revision_chunk".to_string()),
-                })
-                .collect::<Vec<_>>();
-            let grounding = collect_revision_grounding_references(
-                state,
-                revision.revision_id,
-                &chunks.iter().map(|chunk| chunk.chunk_id).collect::<Vec<_>>(),
-                16,
-            )
-            .await?;
-            let status_reason = readable_status_reason(&readiness_summary, &grounding);
             (
                 readability_state_from_kind(readiness_summary.readiness_kind),
-                status_reason,
+                None,
                 revision.normalized_text.clone(),
-                chunk_references,
-                grounding.technical_fact_references,
-                grounding.entity_references,
-                grounding.relation_references,
-                grounding.evidence_references,
             )
         }
         Some(revision) if revision.text_state == "failed" => (
             readability_state_from_kind(readiness_summary.readiness_kind),
             Some("latest readable revision extraction failed".to_string()),
             None,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
         ),
         _ if readiness_summary.readiness_kind == DocumentReadiness::Failed => (
             McpReadabilityState::Failed,
             Some("latest readable revision extraction failed".to_string()),
             None,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
         ),
         _ if knowledge_document.active_revision_id.is_some() => {
             let reason = if readiness_summary.readiness_kind == DocumentReadiness::Empty {
@@ -323,26 +299,12 @@ pub(crate) async fn resolve_document_state(
             } else {
                 "latest revision is still being extracted".to_string()
             };
-            (
-                readability_state_from_kind(readiness_summary.readiness_kind),
-                Some(reason),
-                None,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            )
+            (readability_state_from_kind(readiness_summary.readiness_kind), Some(reason), None)
         }
         _ => (
             readability_state_from_kind(readiness_summary.readiness_kind),
             Some("document has no readable revision yet".to_string()),
             None,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
         ),
     };
     if !crate::infra::repositories::content_document_head_repository::document_read_snapshot_is_current(
@@ -367,13 +329,8 @@ pub(crate) async fn resolve_document_state(
         mime_type: readable_revision_mime_type,
         source_uri: readable_revision_source_uri,
         source_access,
-        storage_ref: readable_revision_storage_ref,
+        image_source,
         content,
-        chunk_references,
-        technical_fact_references,
-        entity_references,
-        relation_references,
-        evidence_references,
     })
 }
 
@@ -417,20 +374,12 @@ pub(super) fn canonical_read_window(
 async fn load_source_visual_description(
     state: &AppState,
     state_view: &ResolvedDocumentState,
+    ui: Option<&UiToolInvocation>,
 ) -> Result<Option<String>, ApiError> {
     if state_view.readability_state != McpReadabilityState::Readable {
         return Ok(None);
     }
-    let Some(mime_type) = state_view.mime_type.as_deref() else {
-        return Ok(None);
-    };
-    if !mime_type.trim().to_ascii_lowercase().starts_with("image/") {
-        return Ok(None);
-    }
-    let Some(storage_ref) = state_view.storage_ref.as_deref() else {
-        return Ok(None);
-    };
-    let Some(latest_revision_id) = state_view.latest_revision_id else {
+    let Some(source) = state_view.image_source.as_ref() else {
         return Ok(None);
     };
     let Some(binding) = state
@@ -441,21 +390,28 @@ async fn load_source_visual_description(
     else {
         return Ok(None);
     };
-    let file_bytes = match state.content_storage.read_revision_source(storage_ref).await {
+    let file_bytes = match state.content_storage.read_verified_image_source(source).await {
         Ok(bytes) => bytes,
         Err(error) => {
             warn!(
                 document_id = %state_view.document_id,
-                revision_id = %latest_revision_id,
-                storage_ref = %storage_ref,
+                revision_id = %source.id,
                 error = %error,
                 "failed to read stored source for MCP image description"
             );
             return Ok(None);
         }
     };
-    describe_source_image(state, state_view, latest_revision_id, &binding, mime_type, &file_bytes)
-        .await
+    describe_source_image(
+        state,
+        state_view,
+        source.id,
+        &binding,
+        &source.mime_type,
+        &file_bytes,
+        ui,
+    )
+    .await
 }
 
 /// The typed admission refusal carried by a provider call error, if any.
@@ -480,6 +436,7 @@ async fn describe_source_image(
     binding: &crate::services::ai_catalog_service::ResolvedRuntimeBinding,
     mime_type: &str,
     file_bytes: &[u8],
+    ui: Option<&UiToolInvocation>,
 ) -> Result<Option<String>, ApiError> {
     let mut provider_call = crate::services::ops::billing::provider_reservation::ProviderCallReservation::reserve_document_read(
         state,
@@ -492,20 +449,16 @@ async fn describe_source_image(
         },
         binding,
     ).await?;
+    if let Some(call) = ui {
+        call.track_send(BillingExecutionOwnerKind::McpDocumentRead, provider_call.send_scope())?;
+    }
     let description = provider_call
         .scoped(crate::integrations::retry::with_single_provider_attempt(
             crate::shared::extraction::image::describe_image_with_provider(
                 state.llm_gateway.as_ref(),
                 crate::shared::extraction::image::VisionProviderInput {
                     max_output_tokens_override: None,
-                    dispatch: Some(
-                        &crate::shared::provider_http::DispatchAuthority::ordinary_vision(
-                            &binding.provider_kind,
-                            &binding.model_name,
-                            binding.provider_base_url.as_deref().unwrap_or_default(),
-                            binding.api_key.as_deref(),
-                        ),
-                    ),
+                    dispatch: Some(&binding.dispatch_authority().into_ordinary_vision()),
                     provider_kind: &binding.provider_kind,
                     model_name: &binding.model_name,
                     api_key: binding.api_key.as_deref().unwrap_or_default(),

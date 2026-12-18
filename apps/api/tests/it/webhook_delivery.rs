@@ -15,6 +15,8 @@ use std::{
     },
 };
 
+use crate::temp_postgres_database::TempPostgresDatabase;
+
 use anyhow::{Context, Result};
 use axum::{
     Router,
@@ -63,57 +65,12 @@ fn test_credential_master_key() -> String {
 }
 
 // ============================================================================
-// Temp database
-// ============================================================================
-
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base: &str) -> Result<Self> {
-        let admin_url = replace_db_name(base, "postgres")?;
-        let name = format!("webhook_delivery_{}", Uuid::now_v7().simple());
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .context("admin connect for webhook_delivery")?;
-        terminate_connections(&admin, &name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{name}\"")))
-            .execute(&admin)
-            .await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("create database \"{name}\"")))
-            .execute(&admin)
-            .await?;
-        admin.close().await;
-        Ok(Self { name: name.clone(), admin_url, database_url: replace_db_name(base, &name)? })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .context("admin reconnect for webhook_delivery cleanup")?;
-        terminate_connections(&admin, &self.name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin)
-            .await?;
-        admin.close().await;
-        Ok(())
-    }
-}
-
-// ============================================================================
 // Fixture
 // ============================================================================
 
 struct WebhookDeliveryFixture {
     pub state: Arc<AppState>,
-    temp_database: TempDatabase,
+    temp_database: TempPostgresDatabase,
     pub workspace_id: Uuid,
     pub library_id: Uuid,
 }
@@ -122,7 +79,8 @@ impl WebhookDeliveryFixture {
     async fn create() -> Result<Self> {
         let mut settings =
             Settings::from_env().context("failed to load settings for webhook_delivery test")?;
-        let temp_database = TempDatabase::create(&settings.database_url).await?;
+        let temp_database =
+            TempPostgresDatabase::create(&settings.database_url, "webhook_delivery").await?;
         settings.database_url = temp_database.database_url.clone();
         settings.destructive_fresh_bootstrap_required = true;
         settings.credential_master_key = Some(test_credential_master_key());
@@ -446,31 +404,6 @@ async fn spawn_validating_delivery_server(
 // ============================================================================
 // Helpers
 // ============================================================================
-
-fn replace_db_name(url: &str, new_db: &str) -> Result<String> {
-    let (without_query, query_suffix) =
-        url.split_once('?').map_or((url, None), |(p, s)| (p, Some(s)));
-    let slash =
-        without_query.rfind('/').with_context(|| format!("db url missing db name: {url}"))?;
-    let mut rebuilt = format!("{}{new_db}", &without_query[..=slash]);
-    if let Some(q) = query_suffix {
-        rebuilt.push('?');
-        rebuilt.push_str(q);
-    }
-    Ok(rebuilt)
-}
-
-async fn terminate_connections(pool: &sqlx::PgPool, db: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid) from pg_stat_activity \
-         where datname = $1 and pid <> pg_backend_pid()",
-    )
-    .bind(db)
-    .execute(pool)
-    .await
-    .with_context(|| format!("failed to terminate connections for {db}"))?;
-    Ok(())
-}
 
 /// A queue lease either opens an attempt or explains why it could not. These
 /// tests always set up a job that can be leased, so anything else is a setup
@@ -1139,6 +1072,70 @@ async fn in_flight_delivery_deferral_requeues_exactly_at_lease_expiry_without_bu
         .and_then(|outcome| expect_leased_attempt(outcome, "second webhook ingest attempt"))?;
         assert_eq!(second_ingest_attempt.attempt_number, 2);
         assert_eq!(second_ingest_attempt.attempt_state, "leased");
+        let authorized =
+            fixture.state.application_services.ingest.get_job(&fixture.state, job.id).await?;
+        let mut parent = fixture.pool().begin().await?;
+        sqlx::query("select id from catalog_library where id=$1 for no key update")
+            .bind(fixture.library_id)
+            .fetch_one(&mut *parent)
+            .await?;
+        let cancel_pool = crate::postgres_activity::single_connection_pool(fixture.pool()).await?;
+        let defer_pool = crate::postgres_activity::single_connection_pool(fixture.pool()).await?;
+        let cancel_pid =
+            sqlx::query_scalar("select pg_backend_pid()").fetch_one(&cancel_pool).await?;
+        let defer_pid =
+            sqlx::query_scalar("select pg_backend_pid()").fetch_one(&defer_pool).await?;
+        let cancel = ingest_repository::cancel_ingest_job(&cancel_pool, &authorized);
+        let defer = async {
+            crate::postgres_activity::wait_for_backend_lock(
+                fixture.pool(),
+                cancel_pid,
+                "from catalog_library",
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(
+                ingest_repository::defer_webhook_delivery_in_flight(
+                    &defer_pool,
+                    second_ingest_attempt.id,
+                    job.id,
+                    &second_queue_token,
+                    retry_at,
+                )
+                .await?,
+            )
+        };
+        let release = async {
+            crate::postgres_activity::wait_for_backend_lock(
+                fixture.pool(),
+                defer_pid,
+                "from catalog_library",
+            )
+            .await?;
+            sqlx::query(
+                "select j.id from ingest_job j join ingest_attempt a on a.job_id=j.id
+                 where j.id=$1 and a.id=$2 for update of j,a nowait",
+            )
+            .bind(job.id)
+            .bind(second_ingest_attempt.id)
+            .fetch_one(&mut *parent)
+            .await
+            .context("webhook deferral took a child lock before its library")?;
+            parent.rollback().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (canceled, deferred, ()) = tokio::try_join!(cancel, defer, release)?;
+        assert_eq!(canceled, 1);
+        assert!(!deferred, "deferral requeued a canceled delivery");
+        let canceled: bool = sqlx::query_scalar(
+            "select j.queue_state='canceled' and a.attempt_state='canceled'
+             from ingest_job j join ingest_attempt a on a.job_id=j.id where a.id=$1",
+        )
+        .bind(second_ingest_attempt.id)
+        .fetch_one(fixture.pool())
+        .await?;
+        assert!(canceled);
+        cancel_pool.close().await;
+        defer_pool.close().await;
         Ok(())
     }
     .await;

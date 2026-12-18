@@ -755,6 +755,100 @@ async def test_issue_move_interrupted_after_retiring_the_old_copy(tmp_path: Path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["issue", "article"])
+async def test_edit_after_listing_is_confirmed_before_one_replacement(
+    tmp_path: Path, kind: str
+) -> None:
+    if kind == "issue":
+        item = _issue("3-0", "IRG-1", "Original", "Body", 1000)
+        vendor = MutableYouTrack([], issues=[item])
+    else:
+        item = _article("226-0", "DOCS-A-1", "Original", "Body", 1000)
+        vendor = MutableYouTrack([item])
+    key = f"youtrack:{kind}:{item['id']}"
+    ironrag = MemoryIronRag()
+    manager = _manager(tmp_path, vendor, ironrag)
+    assert (await manager.run_once(reason="seed")).created == 1
+    edited = dict(item, summary="Confirmed edit", updated=2000)
+    with patch.object(vendor, f"get_{kind}", return_value=edited) as read:
+        report = await manager.run_once(reason="edit")
+        assert read.await_count == 2
+    assert (report.items_completed, report.replaced, report.deferred, report.errors) == (1, 1, 0, 0)
+    assert b"Confirmed edit" in ironrag.documents[key]["payload"]
+    item.update(edited)
+    assert (await manager.run_once(reason="confirmed")).noop_unchanged == 1
+    assert ironrag.revision_requests == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restricted", [False, True])
+async def test_second_issue_read_defers_another_edit_but_enforces_lost_access(
+    tmp_path: Path, restricted: bool
+) -> None:
+    issue = _issue("3-0", "IRG-1", "Original", "Body", 1000)
+    vendor = MutableYouTrack([], issues=[issue])
+    ironrag = MemoryIronRag()
+    manager = _manager(tmp_path, vendor, ironrag, on_missing=DeleteAction.IGNORE)
+    assert (await manager.run_once(reason="seed")).created == 1
+    state = StateStore(tmp_path / "state.sqlite")
+    cursor = state.get("issue", "3-0")
+    key = "youtrack:issue:3-0"
+    original = ironrag.documents[key]["payload"]
+    edited = dict(issue, summary="Pending edit", updated=2000)
+    latest = dict(edited, summary="Another edit", updated=3000)
+    if restricted:
+        latest["visibility"] = {"$type": "LimitedVisibility", "permittedGroups": []}
+    with patch.object(vendor, "get_issue", side_effect=[edited, latest]) as read:
+        report = await manager.run_once(reason="concurrent-change")
+        assert read.await_count == 2
+    assert report.errors == ironrag.revision_requests == 0
+    if restricted:
+        assert (report.reaped, report.skipped_limited_visibility, report.deferred) == (1, 1, 0)
+        assert key not in ironrag.documents
+    else:
+        assert report.deferred == 1
+        assert ironrag.documents[key]["payload"] == original
+        assert state.get("issue", "3-0") == cursor
+    state.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_recheck_reads_comment_access_even_when_the_issue_did_not_change(
+    tmp_path: Path, revoke: bool
+) -> None:
+    issue = _issue("3-0", "IRG-1", "Stable", "Body", 1000, comments_count=1)
+    original = _comment("7-1", "Original comment", created=1100)
+    vendor = MutableYouTrack([], issues=[issue], issue_comments={"3-0": [original]})
+    ironrag = MemoryIronRag()
+    manager = _manager(tmp_path, vendor, ironrag, on_missing=DeleteAction.IGNORE)
+    assert (await manager.run_once(reason="seed")).created == 1
+    edited = dict(original, text="Edited comment", updated=1200)
+    confirmed = edited.copy()
+    if revoke:
+        confirmed["visibility"] = {"$type": "LimitedVisibility", "permittedGroups": []}
+    snapshots = iter([edited, confirmed])
+
+    async def read_issue(item_id: str) -> dict[str, Any]:
+        vendor.set_issue_comments(item_id, [next(snapshots)])
+        return deepcopy(issue)
+
+    with patch.object(vendor, "get_issue", side_effect=read_issue) as read:
+        report = await manager.run_once(reason="comment-only-edit")
+        assert read.await_count == 2
+    assert report.errors == report.deferred == 0
+    key = "youtrack:issue:3-0"
+    if revoke:
+        assert report.reaped == report.skipped_limited_visibility == 1
+        assert ironrag.revision_requests == 0
+        assert key not in ironrag.documents
+    else:
+        assert report.replaced == ironrag.revision_requests == 1
+        assert b"Edited comment" in ironrag.documents[key]["payload"]
+        assert b"Original comment" not in ironrag.documents[key]["payload"]
+
+
+@pytest.mark.asyncio
 async def test_issue_comment_create_edit_delete_and_restart_lifecycle(tmp_path: Path) -> None:
     issue = _issue("3-0", "IRG-92", "Comment lifecycle", "Stable parent body", 1000)
     vendor = MutableYouTrack([], issues=[issue])

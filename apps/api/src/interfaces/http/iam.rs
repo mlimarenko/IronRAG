@@ -61,6 +61,7 @@ use crate::{
     infra::repositories::{catalog_repository, iam_repository},
     interfaces::http::{
         auth::AuthContext,
+        middleware::benchmark_guard::BENCHMARK_REFUSED,
         router_support::{ApiError, RequestId, RestAuditEvent, record_rest_audit_event},
     },
     services::iam::{audit::AppendAuditEventSubjectCommand, service::CreateGrantCommand},
@@ -158,6 +159,8 @@ pub async fn get_me(
         session_id: auth.token_kind.is_session().then_some(auth.token_id),
     }))
 }
+
+const SYSTEM_ADMIN_REQUIRED: &str = "A user session with the admin role is required";
 
 /// Loads the caller's user row and enforces the `admin` system role.
 ///

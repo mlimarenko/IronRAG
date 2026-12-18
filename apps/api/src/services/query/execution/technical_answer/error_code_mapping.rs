@@ -64,11 +64,7 @@ pub(super) fn build_error_code_mapping_answer(
 fn error_code_mapping_candidates_from_chunk(
     chunk: &RuntimeMatchedChunk,
 ) -> Vec<ErrorCodeMappingCandidate> {
-    let text = if chunk.source_text.trim().is_empty() {
-        chunk.excerpt.as_str()
-    } else {
-        chunk.source_text.as_str()
-    };
+    let text = chunk.source_text.as_str();
     let mappings = ERROR_CODE_MAPPING_REGEX
         .captures_iter(text)
         .filter_map(|capture| {

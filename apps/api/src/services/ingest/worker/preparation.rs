@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     attempt::IngestStageContext,
-    errors::{ContentExtractionError, JobLeaseLost, map_stage_error},
+    errors::{ContentExtractionError, JobLeaseLost},
     extraction::{ExtractedContent, resolve_ingest_content},
     limits::acquire_heavy_revision_pipeline_slot,
 };
@@ -329,15 +329,12 @@ async fn prepare_revision_structure(
         Ok(IngestAttemptMutationOutcome::AuthorityLost) => {
             return Err(anyhow::Error::new(JobLeaseLost { job_id: job.id }));
         }
+        Err(crate::services::content::error::ContentServiceError::Cancelled) => {
+            return Err(cancellation.error(job.id));
+        }
         Err(error) => {
-            let mapped_error = map_stage_error(
-                error.into(),
-                cancellation.user_requested,
-                cancellation.operator_pause_requested,
-                cancellation.lease_lost_requested,
-                job.id,
-                "failed to prepare and persist structured revision",
-            );
+            let mapped_error = anyhow::Error::new(error)
+                .context("failed to prepare and persist structured revision");
             let failure_message = format!("{mapped_error:#}");
             let elapsed_ms = Some(prepare_structure_start.elapsed().as_millis() as i64);
             state

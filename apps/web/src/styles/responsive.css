@@ -60,14 +60,15 @@
     gap: 12px;
     margin-bottom: 16px;
   }
-  .page-header h1 {
-    font-size: clamp(1.25rem, 8vw, 1.5rem);
-  }
   .page-header__actions {
     width: 100%;
   }
   .page-header__actions .pui-button {
     flex: 1 1 auto;
+    max-width: 100%;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .page-header__actions .pui-button,
   .state-card .pui-button {
@@ -119,7 +120,7 @@
   }
   .shell-footer {
     flex-wrap: wrap;
-    padding: 8px 16px;
+    padding: 2px 12px;
   }
 }
 

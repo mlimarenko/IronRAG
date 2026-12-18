@@ -1,4 +1,5 @@
 use super::*;
+use ingest_repository::preparation::{PreparationWrite, lock_unavailable};
 
 const STRUCTURED_BLOCK_INSERT_BIND_COUNT: usize = 19;
 const STRUCTURED_BLOCK_INSERT_BATCH_ROWS: usize = 1_000;
@@ -30,27 +31,92 @@ pub(super) async fn lock_ingest_revision_write_authority(
     .context("failed to lock latest leased ingest revision attempt")
 }
 
+#[derive(FromRow)]
+pub(super) struct ArtifactScope {
+    workspace_id: Uuid,
+    library_id: Uuid,
+    pub(super) document_id: Uuid,
+    revision_id: Uuid,
+}
+
+pub(super) async fn lock_artifact_scope(
+    transaction: &mut Transaction<'_, Postgres>,
+    revision_id: Uuid,
+    mode: ArtifactLock,
+) -> Result<ArtifactScope, sqlx::Error> {
+    let mut query = QueryBuilder::<Postgres>::new(
+        "select r.workspace_id, r.library_id, r.document_id, r.revision_id
+         from knowledge_revision r
+         join knowledge_document d on d.document_id = r.document_id
+         where r.revision_id = ",
+    );
+    query.push_bind(revision_id);
+    query.push(match mode {
+        ArtifactLock::Wait => " for update of r",
+        ArtifactLock::Nowait => " for update of r nowait for key share of d nowait",
+    });
+    query.build_query_as().fetch_one(&mut **transaction).await
+}
+
+pub(super) enum ArtifactLock {
+    Wait,
+    Nowait,
+}
+
+pub(super) async fn begin_artifact_write(
+    pool: &PgPool,
+    authority: IngestRevisionWriteAuthority,
+) -> anyhow::Result<Option<(PreparationWrite<'_>, ArtifactScope)>> {
+    while let Some(mut write) = PreparationWrite::begin(pool, authority).await? {
+        let scope = match lock_artifact_scope(
+            &mut write.transaction,
+            authority.revision_id,
+            ArtifactLock::Nowait,
+        )
+        .await
+        {
+            Ok(scope) => scope,
+            Err(error) if lock_unavailable(&error) => {
+                // A lifecycle writer may still need the job. Wait in autocommit
+                // so neither the job nor the other target stays locked.
+                write.transaction.rollback().await?;
+                let document = sqlx::query_scalar::<_, Uuid>(
+                    "select document_id from knowledge_revision where revision_id = $1 for update",
+                )
+                .bind(authority.revision_id)
+                .fetch_optional(pool)
+                .await?;
+                if let Some(id) = document {
+                    sqlx::query("select document_id from knowledge_document where document_id = $1 for key share")
+                        .bind(id)
+                        .fetch_optional(pool)
+                        .await?;
+                }
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(
+            scope.workspace_id == authority.workspace_id
+                && scope.library_id == authority.library_id,
+            "artifact revision does not match its ingest authority scope"
+        );
+        return Ok(Some((write, scope)));
+    }
+    Ok(None)
+}
+
 pub(super) async fn replace_structured_revision_artifact_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
+    scope: ArtifactScope,
     row: &KnowledgeStructuredRevisionRow,
     blocks: &[KnowledgeStructuredBlockRow],
 ) -> anyhow::Result<KnowledgeStructuredRevisionRow> {
-    let revision_scope = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-        "SELECT workspace_id, library_id, document_id
-         FROM knowledge_revision
-         WHERE revision_id = $1
-         FOR UPDATE",
-    )
-    .bind(row.revision_id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .context("failed to lock structured artifact revision")?
-    .context("structured artifact revision does not exist")?;
-
     anyhow::ensure!(
-        row.workspace_id == revision_scope.0
-            && row.library_id == revision_scope.1
-            && row.document_id == revision_scope.2,
+        row.revision_id == scope.revision_id
+            && row.workspace_id == scope.workspace_id
+            && row.library_id == scope.library_id
+            && row.document_id == scope.document_id,
         "structured revision metadata does not match its authoritative revision scope"
     );
     let declared_block_count = usize::try_from(row.block_count)
@@ -67,10 +133,10 @@ pub(super) async fn replace_structured_revision_artifact_in_transaction(
     );
     anyhow::ensure!(
         blocks.iter().all(|block| {
-            block.revision_id == row.revision_id
-                && block.workspace_id == revision_scope.0
-                && block.library_id == revision_scope.1
-                && block.document_id == revision_scope.2
+            block.revision_id == scope.revision_id
+                && block.workspace_id == scope.workspace_id
+                && block.library_id == scope.library_id
+                && block.document_id == scope.document_id
         }),
         "structured block payload does not match its authoritative revision scope"
     );
@@ -168,32 +234,21 @@ pub(super) async fn replace_structured_revision_artifact_in_transaction(
 
 pub(super) async fn replace_technical_facts_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
-    revision_id: Uuid,
+    scope: ArtifactScope,
     rows: &[KnowledgeTechnicalFactRow],
 ) -> anyhow::Result<Vec<KnowledgeTechnicalFactRow>> {
-    let revision_scope = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-        "SELECT workspace_id, library_id, document_id
-         FROM knowledge_revision
-         WHERE revision_id = $1
-         FOR UPDATE",
-    )
-    .bind(revision_id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .context("failed to lock technical fact revision")?
-    .context("technical fact revision does not exist")?;
     anyhow::ensure!(
         rows.iter().all(|row| {
-            row.revision_id == revision_id
-                && row.workspace_id == revision_scope.0
-                && row.library_id == revision_scope.1
-                && row.document_id == revision_scope.2
+            row.revision_id == scope.revision_id
+                && row.workspace_id == scope.workspace_id
+                && row.library_id == scope.library_id
+                && row.document_id == scope.document_id
         }),
         "technical fact payload does not match its authoritative revision scope"
     );
 
     sqlx::query("DELETE FROM knowledge_technical_fact WHERE revision_id = $1")
-        .bind(revision_id)
+        .bind(scope.revision_id)
         .execute(&mut **transaction)
         .await
         .context("failed to delete technical facts during replacement")?;

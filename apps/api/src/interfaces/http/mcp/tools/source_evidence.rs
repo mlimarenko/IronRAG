@@ -66,6 +66,7 @@ pub(crate) fn admitted_search_document_references(
                 return None;
             }
             Some(AssistantGroundingDocumentReference {
+                exact_chunk_window: None,
                 document_id: hit.document_id,
                 revision_id: Some(revision_id),
                 document_title: hit.document_title,

@@ -48,12 +48,13 @@ fn chunk_reference(rank: i32, id: u128) -> ironrag_contracts::assistant::Assista
         execution_id: Uuid::from_u128(1),
         chunk_id: Uuid::from_u128(id),
         revision_id: None,
-        rank,
-        score: 1.0 / f64::from(rank.max(1)),
+        rank: Some(rank),
+        score: Some(1.0 / f64::from(rank.max(1))),
         document_id: None,
         document_title: None,
         section_path: Vec::new(),
         excerpt: None,
+        source_access: None,
     }
 }
 
@@ -264,6 +265,7 @@ fn semantic_report_with_claim(
                 claim_support: SemanticClaimSupport::Supported,
                 units: vec![SemanticUnitVerdict {
                     word_count_claims: Vec::new(),
+                    word_document_count_claims: Vec::new(),
                     unit_id: "unit-1".to_string(),
                     support: SemanticClaimSupport::Supported,
                     asserts_document_absence: false,
@@ -340,12 +342,13 @@ fn query_execution_detail_with_chunks(count: usize) -> QueryExecutionDetail {
                 execution_id,
                 chunk_id: Uuid::from_u128(1_000 + index as u128),
                 revision_id: Some(Uuid::from_u128(2_000 + index as u128)),
-                rank: i32::try_from(index + 1).expect("test rank fits i32"),
-                score: 1.0 / (index + 1) as f64,
+                rank: Some(i32::try_from(index + 1).expect("test rank fits i32")),
+                score: Some(1.0 / (index + 1) as f64),
                 document_id: None,
                 document_title: None,
                 section_path: Vec::new(),
                 excerpt: None,
+                source_access: None,
             })
             .collect(),
         prepared_segment_references: Vec::new(),
@@ -742,6 +745,43 @@ fn ui_reference_projection_keeps_cross_document_sources_before_same_revision_met
 }
 
 #[test]
+fn ui_reference_projection_keeps_unranked_missing_caveat_source() {
+    use ironrag_contracts::assistant::semantic_verification::{
+        SemanticMissingCaveat, SemanticSourceLocator, SemanticVerificationOutcome,
+    };
+    let id = Uuid::from_u128(9000);
+    let document = Uuid::from_u128(9001);
+    let mut references = (0..15).map(|i| chunk_reference(i as i32, 9100 + i)).collect::<Vec<_>>();
+    let mut cited = chunk_reference(99, 9000);
+    cited.rank = None;
+    cited.document_id = Some(document);
+    references.push(cited);
+    let mut report = semantic_report_with_claim(
+        SemanticSourceLocator::Chunk { chunk_id: id },
+        document,
+        Uuid::from_u128(9002),
+    );
+    let SemanticVerificationOutcome::Completed { assessment } = &mut report.outcome else {
+        unreachable!()
+    };
+    let links = assessment.units.remove(0).evidence;
+    assessment
+        .missing_caveats
+        .push(SemanticMissingCaveat { description: "qualification".into(), evidence: links });
+    let mut evidence =
+        evidence_bundle_with_references(references, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    evidence.semantic_verification = Some(report);
+    let projected = project_ui_evidence_bundle(evidence);
+    let cited = projected
+        .chunk_references
+        .iter()
+        .find(|reference| reference.chunk_id == id)
+        .expect("caveat source");
+    assert_eq!(cited.rank, None);
+    assert_eq!(projected.chunk_references.len(), UI_VISIBLE_REFERENCE_LIMIT);
+}
+
+#[test]
 fn ui_reference_projection_prefers_semantic_claim_source_over_higher_ranked_metadata() {
     use ironrag_contracts::assistant::semantic_verification::SemanticSourceLocator;
 
@@ -915,16 +955,61 @@ fn mapped_chunk_reference_carries_the_authoritative_revision() {
         execution_id: Uuid::from_u128(1),
         chunk_id: Uuid::from_u128(411),
         revision_id: Some(revision_id),
-        rank: 3,
-        score: 0.5,
+        rank: Some(3),
+        score: Some(0.5),
         document_id: Some(Uuid::from_u128(412)),
         document_title: Some("Source document".to_string()),
         section_path: vec!["Ops".to_string()],
         excerpt: Some("Opening text".to_string()),
+        source_access: Some(crate::domains::content::ContentSourceAccess {
+            kind: crate::domains::content::ContentSourceAccessKind::StoredDocument,
+            href: "urn:stored:runbook".to_string(),
+        }),
     });
 
     assert_eq!(mapped.revision_id, Some(revision_id));
     assert_eq!(mapped.document_id, Some(Uuid::from_u128(412)));
+    assert_eq!(mapped.rank, Some(3));
+    assert_eq!(mapped.score, Some(0.5));
+    assert_eq!(
+        mapped.source_access,
+        Some(ironrag_contracts::assistant::AssistantContentSourceAccess {
+            kind: "stored_document".to_string(),
+            href: "urn:stored:runbook".to_string(),
+        })
+    );
+}
+
+#[test]
+fn ui_projection_keeps_unranked_citation_null_and_sorts_it_last() {
+    let mut unranked = chunk_reference(1, 500);
+    unranked.rank = None;
+    unranked.score = None;
+    let mut chunks = vec![unranked.clone()];
+    chunks.extend(
+        (0..UI_VISIBLE_REFERENCE_LIMIT).map(|index| chunk_reference(1, 600 + index as u128)),
+    );
+    let evidence =
+        evidence_bundle_with_references(chunks, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let projected = project_ui_evidence_bundle(evidence);
+    assert_eq!(projected.chunk_references.len(), UI_VISIBLE_REFERENCE_LIMIT);
+    assert!(
+        projected.chunk_references.iter().all(|reference| reference.chunk_id != unranked.chunk_id),
+        "an unranked citation sorted ahead of ranked references"
+    );
+
+    let evidence = evidence_bundle_with_references(
+        vec![unranked],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let wire = serde_json::to_value(project_ui_evidence_bundle(evidence))
+        .expect("serialize projected evidence");
+    assert_eq!(wire["chunkReferences"][0]["rank"], serde_json::json!(null));
+    assert_eq!(wire["chunkReferences"][0]["score"], serde_json::json!(null));
+    assert_eq!(wire["chunkReferences"][0]["sourceAccess"], serde_json::json!(null));
 }
 
 #[test]

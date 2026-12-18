@@ -4,7 +4,7 @@ import i18n from 'i18next'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { AssistantEvidenceView } from './model/assistantAdapter'
+import type { EvidenceBundle } from '@/shared/types'
 import { mapAssistantTurnToEvidence } from './model/assistantAdapter'
 import { EvidenceDrawer } from './EvidenceDrawer'
 import type {
@@ -17,7 +17,7 @@ vi.mock('@/shared/contexts/app-context', () => ({
   useApp: () => ({ locale: 'ru' }),
 }))
 
-const emptyEvidence: AssistantEvidenceView = {
+const emptyEvidence: EvidenceBundle = {
   answerDisposition: 'non_terminal',
   chunkRefs: [],
   documentWindowRefs: [],
@@ -46,7 +46,7 @@ function CurrentLocation() {
   )
 }
 
-function drawerTree(evidence: AssistantEvidenceView) {
+function drawerTree(evidence: EvidenceBundle) {
   return (
     <MemoryRouter>
       <EvidenceDrawer evidence={evidence} open onOpenChange={vi.fn()} />
@@ -55,7 +55,7 @@ function drawerTree(evidence: AssistantEvidenceView) {
   )
 }
 
-function renderDrawer(evidence: AssistantEvidenceView) {
+function renderDrawer(evidence: EvidenceBundle) {
   return render(drawerTree(evidence))
 }
 
@@ -77,7 +77,7 @@ function preparedSegment(
 
 function evidenceFromSegments(
   preparedSegmentReferences: AssistantPreparedSegmentReference[],
-): AssistantEvidenceView {
+): EvidenceBundle {
   return mapAssistantTurnToEvidence({
     answerDisposition: 'factual_ready',
     clarification: { required: false, question: null, answerCandidates: [] },
@@ -233,6 +233,7 @@ describe('EvidenceDrawer', () => {
           library: 'qa/counts',
           word: 'Zevrin',
           total: 7,
+          matchingDocuments: 2,
           countableDocuments: 2,
           documentGrantsOnly: true,
           snapshotSha256: 'a'.repeat(64),
@@ -292,10 +293,11 @@ describe('EvidenceDrawer', () => {
       },
     }
 
-    renderDrawer({ ...emptyEvidence, semanticVerification: report })
+    const { rerender } = renderDrawer({ ...emptyEvidence, semanticVerification: report })
     const dialog = within(await screen.findByRole('dialog'))
     expect(dialog.getByRole('heading', { name: 'Подсчёт целого слова' })).toBeVisible()
     expect(dialog.getByText('Вхождений: 7')).toBeVisible()
+    expect(dialog.getByText('Документов со словом: 2')).toBeVisible()
     expect(
       dialog.getByText('Только документы с правом чтения в qa/counts. Проверено текстов: 2.'),
     ).toBeVisible()
@@ -304,6 +306,28 @@ describe('EvidenceDrawer', () => {
       dialog.getByText('Показаны не все документы с вхождениями. Итоговый счёт точный.'),
     ).toBeVisible()
     expect(dialog.queryByLabelText('Точная цитата из источника')).not.toBeInTheDocument()
+
+    if (report.outcome.status !== 'completed') throw new Error('Expected completed fixture')
+    report.outcome.assessment.units = [
+      {
+        unitId: 'count',
+        support: 'supported',
+        assertsDocumentAbsence: false,
+        evidence: [],
+        wordDocumentCountClaims: [
+          {
+            evidenceId: 'count-1',
+            scope: 'authorized_documents',
+            matchingDocuments: 2,
+            assertion: '2 documents contain Zevrin',
+          },
+        ],
+      },
+    ]
+    rerender(drawerTree({ ...emptyEvidence, semanticVerification: report }))
+    expect(dialog.getByText('Вхождений: 7')).toBeVisible()
+    expect(dialog.getByText('Документов со словом: 2')).toBeVisible()
+    expect(dialog.queryByText('QA notes: 3')).not.toBeInTheDocument()
   })
 
   it('separates the report outcomes and does not link to an unconfirmed revision', async () => {
@@ -503,6 +527,7 @@ describe('EvidenceDrawer', () => {
         score: 0.5,
         sectionPath: [],
         documentTitle: `Citation ${index + 1}`,
+        sourceAccess: null,
       })),
       referenceSummary: { returnedCount: 15, totalCount: 27, truncated: true },
     })
@@ -602,7 +627,15 @@ describe('EvidenceDrawer', () => {
     renderDrawer({
       ...emptyEvidence,
       chunkRefs: [
-        { chunkId: 'a', executionId: 'e', documentId: 'doc', rank: 1, score: 1, sectionPath: [] },
+        {
+          chunkId: 'a',
+          executionId: 'e',
+          documentId: 'doc',
+          rank: 1,
+          score: 1,
+          sectionPath: [],
+          sourceAccess: null,
+        },
         {
           chunkId: 'b',
           executionId: 'e',
@@ -611,6 +644,7 @@ describe('EvidenceDrawer', () => {
           rank: 2,
           score: 1,
           sectionPath: [],
+          sourceAccess: null,
         },
       ],
     })
@@ -622,6 +656,42 @@ describe('EvidenceDrawer', () => {
     expect(
       screen.queryByRole('link', { name: /Открыть исходный документ|Открыть исходную ссылку/ }),
     ).toBeNull()
+  })
+
+  it.each([
+    ['revision-1', 2],
+    ['revision-2', 0],
+  ] as const)('matches quote and caveat actions to chunk revision %s', (revisionId, actions) => {
+    const href = `/v1/content/documents/document-1/source?revisionId=${revisionId}`
+    renderDrawer({
+      ...emptyEvidence,
+      semanticVerification: semanticReport(),
+      chunkRefs: [
+        {
+          chunkId: 'chunk-1',
+          executionId: 'execution-1',
+          documentId: 'document-1',
+          revisionId,
+          rank: null,
+          score: null,
+          documentTitle: 'Alpha Suite handbook',
+          excerpt: 'Only administrators can enable it.',
+          sectionPath: [],
+          sourceAccess: { kind: 'stored_document', href },
+        },
+      ],
+    })
+
+    const item = within(screen.getByText('Alpha Suite handbook').closest('article')!)
+    expect(item.getByText('Фрагмент')).toBeInTheDocument()
+    expect(item.queryByText(/%|NaN/)).toBeNull()
+    expect(item.getByRole('link', { name: 'Открыть исходный документ' })).toHaveAttribute(
+      'href',
+      href,
+    )
+    expect(screen.queryAllByRole('button', { name: 'Скачать ревизию источника' })).toHaveLength(
+      actions,
+    )
   })
 
   it('links to the specific graph node without turning its id into navigation parameters', () => {

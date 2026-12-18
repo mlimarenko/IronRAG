@@ -28,7 +28,7 @@ use crate::{
         provider_http::{
             DispatchRequestEvidence, ProviderDispatchAdmission, ProviderDispatchAuthority,
             ProviderDispatchContext, ProviderDispatchPermit, ProviderDispatchRefusal,
-            ProviderSendPermit, ProviderSendTerminator,
+            ProviderHandoff, ProviderSendPermit, ProviderSendTerminator,
         },
         provider_send::{self, ProviderSendClaimError},
     },
@@ -141,7 +141,7 @@ impl ProviderDispatchAdmission for FinancialDispatchAdmission {
         // A detached query call must not lose the request authority that its
         // durable count scope requires. Unbound standalone MCP calls stay valid.
         if attribution.owning_execution_kind == "query_execution"
-            && !crate::services::query::provider_billing::has_portal_count_dispatch()
+            && !crate::services::query::provider_billing::has_portal_dispatch()
             && query_repository::list_execution_count_scopes(
                 &self.postgres,
                 &[attribution.owning_execution_id],
@@ -179,10 +179,27 @@ impl ProviderDispatchAdmission for FinancialDispatchAdmission {
                 // awaiting anything, so no cancellation point exists between the
                 // durable commit and the installed send guard.
                 provider_send::publish_current_send_row(admitted.provider_call_id);
-                let terminator = self.send_terminator();
+                // Admission must commit before dispatch. A visibility change can
+                // win that gap, so lock the same owner again at transport handoff.
+                let handoff = admitted.content.map(|owner| -> ProviderHandoff {
+                    let postgres = self.postgres.clone();
+                    Box::pin(async move {
+                        let mut tx = postgres
+                            .begin()
+                            .await
+                            .map_err(ProviderSendAdmissionError::Persistence)
+                            .map_err(map_provider_send_admission_error)?;
+                        owner.lock(&mut tx).await.map_err(map_provider_send_admission_error)?;
+                        Ok(tx)
+                    })
+                });
                 Ok(ProviderDispatchPermit::with_send(
                     admitted.scope_id,
-                    ProviderSendPermit::new(admitted.provider_call_id, Some(terminator)),
+                    ProviderSendPermit::new(
+                        admitted.provider_call_id,
+                        self.send_terminator(),
+                        handoff,
+                    ),
                 ))
             }
             Err(error) => {
@@ -342,21 +359,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ordinary_vision_send_without_attribution_never_takes_the_probe_branch() {
-        let authority = DispatchAuthority::ordinary_vision(
+    async fn ordinary_vision_requires_matching_attribution_and_an_unfenced_runtime() {
+        let required = scope();
+        let authority = DispatchAuthority::runtime_binding(
             "probe",
+            required.provider_id,
+            Some(Uuid::now_v7()),
             "probe-model",
             "https://provider.example",
             None,
-        );
+        )
+        .into_ordinary_vision();
+        let context = ctx(authority);
         let (body, url) = evidence();
         let evidence =
             DispatchRequestEvidence { method: &reqwest::Method::POST, url: &url, body: &body };
+        assert_eq!(context.provider_catalog_id(), required.provider_id);
+        let error = admission(Some(required), true)
+            .admit(&context, &evidence)
+            .await
+            .expect_err("ordinary vision cannot spend under a required scope");
+        assert_eq!(error, ProviderDispatchRefusal::Authority);
         let error = admission(None, true)
-            .admit(&ctx(authority), &evidence)
+            .admit(&context, &evidence)
             .await
             .expect_err("product dispatch requires attribution");
         assert_eq!(error, ProviderDispatchRefusal::Attribution);
+
+        let other_provider = provider_send::ProviderSendAttribution {
+            workspace_id: Uuid::now_v7(),
+            library_id: Uuid::now_v7(),
+            owning_execution_kind: "mcp_document_read".into(),
+            owning_execution_id: Uuid::now_v7(),
+            call_kind: crate::domains::billing::MCP_SOURCE_IMAGE_DESCRIPTION_CALL_KIND.into(),
+            binding_id: Some(Uuid::now_v7()),
+            provider_catalog_id: Uuid::now_v7(),
+            model_catalog_id: Uuid::now_v7(),
+            runtime_execution_id: None,
+            runtime_task_kind: None,
+        };
+        let send = provider_send::ProviderSendScope::new(other_provider, Uuid::now_v7());
+        let error = provider_send::with_provider_send(
+            send.clone(),
+            admission(None, true).admit(&context, &evidence),
+        )
+        .await
+        .expect_err("a different provider cannot use the reservation");
+        assert_eq!(error, ProviderDispatchRefusal::Attribution);
+        assert!(send.published_send_ids().is_empty());
     }
 
     #[tokio::test]

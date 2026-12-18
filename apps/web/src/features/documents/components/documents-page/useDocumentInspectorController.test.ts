@@ -8,10 +8,15 @@ import type { DocumentItem } from '@/shared/types'
 
 const mocks = vi.hoisted(() => ({
   getSource: vi.fn(),
+  remove: vi.fn(),
+  replace: vi.fn(),
 }))
 
 vi.mock('@/shared/api', () => ({
+  getApiProblem: (error: unknown) => error,
   documentsApi: {
+    delete: mocks.remove,
+    replace: mocks.replace,
     getSourceBlob: (documentId: string, revisionId?: string) =>
       mocks.getSource(documentId, revisionId, 'blob'),
   },
@@ -69,7 +74,11 @@ const document: DocumentItem = {
   readiness: 'graph_ready',
 }
 
-function renderController(queryClient = new QueryClient(), selectedDocument = document) {
+function renderController(
+  queryClient = new QueryClient(),
+  selectedDocument = document,
+  loadFirstPage = async (): Promise<void> => {},
+) {
   function Wrapper({ children }: Readonly<{ children: ReactNode }>) {
     return createElement(QueryClientProvider, { client: queryClient }, children)
   }
@@ -81,7 +90,7 @@ function renderController(queryClient = new QueryClient(), selectedDocument = do
         errorMessage: (error: unknown, fallback: string) =>
           error instanceof Error ? error.message : fallback,
         fetchSelectedDetail: async () => undefined,
-        loadFirstPage: async () => undefined,
+        loadFirstPage,
         onClose: () => undefined,
         section: 'pipeline',
         t: ((key: string) => key) as never,
@@ -89,6 +98,61 @@ function renderController(queryClient = new QueryClient(), selectedDocument = do
     { wrapper: Wrapper },
   )
 }
+
+it('keeps a document busy across inspector remounts until its replacement settles', async () => {
+  const client = new QueryClient()
+  const file = new File(['text'], 'replacement.txt')
+  let refuse!: (error: Error) => void
+  mocks.replace
+    .mockReturnValueOnce(new Promise<never>((_, reject) => (refuse = reject)))
+    .mockResolvedValueOnce(undefined)
+  const first = renderController(client)
+  let pending!: Promise<boolean>
+  act(() => {
+    pending = first.result.current.replace(file, 'first-key')
+  })
+  first.unmount()
+  const second = renderController(client)
+  try {
+    expect(second.result.current.commandPending).toBe(true)
+    await act(async () => {
+      await second.result.current.remove('delete-key')
+      expect(await second.result.current.replace(file, 'second-key')).toBe(false)
+      refuse(new Error('refused'))
+      expect(await pending).toBe(false)
+    })
+    expect(mocks.remove).not.toHaveBeenCalled()
+    expect(mocks.replace).toHaveBeenCalledExactlyOnceWith(document.id, file, 'first-key')
+    await act(async () => {
+      expect(await second.result.current.replace(file, 'second-key')).toBe(true)
+    })
+    expect(mocks.replace).toHaveBeenCalledTimes(2)
+  } finally {
+    second.unmount()
+    client.clear()
+  }
+})
+
+it('keeps acceptance separate from a failed refresh after replacement or deletion', async () => {
+  vi.clearAllMocks()
+  const client = new QueryClient()
+  const load = vi.fn().mockRejectedValue(new Error('offline'))
+  const { result, unmount } = renderController(client, document, load)
+  try {
+    await act(async () => {
+      expect(await result.current.replace(new File(['text'], 'revision.txt'), 'key')).toBe(true)
+      await result.current.remove('delete-key')
+    })
+    expect(mocks.replace).toHaveBeenCalledOnce()
+    expect(mocks.remove).toHaveBeenCalledExactlyOnceWith(document.id, 'delete-key')
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(toast.warning).toHaveBeenCalledTimes(2)
+    expect(toast.warning).toHaveBeenCalledWith('documents.commandRefreshFailed')
+  } finally {
+    unmount()
+    client.clear()
+  }
+})
 
 // Binary parsing is owned by documentsApi, including text/plain sources.
 // Keep the controller fixture sensitive to receiving a string instead of a Blob.
@@ -152,7 +216,8 @@ describe('useDocumentInspectorController download', () => {
       expect(mocks.getSource).toHaveBeenCalledWith('doc-1', undefined, 'blob')
       expect(createObjectURL).not.toHaveBeenCalled()
       expect(click).not.toHaveBeenCalled()
-      expect(toast.error).toHaveBeenCalledWith('documents.failedToLoad')
+      expect(result.current.operationErrors['download:']).toBe('documents.downloadFailed')
+      expect(toast.error).not.toHaveBeenCalled()
     } finally {
       unmount()
       queryClient.clear()

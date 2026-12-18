@@ -1,68 +1,343 @@
-# Grounded Query Benchmarks
+# Grounded query benchmarks
 
-One self-contained benchmark registry. Every suite lives under the
-`golden_` prefix, every corpus file is referenced by at least one suite,
-and the answer suites run against a live IronRAG API using only the synthetic
-fixtures in this directory. The opt-in [isolated lexical replay](lexical_replay/README.md)
-uses those fixtures and rank metrics without an API or model call; its results
-are not answer-suite matrices.
+**A live run sends every selected question again, including preceding turns.**
+[Check the question history](#choose-questions) to avoid repeat charges.
 
-`compare_benchmarks.py` requires `runtimeIdentity.attestationMode` to be
-`tls-pinned` and all four dependency TLS identity digests to be present. It
-rejects ordinary measurements and artifacts with a missing or unknown mode.
+| What you want to check | Where to start |
+|---|---|
+| Answers, sources, search rank, latency and cost on one deployment | [Run Golden](#run-golden) |
+| Regressions between two TLS-pinned HTTP runs | [Compare runs](#compare-runs) |
+| A saved full `grounded_answer` exchange | [Replay native MCP](#replay-native-mcp) |
+| What users saw in the UI and an external MCP client | [Compare visible answers](#compare-visible-answers) |
+| Lexical ranking without a model | [Isolated lexical replay](lexical_replay/README.md) |
 
-## Ordinary runtime attestation
+Only the live runner calls IronRAG. Run commands from the repository root.
+Keep credentials, captures and results outside Git.
 
-Use `--ordinary-target <file>`, `--ordinary-target-sha256 <trusted-digest>` and
-`--ordinary-release-bundle <file>` for one standard live deployment. The target
-is an owner-only JSON file with `baseUrl`, `service`, `environment`, `role`,
-`releaseBundleSha256`, `executableSha256`, `postgres` (`deploymentId`,
-`instanceFingerprintSha256`) and `redis` (`runIdSha256`, `logicalDb`).
+## Choose questions
 
-Before approving the target digest, obtain the exact GitLab `release:bundle`
-manifest and hash the executable from its backend `digest_ref` without running
-the image. Record that executable hash and the SHA-256 of the original manifest
-alongside the independently observed deployment and dependencies. Pass the
-target digest from that evidence, not from an unverified input file. The runner
-checks both files against their pins, takes the commit, version, pipeline and
-backend image digest from the manifest, and compares the executable hash with
-the serving process. An unidentified build cannot pass. The API TLS pin is
-still required; the runner never fills missing dependency TLS fields.
+1. Check both `question` and every `precedingTurns[].question` against saved
+   results, audit events and billing records. Each case opens a session, which
+   can evict older conversations in the same library and request surface.
+   Missing history does not prove a question was free or never asked.
+2. Compare the full text after collapsing whitespace and lowercasing. Audit
+   previews may end after 160 characters. If a paid preview could match, or a
+   preceding turn was already paid for, exclude the whole case.
+3. For a subset, copy the selected suites outside Git. Keep the original case
+   definitions, `suiteId`, `strictBlocking`, `rank_relevance.json` and relative
+   `corpus/` paths. The combined `documents` lists must match **all active
+   documents** in the library. Each must be `ready` with a readable revision.
+   The runner checks the workspace, library, count, unique document and revision
+   IDs, and file names. An incomplete listing, repeated cursor or change in
+   `snapshotAt` stops the run. The runner requests each original by its listed
+   `readableRevisionId` and compares its bytes before asking any questions.
+   Keep the library unchanged: these requests do not lock it.
+4. Pass one `--suite` per file to [run_live_benchmark.py](run_live_benchmark.py).
+   Without `--suite` the CLI runs **all** `golden_*_suite.json` files in
+   filename order. With Make, set `IRONRAG_BENCHMARK_SUITES` to a nonempty
+   list of paths. It defaults to `IRONRAG_GOLDEN_SUITES`, the full registry.
 
-Ordinary mode requires `--skip-upload`, an explicit `--library-id` and
-`--canonicalize-reused-library`. Before any measured traffic it reads the
-authenticated `GET /ops/benchmark-witness`, then compares a guarded `/version`
-including resolved config and resource digests. Every guarded GET and POST
-carries `x-ironrag-benchmark-identity` and a fresh UUID
-`x-ironrag-benchmark-nonce`; real JSON POSTs use
-`application/vnd.ironrag.benchmark` and are normalized to `application/json`
-only after the guard passes. A missing or mismatched receipt aborts; a valid
-receipted API error remains a failed observation. The final preflight and
-guarded `/version` run before any output.
+Make rejects an empty selection. Before contacting the API, the runner rejects
+missing or duplicate `suiteId` values, suites without questions in a measurement
+and conflicting output paths. Outputs must not overwrite suites, corpus files,
+rank annotations or other run inputs. Use distinct file stems in a shared
+output directory: `a/check.json` and `b/check.json` both produce `check.result.json`.
+Report a subset separately from the full registry.
 
-The ordinary allowlist is GET `/version`, `/ops/libraries/{id}`,
+## Run Golden
+
+Use the authorized endpoint and an independently verified API certificate
+SHA-256. Set exactly one of `IRONRAG_SESSION_COOKIE_FILE` (a private file with
+the cookie value) and `IRONRAG_SESSION_COOKIE`.
+
+```sh
+export IRONRAG_BENCHMARK_BASE_URL="https://<authorized-host>/v1"
+export IRONRAG_BENCHMARK_TLS_CERTIFICATE_SHA256="<trusted-lowercase-sha256>"
+export IRONRAG_SESSION_COOKIE_FILE="/path/to/private/session-cookie"
+export IRONRAG_BENCHMARK_WORKSPACE_ID="<workspace-id>"
+```
+
+Choose the deployment mode before starting. In `/version`, the four dependency
+fields are `redisEndpointSha256`, `redisServiceSha256`, `databaseTlsLeafSha256`
+and `redisTlsLeafSha256`.
+
+| `runtimeIdentity.attestationMode` | Dependencies | Library |
+|---|---|---|
+| `tls-pinned` | All four digests required | Seed once with `make benchmark-golden-seed` if needed |
+| `ordinary` | All four fields present and `null`; verify PostgreSQL and Redis independently | Existing seeded library and system administrator session only |
+
+For `ordinary`, first [verify the deployment](#ordinary-runtime-attestation).
+Use canonical lowercase UUIDs. With `IRONRAG_BENCHMARK_LIBRARY_ID`, the Make
+command below skips uploads. On the CLI, pass both flags shown after the ID.
+With `--library-id` alone, `tls-pinned` uploads files and `ordinary` refuses to run.
+
+```sh
+make benchmark-grounded \
+  IRONRAG_BENCHMARK_LIBRARY_ID="<library-id>" \
+  IRONRAG_BENCHMARK_SUITES="/path/to/selected/golden_hardening_suite.json" \
+  IRONRAG_BENCHMARK_OUTPUT_DIR="/path/to/results"
+```
+
+The equivalent CLI command is:
+
+```sh
+python3 apps/api/benchmarks/grounded_query/run_live_benchmark.py \
+  --strict --library-id "<library-id>" --skip-upload --canonicalize-reused-library \
+  --suite /path/to/selected/golden_hardening_suite.json \
+  --output-dir /path/to/results
+```
+
+Use one command, not both. Give each run its own `--output-dir` to save the
+matrix, suite results and rank history. `--output` alone saves only the matrix.
+Without either option, the CLI prints JSON to stdout without saving files.
+
+For the full registry, use `make benchmark-golden IRONRAG_BENCHMARK_LIBRARY_ID="<library-id>"`
+with no suite overrides. Keep the deployment unchanged throughout the run.
+`--round-id` determines case order within a suite. `--cache-policy` records
+how you prepared the cache; it does not change it.
+
+### Ordinary runtime attestation
+
+1. Get the original `release:bundle` manifest from the deployment's GitLab
+   pipeline. Extract the executable from the backend `digest_ref` without
+   running the image. Hash the manifest bytes and the executable separately.
+2. Independently identify the running service, PostgreSQL instance and Redis
+   process. Store exactly these fields in an owner-only JSON file:
+
+   | Object | Fields |
+   |---|---|
+   | Root | `baseUrl`, `service`, `environment`, `role`, `releaseBundleSha256`, `executableSha256`, `postgres`, `redis` |
+   | `postgres` | `deploymentId`, `instanceFingerprintSha256` |
+   | `redis` | `runIdSha256`, `logicalDb` (nonnegative integer) |
+
+3. Verify the file against those observations before trusting its SHA-256.
+   Supply all three inputs:
+
+   | CLI | Environment variable |
+   |---|---|
+   | `--ordinary-target` | `IRONRAG_BENCHMARK_ORDINARY_TARGET` |
+   | `--ordinary-target-sha256` | `IRONRAG_BENCHMARK_ORDINARY_TARGET_SHA256` |
+   | `--ordinary-release-bundle` | `IRONRAG_BENCHMARK_ORDINARY_RELEASE_BUNDLE` |
+
+The runner reads the commit, pipeline, version and backend digest from the
+manifest. Before measurement and again before writing results, it checks
+`GET /ops/benchmark-witness` and the guarded `/version` against the target,
+including the running executable, resolved configuration and resources.
+Each guarded request carries `x-ironrag-benchmark-identity` and a fresh UUID
+in `x-ironrag-benchmark-nonce`. The server accepts JSON POSTs as
+`application/vnd.ironrag.benchmark` and converts them to `application/json`
+after validation. A missing or mismatched receipt aborts the run. A valid
+receipt on an API error preserves the failure.
+
+Guarded GETs cover `/version`, `/ops/libraries/{id}`,
 `/knowledge/libraries/{id}/summary`, `/content/libraries/{id}/documents`,
-`/content/documents/{id}/source`, `/query/executions/{id}` and
-`/query/executions/{id}/llm-context`, `/billing/executions/query_execution/{id}`;
-POST create query session, synchronous turn, and
-`/knowledge/libraries/{id}/search`. Ordinary graph evidence is the existing
-guarded summary; graph preparation and NDJSON are not used, so the missing
-topology breakdown is recorded explicitly. There is no ordinary upload, delete,
-SSE or arbitrary mutation path.
+`/content/documents/{id}/source`, `/query/executions/{id}`, its `/llm-context`
+and [execution billing](#query-execution-cost). POSTs create sessions, submit
+synchronous turns and search the library. Ordinary mode uses the graph summary
+without preparing a graph or streaming NDJSON. The topology breakdown is
+unavailable. Ordinary mode leaves documents untouched and does not use SSE.
 
-For `make benchmark-golden`, set
-`IRONRAG_BENCHMARK_ORDINARY_TARGET`, `IRONRAG_BENCHMARK_ORDINARY_TARGET_SHA256`
-and `IRONRAG_BENCHMARK_ORDINARY_RELEASE_BUNDLE`. Set `IRONRAG_BENCHMARK_LIBRARY_ID`
-to the seeded library. Make skips uploads and waits for the library to settle.
+## Read the results
 
-## Native MCP evidence replay (offline)
+Start with `matrix.result.json`, then open the relevant `*_suite.result.json`.
+The runner appends document and chunk ranking metrics (`hit@k`, `mrr`) to
+`rank_metrics_trend.jsonl`.
 
-`native_surface_evidence.py` scores preserved **real full MCP JSON-RPC exchanges**
-against a selected registry case. It makes no transport, provider or repair call.
-HTTP `run_turn` and native replay both use `evaluate_execution_detail` for the
-required/forbidden/opening matchers, fact/caveat annotations, reference counts,
-verification and auxiliary search/rank rubric. Parity means the same declared
-rubric, not identical prose, citations or execution IDs.
+| Strict exit | Check |
+|---|---|
+| `0` | The run was eligible and all blocking suites passed. Inspect nonblocking cases separately. |
+| `1` | Check `measurementProtocol.releaseEvidenceEligible`. If true, a blocking suite failed. |
+| `2` | Check stderr for invalid inputs, client identity, host load, runtime changes or corpus mismatch. An abort during measurement may follow paid requests. |
+
+Strict mode checks machine ID, boot ID and resource limits before contacting
+the API. Check the preflight, midflight and postflight host samples, including
+pressure and swap I/O. `--allow-busy-host` excludes a run from release evidence.
+
+- `answerPass` requires a completed turn, nonempty text, the required facts
+  and caveats, and any expected clarification. `answer_terminal` in `failedChecks`
+  means the turn did not finish successfully, returned a fallback or inconsistent
+  answer, or the POST and execution detail disagree about the outcome.
+- `strictCasePass` also checks retrieval, references, graph use and verification.
+  A clarification can ask the right question and still fail `verification_state`:
+  `not_run` does not count as verification.
+- For a conversation, each verdict requires all turns to pass that check.
+  HTTP probes search only after the final turn; earlier turns have no search observation.
+  A missing search probe on an earlier MCP turn fails `strictCasePass`,
+  not `answerPass`. An incomplete conversation fails both.
+- `answerLatencyMs` times the final synchronous turn POST.
+  `conversationLatencyMs` includes all turns, execution and billing reads,
+  evaluation and the separate search after the final answer. That search
+  measures rank, not the model's internal retrieval. Neither clock measures
+  browser rendering or a direct MCP call.
+- Check `sampleCount` alongside failed requests and timeouts. Percentiles use
+  finite nonnegative samples. Keep failures in the report even when no
+  duration was recorded.
+
+### Query execution cost
+
+`executionCost` covers the final query, its descendants and their linked tools
+(`final_turn_query_execution_tree`). `conversationCost` includes preceding
+turns (`conversation_query_execution_union`). Each summary counts a given
+execution kind and ID once. Do not add these two totals. They exclude ingestion,
+standalone MCP calls, web search, the separate rank probe and host costs.
+
+Follow the [server's billing links](../../../../docs/en/BILLING-COSTS.md#cost-of-an-assistant-turn),
+not IDs in tool output. A replay must identify an earlier successful call.
+For search and read calls, `billingExecutions` must contain zero or one
+reference, even on error. Other tools must omit the field or return `null`.
+
+`status: measured` carries `{rootExecutionId, components}`. Each query component
+has `billing`, `executionDetail`, `llmContext` and, for linked tools,
+`toolBillings`. Validate workspace, library, kind, ID, call counts and timestamps.
+Children must fit inside the parent's execution window. Limits per root are
+64 distinct queries and tools combined, depth 8 and 256 references, with at
+most 256 iterations per snapshot.
+
+| Coverage | Meaning |
+|---|---|
+| `complete` | All calls are priced. Zero requires observed calls with confirmed zero cost. |
+| `partial` | The confirmed amount is a positive lower bound. |
+| `unknown` | No positive amount is confirmed and pricing is incomplete. `totalCost` and `currencyCode` are `null`. |
+| `unavailable` | A receipt is missing, malformed or inconsistent. Keep the evidence, but exclude the unverified chain from totals. |
+| `not_measured` | No cost observation was collected, including in older files without this field. |
+
+The runner requests each billing receipt once per execution tree. A failed
+GET, including `404` for no observed calls, is not a measured zero. The runner
+keeps collecting other known receipts unless attestation fails.
+If a failed or canceled child has valid detail and billing but its `/llm-context`
+returns `404`, retain confirmed charges as `partial`, or report `unknown` if
+none are positive. Cycles, duplicate roots, missing or extra components and
+conflicting receipts invalidate the affected costs. A mismatch between the case
+and its final `turnExecutions` entry invalidates both scopes.
+
+Read `coverageCounts`, `invalidCaseIds` and `complete` before using
+`observedTotalsByCurrency`. These decimal strings sum confirmed component
+amounts. A free parent and an unpriced child can produce a confirmed subtotal
+of zero with `unknown` coverage for the turn. Never convert currencies,
+reprice history or infer a total from an older single-execution receipt.
+
+## Compare runs
+
+[compare_benchmarks.py](compare_benchmarks.py) accepts only `tls-pinned`
+HTTP matrices. Keep the client quiet, use matching cases, cache conditions and
+model settings (`temperature` 0.0, `top_p` 1.0), and compare failing case IDs,
+not just counts. `code_change` requires distinct builds. For `data_lifecycle`,
+use one build and distinct verified vector states collected with `--data-state-file`.
+
+```sh
+python3 apps/api/benchmarks/grounded_query/compare_benchmarks.py \
+  /path/to/baseline /path/to/candidate
+```
+
+The default latency limits are a 10% increase at each of p50, p95 and p99,
+plus candidate limits of 12,000 ms at p50 and 30,000 ms at p95. Review
+`coverageDowngrades` and cost changes by currency. To enforce a cost limit,
+add `--max-cost-regression-percent` with a nonnegative decimal percentage.
+This requires complete paired observations with matching case keys and currencies.
+Multi-turn cases must pass for both the final query and the conversation. A
+zero baseline permits only zero; an increase from zero has `regressionPercent: null`.
+
+## Registry and case definitions
+
+The registry is the set of [suite files](.) named `golden_<name>_suite.json`.
+Use the file name to select a suite and its `suiteId` to identify results.
+Suites block `--strict` by default. `compound_search` sets `strictBlocking`
+to `false`; its failures still appear in the report. Use a JSON boolean,
+not a string or `null`.
+
+| File name component | `suiteId` | Coverage |
+|---|---|---|
+| `api_baseline` | `golden_api_baseline` | Wikipedia and Wikimedia sources |
+| `code` | `golden_code_domain` | Declarations, structure and literals |
+| `compound_search` | `golden_compound_search` | Multiple sources, ambiguity and follow-up questions |
+| `graph_multihop` | `golden_graph_multihop` | Paths across entities and relations |
+| `hardening` | `golden_hardening` | Units, configuration, tables, near matches and cross-document facts |
+| `infrastructure` | `golden_infrastructure_domain` | Infrastructure and operations |
+| `layout_noise` | `golden_layout_noise` | Lists and literals in noisy layouts |
+| `multiformat` | `golden_multiformat_domain` | DOCX, PDF, PPTX and XLSX |
+| `programming` | `golden_programming_domain` | Programming documentation and examples |
+| `protocols` | `golden_protocols_domain` | Protocol specifications |
+| `technical_contract` | `golden_technical_contract` | API contracts and exact identifiers |
+| `upload_surface` | `golden_upload_surface` | DOCX, PDF, PPTX, PNG and JPG uploads |
+| `workflow_strict` | `golden_workflow_strict` | Ordered procedures |
+
+List every new [corpus](corpus/) file in a suite. Use identifiers and literals
+from those files rather than a language-specific keyword list.
+
+- `expectedDocumentsContains` checks the **first** result's file name or
+  external key. `searchRequiredAll` checks combined chunk text across results.
+- Use `answerRequiredAll` and `answerRequiredAny` for source literals.
+  `answerOpeningRequiredAny` checks the first sentence. `answerForbiddenAny`
+  respects word boundaries. `answerRequiredRegexAny` and `answerForbiddenRegexAny`
+  run case-insensitively on the raw answer, including inline Markdown.
+- Set `expectedClarification` to `true` or `false` to check `clarification.required`.
+  A missing or different value fails `answer_clarification`. Omit the expectation
+  or use `null` to skip this check.
+- Every turn defaults to `allowedVerificationStates: ["verified"]`. If set,
+  the list must be nonempty and contain only `verified` or `partially_supported`.
+  The runner rejects invalid expectations before sending requests. Replay
+  applies the same checks to the saved policy.
+
+### Facts and caveats
+
+Each item in `expectedFacts` or `mandatoryCaveats` needs all of these fields:
+
+| Field | Requirement |
+|---|---|
+| `id` | Nonempty and unique across both arrays in the case |
+| `fixture` | Relative path under `corpus/`, listed in `documents`; no traversal or symlink escape |
+| `sourceExcerpt` | Exact nonempty UTF-8 excerpt, including whitespace |
+| `sourceSha256` | SHA-256 of the entire file's bytes |
+| `requiredAll` | Every listed literal must match |
+| `requiredAny` | At least one literal must match if the array is nonempty |
+| `requiredRegexAny` | At least one pattern must match if the array is nonempty |
+
+At least one matcher array must be nonempty. Use nonempty literals and valid
+patterns that cannot match empty text. Binary files need no annotations.
+The excerpt identifies the source; matchers check the answer.
+
+`source-backed-inline-markdown-v2` decodes HTML entities, unwraps paired inline
+emphasis and code, and uses link labels. It normalizes case, whitespace and
+Unicode dashes while preserving line boundaries and identifier underscores.
+All nonempty groups must pass. These checks measure literal coverage, not
+whether a citation supports a claim.
+
+`answerCompleteness` reports matched and missing IDs, counts and fractions
+separately for facts and caveats. Missing items fail `answer_facts` or
+`answer_caveats`. Unannotated cases have `not_annotated` and null fractions;
+failed executions report `unavailable`. Summaries show `annotationCoverage`
+and item-weighted fractions for available annotated cases.
+
+The comparator rescores raw answers only against matching definitions and
+provenance. `answerCompleteness.policy` hashes the evaluator version and
+annotations. Change the version if normalization changes. Annotations, turns
+and clarification expectations affect definition hashes, not `corpusSha256`.
+Keep offline scores and their policy IDs separate from the original captures.
+
+### Multi-turn cases
+
+Give each `precedingTurns` entry a unique `id` distinct from the final case ID,
+a nonempty `question` and at least one answer matcher, fact or caveat.
+Earlier turns do not inherit final retrieval or reference
+requirements. For example, `inventory_wsdl` asks about checkout REST before
+switching to the inventory SOAP WSDL.
+
+The HTTP runner opens one conversation per case. Every turn, even a single
+question, must match its `querySessionId` and have a distinct execution ID.
+The runner checks the reply against `/query/executions/{id}`. It rejects
+answers and charges from other conversations.
+
+A failed expectation allows the next turn. A malformed response or a reused
+session ID fails the case without retrying it. The runner keeps confirmed
+answers and costs and moves to the next case. A broken runtime attestation
+stops the entire run. Check `turnExecutions` for individual turns and
+`conversationHistoryComplete` for gaps.
+
+## Replay native MCP
+
+[native_surface_evidence.py](native_surface_evidence.py) scores saved full
+JSON-RPC exchanges with the HTTP answer and search checks. It never retries
+or repairs an answer.
 
 ```sh
 python3 apps/api/benchmarks/grounded_query/native_surface_evidence.py \
@@ -72,80 +347,46 @@ python3 apps/api/benchmarks/grounded_query/native_surface_evidence.py \
   --output /path/to/native-case-result.json
 ```
 
-The capture envelope has exactly these fields:
+The capture contains exactly `schemaVersion: 1`, `suiteId`, `caseId`,
+`caseDefinitionSha256` from `case_definition_sha256(case)`, `workspaceId` and
+`libraryId` UUIDs, the explicit `library` reference and ordered `turns`.
+Include all preceding turns and the final exchange. Each turn has three fields:
 
-| Field | Contract |
-|---|---|
-| `schemaVersion` | `1` |
-| `suiteId`, `caseId` | Selected trusted suite and case IDs |
-| `caseDefinitionSha256` | `case_definition_sha256(case)` from the loaded suite policy, including preceding turns |
-| `workspaceId`, `libraryId` | Observed scope UUIDs, checked against each nested execution |
-| `library` | Explicit native library reference used by every request |
-| `turns` | Ordered actual exchanges, one for each preceding turn and then the final question |
+- `request`: JSON-RPC `2.0` with `id`, `method: tools/call` and
+  `params: {name: grounded_answer, arguments: ...}`. Pass `library`, unchanged
+  `query` and `responseProfile: full`. Only `conversationTurns`, `topK` and
+  `includeDebug` are optional. Omit `maxReferences`.
+- `response`: the matching raw result with `content` and `structuredContent`.
+  Preserve the text block's answer and appended JSON. The appended JSON must
+  match `structuredContent`, including `queryLanguage`. `executionDetail`, `answerBody`,
+  IDs, completion and readiness must agree. Errors, compact responses,
+  clarifications and answers requiring repair cannot serve as final answers.
+- `observation`: include `timing`, `cost` and `search`. Set unavailable fields
+  to `null`. `timing` needs `source: captured` and finite nonnegative
+  `answerLatencyMs`; add `searchLatencyMs` only for an observed search.
+  [Cost](#query-execution-cost) needs the matching root execution and both
+  request and response turns. `search` contains `workspaceId`, `libraryId`,
+  `queryText` and `responsePayload` for the separate rank probe. Without that
+  probe there are no ranks and strict scoring fails.
+  To check chunk ownership independently of search, include
+  `observation.verifiedChunkDocuments` from `compact_verified_catalog`
+  using the verified corpus for that turn and its `chunkReferences`.
+  A filename counts only for a matching document ID and revision with an
+  unambiguous name. Never derive the catalog from response titles.
 
-Each exchange contains exactly `request`, `response`, and `observation`:
+For `conversationTurns`, repeat each prior user `query` and assistant
+`answerBody` in order, without the appended JSON. Do not truncate. Execution
+IDs must be unique; transient MCP conversation IDs may differ. Limits:
+16 MiB, 64 JSON levels, 11 exchanges, 20 history entries, 1,200 characters
+per history entry and 4,000 per question. Omit duplicate keys, headers and
+credentials. The result retains `rawNativeEvidence`, per-turn scores, timing
+and cost. Exit `0` requires every turn to pass; `1` means failure or rejection.
 
-- `request` is the raw JSON-RPC `2.0` request with `id`, `method: tools/call`,
-  and `params: {name: grounded_answer, arguments: ...}`. The native wire name is
-  `grounded_answer`, not the integration's prefixed `ironrag_grounded_answer`.
-  Arguments require `library`, the unchanged `query`, and explicit
-  `responseProfile: full`; `maxReferences` is invalid for full and is refused.
-  `conversationTurns`, `topK` and `includeDebug` are optional within their native
-  bounds. No other request or argument fields are accepted.
-- `response` is the raw correlated JSON-RPC response, including the full MCP
-  `result.content` and `result.structuredContent`. The latter must carry genuine
-  `executionDetail`, consistent `answerBody`, completion/readiness/repair fields,
-  and any native identity shortcuts must agree with the detail. The text block
-  retains the answer plus appended JSON emitted by `ok_tool_result`; it is not
-  just the answer. The handler adds `queryLanguage` to structured content after
-  constructing that text block. Compact summaries, missing detail, RPC/tool
-  errors, clarification and non-final/repair-required results fail closed.
-- `observation` contains exactly `timing`, `cost`, and `search`. Use JSON `null`
-  for an unavailable observation; do not insert zeros or derived estimates.
-  `timing`, when present, is `{source: captured, answerLatencyMs: <number>}`
-  with optional `searchLatencyMs`. Durations must be finite and nonnegative;
-  a search duration requires actual auxiliary search evidence.
-  `cost`, when present, is the existing typed lineage observation:
-  `{rootExecutionId, components: [{billing, executionDetail, llmContext}, ...]}`.
-  Every component and edge is revalidated, and the root execution and both turns
-  must match the native detail. MCP's sanitized reference metadata need not be
-  byte-identical to the HTTP cost component. Missing or invalid components cannot become measured totals.
-  Unknown/unpriced coverage stays explicit and currencies are never combined.
-  `search`, when present, is
-  `{workspaceId, libraryId, queryText, responsePayload}` with the observed search
-  response for that turn's declared search query. It is an **auxiliary** rank
-  probe, not evidence that MCP performed that search internally. Missing search
-  reports unavailable retrieval and no ranks, failing strict case pass even if
-  the answer rubric passes.
+## Compare visible answers
 
-For multi-turn cases, every request must contain the complete chronological
-`conversationTurns` observed so far: user `query`, then assistant `answerBody`
-(not the MCP text block's appended JSON), repeated for each prior exchange.
-The replay rejects omitted, reordered, rewritten or truncated content, duplicate
-execution IDs, more than 20 history entries, history content above 1,200
-characters, and questions above 4,000 characters. It never truncates history to
-fit. Each MCP call may legitimately have a different transient query conversation;
-an MCP transport session is not a durable UI query conversation. Failed preceding
-expectations remain in the final result even if the final answer passes.
-
-Input is bounded to 16 MiB, 64 JSON nesting levels and 11 actual turns. Duplicate
-JSON object keys, transport headers and credential fields are refused. Preserve
-the original capture outside git; do not attach credentials or headers. The
-result retains `rawNativeEvidence`, per-turn scores, observed/unavailable timing,
-cost coverage, and explicit `surface: mcp_grounded_answer` and invocation policy.
-Exit `0` means strict rubric pass; exit `1` means failed checks or rejected
-evidence. These results are not HTTP code-change/data-lifecycle comparison
-matrices and must not be relabelled or fed to `compare_benchmarks.py` as such.
-Fixture tests prove source behavior only. A live native quality baseline requires
-separately authorized collection of real evidence; replay cannot create it.
-
-## Visible UI / external MCP comparison (offline)
-
-`visible_surface_comparison.py` compares preserved user-visible answers without
-calling the API or a model. It uses the same suite format and
-`run_live_benchmark.evaluate_answer_evidence` rubric as the HTTP and full-native
-paths. Use this entrypoint for rendered UI text and compact MCP captures, not a
-second live benchmark. Keep real questions, captures and reports outside git.
+[visible_surface_comparison.py](visible_surface_comparison.py) compares
+single-turn rendered UI answers and external MCP captures, including compact
+responses. It does not score retrieval or open links.
 
 ```sh
 make benchmark-visible-compare \
@@ -155,90 +396,52 @@ make benchmark-visible-compare \
   IRONRAG_BENCHMARK_VISIBLE_OUTPUT=/path/to/comparison.json
 ```
 
-The manifest is the independent identity anchor. Freeze it from the authorized
-collection records, not from whichever receipt happens to be available.
-It binds the exact source revision and build digest, suite/case definition and
-question hashes, scope, expected execution lineage and immutable source revisions.
-The capture artifact and extracted visible text have separate expected hashes;
-rehashing a substituted answer does not make it belong to the expected execution.
-Every suite case must appear in the manifest. A deliberately limited policy needs
-its own identified suite; it must not be labelled as the complete frozen set.
-Optional expected latency, ledger digest, replay and recovery observations are
-checked when supplied. A copied digest is an identity reference, not an independent
-ledger audit or proof of source access.
+Freeze the manifest independently of the receipts. Record the Git revision,
+build digest and each selected case's definition and question hashes, scope,
+execution IDs and, per surface, `verifiedCatalog`: compact trusted records with
+`documentId`, `revisionId`, `fileName` and `ambiguousFileName`, plus separate hashes
+for the capture and visible text. List only referenced revisions, once each in order
+of first reference, even if the answer is absent. Chunk and window references must match a catalog
+document–revision pair; other references must have a catalog revision and any
+document ID must match it. Distinct chunk IDs count once, and ambiguous filenames
+cannot establish relevance by name. For a subset, use a separately identified suite. `validate_manifest`
+and `validate_receipt` define the exact fields.
 
-Store one JSON receipt per `(caseId, surface)`, where `surface` is `ui` or
-`external_mcp`. The receipt preserves:
+Store one receipt per `(caseId, surface)` for `ui` or `external_mcp`:
 
-- Exact visible answer text and its UTF-8 SHA-256, with the original capture
-  identity. A UI DOM text extraction is valid; service payloads cannot replace it.
-- Primary, visible, child and repair execution IDs. The accepted UI parent owns
-  the visible turn; observed repairs are an ordered subset of its children. A UI
-  child is never an external MCP observation. External MCP uses a separate call
-  per attempt, with the last repair owning the visible answer when present.
-- Source revision/chunk identifiers, captured links and available byte ranges.
-  Source-panel text is not answer text.
-- Returned preserve spans, readiness and warnings. Preserve spans are checked as
-  exact substrings; suite matchers retain their existing benchmark semantics.
-- Latency, ledger lineage, replay and recovery evidence. Resume a dropped capture
-  through the authorized read path; the comparator never repeats the original POST.
+- Capture the exact visible answer and its UTF-8 SHA-256. For UI use rendered
+  text, excluding the source panel. Keep exact preserve spans, warnings and
+  readiness separate from answer quality.
+- Record primary, visible, child and repair IDs. The UI parent owns the turn;
+  repairs are ordered children, not direct MCP calls. For external MCP the last
+  repair owns the visible answer if one occurred.
+- Record links and revisions. A `document_window` uses `documentId`,
+  `revisionId`, `sliceStartOffset` and `sliceEndOffset` instead of `id`.
+  The half-open range counts Unicode scalar values. Windows count toward
+  `documentWindowReferenceCount`, not chunk or prepared-segment minimums.
+- Keep timing, billing references, replay and recovery observations. Recover
+  interrupted captures by reading the original execution, not repeating a POST.
+  Use `present`, `none` (observed empty), `absent` (missing) or `not_applicable`.
+  Unknown workspace: `workspaceId: null, workspaceStatus: absent`.
 
-Use `present` for captured evidence, `none` for an observed empty event,
-`absent` for a missing observation, and `not_applicable` only where that phase does
-not apply. Do not replace missing measurements with zero. Unknown workspace
-identity stays `workspaceId: null, workspaceStatus: absent`, not a fabricated UUID.
-The strict field contracts and limits are owned by `validate_manifest` and
-`validate_receipt` in `visible_surface_comparison.py`.
+Set `opened` on each `links.answer` or `links.sourcePanel` item only from an
+observed attempt. Any `false` fails `linkOpening.pass`; all `true` with at
+least one link pass. Otherwise it is `null`. Empty groups are valid. Missing
+observations on existing links are gaps. Opening a link alone does not verify
+the revision. Keep `answerPass` separate.
 
-Each captured link item may carry `opened`, the collector's own observation for
-that link, addressed by its receipt path `links.<group>.items[<index>].opened`
-with `group` either `answer` or `sourcePanel`. An explicit `true` is a positive
-observation and an explicit `false` is the failed check at that path; an omitted
-or null value is an evidence gap there. A group observed as `none` is a
-genuinely empty group and contributes neither. `linkOpening.pass` is `false` when
-any captured link explicitly did not open, `true` only when at least one captured
-link exists and all its observations are positive, and null when no captured link
-applies or when an observation is missing without a known failure, so an unopened
-link is not invented from an empty group. The block sits beside `answerPass`,
-which keeps the existing answer rubric — required and opening text, forbidden
-text, completeness, references, verification and clarification — so a mixed
-receipt carries both findings. `opened` is the collector's observation; it is not
-proof that the expected revision was opened, and the comparator never
-dereferences a link.
+Exit `0` requires both surfaces, complete evidence and no failed checks.
+Missing evidence takes precedence over failures (`incomplete`), but
+`failedChecks` still lists observed failures. A required verification marked
+`not_applicable` is a gap; a disallowed state is a failure. Failed, incomplete
+or rejected evidence exits `1`.
 
-Exit `0` means every case has both surfaces, no evidence gaps and no failed
-declared checks. Exit `1` reports failed, incomplete or rejected evidence.
-For a valid pair, a link observed as not opened adds a failed check. With no
-evidence gaps the case is `failed`; with a gap it is `incomplete`, and the
-failed check remains in `failedChecks`. Observed empty link groups do not
-change the case status.
-Foreign/stale identities are rejected; missing surfaces and phases remain explicit.
-If the suite requires a verification state, `not_applicable` is an evidence gap,
-not a passing check. An observed state outside the allowed set is a failed check.
-Readiness is reported separately from answer quality. Retrieval/rank is not
-evaluated, multi-turn suites are rejected, and the report is neither a semantic
-nor an independent release-acceptance verdict. These reports are not the
-code-change/data-lifecycle matrices consumed by `compare_benchmarks.py`.
+### Paired timing plan
 
-### Paired timing plan (opt-in)
-
-The same comparator takes an optional plan that compares a baseline arm with the
-candidate arm passed on the ordinary arguments. All three extra arguments are
-required together; without them the command, validators and output are unchanged
-and no timing section is written.
-
-```sh
-make benchmark-visible-compare \
-  IRONRAG_BENCHMARK_VISIBLE_SUITE=/path/to/frozen-suite.json \
-  IRONRAG_BENCHMARK_VISIBLE_MANIFEST=/path/to/candidate-manifest.json \
-  IRONRAG_BENCHMARK_VISIBLE_RECEIPTS=/path/to/candidate-receipts \
-  IRONRAG_BENCHMARK_VISIBLE_OUTPUT=/path/to/comparison.json \
-  IRONRAG_BENCHMARK_VISIBLE_PERFORMANCE_PLAN=/path/to/performance-plan.json \
-  IRONRAG_BENCHMARK_VISIBLE_BASELINE_MANIFEST=/path/to/baseline-manifest.json \
-  IRONRAG_BENCHMARK_VISIBLE_BASELINE_RECEIPTS=/path/to/baseline-receipts
-```
-
-The plan is frozen evidence, not a configuration probe:
+Use the candidate as the main input and supply all three extra Make variables:
+`IRONRAG_BENCHMARK_VISIBLE_PERFORMANCE_PLAN`,
+`IRONRAG_BENCHMARK_VISIBLE_BASELINE_MANIFEST` and
+`IRONRAG_BENCHMARK_VISIBLE_BASELINE_RECEIPTS`. Freeze the plan before scoring:
 
 ```json
 {
@@ -253,338 +456,26 @@ The plan is frozen evidence, not a configuration probe:
 }
 ```
 
-`uiClock` names the one UI clock allowed for the cohort:
-`ui_monotonic_submit_to_first_useful_dom_sse` or
-`ui_monotonic_submit_to_first_useful_dom_exact_readback`. External MCP always
-uses `external_mcp_client_primary_call_wall`. Both arms carry the same
-separately observed `requestProfileSha256`, which is collected identity, not proof
-of a live configuration. `minimumPairs` is an arithmetic floor per surface
-(integer from 10 to the manifest case limit), not a statistical adequacy claim.
+Use different source revisions and binaries, but the same observed request
+profile, case set, declared `(caseId, surface)` pairs, definitions, questions
+and scope. Query and runtime IDs must be unique across both runs. Missing
+captures remain in the denominator. Verify cache conditions, opened revisions
+and actual charges separately.
 
-Both manifests must carry the plan's `caseSetSha256`, declare the identical
-`(caseId, surface)` slot set with identical case definitions, questions and
-scope, and differ in exact source revision and binary digest. A cohort is taken
-from declared slots, never from the intersection of successful captures, so a
-missing capture stays an excluded slot and an intentionally UI-only case stays
-valid. A receipt for a surface the arm does not declare is refused. Query
-execution identifiers (`execution_id_set`) and runtime execution identifiers
-must be unique across every slot of both arms. Actual cited identifiers may
-differ between arms.
+Each pair needs a ready, passing answer, positive finite `lineage.latency`
+matching the manifest's `latencyMs` and `latencySource`, and
+`replay: {"status": "none", "executionIds": []}` in both receipts and manifests.
 
-Paired timing reuses `lineage.latency`; no second timing series is collected. A
-manifest surface may declare `latencySource` next to `latencyMs`, and then the
-receipt's `lineage.latency.source` must equal it. Paired mode requires both
-fields, `replay: {"status": "none", "executionIds": []}` in manifests and
-receipts, a positive finite elapsed value, and a complete surface observed as
-`passed` with a ready answer; failed checks stay in the exclusion reasons. A UI
-parent owns its visible turn even when it repaired inside. An external MCP
-sample is excluded as unproven when the visible answer belongs to a repair call,
-and repair wall time is never reported as the primary sample.
-
-The UI clock tag must agree with the captured recovery evidence. The SSE clock
-requires `recovery: none`. The exact readback clock requires `recovery: present`
-with exactly one normalized target,
-`GET /v1/query/executions/{primaryExecutionId}`; a GET count or a second target
-does not satisfy it. Both cases require the manifest to declare the expected
-recovery, which the receipt must equal. No network probe is performed.
-
-The existing report gains a compact `performance` section with arm manifest and
-receipt-set SHA-256, per-surface expected and usable counts, pair identifiers
-with both durations, validated slot receipt SHA-256 and exclusion reasons, and
-baseline/candidate p90 from
-`run_live_benchmark.nearest_rank_percentile(…, 90)`. Each surface is judged on its
-own clock; there is no pooled clock and no p90 of per-pair deltas. The gate is
-`candidateP90 <= 0.75 * baselineP90` at the estimator's millisecond precision.
-No p90 or pass is reported if a p90 rounds to zero, a declared slot is unusable,
-or the usable count is below that surface's floor. Exit `0` requires both timing
-gates to pass; an incomplete or slower cohort exits `1`. The collector and
-independent verifier must establish the live identities, opened revisions,
-comparable cache state and actual charges. No result replay and a ledger digest
-do not establish those facts.
-
-## The registry
-
-Cases may declare `expectedClarification: true` or `false` to require the canonical
-execution detail's `clarification.required` to match. A mismatch (including a
-missing observation) fails `answerPass` and adds `answer_clarification` to
-`failedChecks`; omitted or null expectations preserve existing scoring. Declared
-expectations enter the case-definition hash. Adding one changes evaluation policy,
-not the executed question or model input; preserved captures retain their original
-hash and are not relabelled. Native MCP final-answer admission remains unchanged.
-
-| Suite | Purpose |
+| Clock | Additional requirement |
 |---|---|
-| golden_programming | Core programming-corpus answer quality |
-| golden_infrastructure | Infrastructure-corpus answer quality |
-| golden_protocols | Protocol-corpus answer quality |
-| golden_code | Source-code corpus: declarations, structure, literals |
-| golden_multiformat | Business documents: docx, pdf, xlsx, pptx content QA |
-| golden_hardening | Hard classes: numeric facts with units (regex), compound literals, cross-document hops, config comments, JSONL records, Russian corpus, near-twin distractors, wide tables, deep declaration reach, pdf/png extracts |
-| golden_api_baseline | Broad API-surface baseline over the mixed corpus |
-| golden_workflow_strict | Ordered procedures and strict workflow answers |
-| golden_layout_noise | Answers under noisy/laid-out corpus (incl. wikipedia noise) |
-| golden_graph_multihop | Graph-lane multi-hop reasoning topologies |
-| golden_upload_surface | Upload smoke over every binary format (docx, pdf, pptx, png, jpg) |
-| golden_technical_contract | Technical-contract literal fidelity |
+| `ui_monotonic_submit_to_first_useful_dom_sse` | `recovery: none` |
+| `ui_monotonic_submit_to_first_useful_dom_exact_readback` | `recovery: present` with only `GET /v1/query/executions/{primaryExecutionId}` |
+| `external_mcp_client_primary_call_wall` | The primary call owns the answer, not a repair |
 
-The `golden_*_suite.json` files in this directory are the registry. Both the
-CLI without `--suite` and Make discover all of them in filename order; an empty
-registry is refused. `IRONRAG_GOLDEN_SUITES` and `IRONRAG_BENCHMARK_SUITES` may
-select an explicit subset for Make, as repeated `--suite` does for the CLI.
-
-## Corpus layout
-
-- `corpus/docs/` — markdown documents (incl. one Russian runbook)
-- `corpus/code/` — source-code fixtures (py, go, rs, yaml, txt, …)
-- `corpus/documents/` — binary business documents (docx, pdf, xlsx, pptx)
-- `corpus/fixtures/` — upload-surface fixtures (png, jpg, pdf, docx, pptx),
-  runtime configs (yaml), structured records (jsonl)
-- `corpus/graph/` — multi-hop graph topologies
-- `corpus/wikipedia/` — public-derived noise/OCR material
-
-Do not add a corpus file without referencing it from a suite: unreferenced
-files are dead weight and get removed.
-
-## Case discipline (probe contract)
-
-- Every `answerRequiredAll` / `answerRequiredAny` string must exist
-  verbatim in the fixture that `expectedDocumentsContains` points to.
-- `searchRequiredAll` must hold for the expected top document — prefer a
-  token unique to that document.
-- Numeric facts with units belong in `answerRequiredRegexAny` with
-  patterns tolerant to inline markdown (`[*_\`]*` between number and
-  unit); regexes run case-insensitively over the raw answer text.
-- `allowedVerificationStates` may only contain successful states
-  (`verified`, `partially_supported`); stricter (verified-only) is fine.
-- No natural-language keyword dictionaries; anchors are identifiers,
-  literals, and document-local structure.
-
-### Per-item answer completeness
-
-Cases may declare `expectedFacts` and `mandatoryCaveats` arrays. Each item has
-these required fields:
-
-| Field | Contract |
-|---|---|
-| `id` | Nonempty stable ID, unique across both arrays within the case |
-| `fixture` | Path under `corpus/`, relative to this directory, listed in the suite's `documents` |
-| `sourceExcerpt` | Nonempty verbatim UTF-8 excerpt from that fixture, including its original whitespace |
-| `sourceSha256` | SHA-256 of the complete fixture bytes |
-| `requiredAll` | Array of literal matchers, all required |
-| `requiredAny` | Array of literal alternatives, at least one required when nonempty |
-| `requiredRegexAny` | Array of regex alternatives, at least one required when nonempty |
-
-At least one matcher array must be nonempty. Empty literal matchers, invalid
-regexes, regexes matching empty text, missing sources, stale source digests,
-non-verbatim excerpts, out-of-suite sources, absolute paths, traversal and
-symlink escapes are rejected before running a case. Binary fixtures can remain
-unannotated; this contract does not extract text from them.
-
-The runner, native-surface replay and comparator use the same item evaluator.
-Before matching, it decodes HTML entities, unwraps paired inline Markdown
-emphasis and code, and replaces simple inline links with their display text.
-It casefolds text and normalizes whitespace and Unicode dashes, preserving
-line boundaries for regex anchors and underscores inside identifiers. Regex
-matching is case-insensitive over this text. All nonempty matcher groups must
-pass for an item to match. Excerpts establish fixture provenance; matchers are
-separate so an answer need not repeat the excerpt's source formatting.
-
-`answerCompleteness.policy` identifies the evaluator with version
-`source-backed-inline-markdown-v2` and a SHA-256 over that version and the exact
-fact/caveat annotations. Change the version when normalization semantics change.
-Declensions, phrase order and interval references belong in source-backed item
-alternatives, not language or product routing in the evaluator. Strict retrieval,
-verification, preceding-turn probes and their aggregation are unchanged.
-An offline rescore is a new policy observation: retain its policy identity and
-original capture hashes separately, without overwriting frozen scores or treating
-it as a new product run. Report item gains separately from answer and strict passes.
-
-`answerCompleteness` reports `matchedIds`, `missingIds`, `matchedCount`,
-`totalCount` and `fraction` separately for facts and caveats. A missing fact or
-mandatory caveat adds `answer_facts` or `answer_caveats` to `failedChecks` and
-fails `answerPass` and `strictCasePass`. Existing required, forbidden, reference
-and verification checks still apply. This is deterministic literal/regex
-coverage, not a semantic correctness or citation-entailment score.
-
-Cases without items report `status: not_annotated`, zero item counts and null
-fractions, never 100%. Failed executions report `unavailable`. Suite and matrix
-summaries report annotated, not-annotated and unavailable case counts,
-`annotationCoverage`, and item-weighted fractions over available annotated
-cases. Missing historical observations are unavailable to the runner's summary.
-
-The comparator recomputes items from raw answer evidence, not stored scores.
-Its `answerCompleteness` section includes both summaries and paired item
-regressions. A pair is comparable only when both cases are annotated with
-identical item definitions and provenance. Historical unannotated pairs have
-`comparable: false` and null regressions, without a new default gate. Existing
-correctness checks enforce annotated requirements; existing integrity checks
-still reject changed definitions. Item metadata is included in
-`caseDefinitionSha256` and `suiteDefinitionSha256`; `corpusSha256` remains a
-digest of source bytes only. Empty annotation arrays do not change the
-definition identity of an unannotated case.
-
-### Native multi-turn cases
-
-A case may add an ordered `precedingTurns` array. Each entry has a nonempty
-stable `id` (unique within the conversation, including the final case ID), a
-nonempty `question`, and answer expectations. Supported expectations are
-`answerRequiredAll`, `answerRequiredAny`, `answerRequiredRegexAny`,
-`answerOpeningRequiredAny`, `answerForbiddenAny`, `answerForbiddenRegexAny`,
-`allowedVerificationStates`, `expectedFacts` and `mandatoryCaveats`.
-Literal/regex fields are arrays of nonempty strings; regexes must compile and
-must not match empty text. At least one answer matcher or fact/caveat is required.
-Verification defaults to `verified`; an explicit list may also allow
-`partially_supported`, never failed states. Facts/caveats use the source-backed
-schema above and the same evaluator as the final answer.
-
-The runner posts these questions, then the final case question, to the same
-native `/query/sessions/{id}/turns` endpoint. It creates no client-side transcript
-or provider retry. Cases still receive separate sessions. Only the final turn
-runs the auxiliary retrieval/rank probe; preceding turns do not inherit final
-reference-count or retrieval expectations. Every turn uses canonical response
-validation and `/query/executions/{id}` detail checks. Multi-turn histories also
-require the selected session and distinct execution IDs.
-
-`turnExecutions` preserves ordered questions, execution IDs, answers, raw API
-evidence, failures, answer latency and cost observations, including the final
-turn. A failed expectation does not prevent subsequent turns, but fails the
-conversation even if the final answer passes. An execution/identity error stops
-the conversation without retry and retains completed turns and any received
-partial response. `conversationHistoryComplete` distinguishes this from a
-completed history. The comparator recomputes each turn from raw evidence and
-requires matching turn policies; missing historical turn evidence is not
-comparable. Turn definitions enter the case/suite definition hashes, not the
-corpus byte hash.
-
-`executionCost` covers the **final turn's root and typed descendant query executions**
-(`final_turn_query_execution_tree`). `conversationCost` covers their union across
-actual turns (`conversation_query_execution_union`), including each execution once, with
-separate totals by currency and explicit complete/partial/unknown/unavailable
-coverage counts. Incomplete or missing history never reports complete cost.
-Suite/matrix summaries and comparator reports expose both scopes. The opt-in
-cost regression gate checks final-turn tree cost and, for multi-turn inputs,
-conversation cost separately; changed turn definitions or missing histories
-cannot satisfy that gate. Historical single-turn query cost is not substituted
-for conversation cost.
-
-`answerLatencyMs` still times only the final turn POST. `conversationLatencyMs`
-is elapsed wall time from the first turn through the final evaluation, including
-execution-detail/billing reads and the final rank probe; it is not an answer
-latency percentile or a new latency gate.
-
-The existing `inventory_wsdl` technical-contract case now switches from a
-checkout REST endpoint question to the inventory SOAP WSDL question. Both are
-backed by the suite's existing source fixtures; the registry case count is
-unchanged. Offline mocks exercise this runner contract. No live multi-turn
-answer-quality or latency result is claimed by this source change.
-
-## Running
-
-Use the authorized HTTPS endpoint and the independently verified SHA-256 of
-its TLS certificate. For authentication, set **one** of `IRONRAG_SESSION_COOKIE_FILE`
-(a private file containing the session cookie value) or `IRONRAG_SESSION_COOKIE`.
-Ordinary mode requires a system administrator session.
-
-```bash
-export IRONRAG_BENCHMARK_BASE_URL="https://<authorized-host>/v1"
-export IRONRAG_BENCHMARK_TLS_CERTIFICATE_SHA256="<trusted-lowercase-sha256>"
-export IRONRAG_SESSION_COOKIE_FILE="/path/to/private/session-cookie"
-export IRONRAG_BENCHMARK_WORKSPACE_ID="..."
-```
-
-For a TLS-pinned run, seed the library once with `make benchmark-golden-seed`.
-For an [ordinary run](#ordinary-runtime-attestation), use an existing seeded
-library. In either mode, run the full registry with:
-
-```bash
-make benchmark-golden IRONRAG_BENCHMARK_LIBRARY_ID="<library-id>"
-```
-
-Per-dimension convenience targets: `benchmark-grounded-noisy-layout`,
-`benchmark-grounded-multihop`, `benchmark-grounded-technical`.
-
-Each run writes `matrix.result.json`, one `*_suite.result.json` per
-suite, and appends rank metrics (`hit@k`, `MRR`) to
-`rank_metrics_trend.jsonl` in the output directory. Compare two runs:
-
-```bash
-python3 apps/api/benchmarks/grounded_query/compare_benchmarks.py \
-  <baseline-dir> <candidate-dir>
-```
-
-### Query execution cost
-
-After the synchronous turn returns its completed execution, the runner reads
-`GET /v1/billing/executions/query_execution/{executionId}` and
-`GET /v1/query/executions/{executionId}/llm-context`. Native billing owns exactly
-one execution, not its subtree. The runner follows only the snapshot's typed
-`iterations[].childQueryExecutionIds`, fetching each distinct child's execution
-detail, snapshot and native billing. It never infers parent database edges or
-extracts IDs from prompts, response text or tool-result JSON. Ingest, auxiliary
-search probes and host cost are excluded. Native prices and currencies are
-retained without currency conversion or repricing.
-
-Each case has one `executionCost` observation:
-
-- `status: measured`, `evidence: {rootExecutionId, components}`, `error: null`
-- `status: unavailable`, `evidence: <partial evidence or null>`,
-  `error: <exception type>` when collection or attribution fails. Native evidence
-  already collected is retained, but is not included in measured totals. The
-  answer and quality results survive; exception messages are not persisted.
-- `status: not_measured`, `evidence: null` when case execution itself failed
-
-Each component retains the unmodified native `billing`, `executionDetail` and
-`llmContext` objects. There is no synthetic native billing DTO or trusted saved
-aggregate. The comparator revalidates closure, scope, identity, timing and native
-call counts, then recomputes coverage and unique totals from components.
-Billing retains `totalCost` as a decimal string or null, `currencyCode`, provider
-and unpriced call counts, `costCoverage`, execution identity, and API timestamp.
-`complete` means all captured calls were priced. `partial` is an observed
-positive lower bound; `unknown` has neither amount nor currency. Completed and
-unpriced counts can overlap or differ because unfinished calls can be unpriced.
-The API returns 404 when no provider calls were observed; it is unavailable,
-not a measured zero. A complete zero requires observed priced calls, and all
-descendants and their snapshots must also be available.
-Missing, malformed or incomplete typed provenance is unavailable, never complete zero.
-
-Collection is bounded to 64 distinct executions, depth 8, and 256 typed references
-and iterations. Cycles, excessive fanout/depth, cross-workspace/library children,
-unreferenced or missing components, duplicate roots and conflicting shared
-components are refused. Repeated typed child references are charged once, including
-across turns/cases. Child lifetimes must fit within each referring parent's
-execution window. Historical cached children are therefore not billed again.
-In-loop tool replay emits no new typed child IDs; cache replay responses whose
-turn identities differ from the original execution cannot establish incurred
-cost and are unavailable. Unsupported replay attribution has no fallback.
-
-Suite and matrix `summary.executionCost` contain `coverageCounts` (including
-`unavailable` and `not_measured`), `observedTotalsByCurrency` as exact decimal
-strings, `invalidCaseIds`, and `complete`. Totals include confirmed amounts
-from complete and partial components, never unknown amounts; they are not full
-spend unless coverage is complete.
-Currencies are never added together. Older result files without observations
-are reported as `not_measured`; old single-native-DTO observations are unsupported
-and unavailable, since they cannot establish lineage completeness. Existing
-artifacts are not rewritten. Summary-only totals are not invented or trusted.
-
-The comparator prints and writes coverage changes, per-currency observed deltas,
-and paired `coverageDowngrades`. Cost does not affect exit status by default.
-Opt in with a nonnegative decimal percentage:
-
-```bash
-python3 apps/api/benchmarks/grounded_query/compare_benchmarks.py \
-  <baseline-dir> <candidate-dir> --max-cost-regression-percent 10
-```
-
-The cost gate requires nonempty, complete observations for the same suite/case
-keys and the same currency set per pair. Missing historical cost, invalid evidence,
-partial coverage, or changed currencies fail this opt-in gate rather than pass
-as zero. Each currency's total must stay within the percentage budget. A zero
-baseline permits only zero candidate cost; a positive increase has no finite
-percentage (`regressionPercent: null`). Other quality, integrity, and latency
-gates retain their existing behavior.
-
-Certification protocol: paired runs on a quiet host (the runner enforces
-PSI/swap-IO eligibility), deterministic bindings (temperature 0.0,
-top_p 1.0), compare failure SETS across the pair — totals alone prove
-nothing.
+Use one UI clock throughout. Manifest and receipt recovery must match.
+The `performance` section lists pairs, exclusions and nearest-rank p90 by
+surface. Each surface needs all declared pairs, at least `minimumPairs`
+(10 to 1,000) and both p90 values above rounding resolution. Otherwise its
+result is incomplete. Exit `0` requires `candidateP90 <= 0.75 * baselineP90`
+on both surfaces. The minimum pair count alone does not establish statistical
+confidence.

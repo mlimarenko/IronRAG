@@ -2,7 +2,6 @@ import type { SetStateAction } from 'react'
 import type { AssistantMessage } from '@/shared/types'
 import type { AssistantTurnExecutionResponse } from '@/shared/api/query'
 import { mapAssistantTurnToEvidence } from '@/features/assistant/model/assistantAdapter'
-import type { AssistantEvidenceView } from '@/features/assistant/model/assistantAdapter'
 
 export const EMPTY_MESSAGES: AssistantMessage[] = []
 
@@ -179,10 +178,10 @@ export function applyTurnResultToMessages(
 
 // The drawer has one row per returned reference. The server total also counts omitted rows.
 export function countAvailableEvidenceRecords(message: AssistantMessage): number {
-  const evidence = message.evidence as AssistantEvidenceView | undefined
+  const { evidence } = message
   if (!evidence) return 0
   return (
-    (evidence.chunkRefs?.length ?? 0) +
+    evidence.chunkRefs.length +
     evidence.segmentRefs.length +
     evidence.documentWindowRefs.length +
     evidence.factRefs.length +

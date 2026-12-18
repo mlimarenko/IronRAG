@@ -19,7 +19,7 @@ fn is_path_continuation(left: &str, right: &str) -> bool {
     (left.starts_with('/') || left.contains("://")) && right.starts_with('/')
 }
 
-fn is_ascii_fragment_split(left: &str, right: &str) -> bool {
+fn is_ascii_fragment_split(left: &str, right: &str, isolated: bool) -> bool {
     if !left.is_ascii() || !right.is_ascii() {
         return false;
     }
@@ -47,37 +47,33 @@ fn is_ascii_fragment_split(left: &str, right: &str) -> bool {
         return false;
     }
 
-    let left_tail_since_uppercase = left
-        .char_indices()
-        .rev()
-        .find(|(_, ch)| ch.is_ascii_uppercase())
-        .map_or(left.len(), |(index, _)| left.len().saturating_sub(index));
+    // Short lowercase tokens alone are not evidence of a split inside prose.
+    // Inline identifiers need an underscore or a camel-case boundary.
+    let camel_tail = left
+        .rfind(|ch: char| ch.is_ascii_uppercase())
+        .is_some_and(|index| index > 0 && left.len() - index <= 3);
     let left_all_lower_or_digits =
         left.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit());
-    let left_fragment_like = (left_all_lower_or_digits
-        && (left.len() <= 4 || right.starts_with('_')))
-        || left_tail_since_uppercase <= 3;
-    let right_fragment_like = is_right_fragment_like(right);
-
-    left_fragment_like && right_fragment_like
-}
-
-fn is_right_fragment_like(token: &str) -> bool {
-    token.starts_with('_')
-        || (token.len() <= 5
-            && token.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()))
-        || (token.len() <= 8
-            && token.chars().next().is_some_and(|ch| ch.is_ascii_lowercase())
-            && token.chars().skip(1).any(|ch| ch.is_ascii_uppercase()))
+    if right_first == '_' {
+        return left_all_lower_or_digits || camel_tail;
+    }
+    let short_head = left_all_lower_or_digits && left.len() <= 4;
+    let right_camel_boundary = right
+        .find(|ch: char| ch.is_ascii_uppercase())
+        .filter(|_| right.len() <= 8 && right_first.is_ascii_lowercase());
+    let short_fragment =
+        right.len() <= 5 && right.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit());
+    if camel_tail || (isolated && short_head) {
+        return short_fragment || right_camel_boundary.is_some();
+    }
+    short_head && right_camel_boundary == Some(1)
 }
 
 fn line_has_structural_boundary_signal(line: &ExtractionLineHint) -> bool {
     line.signals.iter().any(|signal| {
         matches!(
             signal,
-            ExtractionLineSignal::CodeFence
-                | ExtractionLineSignal::CodeLine
-                | ExtractionLineSignal::EndpointCandidate
+            ExtractionLineSignal::EndpointCandidate
                 | ExtractionLineSignal::TableRow
                 | ExtractionLineSignal::MetadataCandidate
                 | ExtractionLineSignal::ListItem
@@ -129,6 +125,16 @@ fn should_join_without_separator(
     previous: &ExtractionLineHint,
     current: &ExtractionLineHint,
 ) -> bool {
+    if previous.signals.iter().chain(&current.signals).any(|signal| {
+        matches!(
+            signal,
+            ExtractionLineSignal::CodeFence
+                | ExtractionLineSignal::CodeLine
+                | ExtractionLineSignal::Heading
+        )
+    }) {
+        return false;
+    }
     let previous_text = previous.text.trim();
     let current_text = current.text.trim();
     let Some(left) = last_token(previous_text) else {
@@ -144,7 +150,7 @@ fn should_join_without_separator(
     if is_independent_structural_line_boundary(previous, current) {
         return false;
     }
-    is_ascii_fragment_split(left, right)
+    is_ascii_fragment_split(left, right, previous_text == left && current_text == right)
 }
 
 #[derive(Debug, Clone)]
@@ -240,13 +246,47 @@ pub fn normalize_for_structured_preparation(
 
 #[must_use]
 pub fn repair_technical_layout_noise(content: &str) -> String {
-    repair_structural_display_noise(
-        &normalize_for_structured_preparation(content, None).normalized_text,
-    )
+    let (lines, _) =
+        repair_structured_lines(build_text_layout_from_content(content).structure_hints);
+    let mut rendered = String::with_capacity(content.len());
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            rendered.push('\n');
+        }
+        if line.signals.contains(&ExtractionLineSignal::CodeLine)
+            || line.signals.contains(&ExtractionLineSignal::CodeFence)
+        {
+            rendered.push_str(&line.text);
+        } else {
+            rendered.push_str(&repair_structural_display_line(&line.text));
+        }
+    }
+    if rendered.ends_with('\n') {
+        rendered.pop();
+    }
+    rendered
 }
 
-fn repair_structural_display_noise(content: &str) -> String {
-    content.lines().map(repair_structural_display_line).collect::<Vec<_>>().join("\n")
+/// Ignore only layout that the block builder removes. Never use this comparison
+/// to infer offsets: the caller must already have the source interval.
+pub(crate) fn matches_block_layout(source: &str, prepared: &str) -> bool {
+    let mut expected = prepared.lines().map(str::trim).filter(|line| !line.is_empty());
+    for line in source.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if super::is_code_fence_line(line) {
+            continue;
+        }
+        let Some(next) = expected.next() else { return false };
+        if line != next {
+            let body = line.trim_start_matches('#');
+            if !(1..=6).contains(&(line.len() - body.len()))
+                || !body.starts_with(char::is_whitespace)
+                || body.trim_start() != next
+            {
+                return false;
+            }
+        }
+    }
+    expected.next().is_none()
 }
 
 fn repair_structural_display_line(line: &str) -> String {
@@ -340,6 +380,38 @@ mod tests {
     use super::{normalize_for_structured_preparation, repair_technical_layout_noise};
 
     #[test]
+    fn markdown_chunk_preserves_line_breaks_inside_code_and_after_headings() {
+        let text = "# mode\nfast\n\n```python\nimport time\nfrom app import run\n/a\n/b\n  cat /etc/app.d/conf/main.toml\n```\npageNu\nmber";
+        let expected = text.replace("pageNu\nmber", "pageNumber");
+        let result = normalize_for_structured_preparation(text, None);
+        assert_eq!(result.normalized_text, expected);
+        assert_eq!(repair_technical_layout_noise(text), expected);
+        let line = &result.structure_hints.lines[5];
+        assert_eq!(line.text, "from app import run");
+        assert_eq!(line.start_offset, Some(expected.find("from").unwrap() as i32));
+    }
+
+    #[test]
+    fn wrapped_prose_preserves_words_and_source_line_offsets() {
+        let text = "The purpose of\nthe test is to\nkeep words apart. The\ngoal is clarity.";
+        let normalized = normalize_for_structured_preparation(text, None);
+        assert_eq!(normalized.normalized_text, text);
+        assert_eq!(repair_technical_layout_noise(text), text);
+        assert_eq!(normalized.structure_hints.lines[1].start_offset, Some(15));
+        assert_eq!(normalized.structure_hints.lines[2].source_ordinals, [2]);
+        assert_eq!(
+            repair_technical_layout_noise("Read pageNu\nmber before number\n_starting here."),
+            "Read pageNumber before number_starting here."
+        );
+        assert_eq!(
+            repair_technical_layout_noise(
+                "Read pag\neNumber and pageNu\nmberId before you use\ngetUser here."
+            ),
+            "Read pageNumber and pageNumberId before you use\ngetUser here."
+        );
+    }
+
+    #[test]
     fn repair_technical_layout_noise_joins_ascii_identifier_fragments() {
         let repaired = repair_technical_layout_noise(
             "pageNu\nmber\nwithCar\nds\nnumber\n_starting\ninte\nger\nboo\nlean",
@@ -350,6 +422,13 @@ mod tests {
         assert!(repaired.contains("number_starting"));
         assert!(repaired.contains("integer"));
         assert!(repaired.contains("boolean"));
+    }
+
+    #[test]
+    fn slash_comments_are_not_wrapped_path_fragments() {
+        let text = "//!\n//! # Overview\n///\n/// GET /items\n// GET /reports\n// GET /users";
+        assert_eq!(normalize_for_structured_preparation(text, None).normalized_text, text);
+        assert_eq!(repair_technical_layout_noise(text), text);
     }
 
     #[test]

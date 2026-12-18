@@ -1,4 +1,4 @@
-use super::persistence::graph_edge_integrity_skip_reason;
+use super::persistence::{PlannedEdge, fold_edge_occurrences, graph_edge_integrity_skip_reason};
 use super::*;
 use crate::domains::runtime_graph::RuntimeNodeType;
 use crate::services::graph::extract::GraphEntityCandidate;
@@ -156,6 +156,79 @@ fn filtered_relation_preserves_endpoint_evidence() {
             .map(|target| target.target_id)
             .collect::<Vec<_>>(),
         vec![source_node.id, target_node.id]
+    );
+}
+
+#[test]
+fn folds_duplicate_edge_occurrences_like_sequential_upserts() {
+    let library_id = uuid::Uuid::now_v7();
+    let source = test_graph_node(library_id, "concept:alpha", "Alpha");
+    let target = test_graph_node(library_id, "concept:beta", "Beta");
+    let edges = [
+        PlannedEdge {
+            from_node: &source,
+            to_node: &target,
+            relation_type: "connects",
+            summary: Some("First relation summary"),
+        },
+        PlannedEdge {
+            from_node: &source,
+            to_node: &target,
+            relation_type: "connects",
+            summary: Some("Second relation summary"),
+        },
+    ];
+    let identity_key = format!("{}--connects--{}", source.identity_key, target.identity_key);
+    let plans = [
+        Some((identity_key.clone(), "connects".to_string())),
+        Some((identity_key.clone(), "connects".to_string())),
+    ];
+
+    let inputs = fold_edge_occurrences(&edges, &plans, &HashMap::new(), None);
+
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].summary, Some("Second relation summary"));
+    assert_eq!(inputs[0].support_count, 1);
+    assert_eq!(
+        inputs[0].metadata_json["summary_fragments"],
+        serde_json::json!(["First relation summary", "Second relation summary"])
+    );
+
+    let existing = HashMap::from([(
+        identity_key,
+        RuntimeGraphEdgeRow {
+            id: uuid::Uuid::now_v7(),
+            library_id,
+            from_node_id: source.id,
+            to_node_id: target.id,
+            relation_type: "connects".to_string(),
+            identity_key: format!("{}--connects--{}", source.identity_key, target.identity_key),
+            summary: Some("Existing relation summary".to_string()),
+            weight: None,
+            support_count: 5,
+            metadata_json: serde_json::json!({
+                "has_recovered_support": true,
+                "summary_fragments": ["Existing relation summary"],
+            }),
+            projection_version: 1,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        },
+    )]);
+
+    let inputs = fold_edge_occurrences(&edges, &plans, &existing, None);
+
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].summary, Some("Second relation summary"));
+    assert_eq!(inputs[0].support_count, 5);
+    assert!(inputs[0].metadata_json["has_recovered_support"].as_bool().unwrap_or(false));
+    assert_eq!(
+        inputs[0].metadata_json["summary_fragments"],
+        serde_json::json!([
+            "Existing relation summary",
+            "First relation summary",
+            "Second relation summary"
+        ])
     );
 }
 

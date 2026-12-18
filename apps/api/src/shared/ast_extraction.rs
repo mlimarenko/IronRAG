@@ -280,6 +280,98 @@ fn node_name_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     Some(&source[name.start_byte()..name.end_byte()])
 }
 
+/// Return only the part of the next chunk inside the named callable. A third
+/// admitted chunk can close the body, but is not part of the returned excerpt.
+pub(crate) fn callable_continuation<'a>(
+    text: &str,
+    next: &'a str,
+    tail: &str,
+    name: &str,
+) -> Option<&'a str> {
+    let (offset, _) = text.match_indices(name).find(|(pos, _)| {
+        let prefix = text[..*pos].rsplit('\n').next().unwrap_or_default().trim();
+        matches!(prefix, "function" | "async function")
+            || (prefix.is_empty() && text[*pos + name.len()..].trim_start().starts_with(':'))
+    })?;
+    let member = text[offset + name.len()..].trim_start().starts_with(':');
+    let (prefix, suffix) = if member { ("({", "})") } else { ("", "") };
+    let start = text[..offset].rfind('\n').map_or(0, |pos| pos + 1);
+    let header = &text[start..];
+    let source = format!("{prefix}{header}\n{next}\n{tail}\n{suffix}");
+    let split = prefix.len() + header.len() + 1;
+    let name_start = prefix.len() + offset - start;
+    let tree = parse_source(&source, "typescript")?;
+    let key =
+        tree.root_node().named_descendant_for_byte_range(name_start, name_start + name.len())?;
+    if key.byte_range() != (name_start..name_start + name.len()) {
+        return None;
+    }
+    let parent = key.parent()?;
+    let function = match parent.kind() {
+        "function_declaration" => parent,
+        "pair" => parent.child_by_field_name("value").filter(|n| n.kind() == "arrow_function")?,
+        _ => return None,
+    };
+    let body = function.child_by_field_name("body")?;
+    if function.has_error()
+        || body.kind() != "statement_block"
+        || body.start_byte() >= split
+        || body.end_byte() <= split
+        || body.end_byte() > source.len() - suffix.len()
+    {
+        return None;
+    }
+    next.get(..next.len().min(body.end_byte() - split))
+}
+
+/// Extraction can strip indentation. Restore it only for the split string,
+/// then verify that the string is the requested definition's entire body so far.
+pub(crate) fn continues_definition_docstring(text: &str, next: &str, identifier: &str) -> bool {
+    let mut lines = text.lines().map(str::trim);
+    let Some(header) = lines.find(|line| {
+        line.strip_prefix("async ")
+            .unwrap_or(line)
+            .strip_prefix("def ")
+            .and_then(|line| line.split_once('('))
+            .is_some_and(|(name, _)| name.trim() == identifier)
+    }) else {
+        return false;
+    };
+    let mut source = header.to_owned();
+    let (quote, start) = loop {
+        let Some(line) = lines.next() else { return false };
+        source.push('\n');
+        if let Some(quote) = ["\"\"\"", "'''"].into_iter().find(|q| line.starts_with(q)) {
+            source.push_str("    ");
+            let start = source.len();
+            source.push_str(line);
+            break (quote, start);
+        }
+        source.push_str(line);
+    };
+    let Some((end, _)) = next.split_once(quote) else { return false };
+    for line in lines.chain([end]) {
+        source.push('\n');
+        source.push_str(line);
+    }
+    source.push_str(quote);
+    let Some(tree) = parse_source(&source, "python") else { return false };
+    let root = tree.root_node();
+    let Some(function) = root.named_child(0) else { return false };
+    if root.has_error()
+        || root.named_child_count() != 1
+        || function.kind() != "function_definition"
+        || node_name_text(function, &source) != Some(identifier)
+    {
+        return false;
+    }
+    function
+        .child_by_field_name("body")
+        .and_then(|body| body.named_child(0))
+        .and_then(|statement| statement.named_child(0))
+        .is_some_and(|node| node.kind() == "string" && node.byte_range() == (start..source.len()))
+}
+
 fn push_named(node: Node<'_>, source: &str, kind: AstIdentifierKind, out: &mut Vec<AstIdentifier>) {
     if let Some(name) = node_name_text(node, source)
         && !name.is_empty()
@@ -419,6 +511,28 @@ fn walk_generic(node: Node<'_>, source: &str, language: &str, out: &mut Vec<AstI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_split_docstring_extends_the_requested_definition() {
+        let continues =
+            |text| continues_definition_docstring(text, "more'''\nreturn 42", "build_report");
+        for text in [
+            "fn build_report() {}\nfn unrelated() {",
+            "def build_report(\n    source):\n    return {}\ndef unrelated(\n):\n    '''Read",
+            "def build_report():\nreturn {}\ndef unrelated():\n'''Read",
+            "def build_report():\n'''Done'''\n'''Read",
+            "def build_report():\n'''Done'''",
+        ] {
+            assert!(!continues(text), "{text}");
+        }
+        for text in [
+            "def build_report():\n'''Read",
+            "async def build_report(\nsource = (one, two),\n) -> dict:\n'''Read",
+            "def build_report(\n    separator=\")\", # (\n):\n    '''Read",
+        ] {
+            assert!(continues(text), "{text}");
+        }
+    }
 
     #[test]
     fn python_function_and_class() {

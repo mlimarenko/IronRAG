@@ -6,9 +6,14 @@ use uuid::Uuid;
 
 use ironrag_backend::{
     app::config::Settings,
-    infra::repositories::{
-        self,
-        catalog_repository::{self, CatalogLibraryRow, CatalogWorkspaceRow},
+    infra::{
+        knowledge_plane::{DocumentStore, RevisionReadinessUpdate},
+        postgres::pg_document_store::PgDocumentStore,
+        repositories::{
+            self,
+            catalog_repository::{self, CatalogLibraryRow, CatalogWorkspaceRow},
+            content_document_list_repository::load_library_summary_snapshot,
+        },
     },
 };
 
@@ -217,10 +222,10 @@ async fn targeted_admission_requires_every_source_and_scopes_incident_edges() ->
         let cases = [
             ("incoming", true, None, "related", false, 1),
             ("outgoing", true, None, "related", false, 1),
-            ("mixed-stale", true, Some((Some(stale.0), Some(stale.1))), "related", false, 1),
+            ("mixed-stale", true, Some((Some(stale.0), Some(stale.1))), "stale_type", false, 1),
             ("graph-pending", true, Some((Some(graph_pending.0), Some(graph_pending.1))), "related", false, 1),
             ("graph-failed", true, Some((Some(graph_failed.0), Some(graph_failed.1))), "related", false, 1),
-            ("graph-degraded", true, Some((Some(graph_degraded.0), Some(graph_degraded.1))), "related", false, 1),
+            ("graph-degraded", true, Some((Some(graph_degraded.0), Some(graph_degraded.1))), "mentions", false, 1),
             ("null-lineage", true, Some((None, None)), "related", false, 1),
             ("missing-document", true, Some((None, Some(current.1))), "related", false, 1),
             ("missing-revision", true, Some((Some(current.0), None)), "related", false, 1),
@@ -230,7 +235,7 @@ async fn targeted_admission_requires_every_source_and_scopes_incident_edges() ->
             ("no-evidence", false, None, "related", false, 1),
             ("blank", true, None, "   ", false, 1),
             ("self", true, None, "related", true, 1),
-            ("projection", true, None, "related", false, 2),
+            ("projection", true, None, "other_version", false, 2),
         ];
         for (name, has_current, extra_source, relation, self_edge, version) in cases {
             let node_id = sqlx::query_scalar::<_, Uuid>(
@@ -320,19 +325,54 @@ async fn targeted_admission_requires_every_source_and_scopes_incident_edges() ->
         let foreign_edge_id = sqlx::query_scalar::<_, Uuid>(
             "insert into runtime_graph_edge
              (library_id, canonical_key, from_node_id, to_node_id, relation_type, projection_version)
-             values ($1, 'foreign-edge', $2, $3, 'related', 1) returning id",
+             values ($1, 'foreign-edge', $2, $3, 'foreign_type', 1) returning id",
         )
         .bind(other.library.id)
         .bind(foreign_ids[0])
         .bind(foreign_ids[1])
         .fetch_one(&pool)
         .await?;
-        for (kind, id) in [("node", foreign_ids[0]), ("node", foreign_ids[1]), ("edge", foreign_edge_id)] {
-            seed_admission_evidence(
-                &pool, other.library.id, kind, id,
-                (Some(foreign_source.0), Some(foreign_source.1)),
-            ).await?;
+        let foreign_lineage = (Some(foreign_source.0), Some(foreign_source.1));
+        for &id in &foreign_ids {
+            seed_admission_evidence(&pool, other.library.id, "node", id, foreign_lineage).await?;
         }
+        assert_eq!(
+            repositories::count_admitted_runtime_graph_topology(&pool, other.library.id, 1).await?,
+            (2, 0),
+            "an unsupported edge must not hide its independently admitted endpoints",
+        );
+        seed_admission_evidence(&pool, other.library.id, "edge", foreign_edge_id, foreign_lineage)
+            .await?;
+        let all = repositories::count_admitted_runtime_graph_projection(&pool, fixture.library.id, 1)
+            .await?;
+        assert_eq!((all.edge_count, all.relation_count), (3, 2));
+        let absent = repositories::count_admitted_runtime_graph_projection(&pool, fixture.library.id, 3)
+            .await?;
+        assert_eq!((absent.edge_count, absent.relation_count), (0, 0));
+        let cache = repositories::GraphProjectionCountsCache::default();
+        let summary = || load_library_summary_snapshot(&pool, fixture.library.id, &cache);
+        assert_eq!(summary().await?.graph_counts, absent);
+        sqlx::query(
+            "insert into runtime_graph_snapshot
+             (library_id, graph_status, projection_version, topology_generation, node_count, edge_count)
+             values ($1, 'building', 1, 0, 2, 1)",
+        )
+        .bind(fixture.library.id)
+        .execute(&pool)
+        .await?;
+        for (status, generation, expected) in [
+            ("building", 1_i64, absent),
+            ("failed", 2, absent),
+            ("stale", 0, absent),
+            ("stale", 3, all),
+        ] {
+            sqlx::query("update runtime_graph_snapshot set graph_status=$2, topology_generation=$3
+                         where library_id=$1")
+                .bind(fixture.library.id).bind(status).bind(generation).execute(&pool).await?;
+            let measured = summary().await?.graph_counts;
+            assert_eq!(measured, expected, "{status}/{generation}");
+        }
+        assert_eq!(summary().await?.graph_counts, all);
         let foreign_edges = repositories::list_admitted_runtime_graph_edges_by_ids(
             &pool, other.library.id, 1, &[foreign_edge_id],
         ).await?;
@@ -424,7 +464,7 @@ async fn targeted_admission_requires_every_source_and_scopes_incident_edges() ->
         stream_node_ids.sort_unstable();
         assert_eq!(slim_node_ids, expected_current_nodes);
         assert_eq!(stream_node_ids, expected_current_nodes);
-        let entity_count = repositories::count_admitted_runtime_graph_entities_by_library(
+        let (entity_count, relation_count) = repositories::count_admitted_runtime_graph_topology(
             &pool, fixture.library.id, 1,
         ).await?;
         let entities = repositories::list_top_admitted_runtime_graph_entities_by_library(
@@ -436,9 +476,6 @@ async fn targeted_admission_requires_every_source_and_scopes_incident_edges() ->
             .filter(|id| *id != document_id).collect::<Vec<_>>();
         assert_eq!(entity_ids, expected_entities);
         assert_eq!(entity_count, i64::try_from(expected_entities.len())?);
-        let relation_count = repositories::count_admitted_runtime_graph_relations_by_library(
-            &pool, fixture.library.id, 1,
-        ).await?;
         assert_eq!(relation_count, i64::try_from(expected_edges.len())?);
 
         // The pre-admitted identity reader remains raw. Its caller must prove
@@ -457,9 +494,10 @@ async fn targeted_admission_requires_every_source_and_scopes_incident_edges() ->
         assert_eq!(relations.len(), expected_edges.len() - 1,
             "the raw endpoint consumer must receive only independently admitted nodes");
         assert!(relations.iter().all(|edge| edge.from_node_id != endpoint && edge.to_node_id != endpoint));
-        let relations_count = repositories::count_admitted_runtime_graph_relations_by_library(
+        let (remaining_entities, relations_count) = repositories::count_admitted_runtime_graph_topology(
             &pool, fixture.library.id, 1,
         ).await?;
+        assert_eq!(remaining_entities, entity_count - 1);
         assert_eq!(relations_count, i64::try_from(relations.len())?);
         let raw = repositories::list_runtime_graph_nodes_by_ids(
             &pool, fixture.library.id, 1, &[endpoint],
@@ -505,6 +543,10 @@ async fn targeted_admission_requires_every_source_and_scopes_incident_edges() ->
         .bind(current.1)
         .execute(&pool)
         .await?;
+        // The next reads run immediately after the bulk load, before autoanalyze.
+        sqlx::query("analyze runtime_graph_node, runtime_graph_edge, runtime_graph_evidence")
+            .execute(&pool)
+            .await?;
         let nodes = repositories::list_admitted_runtime_graph_nodes_by_ids(
             &pool, fixture.library.id, 1, &requested_nodes,
         ).await?;
@@ -527,6 +569,59 @@ async fn targeted_admission_requires_every_source_and_scopes_incident_edges() ->
         let mut actual_edges = edges.iter().map(|edge| edge.id).collect::<Vec<_>>();
         actual_edges.sort_unstable();
         assert_eq!(actual_edges, expected_edges);
+
+        sqlx::query("update runtime_graph_snapshot set topology_generation = topology_generation + 1
+                     where library_id = $1")
+            .bind(fixture.library.id).execute(&pool).await?;
+        let (first, second) = tokio::try_join!(summary(), summary())?;
+        let updated = first.graph_counts;
+        assert_eq!(second.graph_counts, updated);
+        assert_eq!(updated.node_count, all.node_count + 2048);
+        assert_eq!(updated.edge_count, all.edge_count + 2047);
+        assert_eq!(updated.relation_count, all.relation_count);
+
+        let store = PgDocumentStore { pool: pool.clone() };
+        let revision = store.get_revision(graph_degraded.1).await?.context("graph source")?;
+        let mut version = catalog_repository::get_library_source_truth_version(&pool, fixture.library.id).await?;
+        for (state, admitted, changed) in [
+            ("failed", false, true),
+            ("processing", false, false),
+            ("ready", true, true),
+            ("graph_degraded", true, false),
+        ] {
+            store.update_revision_readiness(RevisionReadinessUpdate {
+                revision_id: revision.revision_id,
+                text_state: &revision.text_state,
+                vector_state: &revision.vector_state,
+                graph_state: state,
+                text_readable_at: revision.text_readable_at,
+                vector_ready_at: revision.vector_ready_at,
+                graph_ready_at: (state == "ready").then(chrono::Utc::now),
+                superseded_by_revision_id: revision.superseded_by_revision_id,
+            }).await?.context("update graph channel")?;
+            let measured = summary().await?.graph_counts;
+            let lost = i64::from(!admitted);
+            assert_eq!(measured.relation_count, updated.relation_count - lost, "{state}");
+            assert_eq!(measured.edge_count, updated.edge_count - lost, "{state}");
+            assert_eq!(measured.node_count, updated.node_count - 2 * lost, "{state}");
+            let next = catalog_repository::get_library_source_truth_version(&pool, fixture.library.id).await?;
+            assert_eq!(next > version, changed, "{state}");
+            version = next;
+        }
+
+        let mut denial = pool.begin().await?;
+        sqlx::query("update content_document set deleted_at = now() where id = $1")
+            .bind(graph_degraded.0).execute(&mut *denial).await?;
+        catalog_repository::touch_library_source_truth_version_with_executor(
+            &mut *denial, fixture.library.id,
+        ).await?;
+        denial.commit().await?;
+        let remaining = summary().await?.graph_counts;
+        assert_eq!(remaining.edge_count, updated.edge_count - 1);
+        assert_eq!(remaining.relation_count, 1);
+        sqlx::query("update runtime_graph_snapshot set projection_version=3 where library_id=$1")
+            .bind(fixture.library.id).execute(&pool).await?;
+        assert_eq!(summary().await?.graph_counts, absent);
         Ok(())
     }.await;
     other.cleanup(&pool).await?;
@@ -708,11 +803,21 @@ async fn seed_evidence_prune_case(
     })
 }
 
-async fn search_evidence_prune_case(
+async fn assert_prune_marker_visibility(
     pool: &PgPool,
     library_id: Uuid,
     case: &EvidencePruneCase,
-) -> anyhow::Result<usize> {
+    expected_stored: i64,
+) -> anyhow::Result<()> {
+    let stored_markers: i64 = sqlx::query_scalar(
+        "select count(*) from runtime_graph_evidence
+         where library_id = $1 and strpos(evidence_text, $2) > 0",
+    )
+    .bind(library_id)
+    .bind(&case.search_marker)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(stored_markers, expected_stored);
     let queries = [repositories::RuntimeGraphEvidenceSearchQuery::LiteralOrFormal(
         case.search_marker.clone(),
     )];
@@ -720,7 +825,8 @@ async fn search_evidence_prune_case(
         repositories::search_runtime_graph_evidence_by_text(pool, library_id, &queries, &[], 10)
             .await
             .context("failed to search evidence-prune marker")?;
-    Ok(evidence.len())
+    assert!(evidence.is_empty(), "a passage without a published revision was returned");
+    Ok(())
 }
 
 async fn assert_evidence_prune_case_ready(
@@ -744,7 +850,7 @@ async fn assert_evidence_prune_case_ready(
     .await
     .context("failed to count seeded evidence-prune targets")?;
     assert_eq!(target_evidence_count, 2);
-    assert_eq!(search_evidence_prune_case(pool, library_id, case).await?, 2);
+    assert_prune_marker_visibility(pool, library_id, case, 2).await?;
     Ok(())
 }
 
@@ -911,7 +1017,7 @@ async fn assert_evidence_prune_case_cleaned(
     assert_eq!(outcome.deleted_node_count, 1);
     assert_eq!(outcome.deleted_edge_count, 1);
     assert_eq!(missing_target_evidence_count, 0);
-    assert_eq!(search_evidence_prune_case(pool, library_id, case).await?, 0);
+    assert_prune_marker_visibility(pool, library_id, case, 0).await?;
     Ok(())
 }
 
@@ -946,6 +1052,30 @@ async fn every_projection_prune_path_removes_polymorphic_evidence_and_search_hit
     pool.close().await;
     temp_database.drop().await?;
     result
+}
+
+async fn rebuild_ids(
+    connection: &mut sqlx::PgConnection,
+    library_id: Uuid,
+    projection_version: i64,
+) -> anyhow::Result<(Vec<Uuid>, Vec<Uuid>)> {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    repositories::visit_runtime_graph_rebuild_nodes(
+        connection,
+        library_id,
+        projection_version,
+        |node| nodes.push(node.id),
+    )
+    .await?;
+    repositories::visit_runtime_graph_rebuild_edges(
+        connection,
+        library_id,
+        projection_version,
+        |edge| edges.push(edge.id),
+    )
+    .await?;
+    Ok((nodes, edges))
 }
 
 #[tokio::test]
@@ -1036,7 +1166,7 @@ async fn admitted_projection_queries_include_only_documents_and_connected_nodes(
         .await
         .context("failed to create isolated entity node")?;
 
-        repositories::upsert_runtime_graph_edge(
+        let connected_edge = repositories::upsert_runtime_graph_edge(
             &pool,
             repositories::RuntimeGraphEdgeInput {
                 library_id: fixture.library.id,
@@ -1191,6 +1321,39 @@ async fn admitted_projection_queries_include_only_documents_and_connected_nodes(
         assert!(admitted_id_keys.contains(&"entity:connected"));
         assert_eq!(counts.node_count, 2);
         assert_eq!(counts.edge_count, 1);
+        assert_eq!(counts.relation_count, 1);
+
+        let mut tx = pool.begin().await?;
+        let library_id = fixture.library.id;
+        assert_eq!(
+            rebuild_ids(&mut tx, library_id, projection_version).await?,
+            (vec![document_node.id, connected_entity.id], vec![connected_edge.id])
+        );
+        // A second, unbound source invalidates the edge and isolates its entity.
+        // The valid evidence on each target must not mask a missing revision.
+        for (kind, id, remaining_nodes) in [
+            ("edge", connected_edge.id, vec![document_node.id]),
+            ("node", document_node.id, vec![]),
+        ] {
+            sqlx::query(
+                "insert into runtime_graph_evidence (
+                    library_id, evidence_identity_key, target_kind, target_id,
+                    document_id, revision_id, evidence_text
+                 ) values ($1, $2, $3, $4, $5, null, 'unbound source')",
+            )
+            .bind(library_id)
+            .bind(format!("unbound:{kind}"))
+            .bind(kind)
+            .bind(id)
+            .bind(source_document_id)
+            .execute(&mut *tx)
+            .await?;
+            assert_eq!(
+                rebuild_ids(&mut tx, library_id, projection_version).await?,
+                (remaining_nodes, vec![])
+            );
+        }
+        tx.rollback().await?;
 
         Ok(())
     }

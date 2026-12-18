@@ -126,27 +126,38 @@ impl BillingService {
         let provider_call = self
             .persist_reserved_provider_call_completion(state, provider_call_id, usage_json)
             .await?;
+        self.defer_completed_provider_call_rollup(state, provider_call);
+        Ok(())
+    }
+
+    pub(super) fn defer_completed_provider_call_rollup(
+        &self,
+        state: &AppState,
+        provider_call: billing_repository::BillingProviderCallRow,
+    ) {
         let service = self.clone();
         let state = state.clone();
+        let provider_call_id = provider_call.id;
+        let owning_execution_kind = provider_call.owning_execution_kind;
+        let owning_execution_id = provider_call.owning_execution_id;
         tokio::spawn(async move {
             if let Err(error) = service
                 .roll_up_execution_cost_with_retry(
                     &state,
-                    &provider_call.owning_execution_kind,
-                    provider_call.owning_execution_id,
+                    &owning_execution_kind,
+                    owning_execution_id,
                 )
                 .await
             {
                 tracing::error!(
                     %provider_call_id,
-                    owning_execution_kind = %provider_call.owning_execution_kind,
-                    owning_execution_id = %provider_call.owning_execution_id,
+                    %owning_execution_kind,
+                    %owning_execution_id,
                     %error,
                     "deferred execution-cost rollup repair failed after active provider completion"
                 );
             }
         });
-        Ok(())
     }
 
     /// Completes one caller-stable provider event with bounded local retries.
@@ -205,16 +216,22 @@ impl BillingService {
         provider_call_id: Uuid,
         usage_json: &Value,
     ) -> Result<billing_repository::BillingProviderCallRow, ApiError> {
-        let mut transaction = state
+        let transaction = state
             .persistence
             .postgres
             .begin()
             .await
             .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
-        // Serialize completion attempts and keep usage, charges, and the state
-        // transition in one transaction. On any error or task cancellation,
-        // dropping the transaction rolls every partial insert back, leaving a
-        // clean `started` reservation that is safe for an operator retry.
+        self.commit_provider_call_completion(transaction, provider_call_id, usage_json).await
+    }
+
+    /// Commits usage and charges together with any result written by the caller.
+    pub(super) async fn commit_provider_call_completion(
+        &self,
+        mut transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+        provider_call_id: Uuid,
+        usage_json: &Value,
+    ) -> Result<billing_repository::BillingProviderCallRow, ApiError> {
         let provider_call = billing_repository::get_provider_call_by_id_for_update(
             &mut *transaction,
             provider_call_id,

@@ -76,6 +76,19 @@ export type {
   TableSort,
   TableSortDirection,
 } from './data-table'
+export {
+  clampTableColumnWidth,
+  DEFAULT_TABLE_COLUMN_PREFERENCES,
+  orderTableColumns,
+  parseTableColumnPreferences,
+  pinnedColumnOffsets,
+  TABLE_COLUMN_DEFAULT_WIDTH,
+  TABLE_COLUMN_MAX_WIDTH,
+  TABLE_COLUMN_MIN_WIDTH,
+  TABLE_COLUMN_PINNED_RESERVE,
+  tableColumnWidth,
+} from './table-columns'
+export type { TableColumnPreferences } from './table-columns'
 export type {
   TableColumnFilter,
   TableColumnFilterChange,

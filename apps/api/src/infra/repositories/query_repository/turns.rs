@@ -53,18 +53,15 @@ pub async fn get_turn_by_id(
     .transpose()
 }
 
-/// Counts the persisted turns for one conversation. Used by the session list
-/// endpoint so `turnCount` reflects reality instead of the hard-coded `0`
-/// the flat `/query/sessions` listing shipped with previously.
-pub async fn count_turns_by_conversation(
+pub(crate) async fn list_turn_owners(
     postgres: &PgPool,
-    conversation_id: Uuid,
-) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar::<_, i64>(
-        "select count(*)::bigint from query_turn where conversation_id = $1",
+    conversation_ids: &[Uuid],
+) -> Result<Vec<(Uuid, Option<Uuid>)>, sqlx::Error> {
+    sqlx::query_as(
+        "select conversation_id, execution_id from query_turn where conversation_id = any($1)",
     )
-    .bind(conversation_id)
-    .fetch_one(postgres)
+    .bind(conversation_ids)
+    .fetch_all(postgres)
     .await
 }
 

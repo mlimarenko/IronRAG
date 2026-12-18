@@ -77,10 +77,86 @@ async fn single_page_direct_download_passthrough_materializes_one_document() -> 
             Some(server.url("/download.txt").as_str())
         );
 
+        // The second URL has the same body but a different storage key. Only
+        // the discovered page owns this file; no revision is created for it.
+        let copy = server.url("/copy.txt");
+        let key = fixture.snapshot_key(&copy, web_ingest_support::DOWNLOAD_TEXT.as_bytes());
+        let duplicate = fixture.submit_single_page_run_to_terminal(copy).await?;
+        let page: (String, String, i64) = sqlx::query_as(
+            "select candidate_state::text, snapshot_storage_key,
+                    (select count(*) from content_revision where storage_key = $2)
+             from content_web_discovered_page where run_id = $1",
+        )
+        .bind(duplicate.run_id)
+        .bind(&key)
+        .fetch_one(&fixture.state.persistence.postgres)
+        .await?;
+        assert_eq!(page, ("duplicate".to_string(), key.clone(), 0));
+        assert_eq!(
+            fixture.state.content_storage.read_revision_source(&key).await?,
+            web_ingest_support::DOWNLOAD_TEXT.as_bytes()
+        );
+
         Ok(())
     }
     .await;
 
+    server.shutdown().await?;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn web_refetch_locks_the_new_key_and_commits_on_one_connection() -> Result<()> {
+    use ironrag_backend::{
+        infra::repositories::iam_repository,
+        interfaces::http::{content::batch::reprocess_single_document, router_support::ApiError},
+    };
+    use web_ingest_support::{DOWNLOAD_TEXT, UPDATED_TEXT};
+
+    let fixture = WebIngestFixture::create("web_refetch").await?;
+    let server = web_ingest_support::WebTestServer::start().await?;
+    let result = Box::pin(async {
+        let url = server.url("/changing.txt");
+        let old_key = fixture.snapshot_key(&url, DOWNLOAD_TEXT.as_bytes());
+        let new_key = fixture.snapshot_key(&url, UPDATED_TEXT.as_bytes());
+        let run = fixture.submit_single_page_run_to_terminal(url).await?;
+        let pool = &fixture.state.persistence.postgres;
+        let document_id = sqlx::query_scalar(
+            "select document_id from content_web_discovered_page where run_id=$1 and candidate_state='processed'",
+        )
+        .bind(run.run_id)
+        .fetch_one(pool)
+        .await?;
+        let principal = iam_repository::create_principal(pool, "api_token", "Web refetch", None).await?;
+        let mut state = fixture.state.clone();
+        state.persistence.postgres = crate::postgres_activity::single_connection_pool(pool).await?;
+        let retry = || reprocess_single_document(&state, None, principal.id, None, document_id);
+        let mut owner = pool.begin().await?;
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("content.revision.source:{new_key}"))
+            .execute(&mut *owner)
+            .await?;
+        let blocked = time::timeout(Duration::from_secs(5), retry()).await?;
+        assert!(matches!(blocked, Err(ApiError::ServiceUnavailable { kind: "database_contention", .. })));
+        assert!(!state.content_storage.has_revision_source(&new_key).await?);
+        owner.commit().await?;
+
+        let accepted = retry().await?;
+        let stored: String = sqlx::query_scalar(
+            "select storage_key from content_revision where id=$1 and document_id=$2",
+        )
+        .bind(accepted.result_revision_id.context("missing refetched revision")?)
+        .bind(document_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(stored, new_key);
+        assert_eq!(state.content_storage.read_revision_source(&new_key).await?, UPDATED_TEXT.as_bytes());
+        assert_eq!(state.content_storage.read_revision_source(&old_key).await?, DOWNLOAD_TEXT.as_bytes());
+        state.persistence.postgres.close().await;
+        Ok(())
+    }).await;
     server.shutdown().await?;
     fixture.cleanup().await?;
     result
@@ -93,8 +169,9 @@ async fn single_page_unsupported_payload_fails_without_materializing_documents()
     let server = web_ingest_support::WebTestServer::start().await?;
 
     let result = async {
-        let run =
-            fixture.submit_single_page_run_to_terminal(server.url("/unsupported.bin")).await?;
+        let url = server.url("/unsupported.bin");
+        let key = fixture.snapshot_key(&url, web_ingest_support::UNSUPPORTED_BINARY);
+        let run = fixture.submit_single_page_run_to_terminal(url).await?;
         let pages = fixture
             .state
             .application_services
@@ -116,6 +193,10 @@ async fn single_page_unsupported_payload_fails_without_materializing_documents()
         assert_eq!(pages[0].candidate_state, "failed");
         assert_eq!(pages[0].classification_reason.as_deref(), Some("unsupported_content"));
         assert_eq!(documents.len(), 0);
+        anyhow::ensure!(
+            !fixture.state.content_storage.has_revision_source(&key).await?,
+            "rejected single page left an unowned snapshot",
+        );
 
         Ok(())
     }
@@ -401,6 +482,70 @@ async fn single_page_worker_runs_web_capture_through_authoritative_pipeline() ->
 
         Ok(())
     }
+    .await;
+
+    server.shutdown().await?;
+    fixture.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with required extensions"]
+async fn single_page_lost_commit_keeps_registered_key_and_item() -> Result<()> {
+    use std::sync::{Arc, OnceLock};
+
+    use ironrag_backend::services::ingest::web::LOST_WEB_CAPTURE_ACK;
+
+    let fixture = WebIngestFixture::create("web_lost_ack").await?;
+    let server = web_ingest_support::WebTestServer::start().await?;
+
+    let result = Box::pin(async {
+        fixture.submit_single_page_run_to_terminal(server.url("/download.txt")).await?;
+        let url = server.url("/copy.txt");
+        let key = fixture.snapshot_key(&url, web_ingest_support::DOWNLOAD_TEXT.as_bytes());
+        let duplicate = fixture.submit_single_page_run(url).await?;
+        let service = &fixture.state.application_services.web_ingest;
+        let lost = Arc::new(OnceLock::new());
+        LOST_WEB_CAPTURE_ACK
+            .scope(
+                lost.clone(),
+                Box::pin(service.execute_recursive_discovery_job(&fixture.state, duplicate.run_id)),
+            )
+            .await?;
+        let item_id = lost.get().context("capture did not reach commit")?;
+        // Inspect the committed rows directly: get_run also reconciles pending items.
+        let row: (String, String, String, String, String, i64) = sqlx::query_as(
+            "select r.run_state::text, m.mutation_state::text, p.candidate_state::text,
+                    i.item_state::text, p.snapshot_storage_key,
+                    (select count(*) from content_revision where storage_key = $3)
+             from content_web_ingest_run r
+             join content_mutation m on m.id = r.mutation_id
+             join content_web_discovered_page p on p.run_id = r.id
+             join content_mutation_item i on i.id = p.mutation_item_id and i.mutation_id = m.id
+             where r.id = $1 and i.id = $2 and p.result_revision_id is null",
+        )
+        .bind(duplicate.run_id)
+        .bind(item_id)
+        .bind(&key)
+        .fetch_one(&fixture.state.persistence.postgres)
+        .await?;
+        assert_eq!(
+            row,
+            (
+                "completed".into(),
+                "applied".into(),
+                "duplicate".into(),
+                "skipped".into(),
+                key.clone(),
+                0
+            )
+        );
+        assert_eq!(
+            fixture.state.content_storage.read_revision_source(&key).await?,
+            web_ingest_support::DOWNLOAD_TEXT.as_bytes()
+        );
+        Ok(())
+    })
     .await;
 
     server.shutdown().await?;

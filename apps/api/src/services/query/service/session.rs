@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::{
@@ -13,7 +13,10 @@ use crate::{
         repositories::query_repository,
     },
     integrations::llm::ChatMessage,
-    interfaces::http::router_support::ApiError,
+    interfaces::http::{
+        auth::{AuthContext, reload_request_authority},
+        router_support::ApiError,
+    },
     services::query::{
         assistant_grounding::AgentEvidenceManifest,
         execution::semantic_verification::{
@@ -39,6 +42,9 @@ const DENSE_HISTORY_LITERAL_PREFIX: &str = "ir.memory.literals.v1:";
 const HISTORY_COMPACT_LITERAL_MEMORY_CONTEXT_PREFIX: &str = "ir.context.compact-literal-memory.v1:";
 const PRIOR_GROUNDED_REPLAY_EXECUTION_LIMIT: usize = 2;
 const PRIOR_GROUNDED_REPLAY_CHUNKS_PER_EXECUTION: usize = 4;
+/// References persisted only after an admitted MCP search. Their read authority
+/// was checked when they were written, so a replay has to check it again.
+pub(crate) const ADMITTED_SEARCH_CHUNK_REASON: &str = "admitted_search_chunk";
 
 impl QueryService {
     pub async fn list_conversations(
@@ -55,18 +61,38 @@ impl QueryService {
         Ok(rows.into_iter().map(map_conversation_row).collect())
     }
 
-    /// Counts persisted turns for one conversation.
-    ///
-    /// # Errors
-    /// Returns an API error when the count query fails.
-    pub async fn count_conversation_turns(
+    pub(crate) async fn visible_turn_counts(
         &self,
         state: &AppState,
-        conversation_id: Uuid,
-    ) -> Result<i64, ApiError> {
-        query_repository::count_turns_by_conversation(&state.persistence.postgres, conversation_id)
+        auth: &AuthContext,
+        workspace_id: Uuid,
+        library_id: Uuid,
+        ids: &[Uuid],
+        permission: &[&str],
+    ) -> Result<HashMap<Uuid, usize>, ApiError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let owners = query_repository::list_turn_owners(&state.persistence.postgres, ids)
             .await
-            .map_err(|e| ApiError::internal_with_log(e, "internal"))
+            .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+        let executions = owners.iter().filter_map(|(_, id)| *id).collect::<Vec<_>>();
+        let hidden = crate::interfaces::http::authorization::hidden_query_executions(
+            auth,
+            state,
+            workspace_id,
+            library_id,
+            &executions,
+            permission,
+        )
+        .await?;
+        let mut counts = HashMap::new();
+        for (conversation, execution) in owners {
+            if execution.is_none_or(|id| !hidden.contains(&id)) {
+                *counts.entry(conversation).or_default() += 1;
+            }
+        }
+        Ok(counts)
     }
 
     /// Lists the persisted turns for one conversation in chronological order.
@@ -465,10 +491,12 @@ fn log_prior_replay_chunk_hydration_failed<E: std::fmt::Debug>(
 pub(crate) struct PriorGroundedAnswerContext {
     pub(crate) messages: Vec<ChatMessage>,
     pub(crate) manifest: AgentEvidenceManifest,
+    pub(crate) protected_documents: Vec<(Uuid, Option<Uuid>)>,
 }
 
 pub(crate) async fn load_prior_grounded_answer_context(
     state: &AppState,
+    auth: &AuthContext,
     conversation_id: Uuid,
     library_id: Uuid,
 ) -> Result<PriorGroundedAnswerContext, ApiError> {
@@ -487,13 +515,48 @@ pub(crate) async fn load_prior_grounded_answer_context(
         library_id,
         PRIOR_GROUNDED_REPLAY_EXECUTION_LIMIT,
     );
+    let selected_ids = selected.iter().map(|execution| execution.id).collect::<Vec<_>>();
+    let bindings = query_repository::list_execution_protected_documents(
+        &state.persistence.postgres,
+        &selected_ids,
+    )
+    .await
+    .map_err(|error| ApiError::internal_with_log(error, "prior replay binding lookup failed"))?
+    .into_iter()
+    .map(|row| (row.execution_id, row))
+    .collect::<HashMap<_, _>>();
+
+    // Reload once for this replay so admitted search chunks are matched against
+    // the caller's current grants, not the grants captured when the earlier
+    // turn ran. A revoked or unreadable authority omits those links instead of
+    // failing the new query run.
+    let fresh_auth = match reload_request_authority(state, auth).await {
+        Ok(fresh) => Some(fresh),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "prior replay authority could not be reloaded; admitted search evidence stays omitted"
+            );
+            None
+        }
+    };
 
     let mut replay = PriorReplayAccumulator::default();
     for execution in selected {
-        replay.replay_execution(state, library_id, &execution).await;
+        let Some(binding) = bindings.get(&execution.id) else {
+            continue;
+        };
+        if binding.workspace_id != execution.workspace_id || binding.library_id != library_id {
+            continue;
+        }
+        replay.replay_execution(state, fresh_auth.as_ref(), library_id, &execution, binding).await;
     }
 
-    Ok(PriorGroundedAnswerContext { messages: replay.messages, manifest: replay.manifest })
+    Ok(PriorGroundedAnswerContext {
+        messages: replay.messages,
+        manifest: replay.manifest,
+        protected_documents: replay.protected_documents.into_iter().collect(),
+    })
 }
 
 /// Accumulated prior-replay state: the replayed messages, the manifest they feed,
@@ -504,6 +567,7 @@ struct PriorReplayAccumulator {
     manifest: AgentEvidenceManifest,
     seen_chunk_ids: HashSet<Uuid>,
     budget: EvidenceBudget,
+    protected_documents: BTreeSet<(Uuid, Option<Uuid>)>,
 }
 
 impl PriorReplayAccumulator {
@@ -512,8 +576,10 @@ impl PriorReplayAccumulator {
     async fn replay_execution(
         &mut self,
         state: &AppState,
+        fresh_auth: Option<&AuthContext>,
         library_id: Uuid,
         execution: &query_repository::QueryExecutionRow,
+        binding: &query_repository::ExecutionProtectedDocuments,
     ) {
         if !prior_execution_sources_are_current(state, library_id, execution).await {
             return;
@@ -531,6 +597,27 @@ impl PriorReplayAccumulator {
         else {
             return;
         };
+        // The publication can change while the bundle and chunk rows hydrate.
+        // Recheck currentness immediately after hydration instead of trusting
+        // the pre-hydration check alone.
+        if !prior_execution_sources_are_current(state, library_id, execution).await {
+            return;
+        }
+        let candidate_refs = filter_prior_replay_candidate_refs(
+            candidate_refs,
+            &chunk_rows,
+            execution.workspace_id,
+            library_id,
+            fresh_auth,
+        );
+        let candidate_refs =
+            filter_bound_replay_candidate_refs(candidate_refs, &chunk_rows, binding, fresh_auth);
+        if candidate_refs.is_empty() {
+            if candidate_cap_dropped {
+                self.manifest.selection_bounded = true;
+            }
+            return;
+        }
         let replay = build_prior_grounded_answer_context(
             library_id,
             execution.id,
@@ -540,7 +627,14 @@ impl PriorReplayAccumulator {
             &mut self.budget,
         );
         match replay {
-            Some(replay) => self.record(replay, candidate_cap_dropped),
+            Some(replay) => {
+                self.protected_documents.extend(replay_protected_documents(
+                    &replay.manifest,
+                    &candidate_refs,
+                    &binding.documents,
+                ));
+                self.record(replay, candidate_cap_dropped);
+            }
             None => {
                 if candidate_cap_dropped {
                     self.manifest.selection_bounded = true;
@@ -638,6 +732,219 @@ pub(crate) fn prior_replay_candidate_refs(
         eligible.into_iter().take(PRIOR_GROUNDED_REPLAY_CHUNKS_PER_EXECUTION).cloned().collect(),
         cap_dropped,
     )
+}
+
+/// Bundle assembly joins several inclusion reasons with `+`
+/// ([`build_chunk_bundle_edges`](super::context)). A reason is an admitted
+/// search chunk only when `admitted_search_chunk` is one exact `+` component,
+/// never an arbitrary substring of the joined value.
+pub(crate) fn inclusion_reason_has_component(reason: Option<&str>, component: &str) -> bool {
+    reason.is_some_and(|value| value.split('+').any(|part| part.trim() == component))
+}
+
+pub(crate) fn is_admitted_search_chunk_reference(
+    reference: &KnowledgeBundleChunkReferenceRow,
+) -> bool {
+    inclusion_reason_has_component(
+        reference.inclusion_reason.as_deref(),
+        ADMITTED_SEARCH_CHUNK_REASON,
+    )
+}
+
+/// A replay keeps a reference unless it is an admitted search chunk whose read
+/// authority or ready state is no longer valid. Legacy retrieval references
+/// keep their historical replay path.
+pub(crate) fn admitted_search_chunk_is_readable(
+    reference: &KnowledgeBundleChunkReferenceRow,
+    chunk_rows: &[KnowledgeChunkRow],
+    workspace_id: Uuid,
+    library_id: Uuid,
+    fresh_auth: Option<&AuthContext>,
+) -> bool {
+    if !is_admitted_search_chunk_reference(reference) {
+        return true;
+    }
+    let Some(auth) = fresh_auth else {
+        return false;
+    };
+    let Some(chunk) = chunk_rows.iter().find(|chunk| chunk.chunk_id == reference.chunk_id) else {
+        return false;
+    };
+    chunk.chunk_state == "ready"
+        && chunk.workspace_id == workspace_id
+        && chunk.library_id == library_id
+        && crate::interfaces::http::authorization::authorize_document_permission(
+            auth,
+            workspace_id,
+            library_id,
+            chunk.document_id,
+            crate::interfaces::http::authorization::POLICY_MCP_MEMORY_READ,
+        )
+        .is_ok()
+}
+
+/// One unreadable bound document hides the entire execution.
+pub(crate) fn admitted_search_execution_is_hidden(
+    documents: &[(Uuid, Option<Uuid>)],
+    current: bool,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    fresh: &AuthContext,
+) -> bool {
+    !current
+        || documents.iter().any(|(id, _)| {
+            crate::interfaces::http::authorization::authorize_document_permission(
+                fresh,
+                workspace_id,
+                library_id,
+                *id,
+                crate::interfaces::http::authorization::POLICY_MCP_MEMORY_READ,
+            )
+            .is_err()
+        })
+}
+
+/// Executions whose early search-document bindings are no longer readable.
+pub(crate) async fn hidden_admitted_search_execution_ids(
+    auth: &AuthContext,
+    state: &AppState,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    execution_ids: &[Uuid],
+    permission: &[&str],
+) -> Result<BTreeSet<Uuid>, ApiError> {
+    if execution_ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let rows = query_repository::list_execution_protected_documents(
+        &state.persistence.postgres,
+        execution_ids,
+    )
+    .await
+    .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
+    let mut hidden = execution_ids.iter().copied().collect::<BTreeSet<_>>();
+    if rows.iter().all(|row| row.documents.is_empty()) {
+        for row in rows {
+            if row.workspace_id == workspace_id && row.library_id == library_id {
+                hidden.remove(&row.execution_id);
+            }
+        }
+        return Ok(hidden);
+    }
+    let fresh = reload_request_authority(state, auth).await?;
+    crate::interfaces::http::authorization::authorize_library_permission(
+        &fresh,
+        workspace_id,
+        library_id,
+        permission,
+    )?;
+    // Publication may have changed while the caller's authority was being reloaded.
+    let rows = query_repository::list_execution_protected_documents(
+        &state.persistence.postgres,
+        execution_ids,
+    )
+    .await
+    .map_err(|error| ApiError::internal_with_log(error, "internal"))?;
+    for row in rows {
+        if row.workspace_id != workspace_id || row.library_id != library_id {
+            continue;
+        }
+        if admitted_search_execution_is_hidden(
+            &row.documents,
+            row.current,
+            workspace_id,
+            library_id,
+            &fresh,
+        ) {
+            continue;
+        }
+        hidden.remove(&row.execution_id);
+    }
+    Ok(hidden)
+}
+
+/// Drops admitted search chunks the current request authority can no longer
+/// read, so a revoked link never reaches replay messages or the manifest.
+pub(crate) fn filter_prior_replay_candidate_refs(
+    references: Vec<KnowledgeBundleChunkReferenceRow>,
+    chunk_rows: &[KnowledgeChunkRow],
+    workspace_id: Uuid,
+    library_id: Uuid,
+    fresh_auth: Option<&AuthContext>,
+) -> Vec<KnowledgeBundleChunkReferenceRow> {
+    references
+        .into_iter()
+        .filter(|reference| {
+            admitted_search_chunk_is_readable(
+                reference,
+                chunk_rows,
+                workspace_id,
+                library_id,
+                fresh_auth,
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn filter_bound_replay_candidate_refs(
+    references: Vec<KnowledgeBundleChunkReferenceRow>,
+    chunk_rows: &[KnowledgeChunkRow],
+    binding: &query_repository::ExecutionProtectedDocuments,
+    fresh_auth: Option<&AuthContext>,
+) -> Vec<KnowledgeBundleChunkReferenceRow> {
+    if !binding.documents.is_empty()
+        && fresh_auth.is_none_or(|auth| {
+            admitted_search_execution_is_hidden(
+                &binding.documents,
+                binding.current,
+                binding.workspace_id,
+                binding.library_id,
+                auth,
+            )
+        })
+    {
+        return Vec::new();
+    }
+    references
+        .into_iter()
+        .filter(|reference| {
+            let Some(chunk) = chunk_rows.iter().find(|row| row.chunk_id == reference.chunk_id)
+            else {
+                return false;
+            };
+            if !binding.documents.iter().any(|(id, _)| *id == chunk.document_id) {
+                return true;
+            }
+            binding.documents.contains(&(chunk.document_id, Some(chunk.revision_id)))
+                && chunk.workspace_id == binding.workspace_id
+                && chunk.library_id == binding.library_id
+                && chunk.chunk_state == "ready"
+        })
+        .collect()
+}
+
+pub(crate) fn replay_protected_documents(
+    manifest: &AgentEvidenceManifest,
+    references: &[KnowledgeBundleChunkReferenceRow],
+    prior_documents: &[(Uuid, Option<Uuid>)],
+) -> BTreeSet<(Uuid, Option<Uuid>)> {
+    // The replay header identifies the original execution, not just its selected chunks.
+    prior_documents
+        .iter()
+        .copied()
+        .chain(
+            manifest
+                .sources
+                .iter()
+                .filter(|source| {
+                    references.iter().any(|reference| {
+                        reference.chunk_id == source.chunk_id
+                            && is_admitted_search_chunk_reference(reference)
+                    })
+                })
+                .map(|source| (source.document_id, Some(source.document_revision_id))),
+        )
+        .collect()
 }
 
 pub(crate) fn select_prior_grounded_answer_replay_executions(

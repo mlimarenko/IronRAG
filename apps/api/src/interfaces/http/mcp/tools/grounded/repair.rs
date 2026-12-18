@@ -96,7 +96,10 @@ impl<'a> GuardedRepair<'a> {
         })
     }
 
-    pub(super) async fn authorize(&self, attempt: u8) -> Result<GroundedAnswerOrigin, ApiError> {
+    pub(super) async fn authorize(
+        &self,
+        attempt: u8,
+    ) -> Result<GroundedAnswerOrigin<'a>, ApiError> {
         match (attempt, self.transport.repair_token) {
             (0, None) => Ok(GroundedAnswerOrigin::Primary),
             (1, Some(token)) => {

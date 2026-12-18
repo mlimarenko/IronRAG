@@ -2,9 +2,65 @@ use super::*;
 use crate::{
     domains::content::ContentSourceAccess,
     interfaces::http::mcp::{McpToolResult, tools::documents::COUNT_WORD_OCCURRENCES_TOOL_NAME},
-    mcp_types::{McpReadDocumentResponse, McpReadabilityState, McpWordCountResponse},
+    mcp_types::{
+        McpReadDocumentResponse, McpReadabilityState, McpWordCountResponse, McpWordCountWitness,
+    },
 };
 use serde_json::json;
+
+/// Spend only the remaining space after ranking and bounding the hit list.
+/// A candidate that cannot be shown in full keeps its original slice and no chunk ID.
+pub(super) fn project_whole_search_chunks(
+    payload: &mut Value,
+    candidates: &[(crate::mcp_types::McpExactChunkWindow, String)],
+) -> Vec<crate::mcp_types::McpExactChunkWindow> {
+    let mut shown = Vec::new();
+    let count = payload["hits"].as_array().map_or(0, Vec::len);
+    for index in 0..count {
+        let hit = &payload["hits"][index];
+        let mut matches = candidates.iter().filter(|(window, _)| {
+            hit["documentId"] == json!(window.document_id)
+                && hit["latestRevisionId"] == json!(window.revision_id)
+        });
+        let Some((window, text)) = matches.next() else { continue };
+        if matches.next().is_some()
+            || window.end_offset.checked_sub(window.start_offset) != Some(text.chars().count())
+        {
+            continue;
+        }
+        let mut expanded = hit.clone();
+        expanded["excerpt"] = json!(text);
+        expanded["excerptStartOffset"] = json!(window.start_offset);
+        expanded["excerptEndOffset"] = json!(window.end_offset);
+        expanded["suggestedStartOffset"] = json!(window.start_offset);
+        let preview = std::mem::replace(&mut payload["hits"][index], expanded);
+        if fits_model_json(payload, TOOL_MODEL_STRUCTURED_JSON_CHAR_LIMIT) {
+            shown.push(*window);
+        } else {
+            payload["hits"][index] = preview;
+        }
+    }
+    shown
+}
+
+pub(super) fn attach_exact_chunk_windows(
+    references: &mut [AssistantGroundingDocumentReference],
+    windows: &[crate::mcp_types::McpExactChunkWindow],
+) {
+    for reference in references {
+        let mut matches = windows.iter().filter(|window| {
+            window.document_id == reference.document_id
+                && Some(window.revision_id) == reference.revision_id
+                && window.start_offset == reference.slice_start_offset
+                && window.end_offset == reference.slice_end_offset
+        });
+        if let Some(window) = matches.next().copied()
+            && matches.next().is_none()
+        {
+            reference.exact_chunk_window = Some(window);
+        }
+    }
+}
 
 /// Consume only the native dispatcher result. The verifier rechecks the
 /// publication and exact character interval against stored text.
@@ -36,6 +92,7 @@ pub(crate) fn native_document_read_reference(
         .transpose()
         .ok()?;
     Some(AssistantGroundingDocumentReference {
+        exact_chunk_window: None,
         document_id: response.document_id,
         revision_id: Some(revision_id),
         document_title: response.document_title,
@@ -59,6 +116,7 @@ pub(super) fn native_word_count_observation(
     let mut observation: McpWordCountResponse =
         serde_json::from_value(projected.structured_content.clone()).ok()?;
     observation.exact_total()?;
+    observation.exact_matching_documents()?;
     observation.witness =
         serde_json::from_value(native.structured_content.get("witness")?.clone()).ok()?;
     observation.witness.as_ref()?;
@@ -112,11 +170,14 @@ pub(super) fn source_tool_result_for_model(
     }
 
     let mut payload = result.structured_content.clone();
-    if tool_name == COUNT_WORD_OCCURRENCES_TOOL_NAME
-        && let Some(object) = payload.as_object_mut()
-    {
-        object.remove("witness");
-    }
+    let witness = if tool_name == COUNT_WORD_OCCURRENCES_TOOL_NAME {
+        payload
+            .as_object_mut()?
+            .remove("witness")
+            .and_then(|value| serde_json::from_value::<McpWordCountWitness>(value).ok())
+    } else {
+        None
+    };
     let limit = TOOL_MODEL_STRUCTURED_JSON_CHAR_LIMIT;
     if !fits_model_json(&payload, limit) {
         match tool_name {
@@ -126,13 +187,41 @@ pub(super) fn source_tool_result_for_model(
                         omit_model_reference_lists(hit);
                     }
                 }
-                bound_model_result_list(&mut payload, "hits", "omittedHits", limit);
+                bound_model_result_list(&mut payload, "hits", "omittedHits", limit, |_, _| {});
             }
             READ_DOCUMENT_TOOL_NAME => omit_model_reference_lists(&mut payload),
             COUNT_WORD_OCCURRENCES_TOOL_NAME => {
-                bound_model_result_list(&mut payload, "evidence", "omittedEvidenceRows", limit);
-                if payload.get("omittedEvidenceRows").is_some() {
-                    payload["evidenceTruncated"] = Value::Bool(true);
+                // Continue after the last row actually shown, not the last row fetched.
+                bound_model_result_list(
+                    &mut payload,
+                    "evidence",
+                    "omittedEvidenceRows",
+                    limit,
+                    |page, shown| {
+                        page["evidenceTruncated"] = Value::Bool(true);
+                        if let Some(witness) = &witness
+                            && shown > 0
+                            && let Some(next) = page["evidenceOffset"]
+                                .as_u64()
+                                .and_then(|offset| offset.checked_add(shown as u64))
+                        {
+                            page["continuationToken"] = json!(witness.continuation(next));
+                        } else if let Some(object) = page.as_object_mut() {
+                            object.remove("continuationToken");
+                        }
+                    },
+                );
+                if payload["evidence"].as_array().is_some_and(Vec::is_empty)
+                    && payload.get("omittedEvidenceRows").is_some()
+                {
+                    return Some(McpToolResult {
+                        content: Vec::new(),
+                        structured_content: json!({
+                            "errorKind": "agent_tool_context_limit",
+                            "message": "A matching document does not fit in the evidence page. The list is incomplete."
+                        }),
+                        is_error: true,
+                    });
                 }
             }
             _ => {}
@@ -165,14 +254,23 @@ fn omit_model_reference_lists(payload: &mut Value) {
     }
 }
 
-fn bound_model_result_list(payload: &mut Value, field: &str, omitted_field: &str, limit: usize) {
+fn bound_model_result_list(
+    payload: &mut Value,
+    field: &str,
+    omitted_field: &str,
+    limit: usize,
+    mut after_trim: impl FnMut(&mut Value, usize),
+) {
     let mut omitted = 0_usize;
     while !fits_model_json(payload, limit) {
-        if payload.get_mut(field).and_then(Value::as_array_mut).and_then(Vec::pop).is_none() {
+        let Some(rows) = payload.get_mut(field).and_then(Value::as_array_mut) else { break };
+        if rows.pop().is_none() {
             break;
         }
+        let retained = rows.len();
         omitted += 1;
         payload[omitted_field] = json!(omitted);
+        after_trim(payload, retained);
     }
 }
 

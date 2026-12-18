@@ -1,16 +1,22 @@
-use std::collections::{BTreeSet, HashMap};
+use std::{borrow::Cow, collections::HashMap};
 
 use crate::{
     infra::knowledge_rows::KnowledgeTechnicalFactRow,
     services::query::assistant_grounding::AssistantGroundingEvidence,
+    shared::extraction::{
+        address_tokens,
+        technical_facts::{HTTP_METHODS, trim_address_literal, url_request_target},
+    },
     shared::text_tokens::literal_wildcard_prefixes,
 };
 
 use super::{
+    source_profile::SOURCE_PROFILE_CHUNK_KIND,
     types::{AuthoritativeAnswerEvidence, RuntimeMatchedChunk},
     verification_claims::{
-        FormalExactClaim, FormalExactClaimKind, normalize_boundary_verification_text,
-        normalize_verification_literal,
+        FormalExactClaim, FormalExactClaimKind, decoded_verification_text,
+        normalize_boundary_verification_text, normalize_verification_literal,
+        numeric_parameter_default,
     },
 };
 
@@ -68,43 +74,72 @@ pub(super) fn build_boundary_verification_corpus(
     )
 }
 
-pub(super) fn build_exact_relationship_verification_corpus(
-    evidence: &AuthoritativeAnswerEvidence,
-    chunks: &[RuntimeMatchedChunk],
-    assistant_grounding: &AssistantGroundingEvidence,
-) -> Vec<String> {
-    let mut corpus = Vec::new();
+#[derive(Default)]
+pub(super) struct ExactRelationships<'a> {
+    assignments: Vec<String>,
+    request_lines: Vec<Cow<'a, str>>,
+    request_fields: Vec<(&'a str, &'a str)>,
+    fact_addresses: Vec<Cow<'a, str>>,
+}
+
+pub(super) fn build_exact_relationship_verification_corpus<'a>(
+    evidence: &'a AuthoritativeAnswerEvidence,
+    chunks: &'a [RuntimeMatchedChunk],
+    assistant_grounding: &'a AssistantGroundingEvidence,
+) -> ExactRelationships<'a> {
+    let mut corpus = ExactRelationships::default();
     for fact in &evidence.technical_facts {
-        push_exact_relationship_records(&mut corpus, &fact.display_value);
-        push_exact_relationship_records(&mut corpus, &fact.normalized_value_text);
-        push_exact_relationship_records(&mut corpus, &fact.normalized_value_exact);
+        corpus.fact_addresses.extend(
+            [fact.display_value.as_str(), fact.normalized_value_exact.as_str()]
+                .into_iter()
+                .map(decoded_verification_text)
+                .filter(|value| is_request_target(value)),
+        );
+        corpus.push_assignments(&fact.display_value);
+        corpus.push_assignments(&fact.normalized_value_text);
+        corpus.push_assignments(&fact.normalized_value_exact);
     }
     for block in &evidence.structured_blocks {
-        push_exact_relationship_records(&mut corpus, &block.text);
-        push_exact_relationship_records(&mut corpus, &block.normalized_text);
+        corpus.push_source(&block.text);
+        corpus.push_assignments(&block.normalized_text);
     }
     for chunk in &evidence.chunk_rows {
-        push_exact_relationship_records(&mut corpus, &chunk.content_text);
-        push_exact_relationship_records(&mut corpus, &chunk.normalized_text);
+        corpus.push_source(&chunk.content_text);
+        corpus.push_assignments(&chunk.normalized_text);
+        if chunk.chunk_kind.as_deref() != Some(SOURCE_PROFILE_CHUNK_KIND)
+            && let Some(pair) = labelled_http_request(&chunk.content_text)
+        {
+            corpus.request_fields.push(pair);
+        }
     }
     for chunk in chunks {
-        push_exact_relationship_records(&mut corpus, &chunk.source_text);
-        push_exact_relationship_records(&mut corpus, &chunk.excerpt);
+        corpus.push_source(&chunk.source_text);
     }
     for text in assistant_grounding.source_texts() {
-        push_exact_relationship_records(&mut corpus, text);
+        corpus.push_source(text);
     }
-    corpus.sort();
-    corpus.dedup();
+    corpus.assignments.sort_unstable();
+    corpus.assignments.dedup();
     corpus
 }
 
-fn push_exact_relationship_records(corpus: &mut Vec<String>, value: &str) {
-    for line in value.lines() {
-        let normalized = normalize_relationship_literal(line);
-        if !normalized.is_empty() {
-            corpus.push(normalized);
-        }
+impl<'a> ExactRelationships<'a> {
+    fn push_source(&mut self, text: &'a str) {
+        self.push_assignments(text);
+        // Normalized search text can fold the case of a route or erase a line break.
+        self.request_lines.extend(
+            text.lines()
+                .filter(|line| line.contains('/') || line.contains("&#"))
+                .map(decoded_verification_text),
+        );
+    }
+
+    fn push_assignments(&mut self, text: &str) {
+        self.assignments.extend(
+            text.lines()
+                .filter(|line| line.contains(['=', '&']))
+                .map(normalize_relationship_literal),
+        );
     }
 }
 
@@ -167,7 +202,6 @@ fn build_verification_corpus_with(
     }
     for chunk in chunks {
         corpus.push(normalize(&chunk.source_text));
-        corpus.push(normalize(&chunk.excerpt));
     }
     corpus.extend(assistant_grounding.source_texts().map(normalize));
     corpus.retain(|value| !value.is_empty());
@@ -178,7 +212,7 @@ pub(super) fn literal_is_supported_by_evidence_corpus(
     literal: &str,
     boundary_corpus: &[String],
     grounding_corpus: &[String],
-    exact_relationship_corpus: &[String],
+    relationships: &ExactRelationships<'_>,
 ) -> bool {
     let normalized_literal = normalize_verification_literal(literal);
     if normalized_literal.is_empty() {
@@ -186,7 +220,8 @@ pub(super) fn literal_is_supported_by_evidence_corpus(
     }
     if literal.split_once('=').is_some() {
         let assignment = normalize_relationship_literal(literal);
-        return exact_relationship_corpus
+        return relationships
+            .assignments
             .iter()
             .any(|candidate| contains_exact_assignment(candidate, &assignment));
     }
@@ -207,22 +242,7 @@ pub(super) fn literal_is_supported_by_evidence_corpus(
     if slash_alternative_literal_is_supported_by_corpus(literal, grounding_corpus) {
         return true;
     }
-    if structural_literal_is_supported_by_corpus(literal, grounding_corpus) {
-        return true;
-    }
-    let Some((method, path)) = split_http_literal(literal) else {
-        return false;
-    };
-    let normalized_method = normalize_verification_literal(method);
-    let normalized_path = normalize_verification_literal(path);
-    !normalized_method.is_empty()
-        && !normalized_path.is_empty()
-        && grounding_corpus.iter().any(|candidate| {
-            candidate_contains_components_within_span(
-                candidate,
-                &[normalized_method.clone(), normalized_path.clone()],
-            )
-        })
+    structural_literal_is_supported_by_corpus(literal, grounding_corpus)
 }
 
 pub(super) fn answer_is_verbatim_supported_by_corpus(answer: &str, corpus: &[String]) -> bool {
@@ -277,9 +297,20 @@ pub(super) fn exact_numeric_literal_is_supported_by_corpus(
 
 fn contains_exact_numeric_with_boundaries(candidate: &str, needle: &str) -> bool {
     candidate.match_indices(needle).any(|(start, matched)| {
-        let end = start + matched.len();
-        numeric_boundary_before(candidate, start) && numeric_boundary_after(candidate, end)
+        if numeric_parameter_default(candidate, start).is_some() {
+            return false;
+        }
+        if start > 0
+            && let Some(value) = numeric_parameter_default(candidate, start - 1)
+        {
+            return value == matched;
+        }
+        has_numeric_boundaries(candidate, start, start + matched.len())
     })
+}
+
+pub(super) fn has_numeric_boundaries(candidate: &str, start: usize, end: usize) -> bool {
+    numeric_boundary_before(candidate, start) && numeric_boundary_after(candidate, end)
 }
 
 fn numeric_boundary_before(candidate: &str, start: usize) -> bool {
@@ -659,28 +690,189 @@ fn find_component_ranges(
 }
 
 fn split_http_literal(literal: &str) -> Option<(&str, &str)> {
-    let trimmed = literal.trim();
-    for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
-        let Some(rest) = trimmed.strip_prefix(method) else {
-            continue;
-        };
-        let path = rest.trim();
-        if path.starts_with('/') || path.starts_with("http://") || path.starts_with("https://") {
-            return Some((method, path));
-        }
-    }
-    None
+    let (method, rest) = literal.trim().split_once(char::is_whitespace)?;
+    let target = rest.trim();
+    (HTTP_METHODS.contains(&method)
+        && !target.contains(char::is_whitespace)
+        && is_request_target(target))
+    .then_some((method, target))
 }
 
-pub(super) fn collect_conflicting_fact_groups(
-    facts: &[KnowledgeTechnicalFactRow],
-) -> HashMap<String, BTreeSet<String>> {
-    let mut groups = HashMap::<String, BTreeSet<String>>::new();
-    for fact in facts {
-        let Some(group_id) = fact.conflict_group_id.as_ref() else {
-            continue;
-        };
-        groups.entry(group_id.clone()).or_default().insert(fact.normalized_value_text.clone());
+fn is_request_target(value: &str) -> bool {
+    value.starts_with('/') || is_http_url(value)
+}
+
+pub(super) fn formatted_address(literal: &str) -> Option<String> {
+    let value = decoded_verification_text(literal);
+    let value = value.trim();
+    ((is_request_target(value) && !value.contains(char::is_whitespace))
+        || split_http_literal(value).is_some())
+    .then(|| value.to_owned())
+}
+
+impl ExactRelationships<'_> {
+    pub(super) fn supports_address(&self, literal: &str) -> bool {
+        let mut lines = self.request_lines.iter().flat_map(|text| text.lines());
+        if let Some((method, target)) = split_http_literal(literal) {
+            return self.request_fields.contains(&(method, target))
+                || lines.any(|line| {
+                    line.contains(target) && line_supports_request(line, method, target)
+                });
+        }
+        self.fact_addresses.iter().any(|token| matches_request_target(token, literal))
+            || lines.any(|line| line_supports_address(line, literal))
     }
-    groups.into_iter().filter(|(_, values)| values.len() > 1).collect()
+}
+
+fn is_http_url(value: &str) -> bool {
+    value.starts_with("http://") || value.starts_with("https://")
+}
+
+pub(super) fn matches_request_target(token: &str, target: &str) -> bool {
+    token == target || (is_http_url(token) && url_request_target(token) == Some(target))
+}
+
+fn line_supports_address(line: &str, target: &str) -> bool {
+    line.contains(target)
+        && address_tokens(line).any(|raw| {
+            let token = trim_address_literal(raw);
+            if is_request_target(token) {
+                return matches_request_target(token, target);
+            }
+            if let Some((key, value)) = raw.split_once('=')
+                && !key.contains('/')
+                && !key.contains(['"', '\'', '`'])
+            {
+                let value = trim_address_literal(value);
+                if is_request_target(value) {
+                    return matches_request_target(value, target);
+                }
+            }
+            if raw.starts_with('[')
+                && let Some((_, link)) = raw.split_once("](")
+                && let Some(href) = link.trim_end_matches(['.', ',', ';']).strip_suffix(')')
+            {
+                return matches_request_target(href, target);
+            }
+            let Some(quote) = raw.chars().find(|c| matches!(c, '"' | '\'' | '`')) else {
+                return false;
+            };
+            raw.split(quote).skip(1).step_by(2).any(|part| matches_request_target(part, target))
+        })
+}
+
+// A Markdown list can describe one HTTP request in two fields. Never pair
+// values across chunks, list levels, intervening content or repeated fields.
+fn labelled_http_request(text: &str) -> Option<(&str, &str)> {
+    if text.len() > super::chunk_support::MAX_EVIDENCE_SOURCE_UTF8_BYTES
+        || !text.contains('/')
+        || !text.contains(':')
+    {
+        return None;
+    }
+    let mut fields = text.lines().filter(|line| !line.trim().is_empty()).enumerate().filter_map(
+        |(index, line)| {
+            let body = line.trim_start().strip_prefix(['-', '*', '+'])?;
+            if !body.starts_with([' ', '\t']) {
+                return None;
+            }
+            let (key, value) = body.split_once(':')?;
+            let key = key.trim();
+            let is_method = key.eq_ignore_ascii_case("method");
+            if !is_method && !key.eq_ignore_ascii_case("path") {
+                return None;
+            }
+            let value = value.trim();
+            let value = value.strip_prefix('`').and_then(|v| v.strip_suffix('`')).unwrap_or(value);
+            Some((index, &line[..line.len() - body.len()], is_method, value))
+        },
+    );
+    let (first, marker, true, method) = fields.next()? else { return None };
+    let (second, next_marker, false, path) = fields.next()? else { return None };
+    (second == first + 1
+        && marker == next_marker
+        && fields.next().is_none()
+        && HTTP_METHODS.contains(&method)
+        && path.starts_with('/')
+        && !path.contains(char::is_whitespace)
+        && !path.contains('`'))
+    .then_some((method, path))
+}
+
+fn line_supports_request(line: &str, method: &str, target: &str) -> bool {
+    let mut verb = None;
+    let mut previous = None;
+    let mut addresses = 0;
+    let mut matching_target = false;
+    let mut ambiguous = false;
+    for token in address_tokens(line).map(trim_address_literal) {
+        if HTTP_METHODS.contains(&token) {
+            ambiguous |= verb.replace(token).is_some();
+        } else if is_request_target(token) {
+            addresses += 1;
+            if matches_request_target(token, target) {
+                if previous == Some(method) {
+                    return true;
+                }
+                matching_target = true;
+            }
+        }
+        previous = Some(token);
+    }
+    // Prose such as "Send a GET request to /items" must identify just one pair.
+    !ambiguous
+        && verb == Some(method)
+        && addresses == 1
+        && matching_target
+        && line.len() <= VERIFICATION_LITERAL_COMPONENT_MAX_NORMALIZED_SPAN
+}
+
+pub(super) fn conflicting_fact_group_count(evidence: &AuthoritativeAnswerEvidence) -> usize {
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for fact in &evidence.technical_facts {
+        if let Some(group_id) = &fact.conflict_group_id {
+            groups.entry(group_id).or_default().push(fact);
+        }
+    }
+    groups
+        .values()
+        .filter(|facts| {
+            facts.iter().any(|f| f.normalized_value_text != facts[0].normalized_value_text)
+                && !distinct_environment_fields(evidence, facts)
+        })
+        .count()
+}
+
+// A published group can predate field-aware extraction. Keep the conflict
+// unless every member has an unambiguous binding in its own admitted block.
+fn distinct_environment_fields(
+    evidence: &AuthoritativeAnswerEvidence,
+    facts: &[&KnowledgeTechnicalFactRow],
+) -> bool {
+    use crate::services::ingest::technical_facts::environment_binding;
+
+    let mut bindings = HashMap::new();
+    for fact in facts {
+        if fact.fact_kind != "environment_variable"
+            || fact.normalized_value_exact != fact.display_value
+        {
+            return false;
+        }
+        let [id] = fact.support_block_ids.as_slice() else { return false };
+        let Some(block) = evidence.structured_blocks.iter().find(|block| {
+            block.block_id == *id
+                && block.workspace_id == fact.workspace_id
+                && block.library_id == fact.library_id
+                && block.document_id == fact.document_id
+                && block.revision_id == fact.revision_id
+        }) else {
+            return false;
+        };
+        let name = &fact.normalized_value_exact;
+        let Some(key) = environment_binding(&block.text, name) else { return false };
+        if bindings.insert(key.to_ascii_lowercase(), name).is_some_and(|other| other != name) {
+            return false;
+        }
+    }
+    true
 }

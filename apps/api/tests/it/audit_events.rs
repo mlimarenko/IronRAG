@@ -1,6 +1,7 @@
-use crate::{database_url, http_response_support, mcp_tool_call_support};
+use crate::{
+    http_response_support, mcp_tool_call_support, temp_postgres_database::TempPostgresDatabase,
+};
 
-use database_url::database_url_with_name;
 use http_response_support::response_json;
 
 use anyhow::{Context, Result};
@@ -45,59 +46,9 @@ const TEST_PROVIDER_CREDENTIAL_LABEL: &str = "audit-events-provider-credential";
 
 use crate::iam_token_support::{GrantSpec, create_principal_grants};
 
-struct TempDatabase {
-    name: String,
-    admin_url: String,
-    database_url: String,
-}
-
-impl TempDatabase {
-    async fn create(base_database_url: &str) -> Result<Self> {
-        let admin_url = database_url_with_name(base_database_url, "postgres")?;
-        let database_name = format!("audit_events_{}", Uuid::now_v7().simple());
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .context("failed to connect audit events admin postgres")?;
-
-        terminate_database_connections(&admin_pool, &database_name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop stale test database {database_name}"))?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("create database \"{database_name}\"")))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to create test database {database_name}"))?;
-        admin_pool.close().await;
-
-        Ok(Self {
-            database_url: database_url_with_name(base_database_url, &database_name)?,
-            admin_url,
-            name: database_name,
-        })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .context("failed to reconnect audit events admin postgres for cleanup")?;
-        terminate_database_connections(&admin_pool, &self.name).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop database if exists \"{}\"", self.name)))
-            .execute(&admin_pool)
-            .await
-            .with_context(|| format!("failed to drop test database {}", self.name))?;
-        admin_pool.close().await;
-        Ok(())
-    }
-}
-
 struct AuditEventsFixture {
     state: AppState,
-    temp_database: TempDatabase,
+    temp_database: TempPostgresDatabase,
     workspace_id: Uuid,
     library_id: Uuid,
     provider_catalog_id: Uuid,
@@ -121,7 +72,8 @@ impl AuditEventsFixture {
     async fn create() -> Result<Self> {
         let mut settings =
             Settings::from_env().context("failed to load settings for audit events test")?;
-        let temp_database = TempDatabase::create(&settings.database_url).await?;
+        let temp_database =
+            TempPostgresDatabase::create(&settings.database_url, "audit_events").await?;
         settings.database_url = temp_database.database_url.clone();
         settings.destructive_fresh_bootstrap_required = true;
         // Credentialed AI-account writes fail closed without an encryption
@@ -711,20 +663,6 @@ fn build_test_state(settings: Settings, postgres: PgPool) -> Result<AppState> {
         .context("failed to create redis client for audit events state")?;
     let persistence = Persistence::for_tests(postgres, redis);
     AppState::from_dependencies(settings, persistence)
-}
-
-async fn terminate_database_connections(postgres: &PgPool, database_name: &str) -> Result<()> {
-    sqlx::query(
-        "select pg_terminate_backend(pid)
-         from pg_stat_activity
-         where datname = $1
-           and pid <> pg_backend_pid()",
-    )
-    .bind(database_name)
-    .execute(postgres)
-    .await
-    .with_context(|| format!("failed to terminate connections for {database_name}"))?;
-    Ok(())
 }
 
 async fn latest_audit_event_for_action(

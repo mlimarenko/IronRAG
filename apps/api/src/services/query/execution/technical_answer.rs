@@ -10,8 +10,6 @@ use super::question_intent::{
     QuestionIntent, classify_question_or_ir_intents, has_question_intent,
 };
 use super::technical_answer_identity::transport_assignment_source_addresses_question_focus;
-#[cfg(test)]
-use super::technical_literals::technical_chunk_selection_score;
 use super::technical_literals::{
     extract_config_section_literals, extract_explicit_path_literals,
     extract_package_command_literals,
@@ -121,18 +119,6 @@ pub(super) fn build_module_configuration_setup_answer(
         config_sections,
         parameters,
     ))
-}
-
-#[cfg(test)]
-pub(super) fn prioritized_technical_chunk_score(
-    text: &str,
-    candidate_document_id: Uuid,
-    keywords: &[String],
-    pagination_requested: bool,
-    focused_document_id: Option<Uuid>,
-) -> isize {
-    technical_chunk_selection_score(text, keywords, pagination_requested)
-        + document_focus_preference(candidate_document_id, focused_document_id)
 }
 
 pub(super) fn document_focus_preference(

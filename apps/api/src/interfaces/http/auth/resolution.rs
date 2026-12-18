@@ -70,7 +70,10 @@ pub async fn resolve_optional_auth_context_from_headers(
             state,
             token_row.principal_id,
             token_row.principal_id,
-            AuthTokenKind::Principal(parse_principal_kind(&token_row.principal_kind)?),
+            AuthTokenKind::Principal(
+                parse_principal_kind(&token_row.principal_kind)?,
+                token_row.secret_version,
+            ),
             token_row.workspace_id,
             token_row.parent_principal_id,
         )
@@ -152,6 +155,84 @@ fn session_lifetime(
     )
 }
 
+/// Recheck the read grants behind a scoped observation immediately before commit.
+pub(crate) async fn lock_document_read_authority(
+    state: &AppState,
+    connection: &mut sqlx::PgConnection,
+    mut auth: AuthContext,
+    workspace_id: Uuid,
+    library_id: Uuid,
+    documents: impl Iterator<Item = Uuid>,
+) -> anyhow::Result<()> {
+    use crate::interfaces::http::authorization::{
+        POLICY_MCP_MEMORY_READ, POLICY_QUERY_RUN, authorize_document_permission,
+        authorize_library_permission,
+    };
+
+    let documents = documents.collect::<BTreeSet<_>>();
+    auth.grants.retain(|grant| {
+        (POLICY_MCP_MEMORY_READ.contains(&grant.permission_kind.as_str())
+            || POLICY_QUERY_RUN.contains(&grant.permission_kind.as_str()))
+            && (grant.resource_id == workspace_id
+                || grant.resource_id == library_id
+                || documents.contains(&grant.resource_id))
+    });
+    let ids = auth.grants.iter().map(|grant| grant.id).collect::<Vec<_>>();
+    let locked = iam_repository::lock_request_grants(
+        connection,
+        auth.principal_id,
+        &ids,
+        auth.is_system_admin,
+    )
+    .await?;
+    match auth.token_kind {
+        AuthTokenKind::Session => {
+            let session =
+                iam_repository::lock_request_session(connection, auth.token_id, auth.principal_id)
+                    .await?;
+            anyhow::ensure!(
+                session_lifetime(state, &session, Utc::now()).is_active(),
+                ApiError::Unauthorized
+            );
+        }
+        AuthTokenKind::Principal(_, version) => {
+            anyhow::ensure!(auth.token_id == auth.principal_id, ApiError::Unauthorized);
+            anyhow::ensure!(
+                iam_repository::request_token_is_active(
+                    connection,
+                    auth.principal_id,
+                    auth.workspace_id,
+                    version,
+                    true
+                )
+                .await?,
+                ApiError::Unauthorized
+            );
+        }
+    }
+    let now = Utc::now();
+    auth.grants.retain(|grant| {
+        locked.iter().any(|row| {
+            row.id == grant.id
+                && row.resource_kind == grant.resource_kind
+                && row.resource_id == grant.resource_id
+                && row.permission_kind == grant.permission_kind
+                && row.expires_at.is_none_or(|expires| expires > now)
+        })
+    });
+    authorize_library_permission(&auth, workspace_id, library_id, POLICY_QUERY_RUN)?;
+    for document_id in documents {
+        authorize_document_permission(
+            &auth,
+            workspace_id,
+            library_id,
+            document_id,
+            POLICY_MCP_MEMORY_READ,
+        )?;
+    }
+    Ok(())
+}
+
 /// Reload the authority of an already authenticated request before committing a scoped observation.
 /// IDs from an unverified caller are not credentials.
 pub(crate) async fn reload_request_authority(
@@ -179,19 +260,21 @@ pub(crate) async fn reload_request_authority(
             }
             None
         }
-        AuthTokenKind::Principal(_) => {
-            let token = iam_repository::get_api_token_by_principal_id(pool, auth.principal_id)
+        AuthTokenKind::Principal(_, version) => {
+            if auth.token_id != auth.principal_id
+                || !iam_repository::request_token_is_active(
+                    pool,
+                    auth.principal_id,
+                    auth.workspace_id,
+                    version,
+                    false,
+                )
                 .await
                 .map_err(lookup)?
-                .ok_or(ApiError::Unauthorized)?;
-            if token.status != "active"
-                || token.revoked_at.is_some()
-                || token.expires_at.is_some_and(|expires_at| expires_at <= now)
-                || token.workspace_id != auth.workspace_id
             {
                 return Err(ApiError::Unauthorized);
             }
-            token.workspace_id
+            auth.workspace_id
         }
     };
     build_auth_context_for_principal(

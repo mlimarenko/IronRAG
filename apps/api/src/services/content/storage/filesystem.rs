@@ -8,7 +8,7 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    BoundedRevisionSource, StashedContentDirectory, read_bounded_bytes,
+    BoundedRevisionSource, StashedContentDirectory,
     types::{ContentStorageProbe, ContentStorageProbeStatus},
 };
 use crate::services::content::error::ContentServiceError;
@@ -183,29 +183,10 @@ impl FilesystemContentStorageProvider {
         max_bytes: usize,
     ) -> Result<BoundedRevisionSource, ContentServiceError> {
         let path = self.resolve_storage_path(storage_key)?;
-        let mut file = fs::File::open(&path).await.map_err(|error| {
-            content_source_read_error(error, &path, "failed to read stored content source")
-        })?;
-        let metadata = file.metadata().await.with_context(|| {
-            format!("failed to inspect stored content source {}", path.display())
-        })?;
-        let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-        if metadata.len() > max_bytes_u64 {
-            return Ok(BoundedRevisionSource::LimitExceeded { byte_size: metadata.len() });
-        }
-
-        let bytes = read_bounded_bytes(&mut file, max_bytes)
+        // A corpus scan reads many small files. Keep open, stat and read on one blocking task.
+        tokio::task::spawn_blocking(move || read_bounded_file(&path, max_bytes))
             .await
-            .with_context(|| format!("failed to read stored content source {}", path.display()))?;
-        if bytes.len() > max_bytes {
-            let detected_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            let byte_size = file
-                .metadata()
-                .await
-                .map_or(detected_size, |current| current.len().max(detected_size));
-            return Ok(BoundedRevisionSource::LimitExceeded { byte_size });
-        }
-        Ok(BoundedRevisionSource::Complete(bytes))
+            .context("stored content read task failed")?
     }
 
     pub(super) async fn read(&self, storage_key: &str) -> Result<Vec<u8>, ContentServiceError> {
@@ -358,6 +339,47 @@ impl FilesystemContentStorageProvider {
     }
 }
 
+fn read_bounded_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<BoundedRevisionSource, ContentServiceError> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|error| {
+        content_source_read_error(error, path, "failed to read stored content source")
+    })?;
+    let byte_size = file
+        .metadata()
+        .with_context(|| format!("failed to inspect stored content source {}", path.display()))?
+        .len();
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if byte_size > limit {
+        return Ok(BoundedRevisionSource::LimitExceeded { byte_size });
+    }
+
+    // Probe one byte past the observed size so a growing file cannot look complete.
+    let probe = byte_size.saturating_add(1);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(probe).context("invalid stored content size")?)
+        .context("failed to allocate stored content buffer")?;
+    (&file)
+        .take(probe)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read stored content source {}", path.display()))?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if read != byte_size {
+        let current = file.metadata().map_or(read, |metadata| metadata.len().max(read));
+        if current > limit {
+            return Ok(BoundedRevisionSource::LimitExceeded { byte_size: current });
+        }
+        return Err(super::stored_source_identity_mismatch(
+            "stored content size changed during read",
+        ));
+    }
+    Ok(BoundedRevisionSource::Complete(bytes))
+}
+
 async fn write_stream_file<R: AsyncRead + Unpin>(
     mut file: fs::File,
     path: &Path,
@@ -389,7 +411,7 @@ fn content_source_read_error(
     context: &str,
 ) -> ContentServiceError {
     if error.kind() == std::io::ErrorKind::NotFound {
-        return ContentServiceError::NotFound { message: format!("{context} {}", path.display()) };
+        return super::stored_source_not_found();
     }
     ContentServiceError::Internal(anyhow!(error).context(format!("{context} {}", path.display())))
 }

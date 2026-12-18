@@ -229,7 +229,7 @@ describe('documentsApi', () => {
     const file = new File(['content'], 'replacement.txt', { type: 'text/plain' })
     const postMock = vi.spyOn(client, 'post').mockResolvedValue({ data: {} })
 
-    await documentsApi.replace('019e37a5-6295-7022-b0ec-cdc0bcd03715', file)
+    await documentsApi.replace('019e37a5-6295-7022-b0ec-cdc0bcd03715', file, 'replace-key')
 
     const request = postMock.mock.calls[0]?.[0]
     if (!request) throw new Error('expected a captured client request')
@@ -238,6 +238,7 @@ describe('documentsApi', () => {
     expect(request.headers).toEqual({ 'Content-Type': null })
     // A JSON-serialized FormData goes out as text/plain and the API answers 415.
     expect(request.bodySerializer).toBeNull()
+    expect((request.body as FormData).get('idempotency_key')).toBe('replace-key')
     const uploadedFile = (request.body as FormData).get('file')
     expect(uploadedFile).toBeInstanceOf(File)
     expect((uploadedFile as File).name).toBe(file.name)
@@ -268,9 +269,12 @@ describe('documentsApi', () => {
         }),
       )
 
-      await expect(
-        documentsApi[operation]('synthetic-id', new File(['content'], 'file.txt')),
-      ).rejects.toMatchObject({
+      const file = new File(['content'], 'file.txt')
+      const submission =
+        operation === 'replace'
+          ? documentsApi.replace('synthetic-id', file, 'replace-key')
+          : documentsApi.upload('synthetic-id', file)
+      await expect(submission).rejects.toMatchObject({
         name: 'ApiError',
         status,
         code,

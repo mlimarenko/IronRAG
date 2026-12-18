@@ -235,19 +235,17 @@ pub async fn delete_workspace(
     postgres: &PgPool,
     workspace_id: Uuid,
 ) -> Result<CatalogWorkspaceDeleteOutcome, sqlx::Error> {
-    repair_vector_shard_cascades_before_catalog_delete(postgres).await?;
-    let mut transaction = postgres.begin().await?;
-    // AI configuration statements take this transaction lock in a BEFORE
-    // STATEMENT trigger, before locking binding/account/model rows. Take it
-    // before the catalog parent so delete and generation invalidation share
-    // one global lock order instead of parent -> child / child -> parent.
-    sqlx::query(
-        "select pg_advisory_xact_lock(
-            hashtextextended('ironrag:ai-config-generation', 0)
-         )",
-    )
-    .execute(&mut *transaction)
-    .await?;
+    let mut connection = postgres.acquire().await?;
+    let mut transaction = begin_catalog_delete(&mut connection).await?;
+    let outcome = delete_workspace_in_transaction(&mut transaction, workspace_id).await?;
+    transaction.commit().await?;
+    Ok(outcome)
+}
+
+pub(crate) async fn delete_workspace_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+) -> Result<CatalogWorkspaceDeleteOutcome, sqlx::Error> {
     let locked_workspace_id = sqlx::query_scalar::<_, Uuid>(
         "select id
          from catalog_workspace
@@ -255,10 +253,9 @@ pub async fn delete_workspace(
          for update",
     )
     .bind(workspace_id)
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut **transaction)
     .await?;
     if locked_workspace_id.is_none() {
-        transaction.rollback().await?;
         return Ok(CatalogWorkspaceDeleteOutcome::NotFound);
     }
 
@@ -273,20 +270,18 @@ pub async fn delete_workspace(
          for update",
     )
     .bind(workspace_id)
-    .fetch_all(&mut *transaction)
+    .fetch_all(&mut **transaction)
     .await?;
-    let blockers = lock_catalog_delete_blockers(&mut transaction, &locked_library_ids).await?;
+    let blockers = lock_catalog_delete_blockers(transaction, &locked_library_ids).await?;
     if !blockers.is_empty() {
-        transaction.rollback().await?;
         return Ok(CatalogWorkspaceDeleteOutcome::Blocked(blockers));
     }
 
     delete_locked_catalog_target(
-        &mut transaction,
+        transaction,
         &locked_library_ids,
         LockedCatalogDeleteTarget::Workspace(workspace_id),
     )
     .await?;
-    transaction.commit().await?;
     Ok(CatalogWorkspaceDeleteOutcome::Deleted)
 }

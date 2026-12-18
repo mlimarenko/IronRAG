@@ -226,7 +226,26 @@ fn native_table_consumer_english_rows_and_stock_summary() {
         &runtime_chunks,
     )
     .expect("average answer from canonical native content");
-    assert_eq!(answer, "The average `Stock` is `19` across `3` rows.");
+    assert_eq!(answer, "The average of numeric values in `Stock` is `19`.");
+    let first_two = row_chunks(&prepared)
+        .into_iter()
+        .take(2)
+        .map(|row| runtime_chunk(document_id, row))
+        .collect::<Vec<_>>();
+    assert!(
+        build_table_summary_grounded_answer("average stock", Some(&table_average_ir()), &first_two)
+            .is_none()
+    );
+    let mut dated = table_average_ir();
+    dated.temporal_constraints.push(crate::domains::query_ir::TemporalConstraint {
+        surface: "2026-03".into(),
+        start: Some("2026-03-01T00:00:00Z".into()),
+        end: Some("2026-04-01T00:00:00Z".into()),
+    });
+    assert!(
+        build_table_summary_grounded_answer("average stock", Some(&dated), &runtime_chunks)
+            .is_none()
+    );
 }
 
 fn assert_merged_inventory_projection(logical: &LogicalTable) {
@@ -466,7 +485,7 @@ fn native_table_consumer_source_refs_follow_final_ordinals_after_code_splitting(
         .collect::<Vec<_>>();
     assert_eq!(
         build_table_summary_grounded_answer("average Stock", Some(&table_average_ir()), &chunks),
-        Some("The average `Stock` is `13` across `2` rows.".to_string())
+        Some("The average of numeric values in `Stock` is `13`.".to_string())
     );
 }
 
@@ -515,7 +534,10 @@ fn assert_stock_averages_by_table(chunks: &[RuntimeMatchedChunk], expected: &[(i
     for &(reference, average) in expected {
         let scoped = chunks
             .iter()
-            .filter(|chunk| parse_table_row_chunk(chunk).unwrap().table_ref == Some(reference))
+            .filter(|chunk| {
+                parse_table_column_summary(&chunk.source_text)
+                    .is_some_and(|summary| summary.table_ref == Some(reference))
+            })
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(
@@ -524,7 +546,7 @@ fn assert_stock_averages_by_table(chunks: &[RuntimeMatchedChunk], expected: &[(i
                 Some(&table_average_ir()),
                 &scoped
             ),
-            Some(format!("The average `Stock` is `{average}` across `2` rows."))
+            Some(format!("The average of numeric values in `Stock` is `{average}`."))
         );
     }
 }
@@ -572,10 +594,6 @@ fn native_table_consumer_unnamed_tables_keep_distinct_rows_and_summary_answers()
         .is_none(),
         "two independent tables must not manufacture the mixed average 59.50"
     );
-    assert_stock_averages_by_table(
-        &interleaved,
-        &[(parents[0].ordinal, "13"), (parents[1].ordinal, "150")],
-    );
     let summaries = prepared
         .chunk_windows
         .iter()
@@ -591,6 +609,10 @@ fn native_table_consumer_unnamed_tables_keep_distinct_rows_and_summary_answers()
         .iter()
         .map(|chunk| runtime_chunk(document_id, chunk))
         .collect::<Vec<_>>();
+    assert_stock_averages_by_table(
+        &all,
+        &[(parents[0].ordinal, "13"), (parents[1].ordinal, "150")],
+    );
     assert!(
         build_table_summary_grounded_answer("average Stock", Some(&table_average_ir()), &all)
             .is_none()

@@ -1,4 +1,5 @@
 use super::*;
+use crate::infra::repositories::admission_repository::WebPageAdmission;
 
 impl WebIngestService {
     pub async fn execute_recursive_discovery_job(
@@ -6,7 +7,7 @@ impl WebIngestService {
         state: &AppState,
         run_id: Uuid,
     ) -> Result<(), ApiError> {
-        let run = load_web_ingest_run(state, run_id).await?;
+        let run = self.get_run_row(state, run_id).await?;
         if web_run_is_terminal(&run.run_state) {
             return Ok(());
         }
@@ -21,12 +22,15 @@ impl WebIngestService {
         let latest_run =
             Box::pin(self.resolve_recursive_discovery_phase(state, run_id, run, seed_candidate))
                 .await?;
-        let eligible_pages = self.load_eligible_pages_for_run(state, latest_run.id).await?;
+        if web_run_is_terminal(&latest_run.run_state) {
+            return Ok(());
+        }
         if latest_run.cancel_requested_at.is_some() {
             return self.cancel_and_settle_recursive_run(state, latest_run.id).await;
         }
+        let eligible_pages = self.load_eligible_pages_for_run(state, latest_run.id).await?;
         if eligible_pages.is_empty() {
-            let _ = self.finalize_recursive_run_if_settled(state, latest_run.id).await?;
+            self.finish_run(state, latest_run.id, None).await?;
             return Ok(());
         }
 
@@ -48,8 +52,13 @@ impl WebIngestService {
         let discovering_row = if run.run_state == WebRunState::Discovering.as_str() {
             run
         } else {
-            self.transition_run_state(state, run, WebRunState::Discovering, "processing").await?
+            self.transition_run_state(state, run_id, WebRunState::Discovering).await?
         };
+        if discovering_row.run_state != WebRunState::Discovering.as_str()
+            || discovering_row.cancel_requested_at.is_some()
+        {
+            return Ok(discovering_row);
+        }
         telemetry::web_run_event(
             "discovery_started",
             discovering_row.id,
@@ -77,16 +86,20 @@ impl WebIngestService {
         latest_run: WebIngestRunRow,
         eligible_pages: &[WebDiscoveredPageRow],
     ) -> Result<(), ApiError> {
-        let processing_row = match self
-            .transition_run_state(state, latest_run, WebRunState::Processing, "processing")
-            .await
-        {
-            Ok(run) => run,
-            Err(error) => {
-                log_recursive_transition_failure(run_id, &error);
-                return Err(error);
-            }
-        };
+        let processing_row =
+            match self.transition_run_state(state, latest_run.id, WebRunState::Processing).await {
+                Ok(run) => run,
+                Err(error) => {
+                    log_recursive_transition_failure(run_id, &error);
+                    return Err(error);
+                }
+            };
+        if web_run_is_terminal(&processing_row.run_state) {
+            return Ok(());
+        }
+        if processing_row.cancel_requested_at.is_some() {
+            return self.cancel_and_settle_recursive_run(state, run_id).await;
+        }
         telemetry::web_run_event(
             "processing_started",
             processing_row.id,
@@ -95,13 +108,32 @@ impl WebIngestService {
             &processing_row.run_state,
             &processing_row.seed_url,
         );
-        if let Err(error) =
-            self.queue_recursive_page_jobs(state, &processing_row, eligible_pages).await
-        {
-            log_recursive_queue_failure(processing_row.id, &error);
-            return Err(error);
+        for page in eligible_pages {
+            match admission_repository::queue_web_discovered_page(
+                &state.persistence.postgres,
+                &processing_row,
+                page.id,
+            )
+            .await
+            .map_err(|error| ApiError::internal_with_log(error, "queue recursive web page"))?
+            {
+                WebPageAdmission::RunClosed => break,
+                WebPageAdmission::AlreadyHandled => continue,
+                WebPageAdmission::Queued => {
+                    telemetry::web_candidate_event(telemetry::WebCandidateEvent {
+                        event: "candidate_queued",
+                        run_id,
+                        candidate_id: page.id,
+                        candidate_state: WebCandidateState::Queued.as_str(),
+                        normalized_url: &page.normalized_url,
+                        depth: page.depth,
+                        classification_reason: page.classification_reason.as_deref(),
+                        host_classification: Some(page.host_classification.as_str()),
+                    })
+                }
+            }
         }
-        let _ = self.finalize_recursive_run_if_settled(state, processing_row.id).await?;
+        self.finish_run(state, processing_row.id, None).await?;
         Ok(())
     }
 
@@ -111,7 +143,7 @@ impl WebIngestService {
         run_id: Uuid,
     ) -> Result<(), ApiError> {
         self.mark_pending_pages_canceled(state, run_id).await?;
-        let _ = self.finalize_recursive_run_if_settled(state, run_id).await?;
+        self.finish_run(state, run_id, None).await?;
         Ok(())
     }
 
@@ -121,28 +153,39 @@ impl WebIngestService {
         candidate_id: Uuid,
     ) -> Result<(), ApiError> {
         let candidate = load_web_discovered_page(state, candidate_id).await?;
-        let run = load_web_ingest_run(state, candidate.run_id).await?;
+        let run = self.get_run_row(state, candidate.run_id).await?;
 
         if candidate.candidate_state == WebCandidateState::Materialized.as_str() {
             let mutation_item_id = materialized_mutation_item_id(&candidate)?;
             let _ =
                 self.settle_materialized_page_for_mutation_item(state, mutation_item_id).await?;
-            let _ = self.finalize_recursive_run_if_settled(state, run.id).await?;
             return Ok(());
         }
 
         if recursive_candidate_is_terminal(&candidate.candidate_state) {
-            let _ = self.finalize_recursive_run_if_settled(state, run.id).await?;
+            self.finish_run(state, run.id, None).await?;
             return Ok(());
         }
 
         if run.cancel_requested_at.is_some() || run.run_state == WebRunState::Canceled.as_str() {
             let _ = self.cancel_page_candidate(state, &candidate).await?;
-            let _ = self.finalize_recursive_run_if_settled(state, run.id).await?;
+            self.finish_run(state, run.id, None).await?;
             return Ok(());
         }
 
         let processing_page = mark_candidate_processing(state, &candidate).await?;
+        if processing_page.candidate_state != WebCandidateState::Processing.as_str() {
+            // A concurrent handler advanced the page past processing; settle
+            // its materialized item, if any, and let the run finalize.
+            if processing_page.candidate_state == WebCandidateState::Materialized.as_str() {
+                let mutation_item_id = materialized_mutation_item_id(&processing_page)?;
+                let _ = self
+                    .settle_materialized_page_for_mutation_item(state, mutation_item_id)
+                    .await?;
+            }
+            self.finish_run(state, run.id, None).await?;
+            return Ok(());
+        }
         let resource = match self.load_candidate_snapshot_resource(state, &processing_page).await {
             Ok(resource) => resource,
             Err(failure) => {
@@ -151,88 +194,17 @@ impl WebIngestService {
             }
         };
 
-        self.materialize_recursive_page(state, &run, &processing_page, &resource).await?;
-
-        let _ = self.finalize_recursive_run_if_settled(state, run.id).await?;
-        Ok(())
-    }
-
-    /// Materialize a loaded snapshot resource and link the exact child mutation
-    /// item. The page stays non-terminal until that item is published as
-    /// applied/failed (or is already skipped by content dedup).
-    async fn materialize_recursive_page(
-        &self,
-        state: &AppState,
-        run: &WebIngestRunRow,
-        processing_page: &WebDiscoveredPageRow,
-        resource: &FetchedWebResource,
-    ) -> Result<(), ApiError> {
-        match self
-            .materialize_snapshot_resource(
-                state,
-                run,
-                resource,
-                processing_page.snapshot_storage_key.as_deref().unwrap_or_default(),
-            )
+        match single_page::materialize_snapshot_resource(state, &run, &processing_page, &resource)
             .await
         {
-            Ok(materialized) => {
-                let classification_reason = if materialized.is_duplicate() {
-                    Some(WebClassificationReason::DuplicateContent.as_str())
-                } else {
-                    processing_page.classification_reason.as_deref()
-                };
-                let materialized_page = ingest_repository::update_web_discovered_page(
-                    &state.persistence.postgres,
-                    processing_page.id,
-                    &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
-                        final_url: Some(materialized.final_url()),
-                        preferred_url: Some(materialized.final_url()),
-                        host_classification: Some(processing_page.host_classification.as_str()),
-                        candidate_state: WebCandidateState::Materialized.as_str(),
-                        classification_reason,
-                        classification_detail: processing_page.classification_detail.as_deref(),
-                        content_type: Some(materialized.content_type()),
-                        http_status: Some(resource.http_status),
-                        snapshot_storage_key: processing_page.snapshot_storage_key.as_deref(),
-                        updated_at: Some(Utc::now()),
-                        document_id: Some(materialized.document_id()),
-                        result_revision_id: materialized.revision_id(),
-                        mutation_item_id: Some(materialized.mutation_item_id()),
-                    },
-                )
-                .await
-                .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-                .ok_or_else(|| {
-                    ApiError::resource_not_found("web_discovered_page", processing_page.id)
-                })?;
-                telemetry::web_candidate_event(telemetry::WebCandidateEvent {
-                    event: if materialized.is_duplicate() {
-                        "candidate_materialized_duplicate"
-                    } else {
-                        "candidate_materialized"
-                    },
-                    run_id: run.id,
-                    candidate_id: materialized_page.id,
-                    candidate_state: WebCandidateState::Materialized.as_str(),
-                    normalized_url: materialized.final_url(),
-                    depth: materialized_page.depth,
-                    classification_reason,
-                    host_classification: Some(materialized_page.host_classification.as_str()),
-                });
-                let _ = self
-                    .settle_materialized_page_for_mutation_item(
-                        state,
-                        materialized.mutation_item_id(),
-                    )
-                    .await?;
-                Ok(())
+            Ok(item_id) => {
+                self.settle_materialized_page_for_mutation_item(state, item_id).await?;
             }
             Err(failure) => {
-                let _ = self.mark_recursive_page_failed(state, processing_page, failure).await?;
-                Ok(())
+                self.mark_recursive_page_failed(state, &processing_page, failure).await?;
             }
         }
+        Ok(())
     }
 
     pub async fn fail_recursive_discovery_job(
@@ -241,57 +213,12 @@ impl WebIngestService {
         run_id: Uuid,
         _failure_code: &str,
     ) -> Result<(), ApiError> {
-        let failure_code = WebRunFailureCode::WebDiscoveryFailed.as_str();
-        let row = load_web_ingest_run(state, run_id).await?;
-        if web_run_is_terminal(&row.run_state) {
-            return Ok(());
-        }
-        let completed_at = Some(Utc::now());
-        let failed_row = ingest_repository::update_web_ingest_run(
-            &state.persistence.postgres,
-            row.id,
-            &UpdateWebIngestRun {
-                run_state: WebRunState::Failed.as_str(),
-                completed_at,
-                failure_code: Some(failure_code),
-                cancel_requested_at: row.cancel_requested_at,
-            },
-        )
-        .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-        .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", row.id))?;
-
-        let _ = state
-            .application_services
-            .content
-            .update_mutation(
-                state,
-                UpdateMutationCommand {
-                    mutation_id: failed_row.mutation_id,
-                    mutation_state: "failed".to_string(),
-                    completed_at,
-                    failure_code: Some(failure_code.to_string()),
-                    conflict_code: None,
-                },
-            )
+        let run = self
+            .finish_run(state, run_id, Some(WebRunFailureCode::WebDiscoveryFailed.as_str()))
             .await?;
-
-        if let Some(async_operation_id) = failed_row.async_operation_id {
-            let _ = state
-                .application_services
-                .ops
-                .update_async_operation(
-                    state,
-                    UpdateAsyncOperationCommand {
-                        operation_id: async_operation_id,
-                        status: "failed".to_string(),
-                        completed_at,
-                        failure_code: Some(failure_code.to_string()),
-                    },
-                )
-                .await?;
+        if !web_run_is_terminal(&run.run_state) {
+            self.reconcile_terminal_materialized_pages(state, run_id).await?;
         }
-
         Ok(())
     }
 
@@ -314,23 +241,6 @@ impl WebIngestService {
     }
 }
 
-async fn load_web_ingest_run(state: &AppState, run_id: Uuid) -> Result<WebIngestRunRow, ApiError> {
-    ingest_repository::get_web_ingest_run_by_id(&state.persistence.postgres, run_id)
-        .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-        .ok_or_else(|| ApiError::resource_not_found("web_ingest_run", run_id))
-}
-
-async fn load_web_discovered_page(
-    state: &AppState,
-    candidate_id: Uuid,
-) -> Result<WebDiscoveredPageRow, ApiError> {
-    ingest_repository::get_web_discovered_page_by_id(&state.persistence.postgres, candidate_id)
-        .await
-        .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-        .ok_or_else(|| ApiError::resource_not_found("web_discovered_page", candidate_id))
-}
-
 async fn load_run_seed_candidate(
     state: &AppState,
     run: &WebIngestRunRow,
@@ -343,10 +253,6 @@ async fn load_run_seed_candidate(
     .await
     .map_err(|e| ApiError::internal_with_log(e, "internal"))?
     .ok_or_else(|| ApiError::resource_not_found("web_discovered_page", run.id))
-}
-
-fn web_run_is_terminal(run_state: &str) -> bool {
-    matches!(run_state, "completed" | "completed_partial" | "failed" | "canceled")
 }
 
 fn recursive_candidate_is_terminal(candidate_state: &str) -> bool {
@@ -369,10 +275,11 @@ async fn mark_candidate_processing(
     state: &AppState,
     candidate: &WebDiscoveredPageRow,
 ) -> Result<WebDiscoveredPageRow, ApiError> {
-    ingest_repository::update_web_discovered_page(
+    let updated = ingest_repository::transition_web_discovered_page(
         &state.persistence.postgres,
         candidate.id,
-        &crate::infra::repositories::ingest_repository::UpdateWebDiscoveredPage {
+        candidate.candidate_state.as_str(),
+        &ingest_repository::TransitionWebDiscoveredPage {
             final_url: candidate.final_url.as_deref(),
             preferred_url: candidate.preferred_url.as_deref(),
             host_classification: Some(candidate.host_classification.as_str()),
@@ -381,16 +288,16 @@ async fn mark_candidate_processing(
             classification_detail: candidate.classification_detail.as_deref(),
             content_type: candidate.content_type.as_deref(),
             http_status: candidate.http_status,
-            snapshot_storage_key: candidate.snapshot_storage_key.as_deref(),
             updated_at: Some(Utc::now()),
-            document_id: None,
-            result_revision_id: None,
-            mutation_item_id: None,
         },
     )
     .await
-    .map_err(|e| ApiError::internal_with_log(e, "internal"))?
-    .ok_or_else(|| ApiError::resource_not_found("web_discovered_page", candidate.id))
+    .map_err(|e| ApiError::internal_with_log(e, "internal"))?;
+    match updated {
+        Some(row) => Ok(row),
+        // A concurrent handler moved the page on; report its current state.
+        None => load_web_discovered_page(state, candidate.id).await,
+    }
 }
 
 fn log_recursive_run_refresh_failure(run_id: Uuid, error: &ApiError) {
@@ -399,10 +306,6 @@ fn log_recursive_run_refresh_failure(run_id: Uuid, error: &ApiError) {
 
 fn log_recursive_transition_failure(run_id: Uuid, error: &ApiError) {
     error!(%run_id, error = %error, "web ingest failed to transition recursive run into processing");
-}
-
-fn log_recursive_queue_failure(run_id: Uuid, error: &ApiError) {
-    error!(run_id = %run_id, error = %error, "web ingest failed to queue recursive page jobs");
 }
 
 #[cfg(test)]

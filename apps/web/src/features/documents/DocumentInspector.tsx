@@ -20,6 +20,7 @@ import {
   ActionGroup,
   Badge,
   Button,
+  ConfirmDialog,
   CopyButton,
   Drawer,
   IconButton,
@@ -52,6 +53,7 @@ type Props = {
   detailPending?: boolean
   document: InspectedDocument | null
   errorMessage: (error: unknown, fallback: string) => string
+  fallbackFocus: () => HTMLElement | null
   fetchSelectedDetail: (documentId: string) => Promise<void>
   lifecycle: DocumentLifecycleDetail | null
   loadFirstPage: () => Promise<void>
@@ -93,24 +95,33 @@ function DocumentInspectorSession(props: Props & { document: InspectedDocument }
 function InspectorPanel({
   children,
   closeButton,
+  modalOpen,
   onClose,
 }: Readonly<{
   children: ReactNode
   closeButton: RefObject<HTMLButtonElement | null>
+  modalOpen: boolean
   onClose: () => void
 }>) {
   const { t } = useTranslation()
   const [media] = useState(() => window.matchMedia('(width < 1280px)'))
   const [narrow, setNarrow] = useState(media.matches)
+  useLayoutEffect(() => {
+    // Keep focus in the panel before the outgoing drawer restores the row.
+    if (!narrow && document.activeElement === document.body) closeButton.current?.focus()
+  }, [narrow, closeButton])
   useEffect(() => {
+    // Mounting a drawer above a modal would take over its focus and Escape handler.
+    if (modalOpen) return
     const resize = () => setNarrow(media.matches)
+    resize()
     media.addEventListener('change', resize)
     return () => media.removeEventListener('change', resize)
-  }, [media])
+  }, [media, modalOpen])
   const title = t('documents.inspector')
   if (narrow) {
     return (
-      <Drawer open title={title} onOpenChange={(open) => !open && onClose()}>
+      <Drawer open title={title} onOpenChange={(open) => !open && !modalOpen && onClose()}>
         {children}
       </Drawer>
     )
@@ -122,7 +133,7 @@ function InspectorPanel({
       aria-modal="false"
       aria-label={title}
       onKeyDown={(event) => {
-        if (event.defaultPrevented || event.key !== 'Escape') return
+        if (modalOpen || event.defaultPrevented || event.key !== 'Escape') return
         if (!event.currentTarget.contains(event.target as Node)) return
         event.stopPropagation()
         onClose()
@@ -150,9 +161,9 @@ function DocumentInspectorContent(
   const [hintError, setHintError] = useState<string | null>(null)
   const [savingHint, setSavingHint] = useState(false)
   const restoreHintFocus = useRef(false)
-  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deleteKey, setDeleteKey] = useState<string | null>(null)
   const [replaceOpen, setReplaceOpen] = useState(false)
-  const [replaceFile, setReplaceFile] = useState<File | null>(null)
+  const [replacement, setReplacement] = useState<{ file: File; key: string } | null>(null)
   const replaceInput = useRef<HTMLInputElement>(null)
   const inspector = useDocumentInspectorController({
     activateListPollGrace: props.activateListPollGrace,
@@ -165,7 +176,17 @@ function DocumentInspectorContent(
     t,
   })
   const document = props.document
+  const { commandPending } = inspector
   const editableHint = props.canEdit ? document.hintBase : null
+  function closeReplacement() {
+    if (inspector.isCommandPending()) return
+    setReplaceOpen(false)
+    setReplacement(null)
+  }
+  async function replace() {
+    if (!replacement || commandPending) return
+    if (await inspector.replace(replacement.file, replacement.key)) closeReplacement()
+  }
   function closeHint() {
     restoreHintFocus.current = true
     setHintEdit(null)
@@ -208,7 +229,11 @@ function DocumentInspectorContent(
 
   return (
     <>
-      <InspectorPanel closeButton={closeButton} onClose={props.onClose}>
+      <InspectorPanel
+        closeButton={closeButton}
+        modalOpen={deleteKey !== null || replaceOpen || session !== null}
+        onClose={props.onClose}
+      >
         <div className="inspector">
           <div className="inspector-title">
             <div>
@@ -233,6 +258,7 @@ function DocumentInspectorContent(
               <Button
                 size="sm"
                 variant={document.status === 'failed' ? 'default' : 'outline'}
+                disabled={commandPending}
                 onClick={() => setReplaceOpen(true)}
               >
                 <Upload size={14} />
@@ -240,7 +266,11 @@ function DocumentInspectorContent(
               </Button>
             )}
             {props.canEdit && reprocessAvailable && (
-              <Button size="sm" onClick={() => void inspector.retry()}>
+              <Button
+                size="sm"
+                aria-disabled={commandPending}
+                onClick={commandPending ? undefined : inspector.retry}
+              >
                 <RefreshCw size={14} />
                 {reprocessLabel}
               </Button>
@@ -248,17 +278,30 @@ function DocumentInspectorContent(
             {replaceAvailable && (
               <Button
                 size="sm"
-                disabled={!editor.enabled || props.detailPending || savingHint}
+                disabled={!editor.enabled || props.detailPending || savingHint || commandPending}
                 onClick={() => void editor.openEditor()}
               >
                 <FilePenLine size={14} />
                 {document.editorSource ? t('common.edit') : t('documents.viewDocument')}
               </Button>
             )}
-            <Button size="sm" onClick={() => void inspector.download()}>
-              <Download size={14} />
-              {t('documents.downloadDocument')}
-            </Button>
+            <div>
+              <Button
+                size="sm"
+                aria-describedby={
+                  inspector.operationErrors?.['download:'] ? 'document-download-error' : undefined
+                }
+                onClick={() => void inspector.download()}
+              >
+                <Download size={14} />
+                {t('documents.downloadDocument')}
+              </Button>
+              {inspector.operationErrors?.['download:'] && (
+                <p id="document-download-error" className="pui-field__error" role="alert">
+                  {inspector.operationErrors['download:']}
+                </p>
+              )}
+            </div>
             {(graphReady || props.canDelete) && (
               <details className="inspector-more">
                 <IconButton
@@ -283,7 +326,12 @@ function DocumentInspectorContent(
                     </Button>
                   )}
                   {props.canDelete && (
-                    <Button size="sm" variant="destructive" onClick={() => setDeleteOpen(true)}>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      disabled={commandPending}
+                      onClick={() => setDeleteKey(crypto.randomUUID())}
+                    >
                       <Trash2 size={14} />
                       {t('documents.delete')}
                     </Button>
@@ -371,7 +419,7 @@ function DocumentInspectorContent(
                   <Button
                     size="sm"
                     variant="default"
-                    disabled={savingHint || !editableHint}
+                    disabled={savingHint || !editableHint || commandPending}
                     onClick={() => void saveHint()}
                   >
                     {t('common.save')}
@@ -422,69 +470,77 @@ function DocumentInspectorContent(
           </Tabs>
         </div>
       </InspectorPanel>
-      <Modal
-        open={deleteOpen}
-        onOpenChange={setDeleteOpen}
-        title={t('documents.deleteDoc')}
-        description={t('documents.confirmDelete', {
-          name: document.fileName ?? t('common.notAvailable'),
-        })}
-        footer={
-          <>
-            <Button onClick={() => setDeleteOpen(false)}>{t('common.cancel')}</Button>
-            <Button variant="destructive" onClick={() => void inspector.remove()}>
-              {t('documents.delete')}
-            </Button>
-          </>
-        }
-      >
-        <p>
-          {t('documents.confirmDelete', { name: document.fileName ?? t('common.notAvailable') })}
-        </p>
-      </Modal>
+      {deleteKey && (
+        <ConfirmDialog
+          label={t('documents.deleteDoc')}
+          action={t('documents.delete')}
+          description={t('documents.confirmDelete', {
+            name: document.fileName ?? t('common.notAvailable'),
+          })}
+          pending={commandPending}
+          error={inspector.operationErrors?.remove || undefined}
+          fallbackFocus={props.fallbackFocus}
+          onClose={() => {
+            if (!inspector.isCommandPending()) setDeleteKey(null)
+          }}
+          onConfirm={() => void inspector.remove(deleteKey)}
+        />
+      )}
       <Modal
         open={replaceOpen}
-        onOpenChange={(open) => {
-          setReplaceOpen(open)
-          if (!open) setReplaceFile(null)
-        }}
+        onOpenChange={closeReplacement}
+        dismissible={!commandPending}
         title={t('documents.replaceFileTitle')}
         description={t('documents.replaceFileDesc', {
           name: document.fileName ?? t('common.notAvailable'),
         })}
         footer={
           <>
-            <Button onClick={() => setReplaceOpen(false)}>{t('common.cancel')}</Button>
+            <Button disabled={commandPending} onClick={closeReplacement}>
+              {t('common.cancel')}
+            </Button>
             <Button
               variant="default"
-              disabled={!replaceFile}
-              onClick={() => {
-                if (replaceFile)
-                  void inspector
-                    .replace(replaceFile)
-                    .then((saved) => saved && setReplaceOpen(false))
-              }}
+              disabled={!replacement}
+              aria-describedby={
+                inspector.operationErrors?.replace ? 'document-replace-error' : undefined
+              }
+              aria-disabled={commandPending}
+              aria-busy={commandPending}
+              onClick={() => void replace()}
             >
               {t('documents.replace')}
             </Button>
           </>
         }
       >
+        {inspector.operationErrors?.replace && (
+          <p id="document-replace-error" className="pui-field__error" role="alert">
+            {inspector.operationErrors.replace}
+          </p>
+        )}
         <button
           type="button"
           className="replace-dropzone"
+          disabled={commandPending}
           onClick={() => replaceInput.current?.click()}
         >
           <Upload size={24} />
-          <strong>{replaceFile?.name ?? t('documents.selectFile')}</strong>
-          <span>{replaceFile ? formatBytes(replaceFile.size) : t('documents.selectFileHint')}</span>
+          <strong>{replacement?.file.name ?? t('documents.selectFile')}</strong>
+          <span>
+            {replacement ? formatBytes(replacement.file.size) : t('documents.selectFileHint')}
+          </span>
         </button>
         <input
           ref={replaceInput}
           className="visually-hidden"
           type="file"
+          disabled={commandPending}
           accept={DOCUMENT_FILE_INPUT_ACCEPT}
-          onChange={(event) => setReplaceFile(event.target.files?.[0] ?? null)}
+          onChange={(event) => {
+            const file = event.target.files?.[0]
+            if (file) setReplacement({ file, key: crypto.randomUUID() })
+          }}
         />
       </Modal>
       {session && (

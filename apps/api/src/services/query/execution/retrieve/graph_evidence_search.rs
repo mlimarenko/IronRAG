@@ -13,9 +13,16 @@ use super::{
     rank_graph_evidence_context_rows, repositories, score_graph_evidence_context_candidates,
 };
 
+use crate::domains::query::RuntimeQueryMode;
+
+use super::super::graph_retrieval::PreparedGraphQueryRelevance;
+
+const GRAPH_EVIDENCE_TEXT_SEARCH_TIMEOUT_MS: u64 = 1_500;
+
 /// Runtime graph bundle a graph-evidence search and its chunk hydration rank:
 /// the matched entities/relationships, the compiled query signal they were
-/// matched from and the graph/target-profile indexes they resolve against.
+/// matched from, the graph/target-profile indexes and the relevance hits
+/// already prepared for this request.
 #[derive(Clone, Copy)]
 pub(crate) struct GraphEvidenceScope<'a> {
     pub(crate) state: &'a AppState,
@@ -27,6 +34,20 @@ pub(crate) struct GraphEvidenceScope<'a> {
     pub(crate) query_ir: Option<&'a QueryIR>,
     pub(crate) target_entity_profiles: &'a [GraphTargetEntityProfile],
     pub(crate) graph_index: &'a QueryGraphIndex,
+    pub(crate) prepared_relevance: &'a PreparedGraphQueryRelevance,
+    pub(crate) promote_graph_evidence: bool,
+}
+
+pub(super) fn should_run_graph_evidence_text_search(
+    promote_graph_evidence: bool,
+    planned_mode: RuntimeQueryMode,
+    has_target_evidence: bool,
+    has_db_text_queries: bool,
+) -> bool {
+    has_db_text_queries
+        && (promote_graph_evidence
+            || !has_target_evidence
+            || matches!(planned_mode, RuntimeQueryMode::Local | RuntimeQueryMode::Global))
 }
 
 pub(super) async fn load_ranked_graph_evidence_rows_for_query(
@@ -44,6 +65,8 @@ pub(super) async fn load_ranked_graph_evidence_rows_for_query(
         query_ir,
         target_entity_profiles,
         graph_index,
+        prepared_relevance,
+        promote_graph_evidence,
     } = scope;
     let started = std::time::Instant::now();
     let targets = graph_evidence_targets_for_query(
@@ -53,6 +76,7 @@ pub(super) async fn load_ranked_graph_evidence_rows_for_query(
         query_ir,
         target_entity_profiles,
         graph_index,
+        prepared_relevance,
     );
     let target_build_elapsed_ms = started.elapsed().as_millis();
     let query_build_started = std::time::Instant::now();
@@ -103,25 +127,51 @@ pub(super) async fn load_ranked_graph_evidence_rows_for_query(
     );
 
     let text_started = std::time::Instant::now();
-    let text_evidence = repositories::search_runtime_graph_evidence_by_text(
-        &state.persistence.postgres,
-        library_id,
-        &db_text_queries,
-        &text_search_document_ids,
-        graph_evidence_context_fetch_cap() as i64,
-    )
-    .await
-    .map_err(super::super::graph_retrieval_error::graph_evidence_read_error)
-    .context("failed to search graph evidence context by evidence text")?;
+    let run_text_search = should_run_graph_evidence_text_search(
+        promote_graph_evidence,
+        plan.planned_mode,
+        !target_evidence.is_empty(),
+        !db_text_queries.is_empty(),
+    );
+    let text_evidence = if run_text_search {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(GRAPH_EVIDENCE_TEXT_SEARCH_TIMEOUT_MS),
+            repositories::search_runtime_graph_evidence_by_text(
+                &state.persistence.postgres,
+                library_id,
+                &db_text_queries,
+                &text_search_document_ids,
+                graph_evidence_context_fetch_cap() as i64,
+            ),
+        )
+        .await
+        {
+            Ok(result) => result
+                .map_err(super::super::graph_retrieval_error::graph_evidence_read_error)
+                .context("failed to search graph evidence context by evidence text")?,
+            Err(_elapsed) => {
+                tracing::warn!(
+                    stage = "retrieval.graph_evidence_text_timeout",
+                    %library_id,
+                    timeout_ms = GRAPH_EVIDENCE_TEXT_SEARCH_TIMEOUT_MS,
+                    "skipping slow auxiliary graph evidence text search; continuing with target graph evidence"
+                );
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let text_search_elapsed_ms = text_started.elapsed().as_millis();
     let text_filter_started = std::time::Instant::now();
-    let text_evidence = if targeted_document_ids.is_empty() {
+    let text_evidence = if targeted_document_ids.is_empty() || text_evidence.is_empty() {
         text_evidence
     } else {
         filter_graph_evidence_rows_for_target_documents(state, text_evidence, targeted_document_ids)
             .await?
     };
     let text_filter_elapsed_ms = text_filter_started.elapsed().as_millis();
+    let executed_text_query_count = if run_text_search { db_text_queries.len() } else { 0 };
 
     let rank_started = std::time::Instant::now();
     let rows = rank_graph_evidence_context_rows(GraphEvidenceContextRequest {
@@ -138,7 +188,7 @@ pub(super) async fn load_ranked_graph_evidence_rows_for_query(
         stage = "retrieval.graph_evidence_breakdown",
         graph_target_count = targets.len(),
         text_query_count = text_queries.len(),
-        text_query_executed_count = db_text_queries.len(),
+        text_query_executed_count = executed_text_query_count,
         text_evidence_count = text_evidence.len(),
         target_evidence_count = target_evidence.len(),
         ranked_evidence_count = rows.len(),
@@ -162,7 +212,7 @@ pub(super) async fn load_ranked_graph_evidence_rows_for_query(
         target_source_document_ids,
         graph_target_count: targets.len(),
         text_query_count: text_queries.len(),
-        text_query_executed_count: db_text_queries.len(),
+        text_query_executed_count: executed_text_query_count,
         text_evidence_count: text_evidence.len(),
         target_evidence_count: target_evidence.len(),
     })
@@ -336,4 +386,39 @@ pub(crate) fn graph_evidence_chunk_hits_from_rows(
         hits.push((chunk_id, score));
     }
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_run_graph_evidence_text_search;
+    use crate::domains::query::RuntimeQueryMode;
+
+    #[test]
+    fn skips_auxiliary_text_search_on_hybrid_or_mix_when_target_evidence_exists_and_not_promoted() {
+        assert!(!should_run_graph_evidence_text_search(false, RuntimeQueryMode::Mix, true, true));
+        assert!(!should_run_graph_evidence_text_search(
+            false,
+            RuntimeQueryMode::Hybrid,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn runs_auxiliary_text_search_when_promoted_missing_targets_or_graph_mode() {
+        assert!(should_run_graph_evidence_text_search(true, RuntimeQueryMode::Mix, true, true));
+        assert!(should_run_graph_evidence_text_search(false, RuntimeQueryMode::Mix, false, true));
+        assert!(should_run_graph_evidence_text_search(false, RuntimeQueryMode::Local, true, true));
+        assert!(should_run_graph_evidence_text_search(false, RuntimeQueryMode::Global, true, true));
+    }
+
+    #[test]
+    fn skips_auxiliary_text_search_when_db_text_queries_are_empty() {
+        assert!(!should_run_graph_evidence_text_search(
+            true,
+            RuntimeQueryMode::Local,
+            false,
+            false
+        ));
+    }
 }

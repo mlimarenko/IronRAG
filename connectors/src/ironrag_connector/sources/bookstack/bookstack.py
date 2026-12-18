@@ -38,7 +38,7 @@ from ironrag_connector.download_policy import (
     Origin,
     fetch_within_origin,
 )
-from ironrag_connector.http_retry import RequestThrottle, retry_delay
+from ironrag_connector.http_retry import RequestThrottle
 from ironrag_connector.observability import get_logger
 
 from .config import BookStackSettings, ExportFormat
@@ -206,8 +206,6 @@ class BookStackClient:
     ) -> httpx.Response:
         attempt = 0
         while True:
-            # Rate-limit gate: the throttle spaces request starts; the exchange
-            # itself runs outside the lock, so concurrent callers overlap.
             async with self._throttle:
                 response = await self._client.request(
                     method,
@@ -219,33 +217,26 @@ class BookStackClient:
                     ),
                 )
 
-            retryable = (
-                response.status_code in RETRYABLE_STATUS
-                and attempt < self._settings.bookstack_retry_max
+            if response.status_code not in RETRYABLE_STATUS:
+                return response
+            delay = self._throttle.retry_after_response(
+                response,
+                attempt,
+                retry_max=self._settings.bookstack_retry_max,
+                backoff_seconds=self._settings.bookstack_retry_backoff_seconds,
+                max_sleep_seconds=self._settings.bookstack_retry_max_sleep_seconds,
             )
-            if retryable:
-                delay = self._retry_delay(response.headers, attempt)
-                if response.status_code == 429:
-                    self._throttle.penalize(delay)
-                log.warning(
-                    "bookstack.retry",
-                    status=response.status_code,
-                    attempt=attempt,
-                    delay_seconds=delay,
-                    path=path,
-                )
-                await asyncio.sleep(delay)
-                attempt += 1
-                continue
-            return response
-
-    def _retry_delay(self, headers: httpx.Headers, attempt: int) -> float:
-        return retry_delay(
-            headers,
-            attempt,
-            backoff_seconds=self._settings.bookstack_retry_backoff_seconds,
-            max_sleep_seconds=self._settings.bookstack_retry_max_sleep_seconds,
-        )
+            if delay is None:
+                return response
+            log.warning(
+                "bookstack.retry",
+                status=response.status_code,
+                attempt=attempt,
+                delay_seconds=delay,
+                path=path,
+            )
+            await asyncio.sleep(delay)
+            attempt += 1
 
     async def get_page_metadata(self, page_id: int) -> dict[str, Any]:
         self._require_api_mode()

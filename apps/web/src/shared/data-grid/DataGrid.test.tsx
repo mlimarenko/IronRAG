@@ -1,6 +1,8 @@
-import { render, screen, within } from '@testing-library/react'
+import { useState } from 'react'
+import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_TABLE_COLUMN_PREFERENCES, type TableColumnPreferences } from '@/components/ui'
 import i18n from '@/shared/i18n'
 import { chooseOption } from '@/shared/test/chooseOption'
 import { DataGrid } from './DataGrid'
@@ -467,7 +469,7 @@ describe('DataGrid', () => {
     view.rerender(grid(true, false))
     const previous = screen.getByRole('button', { name: 'Previous' })
     const size = screen.getByRole('combobox', { name: 'Rows per page' })
-    previous.focus()
+    act(() => previous.focus())
     view.rerender(grid(false, true))
     expect(previous).toHaveFocus()
     expect(size).toBeVisible()
@@ -496,7 +498,7 @@ describe('DataGrid', () => {
         focusedControl === 'next'
           ? screen.getByRole('button', { name: 'Next' })
           : screen.getByRole('combobox', { name: 'Rows per page' })
-      control.focus()
+      act(() => control.focus())
       view.rerender(<DataGrid {...props} pending />)
       expect(control).toHaveFocus()
       expect(control).toHaveAttribute('aria-disabled', 'true')
@@ -970,5 +972,143 @@ describe('DataGrid rendering and dispatch', () => {
     await user.keyboard('{Escape}')
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(trigger).toHaveFocus()
+  })
+})
+
+function ColumnGrid({
+  initial = DEFAULT_TABLE_COLUMN_PREFERENCES,
+  onChange,
+}: {
+  initial?: TableColumnPreferences
+  onChange?: (next: TableColumnPreferences) => void
+}) {
+  const grid = useDataGridState({ pageSize: 1 })
+  const [preferences, setPreferences] = useState(initial)
+  return (
+    <DataGrid
+      {...base}
+      state={grid.state}
+      onStateChange={grid.setState}
+      pageSizeOptions={[1, 25, 50]}
+      columnPreferences={preferences}
+      onColumnPreferencesChange={(next) => {
+        setPreferences(next)
+        onChange?.(next)
+      }}
+    />
+  )
+}
+
+describe('DataGrid column settings', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('en')
+  })
+
+  it('hides and shows columns while keeping the first column available', async () => {
+    const onChange = vi.fn()
+    render(<ColumnGrid onChange={onChange} />)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Columns' }))
+    const dialog = screen.getByRole('dialog', { name: 'Columns' })
+    const name = within(dialog).getByRole('checkbox', { name: 'Show Name column' })
+    expect(name).toBeChecked()
+    expect(name).toBeDisabled()
+
+    const amount = within(dialog).getByRole('checkbox', { name: 'Show Amount column' })
+    expect(amount).toBeChecked()
+    await user.click(amount)
+    expect(screen.queryByRole('columnheader', { name: /Amount/ })).toBeNull()
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ hidden: ['amount'] }))
+    expect(within(dialog).getByRole('checkbox', { name: 'Show Amount column' })).not.toBeChecked()
+
+    await user.click(within(dialog).getByRole('checkbox', { name: 'Show Amount column' }))
+    expect(screen.getByRole('columnheader', { name: /Amount/ })).toBeVisible()
+  })
+
+  it('resizes, reorders and pins columns in both the header and the rows', async () => {
+    render(<ColumnGrid />)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Columns' }))
+    const dialog = screen.getByRole('dialog', { name: 'Columns' })
+    const widthInput = within(dialog).getByRole('spinbutton', {
+      name: 'Width of Amount column',
+    })
+    await user.clear(widthInput)
+    await user.type(widthInput, '240')
+    const table = screen.getByRole('table')
+    const widths = [...table.querySelectorAll('col')].map((col) => col.getAttribute('style'))
+    expect(widths).toEqual(['width: 160px;', 'width: 240px;'])
+
+    await user.click(within(dialog).getByRole('button', { name: 'Move Amount column earlier' }))
+    const headerCells = within(table).getAllByRole('columnheader')
+    expect(headerCells[0]).toHaveAccessibleName(/Amount/)
+    expect(headerCells[1]).toHaveAccessibleName(/Name/)
+    const firstRow = within(table).getAllByRole('row')[1]!
+    const cells = within(firstRow).getAllByRole('cell')
+    expect(cells[0]).toHaveTextContent('10')
+    expect(cells[1]).toHaveTextContent('Beta')
+
+    await user.click(within(dialog).getByRole('button', { name: 'Pin Amount column' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Pin Name column' }))
+    const pinnedHeaders = within(table).getAllByRole('columnheader')
+    expect(pinnedHeaders[0]).toHaveAttribute('data-pinned')
+    expect(pinnedHeaders[1]).toHaveAttribute('data-pinned')
+    expect(pinnedHeaders[0]).toHaveStyle('--pui-pin-offset: 0px')
+    expect(pinnedHeaders[1]).toHaveStyle('--pui-pin-offset: 240px')
+    const pinnedCells = within(firstRow).getAllByRole('cell')
+    expect(pinnedCells[0]).toHaveAttribute('data-pinned')
+    expect(pinnedCells[1]).toHaveAttribute('data-pinned')
+    expect(within(dialog).getByRole('button', { name: 'Unpin Amount column' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+
+    await user.click(within(dialog).getByRole('button', { name: 'Unpin Amount column' }))
+    const [name, amount] = within(table).getAllByRole('columnheader')
+    expect(name).toHaveAccessibleName(/Name/)
+    expect(name).toHaveStyle('--pui-pin-offset: 0px')
+    expect(amount).toHaveAccessibleName(/Amount/)
+    expect(amount).not.toHaveAttribute('data-pinned')
+  })
+
+  it('keeps search, paging, sorting and reset working with changed columns', async () => {
+    const onChange = vi.fn()
+    render(
+      <ColumnGrid
+        initial={{
+          hidden: ['amount'],
+          order: ['amount', 'name'],
+          widths: { name: 200 },
+          pinned: ['name'],
+        }}
+        onChange={onChange}
+      />,
+    )
+    const user = userEvent.setup()
+    expect(screen.queryByRole('columnheader', { name: /Amount/ })).toBeNull()
+    expect(header(/Name/)).toHaveAttribute('data-pinned')
+
+    const search = screen.getByRole('searchbox')
+    await user.type(search, 'Gamma')
+    expect(screen.getByRole('table')).toHaveTextContent('Gamma')
+    expect(screen.getByRole('table')).not.toHaveTextContent('Beta')
+    await user.clear(search)
+
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    expect(within(screen.getByRole('table')).getByText('Alpha')).toBeVisible()
+    await user.click(sortControl('Name'))
+    expect(header(/Name/)).toHaveAttribute('aria-sort', 'ascending')
+    expect(within(screen.getByRole('table')).getByText('Alpha')).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Columns' }))
+    const dialog = screen.getByRole('dialog', { name: 'Columns' })
+    await user.click(within(dialog).getByRole('button', { name: 'Reset columns' }))
+    expect(onChange).toHaveBeenLastCalledWith({
+      hidden: [],
+      order: ['name', 'amount'],
+      widths: {},
+      pinned: [],
+    })
+    expect(screen.getByRole('columnheader', { name: /Amount/ })).toBeVisible()
   })
 })

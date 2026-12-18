@@ -79,20 +79,19 @@ async fn authoritative_content_lifecycle_preserves_logical_document_identity_and
             )
             .await
             .context("failed to append revision")?;
+        let mut replacement = revision_command(
+            document.id,
+            "replace",
+            "sha256:lifecycle-replace",
+            "Replacement Revision",
+            Some("file:///replacement.txt"),
+        );
+        replacement.document_hint = Some("Replacement instructions".into());
         let replaced_revision = fixture
             .state
             .application_services
             .content
-            .replace_revision(
-                &fixture.state,
-                revision_command(
-                    document.id,
-                    "replace",
-                    "sha256:lifecycle-replace",
-                    "Replacement Revision",
-                    Some("file:///replacement.txt"),
-                ),
-            )
+            .replace_revision(&fixture.state, replacement)
             .await
             .context("failed to replace revision")?;
 
@@ -112,6 +111,10 @@ async fn authoritative_content_lifecycle_preserves_logical_document_identity_and
             .await
             .context("failed to list authoritative revisions")?;
         assert_eq!(revisions.len(), 3);
+        assert_eq!(revisions[0].document_hint.as_deref(), Some("Replacement instructions"));
+        assert_eq!(revisions[0].parent_revision_id, Some(appended_revision.id));
+        assert_eq!(revisions[1].parent_revision_id, Some(first_revision.id));
+        assert_eq!(revisions[0].language_code.as_deref(), Some("en"));
         assert_eq!(
             revisions.iter().map(|revision| revision.id).collect::<Vec<_>>(),
             vec![replaced_revision.id, appended_revision.id, first_revision.id]

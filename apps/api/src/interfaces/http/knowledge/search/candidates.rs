@@ -216,23 +216,34 @@ pub(super) fn focused_search_hit_text(
         .iter()
         .filter_map(|term| {
             let term = term.trim().to_lowercase();
-            if term.chars().count() < 2 {
+            let length = term.chars().count();
+            if length < 2 {
                 return None;
             }
-            lowered
-                .find(term.as_str())
-                .map(|byte_index| (document_search_focus_term_score(&term), byte_index))
+            let hit = crate::services::query::execution::preferred_keyword_match(&lowered, &term)?;
+            let rank = (
+                crate::services::query::execution::lowercase_match_fits(
+                    trimmed, &hit.span, length, max_chars,
+                ),
+                document_search_focus_term_score(&term),
+                hit.exact,
+                std::cmp::Reverse(hit.span.start),
+            );
+            Some((rank, hit.span))
         })
-        .max_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)));
+        .max_by_key(|(rank, _)| *rank);
 
-    let Some((_, match_byte_index)) = best_match else {
+    let Some((_, span)) = best_match else {
         return crate::services::query::execution::focused_excerpt_for(
             trimmed,
             focus_terms,
             max_chars,
         );
     };
-    centered_char_window(trimmed, match_byte_index, max_chars)
+    let range = crate::services::query::execution::lowercase_match_window(trimmed, span, max_chars);
+    let prefix = if range.start > 0 { "... " } else { "" };
+    let suffix = if range.end < trimmed.len() { " ..." } else { "" };
+    format!("{prefix}{}{suffix}", trimmed[range].trim())
 }
 
 pub(super) fn document_search_focus_term_score(term: &str) -> usize {
@@ -246,28 +257,6 @@ pub(super) fn document_search_focus_term_score(term: &str) -> usize {
         + usize::from(has_uppercase_shape) * 500
         + token_count.saturating_sub(1) * 100
         + term.chars().count().min(80)
-}
-
-pub(super) fn centered_char_window(
-    text: &str,
-    center_byte_index: usize,
-    max_chars: usize,
-) -> String {
-    let char_positions = text.char_indices().map(|(index, _)| index).collect::<Vec<_>>();
-    if char_positions.len() <= max_chars {
-        return text.to_string();
-    }
-    let center_char_index = char_positions
-        .binary_search(&center_byte_index)
-        .unwrap_or_else(|index| index.saturating_sub(1));
-    let half_window = max_chars / 2;
-    let start_char = center_char_index.saturating_sub(half_window);
-    let end_char = (start_char + max_chars).min(char_positions.len());
-    let start_byte = char_positions[start_char];
-    let end_byte = char_positions.get(end_char).copied().unwrap_or(text.len());
-    let prefix = if start_char > 0 { "... " } else { "" };
-    let suffix = if end_char < char_positions.len() { " ..." } else { "" };
-    format!("{prefix}{}{suffix}", text[start_byte..end_byte].trim())
 }
 
 pub(super) fn resolved_chunk_hit(

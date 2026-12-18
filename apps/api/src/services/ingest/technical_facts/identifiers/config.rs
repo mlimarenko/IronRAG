@@ -5,48 +5,35 @@ use super::super::{
 /// Extracts config keys via structural parsing (JSON, YAML, TOML).
 pub(crate) fn extract_config_key_candidates(
     block: &StructuredBlockData,
-    line: &str,
+    block_text: &str,
 ) -> Vec<FactCandidate> {
-    if !matches!(
-        block.block_kind,
-        StructuredBlockKind::CodeBlock | StructuredBlockKind::MetadataBlock
-    ) {
+    if block_text.is_empty()
+        || !matches!(
+            block.block_kind,
+            StructuredBlockKind::CodeBlock | StructuredBlockKind::MetadataBlock
+        )
+    {
         return Vec::new();
     }
 
-    match block.code_language.as_deref() {
-        Some("json" | "jsonc") => {
-            extract_parsed_keys(block, line, parse_json_keys(&block.text), "parsed_json_key")
-        }
-        Some("yaml" | "yml") => {
-            extract_parsed_keys(block, line, parse_yaml_keys(&block.text), "parsed_yaml_key")
-        }
-        Some("toml") => {
-            extract_parsed_keys(block, line, parse_toml_keys(&block.text), "parsed_toml_key")
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn extract_parsed_keys(
-    block: &StructuredBlockData,
-    line: &str,
-    parsed_keys: Option<Vec<String>>,
-    suffix: &str,
-) -> Vec<FactCandidate> {
-    let Some(keys) = parsed_keys else {
-        return Vec::new();
+    let (keys, suffix) = match block.code_language.as_deref() {
+        Some("json" | "jsonc") => (parse_json_keys(&block.text), "parsed_json_key"),
+        Some("yaml" | "yml") => (parse_yaml_keys(&block.text), "parsed_yaml_key"),
+        Some("toml") => (parse_toml_keys(&block.text), "parsed_toml_key"),
+        _ => return Vec::new(),
     };
-    let trimmed = line.trim();
+    let Some(mut keys) = keys else { return Vec::new() };
+    keys.sort_unstable();
+    keys.dedup();
     keys.into_iter()
-        .filter(|k| trimmed.contains(k.as_str()) && is_config_key_name(k))
+        .filter(|key| is_config_key_name(key) && block_text.contains(key.as_str()))
         .filter_map(|key| {
             build_candidate(
                 block,
                 TechnicalFactKind::ConfigurationKey,
                 &key,
                 Vec::new(),
-                line,
+                block_text,
                 suffix,
             )
         })

@@ -116,9 +116,7 @@ impl Fixture {
         })
     }
 
-    /// Inserts a `content_revision` + `content_chunk` pair scoped to the
-    /// fixture's document/library, returning the chunk id. Only the
-    /// semantic-cache-key lookup test needs the chunk join target.
+    /// Inserts a revision and a chunk in the fixture's document.
     async fn create_chunk(&self, text_checksum: &str) -> Result<Uuid> {
         self.create_chunk_in_revision(text_checksum, 1, 128).await
     }
@@ -430,32 +428,43 @@ async fn list_by_document_scopes_to_the_document_and_extraction_version() -> Res
 #[ignore = "requires local postgres service"]
 async fn list_by_library_scopes_to_the_library_and_extraction_version() -> Result<()> {
     let fixture = Fixture::create().await?;
-    let mut input = fixture.new_record_input(Uuid::now_v7(), "ready");
-    input.extraction_version = "v1".to_string();
-    input.raw_output_json = serde_json::json!({"lifecycle": {"revision_id": Uuid::now_v7()},
+    let chunk_id = fixture.create_chunk("current").await?;
+    let revision_id =
+        sqlx::query_scalar::<_, Uuid>("select revision_id from content_chunk where id=$1")
+            .bind(chunk_id)
+            .fetch_one(&fixture.pool)
+            .await?;
+    let mut input = fixture.new_record_input(chunk_id, "ready");
+    input.raw_output_json = serde_json::json!({"lifecycle": {"revision_id": revision_id},
         "recovery_summary": "malformed", "provider_payload": "must not be fetched"});
     let first =
         runtime_graph_repository::create_runtime_graph_extraction_record(&fixture.pool, &input)
             .await?;
     // Server-side seed: tied timestamps, reverse insertion, multiple FETCHes.
     let expected = sqlx::query_scalar::<_, Uuid>(
-        "insert into runtime_graph_extraction
+        "with chunks as (
+             insert into content_chunk (
+                 revision_id, chunk_index, start_offset, end_offset, token_count,
+                 normalized_text, text_checksum
+             ) select $2, i, 0, 32, 6, 'fixture', 'sum-' || i from generate_series(1,70) i
+             returning id as chunk, chunk_index as i
+         )
+         insert into runtime_graph_extraction
          (id, runtime_execution_id, library_id, document_id, chunk_id, provider_kind,
           model_name, extraction_version, prompt_hash, status, raw_output_json,
           normalized_output_json, glean_pass_count, created_at)
          select md5(i::text)::uuid, runtime_execution_id, library_id, document_id,
-           md5(('chunk' || i)::text)::uuid, provider_kind, model_name, extraction_version,
+           chunk, provider_kind, model_name, extraction_version,
            prompt_hash, status, raw_output_json, normalized_output_json, glean_pass_count, created_at
-         from runtime_graph_extraction cross join generate_series(1,70) i
+         from runtime_graph_extraction cross join chunks
          where id=$1 order by i desc returning id")
-        .bind(first.id).fetch_all(&fixture.pool).await?;
+        .bind(first.id).bind(revision_id).fetch_all(&fixture.pool).await?;
     let mut expected = expected.into_iter().chain([first.id]).collect::<Vec<_>>();
     expected.sort_unstable();
     // Timestamp priority must win even when UUID order points the other way.
     for (id, seconds) in [(Uuid::from_u128(u128::MAX), -3600), (Uuid::nil(), 3600)] {
         let mut timed = input.clone();
         timed.id = id;
-        timed.chunk_id = Uuid::now_v7();
         runtime_graph_repository::create_runtime_graph_extraction_record(&fixture.pool, &timed)
             .await?;
         sqlx::query(
@@ -475,6 +484,12 @@ async fn list_by_library_scopes_to_the_library_and_extraction_version() -> Resul
     stale.id = Uuid::now_v7();
     stale.extraction_version = "stale".to_string();
     runtime_graph_repository::create_runtime_graph_extraction_record(&fixture.pool, &stale).await?;
+    let other_chunk = fixture.create_chunk_in_revision("other", 2, 128).await?;
+    for (chunk, status) in [(other_chunk, "ready"), (chunk_id, "failed")] {
+        let excluded = fixture.new_record_input(chunk, status);
+        runtime_graph_repository::create_runtime_graph_extraction_record(&fixture.pool, &excluded)
+            .await?;
+    }
     let consumer = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect(&fixture.database.database_url)
@@ -485,6 +500,7 @@ async fn list_by_library_scopes_to_the_library_and_extraction_version() -> Resul
         &mut connection,
         fixture.library_id,
         "v1",
+        &[revision_id],
     )
     .await?;
     let first_batch = cursor.next_batch(&mut connection).await?;
@@ -520,11 +536,16 @@ async fn list_by_library_scopes_to_the_library_and_extraction_version() -> Resul
     assert_eq!(actual, expected);
     assert!(cursor.next_batch(&mut connection).await?.is_empty());
     cursor.close(&mut connection).await?;
-    for (library_id, version) in [(fixture.library_id, "missing"), (Uuid::now_v7(), "v1")] {
+    for (library_id, version, revisions) in [
+        (fixture.library_id, "missing", vec![revision_id]),
+        (Uuid::now_v7(), "v1", vec![revision_id]),
+        (fixture.library_id, "v1", vec![]),
+    ] {
         let mut empty = runtime_graph_repository::RuntimeGraphRebuildExtractionCursor::open(
             &mut connection,
             library_id,
             version,
+            &revisions,
         )
         .await?;
         assert!(empty.next_batch(&mut connection).await?.is_empty());

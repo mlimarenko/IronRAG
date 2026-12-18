@@ -444,27 +444,3 @@ pub(super) fn tool_result_preview_with_limit(
         .join("\n");
     (!joined.is_empty()).then(|| joined.chars().take(limit).collect())
 }
-
-pub(super) fn extract_child_query_execution_ids(tool_name: &str, value: &Value) -> Vec<Uuid> {
-    if tool_name != GROUNDED_ANSWER_TOOL_NAME {
-        return Vec::new();
-    }
-    value
-        .get("executionId")
-        .and_then(Value::as_str)
-        .and_then(|raw| Uuid::parse_str(raw).ok())
-        .into_iter()
-        .collect()
-}
-
-pub(super) fn extract_child_runtime_execution_ids(tool_name: &str, value: &Value) -> Vec<Uuid> {
-    if tool_name != GROUNDED_ANSWER_TOOL_NAME {
-        return Vec::new();
-    }
-    value
-        .get("runtimeExecutionId")
-        .and_then(Value::as_str)
-        .and_then(|raw| Uuid::parse_str(raw).ok())
-        .into_iter()
-        .collect()
-}

@@ -8,6 +8,7 @@ from pytest_httpx import HTTPXMock
 
 from ironrag_connector.config import BaseConnectorSettings
 from ironrag_connector.ironrag import IronRagError
+from ironrag_connector.pidfile import PidfileBusyError
 from ironrag_connector.seed import _seed_async
 from ironrag_connector.state import StateStore
 
@@ -92,6 +93,20 @@ def _mock_library(
         url=f"http://ironrag.example.com/v1/content/libraries/{LIB}/documents?limit=200",
         json={"items": documents, "nextCursor": next_cursor},
     )
+
+
+@pytest.mark.asyncio
+async def test_seed_refuses_a_live_writer_before_catalog_access(
+    tmp_path: Path, httpx_mock: HTTPXMock
+) -> None:
+    settings = _settings(tmp_path)
+    owner = StateStore.open_writer(settings, SeedAdapter.name)
+    try:
+        with pytest.raises(PidfileBusyError):
+            await _seed_async(settings, SeedAdapter())  # type: ignore[arg-type]
+        assert not httpx_mock.get_requests()
+    finally:
+        owner.close()
 
 
 @pytest.mark.asyncio

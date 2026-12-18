@@ -93,6 +93,7 @@ pub(super) struct McpAgentLoopState {
         crate::services::query::execution::semantic_verification::EvidenceBudget,
     pub(super) evidence_selection_bounded: bool,
     pub(super) child_query_execution_ids: Vec<Uuid>,
+    pub(super) child_clarifications: Vec<AgentChildClarification>,
     pub(super) stopped_reason: AgentStopReason,
     pub(super) no_progress_iterations: usize,
     pub(super) no_progress_force_final: bool,
@@ -156,6 +157,7 @@ impl McpAgentLoopState {
                 ),
             evidence_selection_bounded: input.prior_evidence_manifest.selection_bounded,
             child_query_execution_ids: Vec::new(),
+            child_clarifications: Vec::new(),
             stopped_reason: AgentStopReason::IterationCap,
             no_progress_iterations: 0,
             no_progress_force_final: false,
@@ -182,6 +184,7 @@ impl McpAgentLoopState {
                 crate::services::query::execution::semantic_verification::EvidenceBudget::new(),
             evidence_selection_bounded: false,
             child_query_execution_ids: Vec::new(),
+            child_clarifications: Vec::new(),
             stopped_reason: AgentStopReason::IterationCap,
             no_progress_iterations: 0,
             no_progress_force_final: false,
@@ -196,6 +199,7 @@ impl McpAgentLoopState {
         answer: String,
         stopped_reason: AgentStopReason,
     ) -> AgentTurnResult {
+        join_document_continuations(&mut self.assistant_grounding.document_references);
         AgentTurnResult {
             answer,
             usage_json: std::mem::replace(&mut self.usage_json, serde_json::json!({})),
@@ -206,6 +210,7 @@ impl McpAgentLoopState {
                 .evidence_selection_bounded
                 .then(|| self.evidence_budget.measurement()),
             child_query_execution_ids: std::mem::take(&mut self.child_query_execution_ids),
+            child_clarifications: std::mem::take(&mut self.child_clarifications),
             debug_iterations: std::mem::take(&mut self.debug_iterations),
             agent_loop: Some(agent_loop_metadata(
                 context.iteration_cap,
@@ -311,9 +316,10 @@ pub(super) async fn run_mcp_agent_iteration(
         Ok(plan) => plan,
         Err(reason) => return Ok(AgentIterationControl::Stop(reason)),
     };
+    let final_step = plan.tools_for_iteration.is_empty();
     let iteration_response =
-        request_agent_iteration(context, state, iteration, &plan).await.map_err(Box::new)?;
-    if plan.tools_for_iteration.is_empty() {
+        request_agent_iteration(context, state, iteration, plan).await.map_err(Box::new)?;
+    if final_step {
         // The final-answer step advertises no tools. A response that carries
         // nothing but tool calls ignored that surface: fail closed with a typed
         // protocol error instead of dispatching unrequested tools or making a
@@ -372,29 +378,5 @@ pub(super) fn prepare_agent_iteration(
         deadline_budget,
         tools_for_iteration: tool_defs_for_agent_iteration(tool_defs, force_final_answer),
         request_messages: final_answer_request_messages(messages, force_final_answer),
-    })
-}
-
-pub(super) async fn request_agent_iteration(
-    context: &McpAgentLoopContext<'_>,
-    state: &mut McpAgentLoopState,
-    iteration: usize,
-    plan: &AgentIterationPlan,
-) -> Result<AgentIterationResponse, AgentTurnFailure> {
-    let (response, duration_ms) = request_agent_model_response(
-        context,
-        state,
-        iteration,
-        plan.deadline_budget,
-        AgentModelRequest {
-            messages: plan.request_messages.clone(),
-            tools: plan.tools_for_iteration.clone(),
-        },
-    )
-    .await?;
-    Ok(AgentIterationResponse {
-        response,
-        request_messages: plan.request_messages.clone(),
-        model_call_duration_ms: duration_ms,
     })
 }

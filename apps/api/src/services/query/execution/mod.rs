@@ -14,8 +14,6 @@ mod document_target;
 mod embed;
 pub(crate) use embed::operational_provider_failure;
 mod endpoint_answer;
-#[cfg(test)]
-mod endpoint_chunk_answer;
 mod fact_lookup;
 mod focused_document_answer;
 mod fusion;
@@ -87,23 +85,28 @@ pub(crate) use answer::{
 #[cfg(test)]
 pub(crate) use answer_pipeline::apply_enumeration_coverage_warning;
 pub(crate) use answer_pipeline::{
-    AnswerQueryRequest, PrepareAnswerQueryRequest, generate_answer_query, prepare_answer_query,
+    AnswerQueryRequest, ClarificationPromptKind, PrepareAnswerQueryRequest,
+    deterministic_clarification_question, enforce_applicable_preserved_spans,
+    finalize_typed_clarification_verification, generate_answer_query, prepare_answer_query,
+    render_typed_clarification_answer,
 };
 #[cfg(test)]
 pub(crate) use authoritative_answer_context::{
-    apply_runtime_chunk_overlays, merge_runtime_context_chunks,
+    apply_runtime_chunk_overlays, build_authoritative_answer_context, merge_runtime_context_chunks,
     selected_fact_ids_for_authoritative_evidence,
 };
 pub(crate) use authoritative_answer_context::{
-    build_authoritative_answer_context, focus_token_overlap_count,
-    load_authoritative_answer_evidence, load_direct_targeted_table_answer,
-    load_primary_answer_chunks, query_ir_document_focus_tokens,
+    document_focus_values, focus_token_overlap_count, load_authoritative_answer_evidence,
+    load_direct_targeted_table_answer, load_primary_answer_chunks, query_ir_document_focus_tokens,
+    query_ir_focus_document_id, retain_prepared_support,
 };
-pub(crate) use chunk_support::{focused_excerpt_for, map_chunk_hit};
+pub(crate) use chunk_support::{
+    focused_excerpt_for, lowercase_match_fits, lowercase_match_window, map_chunk_hit,
+};
 pub(crate) use consolidation::{focused_document_consolidation, prune_non_topical_document_tail};
 pub(crate) use context::{
-    apply_query_execution_library_summary, apply_query_execution_warning, assemble_answer_context,
-    load_query_execution_library_context, should_prioritize_retrieved_context_for_query,
+    apply_query_execution_warning, assemble_answer_context, load_query_execution_library_context,
+    should_prioritize_retrieved_context_for_query,
 };
 #[cfg(test)]
 pub(crate) use context::{
@@ -113,26 +116,21 @@ pub(crate) use context::{
 pub(crate) use document_target::document_focus_marker_hits;
 pub(crate) use document_target::{
     concise_document_subject_label, explicit_document_reference_literals,
-    explicit_target_document_ids_from_values, focused_answer_document_id,
-    normalized_document_target_candidates, question_requests_multi_document_scope,
-    resolve_scoped_target_document_ids,
-};
-#[cfg(test)]
-pub(crate) use endpoint_chunk_answer::{
-    build_multi_document_endpoint_answer_from_chunks, build_single_endpoint_answer_from_chunks,
+    explicit_literal_document_target_ids, explicit_target_document_ids_from_values,
+    focused_answer_document_id, normalized_document_target_candidates,
+    question_requests_multi_document_scope, resolve_scoped_target_document_ids,
 };
 #[cfg(test)]
 pub(crate) use focused_document_answer::build_focused_document_answer;
 pub(crate) use graph_retrieval::{
     GraphTargetEntityCoverageField, GraphTargetEntityCoverageFieldKind, GraphTargetEntityProfile,
     associative_edges_for_entities, graph_target_entity_coverage_score,
-    query_relevant_graph_evidence_target_hits,
 };
 use preflight::prepare_answer_preflight;
 #[cfg(test)]
 use preflight::{
     build_evidence_preflight_answer, build_preflight_answer_chunks,
-    build_preflight_authoritative_evidence, build_preflight_graph_evidence_context_lines,
+    build_preflight_authoritative_evidence,
 };
 #[cfg(test)]
 pub(crate) use rerank::apply_rerank_outcome;
@@ -161,10 +159,8 @@ pub(crate) use structured_query_pipeline::{
 #[cfg(test)]
 pub(crate) use table_retrieval::is_table_analytics_chunk;
 pub(crate) use table_retrieval::{
-    load_initial_table_rows_for_documents, load_table_rows_for_documents,
-    load_table_section_sibling_chunks, load_table_summary_chunks_for_documents,
-    merge_table_aggregation_chunks, query_ir_requests_table_section_siblings,
-    requested_initial_table_row_count,
+    load_table_section_sibling_chunks, merge_table_aggregation_chunks,
+    query_ir_requests_table_section_siblings, requested_initial_table_row_count,
 };
 #[cfg(test)]
 pub(crate) use table_row_answer::parse_table_row_chunk;
@@ -175,6 +171,7 @@ pub(crate) use table_summary_answer::{
     build_table_summary_grounded_answer, question_asks_table_aggregation,
     render_table_summary_chunk_section,
 };
+pub(crate) use technical_answer_identity::preferred_keyword_match;
 #[cfg(test)]
 use technical_literal_context::build_exact_technical_literals_section;
 #[cfg(test)]
@@ -208,10 +205,9 @@ pub(crate) use verification::{
 pub(crate) use verification::{
     attach_query_answer_outcome, enrich_query_assembly_diagnostics, enrich_query_candidate_summary,
 };
-pub(crate) use verification_policy::{
-    AnswerVisibilityKind, FinalizedAnswerVisibility, append_evidence_reproduction_warning,
-    finalize_answer_visibility,
-};
+#[cfg(test)]
+pub(crate) use verification_policy::{AnswerVisibilityKind, finalize_answer_visibility};
+pub(crate) use verification_policy::{FinalizedAnswerVisibility, finalize_selected_visibility};
 
 /// HyDE passage generation timeout. Increase for slow LLM providers.
 const HYDE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);

@@ -12,7 +12,7 @@
   margin: 0 0 4px;
   font-size: 1.5rem;
   letter-spacing: -0.025em;
-  line-height: 1.3333;
+  line-height: calc(32 / 24);
   font-weight: 600;
 }
 .page-header > div {
@@ -20,11 +20,17 @@
   max-width: 100%;
   overflow-wrap: anywhere;
 }
+.page-header p,
+.eyebrow,
+.panel-heading p {
+  color: var(--muted);
+  font-size: var(--ui-text-size);
+  line-height: var(--ui-text-leading);
+  overflow-wrap: anywhere;
+}
 .page-header p {
   margin: 0;
   max-width: 680px;
-  color: var(--muted);
-  font-size: 0.875rem;
 }
 .page-header__actions {
   align-items: center;
@@ -33,9 +39,7 @@
   margin-inline-start: auto;
 }
 .eyebrow {
-  color: var(--muted);
   letter-spacing: 0;
-  font-size: 0.75rem;
   font-weight: 500;
 }
 .panel {
@@ -51,16 +55,20 @@
   gap: 16px;
   border-bottom: 1px solid var(--border);
 }
+.panel-heading > div {
+  min-width: 0;
+  max-width: 100%;
+}
 .panel-heading h2,
 .panel-heading h3 {
   margin: 0;
-  font-size: 0.9375rem;
+  font-size: 1rem;
+  line-height: 1.5;
   letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
 }
 .panel-heading p {
-  margin: 3px 0 0;
-  color: var(--muted);
-  font-size: 0.75rem;
+  margin: 4px 0 0;
 }
 .panel-body {
   padding: 16px;
@@ -78,7 +86,8 @@
   gap: 8px 24px;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
-  font-size: 0.8125rem;
+  font-size: var(--ui-text-size);
+  line-height: var(--ui-text-leading);
 }
 .settings-row:last-child {
   border-bottom: 0;
@@ -195,6 +204,27 @@
     min-height: 44px;
     min-width: 44px;
   }
+}
+:root [data-sonner-toaster][data-sonner-theme] {
+  font-family: inherit;
+  --normal-bg: var(--surface);
+  --normal-text: var(--text);
+  --normal-border: var(--border-strong);
+  --success-bg: var(--ready-bg);
+  --success-text: var(--ready);
+  --success-border: var(--ready);
+  --info-bg: var(--processing-bg);
+  --info-text: var(--processing);
+  --info-border: var(--processing);
+  --warning-bg: inherit;
+  --warning-text: var(--warning);
+  --warning-border: var(--warning);
+  --error-bg: var(--failed-bg);
+  --error-text: var(--failed);
+  --error-border: var(--failed);
+}
+[data-sonner-toaster] [data-sonner-toast][data-styled='true'] {
+  font-size: 0.875rem;
 }
 .badge {
   display: inline-flex;

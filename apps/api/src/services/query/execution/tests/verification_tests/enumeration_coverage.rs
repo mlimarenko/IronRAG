@@ -61,6 +61,42 @@ fn one_item_enumeration_answer_is_demoted_when_evidence_holds_more_values() {
 }
 
 #[test]
+fn concept_examples_do_not_create_a_parameter_inventory_obligation() {
+    use crate::domains::query_ir::{LiteralKind, LiteralSpan, QueryTargetKind};
+
+    let mut evidence = enumeration_evidence(&["BUFFER_SIZE", "CACHE_SIZE"]);
+    for fact in &mut evidence.technical_facts {
+        fact.fact_kind = "parameter_name".into();
+    }
+    let mut ir = enumerate_query_ir();
+    let check = |ir: &QueryIR| {
+        let mut verification = verified_verification();
+        apply_enumeration_coverage_warning(
+            "Buffering (for example `BUFFER_SIZE`) and caching.",
+            ir,
+            &evidence,
+            &mut verification,
+        );
+        verification
+    };
+    ir.target_types = vec![QueryTargetKind::Concept];
+    assert!(check(&ir).warnings.is_empty());
+    ir.literal_constraints =
+        vec![LiteralSpan { kind: LiteralKind::Identifier, text: "BUFFER_SIZE".into() }];
+    assert_eq!(check(&ir).state, QueryVerificationState::PartiallySupported);
+    ir.literal_constraints.clear();
+    for targets in [
+        vec![],
+        vec![QueryTargetKind::Parameter],
+        vec![QueryTargetKind::ConfigKey],
+        vec![QueryTargetKind::Concept, QueryTargetKind::Parameter],
+    ] {
+        ir.target_types = targets;
+        assert_eq!(check(&ir).state, QueryVerificationState::PartiallySupported);
+    }
+}
+
+#[test]
 fn partial_enumeration_is_not_factual_ready_after_final_visibility() {
     use crate::domains::{
         query::QueryAnswerDisposition,

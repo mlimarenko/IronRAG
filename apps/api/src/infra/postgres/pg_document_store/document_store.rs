@@ -1,4 +1,5 @@
 use super::*;
+use ingest_repository::preparation::PreparationChange;
 
 mod chunks;
 mod documents;
@@ -526,34 +527,18 @@ impl DocumentStore for PgDocumentStore {
         self.list_tail_chunks_by_revision_impl(revision_id, limit).await
     }
 
-    async fn list_head_source_unit_blocks_by_revision(
+    async fn list_source_unit_blocks_by_revision(
         &self,
         revision_id: Uuid,
+        direction: SourceSliceDirection,
         limit: usize,
         temporal_start: Option<DateTime<Utc>>,
         temporal_end: Option<DateTime<Utc>>,
         release_marker_required: bool,
     ) -> anyhow::Result<Vec<KnowledgeStructuredBlockRow>> {
-        self.list_head_source_unit_blocks_by_revision_impl(
+        self.list_source_unit_blocks_by_revision_impl(
             revision_id,
-            limit,
-            temporal_start,
-            temporal_end,
-            release_marker_required,
-        )
-        .await
-    }
-
-    async fn list_tail_source_unit_blocks_by_revision(
-        &self,
-        revision_id: Uuid,
-        limit: usize,
-        temporal_start: Option<DateTime<Utc>>,
-        temporal_end: Option<DateTime<Utc>>,
-        release_marker_required: bool,
-    ) -> anyhow::Result<Vec<KnowledgeStructuredBlockRow>> {
-        self.list_tail_source_unit_blocks_by_revision_impl(
-            revision_id,
+            direction,
             limit,
             temporal_start,
             temporal_end,
@@ -570,7 +555,7 @@ impl DocumentStore for PgDocumentStore {
         &self,
         chunk_ids: &[Uuid],
     ) -> anyhow::Result<Vec<KnowledgeChunkRow>> {
-        self.list_chunks_by_ids_impl(chunk_ids).await
+        Self::list_prepared_chunks_by_ids(&self.pool, chunk_ids).await
     }
 
     async fn list_chunk_reference_metadata_by_ids(
@@ -734,20 +719,17 @@ impl DocumentStore for PgDocumentStore {
         authority: IngestRevisionWriteAuthority,
         rows: &[KnowledgeTechnicalFactRow],
     ) -> anyhow::Result<IngestAttemptMutationOutcome<Vec<KnowledgeTechnicalFactRow>>> {
-        let mut transaction =
-            self.pool.begin().await.context("failed to start fenced technical fact replacement")?;
-        if !lock_ingest_revision_write_authority(&mut transaction, authority).await? {
-            transaction
-                .commit()
-                .await
-                .context("failed to finish preserved stale technical fact replacement")?;
-            return Ok(IngestAttemptMutationOutcome::AuthorityLost);
+        while let Some((mut write, scope)) = begin_artifact_write(&self.pool, authority).await? {
+            let document_id = scope.document_id;
+            let inserted =
+                replace_technical_facts_in_transaction(&mut write.transaction, scope, rows).await?;
+            if let Some(outcome) =
+                write.publish(document_id, inserted, PreparationChange::BlocksOrFacts).await?
+            {
+                return Ok(outcome);
+            }
         }
-        let inserted =
-            replace_technical_facts_in_transaction(&mut transaction, authority.revision_id, rows)
-                .await?;
-        transaction.commit().await.context("failed to commit fenced technical fact replacement")?;
-        Ok(IngestAttemptMutationOutcome::Applied(inserted))
+        Ok(IngestAttemptMutationOutcome::AuthorityLost)
     }
 
     async fn list_technical_facts_by_revision(

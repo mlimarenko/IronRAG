@@ -311,7 +311,7 @@ mod tests {
     };
 
     fn api_token_auth_context() -> AuthTokenKind {
-        AuthTokenKind::Principal(PrincipalKind::ApiToken)
+        AuthTokenKind::Principal(PrincipalKind::ApiToken, 1)
     }
 
     fn library_grant_token(workspace_id: Uuid, library_id: Uuid, permission: &str) -> AuthContext {

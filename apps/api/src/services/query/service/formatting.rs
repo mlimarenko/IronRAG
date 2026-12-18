@@ -26,7 +26,6 @@ use crate::{
             explicit_document_reference_literals, normalized_document_target_candidates,
         },
     },
-    shared::extraction::table_summary::is_table_summary_text,
 };
 
 use super::{
@@ -69,23 +68,17 @@ pub(crate) fn build_prepared_segment_references(
         [literal] => Some(literal.as_str()),
         _ => None,
     };
-    let _ = query_text;
-    let table_aggregation = false;
-    let latest_revision_by_document = latest_block_revision_by_document(blocks);
-    let latest_revision_has_table_analytics =
-        latest_revision_has_table_analytics(blocks, &latest_revision_by_document);
-    let candidate_block_tokens = prepared_segment_candidate_block_tokens(
-        blocks,
-        block_rank_refs,
-        table_aggregation,
-        &latest_revision_by_document,
-        &latest_revision_has_table_analytics,
-    );
+    let candidate_block_tokens = blocks
+        .iter()
+        .filter(|block| block_rank_refs.contains_key(&block.block_id))
+        .map(|block| (block.block_id, prepared_segment_block_tokens(block)))
+        .collect();
     let query_token_frequencies =
         prepared_segment_query_token_frequencies(&query_focus_tokens, &candidate_block_tokens);
     let answer_token_frequencies =
         prepared_segment_query_token_frequencies(&answer_focus_tokens, &candidate_block_tokens);
     let mut revision_focus_scores = HashMap::<Uuid, usize>::new();
+    let mut candidates = Vec::with_capacity(candidate_block_tokens.len());
     for block in blocks {
         let Some(block_tokens) = candidate_block_tokens.get(&block.block_id) else {
             continue;
@@ -100,6 +93,7 @@ pub(crate) fn build_prepared_segment_references(
             block_tokens,
             &answer_token_frequencies,
         );
+        candidates.push((block, answer_score, focus_score));
         let combined_score = focus_score.max(answer_score);
         if combined_score == 0 {
             continue;
@@ -110,9 +104,9 @@ pub(crate) fn build_prepared_segment_references(
             .or_insert(combined_score);
     }
     let max_revision_focus_score = revision_focus_scores.values().copied().max().unwrap_or(0);
-    let mut items = blocks
-        .iter()
-        .filter_map(|block| {
+    let mut items = candidates
+        .into_iter()
+        .filter_map(|(block, answer_score, focus_score)| {
             let reference = block_rank_refs.get(&block.block_id)?;
             if max_revision_focus_score >= 2
                 && revision_focus_scores.get(&block.revision_id).copied().unwrap_or(0)
@@ -127,17 +121,6 @@ pub(crate) fn build_prepared_segment_references(
             }) {
                 return None;
             }
-            let block_tokens = candidate_block_tokens.get(&block.block_id)?;
-            let focus_score = prepared_segment_weighted_focus_score(
-                &query_focus_tokens,
-                block_tokens,
-                &query_token_frequencies,
-            );
-            let answer_score = prepared_segment_weighted_focus_score(
-                &answer_focus_tokens,
-                block_tokens,
-                &answer_token_frequencies,
-            );
             let reference = PreparedSegmentReference {
                 execution_id,
                 segment_id: block.block_id,
@@ -157,7 +140,7 @@ pub(crate) fn build_prepared_segment_references(
                 reference,
                 answer_score,
                 focus_score,
-                prepared_segment_kind_priority(block, table_aggregation),
+                prepared_segment_kind_priority(block),
                 block.ordinal,
             ))
         })
@@ -197,36 +180,6 @@ pub(crate) fn prepared_segment_focus_tokens(query_text: &str) -> BTreeSet<String
         .collect()
 }
 
-fn prepared_segment_candidate_block_tokens(
-    blocks: &[KnowledgeStructuredBlockRow],
-    block_rank_refs: &HashMap<Uuid, RankedBundleReference>,
-    table_aggregation: bool,
-    latest_revision_by_document: &HashMap<Uuid, Uuid>,
-    latest_revision_has_table_analytics: &BTreeSet<Uuid>,
-) -> HashMap<Uuid, BTreeSet<String>> {
-    blocks
-        .iter()
-        .filter_map(|block| {
-            if !block_rank_refs.contains_key(&block.block_id) {
-                return None;
-            }
-            if table_aggregation
-                && latest_revision_by_document.get(&block.document_id).copied()
-                    != Some(block.revision_id)
-            {
-                return None;
-            }
-            if table_aggregation
-                && latest_revision_has_table_analytics.contains(&block.document_id)
-                && !is_table_analytics_block(block)
-            {
-                return None;
-            }
-            Some((block.block_id, prepared_segment_block_tokens(block)))
-        })
-        .collect()
-}
-
 fn prepared_segment_block_tokens(block: &KnowledgeStructuredBlockRow) -> BTreeSet<String> {
     let mut focus_haystack = String::new();
     if !block.heading_trail.is_empty() {
@@ -240,12 +193,7 @@ fn prepared_segment_block_tokens(block: &KnowledgeStructuredBlockRow) -> BTreeSe
     if !block.text.is_empty() {
         focus_haystack.push_str(&block.text);
     }
-    let normalized_focus_haystack = normalize_graph_identity_component(&focus_haystack);
-    normalized_focus_haystack
-        .split('_')
-        .filter(|token| token.chars().count() >= PREPARED_SEGMENT_FOCUS_MIN_TOKEN_LEN)
-        .map(str::to_string)
-        .collect()
+    prepared_segment_focus_tokens(&focus_haystack)
 }
 
 fn prepared_segment_query_token_frequencies(
@@ -311,21 +259,7 @@ fn common_prefix_char_count(left: &str, right: &str) -> usize {
     left.chars().zip(right.chars()).take_while(|(left, right)| left == right).count()
 }
 
-fn prepared_segment_kind_priority(
-    block: &KnowledgeStructuredBlockRow,
-    table_aggregation: bool,
-) -> u8 {
-    if table_aggregation {
-        if block.block_kind == "metadata_block" && is_table_summary_text(&block.normalized_text) {
-            return 4;
-        }
-        return match block.block_kind.as_str() {
-            "table_row" => 3,
-            "table" => 2,
-            "heading" | "endpoint_block" => 1,
-            _ => 0,
-        };
-    }
+fn prepared_segment_kind_priority(block: &KnowledgeStructuredBlockRow) -> u8 {
     match block.block_kind.as_str() {
         "heading" | "endpoint_block" => 4,
         "paragraph" | "code_block" | "table_row" => 3,
@@ -333,42 +267,6 @@ fn prepared_segment_kind_priority(
         "quote_block" | "metadata_block" | "source_profile" | "source_unit" => 1,
         _ => 0,
     }
-}
-
-fn latest_block_revision_by_document(
-    blocks: &[KnowledgeStructuredBlockRow],
-) -> HashMap<Uuid, Uuid> {
-    let mut revisions = HashMap::<Uuid, Uuid>::new();
-    for block in blocks {
-        revisions
-            .entry(block.document_id)
-            .and_modify(|current| {
-                if block.revision_id > *current {
-                    *current = block.revision_id;
-                }
-            })
-            .or_insert(block.revision_id);
-    }
-    revisions
-}
-
-fn latest_revision_has_table_analytics(
-    blocks: &[KnowledgeStructuredBlockRow],
-    latest_revision_by_document: &HashMap<Uuid, Uuid>,
-) -> BTreeSet<Uuid> {
-    blocks
-        .iter()
-        .filter(|block| {
-            latest_revision_by_document.get(&block.document_id).copied() == Some(block.revision_id)
-        })
-        .filter(|block| is_table_analytics_block(block))
-        .map(|block| block.document_id)
-        .collect()
-}
-
-fn is_table_analytics_block(block: &KnowledgeStructuredBlockRow) -> bool {
-    block.block_kind == "table_row"
-        || (block.block_kind == "metadata_block" && is_table_summary_text(&block.normalized_text))
 }
 
 fn prepared_segment_matches_explicit_document_literal(
@@ -447,14 +345,15 @@ pub(crate) fn map_chunk_references(
             execution_id,
             chunk_id: reference.chunk_id,
             revision_id: None,
-            rank: reference.rank,
-            score: reference.score,
+            rank: Some(reference.rank),
+            score: Some(reference.score),
             // Filled in at display time from the chunk rows themselves; the
             // stored reference is only an id, a rank and a score.
             document_id: None,
             document_title: None,
             section_path: Vec::new(),
             excerpt: None,
+            source_access: None,
         })
         .collect()
 }

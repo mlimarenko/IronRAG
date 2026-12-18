@@ -1,5 +1,20 @@
 use super::*;
 
+#[tokio::test]
+async fn cancelled_ranking_yields_without_publishing_a_partial_result() {
+    let plan = build_query_plan("needle", None, Some(8), None);
+    let graph =
+        graph_index_with_nodes((0..256).map(|_| node("needle", "artifact", None)).collect());
+    let relevance = super::super::GraphQueryRelevance::new(&plan, None, &[], &graph);
+    {
+        let mut interrupted = Box::pin(relevance.get());
+        assert!(futures::poll!(&mut interrupted).is_pending());
+    }
+    let ranked = relevance.get().await;
+    assert_eq!(ranked.entity_hits(&graph, 256).len(), 256);
+    assert!(std::ptr::eq(ranked, relevance.get().await));
+}
+
 #[test]
 fn lexical_entity_hits_match_node_types_from_query_ir() {
     let plan = build_query_plan("list graph inventory", None, Some(8), None);
@@ -325,4 +340,47 @@ fn lexical_entity_hits_do_not_return_document_nodes() {
     let profiles = graph_target_entity_profiles(Some(&ir), &graph_index);
 
     assert!(lexical_entity_hits(&plan, Some(&ir), &profiles, &graph_index).is_empty());
+}
+
+#[test]
+fn prepared_relevance_applies_document_filter_before_sense_dominance_per_output() {
+    let ir = wildcard_inventory_ir("AS");
+    let mut document = node("AS", "document", None);
+    document.support_count = 10_000;
+    let mut dominant_artifact = node("AS", "artifact", None);
+    dominant_artifact.support_count = 100;
+    let mut noise_artifact = node("AS", "artifact", None);
+    noise_artifact.support_count = 2;
+    let graph_index = graph_index_with_nodes(vec![
+        document.clone(),
+        dominant_artifact.clone(),
+        noise_artifact.clone(),
+    ]);
+    let plan = build_query_plan("update AS", None, Some(8), None);
+    let profiles = graph_target_entity_profiles(Some(&ir), &graph_index);
+    let prepared = prepare_graph_query_relevance(&plan, Some(&ir), &profiles, &graph_index);
+
+    let entity_ids = prepared
+        .entity_hits(&graph_index, 8)
+        .into_iter()
+        .map(|hit| hit.node_id)
+        .collect::<Vec<_>>();
+    assert!(!entity_ids.contains(&document.id), "entity hits must exclude document nodes");
+    assert!(entity_ids.contains(&dominant_artifact.id));
+    assert!(
+        entity_ids.contains(&noise_artifact.id),
+        "entity dominance without documents must use the non-document max support"
+    );
+
+    let evidence_ids = prepared
+        .graph_evidence_target_hits(&graph_index, 8)
+        .into_iter()
+        .map(|hit| hit.node_id)
+        .collect::<Vec<_>>();
+    assert!(evidence_ids.contains(&document.id), "evidence targets must include document nodes");
+    assert!(evidence_ids.contains(&dominant_artifact.id));
+    assert!(
+        !evidence_ids.contains(&noise_artifact.id),
+        "evidence dominance with documents must use the full-set max support"
+    );
 }

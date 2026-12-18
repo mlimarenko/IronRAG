@@ -36,13 +36,13 @@ pub(super) async fn resolve_reused_revision_chunk_ids(
         ingest_attempt,
         cleanup_owned_vector_ids,
     } = input;
-    let _vector_guard = service.vector_plane_read_guard(state, library_id).await?;
+    let vector_guard = service.vector_plane_read_guard(state, library_id).await?;
     let dimension_state =
         library_vector_index_dimension_state_for_binding(state, library_id, binding).await?;
     let EmbeddingDimensionState::Known(expected_dimensions) = dimension_state else {
         return Ok((dimension_state, BTreeSet::new()));
     };
-    let coverage = load_current_revision_chunk_vector_ids(
+    let mut reused_chunk_ids = load_current_revision_chunk_vector_ids(
         state,
         revision_id,
         chunks,
@@ -50,21 +50,8 @@ pub(super) async fn resolve_reused_revision_chunk_ids(
         freshness_generation,
         expected_dimensions.get(),
     )
-    .await;
-    let mut reused_chunk_ids = match coverage {
-        Ok(coverage) => coverage.chunk_ids,
-        Err(error) => {
-            return fail_embed_chunks_after_cleanup(
-                state,
-                revision_id,
-                source_truth_version,
-                ingest_attempt,
-                cleanup_owned_vector_ids,
-                error,
-            )
-            .await;
-        }
-    };
+    .await?
+    .chunk_ids;
     if !reused_chunk_ids.is_empty() {
         tracing::info!(
             revision_id = %revision_id,
@@ -90,6 +77,8 @@ pub(super) async fn resolve_reused_revision_chunk_ids(
         cleanup_owned_vector_ids,
     })
     .await;
+    // Cleanup takes the write side of this same per-library lock.
+    drop(vector_guard);
     match parent_reuse {
         Ok(parent_reused_chunk_ids) => reused_chunk_ids.extend(parent_reused_chunk_ids),
         Err(error) => {

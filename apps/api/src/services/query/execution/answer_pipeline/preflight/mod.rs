@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::infra::knowledge_rows::KnowledgeDocumentRow;
 
+use super::super::chunk_support::row_matches_temporal_bounds;
 use super::super::semantic_verification::{
     EvidenceBudget, SelectedEvidenceMeasurement, bounded_evidence_notice, retain_bounded_chunks,
 };
@@ -18,9 +19,9 @@ use super::{
     AnswerVerificationStage, ApiError, AppState, CompileHistoryTurn, CompileQueryCommand,
     ExternalConversationTurn, HashSet, PreparedAnswerQueryResult, QueryCompilerService, QueryIR,
     RuntimeAnswerQueryResult, RuntimeMatchedChunk, SemanticRerankExecutionContext, Uuid,
-    apply_query_execution_library_summary, apply_query_execution_warning, assemble_answer_context,
-    load_query_execution_library_context, provider_free_fallback_query_ir,
-    query_requests_latest_versions, should_prioritize_retrieved_context_for_query,
+    apply_query_execution_warning, assemble_answer_context, load_query_execution_library_context,
+    provider_free_fallback_query_ir, query_requests_latest_versions,
+    should_prioritize_retrieved_context_for_query,
 };
 use anyhow::Context as _;
 
@@ -122,8 +123,7 @@ pub(super) async fn apply_bundle_temporal_filter(
     query_ir: &QueryIR,
     chunks: &mut Vec<RuntimeMatchedChunk>,
 ) -> anyhow::Result<()> {
-    let (temporal_start, temporal_end) = query_ir.resolved_temporal_bounds();
-    let (Some(temporal_start), Some(temporal_end)) = (temporal_start, temporal_end) else {
+    let Some((temporal_start, temporal_end)) = query_ir.resolved_event_window() else {
         return Ok(());
     };
     if chunks.is_empty() {
@@ -148,16 +148,6 @@ pub(super) async fn apply_bundle_temporal_filter(
         "applied temporal hard-filter to bundle (post source-context)"
     );
     Ok(())
-}
-
-pub(super) fn row_matches_temporal_bounds(
-    row: &crate::infra::knowledge_rows::KnowledgeChunkRow,
-    start: chrono::DateTime<chrono::Utc>,
-    end: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    row.occurred_at.is_some_and(|occurred_at| {
-        row.occurred_until.unwrap_or(occurred_at) >= start && occurred_at < end
-    })
 }
 
 /// The compile+plan stage output: the compiled IR, the (possibly replanned)
@@ -410,7 +400,7 @@ async fn finalize_retrieved_bundle(
     )
     .await;
     let consolidation_elapsed_ms = consolidation_started.elapsed().as_millis();
-    let plan_keywords =
+    let (plan_keywords, source_slice_count) =
         augment_and_prune_bundle(request, query_ir, &mut rerank_stage, &mut document_index).await?;
     // Temporal hard-filter on the bundle AFTER source-context augmentation.
     // The companion paths (focused-match, source profile, neighbor expansion,
@@ -431,11 +421,18 @@ async fn finalize_retrieved_bundle(
     // the semantic verifier; sources that do not fit are dropped here rather
     // than producing an answer the verifier can never check.
     let mut evidence_budget = EvidenceBudget::new();
+    let graph_anchors = super::super::authoritative_answer_context::graph_anchor_candidates(
+        question,
+        query_ir,
+        &rerank_stage.retrieval.bundle.chunks,
+        &rerank_stage.retrieval.graph_evidence_context_lines,
+    );
     let chunk_retention = retain_bounded_chunks(
         &mut rerank_stage.retrieval.bundle.chunks,
         &mut evidence_budget,
         query_ir,
         &document_index,
+        &graph_anchors,
     );
     let evidence_truncated = chunk_retention.is_truncated();
     if evidence_truncated || chunk_retention.duplicates > 0 {
@@ -450,6 +447,16 @@ async fn finalize_retrieved_bundle(
     }
     let mut candidate_trace = rerank_stage.retrieval.candidate_trace.clone();
     let trace_enabled = rerank_stage.retrieval.trace_enabled;
+    let chunks = &mut rerank_stage.retrieval.bundle.chunks;
+    let ordered = super::super::RuntimeChunkScoreKind::OrderedSourceSlice;
+    if source_slice_count > 0
+        && chunks.iter().filter(|c| c.score_kind == ordered).count() != source_slice_count
+    {
+        // A pruned slice is evidence, not the result of a head/tail read.
+        for chunk in chunks.iter_mut().filter(|c| c.score_kind == ordered) {
+            chunk.score_kind = super::super::RuntimeChunkScoreKind::SourceContext;
+        }
+    }
     let structured =
         super::super::finalize_structured_query(super::super::StructuredQueryAssemblyRequest {
             state,
@@ -484,14 +491,13 @@ async fn finalize_retrieved_bundle(
 }
 
 /// Augments the consolidated bundle with structured source context and hydrates
-/// the document index it introduced. Returns the plan keywords the assembly
-/// reports.
+/// the document index it introduced. Returns the keywords and ordered read size.
 async fn augment_and_prune_bundle(
     request: &PrepareAnswerQueryRequest<'_>,
     query_ir: &QueryIR,
     rerank_stage: &mut StructuredQueryRerankStage,
     document_index: &mut std::collections::HashMap<Uuid, KnowledgeDocumentRow>,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<(Vec<String>, usize)> {
     let state = request.state;
     let library_id = request.library_id;
     let question = request.question.as_str();
@@ -529,7 +535,7 @@ async fn augment_and_prune_bundle(
     hydrate_runtime_document_index(state, document_index, &rerank_stage.retrieval.bundle.chunks)
         .await?;
     log_structured_source_context(library_id, &source_context);
-    Ok(plan_keywords)
+    Ok((plan_keywords, source_context.source_slice_count))
 }
 
 /// Applies the temporal hard-filter and the topical prune to the augmented
@@ -567,6 +573,7 @@ async fn filter_and_prune_bundle(
         &mut rerank_stage.retrieval.bundle,
         question,
         Some(query_ir),
+        document_index,
         query_requests_latest_versions(query_ir),
     );
     log_topical_prune(library_id, &topical_prune);
@@ -581,7 +588,11 @@ async fn declaration_inventory_candidates(
     query_ir: &QueryIR,
     retrieved: &[RuntimeMatchedChunk],
 ) -> Vec<RuntimeMatchedChunk> {
-    if !super::super::context::query_requests_declaration_inventory(query_ir) {
+    // For dated queries assembly adds the filtered bundle. Reading the whole
+    // revision here would reintroduce declarations from other periods.
+    if !super::super::context::query_requests_declaration_inventory(query_ir)
+        || query_ir.resolved_event_window().is_some()
+    {
         return Vec::new();
     }
     load_declaration_inventory_document_chunks(state, query_ir, retrieved)
@@ -637,7 +648,6 @@ async fn assemble_prepared_answer_context(
         &mut structured.diagnostics,
         library_context.as_ref().and_then(|context| context.warning.as_ref()),
     );
-    apply_query_execution_library_summary(&mut structured.diagnostics, library_context.as_ref());
     let mut answer_context = library_context.as_ref().map_or_else(
         || structured.context_text.clone(),
         |context| {
@@ -707,16 +717,6 @@ async fn assemble_prepared_answer_context(
     Ok((answer_context, bounded_selection))
 }
 
-/// Runs the NL->IR compiler for the current question + conversation history.
-/// Provider failures are logged as operator-visible errors, then downgraded to
-/// a neutral provider-free IR so the `grounded_answer` tool can still
-/// retrieve and verify evidence instead of forcing parent agents onto weaker
-/// ad hoc search/read fallbacks.
-/// Load the dominant document's own chunk rows as inventory candidates.
-/// Bounded: a document beyond this many chunks contributes only its head,
-/// which still covers every top-level declaration a bounded inventory can
-/// show. Returns None when nothing dominates or the load fails, so the
-/// caller falls back to the retrieved bundle.
 const DECLARATION_INVENTORY_DOCUMENT_CHUNK_LIMIT: usize = 400;
 
 async fn load_declaration_inventory_document_chunks(

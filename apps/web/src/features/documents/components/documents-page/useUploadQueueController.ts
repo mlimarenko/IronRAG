@@ -12,6 +12,7 @@ import {
 } from '@/features/documents/model/uploadCandidates'
 
 import type { UploadQueueItem } from './documentsPageState'
+import { useDocumentCommands } from './useDocumentCommands'
 
 type UploadQueueControllerInput = {
   activeLibrary: Library | null
@@ -36,6 +37,7 @@ export function useUploadQueueController({
   openExistingDocument,
   t,
 }: UploadQueueControllerInput) {
+  const { pendingIds, submit } = useDocumentCommands({ activateListPollGrace, loadFirstPage, t })
   const [dragOver, setDragOver] = useState(false)
   const [uploadDialogHint, setUploadDialogHint] = useState('')
   const [pendingUploadSelection, setPendingUploadSelection] =
@@ -109,7 +111,7 @@ export function useUploadQueueController({
       const id = crypto.randomUUID()
       setUploadQueue((prev) => [...prev, { id, name: uploadName, state: 'uploading' }])
       try {
-        await documentsApi.replace(docId, file)
+        await documentsApi.replace(docId, file, id)
         activateListPollGrace()
         setUploadQueue((prev) =>
           prev.map((item) => (item.id === id ? { ...item, state: 'done' } : item)),
@@ -224,15 +226,19 @@ export function useUploadQueueController({
     async (mode: 'replace' | 'open' | 'skip') => {
       if (!duplicateConflict) return
       const { candidate, documentHint, existingDocId, remaining } = duplicateConflict
-      setDuplicateConflict(null)
       if (mode === 'replace') {
-        await doReplaceFile(existingDocId, candidate.file, candidate.name)
-      } else if (mode === 'open') {
-        openExistingDocument(existingDocId)
+        const submitted = await submit([existingDocId], async () => {
+          setDuplicateConflict(null)
+          await doReplaceFile(existingDocId, candidate.file, candidate.name)
+        })
+        if (!submitted) return
+      } else {
+        setDuplicateConflict(null)
+        if (mode === 'open') openExistingDocument(existingDocId)
       }
       await processUploadQueue(remaining, documentHint)
     },
-    [doReplaceFile, duplicateConflict, openExistingDocument, processUploadQueue],
+    [doReplaceFile, duplicateConflict, openExistingDocument, processUploadQueue, submit],
   )
 
   return {
@@ -240,6 +246,7 @@ export function useUploadQueueController({
     confirmUploadDialog,
     dragOver,
     duplicateConflict,
+    duplicatePending: !!duplicateConflict && pendingIds.has(duplicateConflict.existingDocId),
     fileInputRef,
     folderInputRef,
     handleFileSelect,

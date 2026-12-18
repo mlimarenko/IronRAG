@@ -1,25 +1,17 @@
 use super::test_prelude::*;
+use crate::services::query::execution::semantic_verification::admitted_source_from_chunk_row;
 
 #[test]
-fn chunk_own_source_text_excludes_containing_window() {
-    let core = "Автоматическая рассылка писем в изменение не входит.";
-    let neighbor = "Показ сообщения в том же чате заявку не создаёт.";
-    let mut row = answer_source_chunk(0, "paragraph", core, core);
-    row.window_text = Some(format!("{core} {neighbor}"));
-
-    let own = chunk_own_source_text(&row);
-
-    assert_eq!(own, core);
-    assert!(!own.contains(neighbor), "neighboring window text leaked into the chunk source: {own}");
-    assert_eq!(
-        chunk_answer_source_text(&row),
-        own,
-        "answer context and verifier must read the exact same chunk-own text"
-    );
+fn empty_chunk_cannot_cite_its_neighbors() {
+    for kind in ["paragraph", "source_unit", "table_row"] {
+        let mut row = answer_source_chunk(0, kind, " ", "");
+        row.window_text = Some("Neighboring window paragraph.".into());
+        assert!(chunk_answer_source_text(&row).is_empty(), "{kind}");
+    }
 }
 
 #[test]
-fn chunk_own_source_text_keeps_own_projection_for_specialized_kinds() {
+fn admitted_source_keeps_own_projection_for_specialized_kinds() {
     for (kind, content, normalized, expected) in [
         ("table_row", "| five |", "Requests | Limit: five", "Requests | Limit: five"),
         ("source_unit", "Recorded unit body.", "Recorded unit body.", "Recorded unit body."),
@@ -28,7 +20,7 @@ fn chunk_own_source_text_keeps_own_projection_for_specialized_kinds() {
         let mut row = answer_source_chunk(0, kind, content, normalized);
         row.window_text = Some("Neighboring window paragraph.".to_string());
 
-        assert_eq!(chunk_own_source_text(&row), expected, "kind={kind}");
+        assert_eq!(admitted_source_from_chunk_row(&row).text, expected, "kind={kind}");
     }
 }
 
@@ -43,6 +35,7 @@ fn chunk_answer_source_text_excludes_neighbor_window_text_when_chunk_has_own_con
     let source_text = chunk_answer_source_text(&row);
 
     assert_eq!(source_text, core);
+    assert_eq!(admitted_source_from_chunk_row(&row).text, source_text);
     assert!(!source_text.contains(condition), "Neighbor window text leaked: {source_text}");
 }
 
@@ -189,6 +182,15 @@ fn map_chunk_hit_preserves_window_conditions_identity_and_readable_revision() {
 
     row.revision_id = Uuid::now_v7();
     assert!(map_chunk_hit(row, 0.75, &document_index, &[]).is_none());
+}
+
+#[test]
+fn record_fields_are_not_reflowed_as_prose() {
+    let text = "[unit_ordinal=0] fields: jobs.worker.image=registry.example/team/worker:2.1";
+    for content in [text, ""] {
+        let row = answer_source_chunk(0, "source_unit", content, text);
+        assert_eq!(chunk_answer_source_text(&row), text);
+    }
 }
 
 #[test]

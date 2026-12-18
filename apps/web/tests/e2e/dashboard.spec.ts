@@ -618,7 +618,12 @@ test('dashboard semantic-index drilldown preserves its scope and selection on de
   await expect(page).toHaveURL(/\/documents\?status=vectorgap(?:&|$)/u)
   await expect(page.getByRole('heading', { name: 'Documents', exact: true })).toBeVisible()
   await expect(page.getByRole('note')).toContainText('Documents missing their semantic index')
-  await expect(page.getByRole('button', { name: 'Reprocess', exact: true })).toBeEnabled()
+  const row = page.getByRole('row').filter({ hasText: 'missing-semantic-index.md' })
+  const reprocess = row.getByRole('button', {
+    name: 'Reprocess · missing-semantic-index.md',
+    exact: true,
+  })
+  await expect(reprocess).toBeEnabled()
   await page.getByRole('button', { name: 'Select 1 to reprocess' }).click()
   await expect(page.locator('.bulk-bar')).toBeVisible()
   await page
@@ -626,7 +631,7 @@ test('dashboard semantic-index drilldown preserves its scope and selection on de
     .screenshot({ path: testInfo.outputPath('semantic-gap-desktop.png') })
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(page.getByRole('note')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Reprocess', exact: true })).toBeEnabled()
+  await expect(reprocess).toBeEnabled()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await page
     .locator('.documents-filter-notice')

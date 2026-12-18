@@ -542,7 +542,7 @@ async fn read_source(
             state,
             request_id,
             surface_kind: RuntimeSurfaceKind::Ui,
-            ui_query_parent: None,
+            ui: None,
             // UI turn path: no MCP session is bound to this dispatch.
             mcp: None,
         },

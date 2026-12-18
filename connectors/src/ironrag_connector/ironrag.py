@@ -1,68 +1,17 @@
-"""Async IronRAG content client — targets the redesigned `/v1` REST surface.
+"""Async IronRAG client for connector routing, content and operation status.
 
-Endpoints
-=========
+Resolve a document by its exact external key, never by a list search.
+An upload receipt confirms admission, not publication. Poll its operation
+and check the current revision before recording the source token.
 
-* ``GET /v1/catalog/workspaces`` and
-  ``GET /v1/catalog/workspaces/{id}/libraries`` — resolve canonical
-  ``workspace-slug/library-slug`` routing refs once per routing snapshot.
-  The two have **different response shapes**, and each has its own reader
-  here rather than one shape-sniffing helper: workspaces come back as a
-  bare JSON array, while libraries come back as a bounded
-  ``{items, totalCount, offset, limit}`` page with ``search``/``offset``/
-  ``limit`` query parameters. A library ref is therefore resolved by
-  walking that page to exhaustion, never by reading the first page.
-* ``GET /v1/content/libraries/{libraryId}/documents/by-external-key`` —
-  the exact-key point lookup: exactly one request for one active
-  document, ``404`` when neither that document nor the library exists.
-  The key travels as the ``externalKey`` query parameter, never in the
-  path. Backs :meth:`IronRagClient.find_document` and is the only way
-  this client resolves connector identity to a document.
-* ``GET /v1/content/libraries/{libraryId}/documents`` — the read-collection
-  interface: cursor pagination, ``search`` (a case-insensitive
-  substring/ILIKE filter on ``external_key`` only), ``includeDeleted``,
-  ``status``. It is a collection walk, never an exact-key lookup: it backs
-  :meth:`IronRagClient.list_documents` and
-  :meth:`IronRagClient.walk_all_documents`.
-* ``POST /v1/content/libraries/{libraryId}/documents`` — content-negotiated
-  create (``application/json`` for metadata/pointer documents,
-  ``multipart/form-data`` for byte uploads). Synchronous: 201 + Location.
-* ``POST /v1/content/documents/{id}/revisions`` — content-negotiated
-  revision (JSON ``{mode: "append"|"replace"}`` for text, multipart for a
-  file replace). Asynchronous: 202 + ``Location`` to the canonical
-  ``/v1/ops/operations/{operationId}``.
-* ``DELETE /v1/content/documents/{id}`` — asynchronous in effect (always
-  creates an ``ops_async_operation`` row to poll), but returns a plain
-  200 with the operation id in the JSON body rather than 202 + Location
-  like revisions. Handled uniformly through the same typed body field.
-* ``GET /v1/content/documents/{id}`` — single document detail.
-* ``GET /v1/ops/operations/{operationId}`` — the canonical poll target
-  for every asynchronous mutation. :meth:`IronRagClient.wait_for_operation`
-  is the one poll-to-terminal primitive every mutating call funnels
-  through.
-
-Errors
-======
-
-Every non-2xx response is RFC 9457 ``application/problem+json``:
-``{type, title, status, detail, code, requestId?, ...extensions}``, with
-extension members (e.g. ``existingDocumentId`` on a 409 duplicate-content
-conflict) flattened at the top level rather than nested. Error handling
-here is entirely typed field access — no regex or substring sniffing of
-error messages. A 400 admission rejection from
-:meth:`IronRagClient.create_document` or
-:meth:`IronRagClient.create_revision` carrying the explicit
-``failureDisposition=content_unsupported`` extension is the synchronous
-content rejection and maps to :class:`IronRagContentUnsupportedProblemError`;
-every other status, every other disposition, and the same field seen by a
-non-admission call (a read, delete or operation poll) stay a
-:class:`IronRagProblemError`.
+Only HTTP 400 on create or revision admission with the RFC 9457 extension
+``failureDisposition=content_unsupported`` permits skipping unsupported input.
+An operation can also report this disposition after admission.
 """
 
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -83,24 +32,14 @@ from pydantic import (
 )
 
 from .config import BaseConnectorSettings
-from .http_retry import RequestThrottle, retry_delay
+from .http_retry import RequestThrottle, backoff_delay
 from .observability import get_logger
 from .routing import ResolvedLibraryTarget, normalize_library_ref
-
-_IRONRAG_RETRYABLE_STATUS = frozenset({429})
 
 log = get_logger(__name__)
 
 DEFAULT_REWALK_CONCURRENCY = 4
-"""Conservative default fan-out for a post-upgrade full re-walk (S7.6).
-
-Bounds how many in-flight create/revision calls a caller issues while
-consuming :meth:`IronRagClient.walk_all_documents` or driving a sweep --
-this module never fetches list pages concurrently (cursor pagination is
-inherently sequential; page N+1 needs page N's cursor). Operators should
-confirm this default against each source system's documented rate limit
-before the first production re-walk (plan S7.6/S9 step 2).
-"""
+"""Suggested limit for concurrent writes while consuming a sequential walk."""
 
 CATALOG_LIBRARY_PAGE_LIMIT = 100
 """Page size requested when walking the catalog library collection.
@@ -186,6 +125,16 @@ class DocumentResource(BaseModel):
     visibility_intent_id: UUID | None = Field(default=None, alias="visibilityIntentId")
     readable_revision_id: UUID | None = Field(default=None, alias="readableRevisionId")
     admission: OperationHandle | None = Field(default=None, exclude=True)
+
+
+class InspectionRevision(BaseModel):
+    """Lineage from the revisions endpoint, not proof of public visibility."""
+
+    id: UUID
+    document_id: UUID
+    workspace_id: UUID
+    library_id: UUID
+    parent_revision_id: UUID | None
 
 
 class ReplacementIdentity(BaseModel):
@@ -534,6 +483,12 @@ class IronRagMutationTimeoutError(IronRagError):
     """An async operation did not reach a terminal state inside the poll budget."""
 
 
+def _check_poll_deadline(deadline: float | None) -> None:
+    # A transport or parser can finish synchronously before asyncio runs the timer.
+    if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+        raise IronRagMutationTimeoutError("operation poll deadline reached")
+
+
 class IronRagProblemError(IronRagError):
     """Base class for typed RFC 9457 problem+json errors.
 
@@ -822,9 +777,11 @@ def _extract_document_payload(payload: Mapping[str, Any]) -> Mapping[str, Any]:
     doc = detail.get("document")
     if not isinstance(doc, Mapping) or "head" not in detail:
         raise IronRagError("IronRAG returned a malformed document")
-    merged = {**detail, **doc}
-    merged.pop("document", None)
+    merged = dict(doc)
+    merged["fileName"] = detail.get("fileName")
     # Only the canonical head may supply currentness, including explicit null.
+    merged.pop("visibilityIntentId", None)
+    merged.pop("readableRevisionId", None)
     merged["visibility_intent_id"] = None
     merged["readable_revision_id"] = None
     if "document_state" in doc:
@@ -844,18 +801,7 @@ def _extract_document_payload(payload: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _operation_id_from_response(body: Mapping[str, Any]) -> UUID:
-    """Extract the operation id to poll from a mutation-admission body.
-
-    ``ContentMutationDetailResponse`` carries a top-level ``asyncOperationId``
-    on every mutation admission this client issues -- revisions (202
-    Accepted) and deletes alike. Deliberately does NOT key off the
-    ``Location`` header: create-revision sets it (202 + Location to
-    ``/v1/ops/operations/{operationId}``) but delete-document does not (its
-    handler returns a plain 200 with the operation id only in the body,
-    despite carrying the same async-admission semantics) -- reading the
-    typed body field uniformly covers both without the caller needing to
-    know which status/header combination a given mutation kind uses.
-    """
+    """Read ``asyncOperationId`` from the receipt, including deletes without ``Location``."""
     if not isinstance(body, Mapping):
         raise IronRagError("IronRAG returned a malformed mutation admission")
     raw = body.get("asyncOperationId")
@@ -951,34 +897,62 @@ class IronRagClient:
         """Cumulative count of HTTP 429 responses observed by this client."""
         return self._rate_limited_responses
 
-    async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
-        """Throttle requests and retry HTTP 429 responses."""
-        retry_max = self._settings.ironrag_retry_max
-        for attempt in range(retry_max + 1):
-            async with self._throttle:
-                response = await self._client.request(method, url, **kwargs)
-            if response.status_code == 429:
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        retry: bool = True,
+        poll_deadline: float | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Only retry failed connections and explicit rate limits, never a lost receipt."""
+        settings = self._settings
+        retry_max = settings.ironrag_retry_max if retry else 0
+        attempt = 0
+        delay: float | None
+        while True:
+            try:
+                async with self._throttle:
+                    _check_poll_deadline(poll_deadline)
+                    response = await self._client.request(
+                        method, url, follow_redirects=False, **kwargs
+                    )
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                if attempt >= retry_max:
+                    raise
+                delay = backoff_delay(
+                    attempt,
+                    backoff_seconds=settings.ironrag_retry_backoff_seconds,
+                    max_sleep_seconds=settings.ironrag_retry_max_sleep_seconds,
+                )
+                reason: dict[str, int | str] = {"error_type": type(exc).__name__}
+            else:
+                if response.is_redirect:
+                    raise IronRagError("unexpected redirect from IronRAG")
+                if response.status_code != 429:
+                    return response
                 self._rate_limited_responses += 1
-            if response.status_code not in _IRONRAG_RETRYABLE_STATUS or attempt >= retry_max:
-                return response
-            delay = retry_delay(
-                response.headers,
-                attempt,
-                backoff_seconds=self._settings.ironrag_retry_backoff_seconds,
-                max_sleep_seconds=self._settings.ironrag_retry_max_sleep_seconds,
-            )
-            if response.status_code == 429:
-                self._throttle.penalize(delay)
+                delay = self._throttle.retry_after_response(
+                    response,
+                    attempt,
+                    retry_max=retry_max,
+                    backoff_seconds=settings.ironrag_retry_backoff_seconds,
+                    max_sleep_seconds=settings.ironrag_retry_max_sleep_seconds,
+                )
+                if delay is None:
+                    return response
+                reason = {"status": response.status_code}
             log.warning(
                 "ironrag.retry",
                 method=method,
                 url=url,
-                status=response.status_code,
                 attempt=attempt,
                 delay_seconds=delay,
+                **reason,
             )
+            attempt += 1
             await asyncio.sleep(delay)
-        return response  # pragma: no cover - loop always returns on attempt >= retry_max
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -1287,13 +1261,9 @@ class IronRagClient:
         include_deleted: bool = False,
         limit: int = 200,
     ) -> AsyncIterator[DocumentResource]:
-        """Walk every page of the library's document collection.
+        """Follow ``nextCursor`` until the last page.
 
-        The read-collection interface (plan S7.1) -- cursor pagination to
-        ``nextCursor is None``, never a ``total``-driven offset fallback.
-        ``search`` is the server's case-insensitive substring filter, so a
-        walk is a collection read, not an exact-key lookup: use
-        :meth:`find_document` for one known connector identity.
+        ``search`` matches substrings. Use :meth:`find_document` for an exact key.
         """
         cursor: str | None = None
         seen_cursors: set[str] = set()
@@ -1329,16 +1299,9 @@ class IronRagClient:
         resume_from_checkpoint: bool = True,
         checkpoint_store: WalkCheckpointStore | None = None,
     ) -> AsyncIterator[DocumentResource]:
-        """Checkpointed full walk of every document in ``library_id``.
+        """Walk the library sequentially, saving the cursor after each page.
 
-        List pagination is inherently sequential (page N+1 needs page N's
-        cursor), so ``concurrency`` does not parallelize the walk itself --
-        it is the fan-out bound the caller should apply when it issues
-        create/revision calls in response to each yielded item (the same
-        semaphore pattern :class:`~ironrag_connector.sync.SyncManager`
-        already uses for a sweep). ``checkpoint_store`` persists the
-        in-flight cursor after every page so an interrupted or
-        rate-limited re-walk resumes instead of restarting (plan S7.6).
+        The caller enforces ``concurrency`` on writes, not page reads.
         """
         if concurrency < 1:
             raise ValueError("concurrency must be >= 1")
@@ -1377,6 +1340,25 @@ class IronRagClient:
         payload = response.json()
         return DocumentResource.model_validate(_extract_document_payload(payload))
 
+    async def get_inspection_revision(self, document_id: UUID) -> InspectionRevision | None:
+        response = await self._request("GET", f"/v1/content/documents/{document_id}/revisions")
+        if response.status_code == 404:
+            return None
+        if response.status_code >= 400:
+            _raise_for_problem(response)
+        try:
+            rows = response.json()
+            if response.status_code != 200 or not isinstance(rows, list) or len(rows) > 1:
+                raise ValueError("expected at most one inspection revision")
+            if not rows:
+                return None
+            revision = InspectionRevision.model_validate(rows[0])
+            if revision.document_id != document_id:
+                raise ValueError("revision belongs to another document")
+            return revision
+        except ValueError as exc:
+            raise IronRagError("IronRAG returned an invalid inspection revision") from exc
+
     async def create_document(
         self,
         library_id: UUID,
@@ -1390,20 +1372,10 @@ class IronRagClient:
         parent_external_key: str | None = None,
         enrichment_scope: str | None = None,
     ) -> DocumentResource:
-        """Create a document. Content-negotiated: passing ``file_bytes``
-        sends a multipart upload; omitting it sends a JSON metadata-only
-        create. One creation door, one HTTP path (plan S7.1/S7.2).
+        """Create a document with a multipart upload or JSON metadata.
 
-        No ``idempotency_key`` parameter: create dedup is the server's
-        exact ``externalKey`` uniqueness check plus the typed
-        :class:`IronRagDuplicateContentError` 409, not an idempotency key
-        (plan S7.1) -- content-hash idempotency keys apply to revisions and
-        deletes only.
-
-        Raises :class:`IronRagDuplicateContentError` on a 409 conflict. The
-        typed error exposes the server's ``existing_document_id`` only as
-        diagnostic evidence; callers must not adopt it as canonical ownership
-        without an exact external-key proof.
+        On HTTP 409, ``existing_document_id`` alone does not establish ownership.
+        Verify the exact external key before using the existing document.
         """
         await self.ensure_visibility_contract()
         log.info("ironrag.create_document.start", external_key=external_key)
@@ -1594,18 +1566,7 @@ class IronRagClient:
     async def delete_document(
         self, document_id: UUID | str, *, idempotency_key: str
     ) -> OperationHandle | None:
-        """Delete a document. Returns ``None`` when IronRAG already has no
-        such document (idempotent no-op); otherwise an
-        :class:`OperationHandle` to poll to terminal.
-
-        Deletes are asynchronous like revisions in effect (an
-        ``ops_async_operation`` row is always created and must be polled to
-        terminal), but NOT in HTTP shape: the handler returns a plain 200
-        with the operation id only in the JSON body, not 202 + Location like
-        create-revision. Both are handled uniformly via the typed body field
-        (see :func:`_operation_id_from_response`), so this difference is
-        invisible to callers of this method.
-        """
+        """Return ``None`` on 404. On HTTP 200, poll the returned operation before cleanup."""
         await self.ensure_visibility_contract()
         log.info("ironrag.delete_document.start", document_id=str(document_id))
         response = await self._request(
@@ -1629,27 +1590,12 @@ class IronRagClient:
     # -- async operations -----------------------------------------------------
 
     async def execute_ingest_queue_job(self, job_id: UUID | str) -> IngestJobExecution:
-        """Execute exactly one already-admitted, queued ingest job.
-
-        ``POST /v1/ops/ingest-queue/jobs/{jobId}/execute`` runs only the named
-        job under the mutation origin recorded at admission and answers with
-        that job's own record: its state, latest attempt and readiness.
-        Exactly one request is sent: it never dequeues, retries or
-        fans out, and a typed problem response propagates instead of a second
-        attempt.
-
-        The response is validated against the requested identity. See
-        :class:`IngestJobExecution`: a 200 is the server's report for this job,
-        not a client-side publication claim.
-
-        The request carries ``execute_ingest_job_timeout_seconds`` instead of
-        the ordinary ``request_timeout_seconds``: the server runs the whole
-        ingest pipeline inside this call, and a real Full ingest outlasts the
-        general budget.
-        """
+        """Run the named job once. HTTP 200 reports its state, not proof of publication."""
         resolved = _validated_job_id(job_id)
-        response = await self._client.post(
+        response = await self._request(
+            "POST",
             f"/v1/ops/ingest-queue/jobs/{resolved}/execute",
+            retry=False,
             timeout=self._settings.execute_ingest_job_timeout_seconds,
         )
         if response.status_code >= 400:
@@ -1662,8 +1608,12 @@ class IronRagClient:
             )
         return execution
 
-    async def get_operation(self, operation_id: UUID | str) -> OperationStatus:
-        response = await self._request("GET", f"/v1/ops/operations/{operation_id}")
+    async def get_operation(
+        self, operation_id: UUID | str, *, deadline: float | None = None
+    ) -> OperationStatus:
+        response = await self._request(
+            "GET", f"/v1/ops/operations/{operation_id}", poll_deadline=deadline
+        )
         if response.status_code >= 400:
             _raise_for_problem(response)
         try:
@@ -1678,42 +1628,36 @@ class IronRagClient:
         poll_interval: float | None = None,
         budget: float | None = None,
     ) -> OperationStatus:
-        """Poll ``GET /v1/ops/operations/{operationId}`` to a terminal state.
+        """Return a ready, superseded or canceled operation, or raise on failure.
 
-        The one poll-to-terminal primitive every mutating call funnels
-        through (plan S7.2/S7.3). Terminal states:
-
-        * ``ready`` -- returned normally.
-        * ``superseded`` / ``canceled`` -- returned normally; the caller
-          decides how to react (a later write won, or the operation was
-          explicitly canceled -- neither is a client-side failure).
-        * ``failed`` -- raises :class:`IronRagOperationFailedError`, or
-          :class:`IronRagContentUnsupportedError` when the operation carries
-          the server-proven ``content_unsupported`` disposition
-          (:func:`operation_failure_exception` is the one mapping).
-
-        Raises :class:`IronRagMutationTimeoutError` if no terminal state is
-        reached inside ``budget`` seconds.
+        The poll budget covers requests, retry delays and intervals between reads.
         """
         resolved_interval = (
             poll_interval if poll_interval is not None else self._default_poll_interval
         )
         resolved_budget = budget if budget is not None else self._default_poll_budget
-        deadline = time.monotonic() + resolved_budget
-        while True:
-            status = await self.get_operation(operation_id)
-            if status.id != UUID(str(operation_id)):
-                raise IronRagError("operation poll returned mismatched operation identity")
-            if status.status.is_terminal:
-                if status.status is OperationStatusValue.FAILED:
-                    raise operation_failure_exception(status)
-                return status
-            if time.monotonic() >= deadline:
-                raise IronRagMutationTimeoutError(
-                    f"operation {operation_id} did not reach a terminal state "
-                    f"within {resolved_budget:.1f}s"
-                )
-            await asyncio.sleep(resolved_interval)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + resolved_budget
+        timer = asyncio.timeout_at(deadline)
+        try:
+            async with timer:
+                while True:
+                    status = await self.get_operation(operation_id, deadline=deadline)
+                    _check_poll_deadline(deadline)
+                    if status.id != UUID(str(operation_id)):
+                        raise IronRagError("operation poll returned mismatched operation identity")
+                    if status.status.is_terminal:
+                        if status.status is OperationStatusValue.FAILED:
+                            raise operation_failure_exception(status)
+                        return status
+                    await asyncio.sleep(resolved_interval)
+        except (TimeoutError, httpx.RequestError, IronRagError) as exc:
+            if not timer.expired() and loop.time() < deadline:
+                raise
+            raise IronRagMutationTimeoutError(
+                f"operation {operation_id} did not reach a terminal state "
+                f"within {resolved_budget:g}s"
+            ) from exc
 
 
 def _index_catalog_rows(

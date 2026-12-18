@@ -12,9 +12,6 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 const EXCERPT_CONTEXT_BEFORE: usize = 80;
 const EXCERPT_CONTEXT_AFTER: usize = 200;
-const EXCERPT_EXACT_MATCH_SCORE_FLOOR: f64 = 0.9;
-const EXCERPT_TOKEN_MATCH_SCORE_FLOOR: f64 = 0.6;
-const EXCERPT_POSITION_BONUS: f64 = 0.1;
 
 #[derive(Debug, Clone, Copy)]
 struct NormalizedOffsetRun {
@@ -146,14 +143,51 @@ fn safe_trimmed_excerpt(text: &str, start: usize, end: usize) -> (&str, usize, u
     (trimmed, s, e)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchKind {
+    Head,
+    Token,
+    Phrase,
+}
+
+/// A real match beats a head preview. Within the same kind prefer a
+/// publishable excerpt over a read hint, then the earlier occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PreviewRank {
+    kind: MatchKind,
+    verbatim: bool,
+    position: std::cmp::Reverse<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreviewHit {
+    pub(crate) excerpt: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    kind: MatchKind,
+    /// Original UTF-8 byte range of the actual query match; absent for the
+    /// head fallback, which has no matched line.
+    pub(crate) match_span: Option<(usize, usize)>,
+}
+
+impl PreviewHit {
+    pub(crate) fn rank(&self, verbatim: bool) -> PreviewRank {
+        PreviewRank {
+            kind: self.kind,
+            verbatim,
+            position: std::cmp::Reverse(self.match_span.map_or(0, |(start, _)| start)),
+        }
+    }
+}
+
 fn excerpt_around_match(
     text: &str,
     match_start: usize,
     match_end: usize,
     context_before: usize,
     context_after: usize,
-    score: f64,
-) -> Option<(String, usize, usize, f64)> {
+    kind: MatchKind,
+) -> Option<PreviewHit> {
     let excerpt_start = match_start.saturating_sub(context_before);
     let excerpt_end = match_end.saturating_add(context_after).min(text.len());
     let (slice, excerpt_start, excerpt_end) =
@@ -161,18 +195,16 @@ fn excerpt_around_match(
     if slice.is_empty() {
         return None;
     }
-    Some((slice.to_string(), excerpt_start, excerpt_end, score))
+    Some(PreviewHit {
+        excerpt: slice.to_string(),
+        start: excerpt_start,
+        end: excerpt_end,
+        kind,
+        match_span: Some((match_start, match_end)),
+    })
 }
 
-/// Keeps every real match above the head-fallback score while still giving a
-/// small, bounded preference to matches nearer the start of the document.
-/// Dividing the entire score by a byte offset made a late exact match rank
-/// below the `0.1` fallback even though it was the stronger result.
-fn matched_excerpt_score(score_floor: f64, original_start: usize) -> f64 {
-    score_floor + EXCERPT_POSITION_BONUS / (1.0 + original_start as f64)
-}
-
-pub(crate) fn preview_hit(text: &str, query: &str) -> Option<(String, usize, usize, f64)> {
+pub(crate) fn preview_hit(text: &str, query: &str) -> Option<PreviewHit> {
     if text.trim().is_empty() {
         return None;
     }
@@ -186,8 +218,14 @@ pub(crate) fn preview_hit(text: &str, query: &str) -> Option<(String, usize, usi
     {
         let end = start.saturating_add(normalized_query.len());
         if let Some((original_start, original_end)) = normalized_text.original_range(start, end) {
-            let score = matched_excerpt_score(EXCERPT_EXACT_MATCH_SCORE_FLOOR, original_start);
-            return excerpt_around_match(text, original_start, original_end, 80, 160, score);
+            return excerpt_around_match(
+                text,
+                original_start,
+                original_end,
+                80,
+                160,
+                MatchKind::Phrase,
+            );
         }
     }
 
@@ -206,14 +244,13 @@ pub(crate) fn preview_hit(text: &str, query: &str) -> Option<(String, usize, usi
             else {
                 continue;
             };
-            let score = matched_excerpt_score(EXCERPT_TOKEN_MATCH_SCORE_FLOOR, original_start);
             return excerpt_around_match(
                 text,
                 original_start,
                 original_end,
                 EXCERPT_CONTEXT_BEFORE,
                 EXCERPT_CONTEXT_AFTER,
-                score,
+                MatchKind::Token,
             );
         }
     }
@@ -224,37 +261,42 @@ pub(crate) fn preview_hit(text: &str, query: &str) -> Option<(String, usize, usi
     if slice.is_empty() {
         return None;
     }
-    Some((slice.to_string(), start, end, 0.1))
+    Some(PreviewHit {
+        excerpt: slice.to_string(),
+        start,
+        end,
+        kind: MatchKind::Head,
+        match_span: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_for_search, preview_hit};
+    use super::{MatchKind, normalize_for_search, preview_hit};
 
     #[test]
     fn accent_insensitive_match_keeps_original_excerpt_boundaries() {
         let text = format!("{}Résumé details", "x".repeat(100));
+        let hit = preview_hit(&text, "resume").expect("preview");
 
-        let (excerpt, start, end, score) = preview_hit(&text, "resume").expect("preview");
-
-        assert!(excerpt.contains("Résumé"));
-        assert_eq!(start, 20);
-        assert_eq!(&text[start..end], excerpt);
-        assert!(score > 0.1);
+        assert!(hit.excerpt.contains("Résumé"));
+        assert_eq!(hit.start, 20);
+        assert_eq!(&text[hit.start..hit.end], hit.excerpt);
+        assert_eq!(hit.kind, MatchKind::Phrase);
+        assert!(hit.match_span.is_some_and(|(start, end)| end > start));
     }
 
     #[test]
     fn lowercase_expansion_before_match_does_not_shift_original_window() {
         let text = format!("{}search-anchor suffix", "İ".repeat(100));
+        let hit = preview_hit(&text, "SEARCH-ANCHOR").expect("preview");
 
-        let (excerpt, start, end, score) = preview_hit(&text, "SEARCH-ANCHOR").expect("preview");
-
-        assert!(excerpt.contains("search-anchor"));
-        assert_eq!(start, 120);
-        assert!(text.is_char_boundary(start));
-        assert!(text.is_char_boundary(end));
-        assert_eq!(&text[start..end], excerpt);
-        assert!(score > 0.1);
+        assert!(hit.excerpt.contains("search-anchor"));
+        assert_eq!(hit.start, 120);
+        assert!(text.is_char_boundary(hit.start));
+        assert!(text.is_char_boundary(hit.end));
+        assert_eq!(&text[hit.start..hit.end], hit.excerpt);
+        assert_eq!(hit.kind, MatchKind::Phrase);
     }
 
     #[test]
@@ -266,21 +308,22 @@ mod tests {
 
         assert_eq!(normalized.original_range(match_start, match_end), Some((100, 104)));
 
-        let (excerpt, start, end, score) = preview_hit(&text, "aim").expect("preview");
-        assert!(excerpt.contains("AİM"));
-        assert_eq!(&text[start..end], excerpt);
-        assert!(score > 0.1);
+        let hit = preview_hit(&text, "aim").expect("preview");
+        assert!(hit.excerpt.contains("AİM"));
+        assert_eq!(&text[hit.start..hit.end], hit.excerpt);
+        assert_eq!(hit.kind, MatchKind::Phrase);
+        assert_eq!(hit.match_span, Some((100, 104)));
     }
 
     #[test]
     fn head_fallback_never_returns_invalid_utf8_offsets() {
         let text = format!("  {} tail", "界".repeat(100));
+        let hit = preview_hit(&text, "absent").expect("preview");
 
-        let (excerpt, start, end, score) = preview_hit(&text, "absent").expect("preview");
-
-        assert!(text.is_char_boundary(start));
-        assert!(text.is_char_boundary(end));
-        assert_eq!(&text[start..end], excerpt);
-        assert_eq!(score, 0.1);
+        assert!(text.is_char_boundary(hit.start));
+        assert!(text.is_char_boundary(hit.end));
+        assert_eq!(&text[hit.start..hit.end], hit.excerpt);
+        assert_eq!(hit.kind, MatchKind::Head);
+        assert_eq!(hit.match_span, None);
     }
 }

@@ -9,7 +9,7 @@ pub struct WebDiscoveredPageRow {
     pub discovered_url: Option<String>,
     pub normalized_url: String,
     pub final_url: Option<String>,
-    #[sqlx(rename = "\u{63}anonical_url")]
+    #[sqlx(rename = "canonical_url")]
     pub preferred_url: Option<String>,
     pub depth: i32,
     pub referrer_candidate_id: Option<Uuid>,
@@ -52,7 +52,7 @@ pub struct NewWebDiscoveredPage<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub struct UpdateWebDiscoveredPage<'a> {
+pub struct TransitionWebDiscoveredPage<'a> {
     pub final_url: Option<&'a str>,
     pub preferred_url: Option<&'a str>,
     pub host_classification: Option<&'a str>,
@@ -61,17 +61,30 @@ pub struct UpdateWebDiscoveredPage<'a> {
     pub classification_detail: Option<&'a str>,
     pub content_type: Option<&'a str>,
     pub http_status: Option<i32>,
-    pub snapshot_storage_key: Option<&'a str>,
     pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AssignWebDiscoveredPage<'a> {
+    pub final_url: Option<&'a str>,
+    pub preferred_url: Option<&'a str>,
+    pub host_classification: Option<&'a str>,
+    pub candidate_state: &'a str,
+    pub classification_reason: Option<&'a str>,
+    pub classification_detail: Option<&'a str>,
+    pub content_type: Option<&'a str>,
+    pub http_status: Option<i32>,
+    pub snapshot_storage_key: &'a str,
     pub document_id: Option<Uuid>,
     pub result_revision_id: Option<Uuid>,
     pub mutation_item_id: Option<Uuid>,
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 pub async fn create_web_discovered_page(
     postgres: &PgPool,
     input: &NewWebDiscoveredPage<'_>,
-) -> Result<WebDiscoveredPageRow, sqlx::Error> {
+) -> Result<Option<WebDiscoveredPageRow>, sqlx::Error> {
     sqlx::query_as::<_, WebDiscoveredPageRow>(
         "insert into content_web_discovered_page (
             id,
@@ -79,7 +92,7 @@ pub async fn create_web_discovered_page(
             discovered_url,
             normalized_url,
             final_url,
-            \u{63}anonical_url,
+            canonical_url,
             depth,
             referrer_candidate_id,
             host_classification,
@@ -95,7 +108,7 @@ pub async fn create_web_discovered_page(
             result_revision_id,
             mutation_item_id
         )
-        values (
+         select
             $1,
             $2,
             $3,
@@ -116,14 +129,17 @@ pub async fn create_web_discovered_page(
             $18,
             $19,
             $20
-        )
-        returning
+         from content_web_ingest_run
+         where id = $2 and cancel_requested_at is null
+           and mode = 'recursive_crawl' and run_state = 'discovering'
+         for share
+         returning
             id,
             run_id,
             discovered_url,
             normalized_url,
             final_url,
-            \u{63}anonical_url,
+            canonical_url,
             depth,
             referrer_candidate_id,
             host_classification::text as host_classification,
@@ -159,7 +175,7 @@ pub async fn create_web_discovered_page(
     .bind(input.document_id)
     .bind(input.result_revision_id)
     .bind(input.mutation_item_id)
-    .fetch_one(postgres)
+    .fetch_optional(postgres)
     .await
 }
 
@@ -174,7 +190,7 @@ pub async fn list_web_discovered_pages(
             discovered_url,
             normalized_url,
             final_url,
-            \u{63}anonical_url,
+            canonical_url,
             depth,
             referrer_candidate_id,
             host_classification::text as host_classification,
@@ -232,7 +248,7 @@ pub async fn get_web_discovered_page_by_result_revision_id(
             discovered_url,
             normalized_url,
             final_url,
-            \u{63}anonical_url,
+            canonical_url,
             depth,
             referrer_candidate_id,
             host_classification::text as host_classification,
@@ -272,7 +288,7 @@ pub async fn list_web_discovered_pages_by_result_revision_ids(
             discovered_url,
             normalized_url,
             final_url,
-            \u{63}anonical_url,
+            canonical_url,
             depth,
             referrer_candidate_id,
             host_classification::text as host_classification,
@@ -307,7 +323,7 @@ pub async fn get_web_discovered_page_by_id(
             discovered_url,
             normalized_url,
             final_url,
-            \u{63}anonical_url,
+            canonical_url,
             depth,
             referrer_candidate_id,
             host_classification::text as host_classification,
@@ -342,7 +358,7 @@ pub async fn get_web_discovered_page_by_run_and_normalized_url(
             discovered_url,
             normalized_url,
             final_url,
-            \u{63}anonical_url,
+            canonical_url,
             depth,
             referrer_candidate_id,
             host_classification::text as host_classification,
@@ -368,15 +384,77 @@ pub async fn get_web_discovered_page_by_run_and_normalized_url(
     .await
 }
 
-pub async fn update_web_discovered_page(
-    postgres: &PgPool,
+/// A state change must never copy ownership from a stale discovery result.
+pub async fn transition_web_discovered_page<'e>(
+    postgres: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     candidate_id: Uuid,
-    input: &UpdateWebDiscoveredPage<'_>,
+    expected_candidate_state: &str,
+    input: &TransitionWebDiscoveredPage<'_>,
 ) -> Result<Option<WebDiscoveredPageRow>, sqlx::Error> {
     sqlx::query_as::<_, WebDiscoveredPageRow>(
         "update content_web_discovered_page
          set final_url = $2,
-             \u{63}anonical_url = $3,
+             canonical_url = $3,
+             host_classification = coalesce($4::web_candidate_host_classification, host_classification),
+             candidate_state = $5::web_candidate_state,
+             classification_reason = $6,
+             classification_detail = $7,
+             content_type = $8,
+             http_status = $9,
+             updated_at = coalesce($10, now())
+         where id = $1
+           and candidate_state = $11::web_candidate_state
+           and candidate_state in ('discovered', 'eligible', 'queued', 'processing')
+           and mutation_item_id is null
+         returning
+            id,
+            run_id,
+            discovered_url,
+            normalized_url,
+            final_url,
+            canonical_url,
+            depth,
+            referrer_candidate_id,
+            host_classification::text as host_classification,
+            candidate_state::text as candidate_state,
+            classification_reason,
+            classification_detail,
+            content_type,
+            http_status,
+            snapshot_storage_key,
+            discovered_at,
+            updated_at,
+            document_id,
+            result_revision_id,
+            mutation_item_id",
+    )
+    .bind(candidate_id)
+    .bind(input.final_url)
+    .bind(input.preferred_url)
+    .bind(input.host_classification)
+    .bind(input.candidate_state)
+    .bind(input.classification_reason)
+    .bind(input.classification_detail)
+    .bind(input.content_type)
+    .bind(input.http_status)
+    .bind(input.updated_at)
+    .bind(expected_candidate_state)
+    .fetch_optional(postgres)
+    .await
+}
+
+/// Discovery registers a key once. Materialization may only link that same key.
+pub async fn assign_web_discovered_page<'e>(
+    postgres: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    candidate_id: Uuid,
+    expected_candidate_state: &str,
+    expected_snapshot_storage_key: Option<&str>,
+    input: &AssignWebDiscoveredPage<'_>,
+) -> Result<Option<WebDiscoveredPageRow>, sqlx::Error> {
+    sqlx::query_as::<_, WebDiscoveredPageRow>(
+        "update content_web_discovered_page
+         set final_url = $2,
+             canonical_url = $3,
              host_classification = coalesce($4::web_candidate_host_classification, host_classification),
              candidate_state = $5::web_candidate_state,
              classification_reason = $6,
@@ -384,18 +462,23 @@ pub async fn update_web_discovered_page(
              content_type = $8,
              http_status = $9,
              snapshot_storage_key = $10,
-             updated_at = coalesce($11, now()),
-             document_id = $12,
-             result_revision_id = $13,
-             mutation_item_id = $14
+             document_id = $11,
+             result_revision_id = $12,
+             mutation_item_id = $13,
+             updated_at = coalesce($14, now())
          where id = $1
+           and candidate_state = $15::web_candidate_state
+           and candidate_state in ('discovered', 'eligible', 'processing')
+           and snapshot_storage_key is not distinct from $16
+           and (snapshot_storage_key is null or snapshot_storage_key = $10)
+           and mutation_item_id is null
          returning
             id,
             run_id,
             discovered_url,
             normalized_url,
             final_url,
-            \u{63}anonical_url,
+            canonical_url,
             depth,
             referrer_candidate_id,
             host_classification::text as host_classification,
@@ -421,10 +504,12 @@ pub async fn update_web_discovered_page(
     .bind(input.content_type)
     .bind(input.http_status)
     .bind(input.snapshot_storage_key)
-    .bind(input.updated_at)
     .bind(input.document_id)
     .bind(input.result_revision_id)
     .bind(input.mutation_item_id)
+    .bind(input.updated_at)
+    .bind(expected_candidate_state)
+    .bind(expected_snapshot_storage_key)
     .fetch_optional(postgres)
     .await
 }

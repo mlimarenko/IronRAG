@@ -1,8 +1,11 @@
+use crate::shared::extraction::record_jsonl::record_field_pairs;
+
+use super::source_unit_focus::source_unit_document_label_key;
 use super::{
-    BTreeSet, HashSet, LiteralKind, QueryAct, QueryIR, QueryTargetKind, RuntimeMatchedChunk,
-    StructuredSourceUnitFocus, Uuid, expand_structured_source_unit_sibling_fields,
-    is_source_profile_runtime_chunk, is_structured_source_unit_runtime_chunk,
-    parse_source_unit_text, query_requests_latest_versions, score_value,
+    BTreeSet, HashMap, HashSet, LiteralKind, QueryAct, QueryIR, QueryScope, QueryTargetKind,
+    RuntimeMatchedChunk, StructuredSourceUnitFocus, Uuid,
+    expand_structured_source_unit_sibling_fields, is_source_profile_runtime_chunk,
+    is_source_unit_runtime_chunk, query_requests_latest_versions, score_value,
     source_unit_inventory_focused_document_ids,
     structured_source_unit_compact_root_inventory_score,
     structured_source_unit_field_overlap_score, structured_source_unit_inventory_focus_terms,
@@ -37,7 +40,24 @@ const STRUCTURED_SOURCE_UNIT_INVENTORY_TARGETS: &[QueryTargetKind] = &[
     QueryTargetKind::Value,
 ];
 
-pub(in crate::services::query::execution) fn build_structured_source_unit_inventory_answer(
+pub(in super::super) fn has_complete_record_chunks(
+    evidence: &super::AuthoritativeAnswerEvidence,
+    chunks: &[RuntimeMatchedChunk],
+) -> bool {
+    chunks.iter().filter(|c| is_source_unit_runtime_chunk(c)).all(|chunk| {
+        evidence.chunk_rows.iter().any(|row| {
+            row.chunk_id == chunk.chunk_id
+                && row.document_id == chunk.document_id
+                && row.revision_id == chunk.revision_id
+                && evidence.structured_blocks.iter().any(|block| {
+                    super::super::chunk_support::complete_source_unit_text(row, block)
+                        == Some(chunk.source_text.as_str())
+                })
+        })
+    })
+}
+
+pub(super) fn build_structured_source_unit_inventory_answer(
     question: &str,
     query_ir: &QueryIR,
     chunks: &[RuntimeMatchedChunk],
@@ -49,44 +69,66 @@ pub(in crate::services::query::execution) fn build_structured_source_unit_invent
     if fields.is_empty() {
         return None;
     }
+    if query_ir.act == QueryAct::RetrieveValue {
+        return exact_field_value_answer(query_ir, &fields);
+    }
     build_structured_source_unit_overlap_inventory_answer(question, query_ir, &fields)
 }
 
+// A document name or a service identifies where to look, not which setting
+// answers the question. Leave paraphrases and ambiguous keys to synthesis.
+fn exact_field_value_answer(query_ir: &QueryIR, fields: &[SourceUnitField]) -> Option<String> {
+    let first = fields.first()?;
+    if fields.iter().any(|field| field.source != first.source) {
+        return None;
+    }
+    let filename = super::super::document_target::explicit_focus_filename(query_ir);
+    let mut selected = Vec::new();
+    for literal in &query_ir.literal_constraints {
+        let key = literal.text.trim();
+        match literal.kind {
+            LiteralKind::Path if filename == Some(key) && key == first.document_label => continue,
+            LiteralKind::Identifier | LiteralKind::Other => {}
+            _ => return None,
+        }
+        let mut matches = fields.iter().filter(|field| field.matches_key(key, query_ir, filename));
+        let field = matches.next()?;
+        // Historical projections replaced semicolons with commas. A quoted
+        // JSON string also cannot be copied verbatim as the decoded value.
+        if matches.next().is_some() || field.value.contains(',') || field.value.starts_with('"') {
+            return None;
+        }
+        if !selected.contains(&field) {
+            selected.push(field);
+        }
+    }
+    render_field_inventory(query_ir.act, selected)
+}
+
 pub(super) fn query_ir_allows_structured_source_unit_inventory(query_ir: &QueryIR) -> bool {
-    if query_ir_has_typed_table_column_inventory_intent(query_ir) {
-        return false;
-    }
-
-    if query_requests_latest_versions(query_ir)
-        || query_ir.source_slice.as_ref().is_some_and(|slice| {
-            matches!(slice.filter, crate::domains::query_ir::SourceSliceFilter::ReleaseMarker)
-        })
-    {
-        return false;
-    }
-
-    if query_ir_is_named_document_overview(query_ir) {
-        return false;
-    }
-
     if query_ir.source_slice.is_some()
-        || query_ir_has_inventory_field_literals(query_ir)
-        || query_ir.comparison.is_some()
+        || query_ir_has_typed_table_column_inventory_intent(query_ir)
+        || query_requests_latest_versions(query_ir)
+        || query_ir_is_named_document_overview(query_ir)
     {
-        return true;
-    }
-
-    if matches!(query_ir.act, QueryAct::Enumerate | QueryAct::RetrieveValue)
-        && query_ir.targets_any(STRUCTURED_SOURCE_UNIT_INVENTORY_TARGETS)
-    {
-        return true;
-    }
-
-    if !matches!(query_ir.act, QueryAct::Compare | QueryAct::Describe | QueryAct::ConfigureHow) {
         return false;
     }
 
-    query_ir.targets_any(STRUCTURED_SOURCE_UNIT_INVENTORY_TARGETS)
+    if query_ir.act == QueryAct::RetrieveValue {
+        return query_ir.scope == QueryScope::SingleDocument
+            && query_ir.comparison.is_none()
+            && !query_ir.is_follow_up()
+            && query_ir_has_inventory_field_literals(query_ir);
+    }
+
+    if query_ir_has_inventory_field_literals(query_ir) || query_ir.comparison.is_some() {
+        return true;
+    }
+
+    matches!(
+        query_ir.act,
+        QueryAct::Enumerate | QueryAct::Compare | QueryAct::Describe | QueryAct::ConfigureHow
+    ) && query_ir.targets_any(STRUCTURED_SOURCE_UNIT_INVENTORY_TARGETS)
 }
 
 fn query_ir_is_named_document_overview(query_ir: &QueryIR) -> bool {
@@ -123,12 +165,28 @@ pub(super) fn query_ir_has_typed_table_column_inventory_intent(query_ir: &QueryI
     query_ir.targets(QueryTargetKind::TableRow) && query_ir.targets(QueryTargetKind::TableSummary)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SourceUnitField {
-    pub(super) document_id: Uuid,
+    pub(super) source: (Uuid, Uuid),
     pub(super) document_label: String,
     pub(super) path: String,
     pub(super) value: String,
+}
+
+impl SourceUnitField {
+    fn matches_key(&self, key: &str, ir: &QueryIR, filename: Option<&str>) -> bool {
+        if key.is_empty()
+            || !self.path.strip_suffix(key).is_some_and(|p| p.is_empty() || p.ends_with('.'))
+        {
+            return false;
+        }
+        ir.target_entities.iter().all(|entity| {
+            let label = entity.label.trim();
+            Some(label) == filename
+                || label == key
+                || self.path.split('.').any(|part| part == label)
+        })
+    }
 }
 
 fn collect_source_unit_fields_for_question(
@@ -144,34 +202,21 @@ fn collect_source_unit_fields_for_question(
 
 fn collect_source_unit_fields_with_document_filter(
     chunks: &[RuntimeMatchedChunk],
-    document_filter: Option<&HashSet<Uuid>>,
+    document_filter: Option<&HashSet<(Uuid, Uuid)>>,
 ) -> Vec<SourceUnitField> {
     let mut fields = Vec::<SourceUnitField>::new();
-    let mut seen = HashSet::<String>::new();
-    for chunk in chunks.iter().filter(|chunk| is_structured_source_unit_runtime_chunk(chunk)) {
-        if document_filter.is_some_and(|document_ids| !document_ids.contains(&chunk.document_id)) {
+    let mut seen = HashSet::new();
+    for chunk in chunks.iter().filter(|chunk| is_source_unit_runtime_chunk(chunk)) {
+        let source = (chunk.document_id, chunk.revision_id);
+        if document_filter.is_some_and(|sources| !sources.contains(&source)) {
             continue;
         }
-        let parsed = parse_source_unit_text(&chunk.source_text);
-        let mut body = parsed.body.trim();
-        if let Some((_, rest)) = body.split_once("fields:") {
-            body = rest.trim();
-        }
-        for part in body.split(';').map(str::trim).filter(|part| !part.is_empty()) {
-            let Some((path, value)) = part.split_once('=') else {
-                continue;
-            };
-            let path = path.trim();
-            let value = value.trim();
-            if path.is_empty() || value.is_empty() {
-                continue;
-            }
-            let key = format!("{}\n{}\n{}", chunk.document_label, path, value).to_lowercase();
-            if !seen.insert(key) {
+        for (path, value) in record_field_pairs(&chunk.source_text) {
+            if !seen.insert((source, path.to_owned(), value.to_owned())) {
                 continue;
             }
             fields.push(SourceUnitField {
-                document_id: chunk.document_id,
+                source,
                 document_label: chunk.document_label.trim().to_string(),
                 path: path.to_string(),
                 value: value.to_string(),
@@ -185,7 +230,7 @@ fn source_unit_inventory_primary_document_ids(
     chunks: &[RuntimeMatchedChunk],
     question: &str,
     query_ir: &QueryIR,
-) -> Option<HashSet<Uuid>> {
+) -> Option<HashSet<(Uuid, Uuid)>> {
     let focus_terms = structured_source_unit_inventory_focus_terms(question, query_ir);
     if focus_terms.is_empty() {
         return None;
@@ -193,8 +238,7 @@ fn source_unit_inventory_primary_document_ids(
     let ordinary_best_score = chunks
         .iter()
         .filter(|chunk| {
-            !is_structured_source_unit_runtime_chunk(chunk)
-                && !is_source_profile_runtime_chunk(chunk)
+            !is_source_unit_runtime_chunk(chunk) && !is_source_profile_runtime_chunk(chunk)
         })
         .filter(|chunk| source_unit_ordinary_chunk_focus_score(chunk, &focus_terms) > 0)
         .map(|chunk| score_value(chunk.score))
@@ -204,12 +248,11 @@ fn source_unit_inventory_primary_document_ids(
         let document_ids = chunks
             .iter()
             .filter(|chunk| {
-                !is_structured_source_unit_runtime_chunk(chunk)
-                    && !is_source_profile_runtime_chunk(chunk)
+                !is_source_unit_runtime_chunk(chunk) && !is_source_profile_runtime_chunk(chunk)
             })
             .filter(|chunk| source_unit_ordinary_chunk_focus_score(chunk, &focus_terms) > 0)
             .filter(|chunk| (score_value(chunk.score) - best_score).abs() <= f32::EPSILON)
-            .map(|chunk| chunk.document_id)
+            .map(|chunk| (chunk.document_id, chunk.revision_id))
             .collect::<HashSet<_>>();
         if !document_ids.is_empty() {
             return Some(document_ids);
@@ -246,7 +289,7 @@ fn build_structured_source_unit_overlap_inventory_answer(
         if let Some(document_ids) = source_unit_inventory_focused_document_ids(fields, &focus) {
             focused_fields = fields
                 .iter()
-                .filter(|field| document_ids.contains(&field.document_id))
+                .filter(|field| document_ids.contains(&field.source))
                 .cloned()
                 .collect::<Vec<_>>();
             if focused_fields.is_empty() {
@@ -269,7 +312,9 @@ fn build_structured_source_unit_overlap_inventory_answer(
         })
         .collect::<Vec<_>>();
     expand_structured_source_unit_sibling_fields(fields, &mut selected, &focus);
-    if structured_source_unit_inventory_too_broad(&selected, &focus) {
+    if structured_source_unit_inventory_too_broad(&selected, &focus)
+        || !structured_source_unit_inventory_matches_specific_terms(&selected, &focus)
+    {
         return None;
     }
     selected.sort_by(|(left_score, left), (right_score, right)| {
@@ -279,25 +324,30 @@ fn build_structured_source_unit_overlap_inventory_answer(
             .then_with(|| left.path.cmp(&right.path))
             .then_with(|| left.value.cmp(&right.value))
     });
-    let mut seen = HashSet::<String>::new();
-    let lines = selected
-        .into_iter()
-        .filter_map(|(_, field)| {
-            let rendered = format!(
-                "`{}`: `{}={}`",
-                field.document_label,
-                field.path.trim(),
-                field.value.trim()
-            );
-            seen.insert(rendered.to_lowercase()).then_some(rendered)
-        })
-        .take(16)
-        .collect::<Vec<_>>();
-    if lines.is_empty() {
+    render_field_inventory(query_ir.act, selected.into_iter().map(|(_, field)| field).collect())
+}
+
+fn render_field_inventory(act: QueryAct, selected: Vec<&SourceUnitField>) -> Option<String> {
+    if selected.is_empty() || selected.len() > 16 {
         return None;
     }
-    if !structured_source_unit_inventory_matches_specific_terms(&lines, &focus) {
-        return None;
+    let mut owners = HashMap::new();
+    let mut lines = Vec::with_capacity(selected.len());
+    for field in selected {
+        if field.path.contains('`')
+            || field.value.contains('`')
+            || owners
+                .insert(source_unit_document_label_key(&field.document_label), field.source)
+                .is_some_and(|source| source != field.source)
+        {
+            return None;
+        }
+        let value = format!("`{}={}`", field.path, field.value);
+        lines.push(if act == QueryAct::RetrieveValue {
+            value
+        } else {
+            format!("`{}`: {value}", field.document_label)
+        });
     }
     Some(lines.join("\n"))
 }

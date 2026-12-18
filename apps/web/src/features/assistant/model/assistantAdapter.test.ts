@@ -165,6 +165,7 @@ describe('mapAssistantTurnToEvidence', () => {
         documentTitle: 'Alpha Suite handbook',
         sectionPath: ['Setup', 'Prerequisites'],
         excerpt: 'The runtime requires two accounts.',
+        sourceAccess: null,
       },
     ])
     expect(mapped.referenceSummary).toEqual({
@@ -174,15 +175,28 @@ describe('mapAssistantTurnToEvidence', () => {
     })
   })
 
-  it('leaves a chunk whose document is gone with a rank and nothing invented', () => {
-    // The detail is read back from the chunk rows at display time, so a
-    // document deleted since the answer simply has none. An empty string in
-    // place of a title would render as a blank source rather than as one the
-    // panel knows nothing about.
+  it('keeps retrieval scores separate from access to the cited revision', () => {
+    const sourceAccess = {
+      kind: 'stored_document',
+      href: '/v1/content/documents/doc/source?revisionId=rev',
+    }
     const transport = {
       answerDisposition: 'factual_ready',
       clarification: { required: false, answerCandidates: [] },
-      chunkReferences: [{ chunkId: 'chunk-2', executionId: 'execution-1', rank: 1, score: 0.4 }],
+      chunkReferences: [
+        { chunkId: 'chunk-1', executionId: 'execution-1', rank: 1, score: 0.4 },
+        {
+          chunkId: 'chunk-3',
+          executionId: 'execution-1',
+          documentId: 'doc',
+          revisionId: 'rev',
+          sourceAccess,
+          rank: null,
+          score: null,
+          documentTitle: 'Alpha Suite handbook',
+          excerpt: 'The runtime requires two accounts.',
+        },
+      ],
       preparedSegmentReferences: [],
       documentWindowReferences: [],
       technicalFactReferences: [],
@@ -198,7 +212,26 @@ describe('mapAssistantTurnToEvidence', () => {
     const mapped = mapAssistantTurnToEvidence(transport)
 
     expect(mapped.chunkRefs).toEqual([
-      { chunkId: 'chunk-2', executionId: 'execution-1', rank: 1, score: 0.4, sectionPath: [] },
+      {
+        chunkId: 'chunk-1',
+        executionId: 'execution-1',
+        rank: 1,
+        score: 0.4,
+        sectionPath: [],
+        sourceAccess: null,
+      },
+      {
+        chunkId: 'chunk-3',
+        executionId: 'execution-1',
+        documentId: 'doc',
+        revisionId: 'rev',
+        documentTitle: 'Alpha Suite handbook',
+        excerpt: 'The runtime requires two accounts.',
+        sectionPath: [],
+        rank: null,
+        score: null,
+        sourceAccess,
+      },
     ])
   })
 

@@ -1,6 +1,8 @@
 import type {
   AiBindingPurpose,
+  AssistantChunkReference,
   AssistantDocumentWindowReference,
+  AssistantReferenceSummary,
   AssistantRuntimeStageSummary,
   AssistantVerificationState,
   DocumentReadiness as GeneratedDocumentReadiness,
@@ -181,6 +183,8 @@ export interface AssistantMessage {
 
 export interface EvidenceBundle {
   semanticVerification?: SemanticVerificationReport
+  referenceSummary: AssistantReferenceSummary | null
+  chunkRefs: ChunkReference[]
   segmentRefs: SegmentReference[]
   documentWindowRefs: DocumentWindowReference[]
   factRefs: FactReference[]
@@ -191,6 +195,11 @@ export interface EvidenceBundle {
   answerDisposition: AssistantAnswerDisposition
   clarification: AssistantClarification
   runtimeStageSummaries?: AssistantRuntimeStageSummary[]
+}
+
+type ChunkReference = Omit<AssistantChunkReference, 'sectionPath' | 'sourceAccess'> & {
+  sectionPath: string[]
+  sourceAccess: SourceAccess | null
 }
 
 type DocumentWindowReference = Omit<AssistantDocumentWindowReference, 'sourceAccess'> & {

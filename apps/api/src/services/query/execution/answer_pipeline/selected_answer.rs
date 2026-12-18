@@ -3,8 +3,10 @@ use super::super::semantic_verification::{
     bind_visible_answer, has_formal_blocker, is_bounded_abstention, validate_verbatim_passages,
     verify_selected_candidate,
 };
+#[cfg(test)]
+use super::QueryAnswerDisposition;
 use super::{
-    AnswerVerificationStage, AppState, ChatMessage, QueryAnswerDisposition, QueryClarification,
+    AnswerVerificationStage, AppState, ChatMessage, QueryClarification,
     QueryVerificationPersistence, QueryVerificationState, QueryVerificationWarning,
     RuntimeAnswerQueryResult,
 };
@@ -99,19 +101,15 @@ async fn finish_selected_answer_inner(
         .await;
         return Err(error);
     }
-    if let Err(error) = revise_unsupported_semantic_claims(
-        PreservedSpanEnforcementContext {
-            state,
-            execution,
-            question,
-            conversation_history,
-            candidate_relationships,
-        },
-        &mut stage,
-        calls,
-        &mut iterations,
-    )
-    .await
+    let revision = AnswerRevisionContext {
+        state,
+        execution,
+        question,
+        conversation_history,
+        candidate_relationships,
+    };
+    if let Err(error) =
+        revise_unsupported_semantic_claims(&revision, &mut stage, calls, &mut iterations).await
     {
         persist_semantic_failure_snapshot(
             state,
@@ -122,19 +120,8 @@ async fn finish_selected_answer_inner(
         .await;
         return Err(error);
     }
-    if let Err(error) = revise_incomplete_supported_answer(
-        PreservedSpanEnforcementContext {
-            state,
-            execution,
-            question,
-            conversation_history,
-            candidate_relationships,
-        },
-        &mut stage,
-        calls,
-        &mut iterations,
-    )
-    .await
+    if let Err(error) =
+        revise_incomplete_supported_answer(&revision, &mut stage, calls, &mut iterations).await
     {
         persist_semantic_failure_snapshot(
             state,
@@ -146,13 +133,16 @@ async fn finish_selected_answer_inner(
         return Err(error);
     }
     if let Err(error) = enforce_applicable_preserved_spans(
-        PreservedSpanEnforcementContext {
+        SemanticCandidateContext {
             state,
             execution,
             question,
-            conversation_history,
-            candidate_relationships,
+            reuse: None,
+            count_authority: None,
+            verification_level: stage.generation.query_ir.verification_level(),
         },
+        conversation_history,
+        candidate_relationships,
         &mut stage,
         calls,
         &mut iterations,
@@ -178,29 +168,14 @@ async fn finish_selected_answer_inner(
     {
         stage.verification.warnings.push(bounded_selection_warning(measurement));
     }
-    let nonfactual = !has_formal_blocker(&stage.verification)
-        && stage.verification.semantic_verification.as_ref().is_some_and(is_bounded_abstention);
-    if !nonfactual {
-        super::super::verification_policy::append_evidence_reproduction_warning(
-            &stage.generation.answer,
-            [stage.generation.prompt_context.as_str()],
-            &mut stage.verification,
-        );
-    }
-    let finalized = super::super::verification_policy::finalize_answer_visibility(
+    let finalized = super::super::verification_policy::finalize_selected_visibility(
+        question,
         stage.generation.query_ir.verification_level(),
-        stage.verification.state,
-        &stage.verification.warnings,
-        stage.generation.query_ir.language,
-        &stage.generation.answer,
-        if nonfactual {
-            super::super::verification_policy::AnswerVisibilityKind::DeterministicStatement
-        } else {
-            super::super::verification_policy::AnswerVisibilityKind::FactualCandidate
-        },
+        &stage.generation,
+        &mut stage.verification,
+        [stage.generation.prompt_context.as_str()],
     );
-    let disposition =
-        if nonfactual { QueryAnswerDisposition::SafeFallback } else { finalized.disposition };
+    let disposition = finalized.disposition;
     let visible = finalized.visible_answer.into_owned();
     if let Some(report) = &mut stage.verification.semantic_verification {
         bind_visible_answer(report, &visible);
@@ -226,7 +201,7 @@ async fn finish_selected_answer_inner(
     Ok(RuntimeAnswerQueryResult { answer: visible, provider_calls: std::mem::take(calls) })
 }
 
-struct PreservedSpanEnforcementContext<'a> {
+struct AnswerRevisionContext<'a> {
     state: &'a AppState,
     execution: QueryProviderExecutionContext,
     question: &'a str,
@@ -400,7 +375,7 @@ fn unsupported_semantic_claim_texts(
 /// bounded revision pass over those exact authorized sources to prune or ground
 /// the unsupported units, then re-verifies fail-closed.
 async fn revise_unsupported_semantic_claims(
-    context: PreservedSpanEnforcementContext<'_>,
+    context: &AnswerRevisionContext<'_>,
     stage: &mut AnswerVerificationStage,
     calls: &mut Vec<QueryProviderCall>,
     iterations: &mut Vec<crate::services::query::llm_context_debug::LlmIterationDebug>,
@@ -515,9 +490,6 @@ fn completeness_revision_targets(
         SemanticClaimSupport, SemanticCompleteness, SemanticVerificationOutcome,
     };
 
-    if has_formal_blocker(&stage.verification) {
-        return None;
-    }
     let report = stage.verification.semantic_verification.as_ref()?;
     if is_bounded_abstention(report) || report.sources.is_empty() {
         return None;
@@ -527,6 +499,29 @@ fn completeness_revision_targets(
     };
     if assessment.claim_support != SemanticClaimSupport::Supported {
         return None;
+    }
+
+    let completion = AnswerCompletionContract::from_query_ir(&stage.generation.query_ir)
+        .evaluate(&stage.generation.answer);
+    if has_formal_blocker(&stage.verification) {
+        use super::super::verification_policy::verification_warning_blocks_factual_readiness;
+        use ironrag_contracts::assistant::semantic_verification::SemanticResponseClassification;
+
+        // A missing numbered procedure itself emits intent_mismatch. It blocks the
+        // draft, not one attempt to reformat an otherwise fully supported answer.
+        let verification = &stage.verification;
+        if completion.reason != Some(AnswerCompletionGapReason::Procedure)
+            || assessment.response_classification != SemanticResponseClassification::FactualAnswer
+            || assessment.completeness != SemanticCompleteness::Complete
+            || verification.state != QueryVerificationState::PartiallySupported
+            || !verification.unsupported_literals.is_empty()
+            || verification.warnings.iter().any(|warning| {
+                warning.code != "intent_mismatch"
+                    && verification_warning_blocks_factual_readiness(&warning.code)
+            })
+        {
+            return None;
+        }
     }
 
     let missing_caveats =
@@ -542,8 +537,6 @@ fn completeness_revision_targets(
             Vec::new()
         };
 
-    let completion = AnswerCompletionContract::from_query_ir(&stage.generation.query_ir)
-        .evaluate(&stage.generation.answer);
     let completion_gap = if !completion.complete {
         match completion.reason {
             Some(AnswerCompletionGapReason::Procedure) => Some(format!(
@@ -578,7 +571,7 @@ fn completeness_revision_targets(
 /// fail-closed. If the sources are genuinely insufficient, the revision is
 /// rejected and the caller's existing widened-`topK` repair loop still runs.
 async fn revise_incomplete_supported_answer(
-    context: PreservedSpanEnforcementContext<'_>,
+    context: &AnswerRevisionContext<'_>,
     stage: &mut AnswerVerificationStage,
     calls: &mut Vec<QueryProviderCall>,
     iterations: &mut Vec<crate::services::query::llm_context_debug::LlmIterationDebug>,
@@ -591,7 +584,14 @@ async fn revise_incomplete_supported_answer(
     let Some(report) = stage.verification.semantic_verification.as_ref() else {
         return Ok(());
     };
-    let source_context = report
+    let Ok(required) = preserved_span_obligations_for_stage(
+        context.question,
+        context.candidate_relationships,
+        stage,
+    ) else {
+        return Ok(());
+    };
+    let mut source_context = report
         .sources
         .iter()
         .map(|source| source.text.trim())
@@ -600,6 +600,13 @@ async fn revise_incomplete_supported_answer(
         .join("\n\n");
     if source_context.is_empty() {
         return Ok(());
+    }
+    if !required.is_empty() {
+        source_context = serde_json::json!({
+            "requiredQuotations": required,
+            "excerpts": source_context,
+        })
+        .to_string();
     }
 
     match crate::services::query::agent_loop::run_literal_revision_turn(
@@ -626,7 +633,12 @@ async fn revise_incomplete_supported_answer(
                 &stage.generation.query_ir,
                 revision.answer,
             );
-            if literal_revision_can_replace_answer(&stage.generation.answer, &revised_answer) {
+            if literal_revision_can_replace_answer(&stage.generation.answer, &revised_answer)
+                && preserved_statements_revision_keeps_obligations(&required, &revised_answer)
+                && AnswerCompletionContract::from_query_ir(&stage.generation.query_ir)
+                    .evaluate(&revised_answer)
+                    .complete
+            {
                 let mut generation = stage.generation.clone();
                 generation.answer = revised_answer;
                 generation.usage_json =
@@ -651,15 +663,7 @@ async fn revise_incomplete_supported_answer(
                     iterations,
                 )
                 .await?;
-                let revised_complete =
-                    AnswerCompletionContract::from_query_ir(&revised_stage.generation.query_ir)
-                        .evaluate(&revised_stage.generation.answer)
-                        .complete;
-                if revised_stage.verification.state == QueryVerificationState::Verified
-                    && revised_complete
-                {
-                    accept_verified_revision(stage, revised_stage);
-                }
+                accept_verified_revision(stage, revised_stage);
             }
         }
         Err(error) => {
@@ -680,8 +684,10 @@ async fn revise_incomplete_supported_answer(
 /// before finalizing readiness. When a verified answer paraphrased a required
 /// statement, runs one bounded revision pass over the same authorized sources
 /// and re-verifies; any remaining omission blocks `FactualReady` fail-closed.
-async fn enforce_applicable_preserved_spans(
-    context: PreservedSpanEnforcementContext<'_>,
+pub(crate) async fn enforce_applicable_preserved_spans(
+    context: SemanticCandidateContext<'_>,
+    conversation_history: &[ChatMessage],
+    candidate_relationships: &[RuntimeMatchedRelationship],
     stage: &mut AnswerVerificationStage,
     calls: &mut Vec<QueryProviderCall>,
     iterations: &mut Vec<crate::services::query::llm_context_debug::LlmIterationDebug>,
@@ -691,11 +697,9 @@ async fn enforce_applicable_preserved_spans(
     if nonfactual {
         return Ok(());
     }
-    let Ok(obligations) = preserved_span_obligations_for_stage(
-        context.question,
-        context.candidate_relationships,
-        stage,
-    ) else {
+    let Ok(obligations) =
+        preserved_span_obligations_for_stage(context.question, candidate_relationships, stage)
+    else {
         append_required_verbatim_warning(&mut stage.verification, &stage.generation.answer);
         return Ok(());
     };
@@ -724,7 +728,7 @@ async fn enforce_applicable_preserved_spans(
                 crate::services::query::agent_loop::LiteralRevisionRequest::PreservedStatements {
                     library_id: context.execution.library_id,
                     user_question: context.question,
-                    conversation_history: context.conversation_history,
+                    conversation_history,
                     original_answer: &stage.generation.answer,
                     required_statements: &missing,
                     revision_context: &source_context,
@@ -759,17 +763,7 @@ async fn enforce_applicable_preserved_spans(
                         )
                         .await?;
                         verify_selected_candidate(
-                            SemanticCandidateContext {
-                                state: context.state,
-                                execution: context.execution,
-                                question: context.question,
-                                reuse: None,
-                                count_authority: None,
-                                verification_level: revised_stage
-                                    .generation
-                                    .query_ir
-                                    .verification_level(),
-                            },
+                            SemanticCandidateContext { reuse: None, ..context },
                             &mut revised_stage,
                             calls,
                             iterations,
@@ -793,7 +787,7 @@ async fn enforce_applicable_preserved_spans(
     }
     fail_closed_on_remaining_preserved_statements(
         context.question,
-        context.candidate_relationships,
+        candidate_relationships,
         stage,
     )?;
     Ok(())
@@ -958,6 +952,7 @@ mod tests {
                     response_classification: SemanticResponseClassification::FactualAnswer,
                     units: vec![SemanticUnitVerdict {
                         word_count_claims: Vec::new(),
+                        word_document_count_claims: Vec::new(),
                         unit_id: "u1".to_string(),
                         support: SemanticClaimSupport::Supported,
                         asserts_document_absence: false,
@@ -1308,6 +1303,7 @@ mod tests {
                         .into_iter()
                         .map(|(id, _, support)| SemanticUnitVerdict {
                             word_count_claims: Vec::new(),
+                            word_document_count_claims: Vec::new(),
                             unit_id: id.to_string(),
                             support,
                             asserts_document_absence: false,
@@ -1394,6 +1390,7 @@ mod tests {
                         response_classification: SemanticResponseClassification::FactualAnswer,
                         units: vec![SemanticUnitVerdict {
                             word_count_claims: Vec::new(),
+                            word_document_count_claims: Vec::new(),
                             unit_id: "u1".to_string(),
                             support: claim_support,
                             asserts_document_absence: false,
@@ -1447,6 +1444,32 @@ mod tests {
             completeness_revision_targets(&incomplete_procedure).expect("eligible procedure gap");
         assert!(targets.missing_caveats.is_empty());
         assert!(targets.completion_gap.as_deref().is_some_and(|gap| gap.contains("Procedure")));
+
+        let mut prose = make_stage(
+            QueryAct::ConfigureHow,
+            "Open the lantern settings, then set brightness to medium.",
+            SemanticClaimSupport::Supported,
+            SemanticCompleteness::Complete,
+            Vec::new(),
+            Some("intent_mismatch"),
+        );
+        assert!(completeness_revision_targets(&prose).is_some());
+        assert!(has_formal_blocker(&prose.verification));
+        prose.verification.unsupported_literals.push("unknown".into());
+        assert!(completeness_revision_targets(&prose).is_none());
+        prose.verification.unsupported_literals.clear();
+        for blocker in
+            ["conflicting_evidence", "variant_coverage_incomplete", "unsupported_literal"]
+        {
+            prose.verification.warnings.push(QueryVerificationWarning {
+                code: blocker.into(),
+                message: String::new(),
+                related_segment_id: None,
+                related_fact_id: None,
+            });
+            assert!(completeness_revision_targets(&prose).is_none());
+            prose.verification.warnings.pop();
+        }
 
         // 3. InsufficientEvidence / Contradicted / formal blocker / already complete -> ineligible.
         for ineligible in [
